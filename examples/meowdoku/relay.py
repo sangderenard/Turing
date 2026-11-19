@@ -315,6 +315,8 @@ def http_route(self, path, method, *, accounts_db, config):
     principal = self._principal()
     if principal.user_id is None:
         return self._json({"error": "sign in first"}, 401)
+    if method == "POST" and principal.role == "trial":
+        return self._json({"error": "preview accounts are read-only"}, 403)
     db = sqlite3.connect(accounts_db, timeout=10, isolation_level=None)
     try:
         if method == "GET":
