@@ -5058,6 +5058,14 @@ def _link_integer_glyph_formatter_calls(
             "prefixed_lower_hex_integer_glyph_tokens"
         )
     ), None)
+    float_formatter_entry = next((
+        entry
+        for entry in function_table
+        if str(entry.qualified_name) == (
+            "src.compiler.glyph_sequence_format."
+            "general_float_glyph_tokens"
+        )
+    ), None)
     rewritten_components = list(components)
     for ordinal, component in enumerate(components):
         if (
@@ -5142,8 +5150,53 @@ def _link_integer_glyph_formatter_calls(
             and integer_value
             and integer_formatter_entry is not None
         )
-        if not typed_integer_format:
+        # Program: ``print(f"... first at dt={float(x.item()):.6g}")``
+        # (dt_controller ``run_superstep``) and ``f"advanced={v:.17g}"``.
+        # Wrong record: only int operands had an authored formatter, so a
+        # formatted float component had no producer and materialization
+        # refused "formatted glyph component has no resident producer".
+        # Rule: a concorded ``float`` operand with exactly a ``.<digits>g``
+        # spec and no conversion calls the authored general formatter with
+        # that precision; every other float spec keeps the refusal.
+        float_precision = None
+        if (
+            not typed_integer_format
+            and component.projection_kind == "scalar"
+            and value_class_identity in {"float", "builtins.float"}
+            and component.conversion == -1
+            and float_formatter_entry is not None
+            and format_tokens is not None
+            and len(format_tokens) >= 3
+            and format_tokens[0] == int(string_token("."))
+            and format_tokens[-1] == int(string_token("g"))
+        ):
+            digit_values = {
+                int(string_token(str(digit))): digit for digit in range(10)
+            }
+            precision_tokens = format_tokens[1:-1]
+            if all(int(token) in digit_values for token in precision_tokens):
+                float_precision = 0
+                for token in precision_tokens:
+                    float_precision = float_precision * 10 + digit_values[int(token)]
+                # Python's ``.0g`` is one significant digit.
+                float_precision = max(1, float_precision)
+        if not typed_integer_format and float_precision is None:
             continue
+        formatter_arguments = ((int(component.operand_value_id), "arg:0"),)
+        if float_precision is not None:
+            integer_formatter_entry = float_formatter_entry
+            integer_formatter_name = "general_float_glyph_tokens"
+            precision_id = new_node(
+                "Constant",
+                repr(int(float_precision)),
+                attributes={"value": int(float_precision)},
+                source_cell=tuple(dict.fromkeys(filter(None, (
+                    glyph_cell, value_class_cell, format_spec_cell,
+                )))),
+            )
+            formatter_arguments = (
+                *formatter_arguments, (int(precision_id), "arg:1"),
+            )
         call_id = new_node(
             "Call",
             str(integer_formatter_name),
@@ -5161,7 +5214,7 @@ def _link_integer_glyph_formatter_calls(
                 "sequence_column_dtypes": ("int64",),
                 "source_glyph_component": (row, int(ordinal)),
             },
-            parents=((int(component.operand_value_id), "arg:0"),),
+            parents=formatter_arguments,
             source_cell=tuple(dict.fromkeys(filter(None, (
                 glyph_cell,
                 value_class_cell,

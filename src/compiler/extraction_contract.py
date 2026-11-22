@@ -327,6 +327,12 @@ class ProgramABIField:
     # (``NativeSystem.layout``, ``core_contract``) publish it per slot.  See
     # docs/COMMON_CONTROL_RECORD_2026-11-05.md.
     control: str | None = None
+    # The field is a CONSTANT of this compiled program: its ``default`` is
+    # its value, fixed when the program compiles.  A configuration (the dt
+    # system's ``rollback``) is defined on the contract member, and every
+    # read of the field is that literal.  Explicit, because a source-derived
+    # schema's ``default`` is only a constructor default and stays runtime.
+    constant: bool = False
 
     @classmethod
     def from_mapping(cls, location: str, raw: Any) -> "ProgramABIField":
@@ -348,8 +354,17 @@ class ProgramABIField:
             "complex",
             "rational",
             "control",
+            "constant",
         }
         extra = sorted(set(raw) - allowed)
+        if raw.get("constant") and "default" not in raw:
+            raise ExtractionContractError(
+                f"{location}.constant requires a default: the value it is fixed to"
+            )
+        if raw.get("constant") and raw.get("mutable"):
+            raise ExtractionContractError(
+                f"{location} cannot be both constant and mutable"
+            )
         if extra:
             raise ExtractionContractError(
                 f"{location} has unknown fields {extra}"
@@ -705,6 +720,7 @@ class ProgramABIField:
             bool(raw.get("complex", False)),
             bool(raw.get("rational", False)),
             None if control is None else str(control),
+            bool(raw.get("constant", False)),
         )
 
     def receipt(self) -> dict[str, Any]:
@@ -758,6 +774,8 @@ class ProgramABIField:
             result["complex"] = True
         if self.rational:
             result["rational"] = True
+        if self.constant:
+            result["constant"] = True
         return result
 
 

@@ -8,6 +8,8 @@ object is involved.  Each list element is the incumbent reversible
 """
 from __future__ import annotations
 
+import math
+
 from .string_table import string_token
 
 
@@ -212,6 +214,221 @@ def lower_hex_digit_glyph_token(digit: int) -> int:
     if digit == 14:
         return _GLYPH_LOWER_HEX_DIGITS[14]
     return _GLYPH_LOWER_HEX_DIGITS[15]
+
+
+_GLYPH_DOT = string_token(".")
+_GLYPH_PLUS = string_token("+")
+_GLYPH_LOWER_E = string_token("e")
+_GLYPH_LOWER_N = string_token("n")
+_GLYPH_LOWER_A = string_token("a")
+_GLYPH_LOWER_I = string_token("i")
+_GLYPH_LOWER_F = string_token("f")
+#: One decimal limb of the exact digit expansion: nine digits, so a limb
+#: times a factor below 2**31 plus its carry stays inside int64.
+_DECIMAL_LIMB = 1000000000
+_POW2_CHUNK = 1073741824          # 2**30
+_POW5_CHUNK = 1220703125          # 5**13
+_FLOAT_TWO_53 = 9007199254740992.0
+_FLOAT_TWO_52 = 4503599627370496.0
+_FLOAT_MAX = 1.7976931348623157e308
+
+
+def general_float_glyph_tokens(value: float, precision: int) -> list[int]:
+    """Construct Python's ``format(value, f".{precision}g")`` spelling.
+
+    The double is decomposed exactly as ``m * 2**e`` (``m`` at most 53 bits),
+    its exact decimal digits are expanded in base-10**9 limbs (``m * 2**e``,
+    or ``m * 5**-e`` with the point moved ``-e`` places), rounded to
+    ``precision`` (at least 1; the linker passes ``max(p, 1)``, Python's
+    ``.0g`` rule) significant digits half-to-even on those exact digits, and
+    laid out by the ``g`` rule: fixed notation when ``-4 <= exponent <
+    precision``, else scientific, trailing zeros and a bare point removed.
+    """
+
+    result: list[int] = []
+    if value != value:
+        result.append(_GLYPH_LOWER_N)
+        result.append(_GLYPH_LOWER_A)
+        result.append(_GLYPH_LOWER_N)
+        return result
+    negative = value < 0.0 or (value == 0.0 and math.copysign(1.0, value) < 0.0)
+    magnitude = -value if value < 0.0 else value
+    if negative:
+        result.append(_GLYPH_MINUS)
+    if magnitude > _FLOAT_MAX:
+        result.append(_GLYPH_LOWER_I)
+        result.append(_GLYPH_LOWER_N)
+        result.append(_GLYPH_LOWER_F)
+        return result
+    if magnitude == 0.0:
+        result.append(_GLYPH_DIGITS[0])
+        return result
+    # Exact decomposition: scaling a double by two is exact, and a double in
+    # [2**52, 2**53) is an integer.
+    scaled = magnitude
+    binary_exponent = 0
+    while scaled >= _FLOAT_TWO_53:
+        scaled = scaled * 0.5
+        binary_exponent += 1
+    while scaled < _FLOAT_TWO_52:
+        scaled = scaled * 2.0
+        binary_exponent -= 1
+    mantissa = int(scaled)
+    while mantissa % 2 == 0:
+        mantissa = mantissa // 2
+        binary_exponent += 1
+    limbs: list[int] = []
+    limbs.append(mantissa % _DECIMAL_LIMB)
+    limbs.append((mantissa // _DECIMAL_LIMB) % _DECIMAL_LIMB)
+    limbs.append(mantissa // (_DECIMAL_LIMB * _DECIMAL_LIMB))
+    # The exact integer is ``m * 2**e`` (e >= 0) or ``m * 5**-e`` with the
+    # decimal point moved ``-e`` places (e < 0): the factors first, then one
+    # in-place limb multiplication per factor.
+    decimal_shift = 0
+    remaining = binary_exponent
+    base = 2
+    chunk = _POW2_CHUNK
+    chunk_power = 30
+    if binary_exponent < 0:
+        remaining = -binary_exponent
+        decimal_shift = remaining
+        base = 5
+        chunk = _POW5_CHUNK
+        chunk_power = 13
+    factors: list[int] = []
+    while remaining >= chunk_power:
+        factors.append(chunk)
+        remaining -= chunk_power
+    factor = 1
+    while remaining > 0:
+        factor *= base
+        remaining -= 1
+    factors.append(factor)
+    factor_index = 0
+    while factor_index < len(factors):
+        multiplier = factors[factor_index]
+        carry = 0
+        limb_index = 0
+        while limb_index < len(limbs):
+            product = limbs[limb_index] * multiplier + carry
+            limbs[limb_index] = product % _DECIMAL_LIMB
+            carry = product // _DECIMAL_LIMB
+            limb_index += 1
+        while carry > 0:
+            limbs.append(carry % _DECIMAL_LIMB)
+            carry = carry // _DECIMAL_LIMB
+        factor_index += 1
+    # The exact digits, most significant first: the top limb without leading
+    # zeros, every lower limb as nine digits.
+    digits: list[int] = []
+    top = len(limbs) - 1
+    while top > 0 and limbs[top] == 0:
+        top -= 1
+    limb_value = limbs[top]
+    divisor = 1
+    while limb_value // divisor >= 10:
+        divisor *= 10
+    while divisor > 0:
+        digits.append(limb_value // divisor)
+        limb_value %= divisor
+        divisor //= 10
+    limb_index = top - 1
+    while limb_index >= 0:
+        limb_value = limbs[limb_index]
+        divisor = 100000000
+        while divisor > 0:
+            digits.append(limb_value // divisor)
+            limb_value %= divisor
+            divisor //= 10
+        limb_index -= 1
+    exponent = len(digits) - 1 - decimal_shift
+    # Round the exact digits to ``precision`` significant digits, half to
+    # even, exactly as CPython's correctly rounded float formatting does.
+    significant: list[int] = []
+    index = 0
+    while index < precision:
+        significant.append(digits[index] if index < len(digits) else 0)
+        index += 1
+    round_up = False
+    if len(digits) > precision:
+        first_dropped = digits[precision]
+        if first_dropped > 5:
+            round_up = True
+        elif first_dropped == 5:
+            later = precision + 1
+            nonzero_later = False
+            while later < len(digits):
+                if digits[later] != 0:
+                    nonzero_later = True
+                later += 1
+            if nonzero_later:
+                round_up = True
+            elif significant[precision - 1] % 2 == 1:
+                round_up = True
+    # The rounding carry runs as arithmetic on every digit it reaches; a
+    # carry out of the first digit (all nines) leaves zeros, so the first
+    # digit takes the carry and the exponent grows by it.
+    carry = 1 if round_up else 0
+    position = precision - 1
+    while position >= 0 and carry == 1:
+        total = significant[position] + carry
+        significant[position] = total % 10
+        carry = total // 10
+        position -= 1
+    significant[0] = significant[0] + carry
+    exponent += carry
+    # Trailing zeros of the significant digits are not printed under ``g``.
+    last = precision - 1
+    while last > 0 and significant[last] == 0:
+        last -= 1
+    if -4 <= exponent < precision:
+        if exponent >= 0:
+            position = 0
+            while position <= exponent:
+                result.append(decimal_digit_glyph_token(significant[position]))
+                position += 1
+            if last > exponent:
+                result.append(_GLYPH_DOT)
+                while position <= last:
+                    result.append(decimal_digit_glyph_token(significant[position]))
+                    position += 1
+        else:
+            result.append(_GLYPH_DIGITS[0])
+            result.append(_GLYPH_DOT)
+            zeros = -exponent - 1
+            while zeros > 0:
+                result.append(_GLYPH_DIGITS[0])
+                zeros -= 1
+            position = 0
+            while position <= last:
+                result.append(decimal_digit_glyph_token(significant[position]))
+                position += 1
+        return result
+    result.append(decimal_digit_glyph_token(significant[0]))
+    if last > 0:
+        result.append(_GLYPH_DOT)
+        position = 1
+        while position <= last:
+            result.append(decimal_digit_glyph_token(significant[position]))
+            position += 1
+    # Python's exponent suffix: ``e``, a sign, at least two digits.
+    result.append(_GLYPH_LOWER_E)
+    exponent_magnitude = exponent
+    if exponent < 0:
+        result.append(_GLYPH_MINUS)
+        exponent_magnitude = -exponent
+    else:
+        result.append(_GLYPH_PLUS)
+    if exponent_magnitude < 10:
+        result.append(_GLYPH_DIGITS[0])
+    divisor = 1
+    while exponent_magnitude // divisor >= 10:
+        divisor *= 10
+    while divisor > 0:
+        result.append(decimal_digit_glyph_token(exponent_magnitude // divisor))
+        exponent_magnitude %= divisor
+        divisor //= 10
+    return result
 
 
 def prefixed_lower_hex_integer_glyph_tokens(value: int) -> list[int]:

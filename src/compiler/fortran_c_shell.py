@@ -64850,6 +64850,7 @@ def _lower_ast_source_to_ssa_impl(
         glyph_format_module.decimal_integer_glyph_tokens,
         glyph_format_module.lower_hex_digit_glyph_token,
         glyph_format_module.prefixed_lower_hex_integer_glyph_tokens,
+        glyph_format_module.general_float_glyph_tokens,
     )
     existing_top_level_names = {
         statement.name

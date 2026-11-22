@@ -320,8 +320,15 @@ def memberships(graph, *, book=None):
                 if owner in decided:
                     _selected, rejected = decided[owner]
                     if str(arm) == rejected:
+                        try:  # name the node in the refusal: its type, label and source line
+                            data = target.nodes[node] if node in target else {}
+                            attributes = data.get('attributes') or {}
+                            named = (f" ({data.get('type')} {data.get('label') or attributes.get('name') or ''}"
+                                     f" line {attributes.get('lineno', data.get('lineno', '?'))})")
+                        except Exception:  # noqa: BLE001 - naming is best-effort, the refusal stands
+                            named = ""
                         raise ValueError(
-                            f'node {node} is resident in the rejected {arm} '
+                            f'node {node}{named} is resident in the rejected {arm} '
                             f'of structurally decided control {owner}'
                         )
                     continue
