@@ -6038,6 +6038,61 @@ def _build_shell_hierarchy_plan(
                     f"of different settled dtypes ({recorded!r} and {dtype!r})"
                 )
 
+    def note_call_result_records(callee_graph, plan_call) -> None:
+        """Carry each bound callee value's record view to its caller value.
+
+        A record value has no ``value_shapes`` dtype for
+        ``note_call_result_dtypes`` to read; its identity is the callee
+        value's ``source_value_record_view`` row.  Program:
+        ``dt_net_medium_edge`` with ``rollback`` a runtime field.
+        ``run_superstep``'s call of ``step_with_dt_control_used`` was
+        specialized (and its result record published) before that callee's
+        own ``coerce_metrics`` call posted the view on its returned
+        ``metrics`` (263), so the one-time callsite publication found no view
+        and ``run_superstep``'s ``metrics`` (258) never received one; the
+        field read ``metrics.control_values`` (261) then had no field
+        contract and region planning refused value 262.  Rule: the plan's
+        call edge, built after the callee is planned, joins the callee
+        value's record view to the caller value it binds, before the
+        caller's region values are typed.  A caller value that already owns
+        a view keeps it: this edge only supplies a missing one.
+        """
+
+        from .concordance_declarations import SOURCE_VALUE_RECORD_VIEW
+        from .identity_concordance import current_identity_book, shape_scope_of
+        from ..common.tensors.topological_reducer import node_identity_cell
+
+        if callee_graph is None or not hasattr(callee_graph, "G"):
+            return
+        book = current_identity_book()
+        for callee_id, caller_id in plan_call.result_bindings:
+            if int(callee_id) not in callee_graph.G or int(caller_id) not in graph.G:
+                continue
+            record = _source_value_record_view(callee_graph, int(callee_id))
+            if record is None:
+                continue
+            incumbent_view = _source_value_record_view(graph, int(caller_id))
+            if incumbent_view is not None:
+                _project_call_result_record_identity(
+                    graph, int(caller_id), incumbent_view,
+                )
+                continue
+            callee_value = int(
+                callee_graph.G.nodes[int(callee_id)].get("value_id", callee_id)
+            )
+            _post_source_value_record_view(
+                graph, int(caller_id), record,
+                sources=(
+                    book.latest_ref(
+                        SOURCE_VALUE_RECORD_VIEW,
+                        (shape_scope_of(callee_graph), callee_value),
+                    ),
+                    node_identity_cell(graph, int(plan_call.callsite_id)),
+                    node_identity_cell(graph, int(caller_id)),
+                ),
+            )
+            _project_call_result_record_identity(graph, int(caller_id), record)
+
     def planned_scalar_dtypes() -> dict[int, str]:
         """``_planned_scalar_dtypes`` of this plan's graph, computed once."""
 
@@ -6732,6 +6787,9 @@ def _build_shell_hierarchy_plan(
                 ),
             ))
             note_call_result_dtypes(items[-1])
+            note_call_result_records(
+                getattr(child, "process_graph", None), items[-1],
+            )
             continue
         region_index = region_by_node.get(int(node_id))
         if (
@@ -38278,6 +38336,43 @@ def _source_value_record_view_with_cell(
     )
 
 
+def _project_call_result_record_identity(
+    graph: Any, node_id: int, record: Mapping[str, Any],
+) -> None:
+    """Project a call result's joined record view onto its graph identity.
+
+    Constructors and formals carry both the book's record view and the
+    graph projection ``program_abi_record_identity``; the identity
+    publication (``publish_program_abi_graph_identities``) moves records
+    into and out of collections through that projection only.  Program:
+    ``dt_net_medium_edge`` with ``rollback`` a runtime field.
+    ``run_superstep``'s ``metrics`` (258) received its ``Metrics`` view
+    through the call edge but not the projection, so
+    ``unresolved.append(metrics)`` gave ``unresolved`` no row identity,
+    ``first = unresolved[0]`` no record identity, and region planning
+    refused ``first.control_values[0]`` (value 140).  Rule: the view a call
+    edge joins to its result is that value's record identity; project it
+    and republish this graph's identities from it.
+    """
+
+    identity = record.get("identity")
+    if not identity or int(node_id) not in graph.G:
+        return
+    attributes = graph.G.nodes[int(node_id)].setdefault("attributes", {})
+    incumbent = attributes.get("program_abi_record_identity")
+    if incumbent == str(identity):
+        return
+    if incumbent is not None:
+        raise ValueError(
+            "call result record identity disagreement: "
+            f"recorded={incumbent!r}, joined view={identity!r}"
+        )
+    attributes["program_abi_record_identity"] = str(identity)
+    from .identity_concordance import publish_program_abi_graph_identities
+
+    publish_program_abi_graph_identities(graph.G, force=True)
+
+
 def _post_source_value_record_view(
     graph: Any, node_id: int, record: Mapping[str, Any], *, sources: Iterable,
 ) -> Any:
@@ -39281,30 +39376,98 @@ def _callsite_specialized_shell_type(
         specialize_python_precision_widths(caller)
 
     def publish_call_result_record(specialized_graph: Any) -> None:
-        """Join one exact returned record view to this call result value."""
+        """Join exact returned record views to this call's result values.
+
+        A record that is the call's one result joins to the call value.  A
+        record that is a member of a returned tuple joins to the caller's
+        projection of that member (``r[k]``), through the same output paths
+        and CALL_RESULT_PROJECTION binding the planner's ``PlanCall`` uses.
+
+        Program: ``dt_net_medium_edge`` compiled with ``rollback`` a runtime
+        field.  ``advance_pieces`` returns ``True, Metrics(...)``;
+        ``step_with_dt_control_used`` reads ``coerce_metrics(advance(...)[1])``
+        and returns ``metrics, dt_next, dt``; ``run_superstep`` reads
+        ``metrics.control_values[0]``.  Wrong record: only a one-output callee
+        joined its returned record view, so the view stopped at the
+        ``Metrics(...)`` constructor (rows only at ``advance_pieces`` 377 and
+        ``run_superstep`` 81).  ``advance(...)[1]``, the ``coerce_metrics``
+        formal and result, and ``run_superstep``'s ``metrics`` (258) had no
+        view; the field read ``metrics.control_values`` (261) had no field
+        contract, the planner deferred it as computed from an unbound call,
+        and region planning refused value 262.  Rule: every returned member
+        that owns a record view transfers it across the exact projection
+        binding of its own call edge, as the one-result case does.
+        """
 
         outputs = tuple(
             specialized_graph.G.graph.get("function_outputs") or ()
         )
-        if len(outputs) != 1:
-            return
         identities = specialized_graph.G.graph.get("identity_table") or {}
-        for candidate in reversed(tuple(identities.get(str(outputs[0]), ()))):
-            if int(candidate) not in specialized_graph.G:
+        if len(outputs) == 1:
+            for candidate in reversed(tuple(identities.get(str(outputs[0]), ()))):
+                if int(candidate) not in specialized_graph.G:
+                    continue
+                record = _source_value_record_view(
+                    specialized_graph, int(candidate),
+                )
+                if record is None:
+                    continue
+                _post_source_value_record_view(
+                    caller, int(node_id), record,
+                    sources=_callsite_return_record_sources(
+                        caller, original, specialized_graph,
+                        int(node_id), int(candidate),
+                    ),
+                )
+                _project_call_result_record_identity(caller, int(node_id), record)
+                return
+        output_ids = tuple(
+            int(identities[str(name)][-1])
+            for name in outputs
+            if identities.get(str(name))
+        )
+        if not output_ids or caller.G.graph.get("lexical_read_scope") is None:
+            return
+        output_paths = _authored_output_paths(specialized_graph, output_ids)
+        if tuple(output_paths) == ((0,),):
+            return
+        from .concordance_declarations import CALL_RESULT_PROJECTION
+        from .identity_concordance import current_identity_book
+        from ..common.tensors.topological_reducer import node_identity_cell
+
+        bindings = _call_result_bindings(
+            caller, int(node_id), output_paths,
+            result_is_output=(
+                len(output_ids) == 1
+                and set(dict(
+                    specialized_graph.G.graph.get("return_container_kinds")
+                    or {}
+                ).values()) == {"value"}
+            ),
+        )
+        book = current_identity_book()
+        projection_scope = _call_projection_scope(caller)
+        for member_id, projection_id in bindings:
+            if int(projection_id) == int(node_id):
                 continue
-            record = _source_value_record_view(
-                specialized_graph, int(candidate),
-            )
+            record = _source_value_record_view(specialized_graph, int(member_id))
             if record is None:
                 continue
             _post_source_value_record_view(
-                caller, int(node_id), record,
-                sources=_callsite_return_record_sources(
-                    caller, original, specialized_graph,
-                    int(node_id), int(candidate),
+                caller, int(projection_id), record,
+                sources=(
+                    *_callsite_return_record_sources(
+                        caller, original, specialized_graph,
+                        int(node_id), int(member_id),
+                    ),
+                    book.latest_ref(
+                        CALL_RESULT_PROJECTION,
+                        (projection_scope, int(node_id), int(projection_id)),
+                    ),
+                    node_identity_cell(caller, int(projection_id)),
                 ),
             )
-            return
+            _project_call_result_record_identity(caller, int(projection_id), record)
 
     cached = _CALLSITE_SHELL_TYPE_CACHE.get(key)
     if cached is not None:

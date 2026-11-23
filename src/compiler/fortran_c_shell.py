@@ -8192,13 +8192,44 @@ def _graph_sequence_record_abi(graph_obj: Any) -> dict[object, Mapping[str, Any]
         if len(matches) != 1:
             continue
         identity, record = matches[0]
+        mutable = str(binding_name) not in set(map(
+            str, graph_obj.graph.get("function_parameters") or ()
+        ))
+        # Program: ``unresolved: list[Metrics] = []`` then
+        # ``unresolved.append(metrics)`` in ``run_superstep``
+        # (``dt_net_medium_edge``, ``rollback`` a runtime field).  Wrong
+        # record: once ``metrics`` carried its record identity, the append
+        # gave the list (value 84) a row identity, so the loop above
+        # resolved it by value id (table-row columns, shaped spans) while
+        # this loop resolved the same list again by its name (physical
+        # columns, all ``()``).  Both keys map to value 84 and the second
+        # commit refused "sequence row layout concordance disagreement".
+        # Rule: a sequence has one record.  A binding whose values the
+        # exact row identity already resolved is that record; its
+        # annotation only states the binding's own mutability (an
+        # authored local is writable), and a different schema is refused.
+        exact_values = tuple(dict.fromkeys(
+            int(value_id)
+            for value_id in identities.get(str(binding_name), ())
+            if int(value_id) in resolved
+        ))
+        if exact_values:
+            declared_identity = str(record.get("identity") or identity)
+            for value_id in exact_values:
+                incumbent = str(resolved[value_id].get("identity") or "")
+                if incumbent != declared_identity:
+                    raise ValueError(
+                        "sequence record disagreement for binding "
+                        f"{str(binding_name)!r} value {value_id}: row "
+                        f"identity={incumbent!r}, annotation={declared_identity!r}"
+                    )
+                resolved[value_id]["mutable"] = mutable
+            continue
         resolved[str(binding_name)] = {
             **copy.deepcopy(dict(record)),
             "identity": identity,
             "aggregate_kind": "tuple",
-            "mutable": str(binding_name) not in set(map(
-                str, graph_obj.graph.get("function_parameters") or ()
-            )),
+            "mutable": mutable,
             "source_derived": True,
         }
     return resolved

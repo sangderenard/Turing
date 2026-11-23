@@ -646,7 +646,25 @@ def publish_program_abi_graph_identities(
                         ] = row_identity
                         changed_nodes.add(node_id)
                         changed = True
-            elif operation in {"phi", "boolop"}:
+            elif operation in {"phi", "boolop"} or (
+                # Program: ``last_metrics`` in ``run_superstep``
+                # (``dt_net_medium_edge``, ``rollback`` a runtime field) is
+                # the initial ``Metrics(...)`` or the loop's ``metrics``,
+                # read after the ``while`` loop through its value port.
+                # Wrong record: only the collection port carried an
+                # identity, so ``last_metrics.control_present`` (value 288)
+                # had no field contract and region planning refused the
+                # store into it (value 289).  Rule: a value LoopResult is the
+                # loop's merge of its carried value; like a Phi, it carries
+                # the one identity every value edge agrees on.
+                operation == "loopresult"
+                and attributes.get("result_kind") != "collection"
+            ):
+                if operation == "loopresult":
+                    parents = tuple(
+                        (parent, role) for parent, role in parents
+                        if role == "value"
+                    )
                 for key in (
                     "program_abi_record_identity",
                     "program_abi_sequence_row_identity",
