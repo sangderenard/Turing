@@ -162,6 +162,7 @@ _BINARY = {
     "Mod": lambda a, b: np.mod(a, b),
     "FloorDiv": lambda a, b: np.floor(np.divide(a, b)),
     "Pow": lambda a, b: np.power(a, b),
+    "Copysign": lambda a, b: np.copysign(a, b),
 }
 
 _UNARY = {

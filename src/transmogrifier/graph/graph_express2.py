@@ -5344,6 +5344,20 @@ def _expand_unresolved_ast_parents(
                 "owner_source_identity": getattr(
                     call_owners.get(id(call)), "_python_source_identity", None
                 ),
+                # The owner definition's source-span row, the same row a
+                # lowered function records as ``authored_function_identity``.
+                # The full-native gate joins on it to tell a boundary in a
+                # linked function from one in a retained definition that no
+                # recipe called (the glyph formatters are installed for every
+                # program).
+                "owner_definition_row": (
+                    tuple(row[:2])
+                    if (row := getattr(
+                        call_owners.get(id(call)),
+                        "_turing_source_span_row", None,
+                    )) is not None
+                    else None
+                ),
                 "extraction_contract": extraction_receipt(call),
             }
         )

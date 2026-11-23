@@ -2075,7 +2075,62 @@ def register_sequence_lowering(
             }
         return value
 
-    for function in lowering.functions:
+    # Program: ``f'value={value}'`` -- ``append_decimal_integer_glyphs``'
+    # append helper calls its own ``__reserve`` helper; both come from this
+    # one lowering.  Wrong record: every helper formal was DERIVED from the
+    # frame's (``caller_scope``) row, while the formal/actual occurrence
+    # names the append helper as the reserve's caller, so the reserve's heap
+    # length cell refused ``missing_unique_span_abi`` (its occurrence actual
+    # was not among its row's causes).  Rule: a helper called by helpers of
+    # this lowering derives each storage formal from the actual those exact
+    # calls pass at its position, in that calling helper's scope; callers
+    # register first.  A helper no sibling calls is the frame's callee.
+    _helper_names = {str(function.name) for function in lowering.functions}
+    _sibling_calls: dict[str, list[tuple[str, Any]]] = {}
+    for _function in lowering.functions:
+        for _block in _function.blocks.values():
+            for _call in _block.instrs:
+                _callee = str((_call.attributes or {}).get("callee") or "")
+                if (
+                    str(_call.op) == "Call" and _callee in _helper_names
+                    and _callee != str(_function.name)
+                ):
+                    _sibling_calls.setdefault(_callee, []).append(
+                        (str(_function.name), _call)
+                    )
+    _ordered: list[Any] = []
+    _placed: set[str] = set()
+
+    def _place(function: Any, visiting: frozenset = frozenset()) -> None:
+        name = str(function.name)
+        if name in _placed or name in visiting:
+            return
+        for caller_name, _call in _sibling_calls.get(name, ()):
+            _place(next(
+                item for item in lowering.functions
+                if str(item.name) == caller_name
+            ), visiting | {name})
+        _placed.add(name)
+        _ordered.append(function)
+
+    for _function in lowering.functions:
+        _place(_function)
+
+    def _formal_caller_rows(function: Any, argument: Any) -> tuple:
+        calls = _sibling_calls.get(str(function.name))
+        if not calls:
+            return ((caller_scope, int(argument.id)),)
+        position = next(
+            index for index, value in enumerate(function.args)
+            if value is argument
+        )
+        return tuple(dict.fromkeys(
+            (caller_name, int(call.args[position].id))
+            for caller_name, call in calls
+            if len(call.args) == len(function.args)
+        ))
+
+    for function in _ordered:
         scope = str(function.name)
         mint_page = book.pages.get("concordance_mint")
         minted_with_edges = {
@@ -2149,24 +2204,35 @@ def register_sequence_lowering(
                 # fields.  Rule: the formal is the same storage, so its
                 # row is DERIVED from the caller's row and carries the
                 # fields that row records; none recorded posts none.
-                _caller_ref = book.latest_ref(
-                    SSA_VALUE, (caller_scope, int(argument.id)),
+                _caller_refs = tuple(
+                    book.latest_ref(SSA_VALUE, caller_row)
+                    for caller_row in _formal_caller_rows(function, argument)
                 )
-                _caller_fact = (
-                    None if _caller_ref is None else
-                    book.page(SSA_VALUE).cell(
-                        _caller_ref.row, _caller_ref.column,
+                _carried_views = {
+                    tuple(sorted({
+                        name: getattr(_caller_fact, name)
+                        for name in (
+                            "physical_dtype", "storage", "rank", "arena",
+                            "device",
+                        )
+                        if isinstance(_caller_fact, SSAValueFact)
+                        and getattr(_caller_fact, name) not in (None, False)
+                    }.items()))
+                    for _caller_fact in (
+                        None if _caller_ref is None else
+                        book.page(SSA_VALUE).cell(
+                            _caller_ref.row, _caller_ref.column,
+                        )
+                        for _caller_ref in _caller_refs
                     )
-                )
-                _carried = {
-                    name: getattr(_caller_fact, name)
-                    for name in (
-                        "physical_dtype", "storage", "rank", "arena",
-                        "device",
-                    )
-                    if isinstance(_caller_fact, SSAValueFact)
-                    and getattr(_caller_fact, name) not in (None, False)
                 }
+                # Every calling row must state one physical view; callers
+                # that disagree carry none, exactly like an unrecorded row.
+                _carried = (
+                    dict(next(iter(_carried_views)))
+                    if len(_carried_views) == 1 and None not in _caller_refs
+                    else {}
+                )
                 # Program: ``[5] * (n % 4 + 1)`` (scratch c_k1).  Wrong
                 # record: a sequence helper's heap column formal is the
                 # arena's ``ptr`` CELL by construction (``_storage_values``),
@@ -2195,7 +2261,7 @@ def register_sequence_lowering(
                     stage=stage,
                     provenance=Derived(tuple(
                         (owner,) if not _carried
-                        else (owner, _caller_ref)
+                        else (owner, *_caller_refs)
                     )),
                     mode=Mode.REVISE,
                 )
@@ -13987,85 +14053,100 @@ class _ControlSSABuilder(TiledObject):
         # promoting that view redirected keyed tensor payloads to its scalar
         # key storage. Require either an explicit row-layout contract or the
         # posted physical span of the exact authored parameter.
-        if parameter_owner is not None and (
+        _parameter_rooted = parameter_owner is not None and (
             (column_dtypes and all(
                 dtype not in {None, "", "unknown"} for dtype in column_dtypes
             )) or _proved_span_owner
-        ):
-            members = (
-                *self.sequence_storage_values[value_id],
-                *((status_address,) if status_address is not None else ()),
-                *child_pool_values,
+        )
+        # Program: ``def render(value: int): return f'value={value}'``.
+        # Wrong record: ``decimal_integer_glyph_tokens``' local DYNAMIC
+        # ``result`` list minted its length, capacity, status and heap-owner
+        # cells through ``storage_cell`` with no storage or rank, and only a
+        # parameter-rooted descriptor was ever revised below.  Every proof
+        # chain from a helper formal (``append_decimal_integer_glyphs``'
+        # ``destination`` heap owner) ended on those empty rows, so
+        # ``require_physical_layout`` answered ``missing_unique_span_abi``
+        # and the call adapter refused ``physical-call-formal-unproven``.
+        # Rule: the member storage rule is the descriptor schema's, known at
+        # birth for EVERY sequence; it is posted on each member's row here.
+        # Only the borrowed-parameter ownership view (``program_abi_*``
+        # accounting) stays gated on a parameter-rooted descriptor.
+        members = (
+            *self.sequence_storage_values[value_id],
+            *((status_address,) if status_address is not None else ()),
+            *child_pool_values,
+        )
+        arena_ids = {*descriptor.column_value_ids,
+                     *((descriptor.live_flags_value_id,) if descriptor.live_flags_value_id is not None else ())}
+        # A fixed caller-owned mapping's selected child row borrows the
+        # same parameter's pool. Omitting these exact descriptor members
+        # classified its row arena as private and refused valid capacity.
+        if child_table_pool is not None:
+            arena_ids.update(child_table_pool.column_value_ids)
+            arena_ids.add(child_table_pool.length_value_id)
+            if child_table_pool.status_value_id is not None:
+                arena_ids.add(child_table_pool.status_value_id)
+        # Program: gen_sort.py (``xs: list[int]`` parameter).  Wrong record:
+        # the descriptor members (data arena, length address, capacity,
+        # status address, live flags) were given ProgramABI storage/rank
+        # in accounting only, their rows carrying none.  Rule: post
+        # first, accounting is a view.  A member is a span when the
+        # descriptor schema names it a column/live-flag arena or its
+        # shape is non-empty, else a scalar; the row is revised DERIVED
+        # from the sequence contract cell, the owner's
+        # ``parameter_abi_kind`` cell and the member's own row, and the
+        # accounting is set FROM the posted fact.
+        for member in members:
+            span = int(member.id) in arena_ids or bool(member.shape)
+            _storage = "span" if span else "scalar"
+            # Program: ``for k in d`` over ``d: dict[int, int]`` and
+            # ``for a, b in ps`` over ``ps: list[tuple[int, int]]``.
+            # Wrong record: a member the ProgramABI binding already
+            # posted ``sequence`` (the sequence's own value) or
+            # ``reference`` (a tuple element's cell) was restated
+            # ``span``, and the physical view refused the two.  Rule: a
+            # member whose row already carries one of those kinds keeps
+            # it, with its rank.
+            _rank = 1 if span else 0
+            _prior_cell = self._book().latest_ref(
+                SSA_VALUE, (self._scope(), int(member.id)),
             )
-            arena_ids = {*descriptor.column_value_ids,
-                         *((descriptor.live_flags_value_id,) if descriptor.live_flags_value_id is not None else ())}
-            # A fixed caller-owned mapping's selected child row borrows the
-            # same parameter's pool. Omitting these exact descriptor members
-            # classified its row arena as private and refused valid capacity.
-            if child_table_pool is not None:
-                arena_ids.update(child_table_pool.column_value_ids)
-                arena_ids.add(child_table_pool.length_value_id)
-                if child_table_pool.status_value_id is not None:
-                    arena_ids.add(child_table_pool.status_value_id)
-            # Program: gen_sort.py (``xs: list[int]`` parameter).  Wrong record:
-            # the descriptor members (data arena, length address, capacity,
-            # status address, live flags) were given ProgramABI storage/rank
-            # in accounting only, their rows carrying none.  Rule: post
-            # first, accounting is a view.  A member is a span when the
-            # descriptor schema names it a column/live-flag arena or its
-            # shape is non-empty, else a scalar; the row is revised DERIVED
-            # from the sequence contract cell, the owner's
-            # ``parameter_abi_kind`` cell and the member's own row, and the
-            # accounting is set FROM the posted fact.
-            for member in members:
-                span = int(member.id) in arena_ids or bool(member.shape)
-                _storage = "span" if span else "scalar"
-                # Program: ``for k in d`` over ``d: dict[int, int]`` and
-                # ``for a, b in ps`` over ``ps: list[tuple[int, int]]``.
-                # Wrong record: a member the ProgramABI binding already
-                # posted ``sequence`` (the sequence's own value) or
-                # ``reference`` (a tuple element's cell) was restated
-                # ``span``, and the physical view refused the two.  Rule: a
-                # member whose row already carries one of those kinds keeps
-                # it, with its rank.
-                _rank = 1 if span else 0
-                _prior_cell = self._book().latest_ref(
-                    SSA_VALUE, (self._scope(), int(member.id)),
+            _prior = (
+                None if _prior_cell is None else
+                self._book().page(SSA_VALUE).cell(
+                    _prior_cell.row, _prior_cell.column,
                 )
-                _prior = (
-                    None if _prior_cell is None else
-                    self._book().page(SSA_VALUE).cell(
-                        _prior_cell.row, _prior_cell.column,
-                    )
-                )
-                _prior_storage = getattr(_prior, "storage", None)
-                if (
-                    _prior_storage == "reference"
-                    or (_prior_storage == "sequence"
-                        and int(member.id) == int(value_id))
-                ):
-                    _storage = _prior_storage
-                    if getattr(_prior, "rank", None) is not None:
-                        _rank = int(_prior.rank)
-                _member_cell = self._revise_value(
-                    member,
-                    self._sequence_contract_cell(value_id), _owner_kind,
-                    _data_cell,
-                    stage=self._stage(),
-                    physical={
-                        "storage": _storage,
-                        "rank": _rank,
-                    },
-                )
-                _member_fact = self._book().page(SSA_VALUE).cell(
-                    _member_cell.row, _member_cell.column,
-                )
-                member.accounting = {
-                    **dict(member.accounting or {}),
-                    "program_abi_parameter": str(parameter_owner),
-                    "program_abi_storage": _member_fact.storage,
-                    "program_abi_rank": _member_fact.rank,
-                }
+            )
+            _prior_storage = getattr(_prior, "storage", None)
+            if (
+                _prior_storage == "reference"
+                or (_prior_storage == "sequence"
+                    and int(member.id) == int(value_id))
+            ):
+                _storage = _prior_storage
+                if getattr(_prior, "rank", None) is not None:
+                    _rank = int(_prior.rank)
+            _member_cell = self._revise_value(
+                member,
+                self._sequence_contract_cell(value_id), _owner_kind,
+                _data_cell,
+                stage=self._stage(),
+                physical={
+                    "storage": _storage,
+                    "rank": _rank,
+                },
+            )
+            _member_fact = self._book().page(SSA_VALUE).cell(
+                _member_cell.row, _member_cell.column,
+            )
+            if not _parameter_rooted:
+                continue
+            member.accounting = {
+                **dict(member.accounting or {}),
+                "program_abi_parameter": str(parameter_owner),
+                "program_abi_storage": _member_fact.storage,
+                "program_abi_rank": _member_fact.rank,
+            }
         from .source_sequence_lifetime import publish_sequence_lifetime
         publish_sequence_lifetime(
             self, descriptor, parameter_kind=_owner_kind,

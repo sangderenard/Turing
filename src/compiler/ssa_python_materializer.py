@@ -108,6 +108,7 @@ _BINARY_SPELLING: dict[str, str] = {
     "Mod": "({0} % {1})",
     "FloorDiv": "({0} // {1})",
     "Pow": "({0} ** {1})",
+    "Copysign": "math.copysign({0}, {1})",
 }
 
 # ``max``/``min`` are Python builtins that compare their two operands with
@@ -148,7 +149,9 @@ _UNARY_SPELLING: dict[str, str] = {
 # Spellings that reach for ``math``; the module import is emitted only when one
 # of these is actually used, so a body of plain arithmetic stays dependency-free.
 _NEEDS_MATH = frozenset(
-    name for name, form in _UNARY_SPELLING.items() if form.startswith("math.")
+    name
+    for table in (_BINARY_SPELLING, _UNARY_SPELLING)
+    for name, form in table.items() if form.startswith("math.")
 )
 
 
@@ -608,6 +611,20 @@ class _BodyMaterializer:
                 self.assign(result, f"{receiver}.{tensor_name}({argument})")
                 self._mark_constant(result, constant=False)
                 return
+            if (
+                self.tensor_vocabulary
+                and operation in _NEEDS_MATH
+                and TENSOR_CALL_FORMS.get(operation.lower()) is False
+                and not self._is_constant(left_value)
+            ):
+                # ``math.copysign`` fails on a tensor, as the unary ``math.*``
+                # forms below do: the receiver keeps its operand order, since
+                # copysign is not commutative.
+                self.assign(result, f"{left}.{operation.lower()}({right})")
+                self._mark_constant(result, constant=False)
+                return
+            if operation in _NEEDS_MATH:
+                self.uses_math = True
             self.assign(result, _BINARY_SPELLING[operation].format(left, right))
             self._mark_constant(result, constant=both_constant)
             return

@@ -163,9 +163,16 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
     arm, but the descriptor mint and span revision each name the same exact
     sequence contract. The C array decision must read that path, rather than
     resident extent accounting.
+
+    Program: ``f'value={value}'`` -- ``append_decimal_integer_glyphs``'
+    ``destination`` heap-owner cell (``ptr``, shape ``(1,)``), revised from
+    the same descriptor mint and sequence contract as the length cell.
+    Wrong record: the proof admitted only ``int64`` cells, so the heap owner
+    answered ``missing_unique_span_abi``.  Rule: the cell's physical dtype is
+    the one its own descriptor mint declared, whatever that dtype is.
     """
 
-    if (fact.physical_dtype != "int64" or fact.storage != "span"
+    if (fact.physical_dtype in {None, "", "unknown"} or fact.storage != "span"
             or fact.rank != 1 or tuple(fact.shape) != (1,)):
         return ()
     revision_sources = _source_cells(book, subject)
@@ -178,7 +185,8 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
     minted = book.page(SSA_VALUE).cell(previous[0].row, previous[0].column)
     mint = book.mint_of(previous[0])
     if (not isinstance(minted, SSAValueFact)
-            or minted.physical_dtype != "int64" or tuple(minted.shape) != (1,)
+            or minted.physical_dtype != fact.physical_dtype
+            or tuple(minted.shape) != (1,)
             or mint is None or mint[0] != DESCRIPTOR_CELL
             or len(mint[1]) != 1 or mint[1][0].page != CELL_SET):
         return ()

@@ -8050,7 +8050,7 @@ def _build_shell_hierarchy_plan(
                     "neg", "abs", "sqrt", "exp", "log", "round", "trunc",
                     "floor", "ceil", "isfinite", "isnan", "isinf",
                     "logical_not", "invert", "tanh", "sin", "cos", "tan", "asin",
-                    "acos", "atan", "atan2", "sinh", "cosh", "asinh", "acosh",
+                    "acos", "atan", "atan2", "copysign", "sinh", "cosh", "asinh", "acosh",
                     # ("div" is the AST spelling of the same operator;
                     # without it a quotient whose operands are tensor-method
                     # results -- ``rho.atan2(c) / (rho + 1e-12)`` -- carried

@@ -544,6 +544,10 @@ def _floored_integer_helper(op: str, operands) -> str:
 #: identically zero -- a plausible number, silently wrong, which is worse
 #: than refusing to emit.
 _TERNARY = {"fma": "fma"}
+#: Two-operand <math.h> functions an SSA opcode names exactly, keyed
+#: casefolded.  ``math.copysign`` is C99 ``copysign``: the IEEE sign-bit
+#: operation, so a -0.0 second operand gives the negative result, as Python.
+_BINARY_MATH = {"copysign": "copysign"}
 _UNARY = {
     "Abs": "fabs", "Sqrt": "sqrt", "Neg": None,
     "Tanh": "tanh",
@@ -773,6 +777,8 @@ def emit_ssa_function_to_c(
             )
         elif op in _BINARY and len(args) == 2:
             rendered = f"({args[0]} {_BINARY[op]} {args[1]})"
+        elif op.casefold() in _BINARY_MATH and len(args) == 2:
+            rendered = f"{_BINARY_MATH[op.casefold()]}({args[0]}, {args[1]})"
         elif op in _FLOORED and len(args) == 2:
             # This lane is all-double, so only the floating spelling can
             # apply; the floored correction is the same one either way.
@@ -1053,6 +1059,7 @@ def supported_scalar_operations() -> frozenset[str]:
         | set(_UNARY)
         | set(_C_COMPARISONS)
         | set(_TERNARY)
+        | {"Copysign"}
         | {
             "Cast", "CastLike", "cast_like", "Select", "Not", "LNot",
             "SExt", "ZExt", "Trunc", "UiToFp", "SiToFp", "FpToSi",
@@ -4637,6 +4644,12 @@ def emit_ssa_module_to_c(
                 )
             elif op == "Pow" and len(elements) == 2 and not integral:
                 expression = f"pow({elements[0]}, {elements[1]})"
+            elif (op.casefold() in _BINARY_MATH and len(elements) == 2
+                  and not integral):
+                expression = (
+                    f"{_BINARY_MATH[op.casefold()]}"
+                    f"({elements[0]}, {elements[1]})"
+                )
             elif op == "Neg" and len(elements) == 1 and integral:
                 # Negation through the unsigned type, as Add/Sub/Mul above:
                 # INT64_MIN wraps to itself instead of being undefined.
@@ -8442,6 +8455,12 @@ def emit_ssa_module_to_c(
                     declared = (
                         f"const double t{result_id} = "
                         f"fma({args[0]}, {args[1]}, {args[2]});"
+                    )
+                elif op.casefold() in _BINARY_MATH and len(args) == 2:
+                    declared_storage_type = "double"
+                    declared = (
+                        f"const double t{result_id} = "
+                        f"{_BINARY_MATH[op.casefold()]}({args[0]}, {args[1]});"
                     )
                 elif op in _BINARY and len(args) == 2:
                     integral = all(map(is_integer, instruction.args))

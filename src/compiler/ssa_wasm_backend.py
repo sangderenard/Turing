@@ -904,6 +904,11 @@ _WASM_UNARY_INTRINSICS = {
     # exactly (tensor ``round`` lowers to llvm.rint since 2026-11-05).
     "llvm.rint.f64": 0x9E, "llvm.roundeven.f64": 0x9E,
 }
+#: Binary math with an exact Wasm instruction: ``math.copysign`` is
+#: ``f64.copysign``, both as the SSA op and as the LLVM intrinsic the linked
+#: repository kernels call (``binary_value``'s copysign arm).
+_WASM_BINARY_OPS = {"Copysign": 0xA6, "copysign": 0xA6}
+_WASM_BINARY_INTRINSICS = {"llvm.copysign.f64": 0xA6}
 #: libm functions WebAssembly has no instruction for.  They are imported
 #: from the host under module ``math`` with this arity, the same way the
 #: LLVM lane declares them and links libm: the host supplies ``Math.pow``
@@ -1345,6 +1350,17 @@ def emit_ssa_module_to_wasm_core(
                 ))
                 return True
             if push_as(env, args[0], "f64", "Call"):
+                builder.raw(opcode)
+                builder.local_set(slot_for(env, result, "f64"))
+            return True
+        opcode = _WASM_BINARY_INTRINSICS.get(symbol)
+        if opcode is not None:
+            if len(args) != 2 or result is None or value_kind(result) != "f64":
+                shortfalls.append(WasmEmissionShortfall(
+                    "Call", f"{symbol} lacks its f64 x2 -> f64 signature",
+                ))
+                return True
+            if all(push_as(env, argument, "f64", "Call") for argument in args):
                 builder.raw(opcode)
                 builder.local_set(slot_for(env, result, "f64"))
             return True
@@ -2005,6 +2021,15 @@ def emit_ssa_module_to_wasm_core(
             elif target_kind == "i32":
                 builder.raw(0xAA)                 # i32.trunc_f64_s
             builder.local_set(slot_for(env, instruction.res, target_kind))
+            return
+        if operation in _WASM_BINARY_OPS and len(instruction.args) == 2 and instruction.res is not None:
+            if (value_kind(instruction.res) or "f64") != "f64":
+                shortfalls.append(WasmEmissionShortfall(
+                    operation, f"{env.function.name}: {operation} lacks its f64 x2 -> f64 instruction"))
+                return
+            if all(push_as(env, argument, "f64", operation) for argument in instruction.args):
+                builder.raw(_WASM_BINARY_OPS[operation])
+                builder.local_set(slot_for(env, instruction.res, "f64"))
             return
         if operation in _SSA_MATH_IMPORT_OPS and len(instruction.args) == 2 and instruction.res is not None:
             symbol = _SSA_MATH_IMPORT_OPS[operation]

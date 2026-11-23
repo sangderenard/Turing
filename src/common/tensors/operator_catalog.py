@@ -134,6 +134,7 @@ COMPOSITE_MATH_OPERATORS = frozenset(
         "shr",
         "atan2",
         "cbrt",
+        "copysign",
         "clamp",
         "clamp_max",
         "clamp_min",

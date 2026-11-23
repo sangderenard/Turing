@@ -78,8 +78,8 @@ def _local_birth(book, source):
     return matches[0] if len(matches) == 1 else ()
 
 
-def _mint_links(book, member, contract, data):
-    """Follow only revisions of this member to its exact descriptor mint."""
+def _row_mint(book, member):
+    """The one mint reached through revisions of ``member``'s own row."""
     pending, seen, births = [member], set(), []
     while pending:
         current = pending.pop()
@@ -92,9 +92,15 @@ def _mint_links(book, member, contract, data):
         else:
             pending.extend(parent for parent, _ in book.edges_into(current)
                            if parent.page == member.page and parent.row == member.row)
-    if len(births) != 1 or births[0][0] != DESCRIPTOR_CELL:
+    return births[0] if len(births) == 1 else None
+
+
+def _mint_links(book, member, contract, data):
+    """Follow only revisions of this member to its exact descriptor mint."""
+    birth = _row_mint(book, member)
+    if birth is None or birth[0] != DESCRIPTOR_CELL:
         return False
-    operands = births[0][1]
+    operands = birth[1]
     if len(operands) != 1 or operands[0].page != CELL_SET:
         return False
     bundle = operands[0]
@@ -142,7 +148,13 @@ def _validate(book, cell, active=None):
         if fact.owner_cell is None or fact.parent_cell is not None:
             raise ValueError('local birth lacks unique owner')
         owner = _fact(book, fact.owner_cell)
-        mint = book.mint_of(fact.owner_cell)
+        # Program: ``f'value={value}'`` -- ``decimal_integer_glyph_tokens``'
+        # local ``result``.  Wrong record: the owner cell's storage/rank
+        # revision (posted from the sequence contract at descriptor birth)
+        # was read as the owner itself, whose mint is on its predecessor, so
+        # a LOCAL_NEW owner refused.  Rule: like ``_mint_links`` above, the
+        # owner's birth is found through revisions of its own row only.
+        mint = _row_mint(book, fact.owner_cell)
         if owner.dtype != 'ptr' or tuple(owner.shape or ()) != (1,) or not mint or mint[0] != DESCRIPTOR_CELL:
             raise ValueError('local owner lacks descriptor birth')
         if not fact.birth_cells or fact.birth_cells != _local_birth(book, fact.source_cell):

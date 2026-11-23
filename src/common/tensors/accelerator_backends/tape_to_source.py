@@ -104,7 +104,7 @@ _AXIS_FUNCTIONS = {"sum", "prod", "mean", "max", "min", "cumsum", "cumprod", "al
 
 # PyTorch's two-tensor elementwise functions reject a Python scalar where the
 # NumPy equivalents accept one.
-_TENSOR_ONLY = {"maximum", "minimum", "where", "atan2"}
+_TENSOR_ONLY = {"maximum", "minimum", "where", "atan2", "copysign"}
 
 
 def _is_scalar_literal(expression: str) -> bool:
@@ -279,6 +279,9 @@ class _Printer:
 
         if raw == "atan2":
             return dialect.call("arctan2" if dialect is NUMPY else "atan2", *self._tensorize("atan2", args))
+
+        if raw == "copysign":
+            return dialect.call("copysign", *self._tensorize("copysign", args))
 
         if raw in {"reshape", "view"}:
             shape = tuple(params.get("new_shape") or params.get("shape") or ())

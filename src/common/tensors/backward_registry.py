@@ -1041,6 +1041,26 @@ BACKWARD_RULES: Dict[str, Dict[str, Any]] = {
         "notes": "Standard atan2 derivative; needed for phase (angle-of-complex) work.",
         "tags": ["elementwise", "binary", "smooth", "trig"],
     },
+    "copysign": {
+        "arity": "binary",
+        "signature": "z = copysign(x, y)  (|x| with the sign bit of y)",
+        "latex": r"z = |x|\,s(y),\quad \frac{\partial z}{\partial x} = \mathrm{sign}(x)\,s(y),\ \frac{\partial z}{\partial y} = 0 \text{ a.e.}",
+        "backward": {
+            "x": "gx = unbroadcast(g * where(x>0, 1, where(x<0, -1, 0)) * copysign(ones_like(y), y), x.shape)",
+            "y": "gy = zeros_like(y)",
+        },
+        "python": {
+            "parameters": ["g", "x", "y"],
+            "body": (
+                "sx = AbstractTensor.where(x>0, 1, AbstractTensor.where(x<0, -1, 0)); "
+                "sy = AbstractTensor.copysign(AbstractTensor.ones_like(y), y); "
+                "return unbroadcast(g * sx * sy, x.shape), AbstractTensor.zeros_like(y)"
+            ),
+        },
+        "domain": "x, y: any real; s(y) is +1 or -1 by y's sign bit, so -0.0 counts as negative",
+        "notes": "Subgradient at x=0 set to 0, as for abs. The sign of y is piecewise constant.",
+        "tags": ["elementwise", "binary", "nonsmooth"],
+    },
     "round": {
         "arity": "unary",
         "signature": "y = round(x)",

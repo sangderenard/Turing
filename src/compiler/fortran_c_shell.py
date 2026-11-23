@@ -67448,9 +67448,38 @@ def _lower_ast_source_to_ssa_impl(
             for item in graph.G.graph.get("shell_file_contexts", ())
         ]
         used_shell_contexts: set[int] = set()
+        # Program: ``root(xs: list[float])`` returning ``helper(xs)``, with
+        # ``general_float_glyph_tokens`` installed as authored source for
+        # every program and calling ``math.copysign``.  Wrong record: the
+        # gate read every boundary occurrence in the ingested source, so the
+        # formatter's copysign -- in a definition no recipe called, absent
+        # from the module -- was refused as unmaterialized.  Rule: a boundary
+        # is an execution obligation of a linked function.  Join its owner's
+        # source-span row to the functions' ``authored_function_identity``;
+        # a boundary with no recorded owner row stays an obligation.
+        linked_owner_rows = {
+            tuple(identity_row)
+            for function in module.functions.values()
+            for identity_row in (
+                function.metadata.get("authored_function_identity"),
+            )
+            if identity_row
+        }
         for boundary in extraction_boundaries:
             contract = dict(boundary.get("extraction_contract") or {})
             identity = str(contract.get("identity") or "")
+            # First, before any count is consumed: an unlinked owner's
+            # occurrence must not take a linked occurrence's materialization.
+            owner_row = boundary.get("owner_definition_row")
+            if owner_row is not None and tuple(owner_row) not in linked_owner_rows:
+                boundary_transformations.append({
+                    "source_identity": identity,
+                    "source_rule": contract.get("rule_id"),
+                    "transformation": "owner-definition-not-linked",
+                    "owner_name": boundary.get("owner_name"),
+                    "owner_definition_row": tuple(owner_row),
+                })
+                continue
             if identity and remaining.get(identity, 0) > 0:
                 remaining[identity] -= 1
                 continue

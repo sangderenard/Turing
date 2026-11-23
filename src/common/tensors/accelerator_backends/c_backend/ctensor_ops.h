@@ -64,6 +64,7 @@ typedef enum CTensorOp {
        raw opcode. New entries go here and are named explicitly below. */
     CT_OP_SIGMOID,
     CT_OP_ATAN2,
+    CT_OP_COPYSIGN,
     CT_OP_COUNT
 } CTensorOp;
 

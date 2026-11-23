@@ -256,6 +256,8 @@ _BINARY_INSTRUCTION = {
     "truediv": "div",
     "minimum": "min",
     "maximum": "max",
+    # ``math.copysign``: the exact f64/f32 instruction.
+    "copysign": "copysign",
 }
 
 _UNARY_INSTRUCTION = {

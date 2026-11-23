@@ -3948,6 +3948,7 @@ from .abstraction_methods.elementwise import (
     emax as elementwise_emax,
     emin as elementwise_emin,
     atan2 as elementwise_atan2,
+    copysign as elementwise_copysign,
     round as elementwise_round,
     floor as elementwise_floor,
     _as_scalar, _scalar_kernel,
@@ -3984,6 +3985,7 @@ AbstractTensor.minimum   = elementwise_minimum
 AbstractTensor.emax      = elementwise_emax
 AbstractTensor.emin      = elementwise_emin
 AbstractTensor.atan2     = elementwise_atan2
+AbstractTensor.copysign  = elementwise_copysign
 AbstractTensor.round     = elementwise_round
 AbstractTensor.floor     = elementwise_floor
 

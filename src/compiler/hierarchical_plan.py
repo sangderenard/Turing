@@ -109,6 +109,8 @@ TENSOR_OPERATION_SCALAR_SPELLING: dict[str, str] = {
     "bitand": "BitAnd", "bitor": "BitOr", "bitxor": "BitXor",
     "shl": "Shl", "shr": "Shr", "invert": "Invert",
     "sqrt": "Sqrt", "exp": "Exp", "log": "Log",
+    # ``math.copysign``: exact, one scalar opcode in every backend table.
+    "copysign": "Copysign",
     "isfinite": "IsFinite", "isnan": "IsNaN", "isinf": "IsInf",
 }
 
