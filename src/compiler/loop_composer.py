@@ -3049,6 +3049,46 @@ def evaporate_unrolled_loops(
                         if int(node_id) not in live:
                             live.add(int(node_id))
                             pending.append(int(node_id))
+        # Program: ``dt_net_medium_edge`` with ``rollback`` a runtime field,
+        # ``print(f"{len(unresolved)} of {iters} substep(s) ...")`` in
+        # ``run_superstep``.  Wrong record: the f-string's formatter calls
+        # (342, 369) have no graph consumer -- only the glyph recipe row names
+        # them as its components' producers -- so this ancestry pruning
+        # deleted them from every specialized copy while the live JoinedStr
+        # (341) kept its recipe; SSA lowering then extended 341 from a
+        # sequence nothing produced ("no dtype layout declared for
+        # 'unknown'").  Rule: as with aggregate layouts above, the producers
+        # a live glyph recipe names are live with it.
+        from .concordance_declarations import SOURCE_GLYPH_SEQUENCE, SourceGlyphSequence
+        from .identity_concordance import current_identity_book
+        from .resident_sequence_materialization import (
+            _glyph_component_resident_sequence_ids,
+        )
+
+        glyph_page = current_identity_book().page(SOURCE_GLYPH_SEQUENCE)
+        pending = list(live)
+        while pending:
+            owner_id = pending.pop()
+            if owner_id not in graph.G:
+                continue
+            recipe_row = (graph.G.nodes[owner_id].get("attributes") or {}).get(
+                "source_glyph_sequence_row"
+            )
+            if recipe_row is None:
+                continue
+            recipe = glyph_page.latest(tuple(recipe_row))
+            if not isinstance(recipe, SourceGlyphSequence):
+                continue
+            for component in recipe.components:
+                for producer_id in _glyph_component_resident_sequence_ids(component):
+                    if int(producer_id) in live or int(producer_id) not in graph.G:
+                        continue
+                    for node_id in (
+                        int(producer_id), *nx.ancestors(graph.G, int(producer_id)),
+                    ):
+                        if int(node_id) not in live:
+                            live.add(int(node_id))
+                            pending.append(int(node_id))
         graph.G.remove_nodes_from(
             tuple(node_id for node_id in graph.G if node_id not in live)
         )
