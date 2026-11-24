@@ -7776,6 +7776,20 @@ def lower_tensor_calls_to_repository_ssa(
                             for arm in abi.physical_alternatives
                         ) for abi in declared_abis
                     )
+                    # Program: ``dt_net_medium_edge`` with ``rollback`` a
+                    # runtime field, ``float(total.item())`` in
+                    # ``run_superstep`` (planned region 7).  Wrong record:
+                    # the formal 97 is a computed scalar (``.item()``) whose
+                    # exact SSA_VALUE is scalar/rank0 but which has no
+                    # VALUE_TYPE_ABI ancestor, so ``declared_abis`` was empty,
+                    # the formal stayed unresolved, ``float()`` took the span
+                    # cast path, minted dynamic extents for a scalar, and the
+                    # cast's span proof refused.  Rule: a rank-zero scalar
+                    # slot has no extent to prove; its own posted SSA_VALUE
+                    # is the full static geometry (as ``sum().item()``'s
+                    # result physical cell decides its descriptor below).
+                    if not full_shape_proved and not declared_abis and scalar_slot:
+                        full_shape_proved = True
                 if not full_shape_proved:
                     shape_book = identity_book(module)
                     full_shape_proved = any(
