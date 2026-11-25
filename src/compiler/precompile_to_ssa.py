@@ -7267,6 +7267,12 @@ class _ControlSSABuilder(TiledObject):
                     "program_abi_parameter": parameter_name,
                 } if parameter_name is not None else {}),
                 **self._posted_physical_accounting(source),
+                # Each row of the tag column is one scalar int64 tag; declared
+                # at birth like the handle and payload columns below, so the
+                # caller and helper occurrences carry one row shape (the
+                # ``attempt_log`` store helper of ``step_with_dt_control_used``
+                # otherwise re-posted its shape edge with none and was refused).
+                "sequence_row_shape": (),
             })
             self.arguments.append(source)
             self.variant_type_tag_columns[key] = source
@@ -7338,6 +7344,18 @@ class _ControlSSABuilder(TiledObject):
                             "value_union", int(column_projection), identity,
                         ),
                         **self._posted_physical_accounting(payload),
+                        # Program: the ``attempt_log`` store helper of
+                        # ``step_with_dt_control_used`` (``dt_net_medium_edge``,
+                        # ``rollback`` a runtime field).  Wrong record: a
+                        # handle column's caller occurrence carried no row
+                        # shape while its helper occurrence recorded ``()``,
+                        # so metadata transport re-posted the column's shape
+                        # edge with ``sequence_row_shape`` None and the book
+                        # refused a REVISE with no changed cause.  Rule: each
+                        # row of a handle column is one scalar int64 handle,
+                        # declared at its birth as the value-payload column
+                        # below declares its arm's shape.
+                        "sequence_row_shape": (),
                     })
                     self.arguments.append(payload)
                     self.variant_type_payload_columns[
