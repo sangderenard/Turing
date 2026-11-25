@@ -36367,16 +36367,53 @@ def _fold_callsite_structural_values(
             # rejected compartment.  This is source control, not a heuristic
             # over node numbering, and it survives clean-graph AST copies via
             # source signatures.
-            function_body = tuple(
-                graph.G.graph.get("function_body") or ()
+            # Program: ``for attempt in ...: advance(); if not rollback:
+            # return ...; state.restore(saved)`` (dt_controller
+            # ``step_with_dt_control_used`` with ``rollback`` a contract
+            # constant False; ``saved`` is then the IfExp's ``None`` arm).
+            # Wrong record: only a top-level ``if`` of the function body
+            # rejected its lexical tail, so inside the retry loop the
+            # unreachable ``state.restore(saved)`` stayed, the call's copy of
+            # ``restore`` received ``snapshot=None``, and region planning
+            # refused ``d, n, ... = snapshot`` ("region value 3 (Indexed in
+            # function 'restore') has no settled dtype").  Rule: the tail is
+            # the rest of the statement list that CONTAINS the ``if`` -- a
+            # function, loop, branch, ``with`` or ``try`` block alike -- since
+            # a terminal arm leaves that list wherever it is nested.
+            def containing_statement_list(statements):
+                for index, statement in enumerate(statements):
+                    if (
+                        isinstance(statement, ast.If)
+                        and _ast_source_signature(statement)
+                        == _ast_source_signature(expression)
+                    ):
+                        return tuple(statements), index
+                    for field_name in ("body", "orelse", "finalbody"):
+                        nested = getattr(statement, field_name, None)
+                        if isinstance(nested, list) and nested:
+                            found = containing_statement_list(nested)
+                            if found is not None:
+                                return found
+                    for handler in getattr(statement, "handlers", ()) or ():
+                        found = containing_statement_list(handler.body)
+                        if found is not None:
+                            return found
+                return None
+
+            function_body, source_index = containing_statement_list(
+                list(graph.G.graph.get("function_body") or ())
+            ) or ((), None)
+            # Only a terminal arm of a TOP-LEVEL ``if`` is the function's one
+            # exit (every path through it returns there): its slots become
+            # the roots and the other return sites are retired below.  A
+            # nested terminal arm leaves its own statement list; return sites
+            # after that list (``return`` after the retry loop) stay
+            # reachable and keep the function's exit merge.
+            top_level_terminal = (
+                source_index is not None
+                and tuple(function_body)
+                == tuple(graph.G.graph.get("function_body") or ())
             )
-            source_index = next((
-                index
-                for index, statement in enumerate(function_body)
-                if isinstance(statement, ast.If)
-                and _ast_source_signature(statement)
-                == _ast_source_signature(expression)
-            ), None)
             selected_statements = (
                 tuple(expression.body)
                 if selected_role == "body"
@@ -36610,7 +36647,7 @@ def _fold_callsite_structural_values(
             remove_node(int(control_id))
             identities = graph.G.graph.get("identity_table") or {}
             return_sites_pruned_for_selected_arm = False
-            if selected_slot_values:
+            if selected_slot_values and top_level_terminal:
                 graph.roots = list(selected_slot_values)
                 # The roots are the selected site's slots, not the return
                 # STATEMENT's value (for ``return a, b, c`` the Tuple node).
@@ -36645,7 +36682,7 @@ def _fold_callsite_structural_values(
                     )
                     if slot_value is not None and int(slot_value) in graph.G:
                         identities[str(output_name)] = (int(slot_value),)
-                if source_index is not None:
+                if top_level_terminal:
                     # The source return ledger is also an output authority.
                     # A proven top-level terminal arm makes later return
                     # sites unreachable; retaining their slots can otherwise

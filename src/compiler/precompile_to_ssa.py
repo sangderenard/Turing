@@ -14172,6 +14172,18 @@ class _ControlSSABuilder(TiledObject):
         # ``parameter_abi_kind`` cell and the member's own row, and the
         # accounting is set FROM the posted fact.
         for member in members:
+            # Program: corpus c372 (``ys = [n, 1]; if n > 0: ys.append(n)``,
+            # then ``short_length(ys)``).  Wrong record: once the member rule
+            # ran for every sequence, a LOCAL sequence's own value (``ys``,
+            # 2) was posted a ``span`` member, while its value ABI says
+            # ``sequence``; the physical view refused the two.  A
+            # parameter-rooted sequence's own value is the borrowed column
+            # the ProgramABI binding names (the incumbent rule below); a
+            # local sequence's own value is its handle, whose storage its own
+            # ABI states.  Rule: the schema member rule does not restate a
+            # local sequence's own value.
+            if not _parameter_rooted and int(member.id) == int(value_id):
+                continue
             span = int(member.id) in arena_ids or bool(member.shape)
             _storage = "span" if span else "scalar"
             # Program: ``for k in d`` over ``d: dict[int, int]`` and
