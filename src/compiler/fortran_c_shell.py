@@ -26010,7 +26010,10 @@ def _class_surface_ssa_program(
                     # tensor descriptor states a rank >= 1 tensor contract IS
                     # an AbstractTensor; that descriptor's shape-state cell is
                     # the class cause, and ``_physical_type_arms`` builds its
-                    # span arm from the same descriptor.
+                    # span arm from the same descriptor.  (Not every classless
+                    # tensor: a VALUE_TYPE_ABI span arm on an ordinary
+                    # ``AbstractTensor.tensor([...])`` makes its slice-store
+                    # extent dynamic, measured on this program.)
                     from .glsl_deployment_strategy import (
                         _descriptor_states_tensor_contract as _states_tensor,
                         _tensor_descriptor as _member_tensor_descriptor,
@@ -26041,6 +26044,14 @@ def _class_surface_ssa_program(
                             in {"append", "add", "insert", "extend"}
                         )
                         for child in planned_graph.successors(node_id)
+                    ) or (
+                        # ``advance_pieces``' read of the data column
+                        # ``state.d`` (value 12): a ProgramABI record span
+                        # field read retains the view it was read through, and
+                        # its record-field binding at control SSA finish needs
+                        # the value's type ABI.
+                        str(attributes.get("program_abi_storage") or "")
+                        == "span"
                     )
                     member_descriptor = (
                         _member_tensor_descriptor(member_owner, int(node_id))

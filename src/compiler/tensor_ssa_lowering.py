@@ -5406,6 +5406,39 @@ def propagate_repository_ssa_call_metadata(
             target_rank = int(target_accounting.get(
                 "program_abi_rank", len(target_shape),
             ) or len(target_shape))
+            # Program: ``dt_net_medium_edge`` with ``rollback`` a runtime
+            # field, sequence 105 (a 15-member list) of ``advance_pieces`` and
+            # its append helper.  Wrong record: one canonical id has several
+            # SSAValue occurrences; an earlier pass published this edge from
+            # an occurrence carrying display shape ``()`` and no accounting
+            # rank (rank 0) although both cited ``ssa_value`` rows already
+            # said span rank 1 (the owner's ``(15,)``), and the next pass,
+            # reading the other occurrence, re-posted it with no newer cause
+            # ("REVISE without a changed source").  Rule: the edge states
+            # each side's shape and rank as the ``ssa_value`` cell it cites
+            # records them; an occurrence's display shape is only the view
+            # used where no posted fact exists.
+            from .concordance_declarations import (
+                SSA_VALUE as _EDGE_SSA_VALUE, SSAValueFact as _EdgeSSAFact,
+            )
+
+            def _cited_value_fact(cell: Any) -> Any:
+                if cell is None:
+                    return None
+                try:
+                    fact = book.page(_EDGE_SSA_VALUE).cell(cell.row, cell.column)
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    return None
+                return fact if isinstance(fact, _EdgeSSAFact) else None
+
+            _cited_source = _cited_value_fact(source_value_cell)
+            if _cited_source is not None and isinstance(_cited_source.rank, int):
+                live_source_shape = tuple(_cited_source.shape or ())
+                source_rank = int(_cited_source.rank)
+            _cited_target = _cited_value_fact(target_value_cell)
+            if _cited_target is not None and isinstance(_cited_target.rank, int):
+                target_shape = tuple(_cited_target.shape or ())
+                target_rank = int(_cited_target.rank)
             # Program: arange -> shape-preserving cast -> sum.  The sum
             # region's input formal has a dynamic tensor descriptor and its
             # SSA_VALUE row posts span rank 1, but one region-feed occurrence
