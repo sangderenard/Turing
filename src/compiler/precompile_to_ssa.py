@@ -20969,7 +20969,45 @@ class _ControlSSABuilder(TiledObject):
             ):
                 merged.shape = tuple(true_value.shape)
                 merged.device = true_value.device
-            self._revise_value(merged, true_value, false_value)
+            # Program: ``state.pub_dt_courant[i] = dt / m_dt_limit if
+            # m_dt_limit > 0.0 else 0.0`` (``advance_pieces``).  Wrong
+            # record: both arms' rows state the scalar float64 rank-0 view,
+            # but the merge row was revised with KEEP_PHYSICAL and carried
+            # none, so the planned region storing it could not prove its
+            # extent ("index assignment value extent is unknown").  Rule: a
+            # conditional merge whose arms state ONE physical view (storage,
+            # rank, physical dtype) of the merge's own dtype and shape is that
+            # view, DERIVED from both arm cells; arms that disagree post none.
+            _arm_facts = tuple(
+                self._book().page(SSA_VALUE).latest(
+                    (self._scope(), int(arm.id))
+                )
+                for arm in (true_value, false_value)
+            )
+            _merge_physical = KEEP_PHYSICAL
+            if all(isinstance(fact, SSAValueFact) for fact in _arm_facts):
+                _views = {
+                    (fact.storage, fact.rank, fact.physical_dtype,
+                     str(fact.dtype), tuple(fact.shape or ()))
+                    for fact in _arm_facts
+                }
+                if len(_views) == 1:
+                    _storage, _rank, _physical_dtype, _dtype, _shape = next(
+                        iter(_views)
+                    )
+                    if (
+                        _storage is not None and _rank is not None
+                        and _dtype == str(merged.dtype)
+                        and _shape == tuple(merged.shape or ())
+                    ):
+                        _merge_physical = {
+                            "storage": _storage, "rank": int(_rank),
+                            **({"physical_dtype": _physical_dtype}
+                               if _physical_dtype is not None else {}),
+                        }
+            self._revise_value(
+                merged, true_value, false_value, physical=_merge_physical,
+            )
             self.emit(
                 Handler.Phi, [true_value, false_value], merged,
                 attributes={

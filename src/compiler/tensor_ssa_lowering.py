@@ -10770,7 +10770,35 @@ def lower_tensor_calls_to_repository_ssa(
                                 len(source_shape), "int32"
                             )
                             known_value_count = booked_element_count(value)
-                            if known_value_count is None:
+                            # Program: ``state.pub_values[0:15] =
+                            # AbstractTensor.tensor([0.0, ...])``
+                            # (``advance_pieces``).  Wrong record: the stored
+                            # value is the owner's resident list (built by
+                            # appends) entering the region as its arena with
+                            # its length cell (``sequence_length_for``); its
+                            # extent is that runtime length, which the store
+                            # never read, so it refused "index assignment
+                            # value extent is unknown".  Rule: a resident
+                            # sequence of scalars (row shape ()) stores its
+                            # live length as the value count, loaded from its
+                            # length cell exactly as the dynamic index read
+                            # does ("sequence-tensor-length").
+                            value_accounting = dict(value.accounting or {})
+                            length_value = (
+                                next((
+                                    candidate for candidate in function.args
+                                    if int((candidate.accounting or {}).get(
+                                        "sequence_length_for", -1
+                                    )) == int(value_accounting["sequence_id"])
+                                ), None)
+                                if known_value_count is None
+                                and value_accounting.get("sequence_id") is not None
+                                and tuple(value_accounting.get(
+                                    "sequence_row_shape", (None,)
+                                ) or ()) == ()
+                                else None
+                            )
+                            if known_value_count is None and length_value is None:
                                 shortfalls.append(TensorSSALoweringShortfall(
                                     function.name,
                                     block.name,
@@ -10779,10 +10807,30 @@ def lower_tensor_calls_to_repository_ssa(
                                 ))
                                 rewritten.append(instruction)
                                 continue
-                            value_count, value_count_def = constant(
-                                known_value_count,
-                                "int32",
-                            )
+                            if known_value_count is not None:
+                                value_count, value_count_def = constant(
+                                    known_value_count,
+                                    "int32",
+                                )
+                            else:
+                                live_length_i64 = fresh(dtype="int64")
+                                value_count = fresh(dtype="int32")
+                                prefix.append(Instr(
+                                    Handler.Load.value,
+                                    [length_value], live_length_i64,
+                                    attributes={
+                                        "binding": "sequence-tensor-length",
+                                    },
+                                ))
+                                value_count_def = Instr(
+                                    Handler.Cast.value,
+                                    [live_length_i64], value_count,
+                                    attributes={
+                                        "source_dtype": "int64",
+                                        "target_dtype": "int32",
+                                        "binding": "sequence-tensor-length",
+                                    },
+                                )
                             result.shape = source_shape
                             inplace_store = str(instruction.op) == "IndexedStore"
                             if inplace_store:
