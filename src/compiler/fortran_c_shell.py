@@ -26053,11 +26053,81 @@ def _class_surface_ssa_program(
                         str(attributes.get("program_abi_storage") or "")
                         == "span"
                     )
+                    # Program: ``o0_n_next, o0_dt_limit, o0_max_vel, =
+                    # step_0(d, dt, n)`` then ``state.n[...] = o0_n_next``
+                    # (``advance_pieces``; ``step_i`` an LLVM piece).  Wrong
+                    # record: a source callee's returned tensors get their
+                    # class in the callee (its return tuple's members), but a
+                    # piece's declaration shell is dropped for its linked
+                    # SSA, so the caller's projections had no class, no
+                    # VALUE_TYPE_ABI, no storage, and every planned region
+                    # storing one refused "index assignment value extent is
+                    # unknown".  The class is declared: the call's
+                    # ``llvm_piece`` extraction decision states each output
+                    # slot's buffer dtype and shape (``piece_abi``).  Rule: a
+                    # projection ``call[k]`` of an ``llvm_piece`` call whose
+                    # declared output buffer is a rank >= 1 float64 span is an
+                    # AbstractTensor, when the projection's own planned
+                    # descriptor has that declared shape.
+                    piece_output_shape = None
+                    if attributes.get("authored_call_result_projection"):
+                        _projection_parents = dict(
+                            (str(role), int(parent))
+                            for parent, role in planned_graph.nodes[node_id].get(
+                                "parents"
+                            ) or ()
+                        )
+                        _base = _projection_parents.get("base")
+                        _index = _projection_parents.get("index")
+                        _piece_contract = dict(
+                            (planned_graph.nodes[_base].get("attributes") or {}).get(
+                                "extraction_contract"
+                            ) or {}
+                        ) if _base is not None and _base in planned_graph else {}
+                        _piece_abi = dict(
+                            dict(_piece_contract.get("parameters") or {}).get(
+                                "piece_abi"
+                            ) or {}
+                        )
+                        _index_value = (
+                            None if _index is None or _index not in planned_graph
+                            else planned_graph.nodes[_index].get(
+                                "constant",
+                                (planned_graph.nodes[_index].get("attributes") or {})
+                                .get("value"),
+                            )
+                        )
+                        _slots = tuple(_piece_abi.get("output_slots") or ())
+                        if (
+                            _piece_contract.get("kind") == "llvm_piece"
+                            and isinstance(_index_value, int)
+                            and not isinstance(_index_value, bool)
+                            and 0 <= _index_value < len(_slots)
+                        ):
+                            _slot = int(_slots[_index_value])
+                            _shape = tuple(
+                                (_piece_abi.get("buffer_shapes") or ())[_slot]
+                            )
+                            _dtype = str(
+                                (_piece_abi.get("buffer_dtypes") or ())[_slot]
+                            )
+                            if _shape and _dtype in {"double", "float64"}:
+                                piece_output_shape = tuple(map(int, _shape))
+                    container_member = (
+                        container_member or piece_output_shape is not None
+                    )
                     member_descriptor = (
                         _member_tensor_descriptor(member_owner, int(node_id))
                         if container_member and member_owner is not None
                         else None
                     )
+                    if (
+                        piece_output_shape is not None
+                        and isinstance(member_descriptor, Mapping)
+                        and tuple(member_descriptor.get("shape") or ())
+                        != piece_output_shape
+                    ):
+                        member_descriptor = None
                     member_state_cell = (
                         shape_identity_book.latest_ref(
                             _MEMBER_SHAPE_STATE,
@@ -66053,6 +66123,17 @@ def _lower_ast_source_to_ssa_impl(
                 piece_module.metadata.get("identity_book")
                 if retain_linked_piece_bodies else None
             )
+            # A kernel's rows are posted in every compile book it reaches (a
+            # piece object is linked by several compiles in one process), so
+            # this runs per link, not once per piece.
+            if piece_owner_book is not None:
+                from ..common.tensors.accelerator_backends.llvm_repository_ssa import (
+                    post_repository_kernel_identity as _post_piece_kernel,
+                )
+
+                for function in piece_module.functions.values():
+                    if function.metadata.get("llvm_repository_kernel"):
+                        _post_piece_kernel(function)
             if piece_owner_book is not None and not any(
                 "accepted_ssa_component" in function.metadata
                 for function in piece_module.functions.values()
@@ -66063,7 +66144,21 @@ def _lower_ast_source_to_ssa_impl(
                     (piece_module, str(piece.entry), dict(piece.outputs or {})),
                     protocol=_piece_pickle.HIGHEST_PROTOCOL,
                 )).hexdigest()
+                # Program: advance_pieces calling net, medium and edge with a
+                # tensor_ssa_reference.  Wrong record: the repository
+                # kernels a piece module carries (``binary_double`` ...,
+                # ``llvm_repository_kernel``) were stamped the piece's own,
+                # so the caller's import of the same library kernel met "two
+                # owners".  Rule: a library kernel is the repository's, never
+                # a piece body; only the piece's own functions are stamped.
+                # A kernel's rows are posted in every book it reaches from its
+                # own source record (``post_repository_kernel_identity``), so
+                # this compile's book receives the piece's kernel copies' rows
+                # here ("physical structure lacks SSA identity:
+                # ('unary_double', 278)" otherwise), above.
                 for function in piece_module.functions.values():
+                    if function.metadata.get("llvm_repository_kernel"):
+                        continue
                     function.metadata["accepted_ssa_component"] = {
                         "schema": "turing.accepted-ssa-component.v1",
                         "artifact_sha256": piece_body_sha256,
