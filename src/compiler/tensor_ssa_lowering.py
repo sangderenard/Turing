@@ -13578,7 +13578,57 @@ def lower_tensor_calls_to_repository_ssa(
                                                 "rank": copy_source_fact.rank},
                         )
                         result.accounting = _accounting_view(function, result, module)
-                    if not tuple(source.shape or ()) and int(
+                    _truth_identity = (
+                        (instruction.attributes.get("backend_intrinsic_candidate") or {})
+                        .get("semantic_identity")
+                        or (instruction.attributes.get("extraction_contract") or {})
+                        .get("identity")
+                    )
+                    _sequence_truth = (
+                        _truth_identity == "builtins.bool"
+                        and not tuple(result.shape or ())
+                        and copy_source_fact is not None
+                        and copy_source_fact.storage == "span"
+                        and isinstance(copy_source_fact.rank, int)
+                        and copy_source_fact.rank >= 1
+                    )
+                    if _sequence_truth:
+                        # Program: ``rejected = bool(reasons)`` in
+                        # ``step_with_dt_control_used`` (``dt_net_medium_edge``,
+                        # ``rollback`` a runtime field), planned region 30.
+                        # Wrong record: Python's ``bool`` of a resident list is
+                        # its non-emptiness, but the region lowered the call as
+                        # the elementwise ``cast_double_to_bool_values`` over
+                        # the list's int64 span, whose proof then refused
+                        # ("dynamic cast lacks typed output or source span
+                        # proof").  Rule: ``builtins.bool`` of a rank >= 1 span
+                        # with a scalar result is ``element_count > 0`` over the
+                        # source's exact count (``need_count``: its static extent
+                        # or its descriptor's runtime element count), as the
+                        # control lowering's ``sequence_nonempty`` reads a
+                        # sequence's length.
+                        count = need_count(source, source_count)
+                        if count is None:
+                            raise ValueError(
+                                "sequence truth has no exact source element count: "
+                                f"value={int(source.id)}"
+                            )
+                        zero, zero_definition = constant(
+                            0, str(count.dtype or "int32"),
+                        )
+                        prefix.append(zero_definition)
+                        result.shape = ()
+                        result.dtype = "bool"
+                        emitted.append(Instr(
+                            Handler.Gt.value, [count, zero], result,
+                            attributes={
+                                "lowered_from": operation,
+                                "binding": "sequence_truthiness",
+                                "sequence_value_id": int(source.id),
+                            },
+                            source_span=instruction.source_span,
+                        ))
+                    elif not tuple(source.shape or ()) and int(
                         (source.accounting or {}).get("program_abi_rank", 0)
                         or 0
                     ) == 0 and not shape_unknown(source) and (

@@ -28488,6 +28488,105 @@ def _class_surface_ssa_program(
                         if contract.get("python_type") is not None else ())
                     )
                 )))
+                if len(alternatives) > 1:
+                    # Program: ``dt_net_medium_edge`` with ``rollback`` a
+                    # runtime field.  The contract binds every ``spans``
+                    # parameter to ``StepSpans`` (``dt_system_contract``),
+                    # whose span extents it also writes into Metrics'
+                    # publication fields; the controller passes ``metrics`` to
+                    # ``penalties(spans)``, ``judged``, ``worst_penalty`` and
+                    # ``exchange_time_bound``.  Wrong record: each callsite
+                    # copy's formal carries the exact ``Metrics`` record view
+                    # of its actual, and the binding added ``StepSpans`` as a
+                    # second arm, so the formal became a two-record union the
+                    # native union parameter lowering refuses ("record arm
+                    # lacks its descriptor-backed side-by-side frame").  Rule:
+                    # the value's own SOURCE_VALUE_RECORD_VIEW is the record it
+                    # is; another record arm whose shared fields that view's
+                    # record carries with the same physical receipt is that
+                    # view's declared interface, not a second arm.
+                    from .glsl_deployment_strategy import (
+                        _source_value_record_view as _arm_record_view,
+                    )
+
+                    def _arm_field_receipt(field: Any) -> tuple:
+                        field = dict(field or {})
+                        shape = field.get("shape")
+                        return (
+                            str(field.get("storage") or ""),
+                            str(field.get("dtype") or ""),
+                            None if shape is None else tuple(map(int, shape)),
+                            int(field.get("rank", 0) or 0),
+                        )
+
+                    view_owner = planned_process_graphs_by_graph.get(
+                        id(planned_graph)
+                    )
+                    value_view = (
+                        _arm_record_view(view_owner, int(value_id))
+                        if view_owner is not None and int(value_id) in planned_graph
+                        else None
+                    )
+                    view_identity = (
+                        None if not value_view else
+                        _canonical_program_abi_type_identity(
+                            value_view.get("identity"), program_abi,
+                        )
+                    )
+                    view_fields = dict((value_view or {}).get("fields") or {})
+                    covered = view_identity in alternatives and all(
+                        other == view_identity
+                        or (
+                            (other_name := _program_abi_record_for_type_identity(
+                                other, program_abi,
+                            )) is not None
+                            and (other_fields := dict(dict(dict(
+                                (program_abi or {}).get("records") or {}
+                            ).get(other_name) or {}).get("fields") or {}))
+                            # Every field the two records share has one
+                            # physical receipt.  A field only the interface
+                            # declares (StepSpans' ``channel_names``, a class
+                            # default the contract does not bind) is absent
+                            # from the view; a read of it through this formal
+                            # finds no view field and refuses by name, so it
+                            # is never silently supplied here.
+                            and any(
+                                field_name in view_fields
+                                for field_name in other_fields
+                            )
+                            and all(
+                                field_name not in view_fields
+                                or _arm_field_receipt(view_fields[field_name])
+                                == _arm_field_receipt(other_fields[field_name])
+                                for field_name in other_fields
+                            )
+                        )
+                        for other in alternatives
+                    )
+                    if os.environ.get("TURING_DEBUG_RECORD_VIEW_ARMS"):
+                        print(
+                            "RECORD-VIEW-ARMS "
+                            f"function={planned_graph.graph.get('function_name')!r} "
+                            f"value={int(value_id)} alternatives={alternatives!r} "
+                            f"view_owner={view_owner is not None} "
+                            f"view_identity={view_identity!r} covered={covered!r} "
+                            f"view_fields={sorted(view_fields)[:6]!r}",
+                            file=sys.stderr, flush=True,
+                        )
+                    if covered:
+                        spelling = next(
+                            identity for identity in (
+                                contract.get("python_types")
+                                or (contract.get("python_type"),)
+                            )
+                            if identity is not None
+                            and _canonical_program_abi_type_identity(
+                                identity, program_abi,
+                            ) == view_identity
+                        )
+                        contract["python_type"] = spelling
+                        contract.pop("python_types", None)
+                        alternatives = (view_identity,)
                 if not alternatives:
                     continue
                 physical_alternatives = _physical_type_arms(
