@@ -7291,11 +7291,27 @@ class _ControlSSABuilder(TiledObject):
                     ] = shared_column
                     payload_columns[identity] = int(shared_column.id)
                     continue
-                if storage == "sequence":
+                if storage in {"sequence", "record", "reference"}:
                     # A heterogeneous table stores a descriptor identity for
                     # an aggregate arm, never the aggregate's Python object
                     # or its inline elements.  The module sequence table owns
                     # the descriptor addressed by this fixed-width handle.
+                    #
+                    # Program: ``attempt_log.append({"dt": ..., "accepted":
+                    # ..., "metrics": metrics, ...})`` in
+                    # ``step_with_dt_control_used`` (``dt_net_medium_edge``,
+                    # ``rollback`` a runtime field).  Wrong record: once
+                    # ``metrics`` carried its Metrics record identity, the
+                    # dict-value column had a ``record`` arm and this refused
+                    # it, though a record is a handle onto its fields'
+                    # storage exactly as a list is onto its sequence.  Rule:
+                    # a record arm is the same fixed-width handle column; the
+                    # row stores the record's resident identity.  Reading a
+                    # record back out of such a column needs a record pool
+                    # and is refused by its reader, not here.  The same dict's
+                    # ``"reasons": tuple(reasons)`` is a ``reference`` arm
+                    # (a handle onto storage the row does not hold inline);
+                    # it takes the same handle column.
                     payload = self.fresh_value(
                         dtype="int64",
                         transform=ROW_COLUMN_PROJECTION,
@@ -7314,6 +7330,8 @@ class _ControlSSABuilder(TiledObject):
                             arm.storage_identity
                         ),
                         "descriptor_handle_column": True,
+                        **({f"{storage}_handle_column": True}
+                           if storage in {"record", "reference"} else {}),
                         "compiler_frame_storage": str(self.function_name),
                         "compiler_frame_sequence_id": int(iterable_id),
                         "compiler_frame_member": (
@@ -7915,8 +7933,28 @@ class _ControlSSABuilder(TiledObject):
                 result.append(handle)
                 continue
             if storage in {"record", "reference"}:
-                # Aggregate arms are expanded by their authoritative
-                # descriptor, never coerced into one logical payload cell.
+                # The record/reference arm's handle column (see
+                # ``_native_type_tag_sequence_column``): the row holding this
+                # record stores its resident identity; every other row's slot
+                # is inactive under the companion tag.
+                handle = self.fresh_value(
+                    dtype="int64", transform=CONTROL_CONST,
+                    operands=(self._canonical_cell(int(value_id)),),
+                )
+                active = source_alternatives == (identity,)
+                self.emit(
+                    Handler.Const, [], handle,
+                    attributes={
+                        "value": int(resident_value_id) if active else 0,
+                        **({"native_record_handle_for": int(value_id)}
+                           if active else {
+                               "native_value_union_inactive_arm": identity,
+                               "native_value_union_source_id": int(value_id),
+                           }),
+                        "native_value_union_alternative": identity,
+                    },
+                )
+                result.append(handle)
                 continue
             payloads = retained.get(identity)
             if payloads is None and source_alternatives == (identity,):
@@ -7961,6 +7999,25 @@ class _ControlSSABuilder(TiledObject):
                 payload = self.external_value(
                     int(resident_value_id), dtype=str(arm.dtype),
                 )
+            if (
+                storage == "scalar"
+                and payload is value
+                and source_alternatives == (identity,)
+                and str(payload.dtype or "unknown") == "unknown"
+                and str(arm.dtype or "unknown") != "unknown"
+                and tuple(payload.shape or ()) == tuple(arm.shape or ())
+            ):
+                # Program: ``attempt_log.append({..., "accepted": not
+                # rejected, ...})`` in ``step_with_dt_control_used``
+                # (``dt_net_medium_edge``, ``rollback`` a runtime field).
+                # Wrong record: the value 366 reached the row store with no
+                # SSA dtype, though the bool arm it selects is sourced from
+                # that very value's class cell, and the store refused
+                # "changes its physical ABI: payload=(None, ())".  Rule: as for
+                # a shared payload slot above, the value's own selected arm
+                # types it; the arm's source cells are the revision's causes.
+                value.dtype = str(arm.dtype)
+                self._revise_value(value, *tuple(arm.source_cells or ()))
             if (
                 str(payload.dtype or "unknown") != str(arm.dtype or "unknown")
                 or tuple(payload.shape or ()) != tuple(arm.shape or ())
