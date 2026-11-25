@@ -22930,6 +22930,65 @@ def _compile_whole_process_graph(
     return shell
 
 
+_NOT_CONTRACT_CONSTANT = object()
+
+
+def _contract_constant_field_read(graph: Any, node_id: int) -> Any:
+    """The declared literal of ``owner.field`` when ``owner`` is a parameter
+    the ProgramABI binds to a record whose ``field`` is a contract CONSTANT
+    (``extraction_contract.ProgramABIField.constant``); else
+    ``_NOT_CONTRACT_CONSTANT``.
+
+    Program: ``step_with_dt_control_used(..., rollback=state.rollback)`` in
+    ``run_superstep`` (``dt_net_medium_edge``; ``PieceState.rollback`` a
+    contract constant False).  Wrong record: only a callsite copy's fold
+    (``declared_record_field``) read the constant, so the caller's argument
+    was not source-static, the shared callee's ``planner_specialization`` for
+    ``rollback`` was ``specialization_dynamic_argument``, and the base shell
+    of ``step_with_dt_control_used`` planned the whole retry path the
+    program is compiled without (its ``dt_retry`` phi refused "consumed as a
+    host scalar but class resolution returned missing_source_value_class").
+    Rule: a constant field is fixed when the program compiles, wherever it is
+    read; its read is the declared default, exactly as the callsite fold
+    already returns it.
+    """
+
+    data = graph.G.nodes.get(int(node_id), {})
+    expression = data.get("expr_obj")
+    if not (
+        str(data.get("type") or "") in {"GetAttr", "getattr"}
+        or isinstance(expression, ast.Attribute)
+    ):
+        return _NOT_CONTRACT_CONSTANT
+    owner = next((
+        int(parent)
+        for parent, role in (data.get("parents") or ())
+        if str(role) in {"value", "base", "operand", "object"}
+    ), None)
+    if owner is None or owner not in graph.G:
+        return _NOT_CONTRACT_CONSTANT
+    owner_data = graph.G.nodes[owner]
+    owner_attributes = owner_data.get("attributes") or {}
+    if (
+        str(owner_data.get("type") or "") != "Input"
+        or owner_attributes.get("binding_kind") != "parameter"
+    ):
+        return _NOT_CONTRACT_CONSTANT
+    record = dict(
+        (graph.G.graph.get("parameter_record_abi") or {}).get(
+            str(owner_attributes.get("binding_name") or "")
+        ) or {}
+    )
+    attribute = str(
+        (data.get("attributes") or {}).get("attribute")
+        or getattr(expression, "attr", "")
+    )
+    field = dict(dict(record.get("fields") or {}).get(attribute) or {})
+    if not field.get("constant") or "default" not in field:
+        return _NOT_CONTRACT_CONSTANT
+    return copy.deepcopy(field["default"])
+
+
 def _source_static_value(graph: Any, node_id: int, visiting=None) -> bool:
     """Whether a call argument is structural source data, not runtime data."""
 
@@ -22939,6 +22998,8 @@ def _source_static_value(graph: Any, node_id: int, visiting=None) -> bool:
         return False
     visiting.add(node_id)
     data = graph.G.nodes[node_id]
+    if _contract_constant_field_read(graph, node_id) is not _NOT_CONTRACT_CONSTANT:
+        return True
     if data.get("type") in {"Constant", "Const", "const", "StaticReference"}:
         # A structurally specialized aggregate is not source data.
         #
@@ -22999,6 +23060,9 @@ def _source_static_literal(
     if node_id in visiting or node_id not in graph.G:
         raise ValueError("value is not source-static")
     data = graph.G.nodes[node_id]
+    contract_constant = _contract_constant_field_read(graph, node_id)
+    if contract_constant is not _NOT_CONTRACT_CONSTANT:
+        return contract_constant
     if data.get("type") in {"Constant", "Const", "const"}:
         return _constant_value(data)
     if data.get("type") == "StaticReference":
@@ -23092,11 +23156,36 @@ def _propagate_callsite_planner_specializations(graph: Any) -> None:
     dynamic_argument = object()
     not_source_static = object()
     tensor_argument = object()
+    # Program: ``step_with_dt_control_used(..., rollback=state.rollback)`` in
+    # ``run_superstep`` (``PieceState.rollback`` a contract constant).  Wrong
+    # record: the module catalogue graph (no ``function_name``) holds the same
+    # authored call as ``run_superstep``'s extracted graph, but there
+    # ``state`` is an unbound name ``Load``; that duplicate counted as a
+    # dynamic argument and vetoed the literal the function graph proves.
+    # Rule: an authored call is one occurrence.  A catalogue call whose
+    # authored expression is also a call of an extracted function graph is
+    # that graph's occurrence and contributes through it alone.
+    function_call_occurrences = {
+        _ast_source_signature(node_data["expr_obj"])
+        for function_graph in graphs
+        if function_graph.G.graph.get("function_name")
+        for _call_id, node_data in function_graph.G.nodes(data=True)
+        if (node_data.get("attributes") or {}).get("callee_ref") is not None
+        and isinstance(node_data.get("expr_obj"), ast.Call)
+    }
     for caller in graphs:
+        catalogue = not caller.G.graph.get("function_name")
         for _node_id, data in caller.G.nodes(data=True):
             attributes = data.get("attributes") or {}
             reference = attributes.get("callee_ref")
             if reference is None:
+                continue
+            if (
+                catalogue
+                and isinstance(data.get("expr_obj"), ast.Call)
+                and _ast_source_signature(data["expr_obj"])
+                in function_call_occurrences
+            ):
                 continue
             try:
                 callee = function_table.entry(int(reference)).graph

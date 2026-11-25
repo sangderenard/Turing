@@ -26079,10 +26079,17 @@ def _class_surface_ssa_program(
                         )
                         _base = _projection_parents.get("base")
                         _index = _projection_parents.get("index")
+                        # The call's extraction decision is a node field
+                        # (``extraction_contract``); the catalogue graph
+                        # also mirrors it in ``attributes``.  A callsite copy
+                        # (``advance_pieces__specialized_...``) keeps only the
+                        # node field.
                         _piece_contract = dict(
                             (planned_graph.nodes[_base].get("attributes") or {}).get(
                                 "extraction_contract"
-                            ) or {}
+                            )
+                            or planned_graph.nodes[_base].get("extraction_contract")
+                            or {}
                         ) if _base is not None and _base in planned_graph else {}
                         _piece_abi = dict(
                             dict(_piece_contract.get("parameters") or {}).get(
@@ -26098,10 +26105,14 @@ def _class_surface_ssa_program(
                             )
                         )
                         _slots = tuple(_piece_abi.get("output_slots") or ())
+                        _valid_index = (
+                            isinstance(_index_value, int)
+                            and not isinstance(_index_value, bool)
+                        )
+                        _shape = _dtype = None
                         if (
                             _piece_contract.get("kind") == "llvm_piece"
-                            and isinstance(_index_value, int)
-                            and not isinstance(_index_value, bool)
+                            and _valid_index
                             and 0 <= _index_value < len(_slots)
                         ):
                             _slot = int(_slots[_index_value])
@@ -26111,8 +26122,55 @@ def _class_surface_ssa_program(
                             _dtype = str(
                                 (_piece_abi.get("buffer_dtypes") or ())[_slot]
                             )
-                            if _shape and _dtype in {"double", "float64"}:
-                                piece_output_shape = tuple(map(int, _shape))
+                        elif _valid_index and _base is not None and _base in planned_graph:
+                            # A callsite copy (``advance_pieces__specialized_
+                            # ...``) keeps the call's ``callee_ref`` but not its
+                            # extraction decision.  The reference names the
+                            # function-table entry whose linked piece root
+                            # (``host_ssa_module``/``host_ssa_root``) carries
+                            # the same declared buffer ABI (``llvm_piece``);
+                            # the root's Ret order is the output order.
+                            _callee_ref = (
+                                planned_graph.nodes[_base].get("attributes") or {}
+                            ).get("callee_ref")
+                            _table = getattr(member_owner, "function_table", None)
+                            try:
+                                _entry = (
+                                    None if _callee_ref is None or _table is None
+                                    else _table.entry(int(_callee_ref))
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                _entry = None
+                            _host = None if _entry is None else (
+                                _entry.metadata.get("host_ssa_module")
+                            )
+                            _root = None if _host is None else _host.functions.get(
+                                str(_entry.metadata.get("host_ssa_root") or "")
+                            )
+                            _piece = dict(
+                                (None if _root is None else _root.metadata.get("llvm_piece"))
+                                or {}
+                            )
+                            _returned = () if _root is None else next((
+                                tuple(int(value.id) for value in instruction.args)
+                                for block in _root.blocks.values()
+                                for instruction in block.instrs
+                                if str(instruction.op).casefold() in {"ret", "return"}
+                            ), ())
+                            _order = tuple(map(int, _piece.get("buffer_order") or ()))
+                            if (
+                                _piece and 0 <= _index_value < len(_returned)
+                                and _returned[_index_value] in _order
+                            ):
+                                _position = _order.index(_returned[_index_value])
+                                _shape = tuple(
+                                    (_piece.get("buffer_shapes") or ())[_position]
+                                )
+                                _dtype = str(
+                                    (_piece.get("buffer_dtypes") or ())[_position]
+                                )
+                        if _shape and _dtype in {"double", "float64"}:
+                            piece_output_shape = tuple(map(int, _shape))
                     container_member = (
                         container_member or piece_output_shape is not None
                     )
