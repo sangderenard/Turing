@@ -25997,7 +25997,70 @@ def _class_surface_ssa_program(
                     isinstance(class_fact, tuple)
                     and class_fact and str(class_fact[0])
                 ):
-                    continue
+                    # Program: ``attempt_log.append({..., "soft_channel_mask":
+                    # soft_channels.copy(), ...})`` in
+                    # ``step_with_dt_control_used`` (``dt_net_medium_edge``,
+                    # ``rollback`` a runtime field).  Wrong record: a tensor
+                    # computed by AbstractTensor operators and methods has no
+                    # SOURCE_VALUE_CLASS row, so the value 302 had no contract
+                    # class, no VALUE_TYPE_ABI, dropped out of the dict-value
+                    # column's union, and the store refused "authored
+                    # heterogeneous table value has no exact native type
+                    # evidence".  Rule: a container member whose own planned
+                    # tensor descriptor states a rank >= 1 tensor contract IS
+                    # an AbstractTensor; that descriptor's shape-state cell is
+                    # the class cause, and ``_physical_type_arms`` builds its
+                    # span arm from the same descriptor.
+                    from .glsl_deployment_strategy import (
+                        _descriptor_states_tensor_contract as _states_tensor,
+                        _tensor_descriptor as _member_tensor_descriptor,
+                    )
+                    from .identity_concordance import (
+                        SHAPE_STATE_PAGE as _MEMBER_SHAPE_STATE,
+                        shape_scope_of as _member_shape_scope,
+                    )
+
+                    member_owner = planned_process_graphs_by_graph.get(
+                        id(planned_graph)
+                    )
+                    container_member = any(
+                        isinstance(
+                            planned_graph.nodes[child].get("expr_obj"),
+                            (ast.Dict, ast.List, ast.Tuple, ast.Set),
+                        )
+                        or (
+                            isinstance(
+                                planned_graph.nodes[child].get("expr_obj"),
+                                ast.Call,
+                            )
+                            and isinstance(
+                                planned_graph.nodes[child]["expr_obj"].func,
+                                ast.Attribute,
+                            )
+                            and planned_graph.nodes[child]["expr_obj"].func.attr
+                            in {"append", "add", "insert", "extend"}
+                        )
+                        for child in planned_graph.successors(node_id)
+                    )
+                    member_descriptor = (
+                        _member_tensor_descriptor(member_owner, int(node_id))
+                        if container_member and member_owner is not None
+                        else None
+                    )
+                    member_state_cell = (
+                        shape_identity_book.latest_ref(
+                            _MEMBER_SHAPE_STATE,
+                            (_member_shape_scope(member_owner), int(value_id)),
+                        )
+                        if isinstance(member_descriptor, Mapping)
+                        and int(member_descriptor.get("rank", 0) or 0) >= 1
+                        and _states_tensor(member_descriptor)
+                        else None
+                    )
+                    if member_state_cell is None:
+                        continue
+                    class_cell = member_state_cell
+                    class_fact = ("src.common.tensors.abstraction.AbstractTensor",)
                 identity = str(class_fact[0])
             else:
                 raise ValueError(
