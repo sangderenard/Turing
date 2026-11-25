@@ -36649,6 +36649,34 @@ def _fold_callsite_structural_values(
                     branch_memberships.get(int(node_id), frozenset())
                 )
             }
+            # Program: dt_controller ``step_with_dt_control_used`` with
+            # ``rollback`` a contract constant False: the tail after ``if not
+            # rollback: ... return`` holds ``if (not math.isfinite(...)) ...:
+            # dt_retry = dt_tensor * 0.5``.  Wrong record: the tail's
+            # statements left by source signature, but the merge Phi of that
+            # nested conditional (``dt_retry``, value 491) has no source
+            # expression of its own; it stayed with only its test parent,
+            # both value arms removed, and planning refused it "consumed as a
+            # host scalar but class resolution returned
+            # missing_source_value_class".  Rule: a merge belongs to its
+            # conditional (``source_conditional_id``); a Phi of a rejected
+            # conditional is rejected with it, to the fixed point.
+            while True:
+                rejected_merges = {
+                    int(node_id)
+                    for node_id, data in graph.G.nodes(data=True)
+                    if int(node_id) not in rejected_nodes
+                    and str(data.get("type")) == "Phi"
+                    and (data.get("attributes") or {}).get(
+                        "source_conditional_id"
+                    ) is not None
+                    and int((data.get("attributes") or {})[
+                        "source_conditional_id"
+                    ]) in rejected_nodes
+                }
+                if not rejected_merges:
+                    break
+                rejected_nodes |= rejected_merges
             # Program: the `isinstance(offset, int)` early-return inside
             # `validate_batch_envelope` is structurally disproved for an
             # int64 span. Wrong record: the rejected Return/Tuple and its
