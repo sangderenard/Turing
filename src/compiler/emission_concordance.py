@@ -238,19 +238,60 @@ def kernel_source_cell(
 
 def piece_source_cell(
     book: Any, artifact: str, piece: str, text: str, *, stage: Any = None,
+    owner_book: Any = None, artifact_sha256: str | None = None,
 ) -> Ref | None:
-    """A linked LLVM piece's text inside ``artifact``: the piece was emitted
-    (if at all) on the book of the compile that built it, so its row here is
-    ``Unsourced(PIECE_ARTIFACT_UNROUTED)``, as ``ArtifactEmission.build``
-    posts it for C."""
+    """A linked LLVM piece's text inside ``artifact``.
+
+    Program: ``def caller(x): result, constant = law(x)`` with ``law`` an
+    LLVMPiece, emitted to LLVM (test_static_link_imports_piece_interface_
+    not_helper_bodies).  Wrong record: the PIECE_FILE row was posted with
+    ``sources=(None,)`` and reason PIECE_ARTIFACT_UNROUTED; since posts
+    derive from their cells or are refused (8af44b07), emission refused it.
+    The text has a cause: the piece's own build book (which travels with the
+    piece and is recorded as the piece functions' owner,
+    ``accepted_ssa_component``) holds the ``(symbol, LLVM_MODULE,
+    MODULE_TEXT)`` row the build emitted.  Rule: when that owner row's digest
+    is this text's digest, the PIECE_FILE row derives from it, cited by
+    IMPORTED_CELL receipt under the owner's verified digest.  No owner, or
+    another text, posts no cause and is refused as before."""
 
     from .concordance_declarations import EMISSION_LLVM
 
     return post_artifact_part(
         book, artifact, Backend.LLVM_MODULE, (ArtifactPart.PIECE_FILE, str(piece)),
-        data=text, sources=(None,), reason=PIECE_ARTIFACT_UNROUTED,
-        stage=stage or EMISSION_LLVM,
+        data=text,
+        sources=linked_piece_text_sources(
+            book, piece, text, owner_book, artifact_sha256,
+        ),
+        reason=PIECE_ARTIFACT_UNROUTED, stage=stage or EMISSION_LLVM,
     )
+
+
+def linked_piece_text_sources(
+    book: Any, piece: str, text: str, owner_book: Any,
+    artifact_sha256: str | None,
+) -> tuple:
+    """The cause of a linked LLVM piece's ``text`` in ``book``: its build
+    book's ``(piece, LLVM_MODULE, MODULE_TEXT)`` row when that row records
+    this exact text (same digest), cited by IMPORTED_CELL receipt; else
+    ``(None,)`` (no cause, refused by the post that reads it)."""
+
+    if book is None or owner_book is None:
+        return (None,)
+    owner_row = (str(piece), Backend.LLVM_MODULE, ArtifactPart.MODULE_TEXT)
+    owner_ref = owner_book.latest_ref(EMISSION_ARTIFACT, owner_row)
+    owner_fact = (
+        None if owner_ref is None
+        else owner_book.page(EMISSION_ARTIFACT).cell(
+            owner_ref.row, owner_ref.column,
+        )
+    )
+    if not (
+        isinstance(owner_fact, ArtifactFact)
+        and owner_fact.sha256 == _sha256(text)[0]
+    ):
+        return (None,)
+    return (book.import_cell(owner_book, owner_ref, artifact_sha256),)
 
 
 def call_demands(
@@ -1400,6 +1441,7 @@ __all__ = [
     "kernel_source_cell",
     "path_location",
     "piece_source_cell",
+    "linked_piece_text_sources",
     "post_api_contract",
     "post_artifact_part",
     "post_program_abi_field_slots",

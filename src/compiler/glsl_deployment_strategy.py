@@ -1081,6 +1081,59 @@ def _callsite_argument_is_initializer(
     )
 
 
+def _declared_span_formal_descriptor(caller: Any, argument_id: int) -> Any:
+    """The descriptor of a caller formal the ProgramABI declares a span of a
+    complete static shape, or None.
+
+    Program: ``o_n_next, ... = step_0(d, dt, n)`` then ``n[...] = o_n_next``
+    (the dt system's ``advance_pieces``; every column a declared (64,)
+    float64 span).  Wrong record: ``n`` is written after the call, so it was
+    no initializer (``_callsite_argument_is_initializer``) and the call's
+    copy of ``step_0`` received no descriptor for ``n``; its formal had no
+    dtype and region planning refused ``n * nan``.  The initializer rule is
+    about contents (a list grown before or after the call); an indexed write
+    into a declared span changes elements, never its extents or dtype, which
+    the declaration fixes for the whole function.  Rule: a parameter Input
+    whose ProgramABI value contract is a span with a complete static shape
+    keeps that declared descriptor at every call; anything else keeps the
+    initializer rule.
+    """
+
+    if int(argument_id) not in caller.G:
+        return None
+    node = caller.G.nodes[int(argument_id)]
+    attributes = node.get("attributes") or {}
+    if (
+        str(node.get("op") or node.get("type") or "").casefold() != "input"
+        or attributes.get("binding_kind") != "parameter"
+        or attributes.get("program_abi_storage") != "span"
+    ):
+        return None
+    contract = dict(
+        (caller.G.graph.get("parameter_value_abi") or {}).get(
+            str(attributes.get("binding_name") or "")
+        ) or {}
+    )
+    declared_shape = contract.get("shape")
+    if (
+        contract.get("storage") != "span"
+        or declared_shape is None
+        or not all(isinstance(extent, int) for extent in declared_shape)
+    ):
+        return None
+    descriptor = _tensor_descriptor(caller, int(argument_id))
+    if (
+        not isinstance(descriptor, Mapping)
+        or tuple(descriptor.get("shape") or ()) != tuple(declared_shape)
+        or (
+            contract.get("dtype") is not None
+            and str(descriptor.get("dtype")) != str(contract["dtype"])
+        )
+    ):
+        return None
+    return descriptor
+
+
 def _callsite_argument_descriptor(
     caller: Any, call_id: int, argument_id: int,
 ) -> Any:
@@ -1088,7 +1141,7 @@ def _callsite_argument_descriptor(
     (``_callsite_argument_is_initializer``)."""
 
     if not _callsite_argument_is_initializer(caller, call_id, argument_id):
-        return None
+        return _declared_span_formal_descriptor(caller, int(argument_id))
     descriptor = _tensor_descriptor(caller, int(argument_id))
     if descriptor is not None:
         return descriptor

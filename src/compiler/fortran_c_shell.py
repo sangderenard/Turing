@@ -55997,6 +55997,24 @@ def _class_surface_ssa_program(
                             "callee_reference": record.callee_reference,
                             "native_result_contract": native_result_contract,
                             "callee_input_ids": tuple(int(formal.id) for formal in callee.args),
+                            # Program: ``result, constant = law(x)`` with
+                            # ``law`` an LLVMPiece (the dt system's ``step_i``).
+                            # Wrong record: the call was linked to the piece
+                            # root, but no instruction carried the boundary's
+                            # extraction identity, so the full-native gate
+                            # counted the ``llvm.<symbol>`` boundary
+                            # unmaterialized ("declared_boundary").  Rule: a
+                            # linked call to a function whose ``llvm_piece``
+                            # receipt names its symbol IS that boundary's
+                            # materialization; it carries ``llvm.<symbol>``,
+                            # the identity ``_decide_llvm_piece`` declared.
+                            **({
+                                "extraction_identity": "llvm." + str(
+                                    callee.metadata["llvm_piece"]["symbol"]
+                                ),
+                            } if (callee.metadata.get("llvm_piece") or {}).get(
+                                "symbol"
+                            ) else {}),
                             **({
                                 "ssa_output_argument": int(
                                     aliased_return_argument_index
@@ -66017,6 +66035,41 @@ def _lower_ast_source_to_ssa_impl(
                 piece_module = _linked_piece_interface_module(piece)
                 report(f"ssa-source: linked ABI {piece_binding_name}: "
                        f"1 declaration, {len(piece.module.functions) - 1} helper bodies excluded")
+            # Program: ``def caller(x): result, constant = law(x)`` with
+            # ``law`` an LLVMPiece whose bodies are retained (the dt system's
+            # ``step_i`` under ``piece_mode="inline"``;
+            # test_static_link_imports_piece_interface_not_helper_bodies[True]).
+            # Wrong record: the piece's functions were merged into this
+            # program with no owner, so ``semantic_output_ids_of(net__net)``
+            # read the caller's book, found no SEMANTIC_OUTPUT rows for
+            # ``net__net@control:0`` and refused ("the book owning the
+            # function is not the book consulted").  The rows exist: they are
+            # in the piece's own ``identity_book``, which travels with the
+            # piece.  Rule: a retained piece body is a completed product and
+            # is recorded with its owner exactly as a linked repository unit
+            # is (project_compilation_product's ``accepted_ssa_component``):
+            # the piece module's own book, pinned by the digest of the body.
+            piece_owner_book = (
+                piece_module.metadata.get("identity_book")
+                if retain_linked_piece_bodies else None
+            )
+            if piece_owner_book is not None and not any(
+                "accepted_ssa_component" in function.metadata
+                for function in piece_module.functions.values()
+            ):
+                import pickle as _piece_pickle
+
+                piece_body_sha256 = hashlib.sha256(_piece_pickle.dumps(
+                    (piece_module, str(piece.entry), dict(piece.outputs or {})),
+                    protocol=_piece_pickle.HIGHEST_PROTOCOL,
+                )).hexdigest()
+                for function in piece_module.functions.values():
+                    function.metadata["accepted_ssa_component"] = {
+                        "schema": "turing.accepted-ssa-component.v1",
+                        "artifact_sha256": piece_body_sha256,
+                        "linked_piece": str(piece_binding_name),
+                        "identity_book": piece_owner_book,
+                    }
             piece_root = piece_module.functions[str(piece.entry)]
             piece_root.metadata["llvm_piece"] = {
                 "symbol": str(piece.artifact.name),

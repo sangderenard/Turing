@@ -2404,7 +2404,9 @@ def emit_ssa_module_to_c(
         ArtifactEmission, emission_book, emission_recorder,
         imported_kernel_scope, kernel_callers, post_artifact_part,
         post_api_contract, post_program_abi_field_slots, value_cell,
+        linked_piece_text_sources as _linked_piece_text_sources,
     )
+    from .frame_identity_book import _frame_owner_book as _piece_owner_book
 
     from .work_contract import active_contract
     if deployment_cores is not None and (not isinstance(deployment_cores, int) or isinstance(deployment_cores, bool) or deployment_cores < 1):
@@ -9710,8 +9712,24 @@ def emit_ssa_module_to_c(
             else ArtifactEmission(
                 emission, Backend.C_MODULE, module_text, buffer_order_cell,
                 api_contract=api_contract_cell,
-                piece_sources={str(section.piece['symbol']): (section.receipt,)
-                               for section in (native_sections or {}).values()},
+                # A linked LLVM piece's text derives from its build book's
+                # MODULE_TEXT row (``linked_piece_text_sources``), as the
+                # LLVM lane's PIECE_FILE does; a C-shell section's from its
+                # section receipt.
+                piece_sources={
+                    **{
+                        str(record["symbol"]): _linked_piece_text_sources(
+                            emission, str(record["symbol"]),
+                            str(record["llvm_ir"]), *_piece_owner_book(function),
+                        )
+                        for function in module.functions.values()
+                        for record in (function.metadata.get("llvm_piece") or {},)
+                        if record.get("symbol") and record.get("llvm_ir")
+                        and function.metadata.get("accepted_ssa_component")
+                    },
+                    **{str(section.piece['symbol']): (section.receipt,)
+                       for section in (native_sections or {}).values()},
+                },
             )
         ),
     )

@@ -7315,9 +7315,21 @@ def _emit_repository_call_module(
     # symbol under the root's row, from its origin row, the call
     # instructions that name it and every unit whose text calls it.
     kernel_texts = {**declarations, **definitions}
+    # A linked piece's owner is the book recorded on its root at link time
+    # (``accepted_ssa_component``); its text is cited from that book.
+    from .frame_identity_book import _frame_owner_book as _piece_owner_book
+
+    piece_owners = {
+        str(function.metadata["llvm_piece"]["symbol"]): _piece_owner_book(function)
+        for function in module.functions.values()
+        if (function.metadata.get("llvm_piece") or {}).get("symbol")
+        and function.metadata.get("accepted_ssa_component")
+    }
     piece_cells = {
         piece_symbol: piece_source_cell(
             emission, entry_name, piece_symbol, piece_ir, stage=EMISSION_LLVM,
+            owner_book=piece_owners.get(piece_symbol, (None, None))[0],
+            artifact_sha256=piece_owners.get(piece_symbol, (None, None))[1],
         )
         for piece_symbol, piece_ir in linked_pieces.items()
     } if emission is not None else {}
