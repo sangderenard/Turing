@@ -36761,6 +36761,30 @@ def _fold_callsite_structural_values(
                     for effect_id, record in mutation_records.items()
                     if int(effect_id) not in rejected_nodes
                 }
+            # Program: ``failures.append(...)`` inside ``while True:`` after
+            # the folded ``if not rollback: ... return`` (dt_controller
+            # ``step_with_dt_control_used``, rollback a contract constant).
+            # Wrong record: the loop node's ``loop_state_effects`` receipt
+            # still named the rejected append; the loop's control mutation
+            # list carried it and the sequence contract derived from cells
+            # that no longer exist ("post sequence_contract_concordance ...
+            # Derived names no source cell").  Rule: a rejected effect leaves
+            # every loop's state-effect receipt with its node, as it leaves
+            # the mutation snapshot.
+            for _loop_node_id, _loop_data in graph.G.nodes(data=True):
+                _loop_attributes = _loop_data.get("attributes") or {}
+                _loop_effects = _loop_attributes.get("loop_state_effects")
+                if not _loop_effects:
+                    continue
+                _kept_effects = tuple(
+                    effect for effect in _loop_effects
+                    if int(effect.get("effect_node_id", -1)) not in rejected_nodes
+                )
+                if len(_kept_effects) != len(tuple(_loop_effects)):
+                    _loop_data["attributes"] = {
+                        **_loop_attributes,
+                        "loop_state_effects": _kept_effects,
+                    }
             remove_node(int(control_id))
             identities = graph.G.graph.get("identity_table") or {}
             return_sites_pruned_for_selected_arm = False
