@@ -39103,26 +39103,19 @@ def _class_surface_ssa_program(
         cells: list[Any] = []
         identity = str(record.get("identity") or "")
         top_field = str(field_path).split(".", 1)[0]
-        schema_row = record.get("source_record_view_schema")
-        if isinstance(schema_row, (tuple, list)) and len(schema_row) == 2:
-            cells.append(access_book.latest_ref(
-                CLASS_FIELD_DECLARATION,
-                (*tuple(schema_row), top_field),
-            ))
-        else:
-            declaration_page = access_book.pages.get(
-                CLASS_FIELD_DECLARATION.name
-            )
-            if declaration_page is not None:
-                cells.extend(
-                    access_book.latest_ref(
-                        CLASS_FIELD_DECLARATION, declaration_row,
-                    )
-                    for declaration_row in declaration_page.rows()
-                    if len(declaration_row) == 3
-                    and str(declaration_row[1]) == identity
-                    and str(declaration_row[2]) == top_field
-                )
+        # Program: dt_net_medium_edge (constant rollback), the
+        # ``_no_exchange_observed`` callsite fork's ``metrics`` layout role
+        # for ``Metrics.advanced_dt``.  Wrong record: this survey kept its
+        # own declaration join, comparing the row's bare class (``Metrics``)
+        # to the contract's qualified identity
+        # (``src.common.dt_system.dt_scaler.Metrics``), so it found no
+        # declaration cell and the access had no cause ("no source cell").
+        # Rule: the field's declaration cell is the one
+        # ``_record_field_declaration_cell`` names (schema row, else the
+        # row whose ``(module, class)`` is the qualified identity).
+        from .frame_identity_book import _record_field_declaration_cell
+
+        cells.append(_record_field_declaration_cell(record, top_field))
         cells.append(access_book.latest_ref(
             CONTRACT_DEMAND_PAGE,
             (DemandKind.PARAMETER_RECORD, identity),
