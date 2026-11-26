@@ -39652,6 +39652,64 @@ def _callsite_specialized_shell_type(
                 )
                 _project_call_result_record_identity(caller, int(node_id), record)
                 return
+            # Program: ``total_out = _restore_type(total, ref_dt)`` in
+            # ``run_superstep`` (``dt_init: float | AbstractTensor``).  Wrong
+            # record: the reducer's call-result class read the shared
+            # ``_restore_type``, whose ``ref`` is a union, so the call result
+            # had no class in any scope; ``run_superstep``'s returned members
+            # then had none, and ``dt_system_over``'s ``advanced``/``dt_next``
+            # reached ``publish_window`` without storage.  This callsite's
+            # copy resolves its one returned value's class.  Rule: a call
+            # result with no class row of its own takes the class its
+            # callsite copy resolved for the one returned value, DERIVED from
+            # the copy's class cell and the call's own node cell, as the
+            # tuple-member transfer below does.
+            from ..common.tensors.topological_reducer import (
+                _concord_source_value_class as _result_concord_class,
+                _resolved_source_value_class as _result_resolved_class,
+                _source_numeric_scope as _result_class_scope,
+                node_identity_cell as _result_node_cell,
+            )
+            from .concordance_declarations import (
+                SOURCE_VALUE_CLASS as _RESULT_SOURCE_VALUE_CLASS,
+            )
+            from .identity_concordance import (
+                Derived as _ResultDerived,
+                current_identity_book as _result_book,
+            )
+
+            returned = next((
+                int(candidate)
+                for candidate in reversed(tuple(identities.get(str(outputs[0]), ())))
+                if int(candidate) in specialized_graph.G
+            ), None)
+            result_class, result_limbs = (
+                (None, 1) if returned is None
+                else _result_resolved_class(specialized_graph, returned)
+            )
+            caller_result_scope = _result_class_scope(caller)
+            result_page = _result_book().page(_RESULT_SOURCE_VALUE_CLASS)
+            caller_value_id = int(
+                caller.G.nodes[int(node_id)].get("value_id", node_id)
+            ) if int(node_id) in caller.G else int(node_id)
+            if (
+                result_class is not None
+                and result_page.latest((caller_result_scope, caller_value_id)) is None
+            ):
+                _result_concord_class(
+                    caller_result_scope, caller_value_id, str(result_class),
+                    precision_limbs=int(result_limbs),
+                    source="call result (callsite copy)",
+                    provenance=_ResultDerived(tuple(
+                        cell for cell in (
+                            _result_book().latest_ref(
+                                _RESULT_SOURCE_VALUE_CLASS,
+                                (_result_class_scope(specialized_graph), returned),
+                            ),
+                            _result_node_cell(caller, int(node_id)),
+                        ) if cell is not None
+                    )),
+                )
         output_ids = tuple(
             int(identities[str(name)][-1])
             for name in outputs

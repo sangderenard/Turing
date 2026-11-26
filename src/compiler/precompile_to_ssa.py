@@ -1825,6 +1825,50 @@ def _contract_physical(
     return None
 
 
+def _optional_payload_contract_physical(
+    book: Any, value: Any, *cells: Any,
+) -> tuple[dict[str, Any], Ref] | None:
+    """The physical view of an optional's PAYLOAD read from its contract row.
+
+    Program: ``telemetry[6] = metrics.dt_limit if metrics.dt_limit is not
+    None else 0.0`` (``publish_window``; ``Metrics.dt_limit`` an optional
+    scalar field).  Wrong record: the payload's ``value_type_abi`` row is the
+    union ``NoneType | float``; ``_contract_physical`` rightly posts nothing
+    for a union, so the payload, and the conditional merge built on it, had
+    no storage and the planned region storing the merge refused "index
+    assignment value extent is unknown".  The absent arm is carried by the
+    payload's separate presence value (``optional_presence_value_id``), so
+    the payload itself is only ever the material arm.  Rule: for a value the
+    builder declares an optional payload, a contract row whose arms are the
+    absent arm and exactly one material arm of the value's own dtype posts
+    that arm's storage and rank, DERIVED from the same contract cell.
+    """
+
+    for cell in cells:
+        if not isinstance(cell, Ref) or cell.page not in (
+            CANONICAL_VALUE, INGESTION_VALUE,
+        ):
+            continue
+        contract = book.current_ref(VALUE_TYPE_ABI, cell.row)
+        if contract is None:
+            continue
+        fact = book.page(VALUE_TYPE_ABI).cell(contract.row, contract.column)
+        arms = tuple(getattr(fact, "physical_alternatives", ()))
+        material = tuple(arm for arm in arms if arm.storage != "none")
+        if len(material) != 1 or len(arms) != 2:
+            return None
+        arm = material[0]
+        if str(arm.dtype) != str(value.dtype):
+            return None
+        if arm.storage == "scalar" and tuple(value.shape or ()):
+            return None
+        physical = {"storage": str(arm.storage), "rank": int(arm.rank)}
+        if str(arm.dtype) not in {"", "None", "unknown"}:
+            physical["physical_dtype"] = str(arm.dtype)
+        return physical, contract
+    return None
+
+
 def _runtime_rank_physical(
     book: Any, shape_scope: Any, value: Any,
 ) -> tuple[dict[str, Any], Ref] | None:
@@ -8971,6 +9015,12 @@ class _ControlSSABuilder(TiledObject):
         # id's canonical cell) declares them.  Rule: DERIVED from that row
         # (``_contract_physical``); an id with no contract row posts none.
         _declared = _contract_physical(book, value, *sources)
+        if not _declared and (
+            getattr(self, "source_value_descriptions", {}) or {}
+        ).get(int(value.id), {}).get("optional_presence_value_id") is not None:
+            _declared = _optional_payload_contract_physical(
+                book, value, *sources,
+            )
         if _declared:
             fact = replace(fact, **_declared[0])
             sources = (*sources, _declared[1])
