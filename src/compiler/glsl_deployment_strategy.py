@@ -39654,11 +39654,68 @@ def _callsite_specialized_shell_type(
         )
         book = current_identity_book()
         projection_scope = _call_projection_scope(caller)
+        from ..common.tensors.topological_reducer import (
+            _concord_source_value_class as _member_concord_class,
+            _resolved_source_value_class as _member_resolved_class,
+            _source_numeric_scope as _member_class_scope,
+        )
+        from .concordance_declarations import (
+            SOURCE_VALUE_CLASS as _MEMBER_SOURCE_VALUE_CLASS,
+        )
+        from .identity_concordance import Derived as _MemberDerived
+
         for member_id, projection_id in bindings:
             if int(projection_id) == int(node_id):
                 continue
             record = _source_value_record_view(specialized_graph, int(member_id))
             if record is None:
+                # Program: ``advanced, dt_next, metrics = run_superstep(...)``
+                # in ``dt_system_over``; ``run_superstep`` returns
+                # ``_restore_type(total, ref_dt), _restore_type(last, ref_dt),
+                # last_metrics``.  Wrong record: the reducer's member rule
+                # read each returned value's class in the shared callee,
+                # where ``dt_init: float | AbstractTensor`` leaves
+                # ``_restore_type`` without one class, so ``advanced`` and
+                # ``dt_next`` had no class row and no storage, and
+                # ``publish_window``'s stores of them refused "index
+                # assignment value extent is unknown".  This callsite's copy
+                # resolves each returned member's class.  Rule: a member
+                # projection with no class row of its own takes the class its
+                # callsite copy resolved for that returned member, DERIVED
+                # from the copy's class cell, the call-return sources and the
+                # projection's binding, as the record view crosses here.
+                member_class, member_limbs = _member_resolved_class(
+                    specialized_graph, int(member_id),
+                )
+                caller_class_scope = _member_class_scope(caller)
+                if member_class is not None and book.page(
+                    _MEMBER_SOURCE_VALUE_CLASS
+                ).latest((caller_class_scope, int(projection_id))) is None:
+                    _member_concord_class(
+                        caller_class_scope, int(projection_id), str(member_class),
+                        precision_limbs=int(member_limbs),
+                        source="call result member (callsite copy)",
+                        provenance=_MemberDerived(tuple(
+                            cell for cell in (
+                                book.latest_ref(
+                                    _MEMBER_SOURCE_VALUE_CLASS,
+                                    (
+                                        _member_class_scope(specialized_graph),
+                                        int(member_id),
+                                    ),
+                                ),
+                                *_callsite_return_record_sources(
+                                    caller, original, specialized_graph,
+                                    int(node_id), int(member_id),
+                                ),
+                                book.latest_ref(
+                                    CALL_RESULT_PROJECTION,
+                                    (projection_scope, int(node_id), int(projection_id)),
+                                ),
+                                node_identity_cell(caller, int(projection_id)),
+                            ) if cell is not None
+                        )),
+                    )
                 continue
             _post_source_value_record_view(
                 caller, int(projection_id), record,
