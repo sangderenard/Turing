@@ -5673,6 +5673,66 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
                         )
                         changed = True
             continue
+        node_attributes = data.get("attributes") or {}
+        node_operation = str(
+            node_attributes.get("tensor_operation")
+            or node_attributes.get("tensor")
+            or node_attributes.get("tensor_candidate")
+            or data.get("op") or data.get("type") or ""
+        ).casefold()
+        if node_operation == "cast_like" and not conditional_phi:
+            # Program: ``total_out = _restore_type(total, ref_dt)`` in
+            # ``run_superstep`` (the catalogued ``cast_like`` identity: value
+            # ``$arg0``, reference ``$arg1``).  Wrong record: the result had a
+            # descriptor (the value's extents, the reference's dtype) but no
+            # class, so it had no VALUE_TYPE_ABI and no storage;
+            # ``run_superstep`` returned classless ``advanced``/``dt_next``
+            # and ``publish_window``'s stores of them refused "index
+            # assignment value extent is unknown".  Rule: a ``cast_like``
+            # result has its REFERENCE's class (a float reference gives a
+            # float, a tensor reference an AbstractTensor), DERIVED from the
+            # node's cell and the reference's class cell.
+            cast_value_id = int(data.get("value_id", node_id))
+            if page.latest((scope, cast_value_id)) is None:
+                cast_parents = tuple(
+                    (int(parent), str(role))
+                    for parent, role in data.get("parents") or ()
+                    if str(role) not in {"callee", "func", "definition"}
+                    and int(parent) in target
+                )
+                cast_value_roles = {
+                    "operand", "value", "base", "self", "receiver", "arg:0", "arg0",
+                }
+                cast_references = tuple(
+                    parent for parent, role in cast_parents
+                    if role.casefold() not in cast_value_roles
+                )
+                if len(cast_references) == 1 and len(cast_parents) == 2:
+                    reference_value = int(
+                        target.nodes[cast_references[0]].get(
+                            "value_id", cast_references[0],
+                        )
+                    )
+                    reference_cell = book.latest_ref(
+                        SOURCE_VALUE_CLASS, (scope, reference_value),
+                    )
+                    if reference_cell is not None:
+                        reference_fact = page.cell(
+                            reference_cell.row, reference_cell.column,
+                        )
+                        _concord_source_value_class(
+                            scope, cast_value_id, str(reference_fact[0]),
+                            precision_limbs=int(reference_fact[1]),
+                            source="cast_like reference class",
+                            provenance=_Derived(tuple(dict.fromkeys(
+                                cell for cell in (
+                                    node_identity_cell(graph, int(node_id)),
+                                    reference_cell,
+                                ) if cell is not None
+                            ))),
+                        )
+                        changed = True
+            continue
         if conditional_phi:
             roles = ("body", "orelse")
         elif isinstance(expression, (ast.BinOp, ast.AugAssign, ast.Compare)):
