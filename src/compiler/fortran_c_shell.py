@@ -11914,12 +11914,52 @@ def _field_slot_ops(
         for parent, role in loop.get("parents") or ()
         if str(role) == "iterable"
     }
+    # Program: dt_controller ``floor_reasons = ()`` then, in one arm,
+    # ``floor_reasons = tuple(reasons)``, then ``len(floor_reasons)``.
+    # Wrong record: the snapshot arm was born as a sequence but the ``()``
+    # display stayed a record, so the merge (promoted into its initial
+    # arena) named no declared storage and ``len`` became an unaccounted
+    # formal.  Rule: a tuple display that a tuple ``aggregate_phi`` merges
+    # with a tuple sequence (a snapshot) is born as a local sequence of its
+    # members, as an iterated tuple display is.
+    def _tuple_snapshot_arm(arm_data: Mapping[str, Any]) -> bool:
+        arm_attributes = arm_data.get("attributes") or {}
+        return (
+            arm_attributes.get("aggregate_kind") == "tuple"
+            and arm_attributes.get("producer_kind")
+            == "aggregate_materialization"
+        )
+
+    merged_tuple_display_ids = set()
+    for _phi_id, phi in graph_obj.nodes(data=True):
+        phi_attributes = phi.get("attributes") or {}
+        if not (
+            phi_attributes.get("producer_kind") == "aggregate_phi"
+            and phi_attributes.get("aggregate_kind") == "tuple"
+        ):
+            continue
+        arms = tuple(
+            int(parent) for parent, role in phi.get("parents") or ()
+            if str(role) in {"body", "orelse"} and parent in graph_obj
+        )
+        if not any(_tuple_snapshot_arm(graph_obj.nodes[arm]) for arm in arms):
+            continue
+        merged_tuple_display_ids.update(
+            arm for arm in arms
+            if (graph_obj.nodes[arm].get("attributes") or {}).get(
+                "aggregate_kind"
+            ) == "tuple"
+            and (graph_obj.nodes[arm].get("attributes") or {}).get(
+                "producer_kind"
+            ) == "aggregate"
+        )
     for node_id in sorted(graph_obj.nodes(), key=lambda value: int(value)):
         data = graph_obj.nodes[node_id]
         attributes = data.get("attributes") or {}
         aggregate_kind = attributes.get("aggregate_kind")
         snapshot = (aggregate_kind == "tuple" and (
             attributes.get("producer_kind") == "aggregate_materialization"
+            or int(node_id) in merged_tuple_display_ids
             or (
                 attributes.get("producer_kind") == "aggregate"
                 and isinstance(data.get("expr_obj"), ast.Tuple)

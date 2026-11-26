@@ -989,7 +989,7 @@ def _promote_conditional_sequence_aliases(
         SequenceBlock, SequenceQueryBlock, WhileBlock,
     )
 
-    copyable_sequence_kinds = {"list", "bytes", "bytearray"}
+    copyable_sequence_kinds = {"list", "bytes", "bytearray", "tuple"}
     # ``unique`` is the physical policy recorded by the sequence-contract
     # concordance for mapping/set storage. Late control planning may no
     # longer have the frontend's ``dict``/``set`` spelling, but it still has
