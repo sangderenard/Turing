@@ -9481,6 +9481,30 @@ class _ControlSSABuilder(TiledObject):
             if merged_names and binding_names.get(int(source_id), set()) - merged_names
         )
 
+    def _entry_presence_arm(
+        self, value_id: Any, expression: ControlExpression,
+    ) -> bool:
+        """An arm value that is its optional field's presence Input.
+
+        Program: ``t = rejected; if t: t = (ctrl.dt_min is not None)`` (the
+        exception hoist's spelling of ``rejected and ctrl.dt_min is not
+        None``).  The arm's value is the ProgramABI presence Input, a
+        function-entry formal: it is read, never defined in the arm.
+        Claiming it as the arm's product would give the formal a second,
+        instruction-less definition.  Rule: lower the presence expression
+        (the formal and its bool physical, as a direct predicate does) and
+        let the carried merge read that formal.
+        """
+
+        if not (
+            expression.op == "optional_presence"
+            and expression.value_id is not None
+            and int(expression.value_id) == int(value_id)
+        ):
+            return False
+        self.lower_control_expression(expression)
+        return True
+
     def _carried_name_arm(
         self,
         arm_id: Any,
@@ -20756,6 +20780,8 @@ class _ControlSSABuilder(TiledObject):
         values_before_body = dict(self.external_values)
         self.lower(conditional.body, path=f"{path}.body")
         for value_id, expression in conditional.body_value_expressions:
+            if self._entry_presence_arm(value_id, expression):
+                continue
             # Bind the reducer's exact arm identity. ``result_override``
             # prevents the expression lowerer from minting a parallel value;
             # ``lower_control_expression`` posts the operand-derived binding.
@@ -20880,6 +20906,8 @@ class _ControlSSABuilder(TiledObject):
         if conditional.orelse is not None:
             self.lower(conditional.orelse, path=f"{path}.orelse")
         for value_id, expression in conditional.orelse_value_expressions:
+            if self._entry_presence_arm(value_id, expression):
+                continue
             result = self.produced_value(
                 int(value_id), claim_provisional_definition=True,
                 cause=(conditional_cell,),

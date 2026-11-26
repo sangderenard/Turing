@@ -13725,6 +13725,29 @@ def _graph_control_expression(
         return ControlExpression("value", value_id=node_id, read=read)
     expression = data.get("expr_obj")
     attributes = data.get("attributes") or {}
+    if attributes.get("binding_kind") == "program_abi_optional_presence":
+        # Program: dt_controller ``if rejected and ctrl.dt_min is not None``
+        # in a function with a ``raise``: ``_hoist_exception_calls`` spells
+        # the BoolOp ``t = rejected; if t: t = (ctrl.dt_min is not None)``,
+        # and ``_lower_optional_record_presence_graph`` turned that Compare
+        # into the field's presence Input.  Wrong record: the Input was a
+        # plain ``value`` leaf, so the name-carried arm named an id no arm
+        # binds (``carried-name-arm-missing``).  Rule: the presence Input IS
+        # the optional-presence expression of its ProgramABI field -- the
+        # same expression a direct ``if ctrl.dt_min is not None`` lowers.
+        record = dict(
+            graph_obj.graph.get("parameter_record_abi") or {}
+        ).get(str(attributes.get("program_abi_parameter")), {})
+        return ControlExpression(
+            "optional_presence",
+            value_id=node_id,
+            program_abi_parameter=str(attributes["program_abi_parameter"]),
+            program_abi_field=str(attributes["program_abi_field"]),
+            program_abi_record=(
+                None if record.get("identity") is None
+                else str(record["identity"])
+            ),
+        )
     literal = attributes.get("value", data.get("constant"))
     if isinstance(expression, ast.Constant):
         literal = expression.value
