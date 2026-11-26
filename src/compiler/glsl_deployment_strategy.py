@@ -39728,10 +39728,8 @@ def _callsite_specialized_shell_type(
                                         int(member_id),
                                     ),
                                 ),
-                                *_callsite_return_record_sources(
-                                    caller, original, specialized_graph,
-                                    int(node_id), int(member_id),
-                                ),
+                                # A scalar member has no record view, so
+                                # the record-return sources do not apply.
                                 book.latest_ref(
                                     CALL_RESULT_PROJECTION,
                                     (projection_scope, int(node_id), int(projection_id)),
