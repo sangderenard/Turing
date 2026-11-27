@@ -56225,6 +56225,31 @@ def _class_surface_ssa_program(
                             ) is not None
                         ):
                             result_is_caller_formal = True
+                        # Program: ``metrics = coerce_metrics(metrics)`` in
+                        # ``step_with_dt_control_used`` (``coerce_metrics``
+                        # returns its record formal).  Wrong record: the call
+                        # result is frame-aliased to the caller's actual (262,
+                        # the ``Metrics`` handle, ``opaque_ref``), and this path
+                        # republished the callee formal's untyped view onto
+                        # it ("incomplete producer publication ... unresolved
+                        # evidence cannot erase resident type 'opaque_ref'").
+                        # Rule: as for a list above, a call that returns its
+                        # argument's own record reads the actual's row.  It
+                        # does not redefine it with the callee's view.  The
+                        # record is proven on the caller's side, because the
+                        # aliased actual is a record of the caller's table.
+                        # A handle-only callee formal (``coerce_metrics(value)``
+                        # has no record table) carries no record view of its
+                        # own.
+                        if (
+                            aliased_return_argument_index is not None
+                            and caller_record_table is not None
+                            and aliased_return_argument_index < len(call_arguments)
+                            and int(call_arguments[
+                                int(aliased_return_argument_index)
+                            ].id) in caller_record_table.records
+                        ):
+                            result_is_caller_formal = True
                         if not result_is_caller_formal:
                             # The caller-side placeholder may predate source-call
                             # linking and therefore carry no useful type.  A
