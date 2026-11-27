@@ -313,8 +313,24 @@ def frame_aliased_result_binding(instruction, callee, *, book=None, record=None,
     if len(bindings) != 1 or bindings[0][0] not in {"caller_value", "caller_alias", "caller_storage"}:
         raise ConcordanceRefusal("frame-aliased result has no exact recorded caller storage")
     actual = instruction.args[position]
-    if int(actual.id) != int(bindings[0][1]):
-        raise ConcordanceRefusal("frame-aliased result operand disagrees with recorded caller storage")
+    # Program: ``ok, m = _advance(m, x)`` then ``m = coerce_metrics(m)``, both
+    # returning their record formal.  Wrong record: the second call's frame
+    # binding names ``_advance``'s frame-aliased result (6) while its emitted
+    # operand is that result's physical storage, the caller's formal (0) --
+    # the argument builder reads it through ``physical_caller_storage`` --
+    # so comparing the two spellings refused one identity.  Rule: the record
+    # names an identity and the operand spells its storage; they agree when
+    # their terminal residents on the caller's planning concordance agree
+    # (``resolved_concordant_alias_bindings``), and genuinely different
+    # storage still refuses.
+    recorded = int(bindings[0][1])
+    if int(actual.id) != recorded:
+        from .identity_concordance import resolved_concordant_alias_bindings
+        residents = resolved_concordant_alias_bindings(
+            cell.row[-1], page=book.page("planning_value_concordance"),
+        )
+        if residents.get(int(actual.id), int(actual.id)) != residents.get(recorded, recorded):
+            raise ConcordanceRefusal("frame-aliased result operand disagrees with recorded caller storage")
     return formal_id, position, actual, current
 
 
