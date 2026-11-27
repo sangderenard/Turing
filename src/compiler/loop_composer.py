@@ -3011,6 +3011,22 @@ def evaporate_unrolled_loops(
             int(node_id) for node_id, data in graph.G.nodes(data=True)
             if isinstance(data.get("expr_obj"), ast.If)
         )
+        # Program: ``dt_net_medium_edge`` ``run_superstep(..., targets)`` with
+        # ``targets.energy_exchange_fraction: float | None`` never tested
+        # against ``None``.  Wrong record: the presence lowering gave the
+        # field its canonical presence Input and posted its
+        # ``optional_record_presence_receipts`` row, but the Input has no
+        # graph consumer, so this ancestry pruning deleted it while the
+        # receipt survived; ``materialize_parameter_record_abi`` then found a
+        # receipt naming no node ("optional presence is neither a minted SSA
+        # value nor an authored graph value: 370").  Rule: a presence Input a
+        # receipt names is a ProgramABI formal -- the caller owns that cell --
+        # and is live, as a retained loop is: the ABI, not dataflow, keeps it.
+        live.update(
+            int(node_id) for node_id, data in graph.G.nodes(data=True)
+            if (data.get("attributes") or {}).get("binding_kind")
+            == "program_abi_optional_presence"
+        )
         # Loop plans are snapshots taken before evaporation rewrites the
         # graph.  A sibling/nested rewrite can legitimately remove IDs still
         # named by a retained plan; only live graph nodes may seed ancestry.
