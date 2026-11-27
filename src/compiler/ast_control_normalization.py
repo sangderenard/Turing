@@ -1376,6 +1376,124 @@ def _normalize_set_constructor(
     return tuple(receipts)
 
 
+def _normalize_dataclass_factory_defaults(
+    tree: ast.Module, bindings: Any = None,
+) -> tuple[dict[str, Any], ...]:
+    """Spell an omitted ``default_factory=list``/``dict`` field as ``[]``/``{}``.
+
+    Program: llvm_dt_system's generated ``advance_pieces`` builds
+    ``Metrics(max_vel=..., ..., pub_limits_present=...)`` without
+    ``unresolved_report``, whose dataclass field is
+    ``field(default_factory=list)``.  Wrong record: the call graph had no
+    ``kw:unresolved_report`` operand, so record-literal materialization left
+    the table field off the constructed record; ``coerce_metrics``'s copy
+    then demanded the table's storage from a caller record that had none
+    ("... bound to caller record 262, which has no such field").  Rule:
+    Python evaluates the factory once per construction, at the call, so an
+    omitted list/dict factory field IS an authored ``[]``/``{}`` keyword of
+    that call; the compiler already lowers a display to its own storage.
+
+    The class is read only from its declared dataclass metadata (no factory
+    is called).  The callee name resolves through the definition's own
+    globals (``tree._python_globals``, set for pursued definitions), else a
+    single module-level ``from M import Name``, else ``bindings``; a name the
+    tree assigns, defines or takes as a parameter is not proven and is left.
+    """
+
+    import dataclasses
+    import importlib
+
+    factories = {
+        list: lambda: ast.List(elts=[], ctx=ast.Load()),
+        dict: lambda: ast.Dict(keys=[], values=[]),
+    }
+    local = set()
+    imports: dict[str, list[ast.ImportFrom]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            local.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local.add(node.name)
+        elif isinstance(node, ast.arg):
+            local.add(node.arg)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            local.update(node.names)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imports.setdefault(alias.asname or alias.name, []).append(node)
+    module_globals = getattr(tree, "_python_globals", None)
+
+    def resolve(name: str) -> Any:
+        if name in local:
+            return None
+        found = imports.get(name, ())
+        if len(found) > 1:
+            return None
+        if len(found) == 1:
+            statement = found[0]
+            if statement.level or not statement.module or statement not in tree.body:
+                return None
+            imported = next(
+                alias.name for alias in statement.names
+                if (alias.asname or alias.name) == name
+            )
+            try:
+                return getattr(importlib.import_module(statement.module), imported)
+            except (ImportError, AttributeError):
+                return None
+        if isinstance(module_globals, dict) and name in module_globals:
+            return module_globals[name]
+        if isinstance(bindings, dict):
+            return bindings.get(name)
+        return None
+
+    receipts: list[dict[str, Any]] = []
+
+    class Rewriter(ast.NodeTransformer):
+        def visit_Call(self, node):  # noqa: N802
+            node = self.generic_visit(node)
+            if not isinstance(node.func, ast.Name):
+                return node
+            if any(isinstance(argument, ast.Starred) for argument in node.args) or any(
+                keyword.arg is None for keyword in node.keywords
+            ):
+                return node
+            owner = resolve(node.func.id)
+            if not (isinstance(owner, type) and dataclasses.is_dataclass(owner)):
+                return node
+            init_fields = [item for item in dataclasses.fields(owner) if item.init]
+            if len(node.args) > len(init_fields):
+                return node
+            supplied = {item.name for item in init_fields[:len(node.args)]}
+            supplied.update(keyword.arg for keyword in node.keywords)
+            added = []
+            for item in init_fields:
+                factory = factories.get(item.default_factory)
+                if item.name in supplied or factory is None:
+                    continue
+                node.keywords.append(ast.copy_location(
+                    ast.keyword(arg=item.name, value=ast.copy_location(factory(), node)),
+                    node,
+                ))
+                added.append(item.name)
+            if added:
+                receipts.append({
+                    "line": int(getattr(node, "lineno", -1)),
+                    "column": int(getattr(node, "col_offset", -1)),
+                    "constructor": f"{owner.__module__}.{owner.__qualname__}",
+                    "factory_fields": tuple(added),
+                })
+            return node
+
+    Rewriter().visit(tree)
+    if receipts:
+        ast.fix_missing_locations(tree)
+    return tuple(receipts)
+
+
 _MAPPING_ANNOTATIONS = frozenset({
     "dict", "Dict", "Mapping", "MutableMapping", "defaultdict",
     "OrderedDict",

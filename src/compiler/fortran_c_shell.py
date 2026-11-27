@@ -94,6 +94,7 @@ from .ast_control_normalization import (
     _normalize_builtin_divmod as _normalize_builtin_divmod,
     _normalize_mapping_get as _normalize_mapping_get,
     _normalize_set_constructor as _normalize_set_constructor,
+    _normalize_dataclass_factory_defaults as _normalize_dataclass_factory_defaults,
     _normalize_direct_tail_recursion as _normalize_direct_tail_recursion,
     _normalize_none_default_assignments as _normalize_none_default_assignments,
     _filter_torch_device_placement as _filter_torch_device_placement,
@@ -66462,6 +66463,9 @@ def _lower_ast_source_to_ssa_impl(
     chained_comparison_receipts.extend(_normalize_builtin_divmod(tree))
     chained_comparison_receipts.extend(_normalize_mapping_get(tree))
     chained_comparison_receipts.extend(_normalize_set_constructor(tree))
+    chained_comparison_receipts.extend(
+        _normalize_dataclass_factory_defaults(tree, python_bindings)
+    )
     # Exception conversion runs after source pursuit has resolved native call
     # identities, before ProcessGraph ingestion; see source_control_normalizers.
     from .source_exception_ingestion import ingest_exception_syntax
@@ -66923,6 +66927,9 @@ def _lower_ast_source_to_ssa_impl(
         )
         chained_comparison_receipts.extend(
             _normalize_set_constructor(discovered_tree)
+        )
+        chained_comparison_receipts.extend(
+            _normalize_dataclass_factory_defaults(discovered_tree)
         )
         short_circuit_receipts.extend(
             _normalize_binary_short_circuit(discovered_tree)

@@ -5015,6 +5015,13 @@ def _expand_unresolved_ast_parents(
             discovered_module = ast.Module(
                 body=[source_definition], type_ignores=[]
             )
+            # The definition's own name bindings, for normalizers that must
+            # resolve a callee name to its declared class (an omitted
+            # dataclass ``default_factory`` field): the live callable's
+            # globals, never a guess from the spelling.
+            discovered_module._python_globals = getattr(
+                source_target, "__globals__", None,
+            )
             for normalize in source_ast_normalizers:
                 normalize(discovered_module)
             ast.fix_missing_locations(discovered_module)
