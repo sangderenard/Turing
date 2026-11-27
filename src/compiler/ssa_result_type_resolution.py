@@ -440,6 +440,24 @@ def settle_call_result_types(functions, emit_outputs, function_values):
                             if len(candidates) != 1:
                                 continue
                             source, proof = candidates[0]
+                        elif isinstance(position, int) and positions:
+                            # Program: ``ok, m = _advance(x)`` where
+                            # ``_advance`` returns a constructed Metrics whose
+                            # Ret carries 27 slots and the call keeps 22
+                            # (``output_positions`` 0, 5, 6, ... skip the
+                            # unmaterialized table members).  Wrong record: the
+                            # GEP's ``aggregate_index`` (a Ret ABI slot, 6)
+                            # indexed ``output_pairs`` (ordered like
+                            # ``output_ids``), so target 321 was fed Ret[6]
+                            # by the id path and Ret[11] here, and the fixed
+                            # point flipped its type forever.  Rule: an
+                            # aggregate index names a Ret slot; the call's
+                            # ``output_positions`` map it to its pair.
+                            matches = [index for index, slot in enumerate(positions)
+                                       if slot == position]
+                            if len(matches) != 1:
+                                continue
+                            source, proof = output_pairs[matches[0]]
                         elif isinstance(position, int) and 0 <= position < len(output_pairs):
                             source, proof = output_pairs[position]
                         else:

@@ -45195,7 +45195,24 @@ def _class_surface_ssa_program(
                             dtype=str(dtype),
                             accounting={"optional_inactive_payload": True},
                         )
-                        constants.append(Instr("Const", [], payload, attributes={"value": 0}))
+                        # Program: ``Metrics(...)`` built without
+                        # ``advanced_dt`` (optional float64).  Wrong record:
+                        # the inactive payload Const held the Python int 0
+                        # typed float64, refused by the constant
+                        # materialization audit ("exact integer domain
+                        # int64").  Rule: the stand-in literal is the zero
+                        # of the payload's own dtype kind.
+                        from ..transmogrifier.dtype_layout import resolve as _resolve_dtype
+                        _payload_layout = _resolve_dtype(str(dtype))
+                        constants.append(Instr("Const", [], payload, attributes={
+                            "value": (
+                                False if _payload_layout is not None
+                                and _payload_layout.kind == "bool"
+                                else 0.0 if _payload_layout is not None
+                                and _payload_layout.kind == "float"
+                                else 0
+                            ),
+                        }))
                         values[int(payload.id)] = payload
                     payload.accounting = {
                         **dict(payload.accounting or {}),
