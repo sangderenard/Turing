@@ -57215,6 +57215,46 @@ def _class_surface_ssa_program(
                                     )
                                     union_outputs[int(caller_result_id)] = members
                                     union_outputs[int(record.callsite_id)] = members
+                                # Program: llvm_dt_system's ``advance_pieces``
+                                # (``metrics = Metrics(...); return True,
+                                # metrics``), linking the piece calls inside
+                                # it.  Wrong record: the constructed record
+                                # (377) has a posted return layout of 26
+                                # physical members, but this rebuild published
+                                # its ``structural_record_result`` handle in
+                                # the one authored slot.  The Ret shrank to
+                                # ``(ok, 377)``, and the caller's linker found
+                                # an output with no SSA identity ("physical
+                                # structure lacks SSA identity ... 377").
+                                # Rule: an authored record output whose return
+                                # layout is posted publishes that layout's
+                                # members, as the public-return settlement
+                                # expands it.  A handle stands only for a
+                                # record with no posted layout.
+                                caller_values = function_values(caller)
+                                for output_id, layout in (
+                                    _concordant_record_return_layouts(caller).items()
+                                ):
+                                    if int(output_id) not in {
+                                        int(output_aliases.get(int(value_id), int(value_id)))
+                                        for value_id in source_output_ids
+                                    } | set(map(int, source_output_ids)):
+                                        continue
+                                    members = tuple(
+                                        returned.get(int(member_id))
+                                        or caller_values.get(int(member_id))
+                                        for member_id in layout
+                                    )
+                                    if layout and all(
+                                        member is not None for member in members
+                                    ):
+                                        for value_id in source_output_ids:
+                                            if int(output_aliases.get(
+                                                int(value_id), int(value_id),
+                                            )) == int(output_id) or int(value_id) == int(output_id):
+                                                union_outputs.setdefault(
+                                                    int(value_id), members,
+                                                )
                                 selected_outputs = []
                                 for value_id in source_output_ids:
                                     union_frame = union_outputs.get(
