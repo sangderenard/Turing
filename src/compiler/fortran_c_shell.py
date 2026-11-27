@@ -94,7 +94,6 @@ from .ast_control_normalization import (
     _normalize_builtin_divmod as _normalize_builtin_divmod,
     _normalize_mapping_get as _normalize_mapping_get,
     _normalize_set_constructor as _normalize_set_constructor,
-    _normalize_dataclass_factory_defaults as _normalize_dataclass_factory_defaults,
     _normalize_direct_tail_recursion as _normalize_direct_tail_recursion,
     _normalize_none_default_assignments as _normalize_none_default_assignments,
     _filter_torch_device_placement as _filter_torch_device_placement,
@@ -3457,6 +3456,25 @@ def _linked_caller_member(
                     resolved.add(int(caller_member))
                     sequence_members.add(int(caller_member))
                 continue
+        if (
+            caller_field is None
+            and member[0] == "sequence"
+            and field.storage is SSARecordFieldStorage.SEQUENCE
+        ):
+            # Program: ``ok, metrics = advance(state, dt); metrics =
+            # coerce_metrics(metrics)``, where ``advance`` builds a Metrics
+            # without ``unresolved_report`` (``default_factory=list``) and a
+            # consumer downstream of ``coerce_metrics`` reads the table.  Wrong
+            # record: the callee's table member had no caller member, and this
+            # refused ("... bound to caller record 262, which has no such
+            # field").  Rule (owner, 2026-11-27): record fields materialize
+            # lazily and the caller owns memory.  A table the caller's record
+            # never materialized is not present here, so the callee's member
+            # is a missing storage slot.  The frame-storage completion
+            # propagates it into the caller's formals, up to whoever owns the
+            # memory, the same way an ordinary dataclass's untouched
+            # ``default_factory`` field is born in its user's frame.
+            return None
         if caller_field is None:
             raise ValueError(
                 f"{caller_symbol} callsite {record.callsite_id}: callee "
@@ -49758,6 +49776,57 @@ def _class_surface_ssa_program(
                                 "unbound_empty_result_fields"
                             ] = tuple(receipts)
                             continue
+                        if (
+                            resident is None
+                            and field.storage is SSARecordFieldStorage.SEQUENCE
+                            and not any(
+                                str(
+                                    node_data.get("type")
+                                    or node_data.get("op") or ""
+                                ).casefold() in {"getattr", "setattr"}
+                                and str((
+                                    node_data.get("attributes") or {}
+                                ).get("attribute")) == str(field.name)
+                                for _node_id, node_data in caller_graph.nodes(
+                                    data=True
+                                )
+                            )
+                        ):
+                            # Program: ``ok, metrics = advance(state, dt);
+                            # metrics = coerce_metrics(metrics)`` in
+                            # ``step_with_dt_control_used``: ``advance`` builds
+                            # Metrics without ``unresolved_report``, and this
+                            # caller never reads or writes it.  Wrong record:
+                            # ``coerce_metrics``'s view publishes the table, and
+                            # the receiver, which never materialized it, refused
+                            # ("returned record formal lacks receiver field").
+                            # Rule (owner, 2026-11-27, option 2): the caller
+                            # owns this storage.  The callee's table members
+                            # are missing frame-storage slots, and
+                            # ``_linked_caller_member`` leaves them to the
+                            # frame-storage completion, which grows the
+                            # caller's formals up to the memory owner.  The
+                            # receiver therefore holds no view of the field.
+                            # A caller that touches the field materializes it
+                            # and is bound below.
+                            receipts = list(
+                                all_functions[caller_symbol].metadata.get(
+                                    "caller_owned_sequence_result_fields", ()
+                                ) or ()
+                            )
+                            receipt = {
+                                "callee": str(callee_symbol),
+                                "callsite_id": int(planned_call.callsite_id),
+                                "record": str(root.identity),
+                                "field": str(field.name),
+                                "sequence_id": int(field.sequence_id),
+                            }
+                            if receipt not in receipts:
+                                receipts.append(receipt)
+                            all_functions[caller_symbol].metadata[
+                                "caller_owned_sequence_result_fields"
+                            ] = tuple(receipts)
+                            continue
                         if resident is None or (
                             resident.storage != field.storage
                             or resident.storage_identity != field.storage_identity
@@ -66509,9 +66578,6 @@ def _lower_ast_source_to_ssa_impl(
     chained_comparison_receipts.extend(_normalize_builtin_divmod(tree))
     chained_comparison_receipts.extend(_normalize_mapping_get(tree))
     chained_comparison_receipts.extend(_normalize_set_constructor(tree))
-    chained_comparison_receipts.extend(
-        _normalize_dataclass_factory_defaults(tree, python_bindings)
-    )
     # Exception conversion runs after source pursuit has resolved native call
     # identities, before ProcessGraph ingestion; see source_control_normalizers.
     from .source_exception_ingestion import ingest_exception_syntax
@@ -66973,9 +67039,6 @@ def _lower_ast_source_to_ssa_impl(
         )
         chained_comparison_receipts.extend(
             _normalize_set_constructor(discovered_tree)
-        )
-        chained_comparison_receipts.extend(
-            _normalize_dataclass_factory_defaults(discovered_tree)
         )
         short_circuit_receipts.extend(
             _normalize_binary_short_circuit(discovered_tree)
