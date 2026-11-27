@@ -934,6 +934,30 @@ def scalar_region_formal(callee, formal):
     return not formal.shape
 
 
+def scalar_region_storage_dtype(callee, formal):
+    """The storage type of a scalar region formal: its posted physical row.
+
+    Program: ``if bool(soft_channels.any().item()) or ...`` in
+    ``step_with_dt_control_used``; planned region 13 takes ``.item()`` (286),
+    a logical bool whose ``ssa_value`` row posts physical ``float64`` (an
+    AbstractTensor bool is stored as 0.0/1.0), from the caller's ``.any()``
+    (284), the same bool/float64.  Wrong record: the scalar-region rule
+    read the formal's resident ``dtype`` (``bool``) as its storage type and
+    compared it with the actual's physical ``float64``, refusing a call
+    whose two sides' posted rows agree ("incompatible physical call
+    inputs").  Rule: post first, accounting is a view.  A scalar region
+    formal's storage type is the physical dtype its own row posts; only a
+    row that posts none leaves its resident dtype to decide.
+    """
+    from .ssa_record_return_state import posted_ssa_value_fact
+
+    fact = posted_ssa_value_fact(callee, int(formal.id))
+    physical = None if fact is None else getattr(fact, 'physical_dtype', None)
+    if physical not in (None, '', 'unknown'):
+        return str(physical)
+    return formal.dtype
+
+
 def physical_call_input_conflicts(functions):
     """Collect the whole frontier before inference mutates any value types."""
     conflicts = []
@@ -958,7 +982,7 @@ def physical_call_input_conflicts(functions):
                     actual_type = (actual.accounting or {}).get('physical_dtype') or actual.dtype
                     formal_type = (formal.accounting or {}).get('physical_dtype') or formal.dtype
                     if scalar_region_formal(callee, formal):
-                        formal_type = formal.dtype
+                        formal_type = scalar_region_storage_dtype(callee, formal)
                     if (actual_type in {None, '', 'unknown', 'ptr'} or formal_type in {None, '', 'unknown', 'ptr'}
                             or actual_type == formal_type):
                         continue
@@ -1642,7 +1666,7 @@ def _adapt_physical_call_inputs_round(
                         else:
                             source_dtype = accounting.get('physical_dtype') or actual.dtype
                         if scalar_region:
-                            target_dtype = formal.dtype
+                            target_dtype = scalar_region_storage_dtype(callee, formal)
                         elif ((formal.accounting or {}).get('program_abi_parameter')
                               and (formal.accounting or {}).get('physical_dtype')
                               and (formal.accounting or {}).get('program_abi_storage')

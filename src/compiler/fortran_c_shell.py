@@ -60204,7 +60204,11 @@ def _class_surface_ssa_program(
                         actual_storage_dtype = (actual.accounting or {}).get("physical_dtype") or actual_dtype
                         formal_storage_dtype = formal_accounting.get("physical_dtype") or formal_dtype
                         if scalar_region_formal(callee, formal):
-                            formal_storage_dtype = formal_dtype
+                            # The formal's posted physical row decides, as in
+                            # ``physical_call_input_conflicts`` (see
+                            # ``scalar_region_storage_dtype``).
+                            from .ssa_call_input_adapters import scalar_region_storage_dtype
+                            formal_storage_dtype = scalar_region_storage_dtype(callee, formal)
                         if (actual_is_physical and formal_is_physical
                                 and actual_storage_dtype not in {"", "unknown"}
                                 and formal_storage_dtype not in {"", "unknown"}
