@@ -45029,6 +45029,52 @@ def _class_surface_ssa_program(
                     )
                     if sequence is None:
                         continue
+                    # Program: ``Metrics(..., unresolved_report=[])`` (an
+                    # omitted ``default_factory=list`` field, or an authored
+                    # empty display).  Wrong record: an empty display proves
+                    # no element type, so its arena kept column dtype
+                    # ``unknown`` while the record field declares
+                    # ``token: int64``; the callee view of the same field
+                    # (``coerce_metrics``) is int64, and the returned-record
+                    # binding refused ("incompatible receiver layout").  Rule:
+                    # as for a parameter's field arena (c628), an unknown
+                    # column is completed from the field's declared columns,
+                    # and a proven column that disagrees refuses by name.
+                    declared_columns = tuple(field.get("columns") or ())
+                    if (
+                        declared_columns
+                        and len(declared_columns) == len(sequence.column_value_ids)
+                    ):
+                        resident_dtypes = tuple(sequence.column_dtypes or (
+                            ("unknown",) * len(declared_columns)
+                        ))
+                        refined_dtypes = []
+                        for resident_dtype, column in zip(
+                            resident_dtypes, declared_columns, strict=True,
+                        ):
+                            declared_dtype = str(
+                                dict(column).get("dtype") or "unknown"
+                            )
+                            if resident_dtype in {None, "unknown"}:
+                                refined_dtypes.append(declared_dtype)
+                            elif declared_dtype in {"unknown", resident_dtype}:
+                                refined_dtypes.append(resident_dtype)
+                            else:
+                                raise ValueError(
+                                    f"{symbol}: constructor field "
+                                    f"{record['identity']}.{field_name} has "
+                                    "conflicting sequence column dtypes: "
+                                    f"{resident_dtype!r} != {declared_dtype!r}"
+                                )
+                        if tuple(refined_dtypes) != tuple(resident_dtypes):
+                            sequence = replace(
+                                sequence, column_dtypes=tuple(refined_dtypes),
+                            )
+                            _frame_register_sequence(
+                                function, sequence_table, sequence,
+                                stage=RECORD_LITERAL_MATERIALIZATION,
+                                revise=True,
+                            )
                     fields.append(SSARecordFieldDescriptor(
                         str(field_name),
                         SSARecordFieldStorage.SEQUENCE,
