@@ -49711,6 +49711,57 @@ def _class_surface_ssa_program(
                                 "unbound_empty_result_fields"
                             ] = tuple(receipts)
                             continue
+                        if (
+                            resident is None
+                            and field.storage is SSARecordFieldStorage.SEQUENCE
+                            and not any(
+                                str(
+                                    node_data.get("type")
+                                    or node_data.get("op") or ""
+                                ).casefold() in {"getattr", "setattr"}
+                                and str((
+                                    node_data.get("attributes") or {}
+                                ).get("attribute")) == str(field.name)
+                                for _node_id, node_data in caller_graph.nodes(
+                                    data=True
+                                )
+                            )
+                        ):
+                            # Program: ``ok, metrics = advance(state, dt);
+                            # metrics = coerce_metrics(metrics)`` in
+                            # ``step_with_dt_control_used`` under the
+                            # constant contract.  ``advance`` builds a
+                            # ``Metrics`` without ``unresolved_report``, and the
+                            # only write to it is in a branch the contract
+                            # folded away.  Wrong record: ``coerce_metrics``'s
+                            # ABI-bound formal publishes the table's sequence
+                            # storage, the caller's receiver never
+                            # materialized the field, and the binding refused
+                            # ("returned record formal lacks receiver field").
+                            # Rule (owner, 2026-11-27): a returned sequence
+                            # field that the caller graph never reads or writes
+                            # passes through, as a storage-less field does.  The
+                            # receiver has no slot for it, so nothing
+                            # downstream of this caller can observe it.  A
+                            # caller that touches the field still refuses below.
+                            receipts = list(
+                                all_functions[caller_symbol].metadata.get(
+                                    "unobserved_sequence_result_fields", ()
+                                ) or ()
+                            )
+                            receipt = {
+                                "callee": str(callee_symbol),
+                                "callsite_id": int(planned_call.callsite_id),
+                                "record": str(root.identity),
+                                "field": str(field.name),
+                                "sequence_id": int(field.sequence_id),
+                            }
+                            if receipt not in receipts:
+                                receipts.append(receipt)
+                            all_functions[caller_symbol].metadata[
+                                "unobserved_sequence_result_fields"
+                            ] = tuple(receipts)
+                            continue
                         if resident is None or (
                             resident.storage != field.storage
                             or resident.storage_identity != field.storage_identity
