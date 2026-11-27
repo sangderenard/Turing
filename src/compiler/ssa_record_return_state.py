@@ -329,8 +329,36 @@ def frame_aliased_result_binding(instruction, callee, *, book=None, record=None,
         residents = resolved_concordant_alias_bindings(
             cell.row[-1], page=book.page("planning_value_concordance"),
         )
-        if residents.get(int(actual.id), int(actual.id)) != residents.get(recorded, recorded):
-            raise ConcordanceRefusal("frame-aliased result operand disagrees with recorded caller storage")
+        target = residents.get(recorded, recorded)
+        if residents.get(int(actual.id), int(actual.id)) != target:
+            # Program: ``while True: ok, m = _advance(m, x); m =
+            # coerce_metrics(m); ... continue``.  Wrong record: the operand is
+            # the scheduled marker's SSA value, the loop header Phi of ``m``
+            # (an SSA id), while the call record names graph id 9 (the
+            # ``_advance`` result); the residents page is keyed by graph ids,
+            # so the two spellings of one storage compared unequal.  Outside
+            # a loop the record argument's SSA id equalled its graph id and
+            # agreed only by coincidence.  Rule: the operand is identified by
+            # the graph ids the caller's ``control_value_binding`` rows bind
+            # to it; it agrees when one of them has the recorded storage's
+            # terminal resident.
+            from .concordance_declarations import CONTROL_VALUE_BINDING, ControlBinding
+            caller_scope = instruction.attributes.get("ssa_output_caller_scope")
+            bound_graph_ids = ()
+            if caller_scope is not None:
+                binding_page = book.page(CONTROL_VALUE_BINDING)
+                bound_graph_ids = tuple(
+                    int(row[1])
+                    for row in binding_page.scope_rows(caller_scope)
+                    for latest in (book.latest_ref(CONTROL_VALUE_BINDING, row),)
+                    if latest is not None
+                    for fact in (binding_page.cell(latest.row, latest.column),)
+                    if isinstance(fact, ControlBinding)
+                    and tuple(fact.ssa_value.row) == (caller_scope, int(actual.id))
+                )
+            if not any(residents.get(graph_id, graph_id) == target
+                       for graph_id in bound_graph_ids):
+                raise ConcordanceRefusal("frame-aliased result operand disagrees with recorded caller storage")
     return formal_id, position, actual, current
 
 

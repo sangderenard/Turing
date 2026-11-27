@@ -6111,9 +6111,29 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
             else:
                 detach_inputs(positive)
             positive_data = graph.nodes[positive]
+            # Program: ``while True: ok, metrics = advance(...); ...;
+            # continue`` over ``metrics: Metrics`` with optional
+            # ``dt_limit`` / ``advanced_dt``.  Wrong record: each presence
+            # Input was posted DERIVED from the formal's own value cell, so
+            # ``loop_site_facts.site_values`` walked inputs 41 and 42 back to
+            # the ``metrics`` ingestion cell and found three local nodes for
+            # one value ("loop site value has multiple local identities").
+            # Rule: a presence Input is a parameter in its own right, not a
+            # version of the record.  Its identity derives from the field's
+            # declaration and the formal's non-value evidence (authored
+            # default, scalar-parameter row); the owning parameter and field
+            # are carried in its attributes and the presence receipt.
             post_derived_node_identity(
                 view, positive,
-                (*owner_cells, field_cell),
+                (
+                    field_cell,
+                    *(
+                        cell for cell in formal_cells
+                        if cell.page.name not in {
+                            "ingestion_value", "canonical_value",
+                        }
+                    ),
+                ),
                 stage=PLANNER_STRUCTURAL_FOLD,
             )
             _set_operands(view, positive, [], cause="optional_presence_input")
@@ -52378,6 +52398,38 @@ def _class_surface_ssa_program(
                                         dominators[candidate_name] = updated
                                         settled = False
 
+                            # Program: ``while True: ok, m = _advance(m, x);
+                            # m = coerce_metrics(m); ...; if rejected:
+                            # continue; return x, m``.  Wrong record: the
+                            # loop header Phi of ``m`` takes callsite 10's
+                            # result on an incoming edge from
+                            # ``unreachable_return_control`` (the block
+                            # opened after the in-loop ``return``), a block
+                            # no path from entry reaches.  Its dominator set
+                            # is only itself, so the marker in ``while_body``
+                            # did not "dominate" it and the call was
+                            # relocated INTO that dead block, where its
+                            # operand resolved to its own result.  Rule: a
+                            # consumer on a block unreachable from entry
+                            # never executes and demands no dominance; only
+                            # reachable consumers constrain the placement.
+                            reachable_blocks = {entry_name}
+                            reachable_pending = [entry_name]
+                            while reachable_pending:
+                                reached = caller.blocks[reachable_pending.pop()]
+                                for successor in reached.successors:
+                                    if (
+                                        successor in caller.blocks
+                                        and successor not in reachable_blocks
+                                    ):
+                                        reachable_blocks.add(successor)
+                                        reachable_pending.append(successor)
+                            consumers = [
+                                (consumer_name, consumer_index)
+                                for consumer_name, consumer_index in consumers
+                                if consumer_name in reachable_blocks
+                            ]
+
                             marker_dominates = all(
                                 block.name in dominators[consumer_name]
                                 and (
@@ -56262,6 +56314,15 @@ def _class_surface_ssa_program(
                                 "result_aliases_frame": True,
                                 "semantic_result_id": int(caller_result_id),
                                 "ssa_output_call_record": record.cell,
+                                # The caller's control scope: the scope its
+                                # ``control_value_binding`` rows (graph id ->
+                                # scheduled SSA operand) are keyed by, read by
+                                # ``frame_aliased_result_binding``.
+                                "ssa_output_caller_scope": str(
+                                    (caller.metadata or {}).get(
+                                        "tensor_shape_concordance_scope"
+                                    ) or caller.name
+                                ),
                             } if aliased_return_argument_index is not None else {}),
                             **({
                                 "result_convention": "ssa.aggregate",

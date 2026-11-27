@@ -3612,13 +3612,18 @@ def materialize_retained_loop_ports(
         # and keep returns owned by this loop on their iteration value.
         port_cell = port_rows.get(int(new_value_id))
         slots = book.pages.get(RETURN_SITE_SLOT.name)
-        owned_return_spans = {
-            tuple(site) for _node, _chain, _values, site in plan.loop.return_controls
-            if site is not None
-        }
+        # Program: ``while True: ...; m = coerce_metrics(m); ...; continue;
+        # return x, m``.  Wrong record: each ``return_controls`` site is the
+        # pair ``(return_site_cell, span)``, but this set held those pairs
+        # while the test below compared bare spans against it, so no
+        # in-loop return was ever "owned"; its ``m`` slot was revised to the
+        # loop's LoopResult port (38) while the emitted edge carried the
+        # iteration value (10) -- "return-site-edge-disagreement".  Rule: a
+        # return site is its site cell; the loop owns exactly the cells its
+        # ``return_controls`` name.
         owned_return_sites = {
-            site for site, span in (graph.G.graph.get("return_site_spans") or {}).items()
-            if tuple(span) in owned_return_spans
+            site[0] for _node, _chain, _values, site in plan.loop.return_controls
+            if site is not None and site[0] is not None
         }
 
         def returned_name_cells(slot_cell: Any, site: Any) -> tuple[Any, ...]:
