@@ -544,6 +544,87 @@ def _post_result_storage_lease(
     )
 
 
+RESERVED_RESULT_STORAGE_CLAIM = "reserved_result_storage"
+
+
+def _post_reserved_storage_claim(
+    function: Any, value_id: Any, cells: Any, *, stage: Any,
+) -> Any:
+    """Claim the span layout of storage a lease reserves, on its own row.
+
+    Program: ``dt_net_medium_edge``.  ``run_superstep`` leases storage for
+    ``step_with_dt_control_used``'s ``Metrics.pub_exchange_time`` (span
+    float64 (3,), value ...5213), which becomes a caller_storage formal of
+    step; step passes it on as caller_storage to ``coerce_metrics``,
+    ``_propose_dt_pen`` and ``_apply_energy_sidechain``.  Wrong record: the
+    lease rows named the reservation but no VALUE_TYPE_ABI cell, so each of
+    those calls' input check refused ``missing_unique_span_abi``.  Rule
+    (owner, 2026-11-28): the reservation posts a type entry, its CLAIM,
+    built from the physical fields the lease already recorded and DERIVED
+    from the lease cells; the value's ``ssa_value`` row cites it.  The claim
+    is discharged by the stored value's own proof (``require_physical_layout``
+    reads ``RESERVED_RESULT_STORAGE_CLAIM`` arms), which must agree with it.
+    A row with an ABI cause already, or no span row, posts nothing.
+    """
+
+    from .concordance_declarations import (
+        SSA_VALUE, VALUE_TYPE_ABI, SSAValueFact, ValueTypeABIAlternative,
+        ValueTypeABIFact,
+    )
+    from .identity_concordance import Derived, Mode, current_identity_book
+
+    cells = _frame_cells(*cells)
+    if function is None or value_id is None or not cells:
+        return None
+    book = current_identity_book()
+    scope = _frame_book_scope(function)
+    subject = book.latest_ref(SSA_VALUE, (scope, int(value_id)))
+    if subject is None:
+        return None
+    fact = book.page(SSA_VALUE).cell(subject.row, subject.column)
+    if (not isinstance(fact, SSAValueFact) or fact.storage != "span"
+            or not isinstance(fact.physical_dtype, str)
+            or not fact.physical_dtype or fact.rank is None or fact.rank <= 0):
+        return None
+    pending, seen = [subject], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for parent, _stage in book.edges_into(current):
+            if parent.page == VALUE_TYPE_ABI:
+                return None
+            if parent.page == SSA_VALUE and parent.row == subject.row:
+                pending.append(parent)
+    claim = ValueTypeABIFact(
+        alternatives=(RESERVED_RESULT_STORAGE_CLAIM,),
+        tags=(),
+        physical_alternatives=(ValueTypeABIAlternative(
+            identity=RESERVED_RESULT_STORAGE_CLAIM,
+            storage="span",
+            dtype=fact.physical_dtype,
+            shape=tuple(fact.shape),
+            rank=int(fact.rank),
+            storage_identity=((RESERVED_RESULT_STORAGE_CLAIM,),),
+            source_cells=cells,
+        ),),
+    )
+    row = (subject.row[0], int(value_id))
+    if book.latest_ref(VALUE_TYPE_ABI, row) is not None:
+        return None
+    claim_cell = book.post(
+        VALUE_TYPE_ABI, row, claim, stage=stage,
+        provenance=Derived(cells), mode=Mode.CONCORD,
+    )
+    # The same fact writes no cell; it records the claim as the row's cause.
+    book.post(
+        SSA_VALUE, subject.row, fact, stage=stage,
+        provenance=Derived((claim_cell,)), mode=Mode.CONCORD,
+    )
+    return claim_cell
+
+
 def _argument_binding_ref(
     book: Any, callee_symbol: Any, formal_id: Any, callsite_id: Any,
     *, caller_symbol: Any = None,

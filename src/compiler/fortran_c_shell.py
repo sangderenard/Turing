@@ -144,6 +144,7 @@ from .frame_identity_book import (
     _frame_value_cell as _frame_value_cell,
     _monotonic_ssa_ids as _monotonic_ssa_ids,
     _post_result_storage_lease as _post_result_storage_lease,
+    _post_reserved_storage_claim as _post_reserved_storage_claim,
     _rebind_linked_storage_alias as _rebind_linked_storage_alias,
     _record_field_declaration_cell as _record_field_declaration_cell,
     _result_storage_lease_cell as _result_storage_lease_cell,
@@ -49452,11 +49453,22 @@ def _class_surface_ssa_program(
                         ),
                     } if field is not None else {}),
                 })
-                _post_result_storage_lease(
+                lease_cell = _post_result_storage_lease(
                     all_functions[caller_symbol], caller_symbol,
                     int(planned_call.callsite_id), old_id, new_id,
                     lease_cells, stage=FRAME_BINDING,
                 )
+                # The reservation's type CLAIM (_post_reserved_storage_claim):
+                # on the caller's storage and on the callee value it binds,
+                # both DERIVED from the lease row and its cells.
+                for claimed_function, claimed_id in (
+                    (all_functions[caller_symbol], new_id),
+                    (callee_function, old_id),
+                ):
+                    _post_reserved_storage_claim(
+                        claimed_function, claimed_id,
+                        (lease_cell, *lease_cells), stage=FRAME_BINDING,
+                    )
                 value.dtype = storage_dtype
                 value.shape = source_structure.shape
                 if field is not None:
@@ -53671,11 +53683,19 @@ def _class_surface_ssa_program(
                                 dtype=storage_dtype,
                                 shape=source_structure.shape,
                             )
-                            _post_result_storage_lease(
+                            _late_lease_cell = _post_result_storage_lease(
                                 caller, record.caller, int(record.callsite_id),
                                 source_id, caller_value_id, lease_cells,
                                 stage=FRAME_LINK,
                             )
+                            for _claimed_function, _claimed_id in (
+                                (caller, caller_value_id), (callee, source_id),
+                            ):
+                                _post_reserved_storage_claim(
+                                    _claimed_function, _claimed_id,
+                                    (_late_lease_cell, *lease_cells),
+                                    stage=FRAME_LINK,
+                                )
                             value = clone_value(
                                 source,
                                 caller_value_id,
@@ -53953,12 +53973,22 @@ def _class_surface_ssa_program(
                                             callee, callee_value_id,
                                         ),
                                     )
-                                    _post_result_storage_lease(
+                                    _field_lease_cell = _post_result_storage_lease(
                                         caller, record.caller,
                                         int(record.callsite_id),
                                         callee_value_id, caller_value_id,
                                         _field_lease_cells, stage=FRAME_LINK,
                                     )
+                                    for _claimed_function, _claimed_id in (
+                                        (caller, caller_value_id),
+                                        (callee, callee_value_id),
+                                    ):
+                                        _post_reserved_storage_claim(
+                                            _claimed_function, _claimed_id,
+                                            (_field_lease_cell,
+                                             *_field_lease_cells),
+                                            stage=FRAME_LINK,
+                                        )
                                     value = clone_value(
                                         source,
                                         caller_value_id,

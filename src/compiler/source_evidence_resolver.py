@@ -367,6 +367,32 @@ def require_physical_layout(scope: Any, value_id: int, *, book: Any = None, _see
         return UnresolvedSourceDemand(
             scope, value_id, "physical_layout", "span_abi_disagreement",
             subject, proof_cells=tuple(dict.fromkeys(proof)))
+    # A reservation's claim (frame_identity_book._post_reserved_storage_claim)
+    # is discharged by the values stored into that storage: each copied
+    # ssa_value cause of the row (the callee value it binds, the callee
+    # formal it is passed to as caller_storage) that proves its own layout
+    # must agree with the claim, and its proof joins this one.  A cause with
+    # no proof of its own (another reservation on the same chain, a cycle)
+    # leaves the claim on the lease cells it was derived from.
+    from .frame_identity_book import RESERVED_RESULT_STORAGE_CLAIM
+
+    if arms and arms[0].identity == RESERVED_RESULT_STORAGE_CLAIM:
+        claimed = (fact.physical_dtype, fact.storage, fact.rank,
+                   tuple(fact.shape), fact.arena, fact.device)
+        for stored in tuple(dict.fromkeys(proof)):
+            if stored.page != SSA_VALUE or stored.row == subject.row:
+                continue
+            layout = require_physical_layout(
+                stored.row[0], stored.row[1], book=book, _seen=_seen)
+            if not isinstance(layout, PhysicalLayoutEvidence):
+                continue
+            if (layout.physical_dtype, layout.storage, layout.rank,
+                    layout.shape, layout.arena, layout.device) != claimed:
+                return UnresolvedSourceDemand(
+                    scope, value_id, "physical_layout",
+                    "reserved_storage_claim_contradicted", subject,
+                    proof_cells=(abi_cell, stored, *layout.proof_cells))
+            proof.extend(layout.proof_cells)
     return PhysicalLayoutEvidence(
         scope, value_id, fact.physical_dtype, fact.storage, fact.rank,
         tuple(fact.shape), fact.arena, fact.device, subject,
