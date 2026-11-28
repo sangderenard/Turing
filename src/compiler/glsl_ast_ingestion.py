@@ -937,9 +937,41 @@ class _ASTExpressionParser:
         return _typed(ast.Call(func=method, args=[
             _name(target.value.id), target.slice, value], keywords=[]), element)
 
+    def _implicit_argument(self, token: _Token, formal: str,
+                           arg: ast.expr) -> ast.expr:
+        """GLSL's implicit conversion of an ``in`` actual to its formal.
+
+        GLSL 4.30 (4.1.10, 6.1) converts an ``int`` actual to a ``uint``
+        formal, and an ``int``/``uint`` actual to a ``float`` formal, at the
+        call site, as the constructor of the formal's type would.
+        Program: ``uint bump(uint x)`` called as ``bump(7u)`` and ``bump(2)``.
+        Wrong record: the ``2`` stayed an int32 literal, so at expansion
+        depth 0 the one ``bump`` body received a uint32 and an int32 actual
+        ("native union alternative has conflicting physical ProgramABI",
+        issue 8f9fd379).  A non-negative int literal is the same value at
+        the formal's width and is retyped in place; any other actual goes
+        through the formal's constructor (``uint(int)`` keeps the bit
+        pattern, ``int_bits_to_uint``).
+        """
+        actual = _type_of(arg)
+        if (formal, actual) not in {("uint", "int"), ("float", "int"),
+                                    ("float", "uint")}:
+            return arg
+        if (formal == "uint" and isinstance(arg, ast.Constant)
+                and type(arg.value) is int and arg.value >= 0
+                and getattr(arg, "_glsl_scalar_dtype", None) == "int32"):
+            arg._glsl_scalar_dtype = "uint32"
+            return _typed(arg, "uint")
+        return self._lower_call(_Token(formal, token.line, token.column), [arg])
+
     def _helper_call(self, token: _Token, signature: _HelperSignature,
                      args: Sequence[ast.expr]) -> ast.expr:
         self._arity(token, args, len(signature.parameters))
+        # An ``in`` actual takes its formal's type first (``out``/``inout``
+        # actuals are assignable places and keep theirs).
+        args = [self._implicit_argument(token, kind, arg)
+                if qualifier == "in" else arg
+                for (qualifier, kind, _formal), arg in zip(signature.parameters, args)]
         # The mutable globals the helper touches follow its authored
         # arguments (the caller's current values); then the storage buffers,
         # each the caller's own span, handed by reference.  A global is
