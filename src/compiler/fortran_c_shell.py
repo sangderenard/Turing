@@ -64917,6 +64917,24 @@ def _lower_resolved_process_graph_deployment(
 
     whole_source = entrypoint is None and selected_function_references is None
     deployment_graph = graph
+    if whole_source and not any(
+        data.get("op") is not None and not data.get("source_scope")
+        for _node, data in graph.G.nodes(data=True)
+    ):
+        # Program: ``def f(a: float) -> float: return a * 2.0`` lowered whole
+        # source, or the record-forwarding dataclass of
+        # test_provenance_writer_sources (issue 61d6e3a2).  Wrong record: the
+        # module root holds every FunctionDef body (and the installed glyph
+        # formatters) as catalogue nodes, and deployment planned that root as
+        # one more executable body.  Its catalogue Calls were bound in a graph
+        # with no lexical_read_scope, which _call_projection_scope refuses.
+        # Rule: with no module-level executable node, the root is a source
+        # catalogue, as for a selected unit.  Plan an empty module shell over
+        # the same FunctionTable; prepare_complete_catalogue still prepares
+        # every function shell.  A module WITH top-level code keeps its root.
+        from .process_graph_fusion import extract_clean_process_subgraph
+
+        deployment_graph = extract_clean_process_subgraph(graph, ())
     if selected_function_references is not None:
         selected = tuple(dict.fromkeys(map(int, selected_function_references)))
         if not selected:
