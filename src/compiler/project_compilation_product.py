@@ -8810,6 +8810,20 @@ def compile_resolved_process_graph_plan(
     effective_worker_environment["TURING_MEMORY_SYSTEM_RESERVE_BYTES"] = str(
         int(system_reserve_bytes)
     )
+    # The coordinator's expansion policy is a scoped context variable, which
+    # a subprocess does not inherit. tools/bootstrap_compiler_concordance.py
+    # scopes unroll/inline/custom-version depth 0, but its unit workers read
+    # active_contract() from the environment alone, so every unit compiled
+    # with unlimited depth (callsite custom versions included). Export the
+    # active policy through EXPANSION_ENV, as compile_project_product does for
+    # its workers; an unlimited axis removes an inherited variable.
+    from .work_contract import EXPANSION_ENV, expansion_policy
+    for field, value in expansion_policy().items():
+        variable = EXPANSION_ENV[field]
+        if value is None:
+            effective_worker_environment.pop(variable, None)
+        else:
+            effective_worker_environment[variable] = str(int(value))
     repository_root = Path(__file__).resolve().parents[2]
     records: list[dict[str, Any] | None] = [None] * len(units)
     for index, scoped_input in enumerate(plan.get("scoped_inputs") or ()):

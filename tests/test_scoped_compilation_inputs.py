@@ -405,6 +405,40 @@ def test_real_two_process_source_unit_compilation(tmp_path, monkeypatch):
         assert json.loads(line.split("=", 1)[1]) == [expected[unit["qualified_names"][0]]]
 
 
+def test_unit_workers_inherit_the_scoped_expansion_policy(tmp_path, monkeypatch):
+    # The bootstrap scopes depth 0 in its coordinator; a worker process sees
+    # only its environment, so the policy must travel there.
+    from src.compiler.work_contract import (
+        active_contract, scoped_work_contract, with_expansion_policy,
+    )
+    graph_path, _plan_path, plan, graph = _inputs(tmp_path)
+    product.publish_resolved_process_graph_inputs(graph, plan, tmp_path / "cuts")
+    for variable in ("TURING_UNROLL_DEPTH", "TURING_INLINE_DEPTH",
+                     "TURING_CUSTOM_VERSION_DEPTH"):
+        monkeypatch.delenv(variable, raising=False)
+    observed = []
+
+    class Launched(Exception):
+        pass
+
+    def launch(command, **kwargs):
+        observed.append(kwargs["env"])
+        raise Launched()
+
+    monkeypatch.setattr(product.subprocess, "Popen", launch)
+    policy = with_expansion_policy(active_contract(), {
+        "unroll_depth": None, "inline_depth": 0, "custom_version_depth": 0,
+    })
+    with scoped_work_contract(policy), pytest.raises(Launched):
+        product.compile_resolved_process_graph_plan(
+            graph_path, tmp_path / "cuts/plan.json", tmp_path / "product", jobs=1,
+        )
+    environment, = observed
+    assert environment["TURING_INLINE_DEPTH"] == "0"
+    assert environment["TURING_CUSTOM_VERSION_DEPTH"] == "0"
+    assert "TURING_UNROLL_DEPTH" not in environment
+
+
 def test_oversized_dependency_closure_is_not_serialized_or_admitted(tmp_path, monkeypatch):
     graph_path, _plan_path, plan, graph = _inputs(tmp_path)
     published = product.publish_resolved_process_graph_inputs(
