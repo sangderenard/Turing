@@ -2932,6 +2932,7 @@ def precision_section_contracts(
         # core is materialised into individual SSA operations below.
         PRECISION_SINGULAR_NAMES["Exp"],
         PRECISION_SINGULAR_NAMES["Log"],
+        PRECISION_SINGULAR_NAMES["Atan"],
     } if two_product_flavor == "fma" else set()
     contracts: list[PrecisionSectionContract] = []
 
@@ -4559,6 +4560,57 @@ class WideExpansionEmitter:
         )
         return result
 
+    def atan_wide(self, source, width: int = 2):
+        """``atan`` of an EXPANSION ``source``, as limbs: the wide twin of
+        ``atan_expansion``, whose argument is one double.
+
+        A precision section computes the argument itself wide (``asin``'s
+        ``x / sqrt((1 - x) * (1 + x))``), so rounding it to a double before
+        the core would spend the width it bought. The same identities read
+        the expansion instead: the sign of the leading limb is the sign of
+        the whole (a distilled expansion), the magnitude negates every limb,
+        ``|v| > 1`` reflects through ``pi/2 - atan(1/v)`` with ``1/v`` an
+        expansion quotient, and ``_atan_unit`` folds and evaluates the proof
+        core. nan and +-0 answer themselves; +-inf answers +-pi/2.
+        """
+
+        lead = source[0]
+        like = lead
+        zero = self.scalar_constant(0.0, like)
+        negative = self._predicate("Lt", (lead, zero))
+        magnitude = self._select_expansion(
+            negative, self._negated(source), list(source),
+        )
+        finite = self._is_finite(lead)
+        one = self._one(like, width)
+        safe = self._select_expansion(finite, magnitude, one)
+        large = self._predicate(
+            "Gt", (safe[0], self.scalar_constant(1.0, like)),
+        )
+        inverse = self.divide_expansions(
+            one, self._select_expansion(large, safe, one), width,
+        )
+        core = self._atan_unit(
+            self._select_expansion(large, inverse, safe), width,
+        )
+        half_pi = self._pi_multiple("1/2", like, width)
+        result = self._select_expansion(
+            large,
+            self.add_expansions(half_pi, self._negated(core), width),
+            core,
+        )
+        result = self._select_expansion(
+            negative, self._negated(result), result,
+        )
+        signed_half_pi = self._select_expansion(
+            negative, self._negated(half_pi), half_pi,
+        )
+        return self._select_expansion(
+            self._any(self._is_nan(lead), self._predicate("Eq", (lead, zero))),
+            self._special(lead, width),
+            self._select_expansion(finite, result, signed_half_pi),
+        )
+
     def atan2_expansion(self, y, x, width: int = 2):
         """Correctly rounded ``math.atan2(y, x)``, as limbs.
 
@@ -5095,10 +5147,11 @@ def lower_precision_operations(
     sqrt_name = PRECISION_SINGULAR_NAMES["Sqrt"]
     exp_name = PRECISION_SINGULAR_NAMES["Exp"]
     log_name = PRECISION_SINGULAR_NAMES["Log"]
+    atan_name = PRECISION_SINGULAR_NAMES["Atan"]
     neg_name = PRECISION_SINGULAR_NAMES["neg"]
     expandable = {
         add_name, sub_name, mul_name, div_name, sqrt_name, exp_name,
-        log_name, neg_name, PRECISION_PACK_NAME,
+        log_name, atan_name, neg_name, PRECISION_PACK_NAME,
     }
 
     counts = {name: 0 for name in expandable}
@@ -5571,6 +5624,7 @@ def lower_precision_operations(
             sqrt_expansion = emitter.sqrt_expansion
             exp_expansion = emitter.exp_expansion
             log_expansion = emitter.log_expansion
+            atan_wide = emitter.atan_wide
 
             def collapse(parts_of, original):
                 """Define the ORIGINAL value as the sum of its limbs.
@@ -5988,7 +6042,7 @@ def lower_precision_operations(
                     counts[operation] += 1
                     continue
 
-                if operation in {exp_name, log_name}:
+                if operation in {exp_name, log_name, atan_name}:
                     width = max(int(
                         instruction.attributes.get("precision_limbs") or 2
                     ), 2)
@@ -5997,6 +6051,8 @@ def lower_precision_operations(
                         exp_expansion(source, width)
                         if operation == exp_name
                         else log_expansion(source, width)
+                        if operation == log_name
+                        else atan_wide(source, width)
                     )
                     limbs[int(instruction.res.id)] = result_limbs
                     lowered_limb_records[int(instruction.res.id)] = tuple(

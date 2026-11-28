@@ -3032,7 +3032,7 @@ PRECISION_TYPE_ALIASES = {"double": "float64", "float": "float32",
 #: ``truediv`` at this layer, only ``Div``. Keying on a tidied-up spelling
 #: silently misses and falls through to the ordinary operation.
 PRECISION_CLOSED_OPERATIONS = (
-    "Add", "Sub", "Mul", "Div", "Sqrt", "Exp", "Log", "neg",
+    "Add", "Sub", "Mul", "Div", "Sqrt", "Exp", "Log", "Atan", "neg",
 )
 
 #: The greatest width represented in the legacy inspectable qualified-name
@@ -10198,8 +10198,22 @@ def _normalize_lexical_values(
                 str(annotation_fact)
             )
         receiver_class_proof: tuple = ()
+        # A numeric-feature class (``_NUMERIC_TYPE_FEATURES``: Precision and
+        # its relatives) is excluded. Its instance's limb width is a property
+        # of the INSTANCE, set where it is promoted (``Precision.of(v, 2)``),
+        # not of the class -- so "self is an instance of the declaring class"
+        # proves no width, and posting the class at the default of one limb
+        # invented a fact. Program: ``w = Precision.of(v, 2); w.exp()``.
+        # Wrong record: ``Precision.exp``'s ``self`` posted
+        # ``(Precision, 1)`` from this proof, and the call's own two-limb
+        # receiver then disagreed with it (both
+        # ``test_symbolic_law_compiler_concords_precision_transcendental``
+        # cases, failing since the proof was added 2026-11-12). Rule: the
+        # receiver of a numeric-feature method takes its class and width
+        # from the call's numeric descriptor, never from this proof.
         if (class_identity is None and method_owner is not None
-                and name == receiver_formal):
+                and name == receiver_formal
+                and str(method_owner) not in _NUMERIC_TYPE_FEATURES):
             # Program: the AbstractTensor YoungMan; ``__init__`` writes
             # ``self.precision`` and calls methods on ``self`` that read it.
             # Wrong record: an unannotated receiver had no value class, so no
@@ -28570,6 +28584,7 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
             "sqrt": "Sqrt",
             "exp": "Exp",
             "log": "Log",
+            "atan": "Atan",
         }
         # A method can feed an operator and an operator can feed a method.
         # Settle both from the same producer-edge identities to a fixed point;

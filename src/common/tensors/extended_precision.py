@@ -1180,7 +1180,62 @@ class Precision:
         return self._core("tanh")
 
     def atan(self) -> "Precision":
-        return self._core("atan")
+        """Arctangent at this width, over the whole real line.
+
+        The eager twin of the compiler's ``WideExpansionEmitter.atan_wide``,
+        step for step: the leading limb's sign is the whole value's, the
+        magnitude negates every limb, ``|v| > 1`` reflects through
+        ``pi/2 - atan(1/v)``, and above the proof radius ``tan(pi/8)``
+        ``atan(v) = pi/4 + atan((v - 1)/(v + 1))`` folds back inside it.
+        Only then is the proof core evaluated, on its own interval. A
+        non-finite lane is substituted before any arithmetic and answered
+        after: nan and +-0 themselves, +-inf +-pi/2.
+        """
+
+        from fractions import Fraction
+
+        from .signal_symbolic import CORE_RADII, constant_limbs
+
+        from .abstraction import AbstractTensor
+
+        def pick(mask, when_true, when_false):
+            # A real select per limb: the masked-arithmetic ``_select``
+            # multiplies the dropped side by zero, and inf * 0 is nan.
+            width = self.limbs
+            return Precision([
+                AbstractTensor.where(mask, left, right)
+                for left, right in zip(
+                    when_true.terms(width), when_false.terms(width),
+                )
+            ], width)
+
+        lead = self.term(0)
+        negative = lead < 0.0
+        finite = (lead - lead) == 0.0
+        # One, in every lane: ``lead * 0`` is nan where the lead is not
+        # finite, so the seed is the lead only where it is.
+        seed = AbstractTensor.where(finite, lead, 1.0) * 0.0 + 1.0
+        one = Precision.of(seed, self.limbs)
+        safe = pick(finite, pick(negative, -self, self), one)
+        large = safe.term(0) > 1.0
+        folded = pick(large, one / pick(large, safe, one), safe)
+        middle = folded.term(0) > float(CORE_RADII["atan"])
+        argument = pick(middle, (folded - 1.0) / (folded + 1.0), folded)
+        core = argument._core("atan")
+        # Built from ``one``, never from ``self``: a constant seeded by an
+        # infinite lane is inf * 0 = nan in that lane.
+        quarter = Precision.constant(
+            one, constant_limbs("pi", self.limbs, scale=Fraction(1, 4)),
+        )
+        half = Precision.constant(
+            one, constant_limbs("pi", self.limbs, scale=Fraction(1, 2)),
+        )
+        unit = pick(middle, core + quarter, core)
+        result = pick(large, half - unit, unit)
+        result = pick(negative, -result, result)
+        held = pick(finite, result, pick(negative, -half, half))
+        special = (lead != lead) | (lead == 0.0)
+        return pick(special, self, held)
 
     def sum(self) -> "Precision":
         """Add every element WITHOUT collapsing on the way.
