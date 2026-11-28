@@ -112,6 +112,33 @@ def test_disabled_hosted_task_is_a_state_logged_once(tmp_path, monkeypatch):
     assert ["schtasks.exe", "/Run", "/TN", "off task"] in calls
 
 
+def test_undecodable_task_definition_falls_back_to_the_start(tmp_path, monkeypatch):
+    """Review 9e08e955 comment 925: a BOM-prefixed definition with a truncated UTF-16 code unit raised
+    UnicodeDecodeError out of task_action, so the next hosted task was never started."""
+    import pytest
+    if os.name != "nt":
+        pytest.skip("hosted tasks are Windows scheduled tasks")
+    spec = importlib.util.spec_from_file_location("hosted_task_undecodable_supervisor", SUP)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    config = tmp_path / "instances.json"
+    config.write_text(json.dumps({"hosted_tasks": ["garbled task", "next task"], "instances": []}))
+    supervisor = module.Supervisor(tmp_path / "accounts.db", config, tmp_path / "state")
+    supervisor.hosted_tasks = module.instances_hosted_tasks(config)
+    calls = []
+
+    def command(argv, **kwargs):
+        calls.append(argv)
+        if "/Query" in argv and argv[-1] == "garbled task":
+            return type("Result", (), {"returncode": 0, "stdout": b"\xff\xfe<\x00T", "stderr": b""})()
+        return type("Result", (), {"returncode": 0, "stdout": b"" if "/Query" in argv else "", "stderr": ""})()
+
+    monkeypatch.setattr(module.subprocess, "run", command)
+    monkeypatch.setattr(supervisor, "log", lambda line: None)
+    supervisor.task_action("start", quiet=True)
+    assert [argv[-1] for argv in calls if "/Run" in argv] == ["garbled task", "next task"]
+
+
 def _tail_supervisor(tmp_path, monkeypatch, cipher_class, lines):
     import io
     spec = importlib.util.spec_from_file_location("tail_survive_supervisor", SUP)

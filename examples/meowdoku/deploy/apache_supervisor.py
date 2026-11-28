@@ -825,10 +825,12 @@ class Supervisor:
         if result.returncode or not result.stdout:
             return None
         raw = result.stdout if isinstance(result.stdout, bytes) else str(result.stdout).encode("utf-8")
-        text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8", "replace")
         try:
+            # A truncated UTF-16 definition raised UnicodeDecodeError here and ended task_action before the next
+            # task (codex, review 9e08e955 comment 925): an undecodable definition is one that cannot be read.
+            text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8", "replace")
             root = ET.fromstring(text.lstrip("﻿").strip())
-        except ET.ParseError:
+        except (UnicodeError, ET.ParseError):
             return None
         enabled = root.find("{http://schemas.microsoft.com/windows/2004/02/mit/task}Settings/"
                             "{http://schemas.microsoft.com/windows/2004/02/mit/task}Enabled")
