@@ -952,7 +952,9 @@ def _pure_operand(node: ast.AST) -> bool:
 # evaluation, right after the first returned, gives the same value and
 # raises nothing new.  (A user ``__int__``/``__len__`` with an effect would
 # break this; the native lanes do not dispatch to one, lanes plan A7.)
-_PURE_CONVERSION_BUILTINS = frozenset({"int", "float", "len", "abs", "ord"})
+_PURE_CONVERSION_BUILTINS = frozenset({
+    "int", "float", "len", "abs", "ord", "min", "max",
+})
 
 
 def _rebound_names(tree: ast.AST) -> frozenset[str]:
@@ -1033,6 +1035,13 @@ def _normalize_chained_comparisons(
     ``and`` still short-circuits it, and the second runs only after the
     first returned.  It is never hoisted out of the expression.  Any other
     call keeps the refusal.
+
+    Program: ``0 <= max(lows) <= min(highs)``
+    (``identity_concordance.py`` 5983, ``CorrelationTable`` interval
+    findings; corpus c972).  Wrong record: ``max`` was not in the measure
+    set, so the bootstrap stopped at source normalisation 5 s in.  Rule:
+    ``min``/``max`` of one pure operand is the same measure of a sequence
+    as ``len``, under the same single-argument and not-rebound conditions.
     """
 
     receipts: list[dict[str, Any]] = []

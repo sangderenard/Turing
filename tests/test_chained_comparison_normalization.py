@@ -37,6 +37,7 @@ def test_guarded_conversion_middle_stays_inside_the_guard():
 
 @pytest.mark.parametrize("middle", [
     "float(v)", "len(xs)", "abs(int(e))", "ord(c[0])", "int(p.q)",
+    "max(lows)", "min(p.highs)",
 ])
 def test_builtin_conversion_middles_are_spelled(middle):
     text, _ = _normalized(f"r = 0 < {middle} < 9\n")
@@ -49,6 +50,9 @@ def test_builtin_conversion_middles_are_spelled(middle):
     "r = 0 < int(g(1)) < 9\n",
     "r = 0 < int(v, 2) < 9\n",
     "r = 0 < int(*v) < 9\n",
+    "r = 0 < max(a, b) < 9\n",
+    "r = 0 < max(v, key=g) < 9\n",
+    "def f(min):\n    return 0 < min(v) < 9\n",
     "def int(v):\n    return v\nr = 0 < int(1) < 9\n",
     "from m import f as len\nr = 0 < len(v) < 9\n",
     "def f(abs):\n    return 0 < abs(1) < 9\n",
