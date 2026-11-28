@@ -36,7 +36,8 @@ def test_hosted_task_follows_supervisor_start_and_stop(tmp_path, monkeypatch):
     supervisor.task_action("start")
     supervisor.task_action("stop")
     if os.name == "nt":
-        assert calls == [["schtasks.exe", "/Run", "/TN", "SpeakToMe hosted llama"],
+        assert calls == [["schtasks.exe", "/Query", "/XML", "/TN", "SpeakToMe hosted llama"],
+                         ["schtasks.exe", "/Run", "/TN", "SpeakToMe hosted llama"],
                          ["schtasks.exe", "/End", "/TN", "SpeakToMe hosted llama"]]
     else:
         assert calls == []
@@ -65,8 +66,50 @@ def test_hosted_task_timeout_is_logged_and_the_next_task_still_runs(tmp_path, mo
     monkeypatch.setattr(module.subprocess, "run", command)
     monkeypatch.setattr(supervisor, "log", logged.append)
     supervisor.task_action("start", quiet=True)
-    assert [argv[-1] for argv in calls] == ["first task", "second task"]
+    assert [argv[-1] for argv in calls if "/Run" in argv] == ["first task", "second task"]
     assert any("'first task'" in line and "start" in line and "TimeoutExpired" in line for line in logged)
+
+
+def test_disabled_hosted_task_is_a_state_logged_once(tmp_path, monkeypatch):
+    """2026-11-27: a disabled "SpeakToMe gemma" was started and its refusal logged every 30 s all day."""
+    import pytest
+    if os.name != "nt":
+        pytest.skip("hosted tasks are Windows scheduled tasks")
+    spec = importlib.util.spec_from_file_location("hosted_task_disabled_supervisor", SUP)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    config = tmp_path / "instances.json"
+    config.write_text(json.dumps({"hosted_tasks": ["off task", "broken task"], "instances": []}))
+    supervisor = module.Supervisor(tmp_path / "accounts.db", config, tmp_path / "state")
+    supervisor.hosted_tasks = module.instances_hosted_tasks(config)
+    enabled = {"off task": "false"}
+    calls, logged = [], []
+
+    def definition(state):
+        return ('<?xml version="1.0" encoding="UTF-16"?><Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/'
+                f'task"><Settings><Enabled>{state}</Enabled></Settings></Task>').encode("utf-16")
+
+    def command(argv, **kwargs):
+        calls.append(argv)
+        name = argv[-1]
+        if "/Query" in argv:
+            state = enabled.get(name)
+            return type("Result", (), {"returncode": 0, "stdout": definition(state) if state else b"", "stderr": b""})()
+        if name == "broken task":
+            return type("Result", (), {"returncode": 1, "stdout": "", "stderr": "ERROR: refused"})()
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(module.subprocess, "run", command)
+    monkeypatch.setattr(supervisor, "log", logged.append)
+    for _ in range(3):
+        supervisor.task_action("start", quiet=True)
+    assert not any("/Run" in argv and argv[-1] == "off task" for argv in calls)
+    assert sum("'off task' is disabled" in line for line in logged) == 1
+    assert sum("'broken task' start failed" in line for line in logged) == 1
+    enabled["off task"] = "true"
+    supervisor.task_action("start", quiet=True)
+    assert sum("'off task' is enabled again" in line for line in logged) == 1
+    assert ["schtasks.exe", "/Run", "/TN", "off task"] in calls
 
 
 def _tail_supervisor(tmp_path, monkeypatch, cipher_class, lines):

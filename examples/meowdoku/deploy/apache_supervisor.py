@@ -811,20 +811,65 @@ class Supervisor:
         self.secrets_restricted = False
         self._lock_file = None
         self.hosted_tasks = []
+        self._disabled_tasks = set()    # hosted tasks last read as disabled (a valid state, logged once)
+        self._task_failures = {}        # hosted task -> the start failure last logged for it
+
+    def _task_enabled(self, name):
+        """A hosted task's own Enabled setting, read from its definition (schtasks /Query /XML), not from a
+        localized message.  None when the definition cannot be read: the caller then tries the start as before."""
+        import xml.etree.ElementTree as ET
+        try:
+            result = subprocess.run(["schtasks.exe", "/Query", "/XML", "/TN", name], capture_output=True, timeout=35)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode or not result.stdout:
+            return None
+        raw = result.stdout if isinstance(result.stdout, bytes) else str(result.stdout).encode("utf-8")
+        text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8", "replace")
+        try:
+            root = ET.fromstring(text.lstrip("﻿").strip())
+        except ET.ParseError:
+            return None
+        enabled = root.find("{http://schemas.microsoft.com/windows/2004/02/mit/task}Settings/"
+                            "{http://schemas.microsoft.com/windows/2004/02/mit/task}Enabled")
+        return True if enabled is None or enabled.text is None else enabled.text.strip().lower() == "true"
 
     def task_action(self, action, *, quiet=False):
-        """Use the registered agent account task; never launch its model under Apache's identity."""
+        """Use the registered agent account task; never launch its model under Apache's identity.
+
+        Program: "SpeakToMe gemma" disabled by the owner (2026-11-27).  Wrong record: every HOSTED_CHECK_S the start
+        failed and was logged ("could not run because it is disabled"), twice a minute all day, though a disabled task
+        is a state the owner chose.  Rule: a task whose definition says it is disabled is not started; that is logged
+        once, and once more when it is enabled again.  Any other start failure is logged when it differs from the one
+        last logged for that task, and the start that follows a failure is logged.
+        """
         if os.name != "nt":
             return
         flag = "/Run" if action == "start" else "/End"
         for name in self.hosted_tasks:
+            if action == "start":
+                enabled = self._task_enabled(name)
+                if enabled is False:
+                    if name not in self._disabled_tasks:
+                        self._disabled_tasks.add(name)
+                        self.log(f"hosted task {name!r} is disabled: it is not started while it stays disabled")
+                    continue
+                if enabled and name in self._disabled_tasks:
+                    self._disabled_tasks.discard(name)
+                    self.log(f"hosted task {name!r} is enabled again")
             try:
                 result = subprocess.run(["schtasks.exe", flag, "/TN", name], capture_output=True, text=True, timeout=35)
             except (subprocess.TimeoutExpired, OSError) as error:  # a slow Task Scheduler must never end the supervisor
                 self.log(f"hosted task {name!r} {action} did not answer: {error!r}")
                 continue
             if result.returncode:
-                self.log(f"hosted task {name!r} {action} failed: {(result.stderr or result.stdout).strip()}")
+                failure = f"hosted task {name!r} {action} failed: {(result.stderr or result.stdout).strip()}"
+                if self._task_failures.get((name, action)) != failure:
+                    self._task_failures[(name, action)] = failure
+                    self.log(failure)
+                continue
+            if self._task_failures.pop((name, action), None) is not None:
+                self.log(f"hosted task {name!r} {action} requested (it failed before)")
             elif not quiet:
                 self.log(f"hosted task {name!r} {action} requested")
 
