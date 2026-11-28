@@ -713,3 +713,81 @@ def main(x: float, out: AbstractTensor):
         u = np.float32(x)
         expected = max(np.float32(0.0), np.float32(1.0) - u)
         assert float(out[0]) == float(expected)
+
+
+_INT_ACTUAL_TO_UINT_FORMAL = '''#version 430
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer UWords { uint uwords[]; };
+layout(std430, binding = 1) buffer IWords { int iwords[]; };
+uint bump(uint x) { return x + 1u; }
+void main() {
+    uwords[0] = bump(7u);
+    uwords[1] = bump(2);
+    iwords[1] = 3;
+}'''
+
+
+def test_int_literal_actual_takes_its_uint_formal_type():
+    # GLSL converts the int literal ``2`` to the ``uint`` formal at the call
+    # site (issue 8f9fd379); the ingested literal is declared uint32.
+    result = lower_glsl_source_to_ast(_INT_ACTUAL_TO_UINT_FORMAL)
+    assert result.complete, result.shortfall_report()
+    main = next(node for node in result.module.body
+                if isinstance(node, ast.FunctionDef) and node.name == 'main')
+    widths = {statement.value.value: statement.annotation.value
+              for statement in main.body if isinstance(statement, ast.AnnAssign)
+              and isinstance(statement.value, ast.Constant)
+              and statement.value.value in (2, 7)}
+    assert widths == {7: 'uint32', 2: 'uint32'}
+
+
+def test_int_literal_actual_to_uint_formal_runs_at_depth_zero():
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    from src.compiler.work_contract import (
+        active_contract, scoped_work_contract, with_expansion_policy,
+    )
+    # Before: the one ``bump`` body received a uint32 and an int32 actual
+    # ("native union alternative has conflicting physical ProgramABI").
+    result = lower_glsl_source_to_ast(_INT_ACTUAL_TO_UINT_FORMAL)
+    assert result.complete, result.shortfall_report()
+    root = Path(__file__).resolve().parents[1]
+    span = {'function': '*', 'storage': 'span', 'rank': 1,
+            'python_type': 'src.common.tensors.abstraction.AbstractTensor'}
+    contract = ExtractionContract(
+        root / 'extraction_contracts/program_extraction.yaml'
+    ).with_program_abi({'records': {}, 'bindings': [], 'values': [
+        {**span, 'parameter': 'uwords', 'dtype': 'uint32'},
+        {**span, 'parameter': 'iwords', 'dtype': 'int32'},
+    ]}).with_execution_file(
+        root / 'extraction_contracts/vehicle_full_native_execution.yaml')
+    depth_zero = with_expansion_policy(active_contract(), {
+        'inline_depth': 0, 'custom_version_depth': 0, 'unroll_depth': 0,
+    })
+    with scoped_work_contract(depth_zero):
+        module, _outputs, exports = lower_ast_source_to_ssa(
+            ast.unparse(result.module), 'main', extraction_contract=contract,
+            python_bindings={'AbstractTensor': AbstractTensor},
+            tensor_ssa_reference=c_backend_repository_ssa_reference(),
+            runtime_closure_only=True, progress_bars=False)
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata['parameter_names'])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=tempfile.mkdtemp())
+    uwords = np.zeros(2, dtype=np.uint32)
+    iwords = np.zeros(2, dtype=np.int32)
+    prepare_artifact_execution(
+        artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
+    assert uwords.tolist() == [8, 3]
+    assert iwords.tolist() == [0, 3]
