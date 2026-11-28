@@ -57670,6 +57670,21 @@ def _class_surface_ssa_program(
                         )
                         record_alias_changed = True
             current_values = function_values(function)
+            # Program: ``metrics, dt_next, dt_used = step_with_dt_control_used(
+            # ...)`` then ``return ..., metrics`` in ``run_superstep``.  Wrong
+            # record: the returned Metrics' scalar fields are result storage
+            # that this function leases for the call (``allocate_result_storage``:
+            # a minted value passed as the call's ``caller_storage`` operand).
+            # It is a parameter only after frame-storage completion runs, so
+            # it was neither a formal nor an instruction result here, and the
+            # Ret expansion raised ``KeyError`` on the lease (dt run after
+            # 95984a48).  Rule: the lease is one SSA value with its own minted
+            # row.  An operand of this function's instructions resolves to that
+            # exact object, as a definition does.
+            for _operand_block in function.blocks.values():
+                for _operand_instruction in _operand_block.instrs:
+                    for _operand in _operand_instruction.args:
+                        current_values.setdefault(int(_operand.id), _operand)
             layouts = _concordant_record_return_layouts(function)
             for block in function.blocks.values():
                 for instruction in block.instrs:
@@ -57710,11 +57725,37 @@ def _class_surface_ssa_program(
                             function.metadata.get("carried_port_values")
                             or {}
                         )
-                        physical_fields = tuple(
-                            carried.get(
-                                int(value_id), current_values[value_id]
+                        def _layout_member(value_id):
+                            value_id = int(value_id)
+                            if value_id in carried:
+                                return carried[value_id]
+                            resident = current_values.get(value_id)
+                            if resident is not None:
+                                return resident
+                            # A result-storage lease for a returned record's
+                            # field (see above) may not be an operand yet,
+                            # because frame-storage completion has not run.
+                            # Its identity is its own minted ``ssa_value`` row:
+                            # build the value from that posted fact, never
+                            # from a guess.
+                            from .ssa_record_return_state import posted_ssa_value_fact
+                            fact = posted_ssa_value_fact(function, value_id)
+                            if fact is None:
+                                raise ValueError(
+                                    f"{function.name}: returned record "
+                                    f"{int(returned_record.record_id)} names "
+                                    f"member {value_id}, which has no SSA "
+                                    "identity in this function"
+                                )
+                            member = SSAValue(
+                                value_id, dtype=fact.dtype,
+                                shape=tuple(fact.shape or ()),
                             )
-                            for value_id in layout
+                            current_values[value_id] = member
+                            return member
+
+                        physical_fields = tuple(
+                            _layout_member(value_id) for value_id in layout
                         )
                         expanded.extend(physical_fields)
                         layout = tuple(int(value.id) for value in physical_fields)
