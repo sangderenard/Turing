@@ -741,6 +741,33 @@ def test_int_literal_actual_takes_its_uint_formal_type():
     assert widths == {7: 'uint32', 2: 'uint32'}
 
 
+def test_int_variable_actual_takes_the_uint_bit_conversion():
+    # A non-literal int actual (read from storage, so the literal fast path
+    # cannot apply) goes through the explicit ``uint(int)`` constructor:
+    # the call's actual is ``int_bits_to_uint(n)`` (issue 8f9fd379).
+    source = '''#version 430
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer UWords { uint uwords[]; };
+layout(std430, binding = 1) buffer IWords { int iwords[]; };
+uint bump(uint x) { return x + 1u; }
+void main() {
+    int n = iwords[0];
+    uwords[1] = bump(n);
+}'''
+    result = lower_glsl_source_to_ast(source)
+    assert result.complete, result.shortfall_report()
+    main = next(node for node in result.module.body
+                if isinstance(node, ast.FunctionDef) and node.name == 'main')
+    calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == 'bump']
+    assert len(calls) == 1
+    (actual,) = calls[0].args
+    assert isinstance(actual, ast.Call), ast.unparse(actual)
+    assert isinstance(actual.func, ast.Name)
+    assert actual.func.id == 'int_bits_to_uint'
+    assert [ast.unparse(arg) for arg in actual.args] == ['n']
+
+
 def test_int_literal_actual_to_uint_formal_runs_at_depth_zero():
     import tempfile
     from pathlib import Path
