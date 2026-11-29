@@ -1,0 +1,7 @@
+# Imported return declaration on a reached source helper
+
+The public lz_encode source wrapper on 75348d92 advanced past storage-root call 93. It refused during control lowering of match_at.shape[0] at canonical projection 193. Receiver 181 is the reached _compact call. Its specialized shape is dynamic rank-one int64, but the adopted SSA value had no physical storage or rank. The projection itself already had a scalar int64 ABI. The compressed checkpoint is lz_full.20261129T161047.failed.log.xz.
+
+In the smaller real _compact caller, the source return annotation stated AbstractTensor, and the declaration of its imported class was already on the identity book. The source annotation only cited the return span. This change resolves the helper's own imported binding during ingestion and links the existing class declaration to that span. Reached source calls and admitted intrinsics use the same singleton return declaration reader. A conflicting second class causes refusal.
+
+Fifteen focused source, provenance and signature checks passed in 12.69 seconds. The graph-only _compact fixture records function address, source annotation and class declaration as causes of the caller result. Full wrapper verification requires a scheduled slot. In the adjacent record-schema test, test_annotated_return_shell_enters_existing_record_schema_publisher expects a qualified class key where the existing schema emits its local name. This test fails identically on the integration baseline and the changed source.

@@ -18,6 +18,24 @@ from meowdoku import marble_photo as photos  # noqa: E402
 from meowdoku import server  # noqa: E402
 
 
+@pytest.mark.parametrize(("output", "status", "message"), [
+    ({"ok": False, "kind": "dependency", "error": "missing native module"}, 503, "missing native module"),
+    ({"ok": False, "error": "invalid vertices"}, 400, "invalid vertices"),
+    (None, 503, "Geometry validation failed before starting an exposure"),
+])
+def test_geometry_admission_status(tmp_path, monkeypatch, output, status, message):
+    result = photos.subprocess.CompletedProcess([], 2, stdout=json.dumps(output), stderr="")
+    monkeypatch.setattr(photos.subprocess, "run", lambda *args, **kwargs: result)
+    jobs = photos.PhotoJobs(tmp_path, tmp_path)
+    try:
+        with pytest.raises(photos.PhotoError) as error:
+            jobs._validate_geometry(tmp_path / "payload.npz", tmp_path / "config.json")
+        assert error.value.status == status
+        assert str(error.value) == message
+    finally:
+        jobs.close()
+
+
 def _saved_object(vertices, normals, material_ids):
     count = len(material_ids)
     packed = np.empty(count, dtype=[("positions", "<f4", (9,)),
@@ -230,6 +248,7 @@ class _FakeProcess:
 
 def test_photo_routes_reuse_cancel_and_guard_image(tmp_path, photo_payload, monkeypatch):
     store, saved_digest, vertices, normals, ids = photo_payload
+    validate_geometry = photos.PhotoJobs._validate_geometry
     monkeypatch.setattr(photos.subprocess, "Popen", _FakeProcess)
     monkeypatch.setattr(photos.PhotoJobs, "_validate_geometry", lambda self, payload, config: {
         "sphere_coverage": "mesh", "triangle_budget": 250000,
@@ -265,6 +284,14 @@ def test_photo_routes_reuse_cancel_and_guard_image(tmp_path, photo_payload, monk
 
     try:
         wire = _wire(saved_digest, vertices, normals, ids)
+        with monkeypatch.context() as missing_runtime:
+            missing_runtime.setattr(photos.PhotoJobs, "_validate_geometry", validate_geometry)
+            missing = {"ok": False, "kind": "dependency", "error": "No module named '_spectral_kernels'"}
+            result = photos.subprocess.CompletedProcess([], 2, stdout=json.dumps(missing), stderr="")
+            missing_runtime.setattr(photos.subprocess, "run", lambda *args, **kwargs: result)
+            status, body = request("POST", "/api/marble_photo", wire)
+            assert status == 503 and json.loads(body)["error"] == missing["error"]
+            assert not _FakeProcess.instances
         status, body = request("POST", "/api/marble_photo", wire)
         started = json.loads(body)
         assert status == 202 and started["state"] == "preparing"

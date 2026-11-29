@@ -108,21 +108,24 @@ def _install_foundation(boundary, progress) -> tuple[str, str, str]:
 
 
 def _build_project_region(boundary, root: Path, progress, jobs: int | None) -> str:
-    from .project_compilation_product import (
-        compile_project_product, verify_project_units_automatically,
-    )
+    from .project_compilation_product import compile_project_product
     from .whole_program_compiler_bootstrap import BOOTSTRAP_EXPANSION_POLICY
 
     product = root / "product"
-    compile_project_product(
+    manifest = compile_project_product(
         REPOSITORY / boundary.source, product, entries=(boundary.entrypoint,),
         emit_native=True, expansion_policy=BOOTSTRAP_EXPANSION_POLICY, jobs=jobs,
         progress=progress,
     )
-    results = verify_project_units_automatically(product)
-    verified = [record for record in results
-                if record.get("qualified_name") == boundary.entrypoint
-                and record.get("status") == "verified"]
+    results = manifest.get("automatic_native_verification", ())
+    verified = [
+        record for record in results
+        if record.get("qualified_name") == boundary.entrypoint
+        and record.get("status") == "verified"
+        and record.get("native_probe_count", 0) > 0
+        and record.get("probe_count") == record["native_probe_count"]
+        and record.get("fallback_probe_count") == 0
+    ]
     if not verified:
         reasons = "; ".join(f"{r.get('qualified_name')}: {r.get('status')} "
                             f"{r.get('reason', '')}" for r in results)

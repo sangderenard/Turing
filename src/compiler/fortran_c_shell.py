@@ -10144,6 +10144,10 @@ def emit_native_c_shell_source(
     """
 
     entry = _entrypoint(module, entrypoint)
+    if entry.name in getattr(module.api, "metadata", {}).get("owned_sequence_results", {}):
+        # The flat standalone file writes the scalar pointer cell itself. It
+        # has no sized output record or consumer for the returned allocation.
+        raise FortranEmissionError("standalone Fortran host has no owned sequence result sink")
     parameters = tuple(entry.parameters)
     extents = _extent_values(entry, extent_overrides)
     values = tuple(item for item in parameters if item.role != "extent")
@@ -29204,6 +29208,9 @@ def _class_surface_ssa_program(
             f"loop={_loop_id}, initial={_initial_id}, "
             f"updated={_updated_id}, gap={_loop_gap!r}"
         )
+    from .planner_concordance_posts import post_bound_display_rows
+    post_bound_display_rows(linked_value_edges, graph_wrappers, shape_identity_book)
+
     # Hierarchy plans freeze each numerical region's value shapes.  The
     # exact call-edge ABI contracts above are deliberately settled before
     # region partitioning, so plans made earlier during graph preparation

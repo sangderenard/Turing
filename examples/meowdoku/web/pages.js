@@ -139,10 +139,109 @@ function projectEditor(pageId) {
   return details;
 }
 
+function releaseWriters(state, change) {
+  const section = element("details", "");
+  section.className = "release-writers";
+  section.append(element("summary", "Release sources"));
+  const reference = element("code", state.source_ref);
+  section.append(element("p", "This page’s source reference"), reference);
+  for (const source of state.writers) {
+    const row = element("p", "");
+    const writer = element("code", source.writer);
+    row.append(document.createTextNode("Writer "), writer);
+    if (source.peer_source_ref !== state.source_ref) {
+      row.append(document.createTextNode(" · Source "), element("code", source.peer_source_ref));
+    }
+    const button = element("button", source.linked ? "Unlink writer" : "Link writer");
+    button.type = "button";
+    button.onclick = () => change(button, source.writer, source.peer_source_ref, !source.linked);
+    row.append(button);
+    section.append(row);
+  }
+  const add = element("details", "");
+  add.append(element("summary", "Link a writer by reference"));
+  const form = element("form", "");
+  function referenceInput(label, value) {
+    const field = element("label", label);
+    const input = document.createElement("input");
+    input.type = "text"; input.required = true; input.pattern = "[a-f0-9]{64}";
+    input.value = value; input.spellcheck = false;
+    field.append(input); form.append(field);
+    return input;
+  }
+  const writer = referenceInput("Peer writer lineage", "");
+  const source = referenceInput("Peer page source reference", state.source_ref);
+  const link = element("button", "Link source"); link.type = "submit";
+  form.append(link);
+  form.onsubmit = event => {
+    event.preventDefault();
+    change(link, writer.value, source.value, true);
+  };
+  add.append(form); section.append(add);
+  return section;
+}
+
+function releaseSelector(sourceId) {
+  const details = element("details", "");
+  details.className = "release-selector";
+  const summary = element("summary", "Default release");
+  details.append(summary);
+  const base = "/api/pages/" + sourceId;
+  let revision = 0;
+  function render(state, writersOpen = false) {
+    const choices = document.createElement("select");
+    choices.setAttribute("aria-label", "Default release");
+    const newest = element("option", "Use the newest release");
+    newest.value = ""; choices.append(newest);
+    for (const version of state.releases) {
+      const date = new Date(version.published_at * 1000).toLocaleString();
+      const option = element("option", date + " · " + version.id);
+      option.value = version.id;
+      choices.append(option);
+    }
+    choices.value = state.strategy === "selected" ? state.default : "";
+    const save = element("button", "Save default"); save.type = "button";
+    let pending = null;
+    save.onclick = async () => {
+      save.disabled = true;
+      if (!pending || pending.release_id !== (choices.value || null)) {
+        pending = {strategy: choices.value ? "selected" : "newest", release_id: choices.value || null,
+                   request_id: crypto.randomUUID()};
+      }
+      try { await post(base + "/default", pending); pending = null; note("Default release saved."); }
+      catch (error) { note(error.message); }
+      finally { save.disabled = false; }
+    };
+    details.replaceChildren(summary, choices, save);
+    if (!Array.isArray(state.writers)) return;
+    const sources = releaseWriters(state, async (button, writer, peerSource, allow) => {
+      button.disabled = true;
+      try {
+        const updated = await post(base + "/writer", {writer, peer_source_ref: peerSource, allow});
+        render(updated, true);
+        note(allow ? "Release source linked." : "Release source unlinked.");
+      } catch (error) { note(error.message); }
+      finally { button.disabled = false; }
+    });
+    sources.open = writersOpen;
+    details.append(sources);
+  }
+  details.addEventListener("toggle", async event => {
+    if (event.target !== details) return;
+    const current = ++revision;
+    if (!details.open) return;
+    try {
+      const state = await request(base + "/releases");
+      if (details.open && revision === current) render(state);
+    } catch (error) { note(error.message); }
+  });
+  return details;
+}
+
 function card(page, mine = false) {
   const box = element("article", ""); box.className = "card"; box.dataset.page = page.id;
   const assetRoot = "/p/" + page.id + "/";
-  const href = page.development_view || page.product_view || assetRoot;
+  const href = page.development_view || page.current_view || page.product_view || assetRoot;
   const poster = element("a", ""); poster.className = "poster"; poster.href = href;
   poster.dataset.kind = page.kind;
   poster.setAttribute("aria-label", "Open " + page.title);
@@ -181,6 +280,16 @@ function card(page, mine = false) {
   author.href = "/?author=" + encodeURIComponent(page.author);
   const meta = element("p", ""); meta.className = "byline";
   meta.append(author, document.createTextNode(" · " + new Date(page.updated_at * 1000).toLocaleDateString()));
+  if (page.writer) {
+    const region = element("span", " · " + page.writer.slice(0, 12));
+    region.title = "Publishing region " + page.writer;
+    meta.append(region);
+  }
+  if (page.current_view) {
+    const version = element("a", "This release");
+    version.href = page.product_view || assetRoot;
+    meta.append(document.createTextNode(" · "), version);
+  }
   body.append(badges, title, meta);
   if (page.description) { const description = element("p", page.description); description.className = "description"; body.append(description); }
   if (mine) {
@@ -205,7 +314,7 @@ function card(page, mine = false) {
           $("mine").querySelector(`[data-page="${result.id}"] .poster`)?.focus();
         } catch (error) { note(error.message); }
       };
-      actions.append(bake, projectEditor(page.id), audienceEditor("/api/pages/" + page.id + "/access", "Post audience"));
+      actions.append(bake, projectEditor(page.id), releaseSelector(page.id), audienceEditor("/api/pages/" + page.id + "/access", "Post audience"));
     }
     body.append(actions);
   }

@@ -1516,6 +1516,35 @@ def combine(left, right):
     ) == 11
 
 
+def test_extracted_lexical_functions_allocate_their_own_graph_size(monkeypatch):
+    graph = ProcessGraph(materialize_memory=False)
+    graph_type = type(graph.G)
+    original = graph_type._induced_copy
+    sizes = []
+
+    def observe_cut(parent, selected, **options):
+        result = original(parent, selected, **options)
+        assert set(result) == set(selected)
+        assert {(u, v): attrs for u, v, attrs in result.edges(data=True)} == {
+            (u, v): attrs for u, v, attrs in parent.edges(data=True)
+            if u in selected and v in selected
+        }
+        sizes.append((parent.bit_tensor_memory_graph.hard_memory.size,
+                      result.bit_tensor_memory_graph.hard_memory.size))
+        return result
+
+    monkeypatch.setattr(graph_type, "_induced_copy", observe_cut)
+    source = "\n\n".join(
+        f"def lane_{index}(value):\n    return (value + {index}) * 2"
+        for index in range(8)
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        graph.build_from_ast(ast.parse(source))
+        reduce_abstract_tensor_topology(graph)
+    assert len(sizes) == 8
+    assert all(result < parent for parent, result in sizes)
+
+
 def test_calls_reference_separate_local_function_subgraphs():
     graph = ProcessGraph(materialize_memory=False)
     module = ast.parse(

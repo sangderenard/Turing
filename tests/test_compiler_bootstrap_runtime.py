@@ -5,6 +5,8 @@ import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from src.common.tensors.source_realization import (
     authored_source_realization,
     deployed_with_authored_fallback,
@@ -208,15 +210,57 @@ def test_descriptor_adapter_rebuilds_verification_from_authored_contract(
     assert observed == {"product": product, "name": "leaf"}
 
 
+@pytest.mark.parametrize("oracle", ["authored-callable", "supplied-results"])
+def test_automatic_scalar_replay_checks_artifacts_before_using_factory(tmp_path, monkeypatch, oracle):
+    source = tmp_path / "source.py"
+    source.write_bytes(b"def leaf(x): return x\r\n")
+    library = tmp_path / "leaf.dll"
+    library.write_bytes(b"native fixture")
+    api = tmp_path / "api.yaml"
+    api.write_bytes(b"api fixture")
+    receipt = {
+        "verification_oracle": oracle, "abi_kind": "scalar",
+        "probe_factory": "authored-contract-scalar-v1",
+        "library_sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
+        "api_sha256": hashlib.sha256(api.read_bytes()).hexdigest(),
+        "source_sha256": hashlib.sha256(b"def leaf(x): return x\n").hexdigest(),
+    }
+    receipt_path = tmp_path / "native-verification.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    product = project_compilation_product.ProjectCompilationProduct(
+        tmp_path, {"source": str(source)}, {"leaf": {"source_module": "fixture",
+            "native_library": library.name, "native_api": api.name}})
+    owner, deployed = object(), object()
+    monkeypatch.setattr(project_compilation_product, "_resolve_product_callable",
+                        lambda *args: (owner, None))
+    monkeypatch.setattr(project_compilation_product, "verify_project_unit_automatically",
+                        lambda *args: deployed)
+    assert runtime._activate_descriptor_call(product, "leaf") == (owner, deployed)
+    for artifact in (library, api, source):
+        original = artifact.read_bytes()
+        artifact.write_bytes(original + b"x")
+        with pytest.raises(ValueError, match="changed after verification"):
+            runtime._activate_descriptor_call(product, "leaf")
+        artifact.write_bytes(original)
+    # A supplied golden receipt still requires its original cases.
+    receipt.pop("probe_factory")
+    receipt["verification_oracle"] = "supplied-results"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(ValueError, match="golden cases are missing"):
+        runtime._activate_descriptor_call(product, "leaf")
+
+
+@pytest.mark.parametrize("source_bytes", [b"def leaf(value): return value\n",
+                                           b"def leaf(value): return value\r\n"])
 def test_registry_pins_only_receipt_verified_installable_products(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, source_bytes,
 ):
     product_root = tmp_path / "product"
     native_root = product_root / "native"
     native_root.mkdir(parents=True)
     source = tmp_path / "source.py"
-    source.write_text("def leaf(value): return value\n", encoding="utf-8")
-    source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+    source.write_bytes(source_bytes)
+    source_sha256 = hashlib.sha256(source.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
     manifest = product_root / "manifest.json"
     manifest.write_text(json.dumps({
         "source": source.as_posix(),

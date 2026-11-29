@@ -1,0 +1,5 @@
+# Combined Turing compiler workspaces and prepared product
+
+The first-party compiler page opens the existing Math lab and Source divider forms. Each form keeps its account gate, submission route, owner-bound jobs and configured worker. The separate-origin version contains a retained compiler-emitted WGSL shader, its ABI and the existing browser timing code. Use `python -m tools.publish_compiler_product --destination <workspace>` before the ordinary measured bundle registration. Packaging runs no compiler.
+
+On an isolated Meowdoku HTTP server, Chrome opened both real forms, which requested /api/whoami and /api/divider/jobs. No jobs were submitted. The public shell and all four product fetches returned HTTP 200 for version v1-9e0e10d40f48a984. Only the first-party workbench exposed the service tools. The product button reported that WebGPU was present without an adapter in this browser, so no GPU timing is claimed. The retained shader and ABI stayed readable. The inventory regression, existing Math lab browser helper checks and Node syntax check passed.

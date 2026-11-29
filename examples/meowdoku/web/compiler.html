@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Turing compiler</title>
+<style>
+:root{color-scheme:light dark;font:1rem/1.5 system-ui}body{margin:0}
+main{max-width:66rem;margin:auto;padding:1.5rem clamp(1rem,4vw,3rem) 4rem}h1{margin:.25rem 0}
+nav{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}button,select{font:inherit}
+pre{padding:.75rem;overflow:auto;border:1px solid GrayText;border-radius:.3rem}
+iframe{width:100%;height:72vh;border:1px solid GrayText;margin-top:1rem}
+[hidden]{display:none}a{color:LinkText}
+</style>
+</head>
+<body>
+<main>
+<h1>Turing compiler</h1>
+<section id="workspaces" hidden>
+<h2>Compiler workspaces</h2>
+<nav aria-label="Compiler workspaces"><a href="/mathlab.html" target="workspace">Math lab</a>
+<a href="/divider.html" target="workspace">Source divider</a></nav>
+<p>Use Math lab for equations and timed NumPy, WebAssembly, WebGPU and native products.
+Use Source divider to submit Python and inspect dependencies, backend attempts and worker results.</p>
+<iframe id="workspace" name="workspace" title="Compiler workspace" hidden></iframe>
+</section>
+<section id="compiled" hidden><h2>Published compiler outputs</h2><ul id="output-files"></ul></section>
+<section aria-labelledby="retained"><h2 id="retained">Prepared math product</h2>
+<p><code>r = sqrt(x*x + y*y)</code> · WebGPU · 1,024 rows</p>
+<p>The compiler emitted this shader and its buffer layout from the distance law. Run the saved product on this device using the reference inputs 3 and 4.</p>
+<button id="run" type="button" disabled>Run prepared shader</button>
+<p id="status" role="status">Loading product…</p>
+<details><summary>Emitted WGSL</summary><pre id="shader"></pre></details>
+<details><summary>Buffer layout</summary><pre id="abi"></pre></details>
+<a href="mathlab_wgsl_sample.json" download>Download shader and ABI</a>
+</section>
+</main>
+<script type="module" src="./compiler.js"></script>
+</body></html>

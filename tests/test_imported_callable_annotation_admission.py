@@ -113,6 +113,59 @@ def test_annotated_return_shell_enters_existing_record_schema_publisher(
         end_identity_book(token)
 
 
+def test_compact_result_uses_its_reached_imported_tensor_declaration():
+    import contextlib
+    import io
+    from pathlib import Path
+
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.compression.octet_lz import _compact
+    from src.common.tensors.topological_reducer import (
+        _source_numeric_scope, reduce_abstract_tensor_topology,
+    )
+    from src.compiler.concordance_declarations import FUNCTION_ADDRESS, SOURCE_CALL_RESULT_IDENTITY
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        policy = ExtractionContract(
+            Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            graph.build_from_ast(
+                ast.parse("def root(mask: AbstractTensor, values: AbstractTensor):\n"
+                          "    return _compact(mask, values).shape[0]\n"),
+                resolve_unresolved_parents=True, parent_include=policy,
+                parent_bindings={"AbstractTensor": AbstractTensor, "_compact": _compact},
+                pursuit_roots=("root",),
+            )
+            reduce_abstract_tensor_topology(graph)
+        caller = graph.function_table.entry("root").graph
+        node, = (n for n, data in caller.G.nodes(data=True)
+                 if isinstance(data.get("expr_obj"), ast.Call))
+        declaration = book.latest_ref(CLASS_DECLARATION, (
+            AbstractTensor.__module__, AbstractTensor.__qualname__,
+        ))
+        annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, (
+            _compact.__module__, _compact.__qualname__,
+        ))
+        assert declaration in {cell for cell, _ in book.edges_into(annotation)}
+        result = book.latest_ref(SOURCE_CALL_RESULT_IDENTITY, (_source_numeric_scope(caller), node))
+        causes = {cell for cell, _ in book.edges_into(result)}
+        assert {annotation, declaration} <= causes
+        assert any(cell.page == FUNCTION_ADDRESS for cell in causes)
+        assert caller.G.nodes[node]["attributes"]["result_class_ref"] == (
+            "src.common.tensors.abstraction.AbstractTensor"
+        )
+        assert not CorrelationTable._annotation_class_admission_findings(
+            SimpleNamespace(metadata={"identity_book": book})
+        )
+    finally:
+        end_identity_book(token)
+
+
 def test_same_named_imported_class_cannot_satisfy_another_modules_contract(tmp_path, monkeypatch):
     left = _module(tmp_path, monkeypatch, "annotation_import_left")
     right = _module(tmp_path, monkeypatch, "annotation_import_right")
@@ -157,6 +210,27 @@ def test_admitted_class_carries_its_method_return_record_declaration(
     assert shells[0]._python_source_identity == (
         module.__name__, module.Record.__qualname__,
     )
+
+
+def test_return_reader_refuses_two_declared_classes_with_the_same_name(tmp_path, monkeypatch):
+    from src.compiler.intrinsic_result_layouts import declared_return_class
+
+    left = _module(tmp_path, monkeypatch, "return_left")
+    right = _module(tmp_path, monkeypatch, "return_right")
+    book, token = begin_identity_book()
+    try:
+        _admit(left, "result", ())
+        _admit(right, "result", ())
+        row = (left.__name__, "result")
+        assert declared_return_class(book, row)[0] == left.__name__ + ".Record"
+        foreign = book.latest_ref(CLASS_DECLARATION, (right.__name__, "Record"))
+        book.post(
+            FUNCTION_RETURN_ANNOTATION, row, book.page(FUNCTION_RETURN_ANNOTATION).latest(row),
+            stage=INGESTION, provenance=Derived((foreign,)), mode=Mode.CONCORD,
+        )
+        assert declared_return_class(book, row) == (None, ())
+    finally:
+        end_identity_book(token)
 
 
 def test_audit_refuses_foreign_class_added_to_an_annotation(tmp_path, monkeypatch):

@@ -668,7 +668,10 @@ class ProjectCompilationProduct:
             "ignored_source_parameters": list(omitted_source_parameters),
             "native_result_codec": native_result_codec,
             "probe_count": len(probe_records),
-            "verification_oracle": "supplied-results" if expected_probe_results is not None else "authored-callable",
+            "verification_oracle": (
+                "authored-callable" if expected_probe_results is None
+                or probe_factory == "authored-contract-scalar-v1" else "supplied-results"
+            ),
             "native_probe_count": int(route_counts["native"]),
             "fallback_probe_count": int(route_counts["fallback"]),
             "probes": probe_records,
@@ -777,6 +780,7 @@ class ProjectCompilationProduct:
             raise ValueError(
                 "returned bytes/list materialization requires one resident column"
             )
+        owned_result = (metadata.get("owned_sequence_results") or {}).get(entry_name)
         materialization = str(surface.get("materialization_identity") or "")
         factories: dict[str, Callable[[Iterable[Any]], Any]] = {
             "builtins.bytes": bytes,
@@ -871,6 +875,8 @@ class ProjectCompilationProduct:
                 f"native={native_source_parameters!r}"
             )
         ctypes_types = _native_scalar_ctypes()
+        if owned_result:
+            ctypes_types["c_void_p"] = ctypes.c_void_p
         try:
             native_types = {
                 parameter_name: ctypes_types[str(parameter["ctypes"])]
@@ -919,6 +925,13 @@ class ProjectCompilationProduct:
                 for parameter in parameters
             ]
             native.restype = None
+
+        if owned_result:
+            from .fortran_owned_result import bind_release, validate_slot_indices
+            if not packed_contract:
+                raise ValueError("owned sequence result requires its published packed frame")
+            owned_slots = validate_slot_indices(parameters, owned_result, sequence_id)
+            release_owned = bind_release(library, owned_result)
 
         sequence_runtime: dict[int, dict[str, Any]] = {}
         parameter_sequence_ids: dict[str, int] = {}
@@ -1106,7 +1119,8 @@ class ProjectCompilationProduct:
             materialized_sources: dict[str, list[Any]] = {}
             for parameter in source_inputs:
                 parameter_name = str(parameter["name"])
-                if parameter_name in sequence_source_parameter_names:
+                if (parameter_name in sequence_source_parameter_names
+                        or (owned_result and parameter_name in parameter_sequence_ids)):
                     continue
                 source_name = str(parameter["source_name"])
                 try:
@@ -1249,7 +1263,10 @@ class ProjectCompilationProduct:
                 columns = []
                 for column_index, column_name in enumerate(column_names):
                     column_type = native_types[str(column_name)]
-                    column = (column_type * int(capacity))()
+                    is_heap = column_type is ctypes.c_void_p
+                    if is_heap and source_items:
+                        raise ValueError("owned heap cell cannot receive authored input elements")
+                    column = (column_type * (1 if is_heap else int(capacity)))()
                     try:
                         for item_index, item in enumerate(source_items):
                             cell = (
@@ -1271,6 +1288,9 @@ class ProjectCompilationProduct:
                 residents[resident_id] = {
                     "columns": tuple(columns),
                     "length": native_types[length_name](len(source_items)),
+                    "capacity": native_types[runtime["capacity_name"]](
+                        0 if any(native_types[col] is ctypes.c_void_p for col in column_names) else int(capacity)
+                    ),
                     "status": (
                         native_types[str(status_name)](0)
                         if status_name is not None else None
@@ -1309,7 +1329,8 @@ class ProjectCompilationProduct:
                     elif parameter_name == runtime["length_name"]:
                         call_arguments.append(ctypes.byref(resident["length"]))
                     elif parameter_name == runtime["capacity_name"]:
-                        call_arguments.append(native_type(int(capacity)).value)
+                        cap = resident["capacity"]
+                        call_arguments.append(ctypes.byref(cap) if parameter["passing"] == "reference" else cap.value)
                     elif parameter_name == runtime.get("status_name"):
                         call_arguments.append(ctypes.byref(resident["status"]))
                     else:  # pragma: no cover - exact map built above
@@ -1358,11 +1379,17 @@ class ProjectCompilationProduct:
             else:
                 native(*call_arguments)
             route_counts["invoked"] += 1
+            owned_values = None
+            if owned_result:
+                from .fortran_owned_result import copy_packed_result
+                owned_values = copy_packed_result(owned_result, owned_slots, packed_arguments, release_owned)
             route_counts["last_sequence_lengths"] = {
                 int(resident_id): int(resident["length"].value)
                 for resident_id, resident in residents.items()
                 if int(resident["length"].value) != 0
             }
+            if owned_values is not None:
+                route_counts["last_sequence_lengths"][sequence_id] = len(owned_values)
             for resident_id, runtime in sequence_runtime.items():
                 status = residents[resident_id]["status"]
                 if (
@@ -1379,8 +1406,10 @@ class ProjectCompilationProduct:
             if len(columns) != 1:
                 return fallback("returned sequence does not have one column")
             column = columns[0]
-            logical_length = int(returned["length"].value)
-            if logical_length < 0 or logical_length > int(capacity):
+            if owned_values is not None:
+                column = owned_values
+            logical_length = len(owned_values) if owned_values is not None else int(returned["length"].value)
+            if logical_length < 0 or (owned_values is None and logical_length > int(capacity)):
                 return fallback(
                     f"returned sequence length {logical_length} is outside "
                     f"capacity {int(capacity)}"
@@ -2384,6 +2413,41 @@ def _resolve_product_callable(
     return owner, callable_value
 
 
+def _verify_bytes_product_automatically(
+    product: ProjectCompilationProduct, name: str, authored: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Exercise declared octet inputs and keep exact, replayable native results."""
+    import inspect
+
+    source = getattr(authored, "__turing_authored_source_callable__", authored)
+    signature = inspect.signature(source)
+    probes = [{}, {}, {}]
+    for index, parameter in enumerate(signature.parameters.values()):
+        if parameter.kind not in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        }:
+            raise ValueError("automatic bytes probes require named parameters")
+        if parameter.annotation in (bytes, "bytes", "builtins.bytes"):
+            marker = bytes((index % 256,))
+            samples = (b"", bytes((0, 128, 255)) + marker, (b"ABCD" + marker) * 3)
+            for probe, sample in zip(probes, samples):
+                probe[parameter.name] = sample
+        elif parameter.default is inspect.Parameter.empty:
+            raise ValueError(f"no automatic bytes probe domain for {parameter.name!r}")
+    if not probes[0]:
+        raise ValueError("automatic bytes probes require a declared bytes input")
+    expected = [source(**probe) for probe in probes]
+    if any(type(value) is not bytes for value in expected):
+        raise ValueError("authored result does not match the emitted bytes surface")
+    callables = {}
+    result, = verify_project_product_cases(product, {
+        name: {"probes": probes, "expected_probe_results": expected},
+    }, _verified_callables=callables)
+    if not result.get("verified") or result.get("replay_status") != "available":
+        raise ValueError(result.get("reason") or "native bytes probes have no replay")
+    return callables[name]
+
+
 def verify_project_unit_automatically(
     product: ProjectCompilationProduct,
     qualified_name: str,
@@ -2417,6 +2481,9 @@ def verify_project_unit_automatically(
     ), None)
     if entry is None:
         raise ValueError("native entrypoint is absent from its API")
+    surfaces = (descriptor.get("metadata", {}).get("sequence_output_surfaces") or {}).get(entry_name, ())
+    if len(surfaces) == 1 and surfaces[0].get("materialization_identity") == "builtins.bytes":
+        return _verify_bytes_product_automatically(product, name, authored)
     parameters = tuple(entry.get("parameters") or ())
     inputs = tuple(
         parameter for parameter in parameters
