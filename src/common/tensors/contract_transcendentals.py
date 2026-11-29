@@ -172,6 +172,9 @@ _BINARY_BODIES: dict[str, str] = {
 _TWO_M26 = "1.4901161193847656e-08"
 _TWO_M27 = "7.450580596923828e-09"
 _TWO_60 = "1.152921504606847e+18"
+# sinh and cosh far branches multiply (h * 0.5) * h, not (h * h) * 0.5: near
+# the overflow edge h*h overflows and the product's error limb is inf - inf
+# (cosh(710.1259243089768) gave nan, 2026-11-28).
 _WIDE: dict[str, dict[str, Any]] = {
     "sinh": {
         "guards": f"""
@@ -186,7 +189,7 @@ _WIDE: dict[str, dict[str, Any]] = {
             ("a < 40.0", "near", "a",
              "r = (w.exp() - (w * -1.0).exp()) * 0.5", True),
             (None, "far", "a",
-             "h = (w * 0.5).exp()\nr = (h * h) * 0.5", True),
+             "h = (w * 0.5).exp()\nr = (h * 0.5) * h", True),
         ),
     },
     "cosh": {
@@ -202,7 +205,7 @@ _WIDE: dict[str, dict[str, Any]] = {
             ("a < 40.0", "near", "a",
              "r = (w.exp() + (w * -1.0).exp()) * 0.5", False),
             (None, "far", "a",
-             "h = (w * 0.5).exp()\nr = (h * h) * 0.5", False),
+             "h = (w * 0.5).exp()\nr = (h * 0.5) * h", False),
         ),
     },
     "asin": {
@@ -319,8 +322,49 @@ _WIDE_BINS: dict[str, tuple[tuple[bool, ...], int, int, float]] = {
     "sigmoid": ((False, True), -1073, 10, 750.0),
 }
 
-#: The widths a section is measured at: the binary64 limb ladder.
-_LADDER = (2, 3, 4)
+#: The widths a section may be measured at, narrowest first: one limb (plain
+#: double arithmetic between correctly rounded cored calls -- no extra limb
+#: where none is needed) up to the binary64 element's ``sensible_limit``,
+#: past which an expansion stops being the right representation. A width is
+#: compiled only while some bin is still unsettled (:func:`plan_widths`).
+from .extended_precision import LIMB_ELEMENTS as _LIMB_ELEMENTS
+
+_LADDER = tuple(range(1, int(_LIMB_ELEMENTS["float64"]["sensible_limit"]) + 1))
+
+#: Where an operation's ladder stops short of ``_LADDER``, and why.
+_WIDEST = {
+    # cosh: widths 1-4 lowered in about 5 min; width 5 ran 6 h at full CPU
+    # without finishing (pid 66268, 2026-11-28). Owner: skip w5.
+    "cosh": 4,
+}
+
+
+def _one_limb_body(body: str) -> str:
+    """A section body at ONE limb: plain double arithmetic.
+
+    ``Precision.of(v, 1)`` is not that: the section lowering raises an Exp
+    or Log to two limbs whatever the section declares. So each wide method
+    call ``(expr).exp()`` becomes its cored call ``math.exp(expr)`` -- the
+    correctly rounded double under ``signal_cores`` -- and the section's
+    other arithmetic is the doubles' own.
+    """
+
+    import ast as _ast
+
+    class _Calls(_ast.NodeTransformer):
+        def visit_Call(self, node):
+            self.generic_visit(node)
+            if (isinstance(node.func, _ast.Attribute) and not node.args
+                    and node.func.attr in {"exp", "log", "sqrt", "atan"}):
+                return _ast.Call(
+                    func=_ast.Attribute(_ast.Name("math", _ast.Load()),
+                                        node.func.attr, _ast.Load()),
+                    args=[node.func.value], keywords=[],
+                )
+            return node
+
+    tree = _Calls().visit(_ast.parse(body))
+    return _ast.unparse(_ast.fix_missing_locations(tree))
 
 UNARY = tuple(_UNARY_BODIES) + tuple(_WIDE)
 BINARY = tuple(_BINARY_BODIES)
@@ -345,10 +389,15 @@ def _wide_source(name: str, widths) -> str:
              "from src.common.tensors.extended_precision import Precision", ""]
     for _condition, fid, _argument, body, _signed in entry["formulas"]:
         for width in sorted(used):
-            lines += ["", f"def ct_{name}_{fid}_w{width}(v: float) -> float:",
-                      f"    w = Precision.of(v, {width})"]
-            lines += [f"    {each}" for each in body.split("\n")]
-            lines += ["    return r.collapse()", ""]
+            lines += ["", f"def ct_{name}_{fid}_w{width}(v: float) -> float:"]
+            if width == 1:
+                lines += ["    w = v"]
+                lines += [f"    {each}" for each in _one_limb_body(body).split("\n")]
+                lines += ["    return r", ""]
+            else:
+                lines += [f"    w = Precision.of(v, {width})"]
+                lines += [f"    {each}" for each in body.split("\n")]
+                lines += ["    return r.collapse()", ""]
 
     def dispatch(fid, argument, indent):
         pad = " " * indent
@@ -586,7 +635,8 @@ def _bin_samples(name: str, per_bin: int, seed: int = 11):
             start = math.ldexp(0.5, exponent)
             if start > cap:
                 continue
-            stop = min(math.ldexp(1.0, exponent), cap)
+            # The top binade (e = 1024) ends at 2**1024, which is not a double.
+            stop = cap if exponent >= 1024 else min(math.ldexp(1.0, exponent), cap)
             mantissas = rng.uniform(0.0, 1.0, int(per_bin))
             points = np.concatenate(([start], start + (stop - start) * mantissas))
             points = points[points <= cap]
@@ -598,35 +648,43 @@ def _map_path(name: str, mode: str) -> Path:
     return bank_root(mode) / "precision_maps" / f"{name}.json"
 
 
-def _map_fingerprint(name: str, per_bin: int) -> str:
+def _map_fingerprint(name: str, per_bin: int, ladder=_LADDER) -> str:
     import hashlib
     import json as _json
 
     entry = _WIDE[name]
     payload = _json.dumps({
         "guards": entry["guards"], "formulas": [list(each) for each in entry["formulas"]],
-        "bins": list(_WIDE_BINS[name]), "ladder": list(_LADDER),
+        "bins": list(_WIDE_BINS[name]), "ladder": list(ladder),
         "per_bin": int(per_bin),
     }, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def plan_widths(name: str, mode: str, per_bin: int = 24) -> dict:
+def plan_widths(name: str, mode: str, per_bin: int = 24, widest: int | None = None) -> dict:
     """The narrowest width per argument bin that is 0 ulp on every sample.
 
-    The bins are (sign, binade) of the argument. Each width of the binary64
-    limb ladder is compiled as its own measuring cell, run over every bin's
-    samples, and scored against the correctly rounded value; a bin takes
-    the narrowest width whose results are all exact. A bin no width
-    settles takes the widest and is recorded as ``unsettled`` with its
-    count -- reported, never hidden. The map is stored beside the bank,
-    keyed by everything that decides it, and read back while that holds.
+    The bins are (sign, binade) of the argument. Progressive, narrowest
+    first: one limb is compiled and scored on every bin against the
+    correctly rounded value, and each bin it settles takes one limb. Only
+    while some bin is unsettled is the next width compiled, up the ladder,
+    so no limb is spent where none is needed and no wider cell is built
+    that no bin asks for. A bin the widest width tried still does not
+    settle takes that width and is recorded as ``unsettled`` with its
+    count -- reported, never hidden. ``widest`` stops the ladder early
+    (cosh's five-limb lowering did not finish in six hours, 2026-11-28);
+    the bins it leaves open are the ones listed as unsettled. The map is
+    stored beside the bank, keyed by everything that decides it, and read
+    back while that holds.
     """
 
     import json as _json
 
+    if widest is None:
+        widest = _WIDEST.get(name)
+    ladder = tuple(w for w in _LADDER if widest is None or w <= int(widest))
     path = _map_path(name, mode)
-    fingerprint = _map_fingerprint(name, per_bin)
+    fingerprint = _map_fingerprint(name, per_bin, ladder)
     if path.is_file():
         held = _json.loads(path.read_text(encoding="utf-8"))
         if held.get("fingerprint") == fingerprint:
@@ -641,28 +699,35 @@ def plan_widths(name: str, mode: str, per_bin: int = 24) -> dict:
     truth = np.array([float(truth_of(mpmath.mpf(float(each)))) for each in points])
     owners = np.concatenate([[index] * len(bins[key])
                              for index, key in enumerate(keys)])
-    wrong_at = {}
-    for width in _LADDER:
+    wrong_at, widths = {}, {}
+    for width in ladder:
         built = cell(f"ct_{name}_w{width}", mode, kernel_spec(name, mode, width))
         produced = np.asarray(built.run({
             "x": points.copy(), "y": np.zeros_like(points), "n": int(points.size),
         }), dtype=np.float64)
         same = (produced == truth) | (np.isnan(produced) & np.isnan(truth))
         wrong_at[width] = np.bincount(owners[~same], minlength=len(keys))
-    widths, unsettled = {}, []
+        for index, key in enumerate(keys):
+            if key not in widths and wrong_at[width][index] == 0:
+                widths[key] = width
+        if len(widths) == len(keys):
+            break
+    # A bin no width settles takes the NARROWEST width with its fewest wrong:
+    # a wider one that is no better buys nothing (cosh at +-2**-26 was 1
+    # wrong at widths 2, 3 and 4 alike, 2026-11-28).
+    unsettled = []
     for index, key in enumerate(keys):
-        chosen = next((width for width in _LADDER if wrong_at[width][index] == 0), None)
-        if chosen is None:
-            chosen = max(_LADDER)
-            unsettled.append([*key, int(wrong_at[chosen][index])])
-        widths[key] = chosen
+        if key not in widths:
+            fewest = min(int(wrong_at[w][index]) for w in wrong_at)
+            widths[key] = min(w for w in wrong_at if int(wrong_at[w][index]) == fewest)
+            unsettled.append([*key, fewest])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_json.dumps({
         "fingerprint": fingerprint, "operation": name, "mode": mode,
         "per_bin": int(per_bin),
         "widths": [[n, e, w] for (n, e), w in sorted(widths.items())],
         "unsettled": unsettled,
-        "wrong_by_width": {str(w): int(wrong_at[w].sum()) for w in _LADDER},
+        "wrong_by_width": {str(w): int(wrong_at[w].sum()) for w in wrong_at},
         "points": int(points.size),
     }, indent=1), encoding="utf-8")
     return widths

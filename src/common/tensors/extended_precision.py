@@ -313,6 +313,51 @@ def renormalise(terms: Sequence, limbs: int) -> list:
     return kept
 
 
+def _pick(mask, when_true, when_false):
+    """A real select per limb, at the wider operand's width.
+
+    The masked-arithmetic ``_select`` multiplies the dropped side by zero,
+    and inf * 0 is nan. Module level, not nested in ``Precision.atan``: a
+    nested helper is a closure over ``self``, and the compiler ingesting
+    ``Precision.atan`` refused it (transported free name 'self' had no
+    capture row, asin w2, 2026-11-28).
+    """
+
+    from .abstraction import AbstractTensor
+
+    width = max(int(when_true.limbs), int(when_false.limbs))
+    return Precision([
+        AbstractTensor.where(mask, left, right)
+        for left, right in zip(when_true.terms(width), when_false.terms(width))
+    ], width)
+
+
+def rounded_sum(terms: Sequence, naive: Any) -> Any:
+    """The correctly rounded double of an expansion of 3+ terms.
+
+    ``naive`` is the left-to-right sum, which rounds twice: ``l0 + l1`` can
+    be an exact tie that rounds to even before ``l2`` could break it
+    (cosh(2**-26) = 1 + 2**-53 + 2**-108.6 collapsed to 1.0; 2026-11-28).
+    Distilled to ``(d0, d1, d2)`` and ``(s, e) = two_sum(d0, d1)``, ``s`` is
+    the nearest double unless ``s + e`` is exactly a midpoint (``e != 0``
+    and ``fl(s + 2e)`` lies exactly ``2e`` away) and ``d2`` points the same
+    way as ``e``; then that neighbour is. Non-finite sums stay ``naive``.
+    The compiled twin is ``WideExpansionEmitter.rounded_sum_parts``.
+    """
+
+    from .abstraction import AbstractTensor
+
+    d0, d1, d2 = renormalise(list(terms), 3)
+    s, e = two_sum(d0, d1)
+    twice = plain(e, "add", e)
+    neighbour = plain(s, "add", twice)
+    midpoint = plain(neighbour, "sub", s) == twice
+    same_sign = ((e > 0.0) & (d2 > 0.0)) | ((e < 0.0) & (d2 < 0.0))
+    finite = plain(naive, "sub", naive) == 0.0
+    push = finite & midpoint & same_sign
+    return AbstractTensor.where(push, neighbour, AbstractTensor.where(finite, s, naive))
+
+
 def add_expansions(left: Sequence, right: Sequence, limbs: int) -> list:
     """Exact sum of two expansions, renormalised to ``limbs``."""
 
@@ -656,7 +701,9 @@ class Precision:
         total = self.term(0)
         for index in range(1, self.limbs):
             total = plain(total, "add", self.term(index))
-        return total
+        if self.limbs < 3:
+            return total
+        return rounded_sum([self.term(i) for i in range(self.limbs)], total)
 
     @property
     def value(self) -> Any:
@@ -1198,17 +1245,6 @@ class Precision:
 
         from .abstraction import AbstractTensor
 
-        def pick(mask, when_true, when_false):
-            # A real select per limb: the masked-arithmetic ``_select``
-            # multiplies the dropped side by zero, and inf * 0 is nan.
-            width = self.limbs
-            return Precision([
-                AbstractTensor.where(mask, left, right)
-                for left, right in zip(
-                    when_true.terms(width), when_false.terms(width),
-                )
-            ], width)
-
         lead = self.term(0)
         negative = lead < 0.0
         finite = (lead - lead) == 0.0
@@ -1216,11 +1252,11 @@ class Precision:
         # finite, so the seed is the lead only where it is.
         seed = AbstractTensor.where(finite, lead, 1.0) * 0.0 + 1.0
         one = Precision.of(seed, self.limbs)
-        safe = pick(finite, pick(negative, -self, self), one)
+        safe = _pick(finite, _pick(negative, -self, self), one)
         large = safe.term(0) > 1.0
-        folded = pick(large, one / pick(large, safe, one), safe)
+        folded = _pick(large, one / _pick(large, safe, one), safe)
         middle = folded.term(0) > float(CORE_RADII["atan"])
-        argument = pick(middle, (folded - 1.0) / (folded + 1.0), folded)
+        argument = _pick(middle, (folded - 1.0) / (folded + 1.0), folded)
         core = argument._core("atan")
         # Built from ``one``, never from ``self``: a constant seeded by an
         # infinite lane is inf * 0 = nan in that lane.
@@ -1230,12 +1266,12 @@ class Precision:
         half = Precision.constant(
             one, constant_limbs("pi", self.limbs, scale=Fraction(1, 2)),
         )
-        unit = pick(middle, core + quarter, core)
-        result = pick(large, half - unit, unit)
-        result = pick(negative, -result, result)
-        held = pick(finite, result, pick(negative, -half, half))
+        unit = _pick(middle, core + quarter, core)
+        result = _pick(large, half - unit, unit)
+        result = _pick(negative, -result, result)
+        held = _pick(finite, result, _pick(negative, -half, half))
         special = (lead != lead) | (lead == 0.0)
-        return pick(special, self, held)
+        return _pick(special, self, held)
 
     def sum(self) -> "Precision":
         """Add every element WITHOUT collapsing on the way.
