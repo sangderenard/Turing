@@ -29230,6 +29230,38 @@ def _tensor_descriptor_rule(
         # (notably the two-argument min in _propose_dt_pen) retain the scalar
         # result across a call edge instead of manufacturing a formal later.
         return {"shape": (), "dtype": scalar_cast_dtype, "rank": 0}
+    if (
+        str(data.get("op") or data.get("type") or "").casefold() == "call"
+        and (attributes.get("extraction_contract") or {}).get("identity")
+        == "builtins.bytes"
+    ):
+        # Read the exact bytes result's physical view before its descriptor
+        # is requested by a consuming concatenation or a downstream formal.
+        concorded = _concorded_value_type_descriptor(
+            graph, int(data.get("value_id", node_id)),
+        )
+        if concorded is not None:
+            return concorded
+        # bytes(x) preserves the physical view when x is already bytes.
+        # Other inputs use conversion semantics, including bytes(length).
+        from ..common.tensors.topological_reducer import _source_numeric_scope
+        from .source_evidence_resolver import ClassEvidence, require_class
+
+        operands = [
+            int(parent) for parent, role in data.get("parents") or ()
+            if str(role) not in {"callee", "func", "definition"}
+        ]
+        if len(operands) == 1 and operands[0] in graph.G:
+            parent = graph.G.nodes[operands[0]]
+            evidence = require_class(
+                _source_numeric_scope(graph.G),
+                int(parent.get("value_id", operands[0])),
+            )
+            if (
+                isinstance(evidence, ClassEvidence)
+                and evidence.class_identity == "builtins.bytes"
+            ):
+                return _tensor_descriptor(graph, operands[0], seen)
     if (str(data.get("op") or data.get("type") or "").casefold() == "call"
             and attributes.get("static_python_reference") == "id"):
         # Identity is an integer handle even when its reference operand has

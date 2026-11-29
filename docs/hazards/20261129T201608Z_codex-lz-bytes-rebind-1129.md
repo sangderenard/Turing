@@ -1,0 +1,5 @@
+2026-11-29 BYTES COPY DESCRIPTOR (MEASURED, Windows, base 28b6fa95)
+
+Case 2a46fd54fe02411db4aa2f2d23ee2857. The public source compiler refused the reduced bytes rebind + concatenation at Indexed value 3 in head_of. Reading only the bytes result's exact singleton ABI reproduced the refusal. The input class cell proves when bytes(x) consumes bytes, whose descriptor can then flow into the concatenation and the callee. The reduced source lowers and its item receiver is int64. The compiler does not forward unrelated integer buffers through this rule.
+
+Full lz_encode wrapper still refuses in _longest_matches. Its exact graph now shows typed dynamic int64 vectors for octets, order, sorted_gram and positions. Indexed 67, hashes[positions + safe], reads an untyped loop input (value 2) from for (hashes, powers), modulus in zip(tables, _MODULI). No native region was produced. The handoff's separate three-way tensor-element test also refuses at item in _int before its assertions; it is not a passing regression for the earlier review 5351411b. The bytes-copy test passes in that same run.
