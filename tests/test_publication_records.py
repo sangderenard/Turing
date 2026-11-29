@@ -47,6 +47,8 @@ def test_offline_bakes_survive_reordered_duplicate_and_delayed_arrivals(tmp_path
             exported = b"".join(f.read_bytes() for f in files)
             assert b"PRIVATE-CREDENTIAL" not in exported and b"UNPUBLISHED" not in exported
             assert b"owner_id" not in exported and b"bundle_root" not in exported
+            source = db.execute("SELECT source_page_id FROM authored_pages WHERE id=?", (key,)).fetchone()[0]
+            assert source.encode() not in exported and b"source_ref" in exported
             assert records.export(path, feed) == records.export(path, feed)
             combined.extend(files)
         finally:
