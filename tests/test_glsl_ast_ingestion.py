@@ -1122,3 +1122,74 @@ def test_uint_add_wraps_in_default_depth_specialization():
         artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
     assert uwords.tolist() == [0, 8]
     assert iwords.tolist() == [0, 3]
+
+
+_FIXED_WIDTH_FOLDS_WRAP = '''#version 430
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer UWords { uint uwords[]; };
+layout(std430, binding = 1) buffer IWords { int iwords[]; };
+uint drop(uint x) { return x - 1u; }
+int inc(int x) { return x + 1; }
+int dec(int x) { return x - 1; }
+void main() {
+    uwords[0] = drop(0u);
+    uwords[1] = drop(9u);
+    iwords[0] = inc(2147483647);
+    iwords[1] = dec(2147483647);
+    iwords[2] = inc(5);
+    iwords[3] = dec(5);
+}'''
+
+
+def test_fixed_width_folds_wrap_signed_and_unsigned_subtraction():
+    # Review a8976d53 / issue 250c1b07: the declared-width reduction of a
+    # folded Add/Sub must also cover unsigned subtraction underflow
+    # (0u - 1u -> 4294967295) and signed two's complement overflow
+    # (int max + 1 -> int min), as the native ops wrap at depth 0.
+    # dec(2147483647), inc(5), dec(5) and drop(9u) are in-range controls.
+    # int min - 1 is not here: the actual `-2147483647 - 1` is refused
+    # before the fold (int64 materialization of the specialized copy's
+    # parameter), which issue 250c1b07 tracks separately.
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    result = lower_glsl_source_to_ast(_FIXED_WIDTH_FOLDS_WRAP)
+    assert result.complete, result.shortfall_report()
+    root = Path(__file__).resolve().parents[1]
+    span = {'function': '*', 'storage': 'span', 'rank': 1,
+            'python_type': 'src.common.tensors.abstraction.AbstractTensor'}
+    contract = ExtractionContract(
+        root / 'extraction_contracts/program_extraction.yaml'
+    ).with_program_abi({'records': {}, 'bindings': [], 'values': [
+        {**span, 'parameter': 'uwords', 'dtype': 'uint32'},
+        {**span, 'parameter': 'iwords', 'dtype': 'int32'},
+    ]}).with_execution_file(
+        root / 'extraction_contracts/vehicle_full_native_execution.yaml')
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        ast.unparse(result.module), 'main', extraction_contract=contract,
+        python_bindings={'AbstractTensor': AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        runtime_closure_only=True, progress_bars=False)
+    for callee in ('drop', 'inc', 'dec'):
+        assert any(f'__{callee}__specialized_' in name
+                   for name in module.functions), callee
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata['parameter_names'])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=tempfile.mkdtemp())
+    uwords = np.zeros(2, dtype=np.uint32)
+    iwords = np.zeros(4, dtype=np.int32)
+    prepare_artifact_execution(
+        artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
+    assert uwords.tolist() == [4294967295, 8]
+    assert iwords.tolist() == [-2147483648, 2147483646, 6, 4]
