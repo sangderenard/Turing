@@ -107,7 +107,7 @@ def _install_foundation(boundary, progress) -> tuple[str, str, str]:
             str(provider.metadata.get("installation", "")))
 
 
-def _build_project_region(boundary, root: Path, progress) -> str:
+def _build_project_region(boundary, root: Path, progress, jobs: int | None) -> str:
     from .project_compilation_product import (
         compile_project_product, verify_project_units_automatically,
     )
@@ -116,7 +116,7 @@ def _build_project_region(boundary, root: Path, progress) -> str:
     product = root / "product"
     compile_project_product(
         REPOSITORY / boundary.source, product, entries=(boundary.entrypoint,),
-        emit_native=True, expansion_policy=BOOTSTRAP_EXPANSION_POLICY,
+        emit_native=True, expansion_policy=BOOTSTRAP_EXPANSION_POLICY, jobs=jobs,
         progress=progress,
     )
     results = verify_project_units_automatically(product)
@@ -132,6 +132,7 @@ def _build_project_region(boundary, root: Path, progress) -> str:
 
 def build_compiled_regions(names: Iterable[str] | None = None, *,
                            retry_refused: bool = False,
+                           jobs: int | None = None,
                            progress: Callable[[Any], None] | None = None,
                            ) -> tuple[RegionStatus, ...]:
     """Bring the named regions (all by default) to current products.
@@ -147,6 +148,8 @@ def build_compiled_regions(names: Iterable[str] | None = None, *,
     from .project_compilation_product import compiler_toolchain_fingerprint
     from .whole_program_compiler_bootstrap import collected_boundaries
 
+    if jobs is not None and jobs < 1:
+        raise ValueError("project compilation jobs must be positive")
     selected = None if names is None else set(map(str, names))
     toolchain = compiler_toolchain_fingerprint()["sha256"]
     statuses: list[RegionStatus] = []
@@ -176,7 +179,7 @@ def build_compiled_regions(names: Iterable[str] | None = None, *,
             continue
         with compiler_product_lease(root):
             try:
-                detail = _build_project_region(boundary, root, progress)
+                detail = _build_project_region(boundary, root, progress, jobs)
                 status = "built"
             except Exception as error:  # kept as the region's receipt
                 detail, status = f"{type(error).__name__}: {error}"[:2000], "refused"
