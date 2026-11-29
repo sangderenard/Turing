@@ -6,6 +6,7 @@ mail/config.json. Each profile role starts stopped. The generator starts
 no children, chooses no public origin and never reads a live account store.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,8 @@ def main():
     parser.add_argument("--mail-turing", type=Path, help="Python source tree containing the mail service")
     parser.add_argument("--first-port", default=38660, type=int,
                         help="four consecutive private loopback ports for the two sites, console and mirror")
+    parser.add_argument("--messenger-host", type=Path,
+                        help="offscreen native Nodus host for the staged home messenger canvas in a private network namespace")
     routing = parser.add_mutually_exclusive_group()
     routing.add_argument("--router", type=Path, help="private local udp_router executable for the two router roles")
     routing.add_argument("--routed", action="store_true", help="attach consumers to an existing private loopback control port")
@@ -30,11 +33,17 @@ def main():
     if not 1024 <= args.first_port <= 65535 - last_offset:
         parser.error("port range must fit unprivileged TCP and UDP ports")
     web = root / "web"
-    canvas = root / "blank.canvas"
+    canvas = root / ("canvas-products/messenger.canvas" if args.messenger_host else "blank.canvas")
     for path in (web / "boards.json", web / "law.wasm", web / "law.abi.json", canvas):
         if not path.resolve().is_relative_to(root) or not path.is_file():
             parser.error(f"missing private staging input: {path}")
-    if canvas.read_text().split() != "CANVAS V4 1 1 56 OFFSET 0 0".split():
+    if args.messenger_host:
+        if hashlib.sha256(canvas.read_bytes()).hexdigest() != "a91fa0da1b6289b3e4cbdc4b1afe983c25d7dd90a9c38cc5895bcbca6ade7b8f":
+            parser.error("messenger acceptance requires the verified home four-contract canvas (see runbook)")
+        reserved = {47611, 47613, 47615, 47617}
+        if reserved.intersection(range(args.first_port, args.first_port + last_offset + 1)):
+            parser.error("profile ports overlap a saved messenger contract")
+    elif canvas.read_text().split() != "CANVAS V4 1 1 56 OFFSET 0 0".split():
         parser.error("console acceptance requires an empty canvas")
     py = str(args.python.absolute())  # preserve the selected venv launcher
     turing = str(args.turing.resolve())
@@ -71,9 +80,16 @@ def main():
     console = args.first_port + 2
     token = control / "run/console/acceptance-console.console.secret"
     lib = str(native / "libnodus_headless.so")
+    console_spec = dict(tool=str(nodus / "tools/run_canvas.py"), canvas=str(canvas), rate=10,
+                        console_port=console)
+    if args.messenger_host:
+        executable = args.messenger_host.resolve(strict=True)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            parser.error("messenger host must select an executable file")
+        console_spec.update(tool=str(executable), native=True, acquire=[
+            "gui.proof:4:54000", "studio.product:4:7200", "cron:4:36000", "userlist:4:3600"])
     instances.append(dict(name="acceptance-console", kind="nodus", python=py,
-                          nodus=dict(tool=str(nodus / "tools/run_canvas.py"), canvas=str(canvas),
-                                     rate=10, console_port=console), env={"NODUS_HEADLESS_TEST_DLL": lib,
+                          nodus=console_spec, env={"NODUS_HEADLESS_TEST_DLL": lib,
                                      "NODUS_HEADLESS_LIB": lib}))
     instances.append(dict(name="acceptance-mirror", kind="command",
                           args=[py, str(nodus / "demo_canvas_tables.py"), "--mode", "server", "--host", "127.0.0.1",
