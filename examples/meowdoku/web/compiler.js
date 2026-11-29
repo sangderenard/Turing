@@ -1,3 +1,4 @@
+import {reportProductFrame} from "./product-frame-client.js";
 import {timeWgsl} from "./mathlab_wgsl_timing.js";
 
 const byId = id => document.getElementById(id);
@@ -23,6 +24,7 @@ async function loadProduct() {
   const run = byId("run");
   byId("status").textContent = "Ready";
   run.disabled = false;
+  reportProductFrame(document.querySelector("main"));
   run.addEventListener("click", async () => {
     run.disabled = true;
     byId("status").textContent = "Running…";

@@ -13,4 +13,4 @@ def test_prepared_compiler_product_matches_the_retained_law(tmp_path):
     assert (bundle.directory / SAMPLE.name).read_bytes() == SAMPLE.read_bytes()
     sample = json.loads(SAMPLE.read_text(encoding="utf-8"))
     assert sample["abi"]["outputs"] == ["r"] and sample["abi"]["count"] == 1024
-    assert set(files) == {"index.html", "compiler.js", "mathlab_wgsl_timing.js", SAMPLE.name, "source/compiler.js"}
+    assert set(files) == {"index.html", "compiler.js", "mathlab_wgsl_timing.js", SAMPLE.name, "source/compiler.js", "product-frame-client.js"}
