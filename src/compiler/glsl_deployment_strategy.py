@@ -34786,7 +34786,7 @@ def _fold_callsite_structural_values(
             ):
                 return unresolved
             try:
-                return {
+                folded = {
                     ast.Add: operator.add, ast.Sub: operator.sub,
                     ast.Mult: operator.mul, ast.Div: operator.truediv,
                     ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
@@ -34794,6 +34794,37 @@ def _fold_callsite_structural_values(
                 }[type(expression.op)](left, right)
             except (KeyError, ArithmeticError, TypeError, ValueError):
                 return unresolved
+            # Program: GLSL ``uint bump(uint x) { return x + 1u; }`` called
+            # as ``bump(4294967295u)`` at the default expansion depth (issue
+            # 250c1b07).  Wrong record: the specialized copy folded
+            # ``__glsl_value_0: 'u32' = x + __glsl_literal_0`` to the Python
+            # int 4294967296 and materialized it as uint32, so final
+            # concordance refused "materialization dtype='uint32', exact
+            # integer domain='int64'".  Depth 0 runs the native add and
+            # gives 0.  Rule: this node's own ``local_scalar_annotation``
+            # declares a fixed-width integer, and native Add/Sub/Mult on it
+            # wrap modulo 2**bits (the LLVM backend emits no nsw/nuw), so
+            # the folded value is reduced to that width -- unsigned modulo
+            # 2**bits, signed in two's complement.  Other operators and
+            # undeclared or non-integer nodes keep the Python value.
+            declared = (data.get("attributes") or {}).get(
+                "local_scalar_annotation"
+            )
+            if (
+                type(folded) is int and declared is not None
+                and isinstance(expression.op, (ast.Add, ast.Sub, ast.Mult))
+            ):
+                from ..transmogrifier.dtype_layout import (
+                    resolve as _declared_layout,
+                )
+
+                layout = _declared_layout(str(declared[0]))
+                if layout is not None and layout.kind in {"int", "uint"}:
+                    bits = 8 * int(layout.byte_size)
+                    folded &= (1 << bits) - 1
+                    if layout.kind == "int" and folded >> (bits - 1):
+                        folded -= 1 << bits
+            return folded
         if isinstance(expression, ast.Compare) and len(expression.ops) == 1:
             if (
                 isinstance(expression.ops[0], (ast.Is, ast.IsNot))

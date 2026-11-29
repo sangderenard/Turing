@@ -1061,3 +1061,64 @@ def test_int_literal_actual_to_uint_formal_runs_at_depth_zero():
         artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
     assert uwords.tolist() == [8, 3]
     assert iwords.tolist() == [0, 3]
+
+
+_UINT_ADD_WRAPS_IN_SPECIALIZATION = '''#version 430
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer UWords { uint uwords[]; };
+layout(std430, binding = 1) buffer IWords { int iwords[]; };
+uint bump(uint x) { return x + 1u; }
+void main() {
+    uwords[0] = bump(4294967295u);
+    uwords[1] = bump(7u);
+    iwords[1] = 3;
+}'''
+
+
+def test_uint_add_wraps_in_default_depth_specialization():
+    # Issue 250c1b07: at the default expansion depth the specialized copy of
+    # ``bump`` folded ``x + 1u`` with x = 4294967295 to the Python int
+    # 4294967296 and materialized it as uint32 ("materialization
+    # dtype='uint32', exact integer domain='int64'").  GLSL uint arithmetic
+    # wraps modulo 2**32, as the native add does at depth 0.
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    result = lower_glsl_source_to_ast(_UINT_ADD_WRAPS_IN_SPECIALIZATION)
+    assert result.complete, result.shortfall_report()
+    root = Path(__file__).resolve().parents[1]
+    span = {'function': '*', 'storage': 'span', 'rank': 1,
+            'python_type': 'src.common.tensors.abstraction.AbstractTensor'}
+    contract = ExtractionContract(
+        root / 'extraction_contracts/program_extraction.yaml'
+    ).with_program_abi({'records': {}, 'bindings': [], 'values': [
+        {**span, 'parameter': 'uwords', 'dtype': 'uint32'},
+        {**span, 'parameter': 'iwords', 'dtype': 'int32'},
+    ]}).with_execution_file(
+        root / 'extraction_contracts/vehicle_full_native_execution.yaml')
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        ast.unparse(result.module), 'main', extraction_contract=contract,
+        python_bindings={'AbstractTensor': AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        runtime_closure_only=True, progress_bars=False)
+    assert any('__bump__specialized_' in name for name in module.functions)
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata['parameter_names'])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=tempfile.mkdtemp())
+    uwords = np.zeros(2, dtype=np.uint32)
+    iwords = np.zeros(2, dtype=np.int32)
+    prepare_artifact_execution(
+        artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
+    assert uwords.tolist() == [0, 8]
+    assert iwords.tolist() == [0, 3]
