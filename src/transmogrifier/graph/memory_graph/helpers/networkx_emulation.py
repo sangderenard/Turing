@@ -352,11 +352,10 @@ class NetworkxEmulation:
             return self
         return self._induced_copy(set(self._node))
 
-    def _induced_copy(self, selected):
+    def _induced_copy(self, selected, *, inherit_capacity=True):
         backing_type = type(self.bit_tensor_memory_graph)
-        copied = backing_type(
-            size=max(512, self.bit_tensor_memory_graph.hard_memory.size)
-        ).G
+        size = max(512, self.bit_tensor_memory_graph.hard_memory.size) if inherit_capacity else 0
+        copied = backing_type(size=size).G
         copied.graph.update(self.graph.copy())
         copied.add_nodes_from(
             (node, self._node[node].copy()) for node in selected
