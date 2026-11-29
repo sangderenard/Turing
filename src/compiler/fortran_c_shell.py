@@ -69874,6 +69874,8 @@ def _run_source_lowering(lowering, *args: Any, **kwargs: Any):
             if isinstance(result, tuple) and len(result) == 3:
                 from .source_owned_record_transfer import integrate_owned_record_public_returns
                 integrate_owned_record_public_returns(module, result[1], result[2])
+                from .source_local_bytearray_return import publish as publish_local_bytearray_returns
+                publish_local_bytearray_returns(module, result[1], result[2])
             try:
                 from .identity_concordance import CorrelationTable
                 _bars.substage("build final concordance correlation table")
