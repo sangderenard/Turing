@@ -16,6 +16,19 @@ if (location.pathname === "/compiler.html") {
 }
 
 async function loadProduct() {
+  if (document.querySelector("main[data-compiled-products]")) {
+    const response = await fetch(new URL("compiled-products.json", import.meta.url));
+    if (!response.ok) throw new Error("The published file inventory could not be read.");
+    for (const file of await response.json()) {
+      const item = document.createElement("li");
+      const name = document.createElement("a");
+      name.href = file.path.split("/").map(encodeURIComponent).join("/");
+      name.textContent = file.path;
+      item.append(name, " · " + file.kind + " · " + file.bytes.toLocaleString() + " bytes");
+      byId("output-files").append(item);
+    }
+    byId("compiled").hidden = false;
+  }
   const response = await fetch(new URL("./mathlab_wgsl_sample.json", import.meta.url));
   if (!response.ok) throw new Error("The saved shader and ABI could not be read.");
   const product = await response.json();

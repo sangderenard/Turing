@@ -273,6 +273,9 @@ def test_compiled_bundle_registration_requires_owned_measured_workspace(db, tmp_
     assert pages.read_bundle_url(db, "/site/programs/x/versions/v1/index.html", site="dev", actor=1)[0] == html
     with pytest.raises(pages.PageError):
         pages.read_bundle_url(db, "/site/programs/x/versions/v1/index.html", site="release")
+    with pytest.raises(pages.PageError) as private:
+        pages.release_file_index(db, key, "https://products.example")
+    assert private.value.status == 404
     (bundle / "index.html").write_bytes(b"changed before release")
     with pytest.raises(pages.PageError) as changed:
         pages.stage(db, 1, key, "release")
@@ -281,6 +284,9 @@ def test_compiled_bundle_registration_requires_owned_measured_workspace(db, tmp_
     (bundle / "index.html").write_bytes(html)
     pages.stage(db, 1, key, "release")
     assert pages.read(db, key, site="release")[0] == html
+    index = pages.release_file_index(db, key, "https://products.example").decode()
+    assert f"https://products.example/p/{key}/index.html?download=1" in index
+    assert hashlib.sha256(html).hexdigest() in index
     (bundle / "index.html").write_bytes(b"changed")
     with pytest.raises(pages.PageError) as changed:
         pages.read(db, key, site="release")
