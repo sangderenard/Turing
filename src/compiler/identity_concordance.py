@@ -20288,12 +20288,26 @@ class IdentityPage:
             count += sum(item.rows for item in away.values())
         return count
 
+    def __reduce_ex__(self, protocol):
+        # A compressed page that was packed (``unpack_cell_page``) thaws back
+        # into records, a class change: it must happen before pickle records
+        # the class, not inside ``__getstate__``.
+        state = self.__dict__
+        if state.get("_compressed_ram") and state.get("_repack_on_thaw"):
+            from .identity_compression import thaw_page
+
+            thaw_page(self)
+        return object.__reduce_ex__(self, protocol)
+
     def __getstate__(self) -> dict:
         # A copy or a pickle of a page is of the whole page.
         if self.__dict__.get("_compressed_ram"):
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                # Thawed back into records (``unpack_cell_page``).
+                return self.__getstate__()
         state = self.__dict__
         book = state.get("book")
         if book is not None and (
@@ -20311,6 +20325,8 @@ class IdentityPage:
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                return None  # thawed back into records: nothing to index
         self.column_positions = {
             column: position for position, column in enumerate(self.columns)
         }
@@ -20333,6 +20349,10 @@ class IdentityPage:
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                # Thawed back into records (``unpack_cell_page``): the
+                # packed page's own writer takes it from here.
+                return self._stamp(row, column, fact)
         positions = self.column_positions
         if len(positions) != len(self.columns):
             self._reindex()
@@ -20845,6 +20865,268 @@ class PackedEdgePage(IdentityPage):
         store.set_stamp(edge, stamp)
 
 
+#: Private pages that keep the dictionary form: their rows are cut by owner
+#: when the owner page spills (``identity_spill.PARTITIONED``).
+DICTIONARY_PAGES = frozenset({MINT_PAGE.name, UNSOURCED_PAGE.name})
+
+
+def _live_tiles_active() -> bool:
+    from .live_tiles import _ACTIVE_ARENA
+
+    return _ACTIVE_ARENA.get() is not None
+
+
+class PackedCellPage(IdentityPage):
+    """An ordinary page over one ``packed_pages.CellStore``: the same cells,
+    stamps, rows, columns, scopes and order as the dictionary page, held as
+    ctypes records (see ``packed_pages``).
+
+    ``_stamp`` is its one writer, as before.  The readers below are the
+    dictionary page's, reading the records; copy-on-read forks, projection
+    misses and virtual cells behave exactly as there.  The tables are
+    read-only views.  Spill writes the store's record bytes and reloads
+    them; RAM compression and live tiles skip the page."""
+
+    def __init__(self, name: str, store: Any = None, *,
+                 clock: list[int], book: Any = None) -> None:
+        from .packed_pages import CellStore, install_views
+
+        state = self.__dict__
+        state["name"] = name
+        state["clock"] = clock
+        state["book"] = book
+        state["_packed"] = True
+        install_views(self, CellStore() if store is None else store)
+
+    def __setattr__(self, name, value):
+        if name in _SPILLABLE_TABLES or name == "store":
+            raise TypeError(f"{self.name}: a packed page's {name} is a view")
+        object.__setattr__(self, name, value)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _SPILLABLE_TABLES or name == "store":
+            state = self.__dict__
+            if state.get("spill") is not None:
+                book = state.get("book")
+                if book is not None:
+                    from .identity_spill import PAGE
+
+                    book._reload(self.name, (PAGE,), "access")
+                    return state[name]
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+    def __repr__(self) -> str:
+        if self.__dict__.get("spill") is not None:
+            return f"PackedCellPage({self.name!r}, spilled)"
+        return f"PackedCellPage({self.name!r}, cells={len(self.store)})"
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, IdentityPage):
+            return NotImplemented
+        return (self.name == other.name
+                and dict(self.cells.items()) == dict(other.cells.items())
+                and dict(self.stamps.items()) == dict(other.stamps.items()))
+
+    __hash__ = None
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__
+        book = state.get("book")
+        if book is not None and state.get("spill") is not None:
+            book._reload_everything_of(self.name, "pickle")
+        return {key: state[key] for key in ("name", "clock", "book", "store")}
+
+    def __setstate__(self, state: dict) -> None:
+        from .packed_pages import install_views
+
+        self.__dict__.update({key: state[key] for key in ("name", "clock", "book")})
+        self.__dict__["_packed"] = True
+        install_views(self, state["store"])
+
+    def _reindex(self) -> None:
+        return None
+
+    # -------------------------------------------------------------- writer
+    def _stamp(self, row: Any, column: int, fact: Any) -> None:
+        """Write one cell at the current clock reading without ticking."""
+        store = self.store
+        book = self.book
+        if (book is not None and book.__dict__.get("read_through_origins")
+                and store.find(row, column) is not None):
+            # An in-place overwrite of a cell some fork may read through to:
+            # the fork's snapshot is taken (its row materialised) first.
+            book._preserve_fork_snapshots(self, row, (row, column), fact)
+        stamp = None if book is None else book.__dict__.get("_stamp_override")
+        store.write(row, column, fact, self.clock[0] if stamp is None else stamp)
+
+    # ------------------------------------------------------------- readers
+    def _resolved(
+        self, row: Any, asof: int | None = None, *, through: bool = False,
+    ) -> tuple[Any, int] | None:
+        store = self.store
+        cells = store.cells
+        while True:
+            row_id = None if through else store.row_id(row)
+            through = False
+            if row_id is not None:
+                if asof is None:
+                    return row, cells[store.row_records[row_id].last].column
+                for cell in reversed(tuple(store.chain(row_id))):
+                    record = cells[cell]
+                    if record.stamp < asof:
+                        return row, record.column
+            fork = (
+                self._fork_of_scope(row[0])
+                if type(row) is tuple and row else None
+            )
+            if fork is None or not self._reaches_origin(row[0], row):
+                return None
+            origin, stamp = fork
+            asof = stamp if asof is None or stamp < asof else asof
+            row = (origin, *row[1:])
+
+    def _virtual_fact(self, row: Any) -> Any:
+        found = self._resolved(row, through=True)
+        if found is None:
+            return None
+        cell = self.store.find(*found)
+        return None if cell is None else self.store.facts[cell]
+
+    def cell(self, row: Any, column: int, default: Any = None) -> Any:
+        store = self.store
+        cell = store.find(row, column)
+        if cell is not None:
+            return store.facts[cell]
+        if column == 0 and not store.has_row(row):
+            fact = self._virtual_fact(row)
+            if fact is not None:
+                return fact
+        return default
+
+    def is_virtual(self, row: Any, column: int = 0) -> bool:
+        store = self.store
+        return (
+            column == 0 and not store.has_row(row)
+            and self._virtual_fact(row) is not None
+        )
+
+    def stamp_at(self, row: Any, column: int) -> int:
+        cell = self.store.find(row, column)
+        if cell is not None:
+            return int(self.store.cells[cell].stamp)
+        if self.is_virtual(row, column):
+            return self._fork_of_scope(row[0])[1] - 1
+        raise KeyError((row, column))
+
+    def holds(self, row: Any) -> bool:
+        return self.store.has_row(row)
+
+    def materialised_scope_rows(self, scope: Any) -> tuple[Any, ...]:
+        return self.store.scope_rows(scope)
+
+    def scope_rows(self, scope: Any) -> tuple[Any, ...]:
+        store = self.store
+        own = store.scope_rows(scope)
+        fork = self._fork_of_scope(scope)
+        if fork is None:
+            return own
+        resolved: dict[Any, None] = {}
+        for origin_row in self.scope_rows(fork[0]):
+            row = (scope, *origin_row[1:])
+            if store.has_row(row) or self._virtual_fact(row) is not None:
+                resolved[row] = None
+        if own:
+            resolved.update(dict.fromkeys(own))
+        return tuple(resolved)
+
+    def scope_row_count(self, scope: Any) -> int:
+        if self._fork_of_scope(scope) is None:
+            return self.store.scope_len(scope)
+        return IdentityPage.scope_row_count(self, scope)
+
+    def latest(self, row: Any, default: Any = None) -> Any:
+        store = self.store
+        row_id = store.row_id(row)
+        if row_id is None:
+            if type(row) is tuple and row and self._fork_of_scope(row[0]):
+                fact = self._virtual_fact(row)
+                if fact is not None:
+                    return fact
+            self._missed(row)
+            return default
+        return store.facts[store.row_records[row_id].last]
+
+    def latest_column(self, row: Any) -> int | None:
+        store = self.store
+        row_id = store.row_id(row)
+        if row_id is None:
+            if type(row) is tuple and row and self._fork_of_scope(row[0]):
+                if self._virtual_fact(row) is not None:
+                    return 0
+            self._missed(row)
+            return None
+        return store.cells[store.row_records[row_id].last].column
+
+    def rows(self) -> tuple[Any, ...]:
+        return tuple(self.store.rows)
+
+    def history(self, row: Any) -> tuple[tuple[int, Any], ...]:
+        store = self.store
+        row_id = store.row_id(row)
+        if row_id is None:
+            if type(row) is tuple and row and self._fork_of_scope(row[0]):
+                fact = self._virtual_fact(row)
+                if fact is not None:
+                    return ((0, fact),)
+            return ()
+        cells, facts = store.cells, store.facts
+        return tuple((cells[cell].column, facts[cell]) for cell in store.chain(row_id))
+
+
+def unpack_cell_page(page: Any, tables: Mapping[str, Any]) -> None:
+    """Make a packed page a dictionary-form page over ``tables`` (the six
+    tables the residency tiers build from its views: compressed tiles or
+    live tiles), as the existing tiers hold every page.  Same cells, same
+    order; the record store is dropped."""
+    concurrent = {PackedCellPage: IdentityPage,
+                  _ConcurrentPackedCellPage: _ConcurrentIdentityPage}
+    plain = concurrent.get(type(page))
+    if plain is None:
+        raise TypeError(f"{page.name}: not a packed cell page")
+    state = page.__dict__
+    state.pop("store", None)
+    state.pop("_packed", None)
+    state.update(tables)
+    page.__class__ = plain
+
+
+def repack_cell_page(page: Any) -> None:
+    """Make a dictionary-form page (one ``unpack_cell_page`` made, thawed to
+    plain dicts) a packed page again: its cells written in their order."""
+    from .packed_pages import CellStore, install_views
+
+    plain = {IdentityPage: PackedCellPage,
+             _ConcurrentIdentityPage: _ConcurrentPackedCellPage}
+    packed = plain.get(type(page))
+    if packed is None:
+        raise TypeError(f"{page.name}: not a dictionary-form page")
+    state = page.__dict__
+    store = CellStore()
+    for column in state["columns"]:
+        store.positions[column] = len(store.columns)
+        store.columns.append(column)
+    stamps = state["stamps"]
+    for key, fact in state["cells"].items():
+        store.write(key[0], key[1], fact, stamps[key])
+    for name in _SPILLABLE_TABLES:
+        state.pop(name, None)
+    state["_packed"] = True
+    page.__class__ = packed
+    install_views(page, store)
+
+
 class PageMapping(MutableMapping):
     """Rows ``(scope, key)`` of one page, read and written as a mapping."""
 
@@ -21194,6 +21476,7 @@ class IdentityBook:
                 ):
                     for attribute in _SPILLABLE_TABLES:
                         del state[attribute]
+                    state.pop("store", None)    # a packed page's records
                     state["spill"] = segment
                     spill.detached[name].add(PAGE)
                 elif not spill.detached.get(name):
@@ -21221,8 +21504,14 @@ class IdentityBook:
         if page is None:
             if name in PACKED_EDGE_PAGES:
                 page = self.pages[name] = self._packed_edge_page(name)
-            else:
+            elif name in DICTIONARY_PAGES or _live_tiles_active():
+                # (Under an active live-tile arena a new page is born tiled,
+                # as ``IdentityPage.__post_init__`` makes it.)
                 page = self.pages[name] = IdentityPage(
+                    name, clock=self.clock, book=self,
+                )
+            else:
+                page = self.pages[name] = PackedCellPage(
                     name, clock=self.clock, book=self,
                 )
         elif page.book is None:
@@ -22373,8 +22662,9 @@ class _ConcurrentIdentityBook(IdentityBook):
     def _page(self, name):
         with self._publication_lock:
             page = IdentityBook._page(self, name)
-            if type(page) is IdentityPage:
-                page.__class__ = _ConcurrentIdentityPage
+            concurrent = _CONCURRENT_PAGE_CLASSES.get(type(page))
+            if concurrent is not None:
+                page.__class__ = concurrent
             return page
 
 
@@ -22410,10 +22700,23 @@ def _concurrent_page_operation(operation):
     return locked
 
 
+class _ConcurrentPackedCellPage(PackedCellPage):
+    """A packed page whose reads and writes observe the same atomic book
+    publication (``_ConcurrentIdentityPage`` for the record form)."""
+
+
 for _operation in ("latest", "latest_column", "history", "cell", "stamp_at", "is_virtual",
                    "scope_rows", "materialised_scope_rows", "_stamp", "set", "revise", "concord"):
     setattr(_ConcurrentIdentityPage, _operation,
             _concurrent_page_operation(getattr(IdentityPage, _operation)))
+    setattr(_ConcurrentPackedCellPage, _operation,
+            _concurrent_page_operation(getattr(PackedCellPage, _operation)))
+
+#: page class -> its locking form while workers publish to the book.
+_CONCURRENT_PAGE_CLASSES = {
+    IdentityPage: _ConcurrentIdentityPage,
+    PackedCellPage: _ConcurrentPackedCellPage,
+}
 
 
 def concurrent_identity_publication(book):
@@ -22432,14 +22735,17 @@ def concurrent_identity_publication(book):
         book._publication_lock = RLock()
         book.__class__ = _ConcurrentIdentityBook
         for page in dict.values(book.pages):
-            if type(page) is IdentityPage:
-                page.__class__ = _ConcurrentIdentityPage
+            concurrent = _CONCURRENT_PAGE_CLASSES.get(type(page))
+            if concurrent is not None:
+                page.__class__ = concurrent
+        serial = {concurrent: plain for plain, concurrent in _CONCURRENT_PAGE_CLASSES.items()}
         try:
             yield book
         finally:
             for page in dict.values(book.pages):
-                if type(page) is _ConcurrentIdentityPage:
-                    page.__class__ = IdentityPage
+                plain = serial.get(type(page))
+                if plain is not None:
+                    page.__class__ = plain
             book.__class__ = original_class
             del book._publication_lock
     return joined()
