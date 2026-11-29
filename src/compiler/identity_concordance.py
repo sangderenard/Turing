@@ -1677,6 +1677,7 @@ class CorrelationTable:
         found.extend(self._materialized_byte_row_findings(module))
         found.extend(self._specialized_literal_materialized_row_findings(module))
         found.extend(self._specialized_scalar_materialized_row_findings(module))
+        found.extend(self._bound_display_row_findings(module))
         found.extend(self._annotation_class_admission_findings(module))
         found.extend(self._numerical_schema_operand_findings(module))
         found.extend(self._numerical_constructor_dimension_findings(module))
@@ -15200,6 +15201,81 @@ class CorrelationTable:
                         "row dtype lacks exact literal, formal, class, "
                         "materializer or operand proof",
                     ))
+        return found
+
+    @staticmethod
+    def _bound_display_row_findings(module: Any) -> list[Finding]:
+        """Replay scalar display layouts from their call operands and booked native arms."""
+        from .concordance_declarations import (
+            CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS, SEQUENCE_ROW_DTYPE,
+            SOURCE_PYTHON_IDENTITY, VALUE_TYPE_ABI,
+        )
+
+        book = (getattr(module, "metadata", {}) or {}).get("identity_book")
+        if book is None:
+            return []
+        page = book.page(SEQUENCE_ROW_DTYPE)
+        scalar_classes = {"bool": "builtins.bool", "int64": "builtins.int",
+                          "float64": "builtins.float"}
+
+        def value(ref):
+            return book.page(ref.page).cell(ref.row, ref.column)
+
+        def native_arm(ref, dtype, identity, storage, rank):
+            arms = tuple(getattr(value(ref), "physical_alternatives", ()))
+            return (len(arms) == 1 and arms[0].dtype == dtype and arms[0].identity == identity
+                    and arms[0].rank == rank and arms[0].storage == storage)
+
+        def formal_proof(row, causes, dtype):
+            inputs = {c for c in causes if c.page == VALUE_TYPE_ABI
+                      and native_arm(c, dtype, "builtins.list", "span", 1)}
+            formal = [c for c in inputs if c.row == row]
+            if len(formal) != 1 or len(inputs) < 2:
+                return False
+            operands = [c for c in causes if c.page == PROCESS_GRAPH_OPERANDS]
+            canonical = {c.row: c for c in causes if c.page == CANONICAL_VALUE}
+            abi = {c.row: c for c in causes if c.page == VALUE_TYPE_ABI}
+            for display in inputs - set(formal):
+                source = canonical.get(display.row)
+                listings = [value(c) for c in operands if c.row == display.row]
+                if (source is None or len(listings) != 1 or not listings[0]
+                        or source not in value(formal[0]).physical_alternatives[0].source_cells
+                        or not any(r.startswith("arg:") and actual == source
+                                   for c in operands for actual, r in value(c))):
+                    return False
+                for member, role in listings[0]:
+                    ref = abi.get(member.row)
+                    if (role != "elts" or member not in causes or ref is None
+                            or not native_arm(ref, dtype, scalar_classes[dtype], "scalar", 0)
+                            or member not in {c for c, _stage in book.edges_into(ref)}):
+                        return False
+            return row in canonical
+
+        found = []
+        for row in page.rows():
+            for column, fact in page.history(row):
+                if not isinstance(fact, tuple) or len(fact) != 2 or fact[1] not in (
+                    "fresh scalar display call arguments", "bound scalar display materialization",
+                ):
+                    continue
+                receipt = Ref(SEQUENCE_ROW_DTYPE, row, column)
+                causes = {c for c, _stage in book.edges_into(receipt)}
+                valid = isinstance(fact[0], tuple) and len(fact[0]) == 1 and fact[0][0] in scalar_classes
+                if valid and fact[1] == "fresh scalar display call arguments":
+                    valid = formal_proof(row, causes, fact[0][0])
+                elif valid:
+                    inputs = [c for c in causes if c.page == SEQUENCE_ROW_DTYPE and c.row != row]
+                    operations = [c for c in causes if c.page == PROCESS_GRAPH_OPERANDS and c.row == row]
+                    actuals = [v for op in operations for v, r in value(op) if r == "arg:0"]
+                    valid = (len(inputs) == len(operations) == len(actuals) == 1
+                             and actuals[0] in causes and inputs[0].row == actuals[0].row
+                             and value(inputs[0]) == (fact[0], "fresh scalar display call arguments")
+                             and any(c.page == CANONICAL_VALUE and c.row == row for c in causes)
+                             and any(c.page == SOURCE_PYTHON_IDENTITY and value(c)[0] in
+                                     {"builtins.list", "builtins.tuple"} for c in causes))
+                if not valid:
+                    found.append(Finding("bound-display-row", str(row), int(row[1]),
+                                         "materialized row lost its call, input or scalar member ABI proof"))
         return found
 
     @staticmethod

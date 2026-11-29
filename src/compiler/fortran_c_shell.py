@@ -29208,6 +29208,9 @@ def _class_surface_ssa_program(
             f"loop={_loop_id}, initial={_initial_id}, "
             f"updated={_updated_id}, gap={_loop_gap!r}"
         )
+    from .planner_concordance_posts import post_bound_display_rows
+    post_bound_display_rows(linked_value_edges, graph_wrappers, shape_identity_book)
+
     # Hierarchy plans freeze each numerical region's value shapes.  The
     # exact call-edge ABI contracts above are deliberately settled before
     # region partitioning, so plans made earlier during graph preparation
