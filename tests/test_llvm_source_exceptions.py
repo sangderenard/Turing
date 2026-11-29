@@ -86,7 +86,17 @@ def _llvm(module, tmp_path, n):
     take.argtypes, take.restype = [ctypes.POINTER(_Packet)], ctypes.c_int
     packet = _Packet()
     if take(ctypes.byref(packet)):
-        return ("raised", packet.exception_type.decode(), packet.message.decode()), packet
+        # The public prepared call must also decode this record, even though
+        # the numeric code is shared with the unrelated broadcast-shape fault.
+        expected_type = packet.exception_type.decode()
+        expected_message = packet.message.decode()
+        with pytest.raises(RuntimeError) as raised:
+            execution.run()
+        assert raised.value.native_exception_type == expected_type
+        assert raised.value.args == (expected_message,)
+        assert raised.value.__suppress_context__ == bool(packet.suppress_context)
+        assert artifact.take_validation_error() == 0
+        return ("raised", expected_type, expected_message), packet
     outputs = [
         value
         for value_id, role in zip(artifact.buffer_order, artifact.buffer_roles, strict=True)

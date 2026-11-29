@@ -1311,13 +1311,12 @@ class CModuleExecution:
         try:
             self.artifact.reset_validation_error()
             self.artifact.entry()(self._pointers, self._extents)
-            validation_error = self.artifact.take_validation_error()
-            if validation_error:
-                from .native_faults import validation_fault
+            if self.artifact.needs_validation_runtime:
+                from .native_faults import check_native_validation
 
-                raise validation_fault(
-                    validation_error,
-                    f"native tile runtime validation failed with code {validation_error}",
+                check_native_validation(
+                    self.artifact._library, self.artifact.take_validation_error,
+                    "native tile runtime",
                 )
             if self.artifact.external_slots:
                 from .external_functions import check_external_faults
