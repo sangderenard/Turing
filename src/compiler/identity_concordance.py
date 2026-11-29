@@ -20759,6 +20759,92 @@ class IdentityPage:
         return found
 
 
+#: The two private pages whose rows are provenance edges: one packed record
+#: per edge, read from its target end and its source end (``packed_edges``).
+PACKED_EDGE_PAGES = (EDGE_PAGE.name, DEPENDENTS_PAGE.name)
+
+
+class PackedEdgePage(IdentityPage):
+    """``concordance_edge`` or ``concordance_dependents`` over one
+    ``PackedEdgeStore``: the same rows, cells, stamps, scopes and order as
+    the dictionary page, held as ctypes records (see ``packed_edges``).
+
+    ``_stamp`` is its one writer, as before: the edge page's write records
+    or re-stamps the edge; the dependents page's write names the same edge
+    from its source end and re-stamps it (a post stamps both rows with one
+    clock reading).  The tables are read-only views; assigning one raises,
+    and spill partitions, RAM compression and live tiles skip the page."""
+
+    def __init__(self, name: str, store: Any, kind: str, *,
+                 clock: list[int], book: Any = None) -> None:
+        from .packed_edges import install_views
+
+        state = self.__dict__
+        state["name"] = name
+        state["clock"] = clock
+        state["book"] = book
+        state["store"] = store
+        state["kind"] = kind
+        state["_packed"] = True
+        install_views(self, store, kind)
+
+    def __setattr__(self, name, value):
+        if name in _SPILLABLE_TABLES:
+            raise TypeError(f"{self.name}: a packed edge page's {name} is a view")
+        object.__setattr__(self, name, value)
+
+    def __repr__(self) -> str:
+        return f"PackedEdgePage({self.name!r}, edges={len(self.store)})"
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, IdentityPage):
+            return NotImplemented
+        return (self.name == other.name
+                and dict(self.cells.items()) == dict(other.cells.items())
+                and dict(self.stamps.items()) == dict(other.stamps.items()))
+
+    __hash__ = None
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__
+        return {key: state[key] for key in ("name", "clock", "book", "store", "kind")}
+
+    def __setstate__(self, state: dict) -> None:
+        from .packed_edges import install_views
+
+        self.__dict__.update(state)
+        self.__dict__["_packed"] = True
+        install_views(self, state["store"], state["kind"])
+
+    def _reindex(self) -> None:
+        return None
+
+    def _stamp(self, row: Any, column: int, fact: Any) -> None:
+        from .packed_edges import EDGE
+
+        if column != 0 or fact is not True:
+            raise ConcordanceRefusal(
+                f"{self.name}: an edge row is one cell at column 0 with fact "
+                f"True, got column {column!r}, fact {fact!r}"
+            )
+        book = self.book
+        stamp = None if book is None else book.__dict__.get("_stamp_override")
+        stamp = self.clock[0] if stamp is None else stamp
+        store = self.store
+        if self.kind == EDGE:
+            target_key, source_key, stage_name = row
+            store.add(target_key, source_key, stage_name, stamp)
+            return
+        source_key, edge_row = row
+        edge = store.find(*edge_row)
+        if edge is None or edge_row[1] != source_key:
+            raise ConcordanceRefusal(
+                f"{self.name}: dependents row {row!r} names no recorded edge "
+                "(the edge page's row is written first)"
+            )
+        store.set_stamp(edge, stamp)
+
+
 class PageMapping(MutableMapping):
     """Rows ``(scope, key)`` of one page, read and written as a mapping."""
 
@@ -21133,12 +21219,34 @@ class IdentityBook:
             name = name.name
         page = dict.get(self.pages, name)
         if page is None:
-            page = self.pages[name] = IdentityPage(
-                name, clock=self.clock, book=self,
-            )
+            if name in PACKED_EDGE_PAGES:
+                page = self.pages[name] = self._packed_edge_page(name)
+            else:
+                page = self.pages[name] = IdentityPage(
+                    name, clock=self.clock, book=self,
+                )
         elif page.book is None:
             page.book = self
         return page
+
+    def _packed_edge_page(self, name: str) -> "PackedEdgePage":
+        """The edge or dependents page over this book's one edge store.
+        A book unpickled with dictionary edge pages keeps them: both pages
+        are packed together or not at all."""
+        from .packed_edges import DEPENDENTS, EDGE, PackedEdgeStore
+
+        other = dict.get(self.pages, (
+            DEPENDENTS_PAGE.name if name == EDGE_PAGE.name else EDGE_PAGE.name
+        ))
+        if other is not None and not other.__dict__.get("_packed"):
+            return IdentityPage(name, clock=self.clock, book=self)
+        store = self.__dict__.get("_edge_store")
+        if store is None:
+            store = self.__dict__["_edge_store"] = PackedEdgeStore()
+        return PackedEdgePage(
+            name, store, EDGE if name == EDGE_PAGE.name else DEPENDENTS,
+            clock=self.clock, book=self,
+        )
 
     # ------------------------------------------------------------- the api
     def derive_current(
@@ -21937,6 +22045,15 @@ class IdentityBook:
             # The cell the book has not written yet has the one edge its
             # materialisation will write: to the origin's cell, at the fork.
             return self._virtual_edges_into(page, ref)
+        if edge_page.__dict__.get("_packed"):
+            # The target's incoming list, read as records: no row tuple is
+            # spelled and parsed again (the dictionary page's scope_rows did).
+            stages = self.registry.stages
+            ref_from_key = self._ref_from_key
+            return tuple(
+                (ref_from_key(source), stages[stage])
+                for source, stage in edge_page.store.into_pairs(ref.key)
+            )
         return tuple(
             (self._ref_from_key(row[1]), self.registry.stages[row[2]])
             for row in edge_page.scope_rows(ref.key)
@@ -21948,6 +22065,13 @@ class IdentityBook:
         if dependents is None:
             return ()
         self._ensure_parts(ref.page.name, (DEPENDENTS_PAGE.name,), "edges_out_of")
+        if dependents.__dict__.get("_packed"):
+            stages = self.registry.stages
+            ref_from_key = self._ref_from_key
+            return tuple(
+                (ref_from_key(target), stages[stage])
+                for target, stage in dependents.store.out_pairs(ref.key)
+            )
         return tuple(
             (self._ref_from_key(row[1][0]), self.registry.stages[row[1][2]])
             for row in dependents.scope_rows(ref.key)
@@ -22128,6 +22252,22 @@ class IdentityBook:
                         for column, _fact in unsourced_page.history(row):
                             copy_cell(UNSOURCED_PAGE.name, row, column)
         projected.clock[0] = self.clock[0]
+        edge_page = dict.get(self.pages, EDGE_PAGE.name)
+        if edge_page is not None and edge_page.__dict__.get("_packed"):
+            # The selected edges, as records in the order this book recorded
+            # them: each target's incoming and each source's outgoing list
+            # keep this book's relative order, as the filtered scope rows of
+            # the dictionary copy did.
+            store = edge_page.store
+            chosen = sorted(
+                store.find(*row) for row, _column in selected.pop(EDGE_PAGE.name, {})
+            )
+            selected.pop(DEPENDENTS_PAGE.name, None)
+            if chosen:
+                projected_store = projected._page(EDGE_PAGE.name).store
+                projected._page(DEPENDENTS_PAGE.name)
+                for edge in chosen:
+                    projected_store.add(*store.edge_row(edge), store.stamp(edge))
         for name, cells in selected.items():
             rows = {row for row, _column in cells}
             columns = {column for _row, column in cells}

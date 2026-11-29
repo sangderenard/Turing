@@ -2234,6 +2234,10 @@ def tile_identity_page(page, arena):
     """
     if page.__dict__.get("_live_tile_owner") is arena:
         return
+    if page.__dict__.get("_packed"):
+        # Packed edge records (``packed_edges``): their tables are views of
+        # ctypes chunks, not dictionaries a tile map could adopt.
+        return
     from .identity_spill import SPILLABLE_ATTRS
     page.__dict__["_live_tile_owner"] = arena
     for name in SPILLABLE_ATTRS:

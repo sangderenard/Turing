@@ -112,8 +112,11 @@ def test_private_provenance_remains_compressed_and_registry_refs_are_exact():
     minted = book.mint_of(source)
     book.compress_pages((declared.name, *PARTITIONED), tile_rows=32)
     compressed = book.compressed_pages()
-    assert "concordance_edge" in compressed
-    assert "concordance_dependents" in compressed
+    # The edge pages are packed records (``packed_edges``), already the
+    # compact form: they are not re-encoded as tiles and stay readable.
+    assert "concordance_edge" not in compressed
+    assert "concordance_dependents" not in compressed
+    assert dict.get(book.pages, "concordance_edge").__dict__.get("_packed")
     assert "concordance_mint" in compressed
     assert book.edges_into(target) == incoming
     assert book.mint_of(source) == minted

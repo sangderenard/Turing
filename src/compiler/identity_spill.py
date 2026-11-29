@@ -554,7 +554,11 @@ def spill_pages(
     extracted: dict[str, dict] = {}
     for part in PARTITIONED:
         private = dict.get(pages, part)
-        if private is not None and wanted and private.__dict__["cells"]:
+        # A packed edge page (``packed_edges``) is already the compact form
+        # of its rows: it is not cut by owner and stays resident whole.
+        if (private is not None and wanted
+                and not private.__dict__.get("_packed")
+                and private.__dict__["cells"]):
             extracted[part] = _extract(private, wanted)
 
     committed: list[tuple[str, list[Segment]]] = []
