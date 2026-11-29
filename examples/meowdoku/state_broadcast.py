@@ -418,6 +418,19 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def match_record_files(arrivals, hashes):
+    """Locate transport records by SHA-256 after file_write has assigned arrival names."""
+    wanted = set(hashes)
+    found = {}
+    for path in arrivals:
+        if len(found) == len(wanted):
+            break
+        digest = _sha256_file(path)
+        if digest in wanted:
+            found.setdefault(digest, path)
+    return found
+
+
 def assemble(arrivals, incoming_dir) -> tuple[Path | None, list[Path]]:
     """Rebuild one generation's record directory from transport arrivals, in any order. A generation is its sealed
     chunks and the signed manifest that names every chunk's hash; a link may deliver them out of order (a refused send
@@ -444,13 +457,8 @@ def assemble(arrivals, incoming_dir) -> tuple[Path | None, list[Path]]:
         if target.resolve().parent != incoming or work.resolve().parent != incoming:
             continue
         wanted = {digest: index for index, digest in enumerate(manifest["chunk_sha256"])}
-        found = {}
-        for other in arrivals:
-            if other == arrival or len(found) == len(wanted):
-                continue
-            digest = _sha256_file(other)
-            if digest in wanted and wanted[digest] not in found:
-                found[wanted[digest]] = other
+        matches = match_record_files((other for other in arrivals if other != arrival), wanted)
+        found = {wanted[digest]: path for digest, path in matches.items()}
         if len(found) < len(wanted):
             return None, arrivals                         # some chunk is still on its way
         incoming.mkdir(parents=True, exist_ok=True)
