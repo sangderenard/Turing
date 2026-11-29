@@ -22,7 +22,7 @@ from src.compiler.ssa_c_backend import emit_ssa_module_to_c
 from src.transmogrifier.ssa import SSASequenceCapacityPolicy
 
 
-def test_authored_bytes_concat_return_has_one_owned_native_descriptor(tmp_path, monkeypatch):
+def lower_owned_tail():
     # This is the exact four-operand bytes Add shape in compress_octets'
     # return, with the called fragments supplied through its public ABI.
     source = """def compress_tail(header: bytes, encoded_length: bytes,
@@ -43,11 +43,15 @@ def test_authored_bytes_concat_return_has_one_owned_native_descriptor(tmp_path, 
         ],
         "records": {}, "bindings": [],
     })
-    module, _outputs, _exports = lower_ast_source_to_ssa(
+    return lower_ast_source_to_ssa(
         source, "compress_tail", extraction_contract=contract,
         tensor_ssa_reference=c_backend_repository_ssa_reference(),
         progress=lambda _: None, progress_bars=False,
     )
+
+
+def test_authored_bytes_concat_return_has_one_owned_native_descriptor(tmp_path, monkeypatch):
+    module, _outputs, _exports = lower_owned_tail()
     function_name = "compress_tail__compress_tail"
     assert CorrelationTable._source_owned_sequence_return_findings(module) == []
     assert CorrelationTable._source_bytes_concat_class_findings(module) == []
