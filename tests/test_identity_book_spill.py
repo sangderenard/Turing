@@ -186,16 +186,17 @@ def test_spill_drops_the_cold_page_and_the_edges_it_owns_from_ram():
     rows = populated()
     book = rows.book
     before = book.resident_cell_count()
+    # Its mint rows leave RAM with it.  Its provenance edges do not: they are
+    # packed records (``packed_edges``), resident whole, never cut by owner.
     owned = (
         book.page(COLD).cell_count()
-        + sum(1 for key in book.pages["concordance_dependents"].cells
-              if key[0][0][0] == COLD)
         + sum(1 for key in book.pages["concordance_mint"].cells
               if key[0][0][0] == COLD)
-        + sum(1 for key in book.pages["concordance_edge"].cells
-              if key[0][0][0] == COLD)
     )
-    assert owned > book.page(COLD).cell_count()      # it owns edge rows too
+    assert owned > book.page(COLD).cell_count()      # it owns mint rows too
+    edges = list(book.pages["concordance_edge"].cells)
+    assert sum(1 for key in book.pages["concordance_edge"].cells
+               if key[0][0][0] == COLD) > 0
 
     result = book.spill_pages([COLD], trigger="explicit")
 
@@ -218,6 +219,10 @@ def test_spill_drops_the_cold_page_and_the_edges_it_owns_from_ram():
     assert page.cell_count() == page.__dict__["spill"].cells > 0
     assert page.row_count() == page.__dict__["spill"].rows > 0
     assert page.spilled and book.spilled_pages() == (COLD,)
+    # Every edge is still a resident record (the spill receipt adds its own).
+    resident = dict.get(book.pages, "concordance_edge").cells
+    assert all(key in resident for key in edges)
+    assert not dict.get(book.pages, "concordance_edge").__dict__.get("_detached")
 
 
 def test_reads_reload_byte_identical_facts_stamps_and_edges():
@@ -346,11 +351,17 @@ def test_edge_reads_load_only_the_partition_they_need():
     assert [s.key for s, _ in book.edges_into(b1)] == [a1.key]
     assert dict.get(book.pages, COLD).spilled
     assert spill.reloads == reloads
-    # a's dependents are a's: that partition comes back, the page does not
+    # a's dependents are packed records: read without any reload, and the
+    # spilled page stays away
     assert {t.page.name for t, _ in book.edges_out_of(a1)} == {HOT, COLD2}
     assert dict.get(book.pages, COLD).spilled
     assert PAGE in spill.detached[COLD]
     assert "concordance_dependents" not in spill.detached[COLD]
+    assert "concordance_edge" not in spill.detached[COLD]
+    assert spill.reloads == reloads
+    # a's mint rows were a partition: reading them brings that part back only
+    assert book.mint_of(a1) is not None
+    assert dict.get(book.pages, COLD).spilled
     assert spill.reloads == reloads + 1
 
 
@@ -842,27 +853,33 @@ def test_a_partial_edge_page_is_never_handed_out_incomplete():
     rows = populated()
     book = rows.book
 
-    def owned(page):                # edge rows whose target cell is on cold_c
-        return sum(1 for key in page.cells if key[0][0][0] == COLD2)
+    # The partitioned private page here is the mint page (the edge pages are
+    # packed records and never partial: checked at the end).
+    def owned(page):                # mint rows whose target cell is on cold_a
+        return sum(1 for key in page.cells if key[0][0][0] == COLD)
 
-    live = dict.get(book.pages, "concordance_edge")
+    live = dict.get(book.pages, "concordance_mint")
     held = owned(live)
-    assert held == 12 and type(book.pages).__name__ == "_PageTable"
+    assert held == 8 and type(book.pages).__name__ == "_PageTable"
+    edges = dict.get(book.pages, "concordance_edge")
+    edge_rows = sum(1 for key in edges.cells if key[0][0][0] == COLD)
+    assert edge_rows > 0
     # every route a caller has to the page hands it whole
     for route in (
-        lambda: book.pages["concordance_edge"],
-        lambda: book.pages.get("concordance_edge"),
-        lambda: book.page("concordance_edge"),
-        lambda: dict(book.pages.items())["concordance_edge"],
-        lambda: {p.name: p for p in book.pages.values()}["concordance_edge"],
+        lambda: book.pages["concordance_mint"],
+        lambda: book.pages.get("concordance_mint"),
+        lambda: book.page("concordance_mint"),
+        lambda: dict(book.pages.items())["concordance_mint"],
+        lambda: {p.name: p for p in book.pages.values()}["concordance_mint"],
     ):
-        book.spill_pages([COLD2], trigger="explicit")
+        book.spill_pages([COLD], trigger="explicit")
         assert type(book.pages).__name__ == "_PartialPageTable"
-        assert owned(dict.get(book.pages, "concordance_edge")) == 0
+        assert owned(dict.get(book.pages, "concordance_mint")) == 0
+        assert sum(1 for key in edges.cells if key[0][0][0] == COLD) == edge_rows
         handed = route()
         assert handed is live and owned(handed) == held
         assert type(book.pages).__name__ == "_PageTable"      # whole again
-        book.page(COLD2).latest(("s", 0))                     # (and the page)
+        book.page(COLD).latest(("s", 0))                      # (and the page)
 
 
 def test_the_build_hook_spills_what_no_stage_reads_after_it(monkeypatch):

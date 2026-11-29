@@ -239,6 +239,7 @@ def compress_pages(
     private = tuple(
         name for name in names if name in PARTITIONED
         and (page := dict.get(book.pages, name)) is not None
+        and not page.__dict__.get("_packed")
         and not page.__dict__.get("_compressed_ram")
         and not page.__dict__.get("_live_tile_owner")
         and not page.__dict__.get("_detached")
@@ -275,6 +276,10 @@ def _compress_one(book, name, tile_rows, dispatch, load, boundary, *, record):
     if page is None:
         return False, 0, None
     state = page.__dict__
+    if state.get("_packed"):
+        # Packed edge records (``packed_edges``) are the compact form; their
+        # tables are views, never re-encoded as tiles.
+        return False, 0, None
     if state.get("_live_tile_owner") is not None:
         # Already writable tile-local storage in the compile-wide arena.
         # Taking another immutable snapshot would duplicate it and reintroduce
