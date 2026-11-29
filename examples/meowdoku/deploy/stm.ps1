@@ -168,28 +168,28 @@ function Start-Tunnel {
 # (deploy/apache/oracle-front.conf) and owns its own stack (deploy/apache/oracle-stack.conf). It is reached over SSH
 # as ubuntu with this machine's key; `oracle.speaktome.dev` is its DNS name (Cloudflare A record, DNS only).
 # What a publish has to do there, in order:
-#   1. as nodus (owner of /srv/powershell and its checkouts): deploy/linux/stm.sh publish --export-web
+#   1. as nodus (owner of /srv/powershell and its checkouts): deploy/linux/stm.sh publish --oracle-site
 #      -- each live checkout fast-forwards to what landed (publish.sh; a shallow clone is deepened first), and the
-#      pages re-export into turing/build/meowdoku/web, which Oracle's instance serves.
+#      pages re-export into the enabled Oracle apex instance's web folder.
 #   2. as root: deploy/linux/stm.sh front -- the landed oracle-front.conf replaces the served one if it differs (the
 #      old one is kept as .previous and put back if configtest fails), then a graceful reload. The reload restarts the
 #      piped supervisor, so Oracle's instances restart on the moved code.
-# Both run the operator gate on Oracle's state root: the one its installed oracle-stack.conf names
-# (SPEAKTOME_STACK_STATE), read on the host so this script never guesses it, with that state's operator account.
+# Both use the intended state root in the publication checkout's Linux instance manifest. The enabled
+# Apache stack must run the matching site and state before its front can be switched.
 $OracleHost = 'ubuntu@oracle.speaktome.dev'
 $OracleKey = Join-Path $HOME '.ssh\oracle_nodus'
 $OracleOperator = 'claude'   # the operator account whose credentials Oracle's state root holds
 function Invoke-OraclePublish {
     if ($NoOracle) { Write-Host "`nOracle skipped (-NoOracle)." -ForegroundColor Yellow; return }
-    Write-Host "`n>> Oracle ($OracleHost): stm.sh publish --export-web, then stm.sh front" -ForegroundColor Cyan
+    Write-Host "`n>> Oracle ($OracleHost): stm.sh publish --oracle-site, then stm.sh front" -ForegroundColor Cyan
     $script = @"
 set -euo pipefail
 stm=/srv/powershell/turing/examples/meowdoku/deploy/linux/stm.sh
 [ -f "`$stm" ] || { echo "REFUSED no `$stm: Oracle's turing checkout predates the Linux deploy scripts"; exit 2; }
-state=`$(sed -n 's/^Define SPEAKTOME_STACK_STATE *"\(.*\)"/\1/p' /etc/apache2/conf-available/oracle-stack.conf)
-[ -n "`$state" ] || { echo 'REFUSED oracle-stack.conf names no SPEAKTOME_STACK_STATE'; exit 2; }
+state=`$(/srv/powershell/srv/service-venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1]))["state_dir"])' "`$(dirname "`$stm")/instances.json")
+[ -n "`$state" ] || { echo 'REFUSED Linux publication manifest has no intended state directory'; exit 2; }
 op=$OracleOperator
-sudo -u nodus env MEOWDOKU_OPERATOR="`$op" MEOWDOKU_STATE_DIR="`$state" bash "`$stm" publish --export-web
+sudo -u nodus env MEOWDOKU_OPERATOR="`$op" MEOWDOKU_STATE_DIR="`$state" bash "`$stm" publish --oracle-site
 sudo env MEOWDOKU_OPERATOR="`$op" MEOWDOKU_STATE_DIR="`$state" bash "`$stm" front
 "@ -replace "`r", ''
     $global:LASTEXITCODE = 0

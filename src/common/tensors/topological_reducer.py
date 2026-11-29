@@ -11761,6 +11761,7 @@ def _normalize_lexical_values(
                                 )))),
                             )
                     continue
+                visited_arm = None
                 if isinstance(member, ast.If):
                     matched = guard(member.test)
                     in_body = any(contains(child, target) for child in member.body)
@@ -11784,13 +11785,17 @@ def _normalize_lexical_values(
                                     class_cell,
                                 ),
                             )))
-                    nested = walk(list(
-                        member.body if in_body else member.orelse
-                    ))
+                    visited_arm = member.body if in_body else member.orelse
+                    nested = walk(list(visited_arm))
                     if nested[0] is not None:
                         return nested
                 for field_name in ("body", "orelse", "finalbody"):
                     nested_block = getattr(member, field_name, None)
+                    # Twelve nested Ifs in the bootstrap reproducer caused
+                    # 8,191 walk calls without a refinement. Only other blocks
+                    # remain to check, including a shared target's opposite arm.
+                    if nested_block is visited_arm:
+                        continue
                     if isinstance(nested_block, list) and any(
                         contains(child, target) for child in nested_block
                     ):

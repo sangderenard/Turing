@@ -61,14 +61,15 @@ async function loadThread(box) {
 
 function card(page, mine = false) {
   const box = element("article", ""); box.className = "card"; box.dataset.page = page.id;
-  const href = "/p/" + page.id + "/";
+  const assetRoot = "/p/" + page.id + "/";
+  const href = page.product_view || assetRoot;
   const poster = element("a", ""); poster.className = "poster"; poster.href = href;
   poster.dataset.kind = page.kind;
   poster.setAttribute("aria-label", "Open " + page.title);
   const contract = page.page_contract;
   const posterPath = contract?.presentation?.poster;
   if (posterPath) {
-    poster.style.backgroundImage = `linear-gradient(0deg, #10172288, transparent 60%), url("${href + posterPath.split("/").map(encodeURIComponent).join("/")}")`;
+    poster.style.backgroundImage = `linear-gradient(0deg, #10172288, transparent 60%), url("${assetRoot + posterPath.split("/").map(encodeURIComponent).join("/")}")`;
     poster.style.backgroundSize = "cover";
     poster.style.backgroundPosition = "center";
   }
@@ -118,7 +119,7 @@ function card(page, mine = false) {
     preview.onclick = async () => {
       try {
         if (page.stage === "dev") await post("/api/route", { site: "dev" });
-        location.assign("/p/" + page.id + "/");
+        location.assign(href);
       } catch (error) { note(error.message); }
     };
     actions.append(preview);
@@ -130,7 +131,7 @@ function card(page, mine = false) {
           const result = await post("/api/pages/" + page.id + "/bake", {});
           note("Public release baked. Your dev page remains available.");
           await refresh();
-          $("mine").querySelector(`a[href="/p/${result.id}/"]`)?.focus();
+          $("mine").querySelector(`[data-page="${result.id}"] .poster`)?.focus();
         } catch (error) { note(error.message); }
       };
       actions.append(bake);
@@ -198,7 +199,7 @@ $("publish-form").addEventListener("submit", async (event) => {
     $("publish-form").reset();
     note("Dev page created. Preview it before release.");
     await refresh();
-    $("mine").querySelector(`a[href="/p/${result.id}/"]`)?.focus();
+    $("mine").querySelector(`[data-page="${result.id}"] .poster`)?.focus();
   } catch (error) { note(error.message); }
 });
 
