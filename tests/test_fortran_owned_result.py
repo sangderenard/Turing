@@ -82,3 +82,34 @@ def test_owned_bytes_fortran_project_release(tmp_path, monkeypatch):
         assert [caller(*args) for args in probes] == expected
     assert caller.__turing_native_route_counts__["native"] == 12
     assert caller.__turing_native_route_counts__["fallback"] == 0
+
+    # Hold the same packed frame across calls. Its physical pointer/counter
+    # cells must remain distinct from the host arrays returned to the caller.
+    from src.compiler import runtime_abi
+    from src.compiler.ssa_fortran_backend import FortranCoreNative
+    core = FortranCoreNative(built.executable_path, emitted.api.entry_point(name), emitted.api)
+    feeds = {}
+    fragments = dict(zip(("header", "encoded_length", "coded_commands", "coded_literals"), probes[1]))
+    table = module.sequence_tables[name]
+    for parameter, value_id in module.functions[name].metadata["parameter_names"]:
+        fragment = fragments[parameter]
+        descriptor = table.sequences[value_id]
+        feeds[value_id] = np.frombuffer(fragment, dtype=np.uint8)
+        feeds[descriptor.length_address_id] = feeds[descriptor.capacity_value_id] = len(fragment)
+    execution = core.prepare_execution(feeds)
+    previous = execution.run().buffers[ports.data_id]
+    current = execution.run().buffers[ports.data_id]
+    assert bytes(previous.tolist()) == bytes(current.tolist()) == expected[1]
+    assert not np.shares_memory(previous, current)
+    assert all(execution._physical_buffers[value].item() == 0 for value in contract["ports"][:4])
+    core._release(execution._pointers)
+
+    def failed_copy(*args):
+        raise ValueError("deliberate host copy failure")
+
+    with monkeypatch.context() as changed:
+        changed.setattr(runtime_abi, "copy_owned_sequence_results", failed_copy)
+        with pytest.raises(ValueError, match="deliberate host copy failure"):
+            execution.run()
+    assert all(execution._physical_buffers[value].item() == 0 for value in contract["ports"][:4])
+    assert bytes(execution.run().buffers[ports.data_id].tolist()) == expected[1]

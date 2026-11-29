@@ -1875,7 +1875,7 @@ class _FunctionEmitter:
             return f"{carrier}_v"
         return f"{carrier}_v(1:int({self._operand(SSAValue(count, 'int32', ()))}, c_int))"
 
-    def _call_operand(self, value: SSAValue, *, array_expected: bool) -> str:
+    def _call_operand(self, value: SSAValue, *, array_expected: bool, formal: SSAValue | None) -> str:
         """Render one call operand, folding a repository address to a section.
 
         SSA represents a selected nested row as ``GetElementPtr(child, off)``.
@@ -1885,6 +1885,11 @@ class _FunctionEmitter:
         temporary copy or runtime object.
         """
 
+        # An append helper takes the mutable pointer cell so growth can replace
+        # the allocation. An ordinary numeric array formal takes its elements.
+        if (formal is not None and formal.dtype == "ptr" and int(value.id) in self._heap_elements
+                and (formal.accounting or {}).get("heap_element_dtype") is not None):
+            return self._operand(value)
         if array_expected:
             producer = self._address_producers.get(int(value.id))
             if producer is not None:
@@ -3216,7 +3221,7 @@ class _FunctionEmitter:
         for argument_index, value in enumerate(instr.args):
             array_expected = argument_index in array_positions
             operand = self._call_operand(
-                value, array_expected=array_expected
+                value, array_expected=array_expected, formal=self._resolved_formal(str(callee), argument_index)
             )
             if not array_expected:
                 operand = self._coerce_call_operand(
@@ -3368,7 +3373,7 @@ class _FunctionEmitter:
         call_operands = []
         for position, value in enumerate(instr.args):
             operand = self._call_operand(
-                value, array_expected=position in array_positions
+                value, array_expected=position in array_positions, formal=self._resolved_formal(callee, position)
             )
             typed = self._typed(value)
             if position not in array_positions and tuple(typed.shape):
