@@ -28,6 +28,11 @@ MANIFEST = b"speaktome.page-bake.manifest.v1\n"
 MAX_ITEM = 256 << 20
 
 
+def source_ref(page_id):
+    """Stable stream reference; the private dev page's actual URL never travels in a release."""
+    return hashlib.sha256(b"speaktome.page-source.v1\0" + bytes.fromhex(page_id)).hexdigest()
+
+
 def _queue(folder, record, prefix):
     digest = hashlib.sha256(record).hexdigest()
     target = folder / f"{prefix}-{digest}.rec"
@@ -58,6 +63,7 @@ def export(db_path, folder, page_id=None):
         receipts = []
         for row in rows:
             page = dict(row)
+            page["source_ref"] = source_ref(page.pop("source_page_id"))
             inventory = page.pop("bundle_inventory")
             paths = sorted(json.loads(inventory)) if page["kind"] == "bundle" else ["index.html"]
             page.update(authored_pages.descriptor(db, page["id"], site="release"))
