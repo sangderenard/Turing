@@ -122,6 +122,12 @@ single account, route, and local-control surface; each page owns its interior.
 The old game selector remains a direct-page directory while generators migrate
 to the common publication contract.
 
+## Embedded product lifecycle
+
+A released descriptor enables a presentation-only frame channel. Product code may call `reportProductFrame(mainElement)` from `product-frame-client.js` when ready. The public compiler product includes the helper in its own inventory. It sends `{type:"meowdoku.page.v1/frame",event:"ready"}` and `{type:"meowdoku.page.v1/frame",event:"size",height:<integer>}` as its content changes size.
+
+The site validates the configured HTTPS product origin against the frame URL and pins that origin in frame-src. An iframe with scripts and no same-origin permission has opaque event origin `null`. The host requires that origin and the specific iframe's contentWindow, accepts only those two message shapes, and sends no reply. Development posts coalesce height changes to animation frames and limit them to 240–960 pixels. Full-page public shells keep their viewport sizing. The host pins the script bytes by SHA-256. Account, post, compilation, photo and audience operations use their existing authenticated first-party routes.
+
 ## Remaining implementation gates
 
 - Migrate the two-axis audience/channel model without exposing existing dev

@@ -19,6 +19,7 @@ def publish(destination):
         source=(WEB / "compiler.js").read_bytes(),
         artifacts={"compiler.js": (WEB / "compiler.js").read_bytes(),
                    "mathlab_wgsl_timing.js": (WEB / "mathlab_wgsl_timing.js").read_bytes(),
+                   "product-frame-client.js": (WEB / "product-frame-client.js").read_bytes(),
                    SAMPLE.name: SAMPLE.read_bytes()},
         page_contract={"schema": "meowdoku.page.v1",
                        "presentation": {"title": "Turing compiler", "summary": "Inspect and run a prepared Math lab product.",
