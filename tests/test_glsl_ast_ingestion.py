@@ -588,6 +588,65 @@ def main(uwords, iwords):
     assert iwords.tolist() == [-5, -4]
 
 
+def test_ordinary_scalar_calls_of_one_dtype_keep_one_body_at_depth_zero():
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    from src.compiler.work_contract import (
+        active_contract, scoped_work_contract, with_expansion_policy,
+    )
+    # Issue 2d716306, control for the rank-0 dtype spelling: two calls of
+    # the unannotated helper with ordinary scalars of ONE dtype (locals, not
+    # span element reads) must still share one generic body at depth 0.
+    source = '''
+def bump(x):
+    return x + 1
+
+def main(iwords):
+    k = 4
+    iwords[0] = bump(k)
+    iwords[1] = bump(k + 2)
+'''
+    root = Path(__file__).resolve().parents[1]
+    contract = ExtractionContract(
+        root / 'extraction_contracts/program_extraction.yaml'
+    ).with_program_abi({'records': {}, 'bindings': [], 'values': [
+        {'function': '*', 'storage': 'span', 'rank': 1,
+         'python_type': 'src.common.tensors.abstraction.AbstractTensor',
+         'parameter': 'iwords', 'dtype': 'int32'},
+    ]}).with_execution_file(
+        root / 'extraction_contracts/vehicle_full_native_execution.yaml')
+    depth_zero = with_expansion_policy(active_contract(), {
+        'inline_depth': 0, 'custom_version_depth': 0, 'unroll_depth': 0,
+    })
+    with scoped_work_contract(depth_zero):
+        module, _outputs, exports = lower_ast_source_to_ssa(
+            source, 'main', extraction_contract=contract,
+            python_bindings={'AbstractTensor': AbstractTensor},
+            tensor_ssa_reference=c_backend_repository_ssa_reference(),
+            runtime_closure_only=True, progress_bars=False)
+    bodies = [name for name in module.functions
+              if '__bump' in name and '__planned_region' not in name]
+    assert len(bodies) == 1, bodies
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata['parameter_names'])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=tempfile.mkdtemp())
+    iwords = np.array([0, 0], dtype=np.int32)
+    prepare_artifact_execution(artifact, {names['iwords']: iwords}).run()
+    assert iwords.tolist() == [5, 7]
+
+
 def test_span_element_read_class_needs_one_proven_element_dtype(monkeypatch):
     import networkx as nx
     from src.common.tensors import topological_reducer

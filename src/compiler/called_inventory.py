@@ -269,7 +269,6 @@ def tensor_actual_class_spelling(class_identity: str, descriptor: Any) -> str:
     if not isinstance(descriptor, Mapping):
         return cls
     dtype = str(descriptor.get("dtype") or "")
-    rank = int(descriptor.get("rank", len(tuple(descriptor.get("shape") or ()))) or 0)
     if not dtype:
         return cls
     return f"{cls}[{dtype}]"
