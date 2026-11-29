@@ -20288,12 +20288,26 @@ class IdentityPage:
             count += sum(item.rows for item in away.values())
         return count
 
+    def __reduce_ex__(self, protocol):
+        # A compressed page that was packed (``unpack_cell_page``) thaws back
+        # into records, a class change: it must happen before pickle records
+        # the class, not inside ``__getstate__``.
+        state = self.__dict__
+        if state.get("_compressed_ram") and state.get("_repack_on_thaw"):
+            from .identity_compression import thaw_page
+
+            thaw_page(self)
+        return object.__reduce_ex__(self, protocol)
+
     def __getstate__(self) -> dict:
         # A copy or a pickle of a page is of the whole page.
         if self.__dict__.get("_compressed_ram"):
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                # Thawed back into records (``unpack_cell_page``).
+                return self.__getstate__()
         state = self.__dict__
         book = state.get("book")
         if book is not None and (
@@ -20311,6 +20325,8 @@ class IdentityPage:
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                return None  # thawed back into records: nothing to index
         self.column_positions = {
             column: position for position, column in enumerate(self.columns)
         }
@@ -20333,6 +20349,10 @@ class IdentityPage:
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                # Thawed back into records (``unpack_cell_page``): the
+                # packed page's own writer takes it from here.
+                return self._stamp(row, column, fact)
         positions = self.column_positions
         if len(positions) != len(self.columns):
             self._reindex()
@@ -20850,6 +20870,12 @@ class PackedEdgePage(IdentityPage):
 DICTIONARY_PAGES = frozenset({MINT_PAGE.name, UNSOURCED_PAGE.name})
 
 
+def _live_tiles_active() -> bool:
+    from .live_tiles import _ACTIVE_ARENA
+
+    return _ACTIVE_ARENA.get() is not None
+
+
 class PackedCellPage(IdentityPage):
     """An ordinary page over one ``packed_pages.CellStore``: the same cells,
     stamps, rows, columns, scopes and order as the dictionary page, held as
@@ -21057,6 +21083,48 @@ class PackedCellPage(IdentityPage):
             return ()
         cells, facts = store.cells, store.facts
         return tuple((cells[cell].column, facts[cell]) for cell in store.chain(row_id))
+
+
+def unpack_cell_page(page: Any, tables: Mapping[str, Any]) -> None:
+    """Make a packed page a dictionary-form page over ``tables`` (the six
+    tables the residency tiers build from its views: compressed tiles or
+    live tiles), as the existing tiers hold every page.  Same cells, same
+    order; the record store is dropped."""
+    concurrent = {PackedCellPage: IdentityPage,
+                  _ConcurrentPackedCellPage: _ConcurrentIdentityPage}
+    plain = concurrent.get(type(page))
+    if plain is None:
+        raise TypeError(f"{page.name}: not a packed cell page")
+    state = page.__dict__
+    state.pop("store", None)
+    state.pop("_packed", None)
+    state.update(tables)
+    page.__class__ = plain
+
+
+def repack_cell_page(page: Any) -> None:
+    """Make a dictionary-form page (one ``unpack_cell_page`` made, thawed to
+    plain dicts) a packed page again: its cells written in their order."""
+    from .packed_pages import CellStore, install_views
+
+    plain = {IdentityPage: PackedCellPage,
+             _ConcurrentIdentityPage: _ConcurrentPackedCellPage}
+    packed = plain.get(type(page))
+    if packed is None:
+        raise TypeError(f"{page.name}: not a dictionary-form page")
+    state = page.__dict__
+    store = CellStore()
+    for column in state["columns"]:
+        store.positions[column] = len(store.columns)
+        store.columns.append(column)
+    stamps = state["stamps"]
+    for key, fact in state["cells"].items():
+        store.write(key[0], key[1], fact, stamps[key])
+    for name in _SPILLABLE_TABLES:
+        state.pop(name, None)
+    state["_packed"] = True
+    page.__class__ = packed
+    install_views(page, store)
 
 
 class PageMapping(MutableMapping):
@@ -21436,7 +21504,9 @@ class IdentityBook:
         if page is None:
             if name in PACKED_EDGE_PAGES:
                 page = self.pages[name] = self._packed_edge_page(name)
-            elif name in DICTIONARY_PAGES:
+            elif name in DICTIONARY_PAGES or _live_tiles_active():
+                # (Under an active live-tile arena a new page is born tiled,
+                # as ``IdentityPage.__post_init__`` makes it.)
                 page = self.pages[name] = IdentityPage(
                     name, clock=self.clock, book=self,
                 )
