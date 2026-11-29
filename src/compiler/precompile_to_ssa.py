@@ -8897,10 +8897,19 @@ class _ControlSSABuilder(TiledObject):
         Rule: a Phi is one storage with its operands; every operand row that
         carries the fields must carry the SAME fields, which the Phi posts;
         operand rows that carry none are no evidence.  Operands that disagree
-        are refused by name -- a Phi of two storages is not one value."""
+        are refused by name -- a Phi of two storages is not one value.
+
+        Program: c11_break_continue (a ``continue`` merges ``total`` at the
+        latch).  Wrong record: the latch Phi posted storage/rank but no
+        ``physical_dtype``, so ``require_physical_layout`` refused it with
+        ``missing_physical_dtype`` though both operands posted ``int64``.
+        Rule: when every operand row that carries a ``physical_dtype``
+        carries the SAME one, the Phi posts it; operands that disagree post
+        none here (the row stays unproven, never guessed)."""
 
         book = self._book()
         seen: dict[tuple, SSAValue] = {}
+        physical_dtypes: set[str] = set()
         for operand in operands:
             cell = book.latest_ref(
                 SSA_VALUE, (self._scope(), int(operand.id)),
@@ -8912,6 +8921,8 @@ class _ControlSSABuilder(TiledObject):
             if not isinstance(fact, SSAValueFact) or fact.storage is None:
                 continue
             seen.setdefault((fact.storage, fact.rank), operand)
+            if isinstance(fact.physical_dtype, str) and fact.physical_dtype:
+                physical_dtypes.add(fact.physical_dtype)
         if not seen:
             return None
         if len(seen) > 1:
@@ -8923,7 +8934,10 @@ class _ControlSSABuilder(TiledObject):
                 )
             )
         (storage, rank), = seen
-        return {"storage": storage, "rank": rank}
+        physical = {"storage": storage, "rank": rank}
+        if len(physical_dtypes) == 1:
+            physical["physical_dtype"] = next(iter(physical_dtypes))
+        return physical
 
     def _posted_carried_type(
         self, initial: SSAValue, *operands: SSAValue,
