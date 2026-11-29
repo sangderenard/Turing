@@ -18,12 +18,10 @@ one to a current product and keeps it:
   path:
 
   ``native-foundation``
-      the ``native_compiler_accelerators`` builder for its semantic, when
-      that builder keeps a durable install it reloads (today only the
-      whole-module storage-effects analysis).  The graph kernels (topology,
-      levels, shapes, dead metadata) have no loader yet: ``graph_work``
-      rebuilds them in every process that needs them, and this pass reports
-      them ``not-durable`` instead of building a product nothing reloads;
+      ``native_compiler_accelerators.install_compiler_accelerator``: the
+      kernel's own content-addressed installation, loaded without lowering
+      when it matches, compiled once when it does not.  Its key, not a
+      region receipt, decides currency;
   ``compiled-region``
       the project product route: ``compile_project_product`` for the one
       marked call, ``verify_project_units_automatically``, then
@@ -54,7 +52,7 @@ class RegionStatus:
     name: str
     kind: str
     version: str
-    status: str  # current|built|refused|not-durable|scheduled-elsewhere|rejected
+    status: str  # current|built|refused|held|scheduled-elsewhere|rejected
     detail: str = ""
     product: str = ""
 
@@ -94,20 +92,19 @@ def _write_receipt(root: Path, receipt: dict) -> None:
     temporary.replace(_receipt_path(root))
 
 
-def _durable_foundation_builders() -> dict[str, Callable[..., Any]]:
-    from . import native_compiler_accelerators as accelerators
+def _install_foundation(boundary, progress) -> tuple[str, str, str]:
+    from .native_compiler_accelerators import install_compiler_accelerator
 
-    # Each builder reloads its own verified install before compiling.
-    return {
-        accelerators.READ_ONLY_MODULE:
-            accelerators.compile_and_register_storage_effects_accelerator,
-    }
-
-
-def _build_foundation(boundary, root: Path, progress) -> str:
-    builder = _durable_foundation_builders()[boundary.semantic]
-    provider = builder(None, progress=progress)
-    return f"installed {getattr(provider, 'name', provider)!r}"
+    try:
+        provider = install_compiler_accelerator(boundary.semantic, progress=progress)
+    except RuntimeError as error:  # its version's lease is held elsewhere
+        return "held", str(error), ""
+    except Exception as error:
+        return "refused", f"{type(error).__name__}: {error}"[:2000], ""
+    loaded = bool(provider.metadata.get("loaded_without_compilation"))
+    return ("current" if loaded else "built",
+            f"{getattr(provider, 'name', provider)!r}",
+            str(provider.metadata.get("installation", "")))
 
 
 def _build_project_region(boundary, root: Path, progress) -> str:
@@ -166,11 +163,10 @@ def build_compiled_regions(names: Iterable[str] | None = None, *,
             statuses.append(RegionStatus(boundary.name, boundary.kind, version,
                                          "scheduled-elsewhere", "whole-program bootstrap"))
             continue
-        if (boundary.kind == "native-foundation"
-                and boundary.semantic not in _durable_foundation_builders()):
+        if boundary.kind == "native-foundation":
+            status, detail, product = _install_foundation(boundary, progress)
             statuses.append(RegionStatus(boundary.name, boundary.kind, version,
-                                         "not-durable",
-                                         "graph_work rebuilds it per process; no loader"))
+                                         status, detail, product))
             continue
         current = _current(root, version, retry_refused)
         if current is not None:
@@ -180,8 +176,7 @@ def build_compiled_regions(names: Iterable[str] | None = None, *,
             continue
         with compiler_product_lease(root):
             try:
-                detail = (_build_foundation if boundary.kind == "native-foundation"
-                          else _build_project_region)(boundary, root, progress)
+                detail = _build_project_region(boundary, root, progress)
                 status = "built"
             except Exception as error:  # kept as the region's receipt
                 detail, status = f"{type(error).__name__}: {error}"[:2000], "refused"

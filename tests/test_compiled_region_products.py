@@ -32,6 +32,10 @@ def test_region_is_built_once_and_rebuilt_only_when_its_source_changes(tmp_path,
         return "verified 1 native probe(s)"
 
     monkeypatch.setattr(products, "_build_project_region", build)
+    installs = []
+    monkeypatch.setattr(products, "_install_foundation",
+                        lambda boundary, progress: installs.append(boundary.semantic)
+                        or (("built", "", "") if len(installs) == 1 else ("current", "", "")))
     monkeypatch.setattr(products, "_publish_project_regions",
                         lambda: published.append(sorted(
                             p.parent.name for p in (tmp_path / "build").glob("*/*/region.json"))))
@@ -41,7 +45,8 @@ def test_region_is_built_once_and_rebuilt_only_when_its_source_changes(tmp_path,
     (tmp_path / "stage.py").write_text("def stage(value):\n    return value + 1\n")
     third = {status.name: status.status for status in products.build_compiled_regions()}
 
-    assert first == {"stage": "built", "graph": "not-durable",
+    assert second["graph"] == "current" and len(installs) == 3
+    assert first == {"stage": "built", "graph": "built",
                      "outer": "scheduled-elsewhere", "copy": "rejected"}
     assert second["stage"] == "current"
     assert third["stage"] == "built"

@@ -182,30 +182,34 @@ def ensure_graph_foundation(progress=None) -> None:
     from .work_contract import active_contract
     from .native_compiler_accelerators import (
         TOPOLOGICAL_ORDER, DEPENDENCY_LEVELS, compiler_accelerators,
-        compile_and_register_topology_accelerator,
-        compile_and_register_dependency_levels_accelerator,
+        install_compiler_accelerator,
     )
 
     if _BOOTSTRAPPING.get() or active_contract().graph_workers == 1:
         return
-    missing_topology = compiler_accelerators.resolve(TOPOLOGICAL_ORDER).tier != "native"
-    missing_levels = compiler_accelerators.resolve(DEPENDENCY_LEVELS).tier != "native"
-    if not missing_topology and not missing_levels:
+    missing = [semantic for semantic in (TOPOLOGICAL_ORDER, DEPENDENCY_LEVELS)
+               if compiler_accelerators.resolve(semantic).tier != "native"]
+    if not missing:
         return
-    if progress is not None:
-        progress("graph-work: compiling authored graph foundation through our source compiler")
     token = _BOOTSTRAPPING.set(True)
     try:
-        from .artifact_locations import compiler_artifact_root
-        directory = compiler_artifact_root() / "build" / "compiler_foundations"
-        directory.mkdir(parents=True, exist_ok=True)
-        # Independent compiler processes must never rewrite a DLL another
-        # process has loaded. Keep each build's existing source/book receipts.
-        directory = Path(tempfile.mkdtemp(prefix="graph_", dir=directory))
-        if missing_topology:
-            compile_and_register_topology_accelerator(directory / "graph_topology", progress=progress)
-        if missing_levels:
-            compile_and_register_dependency_levels_accelerator(directory / "graph_levels", progress=progress)
+        # The content-addressed installation: loaded without lowering when
+        # it matches; compiled once (under its product lease) when it does
+        # not.  An installed version is never rewritten, so no process ever
+        # rewrites a DLL another has loaded.
+        for semantic in missing:
+            try:
+                provider = install_compiler_accelerator(semantic, progress=progress)
+            except RuntimeError as error:
+                # Another process holds this version's lease while it
+                # compiles it: this compile keeps the authored kernel.
+                if progress is not None:
+                    progress(f"graph-work: {semantic} kept authored ({error})")
+                continue
+            if progress is not None:
+                how = ("loaded" if provider.metadata.get("loaded_without_compilation")
+                       else "compiled and installed")
+                progress(f"graph-work: {semantic} {how} from {provider.metadata.get('installation')}")
     finally:
         _BOOTSTRAPPING.reset(token)
 

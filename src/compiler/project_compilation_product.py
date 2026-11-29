@@ -2400,7 +2400,15 @@ def verify_project_unit_automatically(
     if not source_module:
         raise ValueError("unit receipt has no importable source module")
     _owner, authored = _resolve_product_callable(source_module, name)
-    api_path = product.root / str(link.get("native_api") or "")
+    # A unit whose native emission did not complete links no API; joining
+    # the empty name made the product root itself the "API" and the read
+    # failed as PermissionError on a directory, hiding the real refusal.
+    if not link.get("native_api"):
+        raise ValueError(
+            "unit has no native API: its native emission did not complete "
+            "(see the unit's native-failure.json)"
+        )
+    api_path = product.root / str(link["native_api"])
     descriptor = load_api(api_path)
     entry_name = str(link.get("native_entrypoint") or "")
     entry = next((
