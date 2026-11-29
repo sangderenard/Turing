@@ -1124,6 +1124,69 @@ def test_uint_add_wraps_in_default_depth_specialization():
     assert iwords.tolist() == [0, 3]
 
 
+_UINT_FOLD_BESIDE_DYNAMIC_ACTUAL = '''#version 430
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer UWords { uint uwords[]; };
+layout(std430, binding = 1) buffer IWords { int iwords[]; };
+uint bump(uint x) { return x + 1u; }
+void main() {
+    int k = iwords[0];
+    uwords[0] = bump(uint(k));
+    uwords[1] = bump(7u);
+    iwords[1] = 3;
+}'''
+
+
+def test_proven_uint_fold_beside_dynamic_actual_keeps_declared_width():
+    # Issue 250c1b07 part 2: with one dynamic actual beside ``bump(7u)``,
+    # the planner's structural fold proved ``x + 1u`` == 8 (PROVEN_LITERAL)
+    # and the shell made it a Const uint32, but its receipt cited only the
+    # copy's canonical identity, which has no VALUE_TYPE_ABI row; the final
+    # audit refused it ("materialization dtype='uint32', exact integer
+    # domain='int64'").  The receipt now cites the proven literal and the
+    # operands' ABI cells, and the audit accepts the width they agree on.
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    result = lower_glsl_source_to_ast(_UINT_FOLD_BESIDE_DYNAMIC_ACTUAL)
+    assert result.complete, result.shortfall_report()
+    root = Path(__file__).resolve().parents[1]
+    span = {'function': '*', 'storage': 'span', 'rank': 1,
+            'python_type': 'src.common.tensors.abstraction.AbstractTensor'}
+    contract = ExtractionContract(
+        root / 'extraction_contracts/program_extraction.yaml'
+    ).with_program_abi({'records': {}, 'bindings': [], 'values': [
+        {**span, 'parameter': 'uwords', 'dtype': 'uint32'},
+        {**span, 'parameter': 'iwords', 'dtype': 'int32'},
+    ]}).with_execution_file(
+        root / 'extraction_contracts/vehicle_full_native_execution.yaml')
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        ast.unparse(result.module), 'main', extraction_contract=contract,
+        python_bindings={'AbstractTensor': AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        runtime_closure_only=True, progress_bars=False)
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata['parameter_names'])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=tempfile.mkdtemp())
+    uwords = np.zeros(2, dtype=np.uint32)
+    iwords = np.array([-1, 0], dtype=np.int32)
+    prepare_artifact_execution(
+        artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
+    assert uwords.tolist() == [0, 8]
+    assert iwords.tolist() == [-1, 3]
+
+
 _FIXED_WIDTH_FOLDS_WRAP = '''#version 430
 layout(local_size_x = 1) in;
 layout(std430, binding = 0) buffer UWords { uint uwords[]; };
