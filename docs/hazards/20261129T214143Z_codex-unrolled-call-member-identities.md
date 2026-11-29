@@ -1,0 +1,5 @@
+2026-11-29 UNROLLED CALL RETURN MEMBERS (MEASURED, Windows, base 3ecad19f)
+
+Ticket 8bdd7dfea3f0426fb029988a33f977c2, bootstrap case 2a46fd54fe02411db4aa2f2d23ee2857. In the public-entry pair/modulus comprehension, call 9's exact CALLSITE_RETURN_MEMBER rows name 28 and 30. Before the change, calls 32 and 34 both copied these stale ids. The missing-projection repair republished them as 36 and 38 based on 32 and globally retargeted 34's slots to those same members. The unroller now includes each sourced projection in its iteration map, carries its member fact into the new call and keeps the referenced member live.
+
+Seven direct planner regressions passed with system Python 3.11. The added test fails against the identical unmodified loop_composer blob cee25698 with a missing projected value. An earlier invocation in the canonical .venv failed during imports because yaml was absent. The public-entry source fixture on the base still refused resident birth of aggregate row 32. A post-change public-entry run and mapping concordance audit await the next compile slot. The full wrapper's missing storage-root record and the native region receipt are separate obligations.
