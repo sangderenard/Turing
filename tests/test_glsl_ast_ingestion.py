@@ -1147,9 +1147,8 @@ def test_fixed_width_folds_wrap_signed_and_unsigned_subtraction():
     # (0u - 1u -> 4294967295) and signed two's complement overflow
     # (int max + 1 -> int min), as the native ops wrap at depth 0.
     # dec(2147483647), inc(5), dec(5) and drop(9u) are in-range controls.
-    # int min - 1 is not here: the actual `-2147483647 - 1` is refused
-    # before the fold (int64 materialization of the specialized copy's
-    # parameter), which issue 250c1b07 tracks separately.
+    # An int min actual (`-2147483647 - 1`) is covered by
+    # test_folded_arithmetic_actual_keeps_declared_width.
     import tempfile
     from pathlib import Path
     import numpy as np
@@ -1193,3 +1192,59 @@ def test_fixed_width_folds_wrap_signed_and_unsigned_subtraction():
         artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
     assert uwords.tolist() == [4294967295, 8]
     assert iwords.tolist() == [-2147483648, 2147483646, 6, 4]
+
+
+_FOLDED_ARITHMETIC_ACTUAL = '''#version 430
+layout(local_size_x = 1) in;
+layout(std430, binding = 1) buffer IWords { int iwords[]; };
+int dec(int x) { return x - 1; }
+void main() {
+    iwords[0] = dec(-2147483647 - 1);
+    iwords[1] = dec(3 + 4);
+}'''
+
+
+def test_folded_arithmetic_actual_keeps_declared_width():
+    # Issue 250c1b07: an actual written as int arithmetic is folded to a
+    # Constant that no binding holds.  Its specialization carried no dtype,
+    # so the copy's formal materialized -2147483648 as int64 and final
+    # concordance refused "materialization dtype='int64', exact integer
+    # domain='int32'".  The folded constant keeps its own int32
+    # declaration; dec(int min) wraps to int max, as at depth 0.
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    result = lower_glsl_source_to_ast(_FOLDED_ARITHMETIC_ACTUAL)
+    assert result.complete, result.shortfall_report()
+    root = Path(__file__).resolve().parents[1]
+    span = {'function': '*', 'storage': 'span', 'rank': 1,
+            'python_type': 'src.common.tensors.abstraction.AbstractTensor'}
+    contract = ExtractionContract(
+        root / 'extraction_contracts/program_extraction.yaml'
+    ).with_program_abi({'records': {}, 'bindings': [], 'values': [
+        {**span, 'parameter': 'iwords', 'dtype': 'int32'},
+    ]}).with_execution_file(
+        root / 'extraction_contracts/vehicle_full_native_execution.yaml')
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        ast.unparse(result.module), 'main', extraction_contract=contract,
+        python_bindings={'AbstractTensor': AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        runtime_closure_only=True, progress_bars=False)
+    assert any('__dec__specialized_' in name for name in module.functions)
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata['parameter_names'])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=tempfile.mkdtemp())
+    iwords = np.zeros(2, dtype=np.int32)
+    prepare_artifact_execution(artifact, {names['iwords']: iwords}).run()
+    assert iwords.tolist() == [2147483647, 6]

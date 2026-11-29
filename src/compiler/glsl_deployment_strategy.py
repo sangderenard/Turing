@@ -23437,7 +23437,41 @@ def _source_declared_scalar_dtype(graph: Any, node_id: int) -> str | None:
         )
         if dtype is not None:
             declared.add(str(dtype))
-    return next(iter(declared)) if len(declared) == 1 else None
+    if declared:
+        return next(iter(declared)) if len(declared) == 1 else None
+    # Program: GLSL ``dec(-2147483647 - 1)`` with ``int dec(int x)`` (issue
+    # 250c1b07).  The structural fold turned the unbound BinOp actual into a
+    # Constant in place; no binding's history holds it, but the node keeps
+    # its own ``local_scalar_annotation`` (the width the fold already reduced
+    # it to).  Wrong record: the specialization carried no dtype, the copy's
+    # formal materialized -2147483648 as int64, and final concordance
+    # refused "materialization dtype='int64', exact integer domain='int32'".
+    # Rule: an argument no binding declares takes its own declaration, when
+    # that declaration is a row of the caller's authored function whose
+    # annotation states the same dtype.
+    if int(node_id) not in graph.G:
+        return None
+    local = (graph.G.nodes[int(node_id)].get("attributes") or {}).get(
+        "local_scalar_annotation"
+    )
+    if not isinstance(local, (tuple, list)) or len(local) != 2:
+        return None
+    width, cell = local
+    row = getattr(cell, "row", None)
+    if (
+        getattr(cell, "page", None) != ANNOTATION_DECLARATION
+        or not isinstance(row, tuple) or len(row) != 3
+        or (str(row[0]), str(row[1])) != (str(owner[0]), str(owner[1]))
+    ):
+        return None
+    fact = page.latest(row)
+    dtype = (
+        None if fact is None
+        else source_annotation_dtype(getattr(fact, "annotation", None))
+    )
+    if dtype is None or str(dtype) != str(width):
+        return None
+    return str(dtype)
 
 
 def _canonical_planner_specialization_cells(contributions: Any) -> tuple:
