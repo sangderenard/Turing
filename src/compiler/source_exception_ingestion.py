@@ -10,6 +10,9 @@ import copy
 from dataclasses import dataclass
 
 
+_SHARED_SYNTAX = (ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop)
+
+
 def _copy_source(value):
     """Copy syntax/operation records, retain readonly pursuit binding maps.
 
@@ -26,6 +29,19 @@ def _copy_source(value):
             bindings = getattr(node, '_python_bindings', None)
             if isinstance(bindings, dict):
                 memo[id(bindings)] = bindings
+            # Program: the bootstrap's whole identity_concordance.py.  Wrong
+            # record: ``ast.parse`` gives every Name one shared ``Load()``
+            # (and one ``Add()``, ``And()``, ``Lt()``...).  Each copy copied
+            # that shared object and the loop below set its
+            # ``_turing_source_copy`` to the copy, so the next function's
+            # copy also copied the previous twin: a chain one link longer
+            # per converted function, and RecursionError in deepcopy at the
+            # 239th (``_specialized_scalar_materialized_row_findings``).
+            # Rule: a field-less context/operator node is shared syntax, not
+            # an occurrence; the copy keeps it shared, as parse made it, and
+            # it gets no twin.
+            if isinstance(node, _SHARED_SYNTAX):
+                memo[id(node)] = node
     copied = copy.deepcopy(value, memo)
     # The conversion installs the copy's body in place of the authored one.
     # Record, on each authored node, the node it became, so a receipt that
