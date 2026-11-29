@@ -67,6 +67,59 @@ def test_wrapped_zeros_signature_reaches_authored_default():
         end_identity_book(token)
 
 
+def test_class_bound_tensor_factory_retains_public_signature_and_return():
+    from src.compiler.concordance_declarations import FUNCTION_RETURN_ANNOTATION
+
+    book, token = begin_identity_book()
+    try:
+        signature = ingest_callable_signature_by_reference(AbstractTensor.tensor)
+        assert signature is not None
+        symbol, = signature.row
+        assert symbol.row[2] == "src.common.tensors.abstraction.AbstractTensor"
+        definition, chain, formals = book.page(SOURCE_CALLABLE_SIGNATURE).cell(
+            signature.row, signature.column,
+        )
+        assert chain[0][:2] == definition.row[:2]
+        assert [name for name, *_ in formals] == [
+            "data", "dtype", "device", "track_time", "faculty", "requires_grad", "tape",
+        ]
+        assert formals[0][:3] == ("data", "POSITIONAL_OR_KEYWORD", 0)
+        assert book.latest_ref(FUNCTION_RETURN_ANNOTATION, definition.row[:2]) is not None
+        module = SimpleNamespace(metadata={"identity_book": book})
+        assert CorrelationTable._source_callable_signature_findings(module) == []
+    finally:
+        end_identity_book(token)
+
+
+def test_class_bound_factory_defaults_share_one_static_callable_use():
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        policy = ExtractionContract(
+            Path(__file__).resolve().parents[1]
+            / "extraction_contracts/program_extraction.yaml"
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            graph.build_from_ast(
+                ast.parse(
+                    "def root(values):\n"
+                    "    return AbstractTensor.tensor(list(values)).to_dtype('int64')\n"
+                ),
+                resolve_unresolved_parents=True, parent_include=policy,
+                parent_bindings={"AbstractTensor": AbstractTensor}, pursuit_roots=("root",),
+            )
+            reduce_abstract_tensor_topology(graph)
+        module = SimpleNamespace(metadata={"identity_book": book})
+        assert {row[1] for row in book.page(SOURCE_CALL_PARAMETER_DEFAULT).rows()} == {
+            "dtype", "device", "track_time", "faculty", "requires_grad", "tape",
+        }
+        assert CorrelationTable._source_call_parameter_default_findings(module) == []
+    finally:
+        end_identity_book(token)
+
+
 def test_plain_signature_has_no_default_for_required_formal():
     book, token = begin_identity_book()
     try:

@@ -15,6 +15,38 @@ from src.compiler.identity_concordance import (
 from src.compiler.precompile_to_ssa import _concordant_span_payload_exclusion
 
 
+def test_linked_factory_call_retains_both_callee_and_caller_span_sources():
+    from src.common.tensors.compression.octet_lz import _tensor
+    from src.compiler.concordance_declarations import CALLSITE_RETURN_SPECIALIZATION_PAGE
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.project_compilation_product import DEFAULT_PROJECT_EXTRACTION_CONTRACT
+
+    module, _, _ = lower_ast_source_to_ssa(
+        "def root(data: bytes, dictionary: bytes):\n"
+        "    octets = _tensor(dictionary + data)\n"
+        "    return octets[0]\n",
+        "root", python_bindings={"_tensor": _tensor},
+        extraction_contract=DEFAULT_PROJECT_EXTRACTION_CONTRACT, name="factory_span",
+    )
+    book = module.metadata["identity_book"]
+    observed = []
+    for row in book.page(VALUE_TYPE_ABI).rows():
+        for arm in book.page(VALUE_TYPE_ABI).latest(row).physical_alternatives:
+            for source in arm.source_cells:
+                if source.page != CALLSITE_RETURN_SPECIALIZATION_PAGE:
+                    continue
+                shape_scope, _, value_id = source.row
+                if shape_scope[0] != "root|shape" or value_id != row[1]:
+                    continue
+                assert _concordant_span_payload_exclusion(
+                    book, row[0], shape_scope, "factory_span", value_id,
+                )
+                assert any(cell.page == CANONICAL_VALUE and cell.row != row
+                           for cell in arm.source_cells)
+                observed.append((arm.storage, arm.dtype, arm.rank))
+    assert observed == [("span", "int64", 1)]
+
+
 @pytest.mark.parametrize("poison", (
     None, "wrong_lexical", "wrong_shape", "arm_canonical", "arm_state",
     "direct_state", "record_arm", "unknown_dtype", "unknown_rank",
