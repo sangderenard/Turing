@@ -687,16 +687,17 @@ def main(iwords):
               if '__bump' in name and '__planned_region' not in name]
     assert len(bodies) == 1, bodies
     entry = exports[0]
-    # Both edges entered the rank-0 dtype spelling with one known dtype
-    # (not bare ``int``), and both calls selected the one shared body.
+    # Both edges entered the rank-0 dtype spelling with the calls' actual
+    # dtype (int64, not bare ``int`` nor some other dtype), and both calls
+    # selected the one shared body (985cd741 comments 954, 955).
     assert len(spellings) == 2, spellings
-    (spelled,) = {frozenset(v) for v in spellings.values()}
-    (spelled,) = spelled
-    assert spelled.startswith('int[') and spelled.endswith(']'), spellings
     calls = _bump_calls(module, entry)
     assert len(calls) == 2, calls
     assert {callee for _, callee, _ in calls} == set(bodies), calls
     assert {int(call_id) for call_id, _, _ in calls} == set(spellings), calls
+    assert {dtype for _, _, dtype in calls} == {'int64'}, calls
+    for call_id, _callee, dtype in calls:
+        assert spellings[int(call_id)] == {f'int[{dtype}]'}, (calls, spellings)
     names = dict(module.functions[entry].metadata['parameter_names'])
     emitted = emit_ssa_function_to_llvm(module, entry)
     assert not emitted.shortfalls
