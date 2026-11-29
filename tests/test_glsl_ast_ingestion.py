@@ -520,6 +520,130 @@ def test_mixed_width_atomics_fan_one_body_per_element_type_at_depth_zero():
     assert iwords.tolist() == [7, 5]
 
 
+def test_scalar_span_element_reads_fan_one_body_per_element_dtype_at_depth_zero():
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    from src.compiler.work_contract import (
+        active_contract, scoped_work_contract, with_expansion_policy,
+    )
+    # Issue 2d716306: an unannotated scalar helper called with an element
+    # read of a uint32 span and of an int32 span, at expansion depth 0.
+    # Before: the element reads had no class, so fanning skipped both edges
+    # and the one generic ``bump`` was refused ("2 incompatible final
+    # physical call inputs").  Now: the reads keep their element dtypes,
+    # the second edge gets its own copy, and the generic body's formal
+    # carries the class it was claimed for.  The formals stay unannotated.
+    source = '''
+def bump(x):
+    return x + 1
+
+def main(uwords, iwords):
+    uwords[1] = bump(uwords[0])
+    iwords[1] = bump(iwords[0])
+'''
+    root = Path(__file__).resolve().parents[1]
+    span = {'function': '*', 'storage': 'span', 'rank': 1,
+            'python_type': 'src.common.tensors.abstraction.AbstractTensor'}
+    contract = ExtractionContract(
+        root / 'extraction_contracts/program_extraction.yaml'
+    ).with_program_abi({'records': {}, 'bindings': [], 'values': [
+        {**span, 'parameter': 'uwords', 'dtype': 'uint32'},
+        {**span, 'parameter': 'iwords', 'dtype': 'int32'},
+    ]}).with_execution_file(
+        root / 'extraction_contracts/vehicle_full_native_execution.yaml')
+    depth_zero = with_expansion_policy(active_contract(), {
+        'inline_depth': 0, 'custom_version_depth': 0, 'unroll_depth': 0,
+    })
+    with scoped_work_contract(depth_zero):
+        module, _outputs, exports = lower_ast_source_to_ssa(
+            source, 'main', extraction_contract=contract,
+            python_bindings={'AbstractTensor': AbstractTensor},
+            tensor_ssa_reference=c_backend_repository_ssa_reference(),
+            runtime_closure_only=True, progress_bars=False)
+    bodies = [name for name in module.functions
+              if '__bump' in name and '__planned_region' not in name]
+    assert len(bodies) == 2, bodies
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata['parameter_names'])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=tempfile.mkdtemp())
+    # 0xFFFFFFFE + 1 fits uint32 and not int32: the uint32 body kept its
+    # width.  (0xFFFFFFFF + 1 is a Python int past uint32 and is refused.)
+    uwords = np.array([0xFFFFFFFE, 0], dtype=np.uint32)
+    iwords = np.array([-5, 0], dtype=np.int32)
+    prepare_artifact_execution(
+        artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
+    assert uwords.tolist() == [0xFFFFFFFE, 0xFFFFFFFF]
+    assert iwords.tolist() == [-5, -4]
+
+
+def test_span_element_read_class_needs_one_proven_element_dtype(monkeypatch):
+    import networkx as nx
+    from src.common.tensors import topological_reducer
+    from src.compiler import glsl_deployment_strategy as strategy
+
+    # Issue 2d716306, the boundary of the element-read rule: only a rank-0,
+    # non-slice read whose dtype is its span's one proven, mapped element
+    # dtype is classed.  An unknown dtype, a reinterpretation (read dtype
+    # other than the span's), a slice or a rank > 0 result stays unclassed.
+    posted = []
+    monkeypatch.setattr(
+        topological_reducer, '_concord_source_value_class',
+        lambda scope, value_id, identity, **kw: posted.append(
+            (value_id, identity, kw['source'])),
+    )
+    monkeypatch.setattr(
+        topological_reducer, 'node_identity_cell',
+        lambda caller, node: ('cell', int(node)),
+    )
+
+    class Page:
+        def latest(self, row):
+            return None
+
+    class Book:
+        def page(self, page):
+            return Page()
+
+    def caller(read_dtype, span_dtype, *, rank=0, expr=None):
+        graph = nx.DiGraph()
+        graph.add_node(1, type='Input', attributes={
+            'program_abi_storage': 'span', 'program_abi_rank': 1,
+            'program_abi_dtype': span_dtype,
+        })
+        graph.add_node(2, type='Indexed', parents=((1, 'base'),),
+                       expr_obj=expr, attributes={
+            'program_abi_storage': 'scalar' if rank == 0 else 'span',
+            'program_abi_rank': rank, 'program_abi_dtype': read_dtype,
+        })
+        return type('Caller', (), {'G': graph})()
+
+    def classify(*args, **kw):
+        posted.clear()
+        strategy._class_span_element_read(Book(), caller(*args, **kw), 'scope', 2)
+        return list(posted)
+
+    assert classify('int32', 'int32') == [
+        (2, 'builtins.int', strategy._SPAN_ELEMENT_READ_SOURCE)]
+    assert classify('uint32', 'uint32')[0][1] == 'builtins.int'
+    assert classify('unknown', 'unknown') == []
+    assert classify('', '') == []
+    assert classify('int32', 'uint32') == []
+    assert classify('int32', 'int32', rank=1) == []
+    assert classify('int32', 'int32', expr=ast.parse('w[0:1]', mode='eval').body) == []
+
+
 def test_uint_conditional_compared_to_uint_literal_stays_uint32_on_llvm():
     import tempfile
     from pathlib import Path

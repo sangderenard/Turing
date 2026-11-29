@@ -259,7 +259,8 @@ def tensor_actual_class_spelling(class_identity: str, descriptor: Any) -> str:
     :class:`TensorClass` spells a root-call tensor (``AbstractTensor[uint32]``
     against ``AbstractTensor[int32]``): the element dtype is part of the
     physical signature a body is built for.  The dtype is the actual's own
-    descriptor's; a rank-0 actual (a scalar) is its class alone.
+    descriptor's, for a rank-0 actual (a scalar) too: an int32 and a uint32
+    scalar are different physical inputs (``int[int32]``, ``int[uint32]``).
     """
 
     cls = str(class_identity)
@@ -269,7 +270,7 @@ def tensor_actual_class_spelling(class_identity: str, descriptor: Any) -> str:
         return cls
     dtype = str(descriptor.get("dtype") or "")
     rank = int(descriptor.get("rank", len(tuple(descriptor.get("shape") or ()))) or 0)
-    if rank < 1 or not dtype:
+    if not dtype:
         return cls
     return f"{cls}[{dtype}]"
 
