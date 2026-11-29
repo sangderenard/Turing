@@ -183,6 +183,89 @@ def _member(sessions, name="tier_cat"):
     return {"Cookie": f"{srv.ACCOUNT_COOKIE}={sessions.accounts.create_session(sessions.accounts.ensure_user(name, 'correcthorse1'))}"}
 
 
+def test_guest_opens_released_product_shell_and_product_bytes(tiered, monkeypatch):
+    from meowdoku import authored_pages
+
+    port, set_tier, sessions = tiered
+    set_tier("shader")
+    member = _member(sessions, "product_author")
+    owner = sessions.accounts.ensure_user("product_author", "correcthorse1")
+    with authored_pages.connect(sessions.accounts_db) as db:
+        draft = authored_pages.upload(db, owner, title="My garden", description="",
+                                      content=b"<p>Garden run</p>", content_type="text/html")
+        release = authored_pages.bake(db, owner, draft["id"])
+    draft_url = "/p/" + draft["id"] + "/"
+    asset = "/p/" + release["id"] + "/"
+    shell = asset + "?view=product"
+    monkeypatch.setenv("SPEAKTOME_PRODUCT_ORIGIN", "https://products.example")
+    assert _get(port, "/api/pages")[0] == 401
+    assert _get(port, draft_url + "?view=product")[0] == 404
+    status, document = _get(port, shell)
+    assert status == 200 and 'src="https://products.example' + asset + '"' in document
+    assert _get(port, asset)[0] == 307
+    assert _get(port, draft_url)[0] == 404
+    assert _get(port, asset, {"Host": "products.example"}) == (200, "<p>Garden run</p>")
+    assert _get(port, shell, {"Host": "products.example"})[0] == 503
+    assert _get(port, "/api/pages", member)[1]["pages"][0]["product_view"] == shell
+    sessions.require_cap = "dev_ui"
+    assert _get(port, asset, member)[0] == 307
+    assert _get(port, draft_url, member) == (200, "<p>Garden run</p>")
+    sessions.require_cap = ""
+    monkeypatch.delenv("SPEAKTOME_PRODUCT_ORIGIN")
+    assert _get(port, shell)[0] == 503
+    assert "product_view" not in _get(port, "/api/pages", member)[1]["pages"][0]
+
+
+def test_creator_shares_and_revokes_development_metadata_over_http(tiered):
+    from meowdoku import authored_pages, messaging
+
+    port, set_tier, sessions = tiered
+    set_tier("shader")
+    owner = _member(sessions, "post_creator")
+    friend = _member(sessions, "post_friend")
+    author_id = sessions.accounts.ensure_user("post_creator", "correcthorse1")
+    friend_id = sessions.accounts.ensure_user("post_friend", "correcthorse1")
+    with authored_pages.connect(sessions.accounts_db) as db:
+        key = authored_pages.upload(db, author_id, title="Shared notes", description="Private plan",
+                                    content=b"PRIVATE_EXECUTABLE", content_type="text/html")["id"]
+    contacts = messaging.connect(sessions.accounts_db)
+    try:
+        messaging.system_contact(contacts, author_id, friend_id)
+    finally:
+        contacts.close()
+    access = f"/api/pages/{key}/access"
+    metadata = f"/p/{key}/?view=development"
+    comments = f"/api/comments?kind=page&ref={key}"
+    headers = {**owner, "Content-Type": "application/json", "Host": "site.example",
+               "X-Forwarded-For": "192.0.2.12", "X-Forwarded-Proto": "https", "Origin": "https://site.example"}
+
+    def change(path, visibility, revision):
+        return _get(port, path, headers, method="POST",
+                    body=json.dumps({"visibility": visibility, "expected_revision": revision,
+                                     "group_id": None, "sign_off": False}))
+
+    assert _get(port, metadata, owner)[0] == 200
+    assert _get(port, metadata, friend)[0] == 404
+    assert _get(port, access, friend)[0] == 404
+    assert _get(port, comments, friend)[0] == 403
+    status, policy = change("/api/pages/access-default", "friends", 0)
+    assert status == 200, policy
+    assert _get(port, metadata, friend)[0] == 404
+    assert change(access, "friends", 0)[0] == 200
+    assert change(access, "personal", 0)[0] == 409
+    status, page = _get(port, metadata, friend)
+    assert status == 200 and "Private plan" in page and "PRIVATE_EXECUTABLE" not in page
+    assert _get(port, f"/p/{key}/", friend)[0] == 404
+    assert _get(port, f"/api/pages/{key}/contract", friend)[0] == 200
+    assert _get(port, comments, friend)[0] == 200
+    assert [p["id"] for p in _get(port, "/api/pages?shared=1", friend)[1]["pages"]] == [key]
+    assert change(access, "personal", 1)[0] == 200
+    assert _get(port, metadata, friend)[0] == 404
+    assert _get(port, comments, friend)[0] == 403
+    assert _get(port, f"/api/pages/{key}/contract", friend)[0] == 404
+    assert _get(port, "/api/pages?shared=1", friend)[1]["pages"] == []
+
+
 def test_whoami_reports_the_tier_and_nothing_else(tiered):
     port, set_tier, sessions = tiered
     member = _member(sessions)

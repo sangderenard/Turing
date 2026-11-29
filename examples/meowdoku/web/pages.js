@@ -59,16 +59,57 @@ async function loadThread(box) {
   await draw();
 }
 
+function audienceEditor(path, label) {
+  const details = element("details", "");
+  details.append(element("summary", label));
+  let loaded = false;
+  details.addEventListener("toggle", async () => {
+    if (!details.open || loaded) return;
+    loaded = true;
+    try {
+      let policy = await request(path);
+      const groups = await request("/api/account/groups");
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", label);
+      const choices = [["personal", "Only me"], ["friends", "All friends"], ["developers", "All dev members"],
+                       ...groups.groups.map(group => ["group:" + group.id, group.name])];
+      for (const [value, name] of choices) {
+        const option = element("option", name);
+        option.value = value;
+        select.append(option);
+      }
+      select.value = policy.visibility === "group" ? "group:" + policy.group_id : policy.visibility;
+      const save = element("button", "Save audience");
+      save.type = "button";
+      save.onclick = async () => {
+        const [visibility, group] = select.value.split(":");
+        save.disabled = true;
+        try {
+          policy = await post(path, {visibility, group_id: group || null, expected_revision: policy.revision, sign_off: false});
+          note("Audience saved.");
+        } catch (error) {
+          note(error.message);
+          select.remove(); save.remove(); loaded = false; details.open = false;
+        } finally { save.disabled = false; }
+      };
+      details.append(select, save);
+    } catch (error) { loaded = false; details.open = false; note(error.message); }
+  });
+  return details;
+}
+
+
 function card(page, mine = false) {
   const box = element("article", ""); box.className = "card"; box.dataset.page = page.id;
-  const href = "/p/" + page.id + "/";
+  const assetRoot = "/p/" + page.id + "/";
+  const href = page.development_view || page.product_view || assetRoot;
   const poster = element("a", ""); poster.className = "poster"; poster.href = href;
   poster.dataset.kind = page.kind;
   poster.setAttribute("aria-label", "Open " + page.title);
   const contract = page.page_contract;
   const posterPath = contract?.presentation?.poster;
-  if (posterPath) {
-    poster.style.backgroundImage = `linear-gradient(0deg, #10172288, transparent 60%), url("${href + posterPath.split("/").map(encodeURIComponent).join("/")}")`;
+  if (posterPath && page.stage === "release") {
+    poster.style.backgroundImage = `linear-gradient(0deg, #10172288, transparent 60%), url("${assetRoot + posterPath.split("/").map(encodeURIComponent).join("/")}")`;
     poster.style.backgroundSize = "cover";
     poster.style.backgroundPosition = "center";
   }
@@ -96,15 +137,6 @@ function card(page, mine = false) {
   }
   const title = element("h3", "");
   const link = element("a", page.title); link.href = href; title.append(link);
-  if (page.stage === "dev") {
-    const openDev = async (event) => {
-      event.preventDefault();
-      try { await post("/api/route", { site: "dev" }); location.assign(href); }
-      catch (error) { note(error.message); }
-    };
-    poster.addEventListener("click", openDev);
-    link.addEventListener("click", openDev);
-  }
   const author = element("a", "@" + page.author);
   author.href = "/?author=" + encodeURIComponent(page.author);
   const meta = element("p", ""); meta.className = "byline";
@@ -118,7 +150,7 @@ function card(page, mine = false) {
     preview.onclick = async () => {
       try {
         if (page.stage === "dev") await post("/api/route", { site: "dev" });
-        location.assign("/p/" + page.id + "/");
+        location.assign(page.stage === "dev" ? assetRoot : href);
       } catch (error) { note(error.message); }
     };
     actions.append(preview);
@@ -130,10 +162,10 @@ function card(page, mine = false) {
           const result = await post("/api/pages/" + page.id + "/bake", {});
           note("Public release baked. Your dev page remains available.");
           await refresh();
-          $("mine").querySelector(`a[href="/p/${result.id}/"]`)?.focus();
+          $("mine").querySelector(`[data-page="${result.id}"] .poster`)?.focus();
         } catch (error) { note(error.message); }
       };
-      actions.append(bake);
+      actions.append(bake, audienceEditor("/api/pages/" + page.id + "/access", "Post audience"));
     }
     body.append(actions);
   }
@@ -168,10 +200,12 @@ async function refresh() {
     };
   }
   $("publish").hidden = false;
-  const mine = await request("/api/pages?mine=1");
+  $("default-audience").replaceChildren(audienceEditor("/api/pages/access-default", "Default audience for new posts"));
+  const [mine, shared] = await Promise.all([request("/api/pages?mine=1"), request("/api/pages?shared=1" +
+    (author ? "&author=" + encodeURIComponent(author) : ""))]);
   $("mine").replaceChildren(...mine.pages.map((page) => card(page, true)));
   if (!mine.pages.length) $("mine").append(element("p", "You have not published a page."));
-  const drafts = mine.pages.filter((page) => page.stage === "dev");
+  const drafts = [...mine.pages.filter(page => page.stage === "dev" && (!author || page.author === author)), ...shared.pages];
   $("dev-section").hidden = !drafts.length;
   $("dev-feed").replaceChildren(...drafts.map((page) => card(page)));
   $("dev-count").textContent = drafts.length + " shown";
@@ -198,7 +232,7 @@ $("publish-form").addEventListener("submit", async (event) => {
     $("publish-form").reset();
     note("Dev page created. Preview it before release.");
     await refresh();
-    $("mine").querySelector(`a[href="/p/${result.id}/"]`)?.focus();
+    $("mine").querySelector(`[data-page="${result.id}"] .poster`)?.focus();
   } catch (error) { note(error.message); }
 });
 
