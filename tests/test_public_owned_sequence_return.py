@@ -73,6 +73,12 @@ def test_authored_bytes_concat_return_has_one_owned_native_descriptor(tmp_path, 
     assert descriptor.length_address_id == ports.length_id
     assert descriptor.capacity_value_id == ports.capacity_id
 
+    from src.compiler.ssa_fortran_backend import emit_module
+    emitted = emit_module(module, outputs=_outputs, extra_roots=_exports)
+    assert emitted.complete
+    ownership = emitted.api.metadata["owned_sequence_results"][function_name]
+    assert ownership["ports"] == [ports.data_id, ports.length_id, ports.capacity_id, ports.owner_id, ports.element_dtype]
+    assert f'bind(C, name="{ownership["release_symbol"]}")' in emitted.source
     book = table.book
     class_page = book.page(SOURCE_VALUE_CLASS)
     source_concat = next(
