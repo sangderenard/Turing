@@ -158,6 +158,15 @@ def test_common_baseline_and_choices_converge_both_directions(tmp_path, native, 
 
         assert rejoin(0, 1) == [ids[0]]
         assert rejoin(1, 0) == [ids[1]]
+        matching_ref = records.source_ref(draft)
+        peer_info = {"writer": kids[1], "peer_source_ref": matching_ref, "linked": True}
+        assert sync.owner_versions(stores[0], 1, draft)["writers"] == [peer_info]
+        unlinked = sync.bind(stores[0], 1, draft, kids[1], matching_ref, False)
+        assert unlinked["writers"] == [{**peer_info, "linked": False}]
+        assert [row["id"] for row in unlinked["releases"]] == [ids[0]]
+        assert sync.release(stores[0], ids[1]) is not None
+        linked = sync.bind(stores[0], 1, draft, kids[1], matching_ref, True)
+        assert linked["writers"] == [peer_info]
         newest = sync.versions(stores[0], draft)["default"]
         assert newest == sync.versions(stores[1], draft)["default"]
         other = next(key for key in ids if key != newest)
@@ -221,6 +230,15 @@ def test_http_creator_control_and_immutable_public_urls(tmp_path, monkeypatch):
     try:
         state = json.loads(request("GET", "/api/pages/" + source + "/releases", actor=1)[2])
         assert state["default"] == released
+        assert state["writers"] == []
+        base = "/api/pages/" + source
+        binding = {"writer": "a" * 64, "peer_source_ref": state["source_ref"], "allow": True}
+        assert request("GET", base + "/releases", actor=2)[0] == 404
+        assert request("POST", base + "/writer", actor=2, body=binding)[0] == 404
+        linked = json.loads(request("POST", base + "/writer", actor=1, body=binding)[2])
+        assert linked["writers"] == [{"writer": "a" * 64, "peer_source_ref": state["source_ref"], "linked": True}]
+        removed = json.loads(request("POST", base + "/writer", actor=1, body={**binding, "allow": False})[2])
+        assert removed["writers"] == []
         choice = {"strategy": "selected", "release_id": released, "request_id": "http-choice"}
         url = "/api/pages/" + source + "/default"
         assert request("POST", url, actor=2, body=choice)[0] == 404

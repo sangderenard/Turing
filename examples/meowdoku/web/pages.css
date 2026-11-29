@@ -31,6 +31,12 @@ h2 { font-size: 1.4rem; letter-spacing: -.025em; margin: 0; }
 .badge.release { border-color: #3c8e78; color: #b3ebd9; background: #153d35; }
 .badge.dev { border-color: #af8854; color: #ffe0ab; background: #47341f; }
 .card .row { margin-top: .85rem; }
+.release-selector, .release-selector select { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.release-writers { min-width: 0; }
+.release-writers code { overflow-wrap: anywhere; }
+.release-writers form, .release-writers label { display: grid; gap: .3rem; }
+.release-writers form { margin-top: .65rem; }
+.release-writers input { min-width: 0; max-width: 100%; }
 .card button { font-size: .82rem; padding: .42rem .7rem; }
 .empty { border: 1px dashed var(--palette-line, #4c6079); border-radius: 1.25rem; padding: 1.4rem; color: var(--palette-muted, #afbed1); }
 .publish { margin-top: 2.5rem; padding: clamp(1rem, 3vw, 1.7rem); border: var(--palette-surface-border, 1px) solid var(--palette-line, #435a77); border-radius: var(--palette-surface-radius, 1.4rem); background: var(--palette-surface, #1a283b); box-shadow: var(--palette-surface-shadow, none); }
