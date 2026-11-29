@@ -668,7 +668,10 @@ class ProjectCompilationProduct:
             "ignored_source_parameters": list(omitted_source_parameters),
             "native_result_codec": native_result_codec,
             "probe_count": len(probe_records),
-            "verification_oracle": "supplied-results" if expected_probe_results is not None else "authored-callable",
+            "verification_oracle": (
+                "authored-callable" if expected_probe_results is None
+                or probe_factory == "authored-contract-scalar-v1" else "supplied-results"
+            ),
             "native_probe_count": int(route_counts["native"]),
             "fallback_probe_count": int(route_counts["fallback"]),
             "probes": probe_records,
@@ -2384,6 +2387,41 @@ def _resolve_product_callable(
     return owner, callable_value
 
 
+def _verify_bytes_product_automatically(
+    product: ProjectCompilationProduct, name: str, authored: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Exercise declared octet inputs and keep exact, replayable native results."""
+    import inspect
+
+    source = getattr(authored, "__turing_authored_source_callable__", authored)
+    signature = inspect.signature(source)
+    probes = [{}, {}, {}]
+    for index, parameter in enumerate(signature.parameters.values()):
+        if parameter.kind not in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        }:
+            raise ValueError("automatic bytes probes require named parameters")
+        if parameter.annotation in (bytes, "bytes", "builtins.bytes"):
+            marker = bytes((index % 256,))
+            samples = (b"", bytes((0, 128, 255)) + marker, (b"ABCD" + marker) * 3)
+            for probe, sample in zip(probes, samples):
+                probe[parameter.name] = sample
+        elif parameter.default is inspect.Parameter.empty:
+            raise ValueError(f"no automatic bytes probe domain for {parameter.name!r}")
+    if not probes[0]:
+        raise ValueError("automatic bytes probes require a declared bytes input")
+    expected = [source(**probe) for probe in probes]
+    if any(type(value) is not bytes for value in expected):
+        raise ValueError("authored result does not match the emitted bytes surface")
+    callables = {}
+    result, = verify_project_product_cases(product, {
+        name: {"probes": probes, "expected_probe_results": expected},
+    }, _verified_callables=callables)
+    if not result.get("verified") or result.get("replay_status") != "available":
+        raise ValueError(result.get("reason") or "native bytes probes have no replay")
+    return callables[name]
+
+
 def verify_project_unit_automatically(
     product: ProjectCompilationProduct,
     qualified_name: str,
@@ -2417,6 +2455,9 @@ def verify_project_unit_automatically(
     ), None)
     if entry is None:
         raise ValueError("native entrypoint is absent from its API")
+    surfaces = (descriptor.get("metadata", {}).get("sequence_output_surfaces") or {}).get(entry_name, ())
+    if len(surfaces) == 1 and surfaces[0].get("materialization_identity") == "builtins.bytes":
+        return _verify_bytes_product_automatically(product, name, authored)
     parameters = tuple(entry.get("parameters") or ())
     inputs = tuple(
         parameter for parameter in parameters

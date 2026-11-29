@@ -3130,6 +3130,48 @@ def test_link_product_loads_the_selected_repository_ssa_unit(tmp_path):
     )
 
 
+def test_automatic_bytes_surface_uses_replayable_sequence_cases(tmp_path, monkeypatch):
+    from src.compiler import project_compilation_product as projects
+
+    def packet(data: bytes, prefix: bytes = b"", *, level=1):
+        return prefix + data + bytes([level])
+
+    product = SimpleNamespace(root=tmp_path, links={"packet": {
+        "source_module": "packet_module", "native_api": "api.yaml",
+        "native_entrypoint": "native_packet",
+    }})
+    monkeypatch.setattr(projects, "_resolve_product_callable", lambda *_: (None, packet))
+    monkeypatch.setattr("src.compiler.compiled_program_api.load_api", lambda _: {
+        "entry_points": [{"name": "native_packet"}],
+        "metadata": {"sequence_output_surfaces": {"native_packet": [
+            {"materialization_identity": "builtins.bytes"},
+        ]}},
+    })
+    deployed = object()
+
+    def check_cases(received, cases, *, _verified_callables):
+        assert received is product
+        specification = cases["packet"]
+        probes = specification["probes"]
+        assert probes[0] == {"data": b"", "prefix": b""}
+        assert probes[1]["data"] != probes[1]["prefix"]
+        assert 255 in probes[1]["data"]
+        assert probes[2]["data"][:5] == probes[2]["data"][5:10]
+        assert specification["expected_probe_results"] == [
+            probe["prefix"] + probe["data"] + bytes([1]) for probe in probes
+        ]
+        _verified_callables["packet"] = deployed
+        return ({"verified": True, "replay_status": "available"},)
+
+    monkeypatch.setattr(projects, "verify_project_product_cases", check_cases)
+    assert projects.verify_project_unit_automatically(product, "packet") is deployed
+
+    monkeypatch.setattr(projects, "verify_project_product_cases", lambda *a, **kw: (
+        {"verified": False, "reason": "missing runtime binding"},))
+    with pytest.raises(ValueError, match="missing runtime binding"):
+        projects.verify_project_unit_automatically(product, "packet")
+
+
 def test_automatic_scalar_verification_is_abi_selected(
     tmp_path, monkeypatch,
 ):
