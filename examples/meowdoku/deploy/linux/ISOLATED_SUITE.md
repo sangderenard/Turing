@@ -1,0 +1,46 @@
+# Oracle isolated service profile
+
+Run as the private service user. Use an existing service-owned mode-0700 staging directory with a complete, writable copy of the intended Meowdoku web release at `web/`. The worker refreshes the manual there. The game processes share this web root for sequential acceptance and have separate SQL and condition directories. Keep the working directory, web assets and writable children on the private staging filesystem. The normal game entry can compile missing products during startup. Use the supervisor's dry run to inspect the profile before scheduling any builds.
+
+On the measured Oracle A1 release, the full installed web plus matching home-published law, pilot, predictor, shell and weights produced a 445-file root. Home's law Wasm SHA-256 was `1008a0b1582cd92d1e7492d62da79d1a2d068c438373111c1b1fc339184da8cd`, and the accompanying ABI was `75060b446e18f6c925f106aa443cda53fddfb0ba0ef296f07aab0e569f966942`. Use the binary and ABI from the same release. The current service preparation functions verify source digests against the running checkout. The canonical `engine_toy` path supplies `symbolic_parts` for the graph and predictor paths.
+
+After preparing the staged web directory, use the source tree containing this profile:
+
+```sh
+umask 077
+# STAGE is the private directory containing web/. PROFILE is the checked-out isolated_profile.py.
+printf 'CANVAS V4\n1 1 56\nOFFSET 0 0\n\n' > "$STAGE/blank.canvas"
+PYTHON=/srv/powershell/srv/service-venv/bin/python
+"$PYTHON" "$PROFILE" "$STAGE" \
+  --turing /srv/powershell/turing --speaktome /srv/powershell/speaktome \
+  --engine-toy /srv/powershell/engine_toy --python "$PYTHON" \
+  --nodus /srv/svc/nodus-ports --native /srv/svc/nodus-ports/build-ports \
+  > "$STAGE/acceptance-instances.json"
+"$PYTHON" /srv/svc/turing/examples/meowdoku/deploy/apache_supervisor.py \
+  --instances "$STAGE/acceptance-instances.json" --once --dry-run
+```
+
+Change the paths to select another checkout or retained native directory. Use `--first-port` to select four available consecutive TCP ports. The default is 38660. Stop each owner-selected test process when its acceptance finishes. This profile does not register itself with Apache. All roles start stopped. The blank Nodus host uses its private authenticated loopback console, and the mirror reads that console through the prebuilt ARM64 canvas library. The task worker uses an empty private queue with no cron port or hosted accounts. For independent interactive tests, use separate staging roots, port ranges and web copies.
+
+To include the idle mail role, supply `--mail-turing PATH` to the generator, pointing to the checkout containing `examples/meowdoku/deploy/mail_service.py`. Under the stage create `mail/config.json` containing:
+
+```json
+{"domain":"isolated.invalid","listen_host":"127.0.0.1","provider_host":null,"credential_file":null}
+```
+
+The generated command has `--no-receiver` and no mail-table port. It creates a private database and queue. The installed A1 application checkout used on 2026-11-29 lacked this entry point. The isolated acceptance used the home Meowdoku Python package from Turing `24be64dfb75ee1fe8eb7c87ab0a64a2a90d90eb9`.
+
+## Router, relay and training dependencies
+
+The two router roles use Nodus' standalone C++17 `udp_router` target in `tools/udp_router/CMakeLists.txt`. Relay and link broker both connect to its local TCP control socket. Isolated acceptance requires a private router bound to `127.0.0.1`, unused control and UDP ports, and a fresh local database and broker state. The native relay tests on this revision look for a Windows executable in `build-router/Release`; Linux packaging also needs a way to select the ARM64 executable in those tests.
+
+At Nodus `2e14f0972453a683227fda882cdd65e92dd9b45e`, upstream had no release or Actions artifacts. There was no installed ARM64 router on the inspected A1 paths. The standalone project implements POSIX sockets but links `ws2_32` unconditionally. Guard that Windows library by platform before scheduling the normal ARM64 target:
+
+```sh
+cmake -S tools/udp_router -B build-router -DCMAKE_BUILD_TYPE=Release
+cmake --build build-router --config Release --target udp_router
+```
+
+For a single-config Linux generator, package `build-router/udp_router` as an AArch64 Linux executable. The standalone project provides no install or package rule. Record its architecture, dependencies, source revision and hash before loopback relay/broker acceptance.
+
+The training driver calls `compile_row_product_graph` and needs the intended history and training canvas. The actual messenger additionally needs its messaging canvas and matching rows. The isolated blank-console proof covers the mirror infrastructure. The training roles were stopped in the home supervisor inventory on 2026-11-29.
