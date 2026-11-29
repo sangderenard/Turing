@@ -1984,51 +1984,61 @@ def make_handler(sessions: Sessions):
             db = None
             try:
                 db = authored_pages.connect(sessions.accounts_db)
+                caps = self._caps()
                 origin = None
                 if method == "GET":
                     origin = authored_pages.product_origin(os.environ.get("SPEAKTOME_PRODUCT_ORIGIN"), self.headers.get("Host"),
                                                            site_origin=os.environ.get("SPEAKTOME_PUBLIC_ORIGIN"))
                 if method == "GET" and path == "/api/pages":
                     query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
-                    if set(query) - {"author", "mine"} or any(len(v) != 1 for v in query.values()):
+                    if set(query) - {"author", "mine", "shared"} or any(len(v) != 1 for v in query.values()):
                         raise authored_pages.PageError("invalid feed query")
                     author = query.get("author", [None])[0]
                     if author is not None and (not isinstance(author, str) or not 3 <= len(author) <= 32):
                         raise authored_pages.PageError("invalid author")
                     mine = query.get("mine", ["0"])[0] == "1"
-                    if query.get("mine", ["0"])[0] not in ("0", "1"):
+                    shared = query.get("shared", ["0"])[0] == "1"
+                    if any(query.get(key, ["0"])[0] not in ("0", "1") for key in ("mine", "shared")):
                         raise authored_pages.PageError("invalid feed query")
-                    pages = authored_pages.listing(db, site=site, actor=actor, author=author, mine=mine)
+                    pages = authored_pages.listing(db, site=site, actor=actor, author=author, mine=mine, shared=shared, caps=caps)
                     for page in pages:
                         if origin and page["stage"] == "release":
                             page["product_view"] = "/p/" + page["id"] + "/?view=product"
                     return self._json({"pages": pages})
+                access_match = re.fullmatch(r"/api/pages/(?:([0-9a-f]{32})/access|access-default)", path)
+                if method == "GET" and access_match:
+                    return self._json(authored_pages.sharing(db, actor, access_match[1]))
                 match = re.fullmatch(r"/api/pages/([0-9a-f]{32})/contract", path)
                 if method == "GET" and match:
-                    return self._json(authored_pages.descriptor(db, match[1], site=site, actor=actor))
+                    return self._json(authored_pages.descriptor(db, match[1], site=site, actor=actor, caps=caps))
                 if method == "GET" and (path.startswith("/p/") or path.startswith("/site/programs/")):
                     if path.startswith("/p/"):
                         match = re.fullmatch(r"/p/([0-9a-f]{32})(?:/(.*))?", path)
                         if match is None:
                             raise authored_pages.PageError("page not found", 404)
-                        if not match[2] and self.path.partition("?")[2] == "view=product":
-                            data = authored_pages.release_product_shell(db, match[1], origin)
+                        view = self.path.partition("?")[2]
+                        if not match[2] and view in ("view=product", "view=development"):
+                            if view == "view=product":
+                                data = authored_pages.release_product_shell(db, match[1], origin)
+                            else:
+                                data = authored_pages.development_view(db, match[1], actor, caps)
                             self.send_response(HTTPStatus.OK)
                             self.send_header("Content-Type", "text/html; charset=utf-8")
                             # Keep the site-nav response filter from rewriting this script-free document.
                             self.send_header("Content-Disposition", "inline")
                             self.send_header("Content-Length", str(len(data)))
                             self.send_header("Cache-Control", "no-store")
-                            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; frame-src {origin}; base-uri 'none'; form-action 'none'")
+                            self.send_header("Content-Security-Policy", ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+                                                                        + (f"; frame-src {origin}" if view == "view=product" else "")))
                             self.send_header("Referrer-Policy", "no-referrer")
                             self.end_headers()
                             self.wfile.write(data)
                             return
-                        data, content_type = authored_pages.read(db, match[1], site=site, actor=actor,
-                                                                  path=match[2] or "index.html")
+                        page_id, asset = match[1], match[2] or "index.html"
                     else:
-                        data, content_type = authored_pages.read_bundle_url(db, path, site=site, actor=actor)
-                    if site == "release" and origin:
+                        page_id, asset = authored_pages.bundle_asset_ref(db, path, site=site, actor=actor)
+                    data, content_type, stage = authored_pages.read_asset(db, page_id, path=asset, site=site, actor=actor)
+                    if stage == "release" and origin:
                         self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
                         self.send_header("Location", origin + self.path)
                         self.send_header("Cache-Control", "no-store")
@@ -2054,6 +2064,11 @@ def make_handler(sessions: Sessions):
                         return self._json({"error": "same-origin publication required"}, HTTPStatus.FORBIDDEN)
                     if actor is None:
                         return self._json({"error": "sign in first"}, HTTPStatus.UNAUTHORIZED)
+                    if access_match:
+                        body = self._body_json(limit=16384)
+                        if body is None:
+                            return
+                        return self._json(authored_pages.sharing(db, actor, access_match[1], body=body))
                     if path == "/api/pages":
                         body = self._body_json(limit=750000)
                         if body is None:
@@ -2083,7 +2098,7 @@ def make_handler(sessions: Sessions):
                             raise authored_pages.PageError("expected stage")
                         return self._json(authored_pages.stage(db, actor, match[1], body["stage"]))
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
-            except authored_pages.PageError as error:
+            except (authored_pages.PageError, authored_pages.account_content.AccessError) as error:
                 return self._json({"error": str(error)}, error.status)
             except (ValueError, TypeError, binascii.Error):
                 return self._json({"error": "invalid page request"}, HTTPStatus.BAD_REQUEST)
