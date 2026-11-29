@@ -1,7 +1,7 @@
 """Bring every marked compiled region to a current, durable product.
 
     python tools/compile_regions.py              # every region
-    python tools/compile_regions.py octet-lz     # only the named regions
+    python tools/compile_regions.py --jobs 1 octet-lz-encode  # one project worker
     python tools/compile_regions.py --list       # versions and states, no build
     python tools/compile_regions.py --retry-refused
 
@@ -23,15 +23,23 @@ def main(argv=None) -> int:
     parser.add_argument("names", nargs="*")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--retry-refused", action="store_true")
+    parser.add_argument("--jobs", type=int, help="maximum concurrent project compiler workers")
     arguments = parser.parse_args(argv)
+    if arguments.jobs is not None and arguments.jobs < 1:
+        parser.error("--jobs must be positive")
 
     from src.compiler.compiled_region_products import (
         PRODUCTS, build_compiled_regions, region_version,
     )
     from src.compiler.whole_program_compiler_bootstrap import collected_boundaries
 
+    boundaries = collected_boundaries()
+    unknown = set(arguments.names) - {boundary.name for boundary in boundaries}
+    if unknown:
+        parser.error("unknown region(s): " + ", ".join(sorted(unknown)) + "; see --list")
+
     if arguments.list:
-        for boundary in collected_boundaries():
+        for boundary in boundaries:
             if arguments.names and boundary.name not in arguments.names:
                 continue
             version = region_version(boundary)
@@ -42,7 +50,7 @@ def main(argv=None) -> int:
 
     statuses = build_compiled_regions(arguments.names or None,
                                       retry_refused=arguments.retry_refused,
-                                      progress=print)
+                                      jobs=arguments.jobs, progress=print)
     for status in statuses:
         print(f"{status.name:32} {status.status:20} {status.version[:12]} {status.detail}")
     return 1 if any(status.status == "refused" for status in statuses) else 0
