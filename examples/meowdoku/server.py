@@ -1984,6 +1984,10 @@ def make_handler(sessions: Sessions):
             db = None
             try:
                 db = authored_pages.connect(sessions.accounts_db)
+                origin = None
+                if method == "GET":
+                    origin = authored_pages.product_origin(os.environ.get("SPEAKTOME_PRODUCT_ORIGIN"), self.headers.get("Host"),
+                                                           site_origin=os.environ.get("SPEAKTOME_PUBLIC_ORIGIN"))
                 if method == "GET" and path == "/api/pages":
                     query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
                     if set(query) - {"author", "mine"} or any(len(v) != 1 for v in query.values()):
@@ -1994,7 +1998,11 @@ def make_handler(sessions: Sessions):
                     mine = query.get("mine", ["0"])[0] == "1"
                     if query.get("mine", ["0"])[0] not in ("0", "1"):
                         raise authored_pages.PageError("invalid feed query")
-                    return self._json({"pages": authored_pages.listing(db, site=site, actor=actor, author=author, mine=mine)})
+                    pages = authored_pages.listing(db, site=site, actor=actor, author=author, mine=mine)
+                    for page in pages:
+                        if origin and page["stage"] == "release":
+                            page["product_view"] = "/p/" + page["id"] + "/?view=product"
+                    return self._json({"pages": pages})
                 match = re.fullmatch(r"/api/pages/([0-9a-f]{32})/contract", path)
                 if method == "GET" and match:
                     return self._json(authored_pages.descriptor(db, match[1], site=site, actor=actor))
@@ -2003,10 +2011,31 @@ def make_handler(sessions: Sessions):
                         match = re.fullmatch(r"/p/([0-9a-f]{32})(?:/(.*))?", path)
                         if match is None:
                             raise authored_pages.PageError("page not found", 404)
+                        if not match[2] and self.path.partition("?")[2] == "view=product":
+                            data = authored_pages.release_product_shell(db, match[1], origin)
+                            self.send_response(HTTPStatus.OK)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            # Keep the site-nav response filter from rewriting this script-free document.
+                            self.send_header("Content-Disposition", "inline")
+                            self.send_header("Content-Length", str(len(data)))
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; frame-src {origin}; base-uri 'none'; form-action 'none'")
+                            self.send_header("Referrer-Policy", "no-referrer")
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
                         data, content_type = authored_pages.read(db, match[1], site=site, actor=actor,
                                                                   path=match[2] or "index.html")
                     else:
                         data, content_type = authored_pages.read_bundle_url(db, path, site=site, actor=actor)
+                    if site == "release" and origin:
+                        self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
+                        self.send_header("Location", origin + self.path)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Referrer-Policy", "no-referrer")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(data)))

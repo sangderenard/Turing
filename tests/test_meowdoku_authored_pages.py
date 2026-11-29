@@ -50,6 +50,43 @@ def test_dev_page_is_author_only_and_release_is_public(db):
     assert hidden.value.status == 404
 
 
+def test_public_product_shell_reads_only_the_released_record(db):
+    draft = pages.upload(db, 1, title='Garden <&> "light"', description="",
+                         content=b"<p>PRODUCT_BYTES</p>", content_type="text/html")
+    origin = pages.product_origin("https://Products.example/", "home.example:8766")
+    assert origin == "https://products.example"
+    with pytest.raises(pages.PageError) as hidden:
+        pages.release_product_shell(db, draft["id"], origin)
+    assert hidden.value.status == 404
+    release = pages.bake(db, 1, draft["id"])
+    shell = pages.release_product_shell(db, release["id"], origin).decode()
+    assert 'src="https://products.example/p/' + release["id"] + '/"' in shell
+    assert "Garden &lt;&amp;&gt; &quot;light&quot;" in shell
+    assert 'sandbox="allow-scripts allow-pointer-lock"' in shell
+    assert draft["id"] not in shell and "PRODUCT_BYTES" not in shell and "<script" not in shell
+    assert pages.read(db, release["id"], site="release")[0] == b"<p>PRODUCT_BYTES</p>"
+    with pytest.raises(pages.PageError) as unavailable:
+        pages.release_product_shell(db, release["id"], None)
+    assert unavailable.value.status == 503
+
+
+@pytest.mark.parametrize("origin", ["https://home.example.",
+                                    "http://other.example", "https://other.example/some-path",
+                                    "https://name@other.example", "https://other.example:99999"])
+def test_product_origin_requires_a_distinct_https_host(origin):
+    with pytest.raises(pages.PageError) as refused:
+        pages.product_origin(origin, "home.example:443")
+    assert refused.value.status == 503
+
+
+def test_product_origin_cannot_be_the_configured_site_or_nest_itself():
+    with pytest.raises(pages.PageError) as refused:
+        pages.product_origin("https://HOME.EXAMPLE:8443", "alternate.example", site_origin="https://home.example")
+    assert refused.value.status == 503
+    assert pages.product_origin("https://products.example", "products.example:443") is None
+    assert pages.product_origin(None, "home.example:443") is None
+
+
 def test_upload_requires_separate_bounded_utf8_public_copy(db):
     for data in (b"", b"\xff", b"x" * (pages.MAX_UPLOAD + 1)):
         with pytest.raises(pages.PageError):
