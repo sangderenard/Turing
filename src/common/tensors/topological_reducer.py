@@ -27660,20 +27660,36 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
             callee_reference = attributes.get(
                 "callee_ref", attributes.get("method_ref")
             )
+            try:
+                callee_entry = (None if callee_reference is None else
+                                function_table.entry(int(callee_reference)))
+            except KeyError:
+                callee_entry = None
             return_declaration_cell = None
-            intrinsic_return_sources = ()
+            return_sources = ()
+            annotation_source = "authored method return annotation"
             returned_class = (
                 None if callee_reference is None
                 else returned_class_by_reference.get(int(callee_reference))
             )
             if returned_class is None:
                 from ...compiler.intrinsic_result_layouts import intrinsic_return_class
-                returned_class, intrinsic_return_sources = intrinsic_return_class(
+                returned_class, return_sources = intrinsic_return_class(
                     target_graph, int(_node_id),
                 )
-                if intrinsic_return_sources:
-                    return_declaration_cell = next(cell for cell in intrinsic_return_sources
+                if return_sources:
+                    return_declaration_cell = next(cell for cell in return_sources
                                                    if cell.page == _FUNCTION_RETURN_ANNOTATION)
+            if returned_class is None and callee_entry is not None and callee_entry.graph is not None:
+                from ...compiler.intrinsic_result_layouts import declared_return_class
+                identity = callee_entry.graph.G.graph.get("authored_function_identity")
+                if identity:
+                    returned_class, return_sources = declared_return_class(
+                        current_identity_book(), tuple(identity),
+                    )
+                    if return_sources:
+                        return_declaration_cell = return_sources[0]
+                        annotation_source = "authored function return annotation"
             declared_element = (
                 None if callee_reference is None
                 else returned_element_by_reference.get(int(callee_reference))
@@ -27754,13 +27770,6 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         str(returned_class).rsplit(".", 1)[-1]
                     ) or ()
                 )
-                callee_entry = (
-                    None if callee_reference is None else next((
-                        entry for entry in function_table
-                        if int(entry.reference.address)
-                        == int(callee_reference)
-                    ), None)
-                )
                 if (
                     not carries_width
                     and callee_entry is not None
@@ -27793,6 +27802,7 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                                 _FUNCTION_ADDRESS,
                                 (function_address_identity(canonical_entry),),
                             ),
+                            *return_sources,
                         )
                         if cell is not None
                     ))
@@ -27830,13 +27840,13 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         cell for cell in (
                             node_identity_cell(target_graph, int(_node_id)),
                             return_declaration_cell,
-                            *intrinsic_return_sources,
+                            *return_sources,
                         ) if cell is not None
                     ))
                     _concord_source_value_class(
                         caller_scope, int(_node_id), str(returned_class),
                         precision_limbs=1,
-                        source="authored method return annotation",
+                        source=annotation_source,
                         provenance=_Derived(result_sources),
                     )
         for _node_id, call_data in calls:
