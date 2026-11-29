@@ -50,6 +50,22 @@ def test_dev_page_is_author_only_and_release_is_public(db):
     assert hidden.value.status == 404
 
 
+def test_private_development_view_embeds_only_the_selected_public_version(db):
+    origin = "https://products.example"
+    draft = pages.upload(db, 1, title="Garden", description="private notes", content=b"PRODUCT", content_type="text/html")
+    source = draft["id"]
+    assert b"<iframe" not in pages.development_view(db, source, 1, (), origin=origin)
+    release = pages.bake(db, 1, source)["id"]
+    doc = pages.development_view(db, source, 1, (), origin=origin)
+    assert (origin + "/p/" + release + "/").encode() in doc
+    assert source.encode() not in doc and b"PRODUCT" not in doc
+    assert doc.index(b"<iframe") < doc.index(b"<summary>Development")
+    assert b"<iframe" not in pages.development_view(db, source, 1, ())
+    with pytest.raises(pages.PageError):
+        pages.development_view(db, source, 2, ("dev_ui",), origin=origin)
+    assert b"private notes" not in pages.release_product_shell(db, release, origin)
+
+
 def test_public_product_shell_reads_only_the_released_record(db):
     draft = pages.upload(db, 1, title='Garden <&> "light"', description="",
                          content=b"<p>PRODUCT_BYTES</p>", content_type="text/html")
