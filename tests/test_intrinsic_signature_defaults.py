@@ -67,6 +67,30 @@ def test_wrapped_zeros_signature_reaches_authored_default():
         end_identity_book(token)
 
 
+def test_class_bound_tensor_factory_retains_public_signature_and_return():
+    from src.compiler.concordance_declarations import FUNCTION_RETURN_ANNOTATION
+
+    book, token = begin_identity_book()
+    try:
+        signature = ingest_callable_signature_by_reference(AbstractTensor.tensor)
+        assert signature is not None
+        symbol, = signature.row
+        assert symbol.row[2] == "src.common.tensors.abstraction.AbstractTensor"
+        definition, chain, formals = book.page(SOURCE_CALLABLE_SIGNATURE).cell(
+            signature.row, signature.column,
+        )
+        assert chain[0][:2] == definition.row[:2]
+        assert [name for name, *_ in formals] == [
+            "data", "dtype", "device", "track_time", "faculty", "requires_grad", "tape",
+        ]
+        assert formals[0][:3] == ("data", "POSITIONAL_OR_KEYWORD", 0)
+        assert book.latest_ref(FUNCTION_RETURN_ANNOTATION, definition.row[:2]) is not None
+        module = SimpleNamespace(metadata={"identity_book": book})
+        assert CorrelationTable._source_callable_signature_findings(module) == []
+    finally:
+        end_identity_book(token)
+
+
 def test_plain_signature_has_no_default_for_required_formal():
     book, token = begin_identity_book()
     try:

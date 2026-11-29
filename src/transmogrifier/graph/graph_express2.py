@@ -1780,7 +1780,9 @@ def ingest_callable_signature_by_reference(target):
     code digest so one equal module/qualname never substitutes for another.
     """
 
-    if not inspect.isfunction(target):
+    bound_class_method = inspect.ismethod(target) and isinstance(target.__self__, type)
+    function = target.__func__ if bound_class_method else target
+    if not inspect.isfunction(function):
         return None
     from ...common.tensors.topological_reducer import (
         _static_symbol_definition_cell,
@@ -1796,7 +1798,7 @@ def ingest_callable_signature_by_reference(target):
 
     chain = []
     seen = set()
-    current = target
+    current = function
     while True:
         if not inspect.isfunction(current) or id(current) in seen:
             return None
@@ -1850,6 +1852,12 @@ def ingest_callable_signature_by_reference(target):
     )
     if definition.args.kwarg is not None:
         arguments.append((definition.args.kwarg, "VAR_KEYWORD"))
+    if bound_class_method and arguments and arguments[0][1] in {
+        "POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD",
+    }:
+        # The static symbol records the class receiver. Its bound signature
+        # starts with the first caller-supplied argument.
+        arguments = arguments[1:]
     try:
         public_parameters = tuple(inspect.signature(target).parameters.values())
     except (TypeError, ValueError):
