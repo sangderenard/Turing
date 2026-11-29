@@ -227,13 +227,13 @@ def clear_source_cuts():
 def deployment_source_trees(paths):
     """Describe only receipt-backed products over their exact authored revision."""
     from .project_compilation_product import open_project_compilation_product
-    from .compiler_bootstrap_runtime import _ACTIVATION_ADAPTERS, _file_sha256
+    from .compiler_bootstrap_runtime import _ACTIVATION_ADAPTERS, _file_sha256, _project_source_matches
     import json
     trees = {}
     for path in paths:
         product = open_project_compilation_product(path)
         source = Path(str(product.manifest.get("source") or ""))
-        if not source.is_file() or _file_sha256(source) != product.manifest.get("source_sha256"):
+        if not _project_source_matches(source, product.manifest.get("source_sha256")):
             raise ValueError(f"source tree product has a stale authored revision: {product.root}")
         for name, link in product.links.items():
             module = link.get("source_module")
