@@ -80,81 +80,55 @@ class CompilerBoundary:
         }
 
 
-# These are the boundaries that exist in the compiler, not a second registry.
-# Semantics match native_compiler_accelerators exactly. The metadata copier is
-# retained as negative evidence: it is versioned, but it is not an admitted
-# component because its frequently crossed object boundary lost decisively.
-BOUNDARIES = (
-    CompilerBoundary(
-        "provenance-core", "blocking-first-unit",
-        "src/compiler/identity_concordance.py", "<whole-module>",
-        "compiler.provenance.whole_module",
-        "book operators, scopes, queries, provenance traversal and audit inputs",
-        "native books, complete query results, findings and formatted logs",
-        disposition="must-install-before-other-compiles",
-    ),
-    CompilerBoundary(
-        "graph-topology", "native-foundation",
-        "src/compiler/graph_refinement_kernels.py", "topological_order",
-        TOPOLOGICAL_ORDER,
-        "one admitted integer graph", "one lexical order",
-    ),
-    CompilerBoundary(
-        "graph-dependency-levels", "native-foundation",
-        "src/compiler/graph_refinement_kernels.py", "dependency_levels",
-        DEPENDENCY_LEVELS,
-        "one admitted graph and order", "one dependency-level table",
-    ),
-    CompilerBoundary(
-        "graph-dead-metadata", "native-foundation",
-        "src/compiler/graph_refinement_kernels.py", "dead_metadata_order",
-        DEAD_METADATA_ORDER,
-        "one admitted metadata graph", "one ordered removal proposal",
-    ),
-    CompilerBoundary(
-        "descriptor-broadcast", "native-foundation",
-        "src/compiler/graph_refinement_kernels.py", "broadcast_shapes",
-        BROADCAST_SHAPES,
-        "one descriptor batch", "one shape proposal table",
-    ),
-    CompilerBoundary(
-        "whole-module-storage-effects", "native-foundation",
-        "src/compiler/graph_refinement_kernels.py", "read_only_storage_effects",
-        READ_ONLY_MODULE,
-        "one complete SSA module fact table",
-        "read-only and pointer-storage fixed points",
-    ),
-    CompilerBoundary(
-        "metadata-copy", "rejected-boundary",
-        "src/compiler/process_graph_fusion.py", "isolate_metadata",
-        METADATA_COPY,
-        "frequent Python object batches", "copied Python object batches",
-        disposition="rejected-hot-boundary",
-    ),
-    CompilerBoundary(
-        "process-graph-lowering", "outer-partition",
-        "src/common/tensors/accelerator_backends/aot_compile.py",
-        "_lower_process_graph_to_compilation",
-        "compiler.process_graph.lowering",
-        "one complete built ProcessGraph plus its compile policy",
-        "one AOTCompilation containing planned graph, control and region products",
-        disposition="bootstrap-target",
-    ),
-    CompilerBoundary(
-        "python-ast-ingestion", "frontend-partition",
-        "src/transmogrifier/graph/graph_express2.py", "ProcessGraph.build_from_ast",
-        "compiler.frontend.python_ast_ingestion",
-        "one complete Python AST and extraction policy", "one built ProcessGraph",
-        disposition="candidate-after-process-graph-lowering",
-    ),
-    CompilerBoundary(
-        "sympy-ingestion", "frontend-partition",
-        "src/compiler/symbolic_process_graph.py", "ingest_sympy_expressions",
-        "compiler.frontend.sympy_ingestion",
-        "one complete named SymPy expression set", "one canonical ProcessGraph",
-        disposition="candidate-after-process-graph-lowering",
-    ),
-)
+# The boundaries are DECLARED ON THE CODE THEY NAME, by the compiled-region
+# marker (``src.compiled_regions``): ``@compiled_region(...)`` on a function,
+# ``compiled_module(__name__, ...)`` for a whole-module compartment.  This
+# list is the collected view of those markers, not a second registry.  The
+# native foundations' semantics must be ``native_compiler_accelerators``
+# semantics (checked below).  The metadata copier stays declared as negative
+# evidence: versioned, but not an admitted component, because its frequently
+# crossed object boundary lost decisively.
+_KIND_ORDER = ("blocking-first-unit", "native-foundation", "rejected-boundary",
+               "outer-partition", "frontend-partition", "compiled-region")
+_FOUNDATION_SEMANTICS = frozenset({
+    TOPOLOGICAL_ORDER, DEPENDENCY_LEVELS, DEAD_METADATA_ORDER,
+    BROADCAST_SHAPES, READ_ONLY_MODULE, METADATA_COPY,
+})
+_COLLECTED: tuple[CompilerBoundary, ...] | None = None
+
+
+def collected_boundaries() -> tuple[CompilerBoundary, ...]:
+    """Every compiled region in the source tree, as its boundary record."""
+
+    global _COLLECTED
+    if _COLLECTED is None:
+        from src.compiled_regions import collect_compiled_regions
+
+        repository = Path(__file__).resolve().parents[2]
+        regions = collect_compiled_regions(repository)
+        unknown = [region.kind for region in regions if region.kind not in _KIND_ORDER]
+        if unknown:
+            raise ValueError(f"compiled regions of undeclared kinds: {sorted(set(unknown))}")
+        for region in regions:
+            if (region.kind in {"native-foundation", "rejected-boundary"}
+                    and region.semantic not in _FOUNDATION_SEMANTICS):
+                raise ValueError(
+                    f"compiled region {region.name!r} names semantic "
+                    f"{region.semantic!r}, which no compiler accelerator implements")
+        ordered = sorted(enumerate(regions),
+                         key=lambda item: (_KIND_ORDER.index(item[1].kind), item[0]))
+        _COLLECTED = tuple(
+            CompilerBoundary(region.name, region.kind, region.source, region.qualname,
+                             region.semantic, region.consumes, region.produces,
+                             disposition=region.disposition)
+            for _index, region in ordered)
+    return _COLLECTED
+
+
+def __getattr__(name: str):
+    if name == "BOUNDARIES":
+        return collected_boundaries()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -171,7 +145,8 @@ def compiler_boundary_receipts(expansion_policy=None) -> tuple[dict[str, Any], .
 
     repository = Path(__file__).resolve().parents[2]
     toolchain = compiler_toolchain_fingerprint()
-    return tuple(boundary.receipt(repository, toolchain, expansion_policy) for boundary in BOUNDARIES)
+    return tuple(boundary.receipt(repository, toolchain, expansion_policy)
+                 for boundary in collected_boundaries())
 
 
 def plan_whole_program_compiler(

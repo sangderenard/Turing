@@ -162,6 +162,7 @@ import contextlib
 import hashlib
 import inspect
 import io
+from src.compiled_regions import compiled_region
 import os
 import traceback
 import types
@@ -1387,6 +1388,12 @@ def compile_ast_aot(
     )
 
 
+@compiled_region(
+    "process-graph-lowering", "compiler.process_graph.lowering", kind="outer-partition",
+    consumes="one complete built ProcessGraph plus its compile policy",
+    produces="one AOTCompilation containing planned graph, control and region products",
+    disposition="bootstrap-target",
+)
 def _lower_process_graph_to_compilation(
     graph: Any,
     entrypoint_node_id: int | None,
