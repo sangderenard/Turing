@@ -1,5 +1,7 @@
 import ast
 
+import pytest
+
 from src.compiler.glsl_ast_ingestion import lower_glsl_source_to_ast
 
 
@@ -1137,14 +1139,7 @@ void main() {
 }'''
 
 
-def test_proven_uint_fold_beside_dynamic_actual_keeps_declared_width():
-    # Issue 250c1b07 part 2: with one dynamic actual beside ``bump(7u)``,
-    # the planner's structural fold proved ``x + 1u`` == 8 (PROVEN_LITERAL)
-    # and the shell made it a Const uint32, but its receipt cited only the
-    # copy's canonical identity, which has no VALUE_TYPE_ABI row; the final
-    # audit refused it ("materialization dtype='uint32', exact integer
-    # domain='int64'").  The receipt now cites the proven literal and the
-    # operands' ABI cells, and the audit accepts the width they agree on.
+def _run_uint_fold_beside_dynamic_actual(depth_zero):
     import tempfile
     from pathlib import Path
     import numpy as np
@@ -1156,6 +1151,9 @@ def test_proven_uint_fold_beside_dynamic_actual_keeps_declared_width():
     from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
     from src.compiler.ssa_llvm_backend import (
         compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    from src.compiler.work_contract import (
+        active_contract, scoped_work_contract, with_expansion_policy,
     )
     result = lower_glsl_source_to_ast(_UINT_FOLD_BESIDE_DYNAMIC_ACTUAL)
     assert result.complete, result.shortfall_report()
@@ -1169,11 +1167,17 @@ def test_proven_uint_fold_beside_dynamic_actual_keeps_declared_width():
         {**span, 'parameter': 'iwords', 'dtype': 'int32'},
     ]}).with_execution_file(
         root / 'extraction_contracts/vehicle_full_native_execution.yaml')
-    module, _outputs, exports = lower_ast_source_to_ssa(
-        ast.unparse(result.module), 'main', extraction_contract=contract,
-        python_bindings={'AbstractTensor': AbstractTensor},
-        tensor_ssa_reference=c_backend_repository_ssa_reference(),
-        runtime_closure_only=True, progress_bars=False)
+    policy = active_contract()
+    if depth_zero:
+        policy = with_expansion_policy(policy, {
+            'inline_depth': 0, 'custom_version_depth': 0, 'unroll_depth': 0,
+        })
+    with scoped_work_contract(policy):
+        module, _outputs, exports = lower_ast_source_to_ssa(
+            ast.unparse(result.module), 'main', extraction_contract=contract,
+            python_bindings={'AbstractTensor': AbstractTensor},
+            tensor_ssa_reference=c_backend_repository_ssa_reference(),
+            runtime_closure_only=True, progress_bars=False)
     entry = exports[0]
     names = dict(module.functions[entry].metadata['parameter_names'])
     emitted = emit_ssa_function_to_llvm(module, entry)
@@ -1183,8 +1187,55 @@ def test_proven_uint_fold_beside_dynamic_actual_keeps_declared_width():
     iwords = np.array([-1, 0], dtype=np.int32)
     prepare_artifact_execution(
         artifact, {names['uwords']: uwords, names['iwords']: iwords}).run()
-    assert uwords.tolist() == [0, 8]
-    assert iwords.tolist() == [-1, 3]
+    return uwords.tolist(), iwords.tolist()
+
+
+@pytest.mark.parametrize('depth_zero', [True, False],
+                         ids=['depth0', 'default_depth'])
+def test_proven_uint_fold_beside_dynamic_actual_keeps_declared_width(
+        depth_zero):
+    # Issue 250c1b07 part 2: with one dynamic actual beside ``bump(7u)``,
+    # the planner's structural fold proved ``x + 1u`` == 8 (PROVEN_LITERAL)
+    # and the shell made it a Const uint32, but its receipt cited only the
+    # copy's canonical identity, which has no VALUE_TYPE_ABI row; the final
+    # audit refused it ("materialization dtype='uint32', exact integer
+    # domain='int64'").  The receipt now cites the proven literal and the
+    # operands' ABI cells, and the audit accepts the width they agree on.
+    # Both depths must run (reviews be7e5c3e comments 1001/1002).
+    assert _run_uint_fold_beside_dynamic_actual(depth_zero) == (
+        [0, 8], [-1, 3])
+
+
+@pytest.mark.parametrize('consumer', [
+    'src.compiler.fortran_c_shell', 'src.compiler.identity_concordance',
+])
+def test_proven_uint_fold_needs_copy_binding_at_each_consumer(
+        monkeypatch, consumer):
+    # Reviews be7e5c3e comments 1001/1002 (issue 250c1b07): the shell
+    # receipt and the final audit each bind the shared proven_literal row
+    # to the receiving copy with ``proven_literal_copy_scope``.  Both import
+    # it from ``concorded_literals`` at the call, so the helper is gated by
+    # its caller: when one consumer gets no proving copy, the default-depth
+    # specialization of ``bump`` must lose its width evidence and be
+    # refused, so each call site is shown to carry the case.
+    import sys
+    import src.compiler.concorded_literals as literals
+    from src.compiler.identity_concordance import ConcordanceRefusal
+    original = literals.proven_literal_copy_scope
+    callers = []
+
+    def gated(*args, **kwargs):
+        caller = sys._getframe(1).f_globals.get('__name__', '')
+        callers.append(caller)
+        if caller == consumer:
+            return None
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(literals, 'proven_literal_copy_scope', gated)
+    with pytest.raises(ConcordanceRefusal, match=(
+            r"materialization dtype='uint32', exact integer domain='int64'")):
+        _run_uint_fold_beside_dynamic_actual(False)
+    assert consumer in callers
 
 
 _FIXED_WIDTH_FOLDS_WRAP = '''#version 430
