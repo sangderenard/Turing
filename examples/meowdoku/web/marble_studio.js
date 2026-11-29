@@ -2,7 +2,8 @@ import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
-import "./loading_panel.js";
+const publishedStudio = document.documentElement.dataset.meowdokuStatic === "studio";
+if (!publishedStudio) await import("./loading_panel.js");
 import {ensureObjAsset, importedMechanics} from "./marble_imported_object.js";
 // A close-up on the same exported Pluck Phong shader and MaterialDatabase
 // tables used by the game. All edits are local to this preview.
@@ -54,6 +55,19 @@ import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
 import {PhotographicCameraBinding,mountPhotographicCameraBinding,linkedPhotoOrbit,studioDisplayedSubjectCenter} from "./marble_camera_binding.js";
 
 const $ = (id) => document.getElementById(id);
+if (publishedStudio) {
+  const keep = new Set([document.querySelector("aside h1")]);
+  for (const id of ["base-shape", "coverage", "radius-mm", "shell"]) {
+    const section = $(id).closest("aside > *");
+    keep.add(section); keep.add(section.previousElementSibling);
+  }
+  for (const section of document.querySelector("aside").children) {
+    if (!keep.has(section)) section.style.display = "none";
+  }
+  $("base-shape").querySelector('option[value="obj"]').remove();
+  $("base-shape").value = "marble";
+  document.querySelector("header a").hidden = true;
+}
 const canvas = $("view"), message = $("message");
 let studioLighting = null;
 let fabricMotion=null,fabricPositions=[];
@@ -1989,7 +2003,7 @@ async function boot() {
     });
     $('fabric-motion-stop').addEventListener('click',async()=>{await stopFabricMotion();
       dispose(backdropMesh);backdropMesh=backdropRoll();fabricStatus('Fabric motion stopped.');});
-    triggerGrid=mountMarbleTriggerGrid({doc:document,getReceivers:()=>[
+    if (!publishedStudio) triggerGrid=mountMarbleTriggerGrid({doc:document,getReceivers:()=>[
       ...STUDIO_LIGHTS.map((_,i)=>`studio:${i}`),
       ...shopLightState().fixtures.map(fixture=>`shop:${fixture.id}`),
       ...STUDIO_LIGHTS.flatMap((_,i)=>['r','g','b'].map(channel=>`filter:studio:${i}:${channel}`))]});
@@ -2025,14 +2039,15 @@ async function boot() {
       pbr:{stride:tables.pbr.table.floats_per_record,data:tables.pbr.data}}),
       onChange(change){if(change?.modeChanged)rebuild();else{if(change?.sceneChanged)markSceneMaterialEdited();photo.stale();objectEdited();}}});
     refreshSceneMaterialTargets();
-    objectLibraryControls();
+    if (!publishedStudio) objectLibraryControls();
     objectKey=objectSnapshotKey(captureObjectSnapshot());
-    liveRay=createLiveRayView({doc:document,canvas,fieldView,getGeometry:()=>savedObjectSnapshot?.geometry??lastGeometry,
+    if (!publishedStudio) liveRay=createLiveRayView({doc:document,canvas,fieldView,getGeometry:()=>savedObjectSnapshot?.geometry??lastGeometry,
       getOpticalMode:()=>opticalControls?.mode??'legacy',
       ensureSaved:async()=>{if(objectAutosave.enabled)await saveObject();else if(objectAutosave.dirty)throw new Error("Save your object changes or enable autosave first.");},
       getScene:()=>currentCameraOptions(false,{usePhotoCamera:false}),getPose:()=>validatePhotoFocus(studioPhotoCamera(true,{usePhotoCamera:false}).camera),
       getFilmResponse:()=>photo.filmResponse()});
     frame();
+    if (publishedStudio) return;
     initCalibration(document, { saveObject, getGeometry: () => lastGeometry,
       getCameraOptions: () => ({...currentCameraOptions(), filmResponse:photo.filmResponse()}),
       getCalibrationCameraOptions:()=>{

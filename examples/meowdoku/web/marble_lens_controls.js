@@ -137,6 +137,7 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
   $("photo-frame-focus")?.addEventListener("click", () => $("frame-marble")?.click());
   sync();
   const ready = (async () => {
+    if (doc.documentElement?.dataset?.meowdokuStatic === "studio") return;
     try {
       const response = await fetcher("/api/marble_photo/lenses");
       const catalog = await response.json();

@@ -113,6 +113,14 @@ const OTHER = "#7b7f87";
 const PORTAL_CAP = 400, LINK_CAP = 200;
 
 function startPage() {
+  const snapshot = document.documentElement.hasAttribute("data-published-map");
+  if (!snapshot) {
+    for (const [file, attribute] of [["site-nav.js", "data-site-nav"], ["messenger-widget.js", "data-messenger"]]) {
+      const script = document.createElement("script");
+      script.type = "module"; script.src = "/" + file; script.setAttribute(attribute, "allow");
+      document.body.append(script);
+    }
+  }
   const $ = (id) => document.getElementById(id);
   const el = (tag, text, cls) => { const n = document.createElement(tag); if (text !== undefined && text !== null) n.textContent = String(text); if (cls) n.className = cls; return n; };
   const canvas = $("map"), ctx = canvas.getContext("2d");
@@ -218,7 +226,8 @@ function startPage() {
     const request = ++mapRequest;
     const [dir, commit] = value.split("|");
     setStatus("Loading map...");
-    const { status, body } = await getJson("/api/worldmap/map?repo=" + encodeURIComponent(dir) + "&commit=" + encodeURIComponent(commit));
+    const url = snapshot ? new URL("./map.json", import.meta.url) : "/api/worldmap/map?repo=" + encodeURIComponent(dir) + "&commit=" + encodeURIComponent(commit);
+    const { status, body } = await getJson(url);
     if (request !== mapRequest) return;
     if (status !== 200 || !body || !body.regions) return setStatus(status === 404 ? "That map is missing." : "Could not load the map (" + status + ").", true);
     S.map = body; S.idx = buildIndex(body); S.adj = buildAdjacency(body);
@@ -238,7 +247,9 @@ function startPage() {
     $("stats").textContent = body.regions.length + " regions, " + body.rooms.length + " rooms, " + (body.portals || []).length + " portals, " +
       (body.unresolved_count || 0) + " unresolved, commit " + String(body.commit || "").slice(0, 8) + ", generated " + when;
     setStatus("");
-    resize(); renderPanel(); renderAgentMapEntities(); draw(); loadPresence();
+    resize(); renderPanel(); renderAgentMapEntities(); draw();
+    if (snapshot) $("agent-section").hidden = true;
+    else loadPresence();
   }
 
   function relayout() {
@@ -439,7 +450,7 @@ function startPage() {
     if (S.sel < 0) {
       const r = S.region >= 0 ? S.region : S.view;
       const region = S.map.regions[r];
-      box.append(el("h2", region.path || S.map.repo), el("p", `${region.total_files} files in this region and its subregions. Select a file to inspect its links. Tickets are proposals based on commit ${String(S.map.commit).slice(0, 8)}.`, "mut"));
+      box.append(el("h2", region.path || S.map.repo), el("p", `${region.total_files} files in this region and its subregions. Select a file to inspect its links.${snapshot ? "" : " Tickets are proposals based on commit " + String(S.map.commit).slice(0, 8) + "."}`, "mut"));
       const children = S.idx.kids[r];
       if (children.length) {
         box.append(el("h3", `Child regions (${children.length})`));
@@ -460,7 +471,9 @@ function startPage() {
         for (const m of files.slice(shown, shown + 30)) {
           const item = el("div", null, "region-file"), name = el("button", roomPath(m), "link");
           name.type = "button"; name.addEventListener("click", () => jumpTo(m));
-          item.append(name, fileActions(m)); list.append(item);
+          item.append(name);
+          if (!snapshot) item.append(fileActions(m));
+          list.append(item);
         }
         shown = Math.min(shown + 30, files.length); more.hidden = shown >= files.length;
       };
@@ -471,7 +484,7 @@ function startPage() {
     }
     const m = S.sel, room = S.map.rooms[m], { out, inn } = portalLists(m);
     box.append(el("h2", roomPath(m)), el("p", [room.language || "other", room.lines + " lines", room.bytes + " bytes"].join(", "), "mut"));
-    box.append(el("p", "Review actions for this snapshot file:", "mut"), fileActions(m));
+    if (!snapshot) box.append(el("p", "Review actions for this snapshot file:", "mut"), fileActions(m));
     const section = (title, list, which) => {
       box.append(el("h3", title + " (" + list.length + ")"));
       if (list.length > PORTAL_CAP) box.append(el("p", "Showing the first " + PORTAL_CAP + " of " + list.length + "; the map draws the same " + PORTAL_CAP + ".", "mut"));
@@ -539,9 +552,14 @@ function startPage() {
   });
   window.addEventListener("resize", resize);
   resize();
-  loadIndex();
-  setInterval(() => { if (!document.hidden && S.map) loadPresence(); }, 20000);
-  setInterval(() => tickAgentCountdowns($("agent-locations")), 1000);
+  if (snapshot) {
+    for (const item of [document.querySelector("nav"), $("repo"), $("all-repos"), document.querySelector(".agent-map-shelf")]) item.hidden = true;
+    loadMap("").catch(error => setStatus("Could not read the published map: " + error.message, true));
+  } else {
+    loadIndex();
+    setInterval(() => { if (!document.hidden && S.map) loadPresence(); }, 20000);
+    setInterval(() => tickAgentCountdowns($("agent-locations")), 1000);
+  }
 }
 
 if (typeof document !== "undefined" && document.getElementById("map")) startPage();
