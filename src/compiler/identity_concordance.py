@@ -20959,6 +20959,14 @@ class PackedCellPage(IdentityPage):
             # the fork's snapshot is taken (its row materialised) first.
             book._preserve_fork_snapshots(self, row, (row, column), fact)
         stamp = None if book is None else book.__dict__.get("_stamp_override")
+        if book is not None:
+            # An exactly equal earlier fact is that object (``intern_fact``).
+            from .packed_pages import intern_fact
+
+            table = book.__dict__.get("_fact_intern")
+            if table is None:
+                table = book.__dict__["_fact_intern"] = {}
+            fact = intern_fact(table, fact)
         store.write(row, column, fact, self.clock[0] if stamp is None else stamp)
 
     # ------------------------------------------------------------- readers
@@ -21322,6 +21330,7 @@ class IdentityBook:
         state["_spill"] = None
         state.pop("_tile_store", None)  # the serialized copy owns no tile file
         state.pop("_row_readers", None)  # live callbacks, not facts (await_row)
+        state.pop("_fact_intern", None)  # a lookup of facts the pages hold
         return state
 
     def __setstate__(self, state: dict) -> None:
