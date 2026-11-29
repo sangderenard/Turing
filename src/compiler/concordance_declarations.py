@@ -1788,6 +1788,25 @@ SOURCE_OWNED_SEQUENCE_RETURN = declare_page(
 
 
 @dataclass(frozen=True)
+class LocalBytearrayReturn:
+    """A sole exported bytes(local) result over an append-only, newly owned bytearray."""
+    entry_cell: Ref
+    lifetime_cell: Ref
+    descriptor_cell: Ref
+    owner_cell: Ref
+    return_slot: Ref
+    materialization: Ref
+    source_uses: tuple[Ref, ...]
+    writer_cells: tuple[Ref, ...]
+
+
+LOCAL_BYTEARRAY_RETURN = declare_page(
+    "local_bytearray_return", (RowField("function", K.NAME), RowField("sequence_id", K.VALUE_ID)),
+    LocalBytearrayReturn,
+)
+
+
+@dataclass(frozen=True)
 class PublicOwnedSequenceReturn:
     """The owned source return's native descriptor and owner cell."""
 

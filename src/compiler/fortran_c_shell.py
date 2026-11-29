@@ -34465,6 +34465,9 @@ def _class_surface_ssa_program(
             )
             authored_parameters = tuple(graph_obj.graph.get("function_parameters") or ())
             lowered_control.metadata["authored_parameters"] = authored_parameters
+            variadic = graph_obj.graph.get("variadic_positional_parameter")
+            if variadic is not None:
+                lowered_control.metadata["variadic_positional_parameter"] = str(variadic)
             lowered_control.metadata["parameter_member_formals"] = tuple(
                 {
                     "value_id": int(value_id),
@@ -69918,6 +69921,8 @@ def _run_source_lowering(lowering, *args: Any, **kwargs: Any):
             if isinstance(result, tuple) and len(result) == 3:
                 from .source_owned_record_transfer import integrate_owned_record_public_returns
                 integrate_owned_record_public_returns(module, result[1], result[2])
+                from .source_local_bytearray_return import publish as publish_local_bytearray_returns
+                publish_local_bytearray_returns(module, result[1], result[2])
             try:
                 from .identity_concordance import CorrelationTable
                 _bars.substage("build final concordance correlation table")

@@ -5,6 +5,7 @@ from .concordance_declarations import (
     PARAMETER_ABI_DECLARATION, PARAMETER_ABI_UNDECLARED, ParameterAbiKind,
     SEQUENCE_STORAGE_LIFETIME, SequenceStorageLifetime, SequenceLifetimeKind,
     SOURCE_SEQUENCE_CONSTRUCTOR_SNAPSHOT, SSA_VALUE, STORAGE_ROOT_STAGE,
+    PROCESS_GRAPH_OPERANDS, INGESTION_VALUE,
     SEQUENCE_CONTRACT_CONCORDANCE, SEQUENCE_DESCRIPTOR,
 )
 from .identity_concordance import Derived, Mode, Unresolved
@@ -43,7 +44,36 @@ def _same_origin(book, a, b):
         return False
 
 
+def _builtin_call(book, source, identity):
+    """The ingested call binds the actual builtin, including across canonical scope copies."""
+    from .concorded_literals import origin_cell
+    if source is None or source.page != CANONICAL_VALUE:
+        return None
+    try:
+        origin = origin_cell(book, source)
+    except ValueError:
+        return None
+    if origin.page != INGESTION_VALUE:
+        return None
+    node = _fact(book, origin)
+    if (getattr(node, "type", None), getattr(node, "op", None), getattr(node, "label", None)) != (
+            "Call", "Call", "intrinsic: " + identity):
+        return None
+    operands = book.latest_ref(PROCESS_GRAPH_OPERANDS, source.row)
+    if operands is None:
+        return None
+    return origin, operands
+
+
 def _local_birth(book, source):
+    builtin = _builtin_call(book, source, "builtins.bytearray")
+    if builtin:
+        origin, operands = builtin
+        # bytearray() owns fresh empty storage. Positional/keyword construction
+        # requires its own initialization proof. A same-spelled user call does
+        # not have this intrinsic ingestion identity.
+        if tuple(role for _, role in _fact(book, operands)) == ("callee",):
+            return (origin, operands)
     if _ast_kind(book, source) == 'value:List':
         return (source,)
     for row in book.page(SOURCE_SEQUENCE_CONSTRUCTOR_SNAPSHOT).rows():
