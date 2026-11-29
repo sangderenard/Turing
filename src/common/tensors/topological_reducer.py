@@ -8108,7 +8108,7 @@ def _normalize_lexical_values(
     ingestion_definitions: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     loop_target_bindings_by_ast: dict[int, int] = {}
     comprehension_iterator_values: dict[int, int] = {}
-    static_reference_nodes: dict[tuple[int, str], int] = {}
+    static_reference_nodes: dict[tuple[int, int | None, str], int] = {}
     first_class_function_nodes: dict[int, int] = {}
     # StaticReference node -> the definition cell its row derives from; every
     # use row cites it (edges lane C).
@@ -10848,7 +10848,13 @@ def _normalize_lexical_values(
         ``static_symbol_definition`` row), and every use posts its own
         ``static_reference_use`` row from ``reference.occurrence``."""
 
-        key = (id(reference.value), reference.path)
+        target = reference.value
+        if inspect.ismethod(target) and isinstance(target.__self__, type):
+            # Each class attribute read creates a new bound method object.
+            # Its function and bound receiver identify the same callable.
+            key = (id(target.__func__), id(target.__self__), reference.path)
+        else:
+            key = (id(target), None, reference.path)
         existing = static_reference_nodes.get(key)
         if existing is not None and existing in graph.G:
             cached = graph.G.nodes[existing]
@@ -10860,7 +10866,6 @@ def _normalize_lexical_values(
         # Lexical normalization can remove an already-resolved reference
         # projection. Recreate its compiler symbol from the real reference;
         # the cache must never publish a removed or repurposed graph node.
-        target = reference.value
         target_name = str(getattr(target, "__name__", ""))
         class_descriptor = graph.G.graph.get("class_table", {}).get(
             target_name

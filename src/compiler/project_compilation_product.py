@@ -3447,7 +3447,9 @@ def authored_closure_contract(
     }
 
 
-def authored_control_contract(source: str, qualified_name: str) -> dict[str, int]:
+def authored_control_contract(
+    source: str, qualified_name: str, *, guarded_raise_sites: dict | None = None,
+) -> dict[str, int]:
     """Count control owned by one callable without borrowing child bodies."""
 
     definition = _authored_definitions(source).get(str(qualified_name))
@@ -3486,6 +3488,12 @@ def authored_control_contract(source: str, qualified_name: str) -> dict[str, int
                 and not node.orelse
             ):
                 counts["raise_guard_count"] += 1
+                if guarded_raise_sites is not None:
+                    from ..transmogrifier.graph.graph_express2 import _source_span_path, _span_fact
+
+                    guard_path = _source_span_path(definition.node, node)
+                    for index, statement in enumerate(node.body):
+                        guarded_raise_sites[(*guard_path, ("body", index))] = _span_fact(statement)
             self.generic_visit(node)
 
         def visit_For(self, node: ast.For) -> None:
@@ -3515,6 +3523,42 @@ def authored_control_contract(source: str, qualified_name: str) -> dict[str, int
 
     ControlVisitor().visit(definition.node)
     return counts
+
+
+def _native_validation_guard_count(module, function, guarded_raise_sites) -> int:
+    """Count authored guards whose exact Raise reaches the native exception exit."""
+    if not guarded_raise_sites or function is None:
+        return 0
+    from .concordance_declarations import SOURCE_EXCEPTION_OPERATION, SOURCE_SPAN
+
+    book = module.metadata.get("identity_book")
+    owner = function.metadata.get("authored_function_identity")
+    if book is None or not owner:
+        return 0
+    guards = set()
+    for block in function.blocks.values():
+        if len(block.instrs) < 2:
+            continue
+        raised, branch = block.instrs[-2:]
+        if raised.op != "ExceptionRaise" or branch.op != "Br":
+            continue
+        exit_block = function.blocks.get(branch.attributes.get("target"))
+        if exit_block is None or not exit_block.instrs:
+            continue
+        terminal = exit_block.instrs[-1]
+        if terminal.op != "Trap" or not terminal.attributes.get("fault_exit"):
+            continue
+        operation = raised.attributes.get("exception_operation_cell")
+        if operation is None or operation.page != SOURCE_EXCEPTION_OPERATION:
+            continue
+        for source, _stage in book.edges_into(operation):
+            if source.page != SOURCE_SPAN or source.row[:2] != tuple(owner):
+                continue
+            path = source.row[2]
+            fact = guarded_raise_sites.get(path)
+            if fact is not None and book.page(SOURCE_SPAN).cell(source.row, source.column) == fact:
+                guards.add(path[:-1])
+    return len(guards)
 
 
 def _authored_dependency_graph(source: str) -> dict[str, set[str]]:
@@ -6886,7 +6930,10 @@ def compile_project_call(
         _atomic_json(root / "plan-unit.json", receipt)
         return receipt
     return_contract = authored_return_contract(source, qualified_name)
-    control_contract = authored_control_contract(source, qualified_name)
+    guarded_raise_sites = {}
+    control_contract = authored_control_contract(
+        source, qualified_name, guarded_raise_sites=guarded_raise_sites,
+    )
     parameter_contract = authored_parameter_contract(source, qualified_name)
     closure_contract = authored_closure_contract(source, qualified_name)
     export_names = tuple(map(str, exports))
@@ -6983,6 +7030,12 @@ def compile_project_call(
     validation_count = sum(
         1 for instruction in root_instructions
         if instruction.attributes.get("callee") == "turing_validation_error"
+    )
+    # Exception ingestion can implement the whole guard via native records.
+    # Keep the legacy validation-call receipt and avoid crediting one guard
+    # twice when both representations survive in a unit.
+    validation_count = max(
+        validation_count, _native_validation_guard_count(module, root_function, guarded_raise_sites),
     )
     lowered_loop_ids = {
         int(instruction.attributes["source_loop_node_id"])

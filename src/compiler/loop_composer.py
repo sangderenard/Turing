@@ -1614,6 +1614,7 @@ def evaporate_unrolled_loops(
     ) + 1
     handled_loop_ids: set[int] = set()
     effect_live_call_clones: set[int] = set()
+    cloned_call_members: dict[int, list[int]] = {}
     #: True while the loop being evaporated has its activity graph unrolled.
     clone_activity_owned = [False]
     #: The deep-copy memo of the iteration being cloned (see ``add_clone``).
@@ -2291,14 +2292,38 @@ def evaporate_unrolled_loops(
                 return ()
             return tuple(int(member.value_id) for member in layout.members)
 
+        from .concordance_declarations import CALLSITE_RETURN_MEMBER, LOOP_COMPOSER
+        from .identity_concordance import Derived, Mode
+        from ..common.tensors.topological_reducer import node_identity_cell
+
+        book = _layout_book()
+        call_scope = graph.G.graph.get("lexical_read_scope")
+        member_page = book.page(CALLSITE_RETURN_MEMBER)
+        call_members = {}
         needed = set(required_outputs)
         pending = list(required_outputs)
         while pending:
             value_id = pending.pop()
             if value_id not in graph.G:
                 continue
+            # pair(x, modulus) in a finite comprehension owns its exact
+            # result projections. They are successors in the operand graph,
+            # so an ancestry-only copy left both iterations naming the
+            # authored projections. The call-member row owns the slot.
+            data = graph.G.nodes[value_id]
+            if call_scope is not None and data.get("type") == "Call":
+                leaves = (data.get("attributes") or {}).get("aggregate_leaf_value_ids") or ()
+                for index, leaf in enumerate(leaves):
+                    row = (call_scope, int(value_id), index, int(leaf))
+                    cell = book.latest_ref(CALLSITE_RETURN_MEMBER, row)
+                    if cell is None or int(leaf) not in graph.G:
+                        continue
+                    call_members.setdefault(value_id, []).append((index, int(leaf), cell))
+                    if int(leaf) not in needed:
+                        needed.add(int(leaf))
+                        pending.append(int(leaf))
             for parent in (
-                *(int(parent) for parent, _role in graph.G.nodes[value_id].get("parents") or ()),
+                *(int(parent) for parent, _role in data.get("parents") or ()),
                 *layout_operands(value_id),
             ):
                 parent = int(parent)
@@ -2444,6 +2469,18 @@ def evaporate_unrolled_loops(
                 mapping[source_id] = add_clone(source_id, parents)
                 if source_id in linked_call_occurrences:
                     effect_live_call_clones.add(mapping[source_id])
+            for call_id, members in call_members.items():
+                call_copy = mapping[call_id]
+                for index, leaf, source_cell in members:
+                    member_copy = mapping[leaf]
+                    book.post(
+                        CALLSITE_RETURN_MEMBER, (call_scope, call_copy, index, member_copy),
+                        member_page.latest(source_cell.row), stage=LOOP_COMPOSER,
+                        provenance=Derived((source_cell, node_identity_cell(graph, call_copy),
+                                            node_identity_cell(graph, member_copy))),
+                        mode=Mode.REVISE,
+                    )
+                    cloned_call_members.setdefault(call_copy, []).append(member_copy)
             # Program: ``xs = [0, 0]; for i in range(4): xs = [i + n, i]``
             # then ``len(xs)`` (corpus c245; lanes plan C2, C16).  Wrong
             # record: a display cloned into an iteration had no
@@ -3103,7 +3140,7 @@ def evaporate_unrolled_loops(
         # SOURCE_AGGREGATE_LAYOUT row names (loud).  Rule: the members a
         # live aggregate's layout names are live with it.
         layout_scope = graph.G.graph.get("source_aggregate_layout_scope")
-        if layout_scope is not None:
+        if layout_scope is not None or cloned_call_members:
             from .concordance_declarations import (
                 SOURCE_AGGREGATE_LAYOUT, SourceAggregateLayout,
             )
@@ -3113,11 +3150,12 @@ def evaporate_unrolled_loops(
             pending = list(live)
             while pending:
                 aggregate_id = pending.pop()
-                layout = layout_page.latest((layout_scope, int(aggregate_id)))
-                if not isinstance(layout, SourceAggregateLayout):
-                    continue
-                for member in layout.members:
-                    member_id = int(member.value_id)
+                members = list(cloned_call_members.get(aggregate_id, ()))
+                if layout_scope is not None:
+                    layout = layout_page.latest((layout_scope, int(aggregate_id)))
+                    if isinstance(layout, SourceAggregateLayout):
+                        members.extend(int(member.value_id) for member in layout.members)
+                for member_id in members:
                     if member_id in live or member_id not in graph.G:
                         continue
                     for node_id in (

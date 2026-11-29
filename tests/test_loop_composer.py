@@ -190,6 +190,53 @@ def test_static_unroll_clones_authored_calls_with_exact_argument_edges():
     assert graph.G.nodes[index_id]["constant"] == 1
 
 
+def test_unroll_copies_each_call_return_projection_with_its_call():
+    from src.common.tensors.topological_reducer import node_identity_cell
+    from src.compiler.concordance_declarations import CALLSITE_RETURN_MEMBER
+    from src.compiler.glsl_deployment_strategy import _publish_callsite_return_members
+    from src.compiler.identity_concordance import current_identity_book
+
+    graph = _function_graph(
+        "def pair(x, modulus):\n"
+        "    return x + modulus, x * modulus\n"
+        "def kernel(x):\n"
+        "    return [pair(x, modulus) for modulus in (3, 5)]\n",
+        "kernel",
+    )
+    call_id, = (
+        i for i, data in graph.G.nodes(data=True)
+        if isinstance(data.get("expr_obj"), ast.Call)
+        and ast.unparse(data["expr_obj"].func) == "pair"
+    )
+    descriptor = {"shape": (), "dtype": "int64", "rank": 0}
+    call_cell = node_identity_cell(graph, call_id)
+    _publish_callsite_return_members(
+        graph, call_id, (descriptor, descriptor), "tuple",
+        return_cells=((call_cell,), (call_cell,)),
+    )
+    plans = _glsl_composer().discover(graph)
+    assert plans and evaporate_unrolled_loops(graph, plans) == plans
+
+    copies = [
+        i for i, data in graph.G.nodes(data=True)
+        if (data.get("attributes") or {}).get("unrolled_from") == call_id
+    ]
+    assert len(copies) == 2
+    scope = graph.G.graph["lexical_read_scope"]
+    book = current_identity_book()
+    all_members = set()
+    for copy_id in copies:
+        leaves = graph.G.nodes[copy_id]["attributes"]["aggregate_leaf_value_ids"]
+        assert len(leaves) == 2
+        assert all_members.isdisjoint(leaves)
+        all_members.update(leaves)
+        for index, leaf in enumerate(leaves):
+            assert leaf in graph.G
+            parents = graph.G.nodes[leaf]["parents"]
+            assert [parent for parent, role in parents if role == "base"] == [copy_id]
+            assert book.latest_ref(CALLSITE_RETURN_MEMBER, (scope, copy_id, index, leaf))
+
+
 def test_unrolled_literal_keeps_its_exact_copy_local_concordance_fact():
     from src.compiler.concordance_declarations import SOURCE_LITERAL_VALUE
     from src.compiler.concorded_literals import literal

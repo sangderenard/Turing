@@ -7306,6 +7306,42 @@ def _merge_conditional_value_type_abi_arm(
     )
 
 
+def _bind_call_result_span_sources(book, arm, canonical, shape_scope):
+    """Retain the caller's resolved return shape alongside the callee arm."""
+    from .concordance_declarations import CANONICAL_VALUE, CALLSITE_RETURN_SPECIALIZATION_PAGE
+    from .identity_concordance import SHAPE_STATE_PAGE
+
+    if canonical is None or canonical.page != CANONICAL_VALUE:
+        return arm
+    value_id = canonical.row[1]
+    state = book.latest_ref(SHAPE_STATE_PAGE, (shape_scope, value_id))
+    if state is None:
+        return arm
+    state_fact = book.page(SHAPE_STATE_PAGE).cell(state.row, state.column)
+    if len(state_fact) != 3 or state_fact[0] != "resolved":
+        return arm
+    _, descriptor, edge = state_fact
+    if tuple(descriptor[:4]) != (tuple(arm.shape), arm.dtype, arm.rank, arm.metadata_state):
+        return arm
+    if edge[:2] != state.row or edge[3:] != (
+        ("return",), "callsite_return_specialization", "call_result", "return",
+    ):
+        return arm
+    specialization = book.latest_ref(
+        CALLSITE_RETURN_SPECIALIZATION_PAGE, (shape_scope, edge[2], value_id),
+    )
+    if specialization is None:
+        return arm
+    returns = book.page(CALLSITE_RETURN_SPECIALIZATION_PAGE).cell(
+        specialization.row, specialization.column,
+    )
+    if len(returns) != 1 or tuple(returns[0][:4]) != tuple(descriptor[:4]):
+        return arm
+    return replace(arm, source_cells=tuple(dict.fromkeys((
+        *arm.source_cells, canonical, state, specialization,
+    ))))
+
+
 def _refresh_linked_value_type_abi_arm(
     incumbent: Any,
     incoming: Any,
@@ -29022,6 +29058,14 @@ def _class_surface_ssa_program(
                         f"arms: semantic={alternatives!r}, physical="
                         f"{physical_alternatives!r}"
                     )
+                if (len(physical_alternatives) == 1
+                        and physical_alternatives[0].storage == "span"
+                        and physical_alternatives[0].metadata_state == "dynamic"):
+                    physical_alternatives = (_bind_call_result_span_sources(
+                        shape_identity_book, physical_alternatives[0],
+                        _identity_cell(planned_graph, int(value_id)),
+                        _abi_shape_scope_of(planned_graph),
+                    ),)
                 # An exact value has no runtime tag. A true union receives
                 # one explicit, stable ordinal table keyed by canonical type
                 # identity; later lowering transports only its int64 tag.
