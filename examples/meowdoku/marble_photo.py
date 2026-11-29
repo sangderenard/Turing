@@ -1509,9 +1509,11 @@ class PhotoJobs:
             if isinstance(candidate, dict) and "ok" in candidate:
                 receipt = candidate
                 break
-        if not receipt or not receipt.get("ok") or result.returncode:
-            raise PhotoError(receipt.get("error", "Geometry validation failed") if receipt
-                             else "Geometry validation failed before starting an exposure", 400)
+        if not receipt:
+            raise PhotoError("Geometry validation failed before starting an exposure", 503)
+        if not receipt.get("ok") or result.returncode:
+            status = 503 if receipt.get("kind") == "dependency" or receipt.get("ok") else 400
+            raise PhotoError(receipt.get("error", "Geometry validation failed"), status)
         return receipt["geometry_stats"]
 
     def start(self, raw: bytes, saved_objects, *, owners=(), client_bridge=None, bridge_url=None, bridge_ca=None) -> dict:
