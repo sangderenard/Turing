@@ -67,6 +67,8 @@ def connect(path):
     db.execute("CREATE INDEX IF NOT EXISTS authored_pages_bundle ON authored_pages(bundle_root) WHERE bundle_root IS NOT NULL")
     db.execute("CREATE INDEX IF NOT EXISTS authored_pages_bundle_route ON authored_pages(bundle_route) WHERE bundle_route IS NOT NULL")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS authored_pages_bake ON authored_pages(source_page_id) WHERE source_page_id IS NOT NULL")
+    from meowdoku import publication_reconciliation
+    publication_reconciliation.declare(db)
     db.commit()
     return db
 
