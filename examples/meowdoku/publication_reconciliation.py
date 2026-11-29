@@ -309,7 +309,20 @@ def _owner(db, actor, source):
 
 def owner_versions(db, actor, source):
     _owner(db, actor, source)
-    return {**versions(db, source), "source_ref": records.source_ref(source)}
+    source_ref = records.source_ref(source)
+    # A replica is a candidate only after native verification and complete public
+    # asset ingestion. An equal title or account name never implies a shared source.
+    writers = db.execute("""
+        SELECT writer, peer_source_ref, MAX(linked) FROM (
+            SELECT writer, peer_source_ref, 1 AS linked FROM page_source_writers
+            WHERE source_page_id=?
+            UNION ALL
+            SELECT writer, source_ref, 0 FROM mesh_public_releases WHERE source_ref=?
+        ) GROUP BY writer, peer_source_ref ORDER BY writer, peer_source_ref
+    """, (source, source_ref))
+    return {**versions(db, source), "source_ref": source_ref,
+            "writers": [{"writer": writer, "peer_source_ref": peer_source, "linked": bool(linked)}
+                        for writer, peer_source, linked in writers]}
 
 
 def current(db, release_id):
@@ -341,7 +354,7 @@ def bind(db, actor, source, writer, peer_source, allow):
         else:
             db.execute("DELETE FROM page_source_writers WHERE source_page_id=? AND writer=? AND peer_source_ref=?",
                        (source, writer, peer_source))
-    return versions(db, source)
+    return owner_versions(db, actor, source)
 
 
 def select(db, actor, source, strategy, key, request_id=None):
