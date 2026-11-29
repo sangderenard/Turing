@@ -310,6 +310,11 @@ class Instance:
                 argv += ["--route", self.route]
             argv += self.sup.route_args()               # [ROUTE] --routes / --stable-route / --dev-route from the enabled instances
             return argv + ["--instance", self.name, *self.federation_args]
+        if self.kind == "page-projection":
+            return [py, "examples/meowdoku/publication_projection.py",
+                    "--state-dir", str(self.paths.root), "--accounts-db", str(self.accounts_db),
+                    "--supervisor-state", str(self.sup.paths.root), "--supervisor-db", str(self.sup.db_path),
+                    *self.spec.get("args", [])]
         if self.kind == "nodus":
             n = self.spec["nodus"]
             # "native": true -- the tool is the native Nodus host (nodus frontend_shell --canvas,
@@ -356,7 +361,7 @@ class Instance:
         """A reason this instance cannot run, or None."""
         if self.spec.get("enabled", True) is False:       # [ROUTE] rollback switch: "enabled": false
             return "disabled (enabled: false)"
-        if self.kind not in ("meowdoku", "nodus", "command"):
+        if self.kind not in ("meowdoku", "nodus", "command", "page-projection"):
             return f"unknown kind {self.kind!r}"
         if self.kind == "meowdoku" and self.spec.get("site") in ("dev", "loan") and self.accounts_db.resolve() == self.sup.db_path.resolve():
             return "Development and loan accounts_db must differ from the live supervisor database"
@@ -450,6 +455,8 @@ class Instance:
                                            if isinstance(p, dict) and p.get("prefix") and p.get("listen_port")}
                     if ports and isinstance(ports[0], dict) and ports[0].get("listen_port"):
                         self.contract_prefix, self.contract_port = ports[0].get("prefix"), int(ports[0]["listen_port"])
+                    return True
+                if self.kind == "page-projection" and line.strip() == "public page projection ready":
                     return True
                 if self.kind == "command" and line.strip():
                     return True
