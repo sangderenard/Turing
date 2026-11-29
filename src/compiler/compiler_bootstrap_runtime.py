@@ -412,17 +412,26 @@ def _activate_descriptor_call(product, qualified_name: str):
     )
     library = product.root / str(link.get("native_library") or "")
     receipt = json.loads((library.parent / "native-verification.json").read_text(encoding="utf-8"))
-    if receipt.get("verification_oracle") == "supplied-results":
+    # Older automatic scalar receipts labeled the factory's own expected
+    # values as supplied results. The factory can reproduce those probes.
+    automatic_scalar = (
+        receipt.get("abi_kind") == "scalar"
+        and receipt.get("probe_factory") == "authored-contract-scalar-v1"
+        and "golden_cases_sha256" not in receipt
+    )
+    supplied = receipt.get("verification_oracle") == "supplied-results"
+    if supplied or automatic_scalar:
+        source = Path(str(product.manifest.get("source") or ""))
+        if not _project_source_matches(source, receipt.get("source_sha256")):
+            raise ValueError("descriptor replay source_sha256 changed after verification")
+        for field, path in (("api_sha256", product.root / str(link.get("native_api") or "")),
+                            ("library_sha256", library)):
+            if not path.is_file() or _file_sha256(path) != receipt.get(field):
+                raise ValueError(f"descriptor replay {field} changed after verification")
+    if supplied and not automatic_scalar:
         cases_path = library.parent / "native-cases.json"
         if (not cases_path.is_file() or _file_sha256(cases_path) != receipt.get("golden_cases_sha256")):
             raise ValueError("verified golden cases are missing or changed")
-        for field, path in (("source_sha256", Path(str(product.manifest.get("source") or ""))),
-                            ("api_sha256", product.root / str(link.get("native_api") or "")),
-                            ("library_sha256", library)):
-            digest = (hashlib.sha256(path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
-                      if field == "source_sha256" and path.is_file() else _file_sha256(path) if path.is_file() else None)
-            if digest != receipt.get(field):
-                raise ValueError(f"golden replay {field} changed after verification")
         replay = json.loads(cases_path.read_text(encoding="utf-8"))
         if replay.get("qualified_name") != str(qualified_name):
             raise ValueError("golden cases name another authored unit")
@@ -471,6 +480,17 @@ def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _project_source_matches(path: Path, expected: str | None) -> bool:
+    """Project compiles hash universal-newline source; older products hash file bytes."""
+    if not expected or not path.is_file():
+        return False
+    source = path.read_bytes()
+    if hashlib.sha256(source).hexdigest() == expected:
+        return True
+    normalized = source.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return normalized != source and hashlib.sha256(normalized).hexdigest() == expected
+
+
 def publish_compiler_bootstrap_products(
     paths,
     *,
@@ -486,11 +506,7 @@ def publish_compiler_bootstrap_products(
         manifest_path = product.root / "manifest.json"
         source_path = Path(str(product.manifest.get("source") or ""))
         source_sha256 = str(product.manifest.get("source_sha256") or "")
-        if (
-            not source_path.is_file()
-            or not source_sha256
-            or _file_sha256(source_path) != source_sha256
-        ):
+        if not _project_source_matches(source_path, source_sha256):
             continue
         installable = []
         for qualified_name, link_value in sorted(product.links.items()):

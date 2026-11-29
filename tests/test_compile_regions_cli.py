@@ -28,16 +28,40 @@ def test_named_region_forwards_worker_limit(arguments, expected, tmp_path, monke
 
     def capture_product(source, directory, *, entries, jobs, **kwargs):
         calls.append((entries, jobs))
+        return {"automatic_native_verification": [{
+            "qualified_name": entries[0], "status": "verified", "probe_count": 3,
+            "native_probe_count": 3, "fallback_probe_count": 0,
+        }]}
 
     monkeypatch.setattr(compiled_region_products, "PRODUCTS", tmp_path)
     monkeypatch.setattr(compiled_region_products, "_publish_project_regions", lambda: None)
     monkeypatch.setattr(project, "compile_project_product", capture_product)
-    monkeypatch.setattr(project, "verify_project_units_automatically", lambda directory: [
-        {"qualified_name": calls[-1][0][0], "status": "verified"},
-    ])
+    monkeypatch.setattr(project, "verify_project_units_automatically",
+                        lambda _: pytest.fail("region repeated the product's verification"))
 
     assert compile_regions.main([*arguments, "octet-lz-encode"]) == 0
     assert calls == [(("lz_encode",), expected)]
+
+
+@pytest.mark.parametrize("change", [
+    {"qualified_name": "another_unit"},
+    {"native_probe_count": 0, "probe_count": 0},
+    {"native_probe_count": 1, "fallback_probe_count": 2},
+    {"native_probe_count": 2},
+    {"status": "failed"},
+])
+def test_named_region_requires_all_probes_on_native_entry(change, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src.compiler import project_compilation_product as project
+
+    receipt = {"qualified_name": "lz_encode", "status": "verified",
+               "native_probe_count": 3, "probe_count": 3, "fallback_probe_count": 0}
+    receipt.update(change)
+    monkeypatch.setattr(project, "compile_project_product",
+                        lambda *args, **kwargs: {"automatic_native_verification": [receipt]})
+    boundary = SimpleNamespace(source="source.py", entrypoint="lz_encode")
+    with pytest.raises(ValueError, match="lz_encode did not verify"):
+        compiled_region_products._build_project_region(boundary, tmp_path, None, 1)
 
 
 def test_nonpositive_jobs_refused_without_a_region_receipt(tmp_path, monkeypatch):
