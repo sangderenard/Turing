@@ -207,9 +207,98 @@ def test_guest_opens_released_product_shell_and_product_bytes(tiered, monkeypatc
     assert _get(port, asset, {"Host": "products.example"}) == (200, "<p>Garden run</p>")
     assert _get(port, shell, {"Host": "products.example"})[0] == 503
     assert _get(port, "/api/pages", member)[1]["pages"][0]["product_view"] == shell
+    sessions.require_cap = "dev_ui"
+    assert _get(port, asset, member)[0] == 307
+    assert _get(port, draft_url, member) == (200, "<p>Garden run</p>")
+    sessions.require_cap = ""
     monkeypatch.delenv("SPEAKTOME_PRODUCT_ORIGIN")
     assert _get(port, shell)[0] == 503
     assert "product_view" not in _get(port, "/api/pages", member)[1]["pages"][0]
+
+
+def test_creator_shares_and_revokes_development_metadata_over_http(tiered):
+    from meowdoku import authored_pages, messaging
+
+    port, set_tier, sessions = tiered
+    set_tier("shader")
+    owner = _member(sessions, "post_creator")
+    friend = _member(sessions, "post_friend")
+    author_id = sessions.accounts.ensure_user("post_creator", "correcthorse1")
+    friend_id = sessions.accounts.ensure_user("post_friend", "correcthorse1")
+    with authored_pages.connect(sessions.accounts_db) as db:
+        key = authored_pages.upload(db, author_id, title="Shared notes", description="Private plan",
+                                    content=b"PRIVATE_EXECUTABLE", content_type="text/html")["id"]
+    contacts = messaging.connect(sessions.accounts_db)
+    try:
+        messaging.system_contact(contacts, author_id, friend_id)
+    finally:
+        contacts.close()
+    access = f"/api/pages/{key}/access"
+    metadata = f"/p/{key}/?view=development"
+    comments = f"/api/comments?kind=page&ref={key}"
+    headers = {**owner, "Content-Type": "application/json", "Host": "site.example",
+               "X-Forwarded-For": "192.0.2.12", "X-Forwarded-Proto": "https", "Origin": "https://site.example"}
+
+    def change(path, visibility, revision):
+        return _get(port, path, headers, method="POST",
+                    body=json.dumps({"visibility": visibility, "expected_revision": revision,
+                                     "group_id": None, "sign_off": False}))
+
+    assert _get(port, metadata, owner)[0] == 200
+    assert _get(port, metadata, friend)[0] == 404
+    assert _get(port, access, friend)[0] == 404
+    assert _get(port, comments, friend)[0] == 403
+    status, policy = change("/api/pages/access-default", "friends", 0)
+    assert status == 200, policy
+    assert _get(port, metadata, friend)[0] == 404
+    assert change(access, "friends", 0)[0] == 200
+    assert change(access, "personal", 0)[0] == 409
+    status, page = _get(port, metadata, friend)
+    assert status == 200 and "Private plan" in page and "PRIVATE_EXECUTABLE" not in page
+    assert _get(port, f"/p/{key}/", friend)[0] == 404
+    assert _get(port, f"/api/pages/{key}/contract", friend)[0] == 200
+    assert _get(port, comments, friend)[0] == 200
+    assert [p["id"] for p in _get(port, "/api/pages?shared=1", friend)[1]["pages"]] == [key]
+    assert change(access, "personal", 1)[0] == 200
+    assert _get(port, metadata, friend)[0] == 404
+    assert _get(port, comments, friend)[0] == 403
+    assert _get(port, f"/api/pages/{key}/contract", friend)[0] == 404
+    assert _get(port, "/api/pages?shared=1", friend)[1]["pages"] == []
+
+
+def test_creator_attaches_opened_project_to_a_real_development_post(tiered, tmp_path, monkeypatch):
+    import sqlite3
+    import base64
+    from meowdoku import authz, branch_review
+    from tests.test_meowdoku_project_space import LIMITS, contract
+
+    port, set_tier, sessions = tiered
+    set_tier("dev")
+    creator = _member(sessions, "project_creator")
+    actor = authz.grant_role(sessions.accounts_db, "project_creator", "operator", "fixture")
+    with sqlite3.connect(sessions.accounts_db) as db:
+        branch_review.set_identity(db, user_id=actor, name="Post creator", email="creator@example.invalid")
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "branch_policy.json").write_text(json.dumps({"repositories": {}}), encoding="utf-8")
+    (deploy / "project_space.json").write_text(json.dumps(LIMITS), encoding="utf-8")
+    monkeypatch.setattr(srv, "HERE", tmp_path)
+    headers = {**creator, "Content-Type": "application/json", "Host": "site.example",
+               "X-Forwarded-For": "192.0.2.12", "X-Forwarded-Proto": "https", "Origin": "https://site.example"}
+    def post(path, data):
+        return _get(port, path, headers, method="POST", body=json.dumps(data))
+    identity = "project_creator/garden"
+    assert post("/api/projects/open", {"text": contract(identity=identity)})[0] == 200
+    status, draft = post("/api/pages", {"title": "Garden", "description": "", "content_type": "text/html",
+                         "content_base64": base64.b64encode(b"<p>Garden</p>").decode(), "confirmed_public_copy": True})
+    assert status == 201, draft
+    path = "/api/pages/" + draft["id"] + "/project"
+    assert _get(port, path, creator)[1]["projects"] == [identity]
+    assert post(path, {"project": identity, "input_name": "first_person.yaml", "revision": 0})[0] == 200
+    view = "/p/" + draft["id"] + "/?view=development"
+    assert _get(port, view)[0] == 404
+    status, page = _get(port, view, creator)
+    assert status == 200 and identity in page and "first_person.yaml" in page
 
 
 def test_whoami_reports_the_tier_and_nothing_else(tiered):

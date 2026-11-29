@@ -2691,6 +2691,32 @@ def encode(value):
     }
 
 
+def test_project_call_counts_the_native_compression_level_guard(tmp_path):
+    from src.compiler.project_compilation_product import (
+        _load_pickle_artifact, _native_validation_guard_count,
+    )
+
+    source = Path(__file__).resolve().parents[1] / "src/common/tensors/compression/octet_lz.py"
+    receipt = compile_project_call(source, "_compression_effort", tmp_path)
+    assert receipt["root_control_accounting"]["validation_count"] == 1
+    assert receipt["repository_ssa_complete"]
+
+    # A native exception in an unrelated arm cannot prove this guard.
+    module, _outputs, exports = _load_pickle_artifact(tmp_path / "repository-ssa.pkl")
+    function = module.functions[exports[0]]
+    guarded_sites = {}
+    authored_control_contract(
+        source.read_text(encoding="utf-8"), "_compression_effort", guarded_raise_sites=guarded_sites,
+    )
+    wrong_site = {(("body", 0),): next(iter(guarded_sites.values()))}
+    assert _native_validation_guard_count(module, function, wrong_site) == 0
+    # Losing the fault edge also loses the receipt even with the exact Raise.
+    fault, = [instruction for block in function.blocks.values() for instruction in block.instrs
+              if instruction.op == "Trap" and instruction.attributes.get("fault_exit")]
+    del fault.attributes["fault_exit"]
+    assert _native_validation_guard_count(module, function, guarded_sites) == 0
+
+
 def test_authored_control_contract_counts_return_that_terminates_a_loop():
     assert authored_control_contract(
         "def encode(value):\n"

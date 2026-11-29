@@ -83,6 +83,47 @@ def lease(world, user=ANN):
         db.close()
 
 
+@pytest.mark.parametrize("mode", ["branch", "standalone"])
+def test_development_post_binds_opened_project_and_input_contracts(world, tmp_path, mode):
+    from meowdoku import authored_pages as pages, dev_page_projects
+    from tests.test_meowdoku_project_open import contract as branch_contract
+
+    text = branch_contract() if mode == "branch" else contract()
+    open_(world, text=text)
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "branch_policy.json").write_text(json.dumps(world["policy"]), encoding="utf-8")
+    (deploy / "project_space.json").write_text(json.dumps(LIMITS), encoding="utf-8")
+    db = pages.connect(world["db_file"])
+    try:
+        page = pages.upload(db, ANN, title="Garden", description="", content=b"<p>Product</p>", content_type="text/html")
+        key = page["id"]
+        def bind(actor, body=None):
+            return dev_page_projects.editor(db, key, actor, {"dev_ui"}, body=body, accounts=world["db_file"],
+                                            deploy=deploy, content=world["content"])
+        assert "ann/garden" in bind(ANN)["projects"]
+        body = {"project": "ann/garden", "input_name": "creature_game.yaml", "revision": 0}
+        with pytest.raises(pages.PageError) as refused:
+            bind(BOB, body)
+        assert refused.value.status == 404
+        result = bind(ANN, body)
+        assert result["revision"] == 1 and result["project"] == "ann/garden"
+        with pytest.raises(pages.PageError) as stale:
+            bind(ANN, body)
+        assert stale.value.status == 409
+        post = pages.development_view(db, key, ANN, ())
+        assert all(s in post for s in (b"ann/garden", b"first_person.yaml", b"creature_game.yaml", b"Resolved settings"))
+        with pytest.raises(pages.PageError):
+            pages.development_view(db, key, BOB, ("dev_ui",))
+        release = pages.bake(db, ANN, key)
+        assert b"ann/garden" not in pages.release_product_shell(db, release["id"], "https://products.example")
+        assert pages.read(db, release["id"], site="release")[0] == b"<p>Product</p>"
+        bind(ANN, {"project": None, "input_name": None, "revision": 1})
+        assert b"creature_game.yaml" not in pages.development_view(db, key, ANN, ())
+    finally:
+        db.close()
+
+
 def test_a_standalone_project_opens_into_its_own_git_space_with_a_lease(world):
     text = contract()
     opened = open_(world, text)
