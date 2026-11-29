@@ -25714,6 +25714,12 @@ def _propagate_callsite_tensor_specializations(
             and not aggregate_descriptors
             and not record_descriptors
             and not tensor_result_class
+            # A literal sequence has already been bound to the exact formal.
+            # Specialize the callee on that value to discover its return.
+            and not any(
+                cells and isinstance(specializations[name], (list, tuple))
+                for name, cells in specialization_cells.items()
+            )
         ):
             returned_aggregate_cell = _returned_aggregate_call_cell(
                 caller, int(node_id), callee,
