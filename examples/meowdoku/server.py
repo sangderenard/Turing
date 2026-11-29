@@ -97,7 +97,7 @@ from meowdoku.rest_api import routes as shared_rest   # noqa: E402  SpeakToMe ow
 from meowdoku.rest_api import reports as shared_reports
 from meowdoku.rest_api import groups as shared_groups
 from meowdoku import account_content
-from meowdoku import authored_pages
+from meowdoku import authored_pages, publication_reconciliation as page_releases
 from meowdoku.game_pages import GAMES
 from meowdoku.rest_api import catalog as shared_catalog   # noqa: E402  the declared REST index (None on an older checkout)
 from meowdoku import experience_reports as experience_reports_mod
@@ -2002,6 +2002,8 @@ def make_handler(sessions: Sessions):
                         raise authored_pages.PageError("invalid feed query")
                     pages = authored_pages.listing(db, site=site, actor=actor, author=author, mine=mine, shared=shared, caps=caps)
                     for page in pages:
+                        if page["stage"] == "release":
+                            page["current_view"] = "/p/" + page["id"] + "/?view=current"
                         if origin and page["stage"] == "release":
                             page["product_view"] = "/p/" + page["id"] + "/?view=product"
                     return self._json({"pages": pages})
@@ -2009,6 +2011,9 @@ def make_handler(sessions: Sessions):
                 project_match = re.fullmatch(r"/api/pages/([0-9a-f]{32})/project", path)
                 if method == "GET" and project_match:
                     return self._json(dev_page_projects.editor(db, project_match[1], actor, caps))
+                release_match = re.fullmatch(r"/api/pages/([0-9a-f]{32})/(releases|default|writer)", path)
+                if method == "GET" and release_match and release_match[2] == "releases":
+                    return self._json(page_releases.owner_versions(db, actor, release_match[1]))
                 access_match = re.fullmatch(r"/api/pages/(?:([0-9a-f]{32})/access|access-default)", path)
                 if method == "GET" and access_match:
                     return self._json(authored_pages.sharing(db, actor, access_match[1]))
@@ -2021,11 +2026,19 @@ def make_handler(sessions: Sessions):
                         if match is None:
                             raise authored_pages.PageError("page not found", 404)
                         view = self.path.partition("?")[2]
+                        if not match[2] and view == "view=current":
+                            selected = page_releases.current(db, match[1])
+                            self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
+                            self.send_header("Location", "/p/" + selected + "/" + ("?view=product" if origin else ""))
+                            self.send_header("Content-Length", "0")
+                            self.send_header("Cache-Control", "no-store")
+                            self.end_headers()
+                            return
                         if not match[2] and view in ("view=product", "view=development"):
                             if view == "view=product":
                                 data = authored_pages.release_product_shell(db, match[1], origin)
                             else:
-                                data = authored_pages.development_view(db, match[1], actor, caps)
+                                data = authored_pages.development_view(db, match[1], actor, caps, origin=origin)
                             self.send_response(HTTPStatus.OK)
                             self.send_header("Content-Type", "text/html; charset=utf-8")
                             # Keep the site-nav response filter from rewriting this script-free document.
@@ -2033,7 +2046,7 @@ def make_handler(sessions: Sessions):
                             self.send_header("Content-Length", str(len(data)))
                             self.send_header("Cache-Control", "no-store")
                             self.send_header("Content-Security-Policy", ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
-                                                                        + (f"; frame-src {origin}" if view == "view=product" else "")))
+                                                                        + (f"; frame-src {origin}" if origin else "")))
                             self.send_header("Referrer-Policy", "no-referrer")
                             self.end_headers()
                             self.wfile.write(data)
@@ -2079,6 +2092,17 @@ def make_handler(sessions: Sessions):
                         if body is None:
                             return
                         return self._json(authored_pages.sharing(db, actor, access_match[1], body=body))
+                    if release_match:
+                        body = self._body_json()
+                        if body is None:
+                            return
+                        if (isinstance(body, dict) and release_match[2] == "default" and "strategy" in body
+                                and set(body) <= {"strategy", "release_id", "request_id"}):
+                            return self._json(page_releases.select(db, actor, release_match[1], body["strategy"],
+                                                                   body.get("release_id"), body.get("request_id")))
+                        if isinstance(body, dict) and release_match[2] == "writer" and set(body) == {"writer", "peer_source_ref", "allow"}:
+                            return self._json(page_releases.bind(db, actor, release_match[1], body["writer"], body["peer_source_ref"], body["allow"]))
+                        raise authored_pages.PageError("invalid source release operation")
                     if path == "/api/pages":
                         body = self._body_json(limit=750000)
                         if body is None:
