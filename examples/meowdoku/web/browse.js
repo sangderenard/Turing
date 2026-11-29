@@ -126,6 +126,7 @@ async function load() {
   state.doc = doc;
   $("status").textContent = `${doc.entries.length} entries` + (doc.truncated ? " (truncated)" : "") + (doc.hash_deferred ? ", some hashes deferred" : "");
   document.title = "Browse " + ([doc.root, doc.path].filter(Boolean).join("/") || "/");
+  $("heading").textContent = document.title;
   renderCrumbs(doc);
   if (doc.narration) {
     renderMarkdown(doc.narration.text, $("narration"));
