@@ -34,7 +34,15 @@ def intrinsic_return_class(graph, node_id: int):
     if not isinstance(signature, Ref) or signature.page != SOURCE_CALLABLE_SIGNATURE:
         return None, ()
     definition = book.page(signature.page).cell(signature.row, signature.column)[0]
-    annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, definition.row[:2])
+    identity, sources = declared_return_class(book, definition.row[:2])
+    if identity is None:
+        return None, ()
+    return identity, (call, origin, admission, signature, definition, *sources)
+
+
+def declared_return_class(book, function_identity):
+    """Read one concrete class from an authored function's return declaration."""
+    annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, function_identity)
     if annotation is None:
         return None, ()
     spelling = book.page(annotation.page).cell(annotation.row, annotation.column)
@@ -56,7 +64,9 @@ def intrinsic_return_class(graph, node_id: int):
     identity = name if name.startswith(module + ".") else module + "." + name
     if ast.unparse(expression) not in {declared.class_name, name, identity}:
         return None, ()
-    return identity, (call, origin, admission, signature, definition, annotation, declaration)
+    if identity in {"builtins.object", "typing.Any"}:
+        return None, ()
+    return identity, (annotation, declaration)
 
 
 def intrinsic_result_fields(graph, node_id: int):

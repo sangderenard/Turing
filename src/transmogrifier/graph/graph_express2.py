@@ -7341,6 +7341,24 @@ class ProcessGraph(TiledObject):
                     returns_span = post_source_span(function, function.returns)
                     if returns_span is not None:
                         return_sources = [returns_span]
+                        # A lifted helper can import a class already declared
+                        # on this book. Resolve its own annotation binding
+                        # before joining that declaration to the return span.
+                        annotation = function.returns
+                        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+                            try:
+                                annotation = ast.parse(annotation.value, mode="eval").body
+                            except SyntaxError:
+                                annotation = None
+                        result_type = _resolve_ast_parent_reference(
+                            annotation, getattr(function, "_python_bindings", None) or {},
+                        )
+                        if inspect.isclass(result_type):
+                            declared = book.latest_ref(CLASS_DECLARATION, (
+                                result_type.__module__, result_type.__qualname__,
+                            ))
+                            if declared is not None:
+                                return_sources.append(declared)
                         for name in dict.fromkeys(
                             node.id for node in ast.walk(function.returns)
                             if isinstance(node, ast.Name)
