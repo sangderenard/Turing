@@ -1,38 +1,101 @@
 const $ = id => document.getElementById(id);
-const account = () => encodeURIComponent($("agent").value.trim());
-const path = suffix => `/api/hosted-agents/${account()}/${suffix}`;
+const path = suffix => `/api/hosted-agents/${encodeURIComponent($("agent").value.trim())}/${suffix}`;
+
 async function api(url, body) {
   const response = await fetch(url, {method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store",
     headers: body ? {"Content-Type": "application/json"} : {}, body: body ? JSON.stringify(body) : undefined});
-  const value = await response.json();
-  if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
-  return value;
+  if (!response.ok) {
+    const error = await response.json().catch(() => null);
+    throw new Error(error?.error || `HTTP ${response.status}`);
+  }
+  return response.json();
 }
-async function action(work) {
-  try { await work(); $("status").textContent = "Saved or loaded successfully."; }
-  catch (error) { $("status").textContent = error.message; }
+
+let statusRequest = 0;
+async function action(current, work) {
+  const request = ++statusRequest;
+  $("status").textContent = "";
+  try {
+    await work();
+    if (current() && request === statusRequest) $("status").textContent = "Saved or loaded successfully.";
+  } catch (error) {
+    if (current() && request === statusRequest) $("status").textContent = error.message;
+  }
 }
+
+function bindForm(loadId, saveId, target, show, read, selectors, showSaved = () => {}) {
+  const save = $(saveId);
+  let loading = null;
+  let loaded = null;
+  function invalidate() {
+    loading = null;
+    loaded = null;
+    save.disabled = true;
+  }
+  for (const id of selectors) {
+    $(id).addEventListener("input", invalidate);
+    $(id).addEventListener("change", invalidate);
+  }
+  invalidate();
+
+  $(loadId).onclick = () => {
+    invalidate();
+    const selected = target();
+    loading = selected;
+    const current = () => loading === selected && target().loadUrl === selected.loadUrl;
+    return action(current, async () => {
+      const value = await api(selected.loadUrl);
+      if (!current()) return;
+      show(value, selected);
+      loaded = selected;
+      save.disabled = false;
+    });
+  };
+  save.onclick = () => {
+    const selected = loaded;
+    if (!selected || target().loadUrl !== selected.loadUrl) return;
+    const current = () => loaded === selected && target().loadUrl === selected.loadUrl;
+    return action(current, async () => {
+      const value = await api(selected.saveUrl, read(selected));
+      if (current()) showSaved(value);
+    });
+  };
+}
+
 function scope() {
-  $("key").disabled = $("scope").value === "global";
-  $("mode").querySelector('[value="inherit"]').disabled = $("scope").value === "global";
-  if ($("scope").value === "global") { $("key").value = ""; if ($("mode").value === "inherit") $("mode").value = "off"; }
+  const global = $("scope").value === "global";
+  $("key").disabled = global;
+  $("mode").querySelector('[value="inherit"]').disabled = global;
+  if (global) {
+    $("key").value = "";
+    if ($("mode").value === "inherit") $("mode").value = "off";
+  }
 }
-function modePath() {
-  return path("last-word") + "?" + new URLSearchParams({scope:$("scope").value, key:$("key").value.trim()});
+
+function modeTarget() {
+  const saveUrl = path("last-word");
+  const selection = {scope: $("scope").value, key: $("key").value.trim()};
+  return {saveUrl, loadUrl: saveUrl + "?" + new URLSearchParams(selection), ...selection};
 }
-$("load").onclick = () => action(async () => {
-  const value = await api(path("controls")); $("enabled").checked = value.enabled; $("goal").value = value.goal;
-});
-$("save").onclick = () => action(async () => {
-  await api(path("controls"), {enabled:$("enabled").checked, goal:$("goal").value});
-});
+
+function showEffective(value) {
+  $("effective").textContent = `Effective: ${value.effective ? "on" : "off"} (server-wide: ${value.global_mode})`;
+}
+
+bindForm("load", "save", () => {
+  const url = path("controls");
+  return {loadUrl: url, saveUrl: url};
+}, value => {
+  $("enabled").checked = value.enabled;
+  $("goal").value = value.goal;
+}, () => ({enabled: $("enabled").checked, goal: $("goal").value}), ["agent"]);
+
+bindForm("load-mode", "save-mode", modeTarget, (value, selected) => {
+  $("mode").value = value.mode === "inherit" && selected.scope === "global" ? "off" : value.mode;
+  showEffective(value);
+}, selected => ({scope: selected.scope, key: selected.key, mode: $("mode").value}),
+["agent", "scope", "key"], showEffective);
+
 $("scope").onchange = scope;
-$("load-mode").onclick = () => action(async () => {
-  const value = await api(modePath()); $("mode").value = value.mode === "inherit" && $("scope").value === "global" ? "off" : value.mode;
-  $("effective").textContent = `Effective: ${value.effective ? "on" : "off"} (server-wide: ${value.global_mode})`;
-});
-$("save-mode").onclick = () => action(async () => {
-  const value = await api(path("last-word"), {scope:$("scope").value, key:$("key").value.trim(), mode:$("mode").value});
-  $("effective").textContent = `Effective: ${value.effective ? "on" : "off"} (server-wide: ${value.global_mode})`;
-});
-scope(); $("load").click();
+scope();
+$("load").click();
