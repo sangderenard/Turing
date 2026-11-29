@@ -28,12 +28,15 @@ def test_named_header_local_owned_bytes(monkeypatch):
     public = book.latest_ref(PUBLIC_OWNED_SEQUENCE_RETURN, (name, result.data_id))
     proof = validated_public_return(module, public)
     assert proof.lifetime_cell == life_cell and proof.writer_cells
-    assert emit_module(module, outputs=outputs, extra_roots=exports).complete
+    emission = emit_module(module, outputs=outputs, extra_roots=exports)
+    assert emission.complete
+    sid = dict(module.functions[name].metadata["parameter_names"])["values"]
+    assert emission.api.metadata["variadic_spans"][name] == {"parameter": "values", "sequence_id": sid}
 
     # Losing the source-effect binding on the actual native append must revoke
     # this public ABI even though the correctly typed descriptor still exists.
     call, = (op for block in module.functions[name].blocks.values() for op in block.instrs
-             if op.attributes.get("ssa_sequence_operation") == "append")
+             if getattr(op, "attributes", {}).get("ssa_sequence_operation") == "append")
     with monkeypatch.context() as damaged:
         damaged.setitem(call.attributes, "source_effect_node_id", -1)
         assert validated_public_return(module, public) is None

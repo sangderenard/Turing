@@ -34421,6 +34421,9 @@ def _class_surface_ssa_program(
             )
             authored_parameters = tuple(graph_obj.graph.get("function_parameters") or ())
             lowered_control.metadata["authored_parameters"] = authored_parameters
+            variadic = graph_obj.graph.get("variadic_positional_parameter")
+            if variadic is not None:
+                lowered_control.metadata["variadic_positional_parameter"] = str(variadic)
             lowered_control.metadata["parameter_member_formals"] = tuple(
                 {
                     "value_id": int(value_id),

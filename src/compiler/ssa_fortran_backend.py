@@ -7755,6 +7755,7 @@ def emit_module(
     # particular, aggregate loads frequently carry no dtype occurrence of
     # their own, while logical consumers provide stronger evidence than a
     # provisional numeric default inherited from Python scalar handling.
+    variadic_spans = {}
     function_value_dtypes: dict[str, dict[int, str]] = {}
     logical_dtype_ids: dict[str, set[int]] = {}
     for function_name, function in functions.items():
@@ -7824,6 +7825,19 @@ def emit_module(
                 # integer and be compared with zero at emission.
         for value_id in logical_ids:
             dtypes[value_id] = "bool"
+        variadic = function.metadata.get("variadic_positional_parameter")
+        table = module_sequence_tables.get(function_name)
+        if variadic and table is not None:
+            parameter_ids = dict(function.metadata.get("parameter_names", ()))
+            sid = parameter_ids.get(variadic)
+            descriptor = table.sequences.get(sid)
+            if (descriptor is not None and descriptor.heap_owner_value_id is None
+                    and tuple(descriptor.column_value_ids) == (sid,)
+                    and tuple(descriptor.column_dtypes) == ("int64",) and dtypes.get(sid) in ("int", "int64")):
+                # *values: int is an array of the descriptor's int64 elements.
+                # The generic SSA integer spelling alone would emit a 32-bit array.
+                dtypes[sid] = descriptor.column_dtypes[0]
+                variadic_spans[function_name] = {"parameter": variadic, "sequence_id": sid}
         function_value_dtypes[str(function_name)] = dtypes
         logical_dtype_ids[str(function_name)] = logical_ids
 
@@ -8855,6 +8869,7 @@ def emit_module(
                 "turing.repository-ssa-sequence-output-surfaces.v1"
             ),
             "sequence_output_surfaces": sequence_output_surfaces,
+            **({"variadic_spans": variadic_spans} if variadic_spans else {}),
             **({"owned_sequence_results": owned_result_contracts} if owned_result_contracts else {}),
             "sequence_runtime_binding_schema": (
                 "turing.repository-ssa-sequence-runtime-bindings.v1"
