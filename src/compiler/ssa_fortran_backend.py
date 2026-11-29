@@ -8601,6 +8601,10 @@ def emit_module(
                 *parameter.extents,
             )))
             for extent in parameter_extents:
+                # A source span's length cell has the same authored name, but its
+                # one physical slot stays one even when the returned bytes grow.
+                if function_name in owned_results and extent == "extent_1" and parameter.shape == (1,):
+                    continue
                 if extent in extent_runtime_policies:
                     extent_runtime_policies[extent] = (
                         f"source_length:{parameter.source_name}"

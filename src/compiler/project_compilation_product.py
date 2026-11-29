@@ -875,6 +875,8 @@ class ProjectCompilationProduct:
                 f"native={native_source_parameters!r}"
             )
         ctypes_types = _native_scalar_ctypes()
+        if owned_result:
+            ctypes_types["c_void_p"] = ctypes.c_void_p
         try:
             native_types = {
                 parameter_name: ctypes_types[str(parameter["ctypes"])]
