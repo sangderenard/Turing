@@ -10108,6 +10108,10 @@ def emit_native_c_shell_source(
     """
 
     entry = _entrypoint(module, entrypoint)
+    if entry.name in getattr(module.api, "metadata", {}).get("owned_sequence_results", {}):
+        # The flat standalone file writes the scalar pointer cell itself. It
+        # has no sized output record or consumer for the returned allocation.
+        raise FortranEmissionError("standalone Fortran host has no owned sequence result sink")
     parameters = tuple(entry.parameters)
     extents = _extent_values(entry, extent_overrides)
     values = tuple(item for item in parameters if item.role != "extent")

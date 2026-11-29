@@ -35,3 +35,50 @@ def test_packed_result_releases_after_copy_and_after_failed_copy():
     parameters[2]["ctypes"] = "c_int64"
     with pytest.raises(ValueError, match="slot type"):
         fortran_owned_result.validate_slot_indices(parameters, contract, 18)
+
+
+def test_owned_bytes_fortran_project_release(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from src.compiler.concordance_declarations import SOURCE_OWNED_SEQUENCE_RETURN
+    from src.compiler.fortran_c_shell import compile_fortran_module_c_shell, emit_native_c_shell_source
+    from src.compiler.project_compilation_product import ProjectCompilationProduct
+    from src.compiler.ssa_fortran_backend import FortranEmissionError, emit_module
+    from src.compiler.ssa_storage_requirements import public_owned_sequence_returns
+    from tests.test_public_owned_sequence_return import lower_owned_tail
+
+    module, outputs, exports = lower_owned_tail()
+    name, = exports
+    ports, = public_owned_sequence_returns(module, name)
+    page = module.metadata["identity_book"].page(SOURCE_OWNED_SEQUENCE_RETURN)
+    key = ports.source_cell.row, ports.source_cell.column
+    read = page.cell
+    fact = read(*key)
+    with monkeypatch.context() as changed:
+        changed.setattr(page, "cell", lambda row, column: replace(fact, class_cells=fact.class_cells[:-1])
+                        if (row, column) == key else read(row, column))
+        refused = emit_module(module, outputs=outputs, extra_roots=exports)
+        assert any("releases its heap" in item.reason for item in refused.shortfalls)
+        assert "owned_sequence_results" not in refused.api.metadata
+
+    emitted = emit_module(module, outputs=outputs, extra_roots=exports)
+    assert emitted.complete
+    contract = emitted.api.metadata["owned_sequence_results"][name]
+    assert contract["ports"] == [ports.data_id, ports.length_id, ports.capacity_id, ports.owner_id, ports.element_dtype]
+    with pytest.raises(FortranEmissionError, match="owned sequence result sink"):
+        emit_native_c_shell_source(emitted, entrypoint=name)
+    built = compile_fortran_module_c_shell(emitted, {}, tmp_path, entrypoint=name, library=True)
+    project = ProjectCompilationProduct(tmp_path, {}, {"compress_tail": {
+        "native_api": str(built.api_path), "native_library": str(built.executable_path), "native_entrypoint": name}})
+
+    def compress_tail(header, encoded_length, coded_commands, coded_literals):
+        return header + encoded_length + coded_commands + coded_literals
+
+    probes = [(b"", b"", b"", b""), (b"\x00\xff", b"\x80", b"abc", b"\x7f"),
+              (bytes(range(256)), b"head" * 11, b"Z" * 89, bytes(range(255, -1, -1)))]
+    expected = [b"".join(fragments) for fragments in probes]
+    caller = project.verify_native_sequence_callable("compress_tail", compress_tail, probes, capacity=256,
+                                                     expected_probe_results=expected)
+    for _ in range(3):
+        assert [caller(*args) for args in probes] == expected
+    assert caller.__turing_native_route_counts__["native"] == 12
+    assert caller.__turing_native_route_counts__["fallback"] == 0

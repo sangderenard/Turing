@@ -9241,6 +9241,8 @@ class FortranCoreNative:
     #: its own runtime, and unloading it takes the process down, so a library
     #: is loaded once, never unloaded, and re-used by every later variant that
     #: resolves to the same path.
+    _owned_contract = None
+    _release = None
     _LIBRARIES: dict = _native_residency._RESIDENT
     # ``os.add_dll_directory`` search handles are active only while the handle
     # lives.  The compiled API already publishes the exact runtime dependency
@@ -9257,22 +9259,17 @@ class FortranCoreNative:
         symbol = f"{entry_record.symbol}__packed"
         resolved = str(Path(library_path).resolve())
         library = FortranCoreNative._LIBRARIES.get(resolved)
+        metadata = {} if api is None else dict(api.metadata)
+        published_path = Path(resolved).with_suffix(".api.yaml")
+        # The library publishes its loader paths and ownership/release metadata
+        # beside its executable, including when a caller has just its entry.
+        if published_path.is_file() and (api is None or library is None):
+            from .compiled_program_api import load_api
+
+            metadata.update(load_api(published_path).get("metadata") or {})
+        self._metadata = metadata
         if library is None:
             if os.name == "nt" and hasattr(os, "add_dll_directory"):
-                metadata = {} if api is None else dict(api.metadata)
-                # Compilation appends its selected runtime paths to the API it
-                # publishes beside the DLL.  Callers often still hold the
-                # emitter's pre-build API object, so the artifact's own exact
-                # contract is authoritative for loader dependencies.
-                published_path = Path(resolved).with_suffix(".api.yaml")
-                if published_path.is_file():
-                    from .compiled_program_api import load_api
-
-                    published = load_api(published_path)
-                    metadata = {
-                        **metadata,
-                        **dict(published.get("metadata") or {}),
-                    }
                 for dependency in metadata.get("runtime_dependencies", ()):
                     dependency_path = Path(str(dependency["path"])).resolve()
                     directory = str(dependency_path.parent)
@@ -9288,7 +9285,6 @@ class FortranCoreNative:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t,
         ]
         self._packed = function
-        metadata = {} if api is None else api.metadata
         self._owned_contract = metadata.get("owned_sequence_results", {}).get(entry_record.name)
         self._release = None
         if self._owned_contract:
@@ -9342,7 +9338,7 @@ class FortranCoreNative:
         # Local sequence workspaces are caller-owned in Fortran. Publish the
         # capacity of the actual allocations through the EXISTING descriptor,
         # just as C/LLVM publish their privately owned root allocations.
-        metadata = {} if self._api is None else dict(self._api.metadata)
+        metadata = self._metadata if hasattr(self, "_metadata") else self._api.metadata
         descriptors = {int(item["sequence_id"]): item for item in
             (metadata.get("sequence_tables") or {}).get(self._entry_record.name, ())}
         pointer_parameters = {
