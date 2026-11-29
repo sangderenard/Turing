@@ -8507,6 +8507,10 @@ def emit_module(
                 == int(descriptor.sequence_id)
                 and str(record.get("lowering") or "").startswith("immutable")
             ), None)
+            if materialization is None and function_name in owned_results:
+                proved = owned_results[function_name]
+                if int(descriptor.sequence_id) == proved.data_id:
+                    materialization = "builtins.bytes"
             surfaces.append({
                 "output_index": int(output_index),
                 "sequence_id": int(descriptor.sequence_id),

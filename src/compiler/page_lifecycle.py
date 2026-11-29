@@ -591,6 +591,7 @@ PAGE_LIFECYCLE: dict[str, PageLifecycle] = {
     "source_named_tuple_layout": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),
     "source_owned_sequence_return": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "local_bytearray_return": PageLifecycle(EMISSION, EMISSION, EMISSION),
+    "forwarded_local_bytes_return": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "source_parameter_default": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),
     "source_parameter_memory_contract": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),
     "source_private_dynamic_sequence": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),

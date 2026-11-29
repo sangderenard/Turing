@@ -10,7 +10,7 @@ from .source_sequence_lifetime import _builtin_call, _fact, _same_origin, valida
 from .source_sequence_selection import sequence_selection
 
 
-def _current_source(module, name, sid):
+def _current_source(module, name, sid, *, call_authority=None):
     function = module.functions.get(name)
     table = module.sequence_tables.get(name)
     if function is None or table is None:
@@ -27,7 +27,7 @@ def _current_source(module, name, sid):
                if op.op == "Ret" and not op.attributes.get("fault_exit")]
     if returns != [(sid,)]:
         return None
-    entry = public_source_entry(module, name)
+    entry = (call_authority,) if call_authority is not None else public_source_entry(module, name)
     selected = sequence_selection(module, name, sid)
     if entry is None or selected is None or selected.arms:
         return None

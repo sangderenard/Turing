@@ -12297,6 +12297,8 @@ def _field_slot_ops(
         aggregate_kind = attributes.get("aggregate_kind")
         snapshot = (aggregate_kind == "tuple" and (
             attributes.get("producer_kind") == "aggregate_materialization"
+            or (attributes.get("variadic_positional_parameter")
+                and attributes.get("source_aggregate_layout_row"))
             or (
                 attributes.get("producer_kind") == "aggregate"
                 and isinstance(data.get("expr_obj"), ast.Tuple)
@@ -69923,6 +69925,8 @@ def _run_source_lowering(lowering, *args: Any, **kwargs: Any):
                 integrate_owned_record_public_returns(module, result[1], result[2])
                 from .source_local_bytearray_return import publish as publish_local_bytearray_returns
                 publish_local_bytearray_returns(module, result[1], result[2])
+                from .source_forwarded_local_bytes import publish as publish_forwarded_local_bytes
+                publish_forwarded_local_bytes(module, result[1], result[2])
             try:
                 from .identity_concordance import CorrelationTable
                 _bars.substage("build final concordance correlation table")

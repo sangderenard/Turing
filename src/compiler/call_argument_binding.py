@@ -77,6 +77,26 @@ def _variadic_parameter_layout(graph: Any) -> tuple[str | None, str | None]:
     )
 
 
+def positional_variadic_tail(call, signature, inputs):
+    """Return the direct positional tail in Python order after fixed argument binding."""
+    fixed = (*signature.posonlyargs, *signature.args)
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        raise ValueError("variadic call with starred arguments requires a proved expanded input")
+    names = {param.arg for param in (*signature.args, *signature.kwonlyargs)}
+    supplied = {param.arg for param in fixed[:len(call.args)]}
+    for kw in call.keywords:
+        if kw.arg is None:
+            raise ValueError("variadic call requires an exact separate keyword binding")
+        if kw.arg not in names or kw.arg in supplied:
+            raise ValueError("variadic call has no distinct declared keyword binding")
+        supplied.add(kw.arg)
+    roles = tuple(f"arg:{i}" for i in range(len(fixed), len(call.args)))
+    values = {role: parent for parent, role in inputs if role in roles}
+    if len(values) != len(roles):
+        raise ValueError("variadic input has an unresolved positional argument")
+    return tuple((values[role], role) for role in roles)
+
+
 def _callsite_parameter_name(
     role: str,
     receiver: str | None,
@@ -96,7 +116,7 @@ def _callsite_parameter_name(
         return str(positional[position])
     if str(role) == "operand" and receiver is not None:
         return str(receiver)
-    if str(role).startswith("kw:"):
+    if str(role).startswith(("kw:", "variadic:")):
         return str(role).split(":", 1)[1]
     return None
 

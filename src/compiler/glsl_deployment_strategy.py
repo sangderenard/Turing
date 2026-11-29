@@ -6824,7 +6824,7 @@ def _build_shell_hierarchy_plan(
                         if receiver_parameter is not None
                         else declaration_receiver_parameter
                     )
-                elif role.startswith("kw:"):
+                elif role.startswith(("kw:", "variadic:")):
                     name = role.split(":", 1)[1]
                 elif role.startswith("closure:"):
                     name = role.split(":", 1)[1]
