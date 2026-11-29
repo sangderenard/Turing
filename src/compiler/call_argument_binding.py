@@ -37,10 +37,9 @@ def _method_parameter_layout(graph: Any) -> tuple[
 
     metadata = graph.graph
     all_parameters = tuple(metadata.get("function_parameters", ()))
-    positional = tuple(
-        metadata.get("positional_parameters", ())
-        or all_parameters
-    )
+    # An explicit empty tuple is the authored signature of f(*args) or
+    # f(*, key). Only older graphs lacking the layout need the fallback.
+    positional = tuple(metadata.get("positional_parameters", all_parameters))
     binding = metadata.get("method_binding")
     receiver = None
     if binding == "instance":
