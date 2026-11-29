@@ -18,7 +18,7 @@ import stat
 import time
 import uuid
 
-from meowdoku import access, account_content, page_abi, schema_version
+from meowdoku import access, account_content, page_abi, publication_reconciliation, schema_version
 
 SCHEMA_VERSION = 3
 PAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -67,6 +67,7 @@ def connect(path):
     db.execute("CREATE INDEX IF NOT EXISTS authored_pages_bundle ON authored_pages(bundle_root) WHERE bundle_root IS NOT NULL")
     db.execute("CREATE INDEX IF NOT EXISTS authored_pages_bundle_route ON authored_pages(bundle_route) WHERE bundle_route IS NOT NULL")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS authored_pages_bake ON authored_pages(source_page_id) WHERE source_page_id IS NOT NULL")
+    publication_reconciliation.declare(db)
     account_content.prepare(db)
     db.commit()
     return db
@@ -395,7 +396,10 @@ def listing(db, *, site, actor=None, author=None, mine=False, shared=False, caps
             break
     for page in pages:
         page["page_contract"] = json.loads(page["page_contract"]) if page["page_contract"] else None
-    return pages
+    if not mine and not shared:
+        pages.extend(publication_reconciliation.public_feed(db, author, limit))
+        pages.sort(key=lambda p: (p["updated_at"], p["id"]), reverse=True)
+    return pages[:limit]
 
 
 def read(db, page_id, *, site, actor=None, path="index.html"):
@@ -407,6 +411,11 @@ def read_asset(db, page_id, *, site, actor=None, path="index.html"):
     if not isinstance(page_id, str) or not PAGE_ID.fullmatch(page_id):
         raise PageError("page not found", 404)
     row = db.execute("SELECT p.*,u.username AS author FROM authored_pages p JOIN users u ON u.id=p.owner_id WHERE p.id=?", (page_id,)).fetchone()
+    if row is None:
+        replica = publication_reconciliation.release(db, page_id)
+        if replica:
+            data, media_type = publication_reconciliation.asset(replica, path)
+            return data, media_type, "release"
     if row is None or (site == "release" and row["stage"] != "release") or (site == "dev" and row["stage"] != "release" and row["owner_id"] != actor):
         raise PageError("page not found", 404)
     if row["kind"] == "upload":
@@ -456,6 +465,10 @@ def release_product_shell(db, page_id, origin):
     if not origin:
         raise PageError("separate product origin is unavailable", 503)
     row = db.execute("SELECT title FROM authored_pages WHERE id=? AND stage='release'", (page_id,)).fetchone()
+    if not row:
+        replica = publication_reconciliation.release(db, page_id)
+        if replica:
+            row = replica[1]
     if not row or not PAGE_ID.fullmatch(page_id):
         raise PageError("page not found", 404)
     title = html.escape(row["title"], quote=True)
@@ -479,6 +492,10 @@ def descriptor(db, page_id, *, site, actor=None, caps=()):
     if not isinstance(page_id, str) or not PAGE_ID.fullmatch(page_id):
         raise PageError("page not found", 404)
     row = db.execute("SELECT owner_id,stage,page_contract FROM authored_pages WHERE id=?", (page_id,)).fetchone()
+    if row is None:
+        replica = publication_reconciliation.release(db, page_id)
+        if replica:
+            return {"id": page_id, "page_contract": replica[1]["page_contract"], "writer": replica[0]}
     if row is None or (row["stage"] != "release" and not _may_read_post(db, page_id, row["owner_id"], actor, caps)):
         raise PageError("page not found", 404)
     return {"id": page_id, "page_contract": json.loads(row["page_contract"]) if row["page_contract"] else None}
@@ -516,9 +533,10 @@ def bundle_asset_ref(db, url, *, site, actor=None):
                      "(stage='release' OR (?='dev' AND owner_id=?)) "
                      "ORDER BY CASE stage WHEN 'release' THEN 0 ELSE 1 END LIMIT 1",
                      (route, site, actor)).fetchone()
-    if row is None:
+    replica_id = publication_reconciliation.bundle_alias(db, route, match[3], row["id"] if row else None)
+    if row is None and not replica_id:
         raise PageError("page asset not found", 404)
-    return row["id"], match[3]
+    return (row["id"] if row else replica_id), match[3]
 
 
 def comment_kind():
