@@ -41,7 +41,7 @@
   <section id="author-heading" hidden><div class="section-head"><h2 id="author-title"></h2><a href="/">All authors</a></div></section>
   <section aria-label="Released pages"><div class="section-head"><div><h2>Public feed</h2><p>Released pages anyone can visit.</p></div><span class="views" role="group" aria-label="View"><button id="view-icons" type="button" aria-pressed="true">Icons</button><button id="view-thread" type="button" aria-pressed="false">Thread</button></span><span id="release-count" class="count"></span></div>
     <div id="feed" class="grid"></div></section>
-  <section id="dev-section" aria-label="Your dev pages" hidden><div class="section-head"><div><h2>In development</h2><p>Only you can preview these pages on the development server.</p></div><span id="dev-count" class="count"></span></div>
+  <section id="dev-section" aria-label="Development posts" hidden><div class="section-head"><div><h2>In development</h2><p>Your posts and posts their creators shared with you.</p></div><span id="dev-count" class="count"></span></div>
     <div id="dev-feed" class="grid"></div></section>
   <section id="publish" class="publish" hidden>
     <div class="eyebrow">Creator space</div>
@@ -54,6 +54,7 @@
       <label><input id="public-copy" type="checkbox" required> I understand this creates a readable copy for publication.</label>
       <button type="submit">Create dev page</button>
     </form>
+    <div id="default-audience"></div>
     <h3>My pages</h3>
     <div id="mine" class="grid"></div>
   </section>

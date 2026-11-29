@@ -14,9 +14,10 @@ import uuid
 
 from meowdoku import schema_version
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ID = re.compile(r'[0-9a-f]{32}\Z')
 SCOPES = ('personal', 'group', 'public')
+PAGE_AUDIENCES = ('personal', 'group', 'friends', 'developers')
 
 
 class AccessError(Exception):
@@ -43,7 +44,7 @@ DDL = (
         PRIMARY KEY(group_id,user_id))""",
     """CREATE TABLE IF NOT EXISTS account_content_access (
         content_kind TEXT NOT NULL, content_key TEXT NOT NULL,
-        visibility TEXT NOT NULL CHECK(visibility IN ('personal','group','public')),
+        visibility TEXT NOT NULL CHECK(visibility IN ('personal','group','public','friends','developers')),
         group_id TEXT REFERENCES account_content_groups(id), revision INTEGER NOT NULL,
         signed_off_by INTEGER REFERENCES users(id), signed_off_at REAL,
         updated_by INTEGER NOT NULL REFERENCES users(id), updated_at REAL NOT NULL,
@@ -59,14 +60,29 @@ DDL = (
 
 
 def prepare(db):
-    # Shared schema_version.declare can commit. Call before all business writes,
-    # then reacquire and recheck so revocations and content changes stay atomic.
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+    db.execute(schema_version.SCHEMA_TABLE_DDL)
+    version = db.execute("SELECT version FROM schema_version WHERE module='account_content'").fetchone()
+    if version and version[0] > SCHEMA_VERSION:
+        raise schema_version.SchemaVersionError('account_content', version[0], SCHEMA_VERSION)
+    # Version 1's CHECK admitted three scopes. Preserve its existing grants and
+    # revision/sign-off history while extending the same policy table.
+    old = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='account_content_access'").fetchone()
+    migrate = old is not None and "'friends'" not in old[0]
+    if migrate:
+        db.execute("ALTER TABLE account_content_access RENAME TO account_content_access_v1")
+    for sql in DDL:
+        db.execute(sql)
+    if migrate:
+        db.execute("INSERT INTO account_content_access SELECT * FROM account_content_access_v1")
+        db.execute("DROP TABLE account_content_access_v1")
+    # declare commits a version change. Publish the schema and version together,
+    # then reacquire and check before the caller's revocation or content write.
     schema_version.declare(db, 'account_content', SCHEMA_VERSION)
     if not db.in_transaction:
         db.execute('BEGIN IMMEDIATE')
         schema_version.declare(db, 'account_content', SCHEMA_VERSION)
-    for sql in DDL:
-        db.execute(sql)
 
 
 def administrator(db, actor):
@@ -95,10 +111,18 @@ def policy(db, kind, key):
                                      signed_off_by=None, signed_off_at=None)
 
 
-def can_read(db, kind, key, owner, actor, *, allow_admin=False):
+def can_read(db, kind, key, owner, actor, *, allow_admin=False, caps=()):
     if actor is not None and (actor == owner or (allow_admin and administrator(db, actor))):
         return True
     access = policy(db, kind, key)
+    if access['visibility'] == 'developers':
+        from meowdoku import permission_groups
+        return actor is not None and 'dev_ui' in caps and 'dev' in permission_groups.authority(db, actor)['groups']
+    if access['visibility'] == 'friends':
+        from meowdoku import messaging
+        # A new accounts database may not have handled any contact requests.
+        contacts = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_contacts'").fetchone()
+        return actor is not None and bool(contacts) and messaging._mutual(db, owner, actor)
     return access['visibility'] == 'public' or (access['visibility'] == 'group'
            and group_role(db, access['group_id'], actor) is not None)
 
@@ -110,7 +134,8 @@ def set_access(db, kind, key, owner, actor, body):
     if not isinstance(body, dict) or set(body) != {'visibility','group_id','expected_revision','sign_off'}:
         raise AccessError('expected visibility, group_id, expected_revision and sign_off')
     visibility, group, expected = body['visibility'], body['group_id'], body['expected_revision']
-    if (visibility not in SCOPES or type(expected) is not int or expected < 0
+    allowed = PAGE_AUDIENCES if kind in ('authored_page', 'authored_page_default') else SCOPES
+    if (visibility not in allowed or type(expected) is not int or expected < 0
             or type(body['sign_off']) is not bool):
         raise AccessError('invalid sharing policy')
     if visibility == 'group':

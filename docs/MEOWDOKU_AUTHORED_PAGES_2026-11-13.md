@@ -11,7 +11,7 @@ one of two explicit stages:
 
 | Stage | Development server | Stable server |
 |---|---|---|
-| `dev` | Owner can preview the page and see it in their feed. | No feed entry or direct page access. |
+| `dev` | Creator can preview the executable. The post audience can read development metadata. | Creator and chosen audience can read post metadata. Raw draft assets remain private to the development host. |
 | `release` | Visible to readers. | Visible in the public feed, author listing, and direct page URL. |
 
 Returning a page to `dev` immediately removes stable reads, including its
@@ -59,6 +59,34 @@ the same owner and retention checks; a row-tool result is not a page bundle.
 The existing bundle shell's absolute `/site/programs/<slug>/versions/<version>/`
 asset URLs resolve through the same stage and owner gate. The trusted builder
 must choose a unique account-specific slug; registration refuses route collisions.
+
+## Development-post audiences
+
+The creator's post starts personal. The post audience and the default for new
+posts can each be set to personal, mutual friends, the ranked developer group,
+or one of the creator's existing account groups. Each choice uses the
+revision-checked account content policy. Changing a default affects future
+posts. Sharing a post allows signed-in readers to see its title, description,
+declared page contract and comments. Only the creator can change its sharing
+or open the existing development-server executable preview. Baking a public
+release still creates a distinct publication.
+
+The signed-in feed lists received posts under In development. A post opens
+at `/p/<id>/?view=development`. The authorized metadata route and comments
+recheck current membership, including mutual contact status. The opt-in feed
+query is `/api/pages?shared=1`. Owners read and write the post audience at
+`/api/pages/<id>/access`, and their default at `/api/pages/access-default`.
+The POST body uses the account content fields `visibility`, `group_id`,
+`expected_revision` and `sign_off`. Sharing a development post always uses
+`sign_off: false`. The publication currently has no owner-confirmed link to
+an opened project's identity. The development view displays the published
+page ABI when present; a project workspace or project.yaml stays outside it.
+
+Account content schema 2 extends the existing visibility constraint. The
+first upgraded service preserves existing policies and their sign-off history
+in one transaction. Previous code refuses a newer schema. Both managed
+instances and any sibling writer of account content must use schema 2 before
+the owner enables the upgraded account database.
 
 ## Public product view
 
