@@ -1561,6 +1561,48 @@ def _exact_source_literal_values(graph_obj: Any) -> dict[int, Any]:
     return literals
 
 
+def _proven_operand_abi_cell(book: Any, scope: Any, value_id: int) -> Any:
+    """The VALUE_TYPE_ABI cell of one operand a structural fold read.
+
+    This copy's own row when it has one.  An operand the fold consumed (the
+    ``1u`` of ``x + 1u``) may have no row in this copy; then the same value
+    of another copy of the same function, but only when its single scalar
+    arm cites an ANNOTATION_DECLARATION: an authored annotation is the same
+    declaration in every copy, unlike a specialized formal.  Never a guess:
+    no such row, no cell (issue 250c1b07).
+    """
+
+    from .concordance_declarations import (
+        ANNOTATION_DECLARATION, VALUE_TYPE_ABI,
+    )
+
+    own = book.latest_ref(VALUE_TYPE_ABI, (scope, int(value_id)))
+    if own is not None:
+        return own
+    if not (isinstance(scope, tuple) and len(scope) == 2):
+        return None
+    page = book.pages.get(VALUE_TYPE_ABI.name)
+    if page is None:
+        return None
+    found = []
+    for row in page.rows():
+        if not (isinstance(row, tuple) and len(row) == 2
+                and isinstance(row[0], tuple) and len(row[0]) == 2
+                and row[0][0] == scope[0] and row[0] != scope
+                and int(row[1]) == int(value_id)):
+            continue
+        abi = page.latest(row)
+        arms = tuple(getattr(abi, "physical_alternatives", ()))
+        if (len(arms) == 1 and arms[0].storage == "scalar"
+                and arms[0].rank == 0 and not arms[0].shape
+                and any(cell.page == ANNOTATION_DECLARATION
+                        for cell in arms[0].source_cells)):
+            found.append((arms[0].dtype, book.latest_ref(VALUE_TYPE_ABI, row)))
+    if len({dtype for dtype, _cell in found}) != 1:
+        return None
+    return found[0][1]
+
+
 def _local_scalar_literal_evidence(
     book: Any, graph: Any, value_id: int, attributes: Mapping[str, Any],
 ) -> tuple:
@@ -31661,6 +31703,62 @@ def _class_surface_ssa_program(
                     shape_identity_book, graph_obj, materialized_value_id,
                     attributes,
                 ))
+                # Program: GLSL ``uint bump(uint x) { return x + 1u; }`` called
+                # as ``bump(7u)``.  The planner's structural fold proved
+                # ``x + 1u`` == 8 (a PROVEN_LITERAL row) and the shell made it
+                # a Const uint32, but the receipt cited only the copy's
+                # canonical identity, which has no VALUE_TYPE_ABI row of its
+                # own, so the audit read the Python int default (int64).
+                # Cite the fold's PROVEN_LITERAL cell and the VALUE_TYPE_ABI
+                # cell of every operand the fold read (this copy's row, else
+                # an authored-annotation row of another copy:
+                # ``_proven_operand_abi_cell``); the audit accepts the width
+                # only when all of them agree.  Only when every operand has
+                # such a row, and only for a value with no ABI row of its own
+                # (issue 250c1b07).
+                from .concordance_declarations import (
+                    PROVEN_LITERAL as _PROVEN_LITERAL,
+                    VALUE_TYPE_ABI as _VALUE_TYPE_ABI,
+                )
+
+                proven_cell = shape_identity_book.latest_ref(
+                    _PROVEN_LITERAL,
+                    (
+                        str(graph_obj.graph.get("function_name")),
+                        materialized_value_id,
+                    ),
+                )
+                if (
+                    proven_cell is not None
+                    and source_identity is not None
+                    and isinstance(source_identity.row, tuple)
+                    and len(source_identity.row) == 2
+                    and shape_identity_book.latest_ref(
+                        _VALUE_TYPE_ABI, source_identity.row,
+                    ) is None
+                ):
+                    operand_ids = {
+                        int(cause.row[1])
+                        for cause, _stage in shape_identity_book.edges_into(
+                            proven_cell,
+                        )
+                        if cause.page.name == "canonical_value"
+                        and isinstance(cause.row, tuple)
+                        and len(cause.row) == 2
+                        and int(cause.row[1]) != materialized_value_id
+                    }
+                    operand_abis = [
+                        _proven_operand_abi_cell(
+                            shape_identity_book, source_identity.row[0],
+                            operand_id,
+                        )
+                        for operand_id in sorted(operand_ids)
+                    ]
+                    if operand_ids and all(
+                        abi is not None for abi in operand_abis
+                    ):
+                        evidence.append(proven_cell)
+                        evidence.extend(operand_abis)
                 if source_identity is not None or evidence:
                     constant_source_cells[materialized_value_id] = tuple(
                         dict.fromkeys((

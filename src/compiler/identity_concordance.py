@@ -11745,6 +11745,74 @@ class CorrelationTable:
                     upper = (1 << (bits - (1 if layout.kind == "int" else 0))) - 1
                     if lower <= literal <= upper:
                         authored_domains.append(width)
+            # Program: GLSL ``uint bump(uint x) { return x + 1u; }`` called
+            # as ``bump(7u)``.  Wrong record: the planner's structural fold
+            # proved ``x + 1u`` == 8 and the shell materialized a Const
+            # uint32 citing only the copy's canonical identity, which has no
+            # VALUE_TYPE_ABI row; the audit read int64.  Rule: a receipt
+            # citing the fold's PROVEN_LITERAL (same value id, same literal)
+            # and one VALUE_TYPE_ABI cell for every canonical operand the
+            # fold read, each a single scalar arm of this dtype, declares the
+            # domain, width-checked as above.  An operand ABI from another
+            # copy of the function counts only when its arm cites an
+            # ANNOTATION_DECLARATION (issue 250c1b07).
+            from .concordance_declarations import PROVEN_LITERAL as _PROVEN
+            proven_cells = [
+                cell for cell in materialization_sources
+                if cell.page == _PROVEN and isinstance(cell.row, tuple)
+                and len(cell.row) == 2 and int(cell.row[1]) == int(value_id)
+            ]
+            own_canonical = [
+                cell for cell in materialization_sources
+                if cell.page == _CANONICAL and isinstance(cell.row, tuple)
+                and len(cell.row) == 2 and int(cell.row[1]) == int(value_id)
+            ]
+            if (not authored_domains and len(proven_cells) == 1
+                    and len(own_canonical) == 1
+                    and book.page(_PROVEN).cell(
+                        proven_cells[0].row, proven_cells[0].column,
+                    ) == literal):
+                own_scope = own_canonical[0].row[0]
+                operand_ids = {
+                    int(cause.row[1])
+                    for cause, _stage in book.edges_into(proven_cells[0])
+                    if cause.page == _CANONICAL
+                    and isinstance(cause.row, tuple) and len(cause.row) == 2
+                    and int(cause.row[1]) != int(value_id)
+                }
+                operand_abis = {}
+                consistent = bool(operand_ids)
+                for abi_cell in materialization_sources:
+                    if (abi_cell.page != VALUE_TYPE_ABI
+                            or int(abi_cell.row[1]) == int(value_id)):
+                        continue
+                    abi = book.page(VALUE_TYPE_ABI).cell(abi_cell.row, abi_cell.column)
+                    arms = tuple(getattr(abi, "physical_alternatives", ()))
+                    same_copy = abi_cell.row[0] == own_scope
+                    same_function = (
+                        isinstance(abi_cell.row[0], tuple)
+                        and isinstance(own_scope, tuple)
+                        and len(abi_cell.row[0]) == len(own_scope) == 2
+                        and abi_cell.row[0][0] == own_scope[0]
+                    )
+                    if (len(arms) != 1 or arms[0].storage != "scalar"
+                            or arms[0].rank != 0 or arms[0].shape
+                            or arms[0].dtype != str(dtype)
+                            or not (same_copy or (same_function and any(
+                                cell.page == ANNOTATION_DECLARATION
+                                for cell in arms[0].source_cells)))):
+                        consistent = False
+                        break
+                    operand_abis[int(abi_cell.row[1])] = abi_cell
+                layout = resolve(str(dtype))
+                if (consistent and set(operand_abis) == operand_ids
+                        and layout is not None
+                        and layout.kind in {"int", "uint"}):
+                    bits = layout.byte_size * 8
+                    lower = -(1 << (bits - 1)) if layout.kind == "int" else 0
+                    upper = (1 << (bits - (1 if layout.kind == "int" else 0))) - 1
+                    if lower <= literal <= upper:
+                        authored_domains.append(str(dtype))
             if len(set(authored_domains)) == 1:
                 expected_dtype = authored_domains[0]
             discrepancies = []
