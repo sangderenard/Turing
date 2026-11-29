@@ -1248,3 +1248,47 @@ def test_folded_arithmetic_actual_keeps_declared_width():
     iwords = np.zeros(2, dtype=np.int32)
     prepare_artifact_execution(artifact, {names['iwords']: iwords}).run()
     assert iwords.tolist() == [2147483647, 6]
+
+
+def test_folded_actual_declaration_fallback_boundaries(monkeypatch):
+    # Review ef22a0f4: the fallback of _source_declared_scalar_dtype (an
+    # argument no binding declares takes its own local_scalar_annotation)
+    # holds only for a Constant whose declaration is a row of the caller's
+    # own authored function.  A non-Constant node, a row owned by another
+    # function, and a bare literal with no declaration (a plain Python
+    # ``dec(7)``) all declare nothing.
+    from types import SimpleNamespace
+    import networkx as nx
+    from src.compiler import identity_concordance
+    from src.compiler.concordance_declarations import ANNOTATION_DECLARATION
+    from src.compiler.glsl_deployment_strategy import (
+        _source_declared_scalar_dtype,
+    )
+    own = ('glsl', 'main', '__glsl_literal_0')
+    foreign = ('glsl', 'dec', '__glsl_literal_0')
+    rows = {own: SimpleNamespace(annotation='int32'),
+            foreign: SimpleNamespace(annotation='int32')}
+    page = SimpleNamespace(latest=lambda row: rows.get(tuple(row)))
+    book = SimpleNamespace(pages={ANNOTATION_DECLARATION.name: page},
+                           latest_ref=lambda *_args: None)
+    monkeypatch.setattr(identity_concordance, 'current_identity_book',
+                        lambda: book)
+    G = nx.DiGraph()
+    G.graph.update(authored_function_identity=('glsl', 'main'),
+                   identity_table={})
+
+    def annotated(row):
+        cell = SimpleNamespace(page=ANNOTATION_DECLARATION, row=row)
+        return {'local_scalar_annotation': ('int32', cell)}
+
+    G.add_node(1, type='Constant', op='const', value=-2147483648,
+               attributes=annotated(own))
+    G.add_node(2, type='Constant', op='const', value=7,
+               attributes=annotated(foreign))
+    G.add_node(3, type='BinOp', op='sub', attributes=annotated(own))
+    G.add_node(4, type='Constant', op='const', value=7, attributes={})
+    graph = SimpleNamespace(G=G)
+    assert _source_declared_scalar_dtype(graph, 1) == 'int32'
+    assert _source_declared_scalar_dtype(graph, 2) is None
+    assert _source_declared_scalar_dtype(graph, 3) is None
+    assert _source_declared_scalar_dtype(graph, 4) is None

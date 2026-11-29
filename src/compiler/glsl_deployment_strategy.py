@@ -23447,13 +23447,16 @@ def _source_declared_scalar_dtype(graph: Any, node_id: int) -> str | None:
     # formal materialized -2147483648 as int64, and final concordance
     # refused "materialization dtype='int64', exact integer domain='int32'".
     # Rule: an argument no binding declares takes its own declaration, when
-    # that declaration is a row of the caller's authored function whose
-    # annotation states the same dtype.
+    # it is a Constant (the fold's result; any other node kind is an
+    # authored value whose width its bindings state, so it declares nothing
+    # here) and that declaration is a row of the caller's authored function
+    # whose annotation states the same dtype (review ef22a0f4).
     if int(node_id) not in graph.G:
         return None
-    local = (graph.G.nodes[int(node_id)].get("attributes") or {}).get(
-        "local_scalar_annotation"
-    )
+    data = graph.G.nodes[int(node_id)]
+    if data.get("type") not in {"Constant", "Const", "const"}:
+        return None
+    local = (data.get("attributes") or {}).get("local_scalar_annotation")
     if not isinstance(local, (tuple, list)) or len(local) != 2:
         return None
     width, cell = local
