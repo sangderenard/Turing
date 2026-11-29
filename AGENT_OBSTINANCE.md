@@ -1,5 +1,9 @@
 # Agent Obstinance
 
+## 2026-11-29 - starting a compiler audit outside the two-slot allocation
+
+I started the mapping concordance audit while the bootstrap coordinator had both compile slots in use. The audit itself calls `lower_ast_source_to_ssa`. Its start overlapped the whole-bootstrap and named-region jobs. The named-region job stopped in the same interval. Its termination cause is unknown. I recorded the overlap with the slot owner and obtained a slot before running the next compiler trace.
+
 ## 2026-11-19 - treating the service wrapper as the stack owner
 
 I first attached Llama's stop/start to `Apache-Service.ps1` and told the owner to recycle its task manually. The actual stack owner is Apache's piped-log supervisor, which runs when the Windows service starts and exits when it stops. The wrapper change would not have covered service resets outside that script, and the manual step contradicted the owner's instruction. I removed that wrapper change and put the hosted task in the supervisor's declared lifecycle. The detour cost an extra implementation and test pass; the live task was not changed.
