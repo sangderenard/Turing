@@ -520,6 +520,41 @@ def test_mixed_width_atomics_fan_one_body_per_element_type_at_depth_zero():
     assert iwords.tolist() == [7, 5]
 
 
+def _record_bump_call_edges():
+    """Patch the called inventory to record each ``bump`` call edge.
+
+    Returns the patcher and ``{call_id: {class spellings}}`` for formal ``x``:
+    what the inventory saw per edge, so a test can show each edge's rank-0
+    actual was spelled with its dtype (``int[uint32]``), not bare ``int``.
+    """
+    from unittest import mock
+    from src.compiler import called_inventory
+    original = called_inventory.post_call_edge_actual
+    seen = {}
+
+    def record(book, callee, formal, scope, call_id, spelling, *a, **k):
+        if str(callee) == 'bump' and str(formal) == 'x':
+            seen.setdefault(int(call_id), set()).add(str(spelling))
+        return original(book, callee, formal, scope, call_id, spelling,
+                        *a, **k)
+    return mock.patch.object(
+        called_inventory, 'post_call_edge_actual', record), seen
+
+
+def _bump_calls(module, entry):
+    """``[(plan_callsite_id, callee, actual dtype)]`` of entry's bump calls:
+    the physical target each call edge selected."""
+    calls = []
+    for block in module.functions[entry].blocks.values():
+        for instr in block.instrs:
+            callee = str((instr.attributes or {}).get('callee') or '')
+            if (instr.op == 'Call' and '__bump' in callee
+                    and '__planned_region' not in callee):
+                calls.append((instr.attributes.get('plan_callsite_id'),
+                              callee, instr.args[0].dtype))
+    return calls
+
+
 def test_scalar_span_element_reads_fan_one_body_per_element_dtype_at_depth_zero():
     import tempfile
     from pathlib import Path
@@ -564,7 +599,8 @@ def main(uwords, iwords):
     depth_zero = with_expansion_policy(active_contract(), {
         'inline_depth': 0, 'custom_version_depth': 0, 'unroll_depth': 0,
     })
-    with scoped_work_contract(depth_zero):
+    recorder, spellings = _record_bump_call_edges()
+    with recorder, scoped_work_contract(depth_zero):
         module, _outputs, exports = lower_ast_source_to_ssa(
             source, 'main', extraction_contract=contract,
             python_bindings={'AbstractTensor': AbstractTensor},
@@ -574,6 +610,18 @@ def main(uwords, iwords):
               if '__bump' in name and '__planned_region' not in name]
     assert len(bodies) == 2, bodies
     entry = exports[0]
+    # Each call edge reached the inventory with its rank-0 dtype, and each
+    # selected its own physical target: the uint32 read calls one body, the
+    # int32 read the other (11acb707 comment 940, 0c938b90 comment 951).
+    assert sorted(spellings.values(), key=sorted) == [
+        {'int[int32]'}, {'int[uint32]'}], spellings
+    calls = _bump_calls(module, entry)
+    assert len(calls) == 2, calls
+    assert len({callee for _, callee, _ in calls}) == 2, calls
+    assert {callee for _, callee, _ in calls} == set(bodies), calls
+    assert sorted(dtype for _, _, dtype in calls) == ['int32', 'uint32']
+    for call_id, _callee, dtype in calls:
+        assert spellings[int(call_id)] == {f'int[{dtype}]'}, (calls, spellings)
     names = dict(module.functions[entry].metadata['parameter_names'])
     emitted = emit_ssa_function_to_llvm(module, entry)
     assert not emitted.shortfalls
@@ -628,7 +676,8 @@ def main(iwords):
     depth_zero = with_expansion_policy(active_contract(), {
         'inline_depth': 0, 'custom_version_depth': 0, 'unroll_depth': 0,
     })
-    with scoped_work_contract(depth_zero):
+    recorder, spellings = _record_bump_call_edges()
+    with recorder, scoped_work_contract(depth_zero):
         module, _outputs, exports = lower_ast_source_to_ssa(
             source, 'main', extraction_contract=contract,
             python_bindings={'AbstractTensor': AbstractTensor},
@@ -638,6 +687,16 @@ def main(iwords):
               if '__bump' in name and '__planned_region' not in name]
     assert len(bodies) == 1, bodies
     entry = exports[0]
+    # Both edges entered the rank-0 dtype spelling with one known dtype
+    # (not bare ``int``), and both calls selected the one shared body.
+    assert len(spellings) == 2, spellings
+    (spelled,) = {frozenset(v) for v in spellings.values()}
+    (spelled,) = spelled
+    assert spelled.startswith('int[') and spelled.endswith(']'), spellings
+    calls = _bump_calls(module, entry)
+    assert len(calls) == 2, calls
+    assert {callee for _, callee, _ in calls} == set(bodies), calls
+    assert {int(call_id) for call_id, _, _ in calls} == set(spellings), calls
     names = dict(module.functions[entry].metadata['parameter_names'])
     emitted = emit_ssa_function_to_llvm(module, entry)
     assert not emitted.shortfalls
