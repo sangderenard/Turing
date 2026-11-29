@@ -99,6 +99,46 @@ function audienceEditor(path, label) {
 }
 
 
+function projectEditor(pageId) {
+  const details = element("details", "");
+  const summary = element("summary", "Project contracts");
+  details.append(summary);
+  const path = "/api/pages/" + pageId + "/project";
+  let loading = false;
+  details.ontoggle = async () => {
+    if (!details.open || loading) return;
+    loading = true;
+    try {
+      let state = await request(path);
+      const selector = (label, empty, values, selected) => {
+        const wrap = element("label", label + " ");
+        const select = document.createElement("select");
+        for (const value of ["", ...values]) {
+          const option = element("option", value || empty);
+          option.value = value; select.append(option);
+        }
+        select.value = selected || ""; wrap.append(select); details.append(wrap);
+        return select;
+      };
+      const project = selector("Opened project", "No project", state.projects, state.project);
+      const input = selector("Input bindings", "No input contract", state.input_names, state.input_name);
+      const save = element("button", "Save contracts to this post");
+      save.type = "button";
+      save.onclick = async () => {
+        save.disabled = true;
+        try {
+          state = await post(path, {project: project.value || null, input_name: input.value || null, revision: state.revision});
+          note("Contracts saved for the post audience.");
+        } catch (error) {
+          note(error.message); details.replaceChildren(summary); loading = false; details.open = false;
+        } finally { save.disabled = false; }
+      };
+      details.append(save);
+    } catch (error) { note(error.message); loading = false; details.open = false; }
+  };
+  return details;
+}
+
 function card(page, mine = false) {
   const box = element("article", ""); box.className = "card"; box.dataset.page = page.id;
   const assetRoot = "/p/" + page.id + "/";
@@ -165,7 +205,7 @@ function card(page, mine = false) {
           $("mine").querySelector(`[data-page="${result.id}"] .poster`)?.focus();
         } catch (error) { note(error.message); }
       };
-      actions.append(bake, audienceEditor("/api/pages/" + page.id + "/access", "Post audience"));
+      actions.append(bake, projectEditor(page.id), audienceEditor("/api/pages/" + page.id + "/access", "Post audience"));
     }
     body.append(actions);
   }

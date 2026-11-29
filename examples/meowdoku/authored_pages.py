@@ -485,6 +485,7 @@ def descriptor(db, page_id, *, site, actor=None, caps=()):
 
 
 def development_view(db, page_id, actor, caps):
+    from meowdoku import dev_page_projects
     row = db.execute("SELECT owner_id,title,description,page_contract FROM authored_pages WHERE id=? AND stage='dev'",
                      (page_id,)).fetchone()
     if row is None or not _may_read_post(db, page_id, row["owner_id"], actor, caps):
@@ -494,6 +495,7 @@ def development_view(db, page_id, actor, caps):
     contract = json.loads(row["page_contract"]) if row["page_contract"] else None
     detail = ("<h2>Page contract</h2><pre>" + html.escape(json.dumps(contract, indent=2)) + "</pre>"
               if contract else "<p>This post has no declared page contract.</p>")
+    detail += dev_page_projects.section(db, page_id)
     return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width,initial-scale=1"><title>{title}</title><main><h1>{title}</h1>'
             f'<p>{description}</p><details><summary>Development</summary>{detail}</details></main></html>').encode()

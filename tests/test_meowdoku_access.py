@@ -266,6 +266,41 @@ def test_creator_shares_and_revokes_development_metadata_over_http(tiered):
     assert _get(port, "/api/pages?shared=1", friend)[1]["pages"] == []
 
 
+def test_creator_attaches_opened_project_to_a_real_development_post(tiered, tmp_path, monkeypatch):
+    import sqlite3
+    import base64
+    from meowdoku import authz, branch_review
+    from tests.test_meowdoku_project_space import LIMITS, contract
+
+    port, set_tier, sessions = tiered
+    set_tier("dev")
+    creator = _member(sessions, "project_creator")
+    actor = authz.grant_role(sessions.accounts_db, "project_creator", "operator", "fixture")
+    with sqlite3.connect(sessions.accounts_db) as db:
+        branch_review.set_identity(db, user_id=actor, name="Post creator", email="creator@example.invalid")
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "branch_policy.json").write_text(json.dumps({"repositories": {}}), encoding="utf-8")
+    (deploy / "project_space.json").write_text(json.dumps(LIMITS), encoding="utf-8")
+    monkeypatch.setattr(srv, "HERE", tmp_path)
+    headers = {**creator, "Content-Type": "application/json", "Host": "site.example",
+               "X-Forwarded-For": "192.0.2.12", "X-Forwarded-Proto": "https", "Origin": "https://site.example"}
+    def post(path, data):
+        return _get(port, path, headers, method="POST", body=json.dumps(data))
+    identity = "project_creator/garden"
+    assert post("/api/projects/open", {"text": contract(identity=identity)})[0] == 200
+    status, draft = post("/api/pages", {"title": "Garden", "description": "", "content_type": "text/html",
+                         "content_base64": base64.b64encode(b"<p>Garden</p>").decode(), "confirmed_public_copy": True})
+    assert status == 201, draft
+    path = "/api/pages/" + draft["id"] + "/project"
+    assert _get(port, path, creator)[1]["projects"] == [identity]
+    assert post(path, {"project": identity, "input_name": "first_person.yaml", "revision": 0})[0] == 200
+    view = "/p/" + draft["id"] + "/?view=development"
+    assert _get(port, view)[0] == 404
+    status, page = _get(port, view, creator)
+    assert status == 200 and identity in page and "first_person.yaml" in page
+
+
 def test_whoami_reports_the_tier_and_nothing_else(tiered):
     port, set_tier, sessions = tiered
     member = _member(sessions)
