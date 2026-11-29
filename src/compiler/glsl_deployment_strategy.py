@@ -28332,6 +28332,25 @@ def _source_primitive_scalar_descriptor(graph: Any, node_id: int):
                 evidence.class_cell, identity, parameter_cell,
                 *evidence.proof_cells,
             )))
+    # The same rule for a ProgramABI span element read (issue 2d716306):
+    # its class was posted by ``_class_span_element_read`` from the span's
+    # proven element dtype, which stays its width (``uwords[0]`` over a
+    # uint32 span is uint32, not the int64 default of builtins.int).
+    from .concordance_declarations import SOURCE_VALUE_CLASS
+
+    class_fact = book.page(SOURCE_VALUE_CLASS).cell(
+        evidence.class_cell.row, evidence.class_cell.column,
+    )
+    element_dtype = str(node_attributes.get("program_abi_dtype") or "")
+    if (
+        isinstance(class_fact, tuple) and len(class_fact) >= 3
+        and class_fact[2] == _SPAN_ELEMENT_READ_SOURCE
+        and _SPAN_ELEMENT_SCALAR_CLASS.get(element_dtype)
+        == evidence.class_identity
+    ):
+        return {"shape": (), "dtype": element_dtype, "rank": 0}, tuple(
+            dict.fromkeys((evidence.class_cell, identity, *evidence.proof_cells))
+        )
     local_declaration = node_attributes.get("local_scalar_annotation")
     if local_declaration is not None:
         from .concordance_declarations import ANNOTATION_DECLARATION
@@ -34546,8 +34565,19 @@ def _fold_callsite_structural_values(
                             ),
                         )
                         if result_abi and result_abi["storage"] == "scalar":
+                            # Issue 2d716306: ``iwords[0]`` over an int32
+                            # ProgramABI span is int32.  The class proves the
+                            # kind (builtins.int); the span's one proven
+                            # element dtype of that kind is the width.  The
+                            # class receipt (int64) is the default only for
+                            # an unknown or unmapped element dtype.
+                            element_dtype = str(base_fact.dtype or "")
                             return _ProgramABIValueFact(
-                                result_identity, "scalar", result_abi["dtype"],
+                                result_identity, "scalar",
+                                element_dtype
+                                if _SPAN_ELEMENT_SCALAR_CLASS.get(element_dtype)
+                                == result_identity
+                                else result_abi["dtype"],
                                 shape=(), rank=0,
                             )
                 return _ProgramABIValueFact(
@@ -39885,6 +39915,81 @@ def _callsite_actual_may_be_none(caller: Any, value_id: int) -> bool:
     return False
 
 
+_SPAN_ELEMENT_READ_SOURCE = "ProgramABI span element read"
+_SPAN_ELEMENT_SCALAR_CLASS = MappingProxyType({
+    **{f"int{bits}": "builtins.int" for bits in (8, 16, 32, 64)},
+    **{f"uint{bits}": "builtins.int" for bits in (8, 16, 32, 64)},
+    **{f"float{bits}": "builtins.float" for bits in (16, 32, 64)},
+    "bool": "builtins.bool",
+})
+
+
+def _class_span_element_read(
+    book: Any, caller: Any, caller_scope: Any, value_id: int,
+) -> None:
+    """Class a scalar element read of a span from the span's proven dtype.
+
+    Program: ``def bump(x): return x + 1`` called from ``main`` as
+    ``uwords[1] = bump(uwords[0])`` and ``iwords[1] = bump(iwords[0])``
+    over a uint32 and an int32 ProgramABI span, at expansion depth 0
+    (issue 2d716306).  Wrong record: the element read had no
+    SOURCE_VALUE_CLASS cell, so the fanning query skipped both edges, both
+    calls shared one generic ``bump`` and the native union refused ("2
+    incompatible final physical call inputs").  Rule: an element read (a
+    non-slice index whose ProgramABI value has proven rank 0) of a
+    ProgramABI span is the scalar class of the span's one proven element
+    dtype; the dtype itself, with its signedness, stays in the descriptor.
+    An unknown or unmapped dtype, a slice, a rank > 0 result, or a read
+    dtype that differs from the span's (a reinterpretation) stays unclassed.
+    """
+
+    from ..common.tensors.topological_reducer import (
+        _concord_source_value_class, node_identity_cell,
+    )
+    from .concordance_declarations import SOURCE_VALUE_CLASS
+    from .identity_concordance import Derived
+
+    if int(value_id) not in caller.G:
+        return
+    data = caller.G.nodes[int(value_id)]
+    if str(data.get("type") or "").casefold() != "indexed":
+        return
+    if isinstance(getattr(data.get("expr_obj"), "slice", None), ast.Slice):
+        return
+    read_value = int(data.get("value_id", value_id))
+    if book.page(SOURCE_VALUE_CLASS).latest((caller_scope, read_value)) is not None:
+        return
+    base_id = next((
+        int(parent) for parent, role in data.get("parents") or ()
+        if str(role) == "base"
+    ), None)
+    if base_id is None or base_id not in caller.G:
+        return
+    read = data.get("attributes") or {}
+    span = caller.G.nodes[int(base_id)].get("attributes") or {}
+    dtype = str(read.get("program_abi_dtype") or "")
+    class_identity = _SPAN_ELEMENT_SCALAR_CLASS.get(dtype)
+    if (
+        class_identity is None
+        or read.get("program_abi_storage") not in {"span", "scalar"}
+        or int(read.get("program_abi_rank", -1)) != 0
+        or span.get("program_abi_storage") != "span"
+        or int(span.get("program_abi_rank", 0)) < 1
+        or str(span.get("program_abi_dtype") or "") != dtype
+    ):
+        return
+    cells = tuple(
+        node_identity_cell(caller, int(node)) for node in (value_id, base_id)
+    )
+    if any(cell is None for cell in cells):
+        return
+    _concord_source_value_class(
+        caller_scope, read_value, class_identity,
+        source=_SPAN_ELEMENT_READ_SOURCE,
+        provenance=Derived(tuple(dict.fromkeys(cells))),
+    )
+
+
 def _fanned_callsite_disagrees(
     caller: Any, node_id: int, original: Any,
     receiver: Any, positional: Any,
@@ -39919,6 +40024,7 @@ def _fanned_callsite_disagrees(
         )
         if parameter is None:
             continue
+        _class_span_element_read(book, caller, caller_scope, int(parent))
         answer = source_evidence_resolver.require_class(
             caller_scope, int(parent), book=book,
         )

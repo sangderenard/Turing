@@ -24354,6 +24354,74 @@ def _publish_linked_field_physical_rows(module_ir, lowered_control, graph_obj, l
                     )
 
 
+def _post_generic_claim_formal_class(
+    planned_graph: Any, value_id: int, alternatives: tuple[str, ...],
+    identity_cell: Any,
+) -> Any:
+    """The generic body's formal class is its called-inventory claim.
+
+    Program: ``def bump(x): return x + 1`` called from ``main`` as
+    ``uwords[1] = bump(uwords[0])`` and ``iwords[1] = bump(iwords[0])``
+    over a uint32 and an int32 ProgramABI span, at expansion depth 0
+    (issue 2d716306).  Wrong record: the first edge claimed the generic
+    ``bump`` for ``int[uint32]`` and the second got a fanned copy whose
+    formal ``x`` is classed in the copy's scope.  The generic body had been
+    refreshed before any claim, so its unannotated formal had no class row;
+    its type ABI cited only the caller's actual, and the final concordance
+    refused it against the sibling copy's class row (both forks share one
+    authored identity base).  Rule: past the expansion limit the generic
+    body serves exactly the edges that agree with the claim
+    (``called_inventory.post_call_edge_actual``), so an unclassed formal of
+    that body is the claimed class, derived from the claim cell.  A formal
+    that already has a class, a callsite copy (its formal classes come from
+    ``planner_parameter_classes``), a claim of another class, or a value
+    that is not a formal posts nothing.
+    """
+
+    from ..common.tensors.topological_reducer import (
+        _concord_source_value_class, _source_numeric_scope,
+    )
+    from .concordance_declarations import (
+        CALLED_GENERIC_CLAIM, SOURCE_VALUE_CLASS,
+    )
+    from .identity_concordance import Derived, current_identity_book
+
+    if len(alternatives) != 1:
+        return None
+    binding_name = next((
+        str((data.get("attributes") or {}).get("binding_name") or "")
+        for node_id, data in planned_graph.nodes(data=True)
+        if data.get("type") == "Input"
+        and int(data.get("value_id", node_id)) == int(value_id)
+    ), "")
+    if not binding_name or binding_name in (
+        planned_graph.graph.get("planner_parameter_classes") or {}
+    ):
+        return None
+    book = current_identity_book()
+    callee_identity = str(planned_graph.graph.get("function_name") or "")
+    claim_row = (callee_identity, binding_name)
+    claim_cell = book.latest_ref(CALLED_GENERIC_CLAIM, claim_row)
+    claimed = book.page(CALLED_GENERIC_CLAIM).latest(claim_row)
+    if claim_cell is None or not isinstance(claimed, str):
+        return None
+    claimed_class = claimed.split("[", 1)[0]
+    if f"builtins.{claimed_class}" != str(alternatives[0]):
+        return None
+    scope = _source_numeric_scope(planned_graph)
+    if book.latest_ref(SOURCE_VALUE_CLASS, (scope, int(value_id))) is not None:
+        return None
+    _concord_source_value_class(
+        scope, int(value_id), str(alternatives[0]),
+        source=f"generic body claim {binding_name}",
+        provenance=Derived(tuple(dict.fromkeys((
+            claim_cell,
+            *((identity_cell,) if identity_cell is not None else ()),
+        )))),
+    )
+    return book.latest_ref(SOURCE_VALUE_CLASS, (scope, int(value_id)))
+
+
 def _class_surface_ssa_program(
     compilation: Any,
     artifact_name: str,
@@ -28945,6 +29013,11 @@ def _class_surface_ssa_program(
                         raise ValueError("current source class disagrees with linked native ABI alternatives")
                     if not identity:
                         current_class = None
+                if current_class is None:
+                    current_class = _post_generic_claim_formal_class(
+                        planned_graph, int(value_id), alternatives,
+                        _identity_cell(planned_graph, int(value_id)),
+                    )
                 prior_sources = () if incumbent is None else tuple(
                     cell for cell, _ in shape_identity_book.edges_into(incumbent)
                 )
