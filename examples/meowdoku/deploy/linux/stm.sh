@@ -22,6 +22,9 @@ case "$verb" in
     # beside it (.previous), and put it back if the configuration test fails, so a bad front never reaches the reload.
     # oracle-stack.conf is NOT installed here: it names the state root, and moving that is the owner's step.
     source "$HERE/lib.sh"
+    check=("$PYTHON")
+    if [ "$(id -u)" -eq 0 ]; then check=(sudo -u nodus -- "$PYTHON"); fi
+    "${check[@]}" "$HERE/oracle_site.py" "$SPEAKTOME_ROOT/turing" "$STATE_DIR" >/dev/null
     gate "stm.sh front"
     src="$DEPLOY_DIR/apache/oracle-front.conf"
     dst=/etc/apache2/sites-available/oracle-front.conf
