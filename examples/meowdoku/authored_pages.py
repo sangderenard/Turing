@@ -9,6 +9,7 @@ file. A release marker controls both feed membership and direct reads.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ import stat
 import time
 import uuid
 
-from meowdoku import page_abi, schema_version
+from meowdoku import access, account_content, page_abi, schema_version
 
 SCHEMA_VERSION = 3
 PAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -66,6 +67,7 @@ def connect(path):
     db.execute("CREATE INDEX IF NOT EXISTS authored_pages_bundle ON authored_pages(bundle_root) WHERE bundle_root IS NOT NULL")
     db.execute("CREATE INDEX IF NOT EXISTS authored_pages_bundle_route ON authored_pages(bundle_route) WHERE bundle_route IS NOT NULL")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS authored_pages_bake ON authored_pages(source_page_id) WHERE source_page_id IS NOT NULL")
+    account_content.prepare(db)
     db.commit()
     return db
 
@@ -73,6 +75,53 @@ def connect(path):
 def _owner(db, actor):
     if type(actor) is not int or actor <= 0 or db.execute("SELECT 1 FROM users WHERE id=?", (actor,)).fetchone() is None:
         raise PageError("sign in to publish a page", 401)
+
+
+def _apply_creator_default(db, page_id, owner):
+    default = account_content.policy(db, "authored_page_default", str(owner))
+    if default["visibility"] != "personal":
+        account_content.set_access(db, "authored_page", page_id, owner, owner,
+                                   {"visibility": default["visibility"], "group_id": default["group_id"],
+                                    "expected_revision": 0, "sign_off": False})
+
+
+def sharing(db, actor, page_id=None, *, body=None):
+    """Read or change an owner's development-post audience or their future-post default."""
+    _owner(db, actor)
+    kind, key = "authored_page_default", str(actor)
+    if body is not None:
+        db.execute("BEGIN IMMEDIATE")
+    try:
+        if page_id is not None:
+            row = db.execute("SELECT owner_id,stage FROM authored_pages WHERE id=?", (page_id,)).fetchone()
+            if not row or row["owner_id"] != actor or row["stage"] != "dev":
+                raise PageError("development post not found", 404)
+            kind, key = "authored_page", page_id
+        if body is None:
+            return account_content.policy(db, kind, key)
+        policy = account_content.set_access(db, kind, key, actor, actor, body)
+        db.commit()
+        return policy
+    except BaseException:
+        if body is not None:
+            db.rollback()
+        raise
+
+
+def _may_read_post(db, page_id, owner, actor, caps):
+    if actor == owner:
+        return True
+    if actor is None:
+        return False
+    before = db.row_factory
+    db.row_factory = sqlite3.Row
+    try:
+        # Comments may be the first caller after an upgrade of a private-only database.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='account_content_access'").fetchone():
+            return False
+        return account_content.can_read(db, "authored_page", page_id, owner, actor, caps=caps)
+    finally:
+        db.row_factory = before
 
 
 def _metadata(title, description):
@@ -111,6 +160,7 @@ def upload(db, actor, *, title, description, content, content_type, page_contrac
                    (page_id, actor, title, description, "upload", "dev", content, content_type,
                     None, None, None, None, now, now,
                     json.dumps(contract, separators=(",", ":")) if contract else None, None))
+        _apply_creator_default(db, page_id, actor)
         db.commit()
     except BaseException:
         db.rollback()
@@ -206,6 +256,7 @@ def register_bundle(db, actor, workspace_id, directory):
                    (page_id, actor, title, description, "bundle", "dev", None, None,
                     workspace_id, str(root), route, json.dumps(inventory, separators=(",", ":")), now, now,
                     json.dumps(contract, separators=(",", ":")) if contract else None, None))
+        _apply_creator_default(db, page_id, actor)
         db.commit()
     except BaseException:
         db.rollback()
@@ -304,11 +355,18 @@ def bake(db, actor, page_id):
     return {"id": result_id, "stage": "release", "source_page_id": page_id}
 
 
-def listing(db, *, site, actor=None, author=None, mine=False, limit=50):
+def listing(db, *, site, actor=None, author=None, mine=False, shared=False, caps=(), limit=50):
     if site not in STAGES or type(limit) is not int or not 1 <= limit <= 100:
         raise PageError("invalid feed request")
     where, args = [], []
-    if mine:
+    if shared:
+        _owner(db, actor)
+        if mine:
+            raise PageError("choose mine or shared")
+        where.extend(["p.stage='dev'", "p.owner_id!=?", "EXISTS (SELECT 1 FROM account_content_access a "
+                      "WHERE a.content_kind='authored_page' AND a.content_key=p.id AND a.visibility!='personal')"])
+        args.append(actor)
+    elif mine:
         _owner(db, actor)
         where.append("p.owner_id=?")
         args.append(actor)
@@ -320,16 +378,32 @@ def listing(db, *, site, actor=None, author=None, mine=False, limit=50):
     if author is not None:
         where.append("u.username=? COLLATE NOCASE")
         args.append(author)
-    rows = db.execute("SELECT p.id,p.title,p.description,p.kind,p.stage,p.page_contract,p.source_page_id,p.created_at,p.updated_at,u.username AS author "
+    rows = db.execute("SELECT p.owner_id,p.id,p.title,p.description,p.kind,p.stage,p.page_contract,p.source_page_id,p.created_at,p.updated_at,u.username AS author "
                       "FROM authored_pages p JOIN users u ON u.id=p.owner_id WHERE " + " AND ".join(where) +
-                      " ORDER BY p.updated_at DESC,p.id DESC LIMIT ?", (*args, limit)).fetchall()
-    pages = [dict(row) for row in rows]
+                      " ORDER BY p.updated_at DESC,p.id DESC", args)
+    pages = []
+    for row in rows:
+        if shared and not _may_read_post(db, row["id"], row["owner_id"], actor, caps):
+            continue
+        page = dict(row)
+        if page.pop("owner_id") != actor:
+            page.pop("source_page_id", None)
+        if row["stage"] == "dev":
+            page["development_view"] = "/p/" + page["id"] + "/?view=development"
+        pages.append(page)
+        if len(pages) == limit:
+            break
     for page in pages:
         page["page_contract"] = json.loads(page["page_contract"]) if page["page_contract"] else None
     return pages
 
 
 def read(db, page_id, *, site, actor=None, path="index.html"):
+    data, media_type, _stage = read_asset(db, page_id, site=site, actor=actor, path=path)
+    return data, media_type
+
+
+def read_asset(db, page_id, *, site, actor=None, path="index.html"):
     if not isinstance(page_id, str) or not PAGE_ID.fullmatch(page_id):
         raise PageError("page not found", 404)
     row = db.execute("SELECT p.*,u.username AS author FROM authored_pages p JOIN users u ON u.id=p.owner_id WHERE p.id=?", (page_id,)).fetchone()
@@ -338,7 +412,7 @@ def read(db, page_id, *, site, actor=None, path="index.html"):
     if row["kind"] == "upload":
         if path != "index.html":
             raise PageError("page asset not found", 404)
-        return bytes(row["content"]), row["content_type"] + "; charset=utf-8"
+        return bytes(row["content"]), row["content_type"] + "; charset=utf-8", row["stage"]
     inventory = json.loads(row["bundle_inventory"])
     if path not in inventory or not isinstance(path, str) or "\\" in path:
         raise PageError("page asset not found", 404)
@@ -354,21 +428,85 @@ def read(db, page_id, *, site, actor=None, path="index.html"):
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise PageError("page asset unavailable", 503)
     import mimetypes
-    return data, mimetypes.guess_type(path)[0] or "application/octet-stream"
+    return data, mimetypes.guess_type(path)[0] or "application/octet-stream", row["stage"]
 
 
-def descriptor(db, page_id, *, site, actor=None):
+def product_origin(configured, request_host, *, site_origin=None):
+    """Return the operator's distinct HTTPS product origin for this request."""
+    if not configured:
+        return None
+    # Accept a DNS host, optionally a port. Never interpolate arbitrary URL or header text into CSP.
+    match = re.fullmatch(r"https://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?/?", configured)
+    if not match or not request_host:
+        raise PageError("invalid product origin configuration", 503)
+    host, port = match.groups()
+    if (not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in host.split(".")) or (port and not 1 <= int(port) <= 65535)):
+        raise PageError("invalid product origin configuration", 503)
+    from urllib.parse import urlsplit
+    if access.host_is_ip(host) or (site_origin and host.lower() == urlsplit(site_origin).hostname):
+        raise PageError("a separate product hostname is required", 503)
+    if host.lower() == access.host_name(request_host):
+        return None
+    return "https://" + host.lower() + (":" + port if port else "")
+
+
+def release_product_shell(db, page_id, origin):
+    """The site's script-free public frame. Only a release contributes a title and product URL."""
+    if not origin:
+        raise PageError("separate product origin is unavailable", 503)
+    row = db.execute("SELECT title FROM authored_pages WHERE id=? AND stage='release'", (page_id,)).fetchone()
+    if not row or not PAGE_ID.fullmatch(page_id):
+        raise PageError("page not found", 404)
+    title = html.escape(row["title"], quote=True)
+    url = origin + "/p/" + page_id + "/"
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title><style>
+body{{margin:0;font:1rem system-ui;color:CanvasText;background:Canvas;color-scheme:light dark}}
+main{{display:flex;flex-direction:column;height:100vh;height:100dvh}}
+header{{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.65rem 1rem}}
+h1{{font-size:1.125rem;margin:0;overflow-wrap:anywhere}}a{{flex:none}}
+iframe{{display:block;flex:1;width:100%;border:0}}
+</style></head><body><main><header><h1>{title}</h1>
+<a href="{url}" rel="noreferrer">Open full page</a></header>
+<iframe title="{title}" src="{url}" sandbox="allow-scripts allow-pointer-lock" referrerpolicy="no-referrer" allowfullscreen></iframe>
+</main></body></html>""".encode("utf-8")
+
+
+def descriptor(db, page_id, *, site, actor=None, caps=()):
     """Return the exact sealed descriptor through the same visibility gate as the page."""
     if not isinstance(page_id, str) or not PAGE_ID.fullmatch(page_id):
         raise PageError("page not found", 404)
     row = db.execute("SELECT owner_id,stage,page_contract FROM authored_pages WHERE id=?", (page_id,)).fetchone()
-    if row is None or (site == "release" and row["stage"] != "release") or (site == "dev" and
-            row["stage"] != "release" and row["owner_id"] != actor):
+    if row is None or (row["stage"] != "release" and not _may_read_post(db, page_id, row["owner_id"], actor, caps)):
         raise PageError("page not found", 404)
     return {"id": page_id, "page_contract": json.loads(row["page_contract"]) if row["page_contract"] else None}
 
 
+def development_view(db, page_id, actor, caps):
+    from meowdoku import dev_page_projects
+    row = db.execute("SELECT owner_id,title,description,page_contract FROM authored_pages WHERE id=? AND stage='dev'",
+                     (page_id,)).fetchone()
+    if row is None or not _may_read_post(db, page_id, row["owner_id"], actor, caps):
+        raise PageError("development post not found", 404)
+    title = html.escape(row["title"])
+    description = html.escape(row["description"])
+    contract = json.loads(row["page_contract"]) if row["page_contract"] else None
+    detail = ("<h2>Page contract</h2><pre>" + html.escape(json.dumps(contract, indent=2)) + "</pre>"
+              if contract else "<p>This post has no declared page contract.</p>")
+    detail += dev_page_projects.section(db, page_id)
+    return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
+            f'content="width=device-width,initial-scale=1"><title>{title}</title><main><h1>{title}</h1>'
+            f'<p>{description}</p><details><summary>Development</summary>{detail}</details></main></html>').encode()
+
+
 def read_bundle_url(db, url, *, site, actor=None):
+    page_id, path = bundle_asset_ref(db, url, site=site, actor=actor)
+    return read(db, page_id, site=site, actor=actor, path=path)
+
+
+def bundle_asset_ref(db, url, *, site, actor=None):
     """Resolve the absolute URLs emitted by the existing Turing site bundle."""
     match = BUNDLE_URL.fullmatch(url)
     if match is None:
@@ -380,13 +518,11 @@ def read_bundle_url(db, url, *, site, actor=None):
                      (route, site, actor)).fetchone()
     if row is None:
         raise PageError("page asset not found", 404)
-    return read(db, row["id"], site=site, actor=actor, path=match[3])
+    return row["id"], match[3]
 
 
 def comment_kind():
-    """The ``page`` kind of the comments engine (comments.py): a page's thread follows the page's own reading rule. A released
-    page's thread is open to every signed-in account; a page in development, to its author alone (as the page itself is).
-    Its author and earlier writers are told of a new comment."""
+    """A signed-in reader can discuss a release or a development post in their current audience."""
     import sqlite3
     from meowdoku import comments
 
@@ -402,8 +538,12 @@ def comment_kind():
 
     def may(db, who, ref):
         owner_id, stage, _title, _author = row(db, ref)
-        return True if stage == "release" or owner_id == who["user_id"] else "a page in development is its author's alone"
-    return comments.Kind(may_read=may, may_write=may,
-                         tell=lambda db, ref, made: {row(db, ref)[3]} | comments.writers(db, "page", ref),
+        return True if stage == "release" or _may_read_post(db, ref, owner_id, who["user_id"], who.get("caps", ())) else "private development post"
+    def tell(db, ref, made):
+        _owner_id, stage, _title, author = row(db, ref)
+        # Earlier writers of a private post can lose access before another reply.
+        return {author} | comments.writers(db, "page", ref) if stage == "release" else {author}
+
+    return comments.Kind(may_read=may, may_write=may, tell=tell,
                          label=lambda db, ref: f"the page {row(db, ref)[2]}")
 
