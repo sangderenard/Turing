@@ -20958,6 +20958,61 @@ def _normalize_lexical_values(
                     and isinstance(member.ctx, ast.Load)
                     and int(getattr(member, "lineno", -1)) > loop_end
                 }
+                # Program: ``node = order[0]; if p: while k > 0: k = k - 1;
+                # node = order[k]`` (dependency_levels' ALAP arm).  Wrong
+                # record: no ``Name`` load follows the loop, so ``node`` (an
+                # overwrite-before-read) got no loop-result port, yet the
+                # enclosing ``if`` merges every name its arm rebinds -- and
+                # its Phi took the BODY's ``order[k]`` as the arm, a value
+                # that does not dominate the loop exit
+                # (``carried-name-arm-missing``).  Rule: the merge closing an
+                # enclosing ``if`` reads the post-loop version of every name
+                # bound before that ``if``, exactly as a lexical load after
+                # the loop does.
+                def enclosing_conditionals(node, ancestors=()):
+                    if node is body_statement:
+                        yield from (
+                            item for item in ancestors
+                            if isinstance(item, ast.If)
+                        )
+                        return
+                    for child in ast.iter_child_nodes(node):
+                        if isinstance(child, (
+                            ast.FunctionDef, ast.AsyncFunctionDef,
+                            ast.ClassDef, ast.Lambda,
+                        )):
+                            continue
+                        yield from enclosing_conditionals(
+                            child, (*ancestors, node),
+                        )
+
+                merge_lines = tuple(
+                    int(getattr(conditional, "lineno", -1))
+                    for conditional in enclosing_conditionals(statement)
+                )
+                if merge_lines:
+                    # The innermost enclosing ``if`` merges every name bound
+                    # before it (an outer one merges a subset of those).
+                    innermost = max(merge_lines)
+                    arguments = getattr(statement, "args", None)
+                    if arguments is not None:
+                        live_after_loop |= {
+                            argument.arg
+                            for argument in (
+                                *arguments.posonlyargs, *arguments.args,
+                                *arguments.kwonlyargs,
+                                *(item for item in (
+                                    arguments.vararg, arguments.kwarg,
+                                ) if item is not None),
+                            )
+                        }
+                    live_after_loop |= {
+                        member.id
+                        for member in same_scope_walk(statement)
+                        if isinstance(member, ast.Name)
+                        and isinstance(member.ctx, ast.Store)
+                        and int(getattr(member, "lineno", -1)) < innermost
+                    }
                 def same_loop_storage_version(initial: int, updated: int) -> bool:
                     # `broadcast_shape_extents` has `output[i] = ...` in
                     # three conditional arms.  The lexical name advances to
