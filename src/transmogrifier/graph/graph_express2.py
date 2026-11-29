@@ -5051,6 +5051,42 @@ def _expand_unresolved_ast_parents(
                     source_target
                 )
         source_definition = _filter_discovered_definition(source_definition, module)
+        # Program: the bootstrap pursues ``OctetCodebook.train`` from the call
+        # ``OctetCodebook.train(...)`` (the method alone, line 2 of its own
+        # source), then the class from ``cls(...)`` inside it.  Wrong record:
+        # the class arrived with its own copy of ``train``; both copies were
+        # normalized and registered under one identity, the standalone stayed
+        # in the module body, and the class copy's destructuring receipt named
+        # a statement in no body of the owner the reader found ("assignment
+        # projection statement is in no body of its owner").  Rule: one
+        # identity, one definition.  A class whose method was already
+        # discovered holds THAT definition: the class's own copy is neither
+        # normalized nor registered, and the discovered method moves from the
+        # module body into the class, keeping its bindings and receipts.
+        adopted_members: dict[int, ast.AST] = {}
+        if isinstance(source_definition, ast.ClassDef):
+            for index, member in enumerate(source_definition.body):
+                if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                member_target = getattr(source_target, member.name, None)
+                if inspect.ismethod(member_target):
+                    member_target = member_target.__func__
+                if not callable(member_target):
+                    continue
+                member_identity = (
+                    str(getattr(member_target, "__module__", "")),
+                    str(getattr(
+                        member_target, "__qualname__",
+                        getattr(member_target, "__name__", ""),
+                    )),
+                )
+                existing = target_definitions.get(member_identity)
+                if (existing is None or existing is member
+                        or not any(item is existing for item in module.body)):
+                    continue
+                placeholder = ast.copy_location(ast.Pass(), member)
+                adopted_members[id(placeholder)] = existing
+                source_definition.body[index] = placeholder
         if source_ast_normalizers:
             discovered_module = ast.Module(
                 body=[source_definition], type_ignores=[]
@@ -5059,6 +5095,22 @@ def _expand_unresolved_ast_parents(
                 normalize(discovered_module)
             ast.fix_missing_locations(discovered_module)
             source_definition = discovered_module.body[0]
+        if adopted_members:
+            body = source_definition.body
+            placed = 0
+            for index, item in enumerate(body):
+                existing = adopted_members.get(id(item))
+                if existing is not None and type(item) is ast.Pass:
+                    body[index] = existing
+                    placed += 1
+                    module.body[:] = [
+                        statement for statement in module.body
+                        if statement is not existing
+                    ]
+            if placed != len(adopted_members):
+                raise RuntimeError(
+                    "class admission lost an adopted method placeholder"
+                )
         source_depth = call_depth + 1
         if max_dependency_depth and source_depth > max_dependency_depth:
             raise RuntimeError(
@@ -5097,7 +5149,17 @@ def _expand_unresolved_ast_parents(
             # tracked depth -- it is the node the upward search just found,
             # already logged above, not a downward descent in its own right.
         new_definitions = [source_definition]
+        adopted = {id(existing) for existing in adopted_members.values()}
         for member, member_depth in _walk_definitions_with_depth(source_definition):
+                if id(member) in adopted or (
+                    adopted and any(
+                        node is member for existing in adopted_members.values()
+                        for node in ast.walk(existing)
+                    )
+                ):
+                    # (An adopted method and its nested definitions are
+                    # already discovered: indexed once, not again.)
+                    continue
                 new_definitions.append(member)
                 emit(
                     f"[ast-parent] nested {type(member).__name__} {getattr(member, 'name', '?')!r} "
@@ -5232,6 +5294,10 @@ def _expand_unresolved_ast_parents(
                     )),
                 )
                 member_definition._python_source_identity = member_identity
+                if id(member_definition) in adopted:
+                    # The method was discovered first: it keeps its own
+                    # registration and the bindings its calls merged.
+                    continue
                 target_definitions[member_identity] = member_definition
                 target_bindings[member_identity] = definition_bindings
                 if member_definition.name in {"__new__", "__init__"}:
