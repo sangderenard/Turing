@@ -183,3 +183,30 @@ Admin/operator diagnostics without local rights: `GET /api/profile/instances`, `
 (page: /profile.html). Backups: `deploy\Backup-State.ps1` (see BACKUPS_2026-11-10.md).
 
 Messenger HTTP contract: [MESSENGER_REST_API.md](MESSENGER_REST_API.md), including session-token authentication, HTTPS requirements, and inbox/read/ack semantics.
+
+## Offer a Linux Nodus participant's CPU while leaving remote providers eligible
+
+Apply the following environment entry **only to the intended Nodus participant process** in its existing supervisor instance's `env` object. Preserve that instance's other environment entries. A setting on the Apache web front does not configure a separate worker.
+
+```json
+"VK_LOADER_DRIVERS_DISABLE": "*"
+```
+
+The supervisor passes this standard Vulkan-loader variable to that child. On the Oracle A1 service user, the masked loader returned `VK_ERROR_INCOMPATIBLE_DRIVER` (−9). Without the mask it enumerated one software Vulkan device, llvmpipe (LLVM 20.1.2). Freedreno could not open the render node. An owner-authorized bounded run of the retained T3 ray-material SPIR-V on llvmpipe returned one terminal with x=0.25 and one record in each of its three BDPT outputs. That is local software Vulkan. The mask excludes software and hardware Vulkan alike for this process. It does not select OpenGL, change another host, or start a provider.
+
+After an authorized supervisor activation, use its actual database and the registered Nodus instance name. As that process's service user, run:
+
+```sh
+"$SERVICE_PYTHON" examples/meowdoku/deploy/linux/probe_cpu_only.py \
+    --supervisor-db "$SUPERVISOR_DB" --instance "$NODUS_INSTANCE"
+```
+
+The check locates the running PID in the supervisor database, checks the instance's actual loader mask, and repeats physical-device enumeration in its own process. It exits zero only for a masked instance with zero visible Vulkan devices. It creates no Vulkan logical device, shader or pipeline. An absent registration, a missing mask, and an unavailable loader give different failures. The installed Oracle test supervisor inspected on 2026-11-29 contained only the web instance; its separate Nodus process did not establish this named-worker receipt.
+
+**Native market behavior.** Nodus `include/nodus_link_settings.h::collect_settings` builds the settings record from available Vulkan compute devices and the CPU triple/thread inventory. In `tools/link_volunteer/link_volunteer.cpp`, `hosts_of` creates one host per distinct Vulkan device plus an unconditional CPU slot. `market_offer` and the participant's readiness checks distinguish CPU definitions, Vulkan programs, and stateful work already resident on another host. A process-wide Vulkan mask leaves a CPU slot on the market when the Nodus volunteer is actually registered. It cannot make a shader-only definition executable by the CPU row. The existing Nodus `nodus.fabric.dispatch.cpu` row runs the supported LLVM fabric law on addressed state. The Spectral C++ CPU ray material stage is a separate implementation in `csrc/kernels/ray_tracer.cpp::pipeline_material`, selected through `_spectral_kernels.RayTracer` with `use_gpu_compute=False, gpu_all_stages=False`. There is currently no reviewed registration mapping a Studio optical contract into that CPU stage.
+
+**A remote participant.** A compatible participant needs an admitted native link, the settings exchange and market participant, the actual authenticated ray definition and matching stage products, the state rows/input tensors for that definition, and a returned result committed by the originating producer. The proof volunteer's command-line dialer defaults to loopback. The Modal subordinate example exercises a remote Nodus link but supplies no ray definitions. The separate Modal web front declares no compute contracts, requests no GPU, and implements health and operator metadata. Oracle Apache's `modal.speaktome.dev` virtual host proxies that web front. An owner must deploy an actual Modal worker and connect it to the existing authorized market before it can offer a remote ray lane. The local CPU slot should remain registered. A hostname redirect cannot complete this integration.
+
+**Oracle worker prerequisites.** The production photo path currently negotiates preparation of the Studio ray payload, then the originating engine's `PhotoJobs` starts `camera_designer.marble_preview_worker` locally. The Oracle service Python is CPython 3.12.3 on AArch64. It requires a compatible `_spectral_kernels.cpython-312-aarch64-linux-gnu.so` on the Spectral module path. The source's CMake target is `_spectral_kernels` under `csrc`; point the configuration at the exact service interpreter and `EIGEN_INCLUDE_DIR=/usr/include/eigen3`. On 2026-11-29 that interpreter's pybind11 CMake directory, its Python development headers, Eigen, vendored fftfree headers, CMake and C++ were present. No compatible extension was installed. Its source includes a Windows-specific export spelling for `spectral_wave_t4_tick`; its non-Windows `gl_compute` implementation explicitly returns unsupported. A successful extension import, an actual CPU-only Spectral run and then an authenticated end-to-end Studio result all require their own receipts. The evaluated-scene-response worker retains its separate hardware resource-validation hold.
+
+The existing CPU-only test `tests/test_native_emitter_spectral_coverage.py::test_native_emitter_visits_every_authored_band[3]` in Spectral exercises the native emitter and verifies returned BDPT spectral records. The retained Windows extension produced 2,304 bytes for 24 rays and 72 spectral records, with eight nonzero contributions per band and weights 0.25, 0.5, 0.75. Its one-metre triangle also returned a strike on triangle 0 at z≈0.18. Its one-micrometre variant missed on that binary. These receipts cover CPU ray products, not an installed Oracle CPU photo service or a complete image.
