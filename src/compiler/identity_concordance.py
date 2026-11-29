@@ -20978,7 +20978,15 @@ class PackedCellPage(IdentityPage):
     them; RAM compression and live tiles skip the page."""
 
     def __init__(self, name: str, store: Any = None, *,
-                 clock: list[int], book: Any = None) -> None:
+                 clock: list[int] | None = None, book: Any = None) -> None:
+        # Program: ``_publish_concordant_function_aliases`` resolves against
+        # an empty scratch page ``type(page)(page.name)``.  Wrong record:
+        # the packed page required ``clock`` where IdentityPage defaults it,
+        # so any function whose alias page was packed raised TypeError.
+        # Rule: as for IdentityPage, a page outside a book keeps a clock of
+        # its own.
+        if clock is None:
+            clock = [0]
         from .packed_pages import CellStore, install_views
 
         state = self.__dict__
