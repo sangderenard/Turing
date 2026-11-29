@@ -2005,6 +2005,10 @@ def make_handler(sessions: Sessions):
                         if origin and page["stage"] == "release":
                             page["product_view"] = "/p/" + page["id"] + "/?view=product"
                     return self._json({"pages": pages})
+                from meowdoku import dev_page_projects
+                project_match = re.fullmatch(r"/api/pages/([0-9a-f]{32})/project", path)
+                if method == "GET" and project_match:
+                    return self._json(dev_page_projects.editor(db, project_match[1], actor, caps))
                 access_match = re.fullmatch(r"/api/pages/(?:([0-9a-f]{32})/access|access-default)", path)
                 if method == "GET" and access_match:
                     return self._json(authored_pages.sharing(db, actor, access_match[1]))
@@ -2064,6 +2068,12 @@ def make_handler(sessions: Sessions):
                         return self._json({"error": "same-origin publication required"}, HTTPStatus.FORBIDDEN)
                     if actor is None:
                         return self._json({"error": "sign in first"}, HTTPStatus.UNAUTHORIZED)
+                    if project_match:
+                        body = self._body_json(limit=16384)
+                        if body is None:
+                            return
+                        return self._json(dev_page_projects.editor(db, project_match[1], actor, caps, body=body,
+                                          deploy=HERE / "deploy", content=sessions.state.content_dir, accounts=sessions.accounts_db))
                     if access_match:
                         body = self._body_json(limit=16384)
                         if body is None:

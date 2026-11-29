@@ -1,0 +1,7 @@
+# Development post project contracts
+
+The creator of a development post can use Project contracts on its feed card to select an opened project and, optionally, an installed input YAML. Saving captures that post's contract revision. Branch storage reads the registered project.yaml through central_checkout. Standalone storage reads project.yaml through the account's project space. The post renders the parser's files and resolved settings after its live audience check. Refresh uses another save. Clearing the selection removes the snapshot. Public releases carry only the published program inventory.
+
+The isolated Mechanical Creature post opened a standalone project through HTTP, captured project.yaml plus the two input YAMLs, and baked a public copy through the normal API. Its prebuilt product used the archived program document from outer repository 38b0b6e:site/index.html. An anonymous product request returned all 14,913,976 bytes, SHA-256 2cd5c5e23f1491243346dd46586f5ebc10a4391187a4e991fa8f151f8dfd4ef4. Chrome rendered its 900 by 675 canvas under the product policy. The archived executable predates the current development input YAML. The known vehicle physics glitch remains documented in the original archive.
+
+The focused project space, project open, access and authored page suites passed 95 tests with the game export deselected. A further HTTP regression passed separately. No page compilation or live deployment was performed.
