@@ -5919,6 +5919,55 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
     return changed
 
 
+#: The parent multimap of the function being reduced (functions reduce one
+#: at a time): ``(root, {id(child): [parent, ...]})``.  One entry, so no
+#: function AST is pinned past the next one's reduction.
+_AST_PARENTS: list = [None]
+
+
+def _ast_parent_map(root: ast.AST) -> dict[int, list[ast.AST]]:
+    parents: dict[int, list[ast.AST]] = {}
+    for node in ast.walk(root):
+        for child in ast.iter_child_nodes(node):
+            parents.setdefault(id(child), []).append(node)
+    _AST_PARENTS[0] = (root, parents)
+    return parents
+
+
+def _ast_ancestors(root: ast.AST, target: ast.AST) -> frozenset[int]:
+    """Ids of ``target`` and of every node of ``root`` above it.
+
+    ``any(m is target for m in ast.walk(member))`` is exactly
+    ``id(member) in _ast_ancestors(root, target)`` for every ``member`` of
+    ``root``.  Each parent link used is checked against
+    ``ast.iter_child_nodes``; a link the live tree no longer has, or a
+    ``target`` the map has not seen, rebuilds the map once.
+    """
+
+    entry = _AST_PARENTS[0]
+    parents = entry[1] if entry is not None and entry[0] is root else None
+    for attempt in range(2):
+        if parents is None:
+            parents = _ast_parent_map(root)
+        found = {id(target)}
+        pending = [target]
+        stale = target is not root and id(target) not in parents
+        while pending and not stale:
+            node = pending.pop()
+            for parent in parents.get(id(node), ()):
+                if not any(child is node for child in ast.iter_child_nodes(parent)):
+                    stale = True
+                    break
+                if id(parent) not in found:
+                    found.add(id(parent))
+                    pending.append(parent)
+        if not stale and (target is root or id(root) in found):
+            return frozenset(found)
+        parents = None
+    # The rebuilt map is the live tree; a target outside it has no ancestors.
+    return frozenset({id(target)})
+
+
 def _builtin_int_operator_range(
     operator: ast.AST,
     operands: tuple[tuple[int, int] | None, ...],
@@ -11607,7 +11656,21 @@ def _normalize_lexical_values(
         deliberately not stamped as globally non-None.
         """
 
+        # Program: the whole-program bootstrap's topology reduction, 55 of
+        # 838 functions in 4h53m (py-spy: every frame in this ``walk``).
+        # Wrong record: ``contains(member, target)`` re-walked ``member``'s
+        # whole subtree, at every statement of every nesting level, for every
+        # guarded expression the reducer resolves.  Rule: ``member`` contains
+        # ``target`` exactly when it is ``target`` or one of its ancestors.
+        # The ancestors come from one parent multimap of the function (AST
+        # nodes may be shared), and every link is re-verified against the
+        # live tree when used, so a rewritten tree rebuilds the map rather
+        # than answering from a stale one.
+        ancestors = _ast_ancestors(statement, target)
+
         def contains(root: ast.AST, sought: ast.AST) -> bool:
+            if sought is target:
+                return id(root) in ancestors
             return any(member is sought for member in ast.walk(root))
 
         receiver_attributes = (
