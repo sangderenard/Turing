@@ -1,7 +1,7 @@
 """Bring every marked compiled region to a current, durable product.
 
     python tools/compile_regions.py              # every region
-    python tools/compile_regions.py octet-lz     # only the named regions
+    python tools/compile_regions.py octet-lz-encode  # only the named regions
     python tools/compile_regions.py --list       # versions and states, no build
     python tools/compile_regions.py --retry-refused
 
@@ -30,8 +30,13 @@ def main(argv=None) -> int:
     )
     from src.compiler.whole_program_compiler_bootstrap import collected_boundaries
 
+    boundaries = collected_boundaries()
+    unknown = set(arguments.names) - {boundary.name for boundary in boundaries}
+    if unknown:
+        parser.error("unknown region(s): " + ", ".join(sorted(unknown)) + "; see --list")
+
     if arguments.list:
-        for boundary in collected_boundaries():
+        for boundary in boundaries:
             if arguments.names and boundary.name not in arguments.names:
                 continue
             version = region_version(boundary)
