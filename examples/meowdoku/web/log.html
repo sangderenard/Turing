@@ -13,6 +13,7 @@
   label.on { background: var(--ctl); }
   .sw { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
   #top { padding: 6px 10px; background: var(--palette-surface, #12151c); border-bottom: 1px solid var(--line); display: flex; gap: 10px; align-items: center; }
+  #top h1 { margin: 0; font-size: inherit; font-weight: bold; }
   #panes { flex: 1; display: flex; min-height: 0; }
   .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); position: relative; }
   .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 8px; background: var(--palette-surface, #12151c); border-bottom: 1px solid var(--line); }
@@ -30,7 +31,7 @@
 </style>
 </head>
 <body>
-<div id="top"><strong>Log</strong><span style="color:var(--palette-muted,#8b93a3)">server window (the ring behind /api/log) and local window (this browser)</span>
+<div id="top"><h1>Log</h1><span style="color:var(--palette-muted,#8b93a3)">server window (the ring behind /api/log) and local window (this browser)</span>
   <button id="openreset">Reset to defaults...</button></div>
 <div id="panes">
   <section class="pane" aria-label="server log"><div class="bar" id="bar"><strong>Server</strong><span id="srcs"></span>
