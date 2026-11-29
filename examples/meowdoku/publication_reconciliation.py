@@ -11,24 +11,32 @@ import re
 import sqlite3
 import struct
 import sys
+import time
+import uuid
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from meowdoku import authored_pages as pages, page_abi, publication_records as records
 from meowdoku.state_paths import StatePaths
 
+PREFERENCE = b"speaktome.page-bake.selection.v1\n"
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 DDL = (
     """CREATE TABLE IF NOT EXISTS mesh_public_releases(
-        id TEXT PRIMARY KEY, source_page_id TEXT NOT NULL, writer TEXT NOT NULL,
+        id TEXT PRIMARY KEY, source_ref TEXT NOT NULL, writer TEXT NOT NULL,
         manifest_sha256 TEXT NOT NULL, manifest TEXT NOT NULL, record_root TEXT NOT NULL)""",
-    "CREATE INDEX IF NOT EXISTS mesh_public_sources ON mesh_public_releases(writer,source_page_id)",
+    "CREATE INDEX IF NOT EXISTS mesh_public_sources ON mesh_public_releases(writer,source_ref)",
     """CREATE TABLE IF NOT EXISTS page_source_writers(
         source_page_id TEXT NOT NULL REFERENCES authored_pages(id),
-        writer TEXT NOT NULL, peer_source_id TEXT NOT NULL,
-        PRIMARY KEY(source_page_id,writer,peer_source_id))""",
+        writer TEXT NOT NULL, peer_source_ref TEXT NOT NULL,
+        PRIMARY KEY(source_page_id,writer,peer_source_ref))""",
     """CREATE TABLE IF NOT EXISTS page_release_preferences(
-        source_page_id TEXT PRIMARY KEY REFERENCES authored_pages(id), selected_release_id TEXT NOT NULL)""",
+        id TEXT PRIMARY KEY, source_page_id TEXT NOT NULL REFERENCES authored_pages(id),
+        selected_release_id TEXT, changed_at REAL NOT NULL, request_id TEXT NOT NULL,
+        UNIQUE(source_page_id,request_id))""",
+    """CREATE TABLE IF NOT EXISTS mesh_release_preferences(
+        id TEXT NOT NULL, writer TEXT NOT NULL, source_ref TEXT NOT NULL,
+        selected_release_id TEXT, changed_at REAL NOT NULL, PRIMARY KEY(writer,id))""",
 )
 
 
@@ -77,14 +85,13 @@ class Mesh:
 
 def _manifest(raw):
     page = json.loads(raw[len(records.MANIFEST):])
-    fields = {"id", "source_page_id", "title", "description", "kind", "created_at", "updated_at",
+    fields = {"id", "source_ref", "title", "description", "kind", "created_at", "updated_at",
               "bundle_route", "author", "page_contract", "assets"}
     if not isinstance(page, dict) or set(page) != fields:
         raise ValueError("invalid public release metadata")
-    if any(not isinstance(page[k], str) or not pages.PAGE_ID.fullmatch(page[k]) for k in ("id", "source_page_id")):
-        raise ValueError("invalid release or source id")
-    if page["id"] == page["source_page_id"]:
-        raise ValueError("a baked release must have its own id")
+    if (not isinstance(page["id"], str) or not pages.PAGE_ID.fullmatch(page["id"])
+            or not isinstance(page["source_ref"], str) or not DIGEST.fullmatch(page["source_ref"])):
+        raise ValueError("invalid release id or source reference")
     pages._metadata(page["title"], page["description"])
     if not isinstance(page["author"], str) or not 1 <= len(page["author"]) <= 120:
         raise ValueError("invalid public author label")
@@ -133,16 +140,47 @@ def _checked(root, asset, collect=False):
     return b"".join(chunks) if collect else None
 
 
+def _same_local_bake(db, local, page):
+    """A common pre-partition release can be present on both nodes with its original public id."""
+    if local["stage"] != "release" or not local["source_page_id"]:
+        return False
+    fields = ("id", "title", "description", "kind", "author", "created_at", "updated_at", "bundle_route")
+    if (any(local[k] != page[k] for k in fields) or records.source_ref(local["source_page_id"]) != page["source_ref"]
+            or pages.descriptor(db, local["id"], site="release")["page_contract"] != page["page_contract"]):
+        return False
+    inventory = json.loads(local["bundle_inventory"]) if local["kind"] == "bundle" else {"index.html": None}
+    if inventory.keys() != page["assets"].keys():
+        return False
+    for name, remote in page["assets"].items():
+        data, mime = pages.read(db, local["id"], site="release", path=name)
+        if (len(data) != remote["bytes"] or hashlib.sha256(data).hexdigest() != remote["sha256"]
+                or mime != remote["content_type"]):
+            return False
+    return True
+
+
 def ingest(db, product_root, arrivals, mesh, writer):
     """Apply only complete immutable releases; any signed subset can arrive again after a partition."""
     if not isinstance(writer, str) or not DIGEST.fullmatch(writer):
         raise ValueError("expected a pinned 32-byte writer lineage")
     root = Path(product_root).resolve() / "public-page-mesh" / writer
     root.mkdir(parents=True, exist_ok=True)
+    decisions = []
     for path in arrivals:
         if path.stat().st_size > records.MAX_ITEM:
             raise ValueError("oversized mesh envelope")
         data = mesh.open(path.read_bytes(), writer)
+        if data.startswith(PREFERENCE):
+            event = json.loads(data[len(PREFERENCE):])
+            if (not isinstance(event, dict) or set(event) != {"id", "source_ref", "selected", "changed_at"}
+                    or not isinstance(event["id"], str) or not pages.PAGE_ID.fullmatch(event["id"])
+                    or not isinstance(event["source_ref"], str) or not DIGEST.fullmatch(event["source_ref"])
+                    or (event["selected"] is not None and (not isinstance(event["selected"], str)
+                        or not pages.PAGE_ID.fullmatch(event["selected"])))
+                    or type(event["changed_at"]) not in (int, float) or not math.isfinite(event["changed_at"])):
+                raise ValueError("invalid source selection record")
+            decisions.append((event["id"], writer, event["source_ref"], event["selected"], event["changed_at"]))
+            continue
         if data.startswith(records.MANIFEST):
             _manifest(data)
             prefix = "1"
@@ -154,6 +192,11 @@ def ingest(db, product_root, arrivals, mesh, writer):
     applied = []
     with db:
         db.execute("BEGIN IMMEDIATE")
+        for event in decisions:
+            old = db.execute("SELECT * FROM mesh_release_preferences WHERE writer=? AND id=?", (writer, event[0])).fetchone()
+            if old and tuple(old) != event:
+                raise ValueError("conflicting immutable source selection")
+            db.execute("INSERT OR IGNORE INTO mesh_release_preferences VALUES(?,?,?,?,?)", event)
         for item in root.glob("1-*.rec"):
             raw = item.read_bytes()
             digest = hashlib.sha256(raw).hexdigest()
@@ -166,15 +209,19 @@ def ingest(db, product_root, arrivals, mesh, writer):
                 if tuple(existing) != (writer, digest):
                     raise ValueError(f"conflicting immutable release id {key}")
                 continue
-            if db.execute("SELECT 1 FROM authored_pages WHERE id=?", (key,)).fetchone():
-                raise ValueError(f"release id {key} collides with a local page")
+            local = db.execute("SELECT p.*,u.username AS author FROM authored_pages p JOIN users u ON p.owner_id=u.id WHERE p.id=?",
+                               (key,)).fetchone()
+            if local is not None:
+                if not _same_local_bake(db, local, page):
+                    raise ValueError(f"release id {key} collides with a local page")
+                continue
             try:
                 for asset in page["assets"].values():
                     _checked(root, asset)
             except FileNotFoundError:
                 continue
             db.execute("INSERT INTO mesh_public_releases VALUES(?,?,?,?,?,?)",
-                       (key, page["source_page_id"], writer, digest, json.dumps(page), str(root)))
+                       (key, page["source_ref"], writer, digest, json.dumps(page), str(root)))
             applied.append(key)
     return applied
 
@@ -194,15 +241,54 @@ def asset(replica, name):
         raise pages.PageError("page asset unavailable", 503) from None
 
 
+def public_feed(db, author, limit):
+    sql = "SELECT writer,manifest FROM mesh_public_releases"
+    args = []
+    if author is not None:
+        sql += " WHERE json_extract(manifest,'$.author')=? COLLATE NOCASE"
+        args.append(author)
+    sql += " ORDER BY json_extract(manifest,'$.updated_at') DESC,id DESC LIMIT ?"
+    result = []
+    for writer, raw in db.execute(sql, (*args, limit)):
+        data = json.loads(raw)
+        fields = ("id", "title", "description", "kind", "author", "created_at", "updated_at", "page_contract")
+        result.append({**{key: data[key] for key in fields}, "stage": "release", "writer": writer})
+    return result
+
+
+def bundle_alias(db, route, path, local_id):
+    candidates = db.execute("SELECT id,manifest FROM mesh_public_releases WHERE json_extract(manifest,'$.bundle_route')=? ORDER BY id",
+                            (route,)).fetchall()
+    if not candidates:
+        return None
+    digests = set()
+    if local_id:
+        row = db.execute("SELECT bundle_inventory FROM authored_pages WHERE id=?", (local_id,)).fetchone()
+        item = json.loads(row[0]).get(path)
+        digests.add(item[1] if item else None)
+    for _, raw in candidates:
+        item = json.loads(raw)["assets"].get(path)
+        digests.add(item["sha256"] if item else None)
+    if len(digests) != 1:
+        raise pages.PageError("ambiguous versioned asset, use the immutable page URL", 409)
+    return candidates[0][0] if None not in digests else None
+
+
 def versions(db, source):
     rows = [{"id": r[0], "published_at": r[1]} for r in db.execute(
         "SELECT id,created_at FROM authored_pages WHERE stage='release' AND source_page_id=?", (source,))]
     for key, manifest in db.execute(
             "SELECT r.id,r.manifest FROM mesh_public_releases r JOIN page_source_writers b "
-            "ON b.writer=r.writer AND b.peer_source_id=r.source_page_id WHERE b.source_page_id=?", (source,)):
+            "ON b.writer=r.writer AND b.peer_source_ref=r.source_ref WHERE b.source_page_id=?", (source,)):
         rows.append({"id": key, "published_at": json.loads(manifest)["created_at"]})
     rows.sort(key=lambda row: (row["published_at"], row["id"]), reverse=True)
-    selection = db.execute("SELECT selected_release_id FROM page_release_preferences WHERE source_page_id=?", (source,)).fetchone()
+    # The owner's binding attests this writer's copy of this source, including its owner's selections.
+    # Keep imported events in the writer's own table. The joined view grants no local account permission.
+    selection = db.execute(
+        "SELECT selected_release_id FROM (SELECT changed_at,id,selected_release_id FROM page_release_preferences "
+        "WHERE source_page_id=? UNION ALL SELECT e.changed_at,e.id,e.selected_release_id FROM mesh_release_preferences e "
+        "JOIN page_source_writers b ON b.writer=e.writer AND b.peer_source_ref=e.source_ref WHERE b.source_page_id=?) "
+        "ORDER BY changed_at DESC,id DESC,COALESCE(selected_release_id,'') DESC LIMIT 1", (source, source)).fetchone()
     chosen = selection[0] if selection and any(r["id"] == selection[0] for r in rows) else None
     return {"source_page_id": source, "releases": rows, "strategy": "selected" if chosen else "newest",
             "default": chosen or (rows[0]["id"] if rows else None)}
@@ -215,9 +301,31 @@ def _owner(db, actor, source):
         raise pages.PageError("owned source page not found", 404)
 
 
+def owner_versions(db, actor, source):
+    _owner(db, actor, source)
+    return {**versions(db, source), "source_ref": records.source_ref(source)}
+
+
+def current(db, release_id):
+    row = db.execute("SELECT source_page_id FROM authored_pages WHERE id=? AND stage='release'", (release_id,)).fetchone()
+    if row:
+        return (versions(db, row[0])["default"] if row[0] else None) or release_id
+    replica = release(db, release_id)
+    if not replica:
+        raise pages.PageError("public release not found", 404)
+    writer, page, _root = replica
+    # A creator can adopt another publication on their own source. Only a bound copy of the SAME
+    # original draft can supply a default for a peer's public anchor.
+    for (source,) in db.execute("SELECT source_page_id FROM page_source_writers WHERE writer=? AND peer_source_ref=?",
+                                (writer, page["source_ref"])):
+        if records.source_ref(source) == page["source_ref"]:
+            return versions(db, source)["default"] or release_id
+    return release_id
+
+
 def bind(db, actor, source, writer, peer_source, allow):
     if (not isinstance(writer, str) or not DIGEST.fullmatch(writer) or not isinstance(peer_source, str)
-            or not pages.PAGE_ID.fullmatch(peer_source) or type(allow) is not bool):
+            or not DIGEST.fullmatch(peer_source) or type(allow) is not bool):
         raise pages.PageError("invalid source writer binding")
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -225,21 +333,28 @@ def bind(db, actor, source, writer, peer_source, allow):
         if allow:
             db.execute("INSERT OR IGNORE INTO page_source_writers VALUES(?,?,?)", (source, writer, peer_source))
         else:
-            db.execute("DELETE FROM page_source_writers WHERE source_page_id=? AND writer=? AND peer_source_id=?",
+            db.execute("DELETE FROM page_source_writers WHERE source_page_id=? AND writer=? AND peer_source_ref=?",
                        (source, writer, peer_source))
     return versions(db, source)
 
 
-def select(db, actor, source, strategy, key):
+def select(db, actor, source, strategy, key, request_id=None):
+    if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id) <= 128):
+        raise pages.PageError("invalid selection request id")
     with db:
         db.execute("BEGIN IMMEDIATE")
         _owner(db, actor, source)
-        if strategy == "newest" and key is None:
-            db.execute("DELETE FROM page_release_preferences WHERE source_page_id=?", (source,))
-        elif strategy == "selected" and any(r["id"] == key for r in versions(db, source)["releases"]):
-            db.execute("INSERT OR REPLACE INTO page_release_preferences VALUES(?,?)", (source, key))
-        else:
+        if not ((strategy == "newest" and key is None) or
+                (strategy == "selected" and any(r["id"] == key for r in versions(db, source)["releases"]))):
             raise pages.PageError("choose newest or an eligible immutable release")
+        old = db.execute("SELECT selected_release_id FROM page_release_preferences WHERE source_page_id=? AND request_id=?",
+                         (source, request_id)).fetchone()
+        if old and old[0] != key:
+            raise pages.PageError("selection request id was already used for another choice", 409)
+        if not old:
+            event_id = uuid.uuid4().hex
+            db.execute("INSERT INTO page_release_preferences VALUES(?,?,?,?,?)",
+                       (event_id, source, key, time.time(), request_id or event_id))
     return versions(db, source)
 
 
@@ -248,6 +363,7 @@ def main(argv=None):
     modes = parser.add_subparsers(dest="action", required=True)
     send = modes.add_parser("queue", help="prepare U8 records for file_read -> mesh.seal -> mesh.sign")
     send.add_argument("--records", type=Path, required=True)
+    send.add_argument("--accounts-db", type=Path, required=True)
     send.add_argument("--source-folder", type=Path, required=True)
     send.add_argument("--reader", action="append", required=True)
     recv = modes.add_parser("ingest", help="verify original file_write signed envelopes and apply complete releases")
@@ -260,6 +376,12 @@ def main(argv=None):
         if not all(DIGEST.fullmatch(r) for r in args.reader):
             parser.error("invalid Nodus reader lineage")
         header = b"NRS1" + struct.pack("<I", len(args.reader)) + b"".join(bytes.fromhex(r) for r in args.reader)
+        with closing(sqlite3.connect(args.accounts_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for event_id, source, selected, changed_at in db.execute(
+                    "SELECT id,source_page_id,selected_release_id,changed_at FROM page_release_preferences"):
+                event = {"id": event_id, "source_ref": records.source_ref(source),
+                         "selected": selected, "changed_at": changed_at}
+                records._queue(args.source_folder, header + PREFERENCE + json.dumps(event, sort_keys=True).encode(), "2")
         for f in sorted(args.records.glob("*.rec")):
             data = f.read_bytes()
             if not data.startswith((records.MANIFEST, records.BLOB)) or len(header) + len(data) > records.MAX_ITEM:

@@ -126,3 +126,61 @@ The backend must then be restarted through the managed lifecycle so both
 instances use the same Accounts database and page route code. Source edits
 alone do not change the running site. Do not restart an active instance without
 the existing operator coordination and session-preserving procedure.
+
+## Published versions across regions
+
+Both hosts can bake in Accounts while disconnected. A published version keeps its
+`/p/<release-id>/` URL. The feed also links to `/p/<release-id>/?view=current`.
+For a local bake, this resolves the creator's default for its source. A remote
+anchor follows a local default only when the creator has explicitly bound the
+authenticated writer's copy of the same original source. Otherwise that anchor
+continues to open its own immutable release.
+
+The default uses the writer's original bake time (`authored_pages.created_at`).
+Equal times sort by descending release ID. The creator can instead select one
+eligible version in **Default release** on their development card. An API client
+can set `strategy` to `newest` or `selected` at
+`POST /api/pages/<owned-source-id>/default`. A selection also names `release_id`.
+Supply a stable `request_id` to retry an action. A retry with a different choice
+is refused. Selection events from the authenticated, bound source writers
+converge by descending source change timestamp, event ID, then selected ID.
+A selected version stays unavailable until its complete release arrives.
+
+`GET /api/pages/<owned-source-id>/releases` returns the eligible versions and
+the source's opaque `source_ref`. To attest the corresponding source on a peer,
+the creator submits its native writer lineage, its `peer_source_ref` and an
+`allow` boolean to `POST /api/pages/<owned-source-id>/writer`. This binding
+admits the peer source's public releases and creator selections into this source's
+view. Bind the corresponding source on each writer before working independently.
+Removal takes effect when computing the view. Receiver-local account IDs and
+usernames grant no cross-region ownership.
+
+The service interpreter runs the following application endpoints for an
+operator-configured mesh. The command arguments name local directories on the
+respective writer or reader.
+
+1. `publication_records.py export --accounts-db DB --source-folder RECORDS`
+   reads committed immutable bakes and emits their public asset records.
+2. `publication_reconciliation.py queue --records RECORDS --accounts-db DB --source-folder SOURCE --reader READER_LINEAGE`
+   queues the releases and local creator choices for the writer table's
+   `nodus.file.read → nodus.mesh.seal → nodus.mesh.sign` path. Repeat after
+   disconnection to re-offer the complete public state.
+3. Route the original signed envelopes to the receiving writer-specific
+   `nodus.file.write` destination. Set `NODUS_MESH_KEYS` for the receiving
+   service account. Run
+   `publication_reconciliation.py ingest --headless-lib LIB --state-dir STATE --arrivals ARRIVALS --writer WRITER_LINEAGE`.
+   The native library checks the signatures with its keyring, confirms the
+   pinned lineage and opens the envelope for this reader. Key-management
+   records and unsigned input are refused at the application boundary.
+
+Chunks stay in `STATE/products/public-page-mesh/<writer>/`. SQLite indexes a
+release only after all its bytes match the manifest. Reordering, replay and
+missing chunks can be retried. A received release with no attested source
+binding remains independently readable by its immutable ID. Two different
+digests at the same historical versioned asset URL produce a conflict response.
+The page-ID-scoped paths keep both versions accessible.
+
+The integration tests cross two isolated Accounts databases with the retained
+Nodus crypto ABI and temporary node keys. Configuring the two installed mesh
+tables, their listeners, scheduled reconciliation and public fronts is a separate
+owner activation.
