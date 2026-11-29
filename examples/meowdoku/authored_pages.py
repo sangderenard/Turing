@@ -460,6 +460,11 @@ def product_origin(configured, request_host, *, site_origin=None):
     return "https://" + host.lower() + (":" + port if port else "")
 
 
+def _product_frame(title, url):
+    return (f'<iframe title="{title}" src="{url}" sandbox="allow-scripts allow-pointer-lock" '
+            'referrerpolicy="no-referrer" allowfullscreen></iframe>')
+
+
 def release_product_shell(db, page_id, origin):
     """The site's script-free public frame. Only a release contributes a title and product URL."""
     if not origin:
@@ -483,7 +488,7 @@ h1{{font-size:1.125rem;margin:0;overflow-wrap:anywhere}}a{{flex:none}}
 iframe{{display:block;flex:1;width:100%;border:0}}
 </style></head><body><main><header><h1>{title}</h1>
 <a href="{url}" rel="noreferrer">Open full page</a></header>
-<iframe title="{title}" src="{url}" sandbox="allow-scripts allow-pointer-lock" referrerpolicy="no-referrer" allowfullscreen></iframe>
+{_product_frame(title, url)}
 </main></body></html>""".encode("utf-8")
 
 
@@ -501,7 +506,7 @@ def descriptor(db, page_id, *, site, actor=None, caps=()):
     return {"id": page_id, "page_contract": json.loads(row["page_contract"]) if row["page_contract"] else None}
 
 
-def development_view(db, page_id, actor, caps):
+def development_view(db, page_id, actor, caps, *, origin=None):
     from meowdoku import dev_page_projects
     row = db.execute("SELECT owner_id,title,description,page_contract FROM authored_pages WHERE id=? AND stage='dev'",
                      (page_id,)).fetchone()
@@ -513,9 +518,17 @@ def development_view(db, page_id, actor, caps):
     detail = ("<h2>Page contract</h2><pre>" + html.escape(json.dumps(contract, indent=2)) + "</pre>"
               if contract else "<p>This post has no declared page contract.</p>")
     detail += dev_page_projects.section(db, page_id)
+    selected = publication_reconciliation.versions(db, page_id)["default"] if origin else None
+    product = ""
+    if selected:
+        url = origin + "/p/" + selected + "/"
+        product = _product_frame(title, url) + f'<p><a href="{url}" rel="noreferrer">Open full page</a></p>'
     return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
-            f'content="width=device-width,initial-scale=1"><title>{title}</title><main><h1>{title}</h1>'
-            f'<p>{description}</p><details><summary>Development</summary>{detail}</details></main></html>').encode()
+            f'content="width=device-width,initial-scale=1"><title>{title}</title>'
+            '<style>body{margin:0;font:1rem system-ui;color-scheme:light dark}main{padding:1rem}'
+            'h1{font-size:1.25rem}iframe{width:100%;height:72vh;border:0}pre{overflow:auto}'
+            'summary{cursor:pointer}details{margin:1rem 0}</style><main>'
+            f'<h1>{title}</h1>{product}<p>{description}</p><details><summary>Development</summary>{detail}</details></main></html>').encode()
 
 
 def read_bundle_url(db, url, *, site, actor=None):

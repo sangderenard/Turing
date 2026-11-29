@@ -2038,7 +2038,7 @@ def make_handler(sessions: Sessions):
                             if view == "view=product":
                                 data = authored_pages.release_product_shell(db, match[1], origin)
                             else:
-                                data = authored_pages.development_view(db, match[1], actor, caps)
+                                data = authored_pages.development_view(db, match[1], actor, caps, origin=origin)
                             self.send_response(HTTPStatus.OK)
                             self.send_header("Content-Type", "text/html; charset=utf-8")
                             # Keep the site-nav response filter from rewriting this script-free document.
@@ -2046,7 +2046,7 @@ def make_handler(sessions: Sessions):
                             self.send_header("Content-Length", str(len(data)))
                             self.send_header("Cache-Control", "no-store")
                             self.send_header("Content-Security-Policy", ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
-                                                                        + (f"; frame-src {origin}" if view == "view=product" else "")))
+                                                                        + (f"; frame-src {origin}" if origin else "")))
                             self.send_header("Referrer-Policy", "no-referrer")
                             self.end_headers()
                             self.wfile.write(data)
