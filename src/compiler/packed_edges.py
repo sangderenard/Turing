@@ -92,8 +92,32 @@ class CellRecord(ctypes.Structure):
     ]
 
 
+#: The first chunk holds ``1 << FIRST_BITS`` records and each next one twice
+#: as many, up to ``CHUNK``; then every chunk holds ``CHUNK``.  Program: the
+#: c973 book's 310 pages, 276 of them under 100 cells: fixed 1,024-record
+#: chunks allocated 7.4 MB for 3.3 MB of records.
+FIRST_BITS = 4
+_LEVELS = CHUNK_BITS - FIRST_BITS
+#: Records held by the growing chunks together (16 + 32 + ... + CHUNK / 2).
+_SMALL = CHUNK - (1 << FIRST_BITS)
+
+
+def _chunk_size(chunk: int) -> int:
+    return (1 << (FIRST_BITS + chunk)) if chunk < _LEVELS else CHUNK
+
+
+def _locate(index: int) -> tuple[int, int]:
+    """(chunk, offset) of record ``index``."""
+    if index >= _SMALL:
+        rest = index - _SMALL
+        return _LEVELS + (rest >> CHUNK_BITS), rest & _MASK
+    biased = index + (1 << FIRST_BITS)
+    chunk = biased.bit_length() - 1 - FIRST_BITS
+    return chunk, biased - (1 << (FIRST_BITS + chunk))
+
+
 class _Chunks:
-    """A growable array of one record type, in fixed chunks."""
+    """A growable array of one record type, in chunks that are never moved."""
 
     __slots__ = ("record", "chunks", "count")
 
@@ -104,25 +128,33 @@ class _Chunks:
 
     def append(self) -> tuple[int, Any]:
         index = self.count
-        if (index >> CHUNK_BITS) == len(self.chunks):
-            self.chunks.append((self.record * CHUNK)())
+        chunk, offset = _locate(index)
+        if chunk == len(self.chunks):
+            self.chunks.append((self.record * _chunk_size(chunk))())
         self.count = index + 1
-        return index, self.chunks[index >> CHUNK_BITS][index & _MASK]
+        return index, self.chunks[chunk][offset]
 
     def __getitem__(self, index: int) -> Any:
         if not 0 <= index < self.count:
             raise IndexError(index)
-        return self.chunks[index >> CHUNK_BITS][index & _MASK]
+        if index >= _SMALL:
+            rest = index - _SMALL
+            return self.chunks[_LEVELS + (rest >> CHUNK_BITS)][rest & _MASK]
+        chunk, offset = _locate(index)
+        return self.chunks[chunk][offset]
 
     def nbytes(self) -> int:
-        return len(self.chunks) * CHUNK * ctypes.sizeof(self.record)
+        return sum(ctypes.sizeof(chunk) for chunk in self.chunks)
+
+    def used_bytes(self) -> int:
+        return self.count * ctypes.sizeof(self.record)
 
     def to_bytes(self) -> bytes:
         size = ctypes.sizeof(self.record)
         parts = []
         remaining = self.count
-        for chunk in self.chunks:
-            used = min(CHUNK, remaining)
+        for number, chunk in enumerate(self.chunks):
+            used = min(_chunk_size(number), remaining)
             parts.append(ctypes.string_at(ctypes.addressof(chunk), used * size))
             remaining -= used
         return b"".join(parts)
@@ -132,11 +164,12 @@ class _Chunks:
         made = cls(record)
         size = ctypes.sizeof(record)
         if len(data) != count * size:
-            raise ValueError("packed edge store: record bytes disagree with count")
+            raise ValueError("packed store: record bytes disagree with count")
         offset = 0
         while offset < len(data):
-            chunk = (record * CHUNK)()
-            piece = data[offset:offset + CHUNK * size]
+            capacity = _chunk_size(len(made.chunks))
+            chunk = (record * capacity)()
+            piece = data[offset:offset + capacity * size]
             ctypes.memmove(ctypes.addressof(chunk), piece, len(piece))
             made.chunks.append(chunk)
             offset += len(piece)

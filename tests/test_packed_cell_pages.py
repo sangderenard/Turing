@@ -48,11 +48,29 @@ def _book(packed: bool):
                               stage=stage, provenance=provenance, mode=Mode.CONCORD))
     # Revisions: a row grows columns, out of first-seen column order too.
     for round_ in range(3):
+        cause = book.post(label, (("fn", 4), f"cause{round_}"), round_, stage=stage,
+                          provenance=Novel(origin, ()), mode=Mode.CONCORD)
         refs.append(book.post(value, (("fn", 1), 5), ("rev", round_), stage=stage,
-                              provenance=Derived((refs[-1 - round_],)), mode=Mode.REVISE))
+                              provenance=Derived((cause,)), mode=Mode.REVISE))
     page = book.page(value)
-    page.set((("fn", 3), 7), 4, ("raw", 4))
-    page.set((("fn", 3), 7), 2, ("raw", 2))  # an earlier-position column later
+    # The page's writer itself (the closed latch refuses raw ``set``): a
+    # column first seen later, then one first seen earlier, on one row.
+    page._stamp((("fn", 3), 7), 4, ("raw", 4))
+    book.clock[0] += 1
+    page._stamp((("fn", 2), 6), 3, ("raw", 3))
+    book.clock[0] += 1
+    page._stamp((("fn", 3), 7), 3, ("raw", 33))  # earlier position than 4
+    book.clock[0] += 1
+    page._stamp((("fn", 3), 7), 4, ("raw", 44))  # overwrite in place
+    book.clock[0] += 1
+    # A new row whose first cell is at a later column position than its
+    # second: the second is linked before it (the dictionary page sorts).
+    page._stamp((("fn", 2), 40), 4, ("late", 4))
+    book.clock[0] += 1
+    page._stamp((("fn", 2), 40), 0, ("early", 0))
+    book.clock[0] += 1
+    page._stamp((("fn", 2), 40), 3, ("middle", 3))
+    book.clock[0] += 1
     refs.append(book.post(label, (("fn", 0), "x"), [1, 2], stage=stage,
                           provenance=Derived((refs[3],)), mode=Mode.CONCORD))
     return book, refs, value, label
@@ -113,7 +131,7 @@ def test_pickle_and_deepcopy(clone):
     assert type(dict.get(copied.pages, value.name)) is PackedCellPage
     assert _reads(copied, value, label) == _reads(book, value, label)
     page = copied.page(copied.registry.pages[value.name])
-    page.set((("fn", 9), 99), 0, ("after", 1))
+    page._stamp((("fn", 9), 99), 0, ("after", 1))
     assert page.latest((("fn", 9), 99)) == ("after", 1)
 
 
