@@ -685,6 +685,16 @@ SOURCE_EXCEPTION_INGESTION = declare_page("source_exception_ingestion", (
 SOURCE_GRADIENT_TRACKING_MARK = declare_page("source_gradient_tracking_mark", (
     RowField("call", K.PAGE_REF),
 ), tuple)
+#: A compiled-region declaration (``src.compiled_regions``): the
+#: ``@compiled_region(...)`` marker on a definition, or a module's
+#: ``compiled_module(__name__, ...)``.  Row: the marked definition's
+#: SOURCE_SPAN cell (the module's own cell for a module compartment).  Fact:
+#: ``(name, semantic, kind, consumes, produces, disposition)``, DERIVED from
+#: the definition's and the marker's spans.  The marker is a declaration,
+#: not code: ingestion records it here and removes it from what is lowered.
+SOURCE_COMPILED_REGION = declare_page("source_compiled_region", (
+    RowField("definition", K.PAGE_REF),
+), tuple)
 #: A source identity wash: an authored construct rewritten into an exactly
 #: equal one the compiler lowers.  Row: the rewritten construct's SOURCE_SPAN
 #: cell.  Fact: (identity name, SOURCE_SPAN cells the identity reads), DERIVED

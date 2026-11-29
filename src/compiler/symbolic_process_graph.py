@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 from collections import defaultdict
+from src.compiled_regions import compiled_region
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
@@ -1721,6 +1722,12 @@ def ingest_sympy_expression(
     return root
 
 
+@compiled_region(
+    "sympy-ingestion", "compiler.frontend.sympy_ingestion", kind="frontend-partition",
+    consumes="one complete named SymPy expression set",
+    produces="one canonical ProcessGraph",
+    disposition="candidate-after-process-graph-lowering",
+)
 def ingest_sympy_expressions(
     graph: Any,
     expressions: Sequence[sympy.Basic],

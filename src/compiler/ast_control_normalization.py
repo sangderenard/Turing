@@ -631,6 +631,132 @@ def _filter_gradient_tracking_marks(
     return tuple(receipts)
 
 
+_COMPILED_REGION_MODULE = "src.compiled_regions"
+
+
+def _read_compiled_region_markers(
+    tree: ast.Module,
+) -> tuple[dict[str, Any], ...]:
+    """The compiled-region marker is a declaration, not code.
+
+    ``@compiled_region(name, semantic, ...)`` (``src.compiled_regions``)
+    returns the function it marks unchanged; ``compiled_module(__name__, ...)``
+    declares a whole module.  Lowered as authored, the decorator is a module
+    level call and its import pulls the marker module into the program (a
+    two-function probe lowered 7 pursued definitions).  Rule: each marker is
+    recorded on SOURCE_COMPILED_REGION, keyed by the marked definition's span
+    (the statement's span for a module), DERIVED from that span and the
+    marker's, and removed from what is lowered, with the import of the marker
+    names.  Only names an import of ``src.compiled_regions`` binds,
+    and the tree never rebinds, are the marker: a module's own
+    ``compiled_region`` is left as code.
+    """
+
+    from src.compiled_regions import (
+        MARKER, MODULE_MARKER, _literal_arguments,
+    )
+
+    marker_names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == _COMPILED_REGION_MODULE:
+            for alias in node.names:
+                if alias.name in (MARKER, MODULE_MARKER):
+                    marker_names[alias.asname or alias.name] = alias.name
+    # A pursued definition arrives without its module's imports; source
+    # pursuit stamps on it the names its defining module binds to the
+    # marker's own function objects (``_turing_marker_names``).
+    for statement in tree.body:
+        marker_names.update(getattr(statement, "_turing_marker_names", None) or {})
+    if not marker_names:
+        return ()
+    for node in ast.walk(tree):
+        rebound = (
+            node.id if isinstance(node, ast.Name)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            else node.arg if isinstance(node, ast.arg)
+            else node.name if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            else None
+        )
+        if rebound in marker_names:
+            return ()
+
+    def marker_of(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            return marker_names.get(node.func.id)
+        return None
+
+    from ..transmogrifier.graph.graph_express2 import (
+        _annotate_visual_source_owners, _source_module_identity,
+        post_source_span,
+    )
+    from .concordance_declarations import INGESTION, SOURCE_COMPILED_REGION
+    from .identity_concordance import Derived, Mode, current_identity_book
+
+    module_name = _source_module_identity(tree, None)
+    tree._turing_source_module = module_name
+    _annotate_visual_source_owners(tree, module_name=module_name)
+    book = current_identity_book()
+    receipts: list[dict[str, Any]] = []
+    fields = ("name", "semantic", "kind", "consumes", "produces", "disposition")
+    defaults = {"kind": "compiled-region", "consumes": "", "produces": "",
+                "disposition": "available"}
+
+    def record(definition_cell, marker_cell, call, positional, qualname):
+        values = {**defaults, **_literal_arguments(call, positional)}
+        fact = tuple(values[field] for field in fields)
+        book.post(SOURCE_COMPILED_REGION, (definition_cell,), fact,
+                  stage=INGESTION, provenance=Derived((definition_cell, marker_cell)),
+                  mode=Mode.CONCORD)
+        receipts.append({"qualname": qualname, "region": dict(zip(fields, fact)),
+                         "definition_cell": definition_cell})
+
+    def visit(body: list, prefix: tuple[str, ...]) -> list:
+        kept = []
+        for statement in body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qualname = ".".join((*prefix, statement.name))
+                markers = [d for d in statement.decorator_list if marker_of(d) == MARKER]
+                if markers:
+                    definition_cell = post_source_span(statement, statement)
+                    for decorator in markers:
+                        marker_cell = post_source_span(statement, decorator)
+                        if definition_cell is None or marker_cell is None:
+                            raise ValueError(
+                                f"compiled region {qualname!r}: the marker has no source span")
+                        record(definition_cell, marker_cell, decorator,
+                               ("name", "semantic"), qualname)
+                    statement.decorator_list = [
+                        d for d in statement.decorator_list if marker_of(d) != MARKER]
+                statement.body = visit(statement.body, (*prefix, statement.name, "<locals>"))
+            elif isinstance(statement, ast.ClassDef):
+                statement.body = visit(statement.body, (*prefix, statement.name))
+            elif (not prefix and isinstance(statement, ast.Expr)
+                  and marker_of(statement.value) == MODULE_MARKER):
+                cell = post_source_span(None, statement)
+                if cell is None:
+                    raise ValueError("compiled module marker has no source span")
+                call = statement.value
+                record(cell, cell, ast.Call(func=call.func, args=call.args[1:],
+                                            keywords=call.keywords),
+                       ("name", "semantic"), "<whole-module>")
+                continue
+            elif (isinstance(statement, ast.ImportFrom)
+                  and statement.module == _COMPILED_REGION_MODULE):
+                statement.names = [alias for alias in statement.names
+                                   if (alias.asname or alias.name) not in marker_names]
+                if not statement.names:
+                    continue
+            kept.append(statement)
+        return kept or [ast.Pass()]
+
+    tree.body = visit(tree.body, ())
+    if tree.body == [] or (len(tree.body) == 1 and isinstance(tree.body[0], ast.Pass)):
+        tree.body = []
+    ast.fix_missing_locations(tree)
+    return tuple(receipts)
+
+
 _ABSTRACT_TENSOR_MODULES = frozenset({
     "src.common.tensors", "src.common.tensors.abstraction",
 })

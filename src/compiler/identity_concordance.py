@@ -113,6 +113,16 @@ from typing import Any, Iterable, Mapping
 from .id_space import MINTED, group_by_prefix, has_flag, label as id_label
 from .monotonic_ids import GLOBAL_MONOTONIC_IDS
 from ..transmogrifier.ssa import SSAValue
+from src.compiled_regions import compiled_module
+
+# The bootstrap's first, blocking compartment: this whole module.
+compiled_module(
+    __name__, "provenance-core", "compiler.provenance.whole_module",
+    kind="blocking-first-unit",
+    consumes="book operators, scopes, queries, provenance traversal and audit inputs",
+    produces="native books, complete query results, findings and formatted logs",
+    disposition="must-install-before-other-compiles",
+)
 
 
 def _edge_count(graph_obj: Any) -> int:

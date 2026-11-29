@@ -48,7 +48,9 @@ from ...common.tensors.operator_catalog import (
 )
 import colorsys
 import random
+import sys
 import time
+from src.compiled_regions import compiled_region
 import threading
 from collections import deque
 from contextlib import contextmanager
@@ -5051,6 +5053,26 @@ def _expand_unresolved_ast_parents(
                     source_target
                 )
         source_definition = _filter_discovered_definition(source_definition, module)
+        # The source normalizers read declaration markers by what the
+        # defining module binds their names to (``_read_compiled_region_
+        # markers``); a discovered definition carries no imports of its own,
+        # so it carries the names its module binds to the marker objects
+        # (plain strings: the AST is copied and pickled later).
+        defining_module = sys.modules.get(str(getattr(source_target, "__module__", "") or ""))
+        if defining_module is not None:
+            from src import compiled_regions as _regions
+
+            marker_names = {
+                str(name): spelling
+                for name, value in vars(defining_module).items()
+                for target, spelling in (
+                    (_regions.compiled_region, _regions.MARKER),
+                    (_regions.compiled_module, _regions.MODULE_MARKER),
+                )
+                if value is target
+            }
+            if marker_names:
+                source_definition._turing_marker_names = marker_names
         # Program: the bootstrap pursues ``OctetCodebook.train`` from the call
         # ``OctetCodebook.train(...)`` (the method alone, line 2 of its own
         # source), then the class from ``cls(...)`` inside it.  Wrong record:
@@ -6723,6 +6745,13 @@ class ProcessGraph(TiledObject):
         return nid
 
 
+    @compiled_region(
+        "python-ast-ingestion", "compiler.frontend.python_ast_ingestion",
+        kind="frontend-partition",
+        consumes="one complete Python AST and extraction policy",
+        produces="one built ProcessGraph",
+        disposition="candidate-after-process-graph-lowering",
+    )
     def build_from_ast(
         self,
         node_or_path,

@@ -99,6 +99,7 @@ from .ast_control_normalization import (
     _normalize_none_default_assignments as _normalize_none_default_assignments,
     _filter_torch_device_placement as _filter_torch_device_placement,
     _filter_gradient_tracking_marks as _filter_gradient_tracking_marks,
+    _read_compiled_region_markers as _read_compiled_region_markers,
     _wash_tensor_rectangular_literal as _wash_tensor_rectangular_literal,
     _wash_tensor_tuple_data as _wash_tensor_tuple_data,
     _normalize_top_level_guard_returns as _normalize_top_level_guard_returns,
@@ -66956,6 +66957,12 @@ def _lower_ast_source_to_ssa_impl(
             f"{len(device_placement_receipts)} device placement(s)"
         )
     gradient_mark_receipts = list(_filter_gradient_tracking_marks(tree))
+    compiled_region_receipts = list(_read_compiled_region_markers(tree))
+    if compiled_region_receipts:
+        report(
+            "ssa-source: recorded "
+            f"{len(compiled_region_receipts)} compiled-region declaration(s)"
+        )
     identity_wash_receipts = [
         *_wash_tensor_rectangular_literal(tree),
         *_wash_tensor_tuple_data(tree),
@@ -67553,6 +67560,10 @@ def _lower_ast_source_to_ssa_impl(
             # Pursued definitions get the same gradient-tracking filter.
             lambda discovered: gradient_mark_receipts.extend(
                 _filter_gradient_tracking_marks(discovered)
+            ),
+            # Pursued definitions' compiled-region markers are declarations.
+            lambda discovered: compiled_region_receipts.extend(
+                _read_compiled_region_markers(discovered)
             ),
             # Pursued definitions get the same source identity washes.
             lambda discovered: identity_wash_receipts.extend((

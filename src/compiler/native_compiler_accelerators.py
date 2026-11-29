@@ -23,6 +23,7 @@ from typing import Any, Callable, Mapping
 import networkx as nx
 
 from .graph_refinement_kernels import broadcast_shape_extents
+from src.compiled_regions import compiled_region
 
 
 TOPOLOGICAL_ORDER = "compiler.graph.lexicographical_topological_order"
@@ -118,6 +119,11 @@ compiler_accelerators.register_fallback(
 )
 
 
+@compiled_region(
+    "metadata-copy", "compiler.graph.isolate_metadata_batch", kind="rejected-boundary",
+    consumes="frequent Python object batches", produces="copied Python object batches",
+    disposition="rejected-hot-boundary",
+)
 def metadata_copy_batch(values, *, copier, registry=compiler_accelerators):
     """One shared identity domain for graph and node metadata; no item dispatch."""
     return registry.resolve(METADATA_COPY).run(values, copier=copier)
