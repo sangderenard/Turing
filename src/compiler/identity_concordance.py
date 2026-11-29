@@ -18064,7 +18064,7 @@ class CorrelationTable:
         """Check the source-owned return's native descriptor and owner."""
 
         from .concordance_declarations import (
-            PUBLIC_OWNED_SEQUENCE_RETURN, RECORD_OWNED_RETURN_PROJECTION, SEQUENCE_DESCRIPTOR,
+            PUBLIC_OWNED_SEQUENCE_RETURN, RECORD_OWNED_RETURN_PROJECTION, LOCAL_BYTEARRAY_RETURN, SEQUENCE_DESCRIPTOR,
             SOURCE_OWNED_SEQUENCE_RETURN, SSA_VALUE,
             PublicOwnedSequenceReturn, SourceOwnedSequenceReturn,
         )
@@ -18084,6 +18084,12 @@ class CorrelationTable:
             table = (getattr(module, "sequence_tables", {}) or {}).get(
                 str(row[0])
             )
+            if isinstance(fact, PublicOwnedSequenceReturn) and fact.source_cell.page == LOCAL_BYTEARRAY_RETURN:
+                from .source_local_bytearray_return import validated_public_return
+                if validated_public_return(module, cell) is None:
+                    found.append(Finding('public-owned-sequence-return', str(row[0]), int(row[1]),
+                                         'local bytes result lacks exact birth, writer, return or owner proof'))
+                continue
             if (isinstance(fact, PublicOwnedSequenceReturn)
                     and fact.source_cell.page == RECORD_OWNED_RETURN_PROJECTION):
                 from .source_owned_record_projection_validation import validated_record_public_owned_return
