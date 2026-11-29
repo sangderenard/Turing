@@ -183,6 +183,35 @@ def _member(sessions, name="tier_cat"):
     return {"Cookie": f"{srv.ACCOUNT_COOKIE}={sessions.accounts.create_session(sessions.accounts.ensure_user(name, 'correcthorse1'))}"}
 
 
+def test_guest_opens_released_product_shell_and_product_bytes(tiered, monkeypatch):
+    from meowdoku import authored_pages
+
+    port, set_tier, sessions = tiered
+    set_tier("shader")
+    member = _member(sessions, "product_author")
+    owner = sessions.accounts.ensure_user("product_author", "correcthorse1")
+    with authored_pages.connect(sessions.accounts_db) as db:
+        draft = authored_pages.upload(db, owner, title="My garden", description="",
+                                      content=b"<p>Garden run</p>", content_type="text/html")
+        release = authored_pages.bake(db, owner, draft["id"])
+    draft_url = "/p/" + draft["id"] + "/"
+    asset = "/p/" + release["id"] + "/"
+    shell = asset + "?view=product"
+    monkeypatch.setenv("SPEAKTOME_PRODUCT_ORIGIN", "https://products.example")
+    assert _get(port, "/api/pages")[0] == 401
+    assert _get(port, draft_url + "?view=product")[0] == 404
+    status, document = _get(port, shell)
+    assert status == 200 and 'src="https://products.example' + asset + '"' in document
+    assert _get(port, asset)[0] == 307
+    assert _get(port, draft_url)[0] == 404
+    assert _get(port, asset, {"Host": "products.example"}) == (200, "<p>Garden run</p>")
+    assert _get(port, shell, {"Host": "products.example"})[0] == 503
+    assert _get(port, "/api/pages", member)[1]["pages"][0]["product_view"] == shell
+    monkeypatch.delenv("SPEAKTOME_PRODUCT_ORIGIN")
+    assert _get(port, shell)[0] == 503
+    assert "product_view" not in _get(port, "/api/pages", member)[1]["pages"][0]
+
+
 def test_whoami_reports_the_tier_and_nothing_else(tiered):
     port, set_tier, sessions = tiered
     member = _member(sessions)

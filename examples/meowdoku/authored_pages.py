@@ -9,6 +9,7 @@ file. A release marker controls both feed membership and direct reads.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ import stat
 import time
 import uuid
 
-from meowdoku import page_abi, schema_version
+from meowdoku import access, page_abi, schema_version
 
 SCHEMA_VERSION = 3
 PAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -355,6 +356,49 @@ def read(db, page_id, *, site, actor=None, path="index.html"):
         raise PageError("page asset unavailable", 503)
     import mimetypes
     return data, mimetypes.guess_type(path)[0] or "application/octet-stream"
+
+
+def product_origin(configured, request_host, *, site_origin=None):
+    """Return the operator's distinct HTTPS product origin for this request."""
+    if not configured:
+        return None
+    # Accept a DNS host, optionally a port. Never interpolate arbitrary URL or header text into CSP.
+    match = re.fullmatch(r"https://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?/?", configured)
+    if not match or not request_host:
+        raise PageError("invalid product origin configuration", 503)
+    host, port = match.groups()
+    if (not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in host.split(".")) or (port and not 1 <= int(port) <= 65535)):
+        raise PageError("invalid product origin configuration", 503)
+    from urllib.parse import urlsplit
+    if access.host_is_ip(host) or (site_origin and host.lower() == urlsplit(site_origin).hostname):
+        raise PageError("a separate product hostname is required", 503)
+    if host.lower() == access.host_name(request_host):
+        return None
+    return "https://" + host.lower() + (":" + port if port else "")
+
+
+def release_product_shell(db, page_id, origin):
+    """The site's script-free public frame. Only a release contributes a title and product URL."""
+    if not origin:
+        raise PageError("separate product origin is unavailable", 503)
+    row = db.execute("SELECT title FROM authored_pages WHERE id=? AND stage='release'", (page_id,)).fetchone()
+    if not row or not PAGE_ID.fullmatch(page_id):
+        raise PageError("page not found", 404)
+    title = html.escape(row["title"], quote=True)
+    url = origin + "/p/" + page_id + "/"
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title><style>
+body{{margin:0;font:1rem system-ui;color:CanvasText;background:Canvas;color-scheme:light dark}}
+main{{display:flex;flex-direction:column;height:100vh;height:100dvh}}
+header{{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.65rem 1rem}}
+h1{{font-size:1.125rem;margin:0;overflow-wrap:anywhere}}a{{flex:none}}
+iframe{{display:block;flex:1;width:100%;border:0}}
+</style></head><body><main><header><h1>{title}</h1>
+<a href="{url}" rel="noreferrer">Open full page</a></header>
+<iframe title="{title}" src="{url}" sandbox="allow-scripts allow-pointer-lock" referrerpolicy="no-referrer" allowfullscreen></iframe>
+</main></body></html>""".encode("utf-8")
 
 
 def descriptor(db, page_id, *, site, actor=None):

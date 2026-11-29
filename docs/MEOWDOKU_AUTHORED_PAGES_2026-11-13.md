@@ -60,6 +60,37 @@ The existing bundle shell's absolute `/site/programs/<slug>/versions/<version>/`
 asset URLs resolve through the same stage and owner gate. The trusted builder
 must choose a unique account-specific slug; registration refuses route collisions.
 
+## Public product view
+
+The public view at `/p/<release-id>/?view=product` shows a released page in an
+isolated frame. Its HTML contains the escaped title and canonical product URL.
+The creator's draft ID, content, project files and account controls stay out of
+the response. The stable service checks release status on every request.
+The feed offers this URL when its instance has a configured product origin.
+The URL opens directly for guests, including guests who cannot list the feed.
+
+Each site's operator selects a distinct HTTPS product hostname served by that
+site's own stable backend. The owner provisions DNS and certificates before
+activation. In a separate TLS VirtualHost for that hostname, use the ordinary
+certificate directives, define `SPEAKTOME_PRODUCT_UPSTREAM` as the local
+stable backend URL, and include `deploy/apache/product-origin.inc`. For
+Oracle the upstream is `http://127.0.0.1:8766`. For the Windows TLS
+backend use `https://127.0.0.1:8766` and the backend TLS trust directives
+from `deploy/apache/meowdoku-proxy.conf`. Put the product vhost after the
+existing default vhost. Then set the matching instance's `env` entry
+`SPEAKTOME_PRODUCT_ORIGIN` to the public HTTPS origin. The optional
+configuration uses each host's own instance registry and normal owner-operated
+activation. Without it the existing publication links continue to work.
+
+The vhost accepts product asset reads under `/p/` and `/site/programs/`.
+It strips account credentials and cookies and limits scripts, network requests,
+and assets to the product delivery policy. Site API calls for interactive
+tools need a separately authorized interface. To verify delivery, open the
+release URL anonymously on each site, follow the frame URL, compare the
+served product bytes with the sealed inventory, and confirm the same draft
+ID has no public response. For bundles, the recorded workspace files and
+their digests must also be present and readable by the local stable service.
+
 ## Deployment
 
 `web_export.py` must publish the new static files to each instance's web root.
