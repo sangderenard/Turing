@@ -88,6 +88,8 @@
   #word input { font: 16px/1 monospace; width: 1px; height: 1px; border: 0; padding: 0; margin: 0; text-transform: uppercase; }
   body[data-game="wordle"] #status { text-align: center; }
   #help { display: none; }   /* instructions remain in HTML source, outside the visible layout */
+  /* The page's one heading, for screen readers and the document outline: the scene is the visible title, so the h1 takes no space */
+  #page-title { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
   /* Scoped under #bar so they outrank "#bar label { display: inline-flex }". */
   .meowdoku-only, .wordle-only, .lichess-only, #bar .meowdoku-only, #bar .lichess-only { display: none; }
   body[data-game="meowdoku"] #bar .meowdoku-only { display: inline-flex; }
@@ -192,6 +194,7 @@
 </style>
 </head>
 <body data-game="meowdoku">
+<h1 id="page-title">Meowdoku</h1>
 <div id="bar">
   <label id="game-picker">Game <select id="game"></select></label>
   <label class="meowdoku-only">Level <select id="level"></select></label>

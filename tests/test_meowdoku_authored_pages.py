@@ -220,6 +220,8 @@ def test_each_game_exports_a_direct_page(tmp_path):
     export_game_pages(tmp_path)
     assert len(list(tmp_path.glob("play-*.html"))) == len(GAMES)
     assert 'data-page-game="chess"' in (tmp_path / "play-chess.html").read_text(encoding="utf-8")
+    assert '<h1 id="page-title">Chess · Meowdoku</h1>' in (tmp_path / "play-chess.html").read_text(encoding="utf-8")
+    assert '<h1 id="page-title">Meowdoku</h1>' in (tmp_path / "play.html").read_text(encoding="utf-8")
     assert '/play-chess.html' in (tmp_path / "games.html").read_text(encoding="utf-8")
 
 

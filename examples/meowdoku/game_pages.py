@@ -19,7 +19,9 @@ def export_game_pages(out):
     for game in GAMES:
         page = play_shell.replace('<body data-game="meowdoku">',
                                   f'<body data-game="{game}" data-page-game="{game}">', 1)
-        page = page.replace("<title>Meowdoku</title>", f"<title>{game.replace('_', ' ').title()} · Meowdoku</title>", 1)
+        name = f"{game.replace('_', ' ').title()} · Meowdoku"
+        page = page.replace("<title>Meowdoku</title>", f"<title>{name}</title>", 1)
+        page = page.replace('<h1 id="page-title">Meowdoku</h1>', f'<h1 id="page-title">{name}</h1>', 1)
         (out / f"play-{game}.html").write_text(page, encoding="utf-8")
     game_links = "\n".join(f'<li><a href="/play-{game}.html">{game.replace("_", " ").title()}</a></li>' for game in GAMES)
     (out / "games.html").write_text(
