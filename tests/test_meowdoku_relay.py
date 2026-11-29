@@ -1,6 +1,7 @@
 """The relay, with real UDP sockets on loopback and a real SQLite database."""
 import base64
 import json
+import os
 import socket
 import sqlite3
 import sys
@@ -14,7 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from meowdoku import relay  # noqa: E402
 
 ANN, BOB = 2, 3
-NATIVE = Path(__file__).resolve().parents[2] / "nodus" / "build-router" / "Release" / "udp_router.exe"
+ROUTER_BUILD = Path(__file__).resolve().parents[2] / "nodus" / "build-router"
+DEFAULT_ROUTER = ROUTER_BUILD / ("Release/udp_router.exe" if os.name == "nt" else "udp_router")
+NATIVE = Path(os.environ.get("NODUS_UDP_ROUTER", DEFAULT_ROUTER))
 pytestmark = pytest.mark.skipif(not NATIVE.is_file(), reason="the native udp_router executable is not built")
 
 
@@ -152,7 +155,8 @@ def test_a_package_goes_address_to_address_without_a_socket(world):
     assert nowhere.value.status == 404
 
 
-def test_limits_addresses_rate_size_and_a_closed_address(world):
+def test_limits_addresses_rate_size_and_a_closed_address(world, monkeypatch):
+    monkeypatch.setenv("MEOWDOKU_RATE_LIMITS", "1")
     db, config, process = world["db"], world["config"], world["relay"]
     first = relay.open_address(db, user_id=ANN, username="ann", config=config)["address"]
     relay.open_address(db, user_id=ANN, username="ann", config=config)

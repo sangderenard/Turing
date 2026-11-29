@@ -32,7 +32,16 @@ The generated command has `--no-receiver` and no mail-table port. It creates a p
 
 ## Router, relay and training dependencies
 
-The two router roles use Nodus' standalone C++17 `udp_router` target in `tools/udp_router/CMakeLists.txt`. Relay and link broker both connect to its local TCP control socket. Isolated acceptance requires a private router bound to `127.0.0.1`, unused control and UDP ports, and a fresh local database and broker state. The native relay tests on this revision look for a Windows executable in `build-router/Release`; Linux packaging also needs a way to select the ARM64 executable in those tests.
+The two router roles use Nodus' standalone C++17 `udp_router` target in `tools/udp_router/CMakeLists.txt`. Relay and link broker both connect to its local TCP control socket. Isolated acceptance requires a private router bound to `127.0.0.1`, unused control and UDP ports, and a fresh local database and broker state. Set `--router /path/to/udp_router` for both loopback router processes plus their consumers. Select `--routed` for the relay and broker when an isolated control listener already exists (including an SSH forward). Default profile output omits these roles. Relative to the base port, +4 and +5 are router/radio TCP control, +6 is broker UDP, and +7 through +9 are relay UDP. Select a disjoint block for concurrent profiles.
+
+Create `$STAGE/relay/config.json` under the private root. For the default port block its contents are `{"host":"127.0.0.1","router":"127.0.0.1:38664","first_port":38667,"last_port":38669}`. Adjust these values together when choosing another base. Use the normal key creator once for the isolated broker:
+
+```sh
+umask 077
+PYTHONPATH="$TURING/examples" "$PYTHON" -c 'from pathlib import Path; import sys; from meowdoku import link_tickets; link_tickets.create_key(Path(sys.argv[1]) / "broker/secrets")' "$STAGE"
+```
+
+Set `NODUS_UDP_ROUTER` to the verified executable for the existing relay regression suite or use its default Nodus build path. The real A1 consumers can be exercised using a loopback reverse SSH forward of router TCP control: the retained home router owns the UDP sockets and the A1 services own the private account database and broker key. This arrangement passed a relay round trip with exact bytes and authenticated peer introductions verified by both home clients. A native ARM64 run remains necessary for the A1 socket owner.
 
 At Nodus `2e14f0972453a683227fda882cdd65e92dd9b45e`, upstream had no release or Actions artifacts. There was no installed ARM64 router on the inspected A1 paths. The standalone project implements POSIX sockets but links `ws2_32` unconditionally. Guard that Windows library by platform before scheduling the normal ARM64 target:
 

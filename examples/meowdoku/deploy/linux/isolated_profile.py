@@ -19,12 +19,16 @@ def main():
     parser.add_argument("--mail-turing", type=Path, help="Python source tree containing the mail service")
     parser.add_argument("--first-port", default=38660, type=int,
                         help="four consecutive private loopback ports for the two sites, console and mirror")
+    routing = parser.add_mutually_exclusive_group()
+    routing.add_argument("--router", type=Path, help="private local udp_router executable for the two router roles")
+    routing.add_argument("--routed", action="store_true", help="attach consumers to an existing private loopback control port")
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
     if root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077:
         parser.error("staging root must be private to the service user")
-    if not 1024 <= args.first_port <= 65532:
-        parser.error("first port must allow four unprivileged TCP ports")
+    last_offset = 9 if args.router or args.routed else 3
+    if not 1024 <= args.first_port <= 65535 - last_offset:
+        parser.error("port range must fit unprivileged TCP and UDP ports")
     web = root / "web"
     canvas = root / "blank.canvas"
     for path in (web / "boards.json", web / "law.wasm", web / "law.abi.json", canvas):
@@ -75,6 +79,32 @@ def main():
                           args=[py, str(nodus / "demo_canvas_tables.py"), "--mode", "server", "--host", "127.0.0.1",
                                 "--port", str(console + 1), "--attach-console", f"127.0.0.1:{console}",
                                 "--console-token-file", str(token)], env={"CANVAS_TABLES_LIB": str(native / "libcanvas_tables.so")}))
+    if args.router or args.routed:
+        router_port = args.first_port + 4
+        control_address = f"127.0.0.1:{router_port}"
+        if args.router:
+            executable = args.router.resolve(strict=True)
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                parser.error("router must select an executable file")
+            for name, port in (("router", router_port), ("router-radio", router_port + 1)):
+                instances.append(dict(name="acceptance-" + name, kind="command",
+                                      args=[str(executable), "127.0.0.1", str(port)]))
+        relay = root / "relay"
+        config = relay / "config.json"
+        expected = {"host": "127.0.0.1", "router": control_address,
+                    "first_port": args.first_port + 7, "last_port": args.first_port + 9}
+        if not config.resolve().is_relative_to(root) or json.loads(config.read_text()) != expected:
+            parser.error(f"expected private relay/config.json to contain {json.dumps(expected)}")
+        broker = root / "broker"
+        key = broker / "secrets/nodus_link.key"
+        if not key.resolve().is_relative_to(root) or not key.is_file() or key.stat().st_size != 32:
+            parser.error("create a private broker key with meowdoku.link_tickets.create_key")
+        instances.append(dict(name="acceptance-relay", kind="command", code_root=turing, state_dir=str(relay),
+                              args=[py, "examples/meowdoku/relay.py", "--db", str(relay / "accounts.db"),
+                                    "--config", str(config)]))
+        instances.append(dict(name="acceptance-broker", kind="command", code_root=turing, state_dir=str(broker),
+                              args=[py, "examples/meowdoku/link_broker.py", "--state-dir", str(broker),
+                                    "--router", control_address, "--port", str(args.first_port + 6)]))
     for instance in instances:
         instance["env"] = {**env, **instance.get("env", {})}
         instance["autostart"] = False
