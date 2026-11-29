@@ -40,6 +40,87 @@ def operator_handler(kind):
         return None
 
 
+def proven_literal_copy_scope(book, proven, value_id, receiving_scope):
+    """The read scope of the copy whose structural fold posted ``proven``, when
+    that proof holds for the copy at ``receiving_scope``; else None.
+
+    ``proven_literal`` is keyed by (plain function name, value id), so every
+    specialization of one function shares the row and the latest proof may
+    come from a sibling copy.  Program: GLSL ``uint bump(uint x)`` called as
+    ``bump(uint(k))`` and three times as ``bump(7u)``: the proof of
+    ``x + 1u`` == 8 cites copy fork 1 while the Const is made in fork 4.
+    A proof binds to the receiving copy only when:
+
+    - it cites exactly one canonical result cell ``(scope, value_id)``, and
+      every canonical cell of its proof chain (through ``proven_literal``
+      causes) is in that same scope: the fold was made in ONE copy;
+    - that copy is the receiving copy, or both are forks of the same source
+      scope (``scope_origin``): the same body, hence the same value ids;
+    - every ``planner_specialization`` row the chain cites holds the same
+      fact (value, source, dtype) as the receiving copy's row for that
+      formal: the same folded inputs, hence the same fold.
+
+    A sibling copy specialized differently (``x`` = 6, or ``x`` declared
+    int32) never lends its proof, even when the literal and the value ids
+    coincide (issue 250c1b07, review fabd0c85 comment 998).
+    """
+    from .concordance_declarations import (
+        PLANNER_SPECIALIZATION_PAGE, SCOPE_ORIGIN,
+    )
+
+    value_id = int(value_id)
+    scopes, specializations = set(), []
+    result_scopes = set()
+    pending, seen = [proven], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for cause, _stage in book.edges_into(current):
+            if cause.page == PROVEN_LITERAL:
+                pending.append(cause)
+            elif cause.page == PLANNER_SPECIALIZATION_PAGE:
+                specializations.append(cause)
+            elif cause.page == CANONICAL_VALUE:
+                if not (isinstance(cause.row, tuple) and len(cause.row) == 2):
+                    return None
+                scopes.add(cause.row[0])
+                if current == proven and int(cause.row[1]) == value_id:
+                    result_scopes.add(cause.row[0])
+    if len(result_scopes) != 1 or scopes != result_scopes:
+        return None
+    (proof_scope,) = result_scopes
+    if proof_scope == receiving_scope:
+        return proof_scope
+
+    def origin(scope):
+        ref = book.latest_ref(SCOPE_ORIGIN, (scope,))
+        if ref is None:
+            return None
+        return getattr(
+            book.page(SCOPE_ORIGIN).cell(ref.row, ref.column),
+            "source_scope", None,
+        )
+
+    source = origin(proof_scope)
+    if source is None or origin(receiving_scope) != source:
+        return None
+    for cell in specializations:
+        if not (isinstance(cell.row, tuple) and len(cell.row) == 2
+                and cell.row[0] == proof_scope):
+            return None
+        own = book.latest_ref(
+            PLANNER_SPECIALIZATION_PAGE, (receiving_scope, cell.row[1]),
+        )
+        if own is None:
+            return None
+        page = book.page(PLANNER_SPECIALIZATION_PAGE)
+        if page.cell(cell.row, cell.column) != page.cell(own.row, own.column):
+            return None
+    return proof_scope
+
+
 def literal_from_identity(book, identity, _seen=()):
     """Read one exact literal of a canonical value and its read-scope forks.
 

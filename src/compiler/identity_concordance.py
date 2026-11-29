@@ -11773,13 +11773,25 @@ class CorrelationTable:
                         proven_cells[0].row, proven_cells[0].column,
                     ) == literal):
                 own_scope = own_canonical[0].row[0]
+                # The proof row is shared by every copy of the function; it
+                # declares this copy's domain only when it binds to this copy
+                # (``proven_literal_copy_scope``: made here, or in a sibling
+                # fork with the same specialization facts).  Its operands
+                # are read in the proving copy (review fabd0c85 comment 998).
+                from .concorded_literals import (
+                    proven_literal_copy_scope as _proof_scope_of,
+                )
+                proof_scope = _proof_scope_of(
+                    book, proven_cells[0], value_id, own_scope,
+                )
                 operand_ids = {
                     int(cause.row[1])
                     for cause, _stage in book.edges_into(proven_cells[0])
                     if cause.page == _CANONICAL
                     and isinstance(cause.row, tuple) and len(cause.row) == 2
+                    and cause.row[0] == proof_scope
                     and int(cause.row[1]) != int(value_id)
-                }
+                } if proof_scope is not None else set()
                 operand_abis = {}
                 consistent = bool(operand_ids)
                 for abi_cell in materialization_sources:

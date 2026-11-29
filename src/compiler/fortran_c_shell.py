@@ -31737,6 +31737,18 @@ def _class_surface_ssa_program(
                         _VALUE_TYPE_ABI, source_identity.row,
                     ) is None
                 ):
+                    # The row is shared by every copy of the function: cite
+                    # the proof only when it binds to THIS copy (made here,
+                    # or in a sibling fork with the same specialization
+                    # facts), and read its operands in the proving copy.
+                    from .concorded_literals import (
+                        proven_literal_copy_scope as _proof_scope_of,
+                    )
+
+                    proof_scope = _proof_scope_of(
+                        shape_identity_book, proven_cell,
+                        materialized_value_id, source_identity.row[0],
+                    )
                     operand_ids = {
                         int(cause.row[1])
                         for cause, _stage in shape_identity_book.edges_into(
@@ -31745,8 +31757,9 @@ def _class_surface_ssa_program(
                         if cause.page.name == "canonical_value"
                         and isinstance(cause.row, tuple)
                         and len(cause.row) == 2
+                        and cause.row[0] == proof_scope
                         and int(cause.row[1]) != materialized_value_id
-                    }
+                    } if proof_scope is not None else set()
                     operand_abis = [
                         _proven_operand_abi_cell(
                             shape_identity_book, source_identity.row[0],
