@@ -26,7 +26,7 @@ def test_region_is_built_once_and_rebuilt_only_when_its_source_changes(tmp_path,
     monkeypatch.setattr(products, "PRODUCTS", tmp_path / "build")
     monkeypatch.setattr(bootstrap, "collected_boundaries", lambda: regions)
 
-    def build(boundary, root, progress):
+    def build(boundary, root, progress, jobs):
         builds.append(root.name)
         (root / "product").mkdir(parents=True, exist_ok=True)
         return "verified 1 native probe(s)"
@@ -70,7 +70,7 @@ def test_refused_region_keeps_its_receipt_and_is_not_retried_until_source_change
                         lambda: (_boundary("stage", "compiled-region", "stage.py"),))
     monkeypatch.setattr(products, "_publish_project_regions", lambda: None)
 
-    def refuse(boundary, root, progress):
+    def refuse(boundary, root, progress, jobs):
         raise ValueError("stage did not verify")
 
     monkeypatch.setattr(products, "_build_project_region", refuse)
