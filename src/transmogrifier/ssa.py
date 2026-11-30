@@ -2043,6 +2043,15 @@ class SSASequenceDescriptor:
             from .dtype_layout import layout_for
             if any(layout_for(dtype).name != "int64" for dtype in self.column_dtypes):
                 raise ValueError("positional child pool handle columns require int64 layout")
+            for pool in self.positional_child_pools:
+                if len(pool.column_value_ids) != 1 or len(pool.column_dtypes) != 1:
+                    raise ValueError("positional child pools require one explicit element layout")
+                try:
+                    layout = layout_for(pool.column_dtypes[0])
+                except (KeyError, TypeError) as error:
+                    raise ValueError("positional child pools require an explicit fixed-width element layout") from error
+                if layout.llvm_type == "ptr" or layout.byte_size <= 0 or layout.alignment > 8:
+                    raise ValueError("positional child pools require an explicit fixed-width element layout")
             # A member cannot silently overwrite another ordinal's storage.
             member_ids = [
                 value_id

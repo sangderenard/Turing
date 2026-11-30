@@ -64,6 +64,20 @@ def test_ordinals_and_frame_mappings_are_exact():
         map_sequence_descriptor(table, remap, sequence_id=101, child_table_pool=None)
 
 
+@pytest.mark.parametrize("without_layout", [(), ("unknown",), ("ptr",)])
+def test_positional_children_require_explicit_element_layouts(without_layout):
+    table, sources = descriptors()
+    # Without any payload column layout a zip-based copier has no work,
+    # yet could otherwise publish the nonempty row's metadata and length.
+    pools = tuple(replace(pool, column_dtypes=without_layout) for pool in table.child_pools)
+    with pytest.raises(ValueError, match="explicit .*element layout"):
+        replace(table, positional_child_pools=pools)
+    with pytest.raises(ValueError, match="disjoint readonly"):
+        lower_positional_sequence_append_with_child_copy(
+            table, tuple(replace(source, column_dtypes=without_layout) for source in sources),
+        )
+
+
 @pytest.mark.parametrize("backend", ["c", "llvm"])
 def test_atomic_positional_span_copy(backend, tmp_path):
     table, sources = descriptors()

@@ -1735,7 +1735,8 @@ def lower_positional_sequence_append_with_child_copy(
         if (len(pool.column_value_ids) != 1 or not pool.writable
                 or source.writable or source.child_pools or source.key_columns
                 or source.live_flags_value_id is not None or any(source.column_shapes)
-                or len(source.column_value_ids) != 1 or pool.column_dtypes != source.column_dtypes
+                or len(source.column_value_ids) != 1 or len(source.column_dtypes) != 1
+                or pool.column_dtypes != source.column_dtypes
                 or used.intersection(source_ids)):
             raise ValueError("positional copy requires disjoint readonly leaf spans with matching layouts")
         used.update(source_ids)
