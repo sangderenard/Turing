@@ -2,9 +2,10 @@
 from .concordance_declarations import (
     CALL_RECORD, CANONICAL_VALUE, FORWARDED_LOCAL_BYTES_RETURN, PUBLIC_OWNED_SEQUENCE_RETURN,
     RESULT_STORAGE_BINDING, RETURN_SITE_SLOT, SEQUENCE_DESCRIPTOR, SHELL_HANDOFF,
-    SOURCE_CALL_RESULT_IDENTITY, ForwardedLocalBytesReturn, PublicOwnedSequenceReturn,
+    SOURCE_ACTIVITY_SCOPE, SOURCE_CALL_RESULT_IDENTITY, SOURCE_OWNED_SEQUENCE_RETURN,
+    ForwardedLocalBytesReturn, PublicOwnedSequenceReturn,
 )
-from .frame_identity_book import _frame_register_sequence
+from .frame_identity_book import _argument_binding_ref, _frame_register_sequence
 from .identity_concordance import Derived, Mode
 from .source_local_bytearray_return import _current_source, _sources as leaf_sources
 from .source_owned_record_projection import public_source_entry
@@ -17,14 +18,71 @@ def _sources(fact):
         fact.owner_cell)))
 
 
-def _candidate(module, name, data_id):
+def _concat_leaf(module, child, child_id):
+    from .identity_concordance import CorrelationTable
+    book = module.sequence_tables[child].book
+    public = book.latest_ref(PUBLIC_OWNED_SEQUENCE_RETURN, (child, child_id))
+    if public is None:
+        return ()
+    fact = book.page(public.page).cell(public.row, public.column)
+    if (not isinstance(fact, PublicOwnedSequenceReturn) or fact.source_cell.page != SOURCE_OWNED_SEQUENCE_RETURN
+            or CorrelationTable._source_owned_sequence_return_findings(module)
+            or CorrelationTable._public_owned_sequence_return_findings(module, rows=(public.row,))):
+        return ()
+    returns = [tuple(v.id for v in i.args) for block in module.functions[child].blocks.values()
+               for i in block.instrs if i.op == "Ret" and not i.attributes.get("fault_exit")]
+    if returns != [(child_id,)]:
+        return ()
+    return public, fact.source_cell, fact.descriptor_cell, fact.owner_cell
+
+
+def _direct_result_bookkeeping(function, call, descriptor):
+    """Check the initializer and length synchronization of the sole direct call."""
+    blocks = [b for b in function.blocks.values() if call in b.instrs]
+    if len(blocks) != 1:
+        return set()
+    ops = blocks[0].instrs
+    call_index = ops.index(call)
+    zero = set()
+    safe = set()
+    for index, op in enumerate(ops[:call_index]):
+        args = tuple(v.id for v in op.args)
+        binding = op.attributes.get("binding")
+        constant = op.attributes.get("value")
+        if op.op == "Const" and not args and type(constant) is int and constant == 0:
+            zero.add(op.res.id)
+        elif (op.op == "Store" and binding == "ssa_call_result_sequence_capacity"
+              and len(args) == 2 and args[0] in zero and args[1] == descriptor.capacity_value_id
+              and op.attributes.get("sequence_id") == descriptor.sequence_id):
+            safe.add(id(op))
+        elif (op.op == "GetElementPtr" and binding == "ssa_local_sequence_length"
+              and len(args) == 2 and args[0] == descriptor.length_address_id and args[1] in zero):
+            uses = [i for b in function.blocks.values() for i in b.instrs
+                    if any(v.id == op.res.id for v in i.args)]
+            if len(uses) == 1 and index + 1 < call_index and uses[0] is ops[index + 1]:
+                store = uses[0]
+                if (store.op == "Store" and len(store.args) == 2 and store.args[0].id in zero
+                        and store.args[1].id == op.res.id and store.attributes.get("binding") == "ssa_local_sequence_initialize"
+                        and store.attributes.get("sequence_id") == descriptor.sequence_id):
+                    safe.add(id(op))
+    for load, store in zip(ops[call_index + 1:], ops[call_index + 2:]):
+        if (load.op == "Load" and [v.id for v in load.args] == [descriptor.length_address_id]
+                and store.op == "Store" and [v.id for v in store.args] == [load.res.id, descriptor.length_address_id]
+                and load.attributes.get("binding") == store.attributes.get("binding") == "linked_sequence_result_length"):
+            safe.add(id(store))
+    return safe
+
+
+def _candidate(module, name, data_id, *, prepare=False):
     function = module.functions.get(name)
     table = module.sequence_tables.get(name)
     if function is None or table is None:
         return None
     arguments = {value.id: value for value in function.args}
-    if data_id not in arguments or not (arguments[data_id].accounting or {}).get("heap_element_dtype"):
-        return None
+    if data_id not in arguments:
+        resident = table.sequences.get(data_id)
+        if not prepare or resident is None or resident.heap_owner_value_id is None:
+            return None
     entry = public_source_entry(module, name)
     if entry is None:
         return None
@@ -58,6 +116,11 @@ def _candidate(module, name, data_id):
             record.callee_reference, "builtins.bytes", 1):
         return None
     operands = [p for p, _ in book.edges_into(source_call) if p.page == CANONICAL_VALUE]
+    if len(operands) == 2:
+        # The eager bytes relay cites both the caller's Call and the child's
+        # returned expression. Only the former owns this public return slot.
+        operands = [p for p in operands if p.row[-1] == site and
+                    book.page(SOURCE_ACTIVITY_SCOPE).latest((p.row[0],)) == source_call.row[0]]
     if len(operands) != 1:
         return None
     slots = [book.latest_ref(RETURN_SITE_SLOT, row) for row in book.page(RETURN_SITE_SLOT).rows()
@@ -65,8 +128,15 @@ def _candidate(module, name, data_id):
     if len(slots) != 1:
         return None
     leaf = _current_source(module, child, child_id, call_authority=call_cell)
-    if leaf is None:
+    child_proof = leaf_sources(leaf) if leaf is not None else _concat_leaf(module, child, child_id)
+    if not child_proof:
         return None
+    data = arguments.get(data_id)
+    if data is None:
+        if (leaf is not None or call.res.id != data_id
+                or [i for i in instructions if i.res is not None and i.res.id == data_id] != [call]):
+            return None
+        data = call.res
     descriptor = module.sequence_tables[child].sequences[child_id]
     if descriptor.child_table_pool is not None:
         return None
@@ -84,29 +154,50 @@ def _candidate(module, name, data_id):
         actual = bindings[0]
         binding = book.latest_ref(RESULT_STORAGE_BINDING, (name, site, formal, 0))
         value = ssa_value_identity_cell(function, actual, book=book)
-        if binding is None or value is None or actual not in arguments:
+        if value is None or (actual not in arguments and actual != data_id):
             return None
-        stored = book.page(binding.page).cell(binding.row, binding.column)
-        if getattr(stored, "page", None) != value.page or stored.row != value.row:
-            return None
+        if leaf is None:
+            binding = _argument_binding_ref(book, child, formal, site, caller_symbol=name)
+            child_value = ssa_value_identity_cell(module.functions[child], formal, book=book)
+            if (binding is None or child_value is None
+                    or book.page(binding.page).cell(binding.row, binding.column) != ("caller_storage", actual)
+                    or {p for p, _ in book.edges_into(binding)} != {child_value, value}):
+                return None
+        else:
+            if binding is None:
+                return None
+            stored = book.page(binding.page).cell(binding.row, binding.column)
+            if getattr(stored, "page", None) != value.page or stored.row != value.row:
+                return None
         remap[formal] = actual
         member_cells.extend((binding, value))
     if remap.get(child_id) != data_id or len(set(remap.values())) != len(remap):
         return None
     mapped = map_sequence_descriptor(descriptor, remap, sequence_id=data_id, child_table_pool=None)
     relevant = set(remap.values())
+    bookkeeping = _direct_result_bookkeeping(function, call, mapped) if leaf is None else set()
     for i in instructions:
         used = relevant.intersection(v.id for v in i.args)
-        if not used or i is call or (i.op == "Ret" and not i.attributes.get("fault_exit")):
+        if not used or i is call or id(i) in bookkeeping or (i.op == "Ret" and not i.attributes.get("fault_exit")):
             continue
         if i.op == "Load" and used == {mapped.length_address_id}:
             continue
         return None
     owner = ssa_value_identity_cell(function, mapped.heap_owner_value_id, book=book)
-    if ((arguments[data_id].accounting or {}).get("heap_owner_value_id") != mapped.heap_owner_value_id
+    if ((data.accounting or {}).get("heap_owner_value_id") != mapped.heap_owner_value_id
+            or not (data.accounting or {}).get("heap_element_dtype")
+            or (leaf is None and data.accounting["heap_element_dtype"] != mapped.column_dtypes[0])
             or not (arguments[mapped.heap_owner_value_id].accounting or {}).get("heap_owner")):
         return None
-    return mapped, (entry[0], call_cell, source_call, slots[0], leaf_sources(leaf), tuple(member_cells)), owner
+    return mapped, (entry[0], call_cell, source_call, slots[0], child_proof, tuple(member_cells)), owner, data
+
+
+def _descriptor_sources(inputs):
+    if inputs[4][0].page == PUBLIC_OWNED_SEQUENCE_RETURN:
+        # An existing caller arena already names all of its exact SSA values.
+        # Its links to the child are published in the forwarding receipt.
+        return set(inputs[5][1::2])
+    return {inputs[1], *inputs[4], *inputs[5]}
 
 
 def validated_public_return(module, public):
@@ -114,7 +205,7 @@ def validated_public_return(module, public):
     result = _candidate(module, name, data_id)
     if result is None:
         return None
-    mapped, inputs, owner = result
+    mapped, inputs, owner, _ = result
     table = module.sequence_tables[name]
     book = table.book
     desc = book.latest_ref(SEQUENCE_DESCRIPTOR, (table.owner, data_id))
@@ -122,7 +213,7 @@ def validated_public_return(module, public):
     if desc is None or source is None or table.sequences.get(data_id) != mapped:
         return None
     descriptor_causes = {p for p, _ in book.edges_into(desc)}
-    if not {inputs[1], *inputs[4], *inputs[5]}.issubset(descriptor_causes):
+    if not _descriptor_sources(inputs).issubset(descriptor_causes):
         return None
     expected = ForwardedLocalBytesReturn(*inputs, desc, owner)
     if (book.page(source.page).cell(source.row, source.column) != expected
@@ -143,10 +234,10 @@ def publish(module, outputs, exports):
         row = (name, results[0].id)
         if book.latest_ref(PUBLIC_OWNED_SEQUENCE_RETURN, row) is not None:
             continue
-        result = _candidate(module, *row)
+        result = _candidate(module, *row, prepare=True)
         if result is None:
             continue
-        mapped, inputs, owner = result
+        mapped, inputs, owner, data = result
         table = module.sequence_tables[name]
         incumbent = table.sequences.get(row[1])
         if incumbent is not None and incumbent != mapped:
@@ -155,8 +246,11 @@ def publish(module, outputs, exports):
         if incumbent is None:
             _frame_register_sequence(module.functions[name], table, mapped, *proof, stage=SHELL_HANDOFF)
         desc = book.latest_ref(SEQUENCE_DESCRIPTOR, (table.owner, row[1]))
-        if desc is None or not set(proof).issubset({p for p, _ in book.edges_into(desc)}):
+        if desc is None or not _descriptor_sources(inputs).issubset({p for p, _ in book.edges_into(desc)}):
             continue
+        function = module.functions[name]
+        if data.id not in {v.id for v in function.args}:
+            function.args.append(data)
         fact = ForwardedLocalBytesReturn(*inputs, desc, owner)
         page = book.registry.declare_page(FORWARDED_LOCAL_BYTES_RETURN.name,
                                           FORWARDED_LOCAL_BYTES_RETURN.row_fields, ForwardedLocalBytesReturn)
