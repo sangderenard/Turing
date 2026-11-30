@@ -64,7 +64,9 @@ assert.match(phongCaptureFilename('video/mp4',new Date('2026-01-01Z')),/\.mp4$/)
  assert.equal(f.events.filter(x=>x==='frame').length,3);
  const stopped=f.capture.stop(),artifact=await stopped;await p;
  assert.equal(artifact.frames,3);
- assert.equal(artifact.seconds,3/30);
+ assert(Math.abs(artifact.modelSeconds-.04)<1e-12);
+ assert.equal(artifact.nominalPlaybackSeconds,3/30);
+ assert.equal(artifact.seconds,0);
  assert.equal(artifact.lockstep,true);
  assert.deepEqual(artifact.frameLog.map(frame=>frame.step),[6,12,18]);
  assert.equal(f.capture.lockstep,false);

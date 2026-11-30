@@ -35,8 +35,11 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
     if(error||v.discard||disposed){const reason=error??new Error('Recording canceled.');v.reject(reason);emit(reason.message);return;}
     const blob=new Blob(v.chunks,{type:v.recorder?.mimeType||mime});
     if(!blob.size){const reason=new Error([v.reason,'The browser produced no video frames.'].filter(Boolean).join(' '));v.reject(reason);emit(reason.message);return;}
+    const firstModel=v.frameLog[0]?.modelSeconds,lastModel=v.frameLog[v.frameLog.length-1]?.modelSeconds;
     const artifact={blob,filename:phongCaptureFilename(blob.type),width:v.width,height:v.height,fps:v.fps,
-      frames:v.frames,seconds:v.lockstep?v.frames/v.fps:Math.max(0,(now()-v.started)/1000),
+      frames:v.frames,seconds:Math.max(0,(now()-v.started)/1000),
+      modelSeconds:Number.isFinite(firstModel)&&Number.isFinite(lastModel)?lastModel-firstModel:undefined,
+      nominalPlaybackSeconds:v.lockstep?v.frames/v.fps:undefined,
       wallSeconds:Math.max(0,(now()-v.started)/1000),lockstep:v.lockstep,
       frameLog:v.lockstep?v.frameLog:undefined,reason:v.reason,kind:'video'};
     v.resolve(artifact);onArtifact(artifact);emit(`${v.reason||'Recording finished.'} ${v.width} × ${v.height} video ready to download.`);
@@ -196,7 +199,8 @@ export function mountPhongCapture({doc=document,canvas,gl,urls=URL,...options}) 
       const previous=links.get(receipt);
       const data={schema:'turing.studio-phong-frame-receipt.v1',fps:artifact.fps,
         frames:artifact.frameLog,width:artifact.width,height:artifact.height,
-        modelSeconds:artifact.seconds,wallSeconds:artifact.wallSeconds,
+        modelSeconds:artifact.modelSeconds,nominalPlaybackSeconds:artifact.nominalPlaybackSeconds,
+        wallSeconds:artifact.wallSeconds,
         captureMode:'manual-canvas-frame',encodedFrameCountVerified:false};
       const url=urls.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
       links.set(receipt,url);receipt.href=url;

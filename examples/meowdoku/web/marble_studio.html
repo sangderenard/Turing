@@ -279,7 +279,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <label>Video frame rate<select id="phong-capture-fps"><option value="24">24 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></label>
     <button type="button" id="phong-capture-start" disabled>Record Phong video</button><button type="button" id="phong-capture-stop" disabled>Stop recording</button>
     <output class="wide" id="phong-capture-status" role="status" aria-live="polite">Waiting for the first completed Phong frame.</output>
-    <a class="wide" id="phong-capture-png" hidden download>Download PNG</a><a class="wide" id="phong-capture-video" hidden download>Download video</a><a class="wide" id="phong-capture-frames" hidden download>Download frame and physics step receipt</a>
+    <a class="wide" id="phong-capture-png" hidden download>Download PNG</a><a class="wide" id="phong-capture-video" hidden download>Download video</a><a class="wide" id="phong-capture-frames" hidden download>Download frame requests and physics steps</a>
     <p class="wide">Captures the displayed Phong canvas at its pixel size, including its active secondary passes and depth-of-field. Ray overlays and controls are excluded. No ray job or audio is started. Video runs at up to the selected frame rate and stops after two minutes, when the preview size changes, or when you leave this tab. Maximum 128 MiB. Download before closing the page.</p>
   </div>
   <h2>Ray field in Phong</h2><div class="grid" id="phong-light-field-controls">
