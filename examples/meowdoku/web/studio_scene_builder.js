@@ -315,7 +315,7 @@ export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}
 }
 
 // The same calls previously owned by the page, with explicit captured values.
-export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions}) {
+export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions,importedScene=null}) {
   const {ids,fixtureMaterialBase}=materials,control=id=>lighting.controls[id];
   const table=lighting.table??defaultStudioTable();
   const bounds=studioRoomBounds(Number(control('room-scale')||3),tableFloorDrop(table));
@@ -355,18 +355,24 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
     return {...geometry,faces:[...geometry.faces,...rails.faces],parts:[...geometry.parts,...rails.parts]};
   };
   const shopLightFaces=onPart=>{const geometry=shopLightGeometry();for(const part of geometry.parts)onPart?.(part);return geometry.faces;};
-  return {roomFaces,backdropRollFaces,tableFaces,programmerFaces,goboFaces,lightStandFaces,backdropHolderFaces,shopLightGeometry,shopLightFaces};
+  const importedSceneFaces=onPart=>{
+    if(!importedScene)return [];
+    onPart?.({id:importedScene.digest,bodyId:`imported/${importedScene.digest}`,closed:false,convex:false,
+      sourceAsset:importedScene.digest,faces:importedScene.faces});
+    return importedScene.faces;
+  };
+  return {roomFaces,backdropRollFaces,tableFaces,programmerFaces,goboFaces,lightStandFaces,backdropHolderFaces,shopLightGeometry,shopLightFaces,importedSceneFaces};
 }
 // Canonical ownership shared by photo material-engine groups and raster receivers.
 export const STUDIO_SCENE_PART_GROUP=Object.freeze({
   fixture:'stage',room:'room',backdrop:'room',backdropHolder:'room',
   table:'stage',programmer:'stage',gobo:'room',lightStand:'stage',shopLight:'room',
 });
-export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false}) {
+export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,importedScene=null}) {
   const {ids,pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
   const FIXTURE_HOUSING_MAT=FIXTURE_MAT_BASE+STUDIO_LIGHTS.length;
   const {fixtureRoles,roleColor,roleStrength}=computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition:subject.subjectCenter,solo,emissionProfiles:shopEmissionProfiles});
-  const geometry=createStudioSceneGeometry({lighting,materials,subject,geometrySubject});
+  const geometry=createStudioSceneGeometry({lighting,materials,subject,geometrySubject,importedScene});
   const parts=[];
   const collect=(group,prefix,builder,sourcePrefix)=>{
     const captured=[];const faces=builder(part=>captured.push({...part,group,label:`${prefix} ${part.id}`,
@@ -375,15 +381,18 @@ export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySub
       throw new Error(`${prefix}: generated scene parts do not cover the actual triangles.`);
     parts.push(...captured);return faces;
   };
-  collect(STUDIO_SCENE_PART_GROUP.fixture,'Light fixture',cb=>buildStudioFixtureFaces(fixtureRoles,FIXTURE_HOUSING_MAT,cb,ids),'fixture');
-  collect(STUDIO_SCENE_PART_GROUP.room,'Room',cb=>geometry.roomFaces(cb),'room');
-  collect(STUDIO_SCENE_PART_GROUP.backdrop,'Backdrop',cb=>geometry.backdropRollFaces(cb),'backdrop');
-  collect(STUDIO_SCENE_PART_GROUP.backdropHolder,'Backdrop holder',cb=>geometry.backdropHolderFaces(cb),'backdrop-holder');
-  collect(STUDIO_SCENE_PART_GROUP.table,'Table',cb=>geometry.tableFaces(cb),'table');
-  collect(STUDIO_SCENE_PART_GROUP.programmer,'Stage programmer',cb=>geometry.programmerFaces(cb),'programmer');
-  collect(STUDIO_SCENE_PART_GROUP.gobo,'Gobo',cb=>geometry.goboFaces(cb),'gobo');
-  collect(STUDIO_SCENE_PART_GROUP.lightStand,'Light stand',cb=>geometry.lightStandFaces(fixtureRoles,cb),'stand');
-  collect(STUDIO_SCENE_PART_GROUP.shopLight,'Shop light',cb=>geometry.shopLightFaces(cb),'shop');
+  if(importedScene?.mode!=='replace'){
+    collect(STUDIO_SCENE_PART_GROUP.fixture,'Light fixture',cb=>buildStudioFixtureFaces(fixtureRoles,FIXTURE_HOUSING_MAT,cb,ids),'fixture');
+    collect(STUDIO_SCENE_PART_GROUP.room,'Room',cb=>geometry.roomFaces(cb),'room');
+    collect(STUDIO_SCENE_PART_GROUP.backdrop,'Backdrop',cb=>geometry.backdropRollFaces(cb),'backdrop');
+    collect(STUDIO_SCENE_PART_GROUP.backdropHolder,'Backdrop holder',cb=>geometry.backdropHolderFaces(cb),'backdrop-holder');
+    collect(STUDIO_SCENE_PART_GROUP.table,'Table',cb=>geometry.tableFaces(cb),'table');
+    collect(STUDIO_SCENE_PART_GROUP.programmer,'Stage programmer',cb=>geometry.programmerFaces(cb),'programmer');
+    collect(STUDIO_SCENE_PART_GROUP.gobo,'Gobo',cb=>geometry.goboFaces(cb),'gobo');
+    collect(STUDIO_SCENE_PART_GROUP.lightStand,'Light stand',cb=>geometry.lightStandFaces(fixtureRoles,cb),'stand');
+    collect(STUDIO_SCENE_PART_GROUP.shopLight,'Shop light',cb=>geometry.shopLightFaces(cb),'shop');
+  }
+  collect(STUDIO_SCENE_PART_GROUP.room,'Imported scene',cb=>geometry.importedSceneFaces(cb),'imported');
   return packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure});
 }
 

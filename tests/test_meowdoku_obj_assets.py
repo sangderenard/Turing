@@ -1,6 +1,7 @@
 """Owner isolation, immutable source binding and existing photo-path integration."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import numpy as np
@@ -12,7 +13,7 @@ from meowdoku.accounts import Accounts
 from tests.test_meowdoku_marble_photo import _saved_object, _wire
 
 ROOT = Path(__file__).resolve().parents[1]
-SPECTRAL = ROOT.parent / 'spectral-analyzer'
+SPECTRAL = Path(os.environ.get('SPECTRAL_ANALYZER_ROOT', ROOT.parent / 'spectral-analyzer'))
 OBJ = 'v 0 0 0\nv 2 0 0\nv 0 1 0\nf 1 2 3\n'
 
 @pytest.fixture
@@ -105,7 +106,7 @@ console.log(await geometrySha256(importedObjectGeometry({source_asset:asset.dige
     result = subprocess.run(['node', '--input-type=module', '-e', script, str(path)], cwd=ROOT, check=True, capture_output=True, text=True, timeout=15)
     assert result.stdout.strip() == hashlib.sha256(packet.tobytes()).hexdigest()
 
-def test_http_library_isolation_and_bounded_upload(tmp_path):
+def test_http_library_isolation_and_resource_admission(tmp_path, monkeypatch):
     import http.client
     import threading
     from http.server import ThreadingHTTPServer
@@ -143,7 +144,8 @@ def test_http_library_isolation_and_bounded_upload(tmp_path):
         assert request('GET', '/api/obj_assets/' + digest + '/source') == (200, OBJ.encode())
         assert json.loads(request('GET', '/api/obj_assets/' + digest)[1])['geometry']['vertices']
         assert request('POST', '/api/obj_assets', body={'name':'Guest', 'obj':OBJ})[0] == 403
-        assert request('POST', '/api/obj_assets', alice, {'name':'T','obj':OBJ}, {'Content-Length': str(obj_assets.MAX_BYTES+1)})[0] == 413
+        monkeypatch.setattr(obj_assets, 'upload_capacity', lambda _directory: 1)
+        assert request('POST', '/api/obj_assets', alice, {'name':'T','obj':OBJ})[0] == 413
     finally:
         httpd.shutdown(); httpd.server_close(); sessions.marble_photos._sweep_stop.set()
 

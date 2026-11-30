@@ -4,8 +4,9 @@ import {prepareObjectSnapshot} from '../examples/meowdoku/web/marble_object_snap
 import fs from 'node:fs';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
-import {STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RUNTIME_MATERIAL_ROWS, studioMaterialExtras, studioMaterialBase, savedMaterialRows} from '../examples/meowdoku/web/marble_materials.js';
+import {STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RELIEF_MATERIAL_BASE, STUDIO_SCENE_MATERIAL_BASE, STUDIO_RUNTIME_MATERIAL_ROWS, studioMaterialExtras, studioMaterialBase, savedMaterialRows} from '../examples/meowdoku/web/marble_materials.js';
 import {STUDIO_LIGHTS} from '../examples/meowdoku/web/marble_light_strengths.js';
+import {initializeStudioFixtureRows} from '../examples/meowdoku/web/studio_scene_builder.js';
 import {DESIGN_FIELDS, PHYSICAL_FIELDS, applyDesign, applyPhysical, readDesign,
   buildMarbleObjectGeometry, geometryFromSavedMarbleObject, materialIdsForDesign, geometrySha256,
   massFromSavedMarbleObject, verifySavedMarbleObject} from '../examples/meowdoku/web/marble_object.js';
@@ -42,7 +43,7 @@ function bootTables(assets) {
   const gl = new Proxy({}, {get:(_,key) => key === 'createTexture' ? () => ({}) :
     key.toUpperCase() === key ? 0 : () => {}});
   const context = vm.createContext({assets, ids:assets.material_index, gl,
-    STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RUNTIME_MATERIAL_ROWS, STUDIO_LIGHTS, studioMaterialExtras, studioMaterialBase,
+    STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RELIEF_MATERIAL_BASE, STUDIO_RUNTIME_MATERIAL_ROWS, STUDIO_LIGHTS, initializeStudioFixtureRows, studioMaterialExtras, studioMaterialBase,
     coatedId:0,paintAId:0,paintBId:0,tables:null,FIXTURE_MAT_BASE:0,FIXTURE_HOUSING_MAT:0,FIXTURE_LABEL_MAT:0});
   vm.runInContext(source.slice(source.indexOf('function floatTexture('), source.indexOf('function flatArray(')), context);
   const start = source.indexOf('    const extra=studioMaterialExtras(assets)');
@@ -52,7 +53,7 @@ function bootTables(assets) {
   return context;
 }
 const boot = bootTables(assets), oldBoot = bootTables(oldAssets);
-assert.equal(STUDIO_FIXED_MATERIAL_ROWS,12);assert.equal(STUDIO_RUNTIME_MATERIAL_ROWS,28);
+assert.equal(STUDIO_FIXED_MATERIAL_ROWS,12);assert.equal(STUDIO_RUNTIME_MATERIAL_ROWS,316);
 assert.equal(boot.FIXTURE_MAT_BASE,38); assert.equal(boot.FIXTURE_HOUSING_MAT,48); assert.equal(boot.FIXTURE_LABEL_MAT,49);
 assert.equal(oldBoot.FIXTURE_MAT_BASE,35); assert.equal(oldBoot.tables.pbr.data.length,(35+STUDIO_RUNTIME_MATERIAL_ROWS)*16);
 for (const [name,stride] of Object.entries(strides)) {
@@ -112,6 +113,12 @@ for (const mutate of invalid) {
 }
 // A same-catalogue save restores authored edits, not stale lighting rows.
 const currentMaterials = {index:{...index},extra:{...extra},tables:savedTables(38+STUDIO_RUNTIME_MATERIAL_ROWS)};
+const sceneFreeSnapshot = {index:{...index},extra:{...extra},tables:savedTables(38+284)};
+assert.doesNotThrow(()=>savedMaterialRows(sceneFreeSnapshot,index,extra,boot.tables));
+const capturedTables=Object.fromEntries(Object.entries(boot.tables).map(([name,table])=>[name,
+  {stride:table.table.floats_per_record,
+   data:Array.from(table.data.subarray(0,(boot.FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE)*table.table.floats_per_record))}]));
+assert.doesNotThrow(()=>savedMaterialRows({index:{...index},extra:{...extra},tables:capturedTables},index,extra,boot.tables));
 const previousRigMaterials = {...currentMaterials,tables:savedTables(47)};
 assert.equal(savedMaterialRows(previousRigMaterials,index,extra,boot.tables).pbr.length,38);
 assert.equal(savedMaterialRows({...currentMaterials,tables:savedTables(50)},index,extra,boot.tables).pbr.length,38);

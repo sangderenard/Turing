@@ -7004,7 +7004,8 @@ class CorrelationTable:
             TENSOR_SOURCE_OWNED_RETURN,
         )
         from .ssa_record_return_state import (
-            function_scope_of, posted_ssa_value_fact, ssa_value_identity_cell,
+            exact_source_owned_result_members, function_scope_of,
+            posted_ssa_value_fact, source_owned_result_position, ssa_value_identity_cell,
         )
 
         book = identity_book(module)
@@ -7068,6 +7069,16 @@ class CorrelationTable:
                     if int(caller_id) == fact[4]
                     and int(callee_id) in (row[4], fact[0])
                 )
+                exact_members = (() if len(records) != 1 else
+                                 exact_source_owned_result_members(book, record_ref, call, records[0]))
+                matching_members = tuple(
+                    cells for source_id, caller_id, cells in exact_members
+                    if (source_id, caller_id) == (row[4], fact[4])
+                )
+                caller_index = None
+                if len(matching_members) == len(projected) == 1:
+                    caller_index = (source_owned_result_position(call, projected[0], fact[4])
+                                    if matching_members[0] else 0)
                 source_table = (getattr(module, "tensor_tables", {}) or {}).get(
                     source.name)
                 caller_table = (getattr(module, "tensor_tables", {}) or {}).get(
@@ -7078,7 +7089,7 @@ class CorrelationTable:
                                      caller_table.by_id(fact[4]))
                 valid = (
                     len(records) == 1 and outer_ref is not None
-                    and len(projected) == 1
+                    and caller_index is not None
                     and len(call.attributes.get("callee_output_ids", ()))
                         == len(call.attributes.get("output_ids", ()))
                     and int(row[4]) in {int(value.id) for value in returns[0].args}
@@ -7201,14 +7212,14 @@ class CorrelationTable:
                             for formal, kind, actual in records[0].frame_bindings)
                 )
             if valid:
-                def loaded_projection(function, call, carrier_id, semantic_id):
+                def loaded_projection(function, call, carrier_id, semantic_id, position):
                     carrier = tuple(
                         instruction for block in function.blocks.values()
                         for instruction in block.instrs
                         if instruction.op == "Load" and instruction.res is not None
                         and int(instruction.res.id) == carrier_id
                         and instruction.attributes.get("source_owned_carrier") is True
-                        and instruction.attributes.get("aggregate_index") == 0
+                        and instruction.attributes.get("aggregate_index") == position
                         and instruction.attributes.get("source_output_id")
                             == semantic_id
                     )
@@ -7223,13 +7234,14 @@ class CorrelationTable:
                     )
                     return (carrier[0] if len(addresses) == 1
                             and addresses[0].args
+                            and addresses[0].attributes.get("aggregate_index") == position
                             and addresses[0].args[0] is call.res else None)
 
                 source_load = loaded_projection(
-                    source, region_calls[0], fact[0], row[4],
+                    source, region_calls[0], fact[0], row[4], 0,
                 )
                 caller_load = loaded_projection(
-                    caller, call, fact[2], fact[4],
+                    caller, call, fact[2], fact[4], caller_index,
                 )
                 outer_fact = book.page(TENSOR_METADATA_RESULT_BINDING).cell(
                     outer_ref.row, outer_ref.column,
@@ -7287,7 +7299,7 @@ class CorrelationTable:
                 causes = {parent for parent, _stage in book.edges_into(cell)}
                 required = {
                     owned_ref, owner_ref, source_result_ref, outer_ref,
-                    record_ref,
+                    record_ref, *matching_members[0],
                 }
                 for function, identities in (
                     (source, (row[4], fact[0], fact[1], fact[5],
@@ -9920,7 +9932,8 @@ class CorrelationTable:
             CALL_RECORD,
         )
         from .ssa_record_return_state import (
-            function_scope_of, ssa_value_identity_cell,
+            exact_source_owned_result_members, function_scope_of,
+            source_owned_result_position, ssa_value_identity_cell,
         )
 
         book = identity_book(module)
@@ -10008,6 +10021,15 @@ class CorrelationTable:
                         and record_ref is not None
                         and source.row == record_ref.row
                     )
+                    semantic_pairs = (() if len(records) != 1 else
+                                      tuple(records[0].result_bindings))
+                    exact_members = (() if len(records) != 1 or record_ref is None else
+                                     exact_source_owned_result_members(book, record_ref, call, records[0]))
+                    selected = tuple(
+                        caller_id for source_id, caller_id, _cells in exact_members
+                        if source_id == row[3]
+                    )
+                    caller_data_id = selected[0] if len(selected) == 1 else None
                     historical_result_records = tuple(
                         candidate
                         for source in result_record_causes
@@ -10017,9 +10039,7 @@ class CorrelationTable:
                         if candidate.callee_symbol == callee.name
                         and candidate.callsite_id == call.attributes.get(
                             "plan_callsite_id")
-                        and tuple(candidate.result_bindings) == (
-                            (int(row[3]), int(caller_ids[0])),
-                        )
+                        and tuple(candidate.result_bindings) == semantic_pairs
                     )
                     returned = tuple(instruction for block in callee.blocks.values()
                                      for instruction in block.instrs
@@ -10040,27 +10060,31 @@ class CorrelationTable:
                         and instruction.args
                         and int(instruction.args[0].id) in addresses
                     )
+                    expected_callee_ids = (int(row[3]), *fact[1])
+                    expected_caller_ids = (caller_data_id, *fact[2])
+                    positions = tuple(
+                        source_owned_result_position(call, source_id, caller_id)
+                        for source_id, caller_id in zip(expected_callee_ids, expected_caller_ids)
+                    )
                     valid = (
                         len(source_calls) == 1 and len(records) == 1
-                        and len(caller_ids) == 4 and len(callee_ids) == 4
+                        and len(selected) == 1
+                        and len(caller_ids) == len(callee_ids)
+                        and len(set(positions)) == 4 and None not in positions
                         and record_ref is not None
                         and len(result_record_causes) == 1
                         and result_record_causes[0] in record_ancestors
                         and len(historical_result_records) == 1
                         and records[0] in book.page(CALL_RECORD).cell(
                             record_ref.row, record_ref.column)
-                        and len(records[0].result_bindings) == 1
-                        and records[0].result_bindings[0] == (
-                            int(row[3]), int(caller_ids[0]),
-                        )
                         and len(upstream) == 1
                         and book.latest_ref(TENSOR_METADATA_RESULT_BINDING,
                                             upstream[0]) in causes
                         and len(returned) == 1
                         and tuple(int(value.id) for value in returned[0].args)
-                            == (int(row[3]), *fact[1])
-                        and callee_ids == (int(row[3]), *fact[1])
-                        and caller_ids == (int(caller_ids[0]), *fact[2])
+                            == callee_ids
+                        and tuple(zip(callee_ids, caller_ids))[:len(semantic_pairs)]
+                            == semantic_pairs
                         and len(projections) >= 4
                         and all(sum(
                             int(projection.res.id) == int(value_id)
@@ -10068,11 +10092,11 @@ class CorrelationTable:
                             and addresses[int(projection.args[0].id)].attributes.get(
                                 "aggregate_index") == position
                             for projection in projections
-                        ) == 1 for position, value_id in enumerate(caller_ids))
+                        ) == 1 for position, value_id in zip(positions, expected_caller_ids))
                     )
                     if valid:
                         data = next(projection.res for projection in projections
-                                    if int(projection.res.id) == caller_ids[0])
+                                    if int(projection.res.id) == caller_data_id)
                         table = module.tensor_tables.get(callee.name)
                         descriptor = None if table is None else table.by_id(
                             int(row[3]))
@@ -10089,7 +10113,7 @@ class CorrelationTable:
                                     function, int(value_id), book=book,
                                 )) is not None and cell in causes
                                 for function, value_id in (
-                                    (callee, row[3]), (caller, caller_ids[0]),
+                                    (callee, row[3]), (caller, caller_data_id),
                                     *((callee, value_id) for value_id in fact[1]),
                                     *((caller, value_id) for value_id in fact[2]),
                                 )

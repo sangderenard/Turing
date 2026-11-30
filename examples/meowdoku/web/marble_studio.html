@@ -431,7 +431,13 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <p class="wide">Stanford Computer Graphics Laboratory scan. Hole-filled OBJ edition by Morgan McGuire, <a href="https://casual-effects.com/data/">Computer Graphics Archive</a>.</p>
     <label>OBJ file<input id="obj-file" type="file" accept=".obj"></label>
     <label>Optional MTL<input id="obj-mtl" type="file" accept=".mtl"></label>
-    <button id="obj-upload" type="button">Save OBJ privately</button>
+    <button id="obj-upload" type="button">Open OBJ as subject</button>
+    <label class="wide">Scene ZIP<input id="scene-zip" type="file" accept=".zip,application/zip"></label>
+    <label>Archive scene<select id="scene-variant" disabled><option value="">Choose a ZIP first</option></select></label>
+    <label>Placement<select id="scene-placement"><option value="replace">Replace Studio set</option><option value="place">Place on table or floor</option></select></label>
+    <label>Scene width (Studio units)<input id="scene-width" type="number" min="0.05" max="8" step="0.05" value="2.2"></label>
+    <button id="scene-open" type="button" disabled>Open scene</button><button id="scene-clear" type="button" disabled>Remove scene</button>
+    <output id="scene-status" class="wide" role="status">A ZIP can contain alternate OBJ/MTL scenes. Choose one edition; its pieces and MTL colors stay together.</output>
     <p class="wide">Supplied geometry is kept as supplied, with flat face normals and a Studio shell material override. Optical exposures check shell closure and outward winding. Mass, inertia and rolling remain unavailable. Original source materials stay in the asset.</p>
   </div>
   <h2>Shape</h2><div class="grid">
