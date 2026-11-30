@@ -44,6 +44,35 @@ def test_nested_regionless_loop_consumes_authored_arm(arm, has_region):
     assert members == expected
 
 
+def test_regionless_loop_follows_authored_control_owning_a_synthetic_row():
+    source = ast.parse(
+        "if flag:\n"
+        "    if protected:\n"
+        "        tables = {key: key for key in keys}\n"
+        "    raw = sum(table for table in tables)\n"
+        "    done = 1\n"
+    ).body[0]
+    protected, total, done = source.body
+    graph = nx.DiGraph()
+    graph.add_node(11, expr_obj=source)
+    graph.add_node(12, expr_obj=protected)
+    graph.add_node(13, expr_obj=total.value.args[0].generators[0])
+    graph.add_node(20, expr_obj=None)
+    graph.add_node(21, expr_obj=done.value)
+    row = StatementBlock(("__scheduled_region_0__",))
+    after = StatementBlock(("__scheduled_region_1__",))
+    inner = ConditionalBlock(9, row, source_node_id=12)
+    outer = ConditionalBlock(10, SequenceBlock((row, after)), source_node_id=11)
+    loop = LoopBlock("i", "0", "n", "1", SequenceBlock(()), source_loop_node_id=13)
+    program = overlay_scheduled_control(
+        (0, 1),
+        (ControlProgram(loop), ControlProgram(inner, (0,)), ControlProgram(outer, (0, 1))),
+        known_nesting={2: (0, 1)}, source_graph=SimpleNamespace(G=graph),
+        region_source_nodes={0: (20,), 1: (21,)},
+    )
+    assert program.root.blocks[0].body.blocks == (inner, loop, after)
+
+
 def test_nested_regionless_loop_refuses_missing_source_instead_of_hoisting():
     loop = LoopBlock('iteration', '0', 'n', '1', SequenceBlock(()), source_loop_node_id=13)
     parent = ConditionalBlock(10, SequenceBlock(()), source_node_id=11)
