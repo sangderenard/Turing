@@ -9,9 +9,13 @@ h1{font:500 clamp(1.35rem,3vw,2rem)/1.12 Georgia,serif;margin:0}.brand{color:var
 aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:flex;flex-direction:column;gap:16px}.label,label{font-size:.9rem;color:var(--muted)}label{display:block;margin-bottom:5px}button,select,.file{border-radius:4px;border:1px solid #556052;background:#242b25;color:var(--paper);font:inherit;padding:8px 10px;cursor:pointer}button:hover,select:hover,.file:hover{border-color:var(--brass)}button:focus-visible,select:focus-visible,.file:focus-within{outline:2px solid var(--brass);outline-offset:3px}select{width:100%}.file{width:100%;text-align:center;display:block;position:relative}.file input{opacity:0;position:absolute;inset:0;width:100%;height:100%;cursor:pointer}figure{margin:0}aside canvas{display:block;background:#070a08;width:100%;height:120px;object-fit:contain;border:1px solid var(--line);border-radius:2px}figcaption{margin-bottom:6px;color:var(--muted);font-size:.9rem}
 .readout{margin:0;border-top:1px solid var(--line);padding-top:8px}.readout div{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:.875rem;padding-top:6px}.readout dt{color:var(--muted)}.readout dd{margin:0;font-family:Consolas,monospace;text-align:right}footer{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-top:12px;min-height:40px}#toggle{min-width:88px;background:#e5c689;color:#191e18;border-color:#e5c689;font-weight:600}#status{color:var(--muted);font-size:.9rem}footer time{font:1rem Consolas,monospace;color:var(--brass);white-space:nowrap}button:disabled{opacity:.5}
 @media(max-width:680px){main{padding:16px 12px}header{padding-bottom:12px}section{grid-template-columns:1fr;margin-top:12px}.stage{aspect-ratio:1.2}aside{border-left:0;border-top:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:12px}aside figure{grid-column:2;grid-row:1/3}aside canvas{height:102px}.readout{grid-column:2;grid-row:3}header .brand{font-size:.68rem}footer{flex-wrap:wrap}}
+#mono-view{display:block;margin:0;padding:12px;overflow:auto;white-space:pre;line-height:1;background:#070a08;color:#e7eee7;font-family:ui-monospace,Consolas,monospace}
+.stage:has(#mono-view:not([hidden])) #output{display:none}
+#mono-view[hidden]{display:none}
 .readout [hidden]{display:none}</style></head><body><main><header><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><h1>ASCII motion monitor</h1><span class="brand">Turing</span></header>
-<section aria-label="Animation monitor"><div class="stage"><canvas id="output" aria-label="Live RGB ASCII animation"></canvas></div>
+<section aria-label="Animation monitor"><div class="stage"><canvas id="output" aria-label="Live RGB ASCII animation"></canvas><pre id="mono-view" hidden aria-label="Monochrome ASCII text"></pre></div>
 <aside><div><label for="source">Source</label><select id="source"><option value="clock">Analog clock</option><option value="roll">Teal robot roll</option><option value="still-robot">Teal robot still</option><option value="film">Tensor field recording</option><option value="camera">Live webcam</option></select></div>
+<div><label for="color-mode">Color</label><select id="color-mode"><option value="rgb">RGB channels</option><option value="mono">Monochrome text</option></select></div>
 <div><label for="profile">Render mode</label><select id="profile"></select></div>
 <div><label for="detail">Grid width</label><select id="detail"><option>24</option><option>32</option><option>48</option><option>64</option><option selected>96</option><option>128</option><option>160</option><option>192</option><option>256</option></select></div>
 <figure><figcaption>Source frame</figcaption><canvas id="input" aria-label="Source before glyph classification"></canvas></figure>
@@ -21,6 +25,9 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 <div id="persistence-row" hidden><label for="persistence">Ghost persistence · <output id="persistence-value">55%</output></label><input id="persistence" type="range" min="0" max="95" value="55"></div>
 <div id="decay-row"><label for="decay">Weight decay per update · <output id="decay-value">0.5%</output></label><input id="decay" type="range" min="0" max="100" step="0.1" value="0.5"></div>
 <button type="button" id="clear-weights">Clear weights</button>
+<button type="button" id="copy-text" disabled>Copy text channels</button>
+<button type="button" id="save-image" disabled>Save image</button>
+<button type="button" id="record-output" disabled>Record animation</button>
 <button type="button" id="share" disabled>Share settings</button>
 <output id="share-status" aria-live="polite"></output>
 <input id="share-url" hidden readonly aria-label="Configuration link">
@@ -489,7 +496,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
       const start=performance.now();
       if(advanced?.width!==latest.width||advanced?.height!==latest.height)advanced=new ImageData(latest.width,latest.height);
       rasterDevice().paintFrame(profile,ids,masks,advanced);
-      displayRaster(advanced);shownAt=performance.now();
+      displayRaster(advanced,ids);shownAt=performance.now();
       paintCost=.75*paintCost+.25*(performance.now()-start);
       stage=type==='plastic'?'Plastic':'Refined';trained=learned;lastShown=id;stats[type]++;
       return true;
@@ -654,10 +661,10 @@ let activePass, handVector, rollDisplacement,fastKernels;
 let plate,robot,clip,localUrl,localVideoName,imageFile,imageSource,imageFrame,imageIndex=0;
 const recordings=new Map();
 let nextImageAt=0,imageLoops=0,imagePending=false,imageEnded=false,deferredFrameMs=0;
-let fullFrame=true,raster,mode='clock';
+let fullFrame=true,raster,mode='clock',captureRecorder,captureCanvas,captureContext,shownIds;
 let playing=!matchMedia('(prefers-reduced-motion: reduce)').matches, elapsed=0,lastTick=0,lastFrame=0,frames=0,statsAt=0,lastVideo=-1,generation=0;
 let videoFrame=0,frameCallback;
-const sharedControls=['detail','pace','ghost','persistence','decay'];
+const sharedControls=['color-mode','detail','pace','ghost','persistence','decay'];
 let waitingForMedia=false;
 function settingsLink(){
   const params=new URLSearchParams({v:'1',source:picker.value,profile:adaptive?'adaptive':profile.name,playing:playing?'1':'0'});
@@ -701,12 +708,77 @@ function pace(){
   el('pace-row').hidden=!(still()&&adaptive);
   pipeline?.setDelay(still()?Number(el('pace').value):0);
 }
-function displayRaster(frame){
+function textChannels(){
+  const state=activePass.snapshot(),columns=state.width/profile.w,rows=state.height/profile.h;
+  const channelSize=columns*rows,ramp=Array.from(profile.ramp);
+  const channels=Array.from({length:3},(_,channel)=>Array.from({length:rows},(_,y)=>
+    Array.from({length:columns},(_,x)=>ramp[(shownIds??state.ids)[channel*channelSize+y*columns+x]]??' ').join('')).join('\n'));
+  return {columns,rows,channels};
+}
+function monochromeText(){
+  const {columns,rows,channels}=textChannels(),lines=channels.map(s=>s.split('\n'));
+  const state=activePass.snapshot();
+  return Array.from({length:rows},(_,y)=>Array.from({length:columns},(_,x)=>{
+    const offset=y*columns+x,size=columns*rows;
+    const weights=[.2126,.7152,.0722].map((weight,i)=>weight*state.packed[i*size*profile.w*profile.h+offset*profile.w*profile.h]);
+    return lines[weights.indexOf(Math.max(...weights))][y][x];
+  }).join('')).join('\n');
+}
+function renderMonoCanvas(){
+  const text=el('mono-view').textContent,lines=text.split('\n'),font=12,cell=8;
+  const canvas=captureCanvas??=document.createElement('canvas');
+  const width=Math.max(1,lines[0].length*cell),height=Math.max(1,lines.length*font);
+  if(canvas.width!==width)canvas.width=width;
+  if(canvas.height!==height)canvas.height=height;
+  const ink=captureContext=canvas.getContext('2d');
+  ink.fillStyle='#070a08';ink.fillRect(0,0,canvas.width,canvas.height);
+  ink.fillStyle='#e7eee7';ink.font='12px monospace';ink.textBaseline='top';
+  lines.forEach((line,y)=>ink.fillText(line,0,y*font));
+  return canvas;
+}
+function downloadBlob(blob,name){
+  const url=URL.createObjectURL(blob),link=document.createElement('a');
+  link.href=url;link.download=name;link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+}
+async function saveImage(){
+  const canvas=el('color-mode').value==='mono'?renderMonoCanvas():dst;
+  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  if(blob)downloadBlob(blob,'ascii-motion.png');
+}
+function recordOutput(){
+  if(captureRecorder?.state==='recording'){captureRecorder.stop();return;}
+  const canvas=el('color-mode').value==='mono'?renderMonoCanvas():dst;
+  if(!canvas.captureStream||!window.MediaRecorder){statusLine.textContent='Animation recording is unavailable in this browser.';return;}
+  const chunks=[],stream=canvas.captureStream(24),recorder=new MediaRecorder(stream);
+  captureRecorder=recorder;recorder.ondataavailable=event=>{if(event.data.size)chunks.push(event.data);};
+  recorder.onstop=()=>{
+    stream.getTracks().forEach(track=>track.stop());
+    if(chunks.length)downloadBlob(new Blob(chunks,{type:recorder.mimeType}),'ascii-motion.'+(recorder.mimeType.includes('mp4')?'mp4':'webm'));
+    el('record-output').textContent='Record animation';
+  };
+  recorder.start();el('record-output').textContent='Stop recording';
+}
+async function copyText(){
+  const {channels}=textChannels();
+  const text=el('color-mode').value==='mono'?el('mono-view').textContent:
+    ['RED','GREEN','BLUE'].map((name,i)=>name+'\n'+channels[i]).join('\n\n');
+  try{await navigator.clipboard.writeText(text);statusLine.textContent='Text copied.';}
+  catch{statusLine.textContent='Clipboard access was declined.';}
+}
+function displayRaster(frame,ids){
   raster=frame;
+  if(ids)shownIds=ids;
   const effect=el('ghost').value;
   const result=effect==='off'?frame:rasterDevice().ghostFrame(frame,effect,Number(el('persistence').value)/100);
   out.putImageData(result,0,0);
+  if(el('color-mode').value==='mono'){
+    el('mono-view').textContent=monochromeText();
+    el('mono-view').style.fontSize=Math.max(5,Math.min(18,dst.parentElement.clientWidth/(stateColumns()*0.62)))+'px';
+    if(captureRecorder?.state==='recording')renderMonoCanvas();
+  }
 }
+function stateColumns(){return dst.width/profile.w;}
 function closeImage(){
   imageFrame?.close?.();imageFrame=null;imageSource?.close();imageSource=null;
   imagePending=imageEnded=false;imageIndex=imageLoops=0;deferredFrameMs=0;
@@ -753,7 +825,7 @@ function configure(width,height) {
   const grid=asciiGridShape(profile,columns,width,height), rows=grid.rows;
   src.width=dst.width=grid.width;src.height=dst.height=grid.height;fullFrame=true;
   fitDisplay();
-  sharedRaster?.resetGhost();raster=null;
+  sharedRaster?.resetGhost();raster=null;shownIds=null;
   el('grid').textContent=grid.width/profile.w+' × '+rows;lastVideo=-1;
 }
 function paintClock(date) {
@@ -970,7 +1042,16 @@ async function start(){
   });
   activateProfile();profilePicker.onchange=()=>{activateProfile();resize()};
   picker.onchange=()=>{waitingForMedia=(picker.value==='image'&&!imageFile)||(picker.value==='local'&&!localUrl);changeSource();};
-  el('share').disabled=false;el('share').onclick=shareSettings;
+  for(const id of ['share','copy-text','save-image','record-output'])el(id).disabled=false;
+  el('share').onclick=shareSettings;
+  el('copy-text').onclick=copyText;
+  el('save-image').onclick=saveImage;
+  el('record-output').onclick=recordOutput;
+  el('color-mode').onchange=()=>{
+    if(captureRecorder?.state==='recording')captureRecorder.stop();
+    el('mono-view').hidden=el('color-mode').value!=='mono';
+    if(raster)displayRaster(raster);
+  };
   el('start-camera').onclick=()=>{waitingForMedia=false;changeSource(true);};
   detail.onchange=resize;
   stopButton.onclick=()=>leaveCamera('Camera stopped.');
