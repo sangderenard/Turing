@@ -67,13 +67,18 @@ def test_exact_immutable_tuple_extent_publishes_a_typed_scalar(authored_tuple_ex
 
 
 @pytest.mark.parametrize("damage", (
-    "payload", "nonliteral", "definition_after_use", "tensor_extent", "tensor_formal",
+    "payload", "list_vector", "competing_vector", "nonliteral",
+    "definition_after_use", "tensor_extent", "tensor_formal",
 ))
 def test_tuple_extent_declines_unproved_inputs(authored_tuple_extent, damage):
     book, function, block, call, _literal = authored_tuple_extent
     definition = block.instrs[0]
     if damage == "payload":
         definition.attributes["value"] = (2147483647,)
+    elif damage == "list_vector":
+        definition.attributes["values"] = list(definition.attributes.pop("value"))
+    elif damage == "competing_vector":
+        definition.attributes["values"] = list(definition.attributes["value"])
     elif damage == "nonliteral":
         definition.op = "Load"
     elif damage == "definition_after_use":

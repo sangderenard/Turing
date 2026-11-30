@@ -4340,8 +4340,12 @@ def _fold_literal_tuple_iterable_extent(function, block, instruction, book):
     if len(definitions) != 1:
         return None
     owner, definition_index, definition = definitions[0]
-    payload = _constant_payload(definition)
-    if (type(payload) is not tuple
+    # This is the authored Const form emitted by _materialize_control_constants.
+    # The general constant reader normalizes numerical vectors to tuples.
+    attrs = definition.attributes
+    payload = attrs.get("value")
+    if (definition.op != Handler.Const.value or type(payload) is not tuple
+            or any(key in attrs for key in ("values", "constant", "data"))
             or not (definition.res.accounting or {}).get("authored_constant")):
         return None
     if owner is block:
