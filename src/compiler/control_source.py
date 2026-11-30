@@ -4597,16 +4597,12 @@ def overlay_scheduled_control(
         if index in visiting:
             raise ValueError("cyclic loop-control containment")
         root = controls[index].root
-        # Region-less children declared nested in this control (a guard
-        # clause inside an arm or a loop body) are placed before their
-        # anchor region within this root, or appended to it.  They are
-        # placed BEFORE the region-owning children are embedded: the anchor
-        # is the first region lexically after the child, and when that
-        # region belongs to a sibling construct (``if rejected and allow:
-        # rejected = False`` followed by ``if rejected: x = x * 0.5;
-        # continue`` in a while body) the marker would otherwise already sit
-        # inside the sibling's arm, and the child -- whose merge the
-        # sibling's test reads -- was nested into that arm.
+        # Consume exact comprehension sites first. An anchored guard needs
+        # the following region's marker while it is still in this scope:
+        # embedding the marker's owning sibling first could put the guard
+        # inside the sibling whose test reads its merge. A regionless loop
+        # in an authored arm instead uses the surrounding statement slots,
+        # after region-owning siblings have consumed their markers.
         children = tuple(direct_children.get(index, ()))
         exact_comprehension_children = sorted(
             (
@@ -4657,15 +4653,12 @@ def overlay_scheduled_control(
                     authored_control_sites.get((index, child)),
                 )
                 placed_exact_children.add(child)
+        regionless_loops = []
         for child in remaining_children:
             control = controls[child]
             if (not control.region_indices
                     and isinstance(control.root, (LoopBlock, WhileBlock))):
-                root = place_authored_comprehension_control(
-                    root,
-                    nested_root(child, visiting | {index}),
-                    authored_control_sites.get((index, child)),
-                )
+                regionless_loops.append(child)
                 continue
             if not _anchored_control(control):
                 continue
@@ -4735,6 +4728,14 @@ def overlay_scheduled_control(
                     f"parent={tuple(controls[index].region_indices)!r}, "
                     f"child={tuple(controls[child].region_indices)!r}"
                 )
+        # Place these loops against their actual siblings. A dictionary
+        # comprehension's synthetic key/value region has no expression of its
+        # own. Its enclosing authored control consumes that marker above.
+        for child in regionless_loops:
+            root = place_authored_comprehension_control(
+                root, nested_root(child, visiting | {index}),
+                authored_control_sites.get((index, child)),
+            )
         nested_roots[index] = root
         return root
 

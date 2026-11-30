@@ -183,6 +183,17 @@ def root(state):
 '''
 
 
+def test_returning_and_fallthrough_handlers_cannot_donate_a_protected_tuple():
+    source = COLUMNS_SOURCE.replace(
+        "    try:", "    columns = state['columns']\n    try:",
+    ).replace(
+        "    state['columns'] = columns",
+        "    except TypeError:\n        pass\n    state['columns'] = columns",
+    )
+    _, book = _reduce(source)
+    assert not book.page(SOURCE_EXCEPTION_NORMAL_BINDING).rows()
+
+
 def test_returning_handler_carries_the_protected_tuple_to_the_normal_store():
     graph, book = _reduce(COLUMNS_SOURCE)
     page = book.page(SOURCE_EXCEPTION_NORMAL_BINDING)
