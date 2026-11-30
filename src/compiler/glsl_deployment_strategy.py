@@ -29264,6 +29264,28 @@ def _linked_plain_tensor_result(entry, declaration, root):
     return value, component["artifact_sha256"]
 
 
+def _linked_tensor_shape_descriptor(declaration, value):
+    """Read the accepted output's extent state at its authored identity."""
+    from .identity_concordance import (
+        concordant_shape_transformation_state, descriptor_from_shape_transformation_state,
+    )
+
+    shape = tuple(value.shape or ())
+    rank = int(value.accounting["program_abi_rank"])
+    descriptor = {"shape": shape, "dtype": str(value.dtype), "rank": rank}
+    component = declaration.metadata["accepted_ssa_component"]
+    book = component["identity_book"]
+    scope = declaration.metadata.get("shape_scope")
+    if scope is None:
+        return descriptor
+    state = concordant_shape_transformation_state(scope, int(value.id), book=book)
+    recorded = descriptor_from_shape_transformation_state(state)
+    if (recorded is not None and _runtime_sized_descriptor(recorded)
+            and all(recorded[key] == expected for key, expected in descriptor.items())):
+        return recorded
+    return descriptor
+
+
 def _tensor_descriptor_rule(
     graph: Any, node_id: int, _seen: set[int] | None = None,
 ) -> dict[str, Any] | None:
@@ -29353,9 +29375,9 @@ def _tensor_descriptor_rule(
             linked = _linked_plain_tensor_result(entry, declaration, root)
             if linked is not None:
                 value, digest = linked
-                return {"shape": tuple(value.shape or ()), "dtype": str(value.dtype),
-                        "rank": int(value.accounting["program_abi_rank"]),
-                        "repository_ssa_source": (int(reference), int(value.id), digest)}
+                descriptor = _linked_tensor_shape_descriptor(declaration, value)
+                descriptor["repository_ssa_source"] = (int(reference), int(value.id), digest)
+                return descriptor
         if contract is not None:
             # _virtual_fact: ``found = self._resolved(...)``.  This rule
             # wrote the call's ``tensor_output_descriptors`` as the header's

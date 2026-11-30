@@ -390,6 +390,40 @@ def test_linked_repository_tensor_uses_the_same_authored_and_physical_output():
         record[key] = previous
 
 
+def test_linked_output_extent_requires_its_accepted_shape_and_physical_abi():
+    from src.compiler.glsl_deployment_strategy import _linked_tensor_shape_descriptor
+
+    book, token = begin_identity_book()
+    try:
+        scope = ("_arange|shape", 0)
+        dynamic = {"shape": (), "dtype": "int64", "rank": 1, "metadata_state": "dynamic"}
+        source = book.post(
+            INGESTION_VALUE, (scope, 6), NodeFact("Call", "arange", "ordinals"),
+            stage=READ_SCOPE_FORK, provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
+        )
+        record_shape_transformation(
+            scope, 6, scope, 8, stage="graph_tensor_descriptor",
+            operation="to_dtype", role="operand", source_state=dynamic, target_state=dynamic, source_cells=(source,),
+        )
+    finally:
+        end_identity_book(token)
+
+    declaration = SimpleNamespace(metadata={
+        "shape_scope": scope, "accepted_ssa_component": {"identity_book": book},
+    })
+    def read(value_id=8, dtype="int64", rank=1, shape=()):
+        value = SSAValue(value_id, dtype=dtype, shape=shape, accounting={"program_abi_rank": rank})
+        return _linked_tensor_shape_descriptor(declaration, value)
+
+    assert read() == dynamic
+    assert read(value_id=7) == {"shape": (), "dtype": "int64", "rank": 1}
+    assert read(dtype="int32") == {"shape": (), "dtype": "int32", "rank": 1}
+    assert read(rank=0) == {"shape": (), "dtype": "int64", "rank": 0}
+    assert read(shape=(4,)) == {"shape": (4,), "dtype": "int64", "rank": 1}
+    declaration.metadata["shape_scope"] = ("_arange|shape", 1)
+    assert read() == {"shape": (), "dtype": "int64", "rank": 1}
+
+
 def test_referenced_call_header_accepts_exact_specialized_dtype():
     """A shape-only callee header cannot erase its exact call-edge dtype."""
 

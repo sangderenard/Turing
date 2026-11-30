@@ -23302,14 +23302,18 @@ def withdraw_superseded_shape_derivations(
 
 
 def concordant_shape_transformation_state(
-    scope: Any, value_id: Any,
+    scope: Any, value_id: Any, *, book: IdentityBook | None = None,
 ) -> tuple[Any, ...] | None:
     """Read the latest causally recorded shape at one graph identity."""
 
     row = (_shape_key(scope), value_id)
-    fact = current_identity_book().page(
-        "shape_transformation_state"
-    ).latest(row)
+    if book is None:
+        page = current_identity_book().page("shape_transformation_state")
+    else:
+        page = book.pages.get(SHAPE_STATE_PAGE.name)
+        if page is None:
+            return None
+    fact = page.latest(row)
     if not (isinstance(fact, tuple) and fact and fact[0] == "resolved"):
         return None
     return shape_transformation_state(fact[1])
