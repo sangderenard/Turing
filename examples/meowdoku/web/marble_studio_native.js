@@ -27,10 +27,13 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
   for(const key of ["capture","rigidScene","wholeMesh","manifest"]) {
     const name=receipt[key],record=receipt.files?.[name],text=bundle.files?.[name];
     if(!filename(name)||typeof text!=="string"||!digestPattern.test(record?.sha256)||
-        !Number.isSafeInteger(record.bytes)||record.bytes<1||record.bytes>64*1024*1024)
-      throw new Error(`Missing bounded ${key} artifact receipt`);
+        !Number.isSafeInteger(record.bytes)||record.bytes<1)
+      throw new Error(`Missing ${key} artifact receipt`);
     const bytes=encoder.encode(text);total+=bytes.length;
-    if(total>96*1024*1024||bytes.length!==record.bytes||await sha(bytes)!==record.sha256)
+    // The payload is already resident in the caller's bundle. A fixed JSON
+    // byte ceiling here only rejects complex imported scenes after transport;
+    // exact byte length and SHA remain the admission authority.
+    if(!Number.isSafeInteger(total)||bytes.length!==record.bytes||await sha(bytes)!==record.sha256)
       throw new Error(`${key} artifact bytes differ from the compiled scene`);
     abort(signal);parsed[key]=JSON.parse(text);
   }
