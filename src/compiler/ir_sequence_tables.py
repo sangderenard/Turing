@@ -281,7 +281,8 @@ def _sequence_descriptor_identity_ids(
         *((descriptor.status_address_id,) if descriptor.status_address_id is not None else ()),
         *((descriptor.live_flags_value_id,) if descriptor.live_flags_value_id is not None else ()),
         *((descriptor.heap_owner_value_id,) if descriptor.heap_owner_value_id is not None else ()),
-        *_child_pool_identity_ids(descriptor.child_table_pool),
+        *(value_id for pool in descriptor.child_pools
+          for value_id in _child_pool_identity_ids(pool)),
     ))
 
 
@@ -345,11 +346,13 @@ def _storage_values(
     ]
     if descriptor.live_flags_value_id is not None:
         values.append(SSAValue(descriptor.live_flags_value_id, dtype="bool"))
-    if descriptor.heap_owner_value_id is not None and descriptor.child_table_pool is not None:
-        pool = descriptor.child_table_pool
+    for pool in descriptor.child_pools if descriptor.heap_owner_value_id is not None else ():
         for value_id, dtype in (
             *zip(pool.column_value_ids, pool.column_dtypes),
             (pool.length_value_id, "int64"),
+            *(() if pool.shape_value_id is None else (
+                (pool.shape_value_id, "int32"), (pool.rank_value_id, "int32"),
+            )),
             *(() if pool.status_value_id is None else ((pool.status_value_id, "int"),)),
         ):
             values.append(SSAValue(value_id, "ptr", accounting={
@@ -358,6 +361,8 @@ def _storage_values(
             }))
         values.extend((SSAValue(pool.capacity_value_id, "int64"),
                        SSAValue(pool.row_stride_value_id, "int64")))
+        if pool.shape_stride_value_id is not None:
+            values.append(SSAValue(pool.shape_stride_value_id, "int64"))
     if descriptor.heap_owner_value_id is not None:
         # The owner travels with its heap cells.  Program: ``s += tokens``
         # where ``tokens`` is a DYNAMIC list (f"a@{n}").  Wrong record: the
@@ -389,8 +394,9 @@ def lower_sequence_allocate(
         raise ValueError("sequence allocation requires an explicit heap owner")
     if not descriptor.writable or descriptor.live_flags_value_id is not None:
         raise ValueError("heap initialization requires writable scalar columns without live flags")
-    pool = descriptor.child_table_pool
-    if pool is not None and (pool.key_columns or pool.live_flags_value_id is not None or pool.shape_value_id is not None):
+    if any(pool.key_columns or pool.live_flags_value_id is not None
+           or (pool.shape_value_id is not None and not descriptor.positional_child_pools)
+           for pool in descriptor.child_pools):
         raise ValueError("owned child pools require unkeyed scalar rows")
     if any(descriptor.column_shapes):
         raise ValueError("heap initialization of shaped rows requires checked capacity multiplication")
@@ -409,14 +415,21 @@ def lower_sequence_allocate(
             carrier_count if index == carrier else capacity, owner, values[int(column_id)],
             element_dtype=descriptor.column_dtypes[index], zero_initialize=True))
     zero = builder.const(entry, 0, dtype="int64")
-    if pool is not None:
+    for pool in descriptor.child_pools:
         for value_id, dtype in (*zip(pool.column_value_ids, pool.column_dtypes),
                                 (pool.length_value_id, "int64"),
+                                *(() if pool.shape_value_id is None else (
+                                    (pool.shape_value_id, "int32"), (pool.rank_value_id, "int32"),
+                                )),
                                 *(() if pool.status_value_id is None else ((pool.status_value_id, "int"),))):
             entry.instrs.append(heap_allocate(zero, owner, values[value_id],
                 element_dtype=dtype, zero_initialize=True))
         builder.emit(entry, "Store", [zero, values[pool.capacity_value_id]])
         builder.emit(entry, "Store", [zero, values[pool.row_stride_value_id]])
+        if pool.shape_stride_value_id is not None:
+            builder.emit(entry, "Store", [
+                builder.const(entry, 1, dtype="int64"), values[pool.shape_stride_value_id],
+            ])
     slot = builder.fresh("ptr")
     builder.emit(entry, "GetElementPtr", [values[int(descriptor.length_address_id)], zero], slot)
     builder.emit(entry, "Store", [zero, slot])
@@ -444,9 +457,11 @@ def _storage_array_ids(
     """
 
     scalar_ids = {int(descriptor.capacity_value_id)}
-    if descriptor.heap_owner_value_id is not None and descriptor.child_table_pool is not None:
-        scalar_ids.update((descriptor.child_table_pool.capacity_value_id,
-                           descriptor.child_table_pool.row_stride_value_id))
+    if descriptor.heap_owner_value_id is not None:
+        for pool in descriptor.child_pools:
+            scalar_ids.update((pool.capacity_value_id, pool.row_stride_value_id))
+            if pool.shape_stride_value_id is not None:
+                scalar_ids.add(pool.shape_stride_value_id)
     return tuple(
         int(value.id) for value in storage
         if int(value.id) not in scalar_ids
@@ -880,6 +895,7 @@ def _reject_scalar_child_handle_keys(descriptor, operation):
 
 def _unsupported_destination(
     descriptor: SSASequenceDescriptor, operation: str, *, allow_dynamic: bool = False,
+    allow_positional_children: bool = False,
 ) -> SSASequenceLowering | None:
     if not descriptor.writable:
         return SSASequenceLowering(shortfalls=(SSASequenceLoweringShortfall(
@@ -888,14 +904,15 @@ def _unsupported_destination(
             operation,
             "sequence insertion requires writable destination storage",
         ),))
+    if descriptor.positional_child_pools and not allow_positional_children:
+        raise ValueError(f"{operation} requires an explicit positional child-pool writer")
     if descriptor.capacity_policy is SSASequenceCapacityPolicy.DYNAMIC and (
         not allow_dynamic or descriptor.heap_owner_value_id is None
         or descriptor.live_flags_value_id is not None
-        or (descriptor.child_table_pool is not None and (
-            descriptor.child_table_pool.key_columns
-            or descriptor.child_table_pool.live_flags_value_id is not None
-            or descriptor.child_table_pool.shape_value_id is not None
-        )) or any(descriptor.column_shapes)
+        or any(pool.key_columns or pool.live_flags_value_id is not None
+               or (pool.shape_value_id is not None and not descriptor.positional_child_pools)
+               for pool in descriptor.child_pools)
+        or any(descriptor.column_shapes)
     ):
         return SSASequenceLowering(shortfalls=(SSASequenceLoweringShortfall(
             SSASequenceShortfallCode.DYNAMIC_GROWTH_UNAVAILABLE,
@@ -922,12 +939,14 @@ def lower_sequence_reserve(
     from .ssa_heap_allocation import heap_allocate, heap_copy
     from ..transmogrifier.dtype_layout import layout_for
 
-    unsupported = _unsupported_destination(descriptor, "reserve", allow_dynamic=True)
+    unsupported = _unsupported_destination(
+        descriptor, "reserve", allow_dynamic=True, allow_positional_children=True,
+    )
     if unsupported is not None:
         return unsupported
     if descriptor.capacity_policy is not SSASequenceCapacityPolicy.DYNAMIC:
         raise ValueError("reserve requires a dynamic sequence capacity contract")
-    if descriptor.child_table_pool is not None:
+    if descriptor.child_pools:
         return _lower_sequence_child_pool_reserve(descriptor, function_name=function_name)
     storage = _storage_values(descriptor)
     values = {int(value.id): value for value in storage}
@@ -1048,37 +1067,41 @@ def _lower_sequence_child_pool_reserve(descriptor, *, function_name):
     from .ssa_heap_allocation import heap_allocate, heap_copy
     from ..transmogrifier.dtype_layout import layout_for
 
-    pool = descriptor.child_table_pool
+    pools = descriptor.child_pools
     storage = _storage_values(descriptor)
     values = {value.id: value for value in storage}
     owner = values[descriptor.heap_owner_value_id]
     builder = _Builder(_first_fresh_identity(descriptor, values=storage))
-    required, required_stride = builder.fresh("int64"), builder.fresh("int64")
-    entry, old_stride_check, old_limit_check, old_flat_check, check, dimensions, stride_check, product_check, allocate, row_header, row_body, item_header, item_body, item_latch, row_latch, publish, unchanged, invalid, result = (
-        builder.block(name) for name in ("entry", "old_stride_check", "old_limit_check", "old_flat_check", "capacity_check", "dimensions", "stride_check", "product_check", "allocate", "row_header", "row_body", "item_header", "item_body", "item_latch", "row_latch", "publish", "unchanged", "invalid_extent", "result")
+    required = builder.fresh("int64")
+    required_strides = tuple(builder.fresh("int64") for pool in pools)
+    entry, check, dimensions, allocate, row_header, row_body, row_latch, publish, unchanged, invalid, result = (
+        builder.block(name) for name in ("entry", "capacity_check", "dimensions", "allocate", "row_header", "row_body", "row_latch", "publish", "unchanged", "invalid_extent", "result")
     )
     zero = builder.const(entry, 0, dtype="int64")
     one = builder.const(entry, 1, dtype="int64")
     capacity = values[descriptor.capacity_value_id]
-    stride = values[pool.row_stride_value_id]
-    pool_capacity = values[pool.capacity_value_id]
+    strides = tuple(values[pool.row_stride_value_id] for pool in pools)
+    pool_capacities = tuple(values[pool.capacity_value_id] for pool in pools)
     slot, length = builder.fresh("ptr"), builder.fresh("int64")
     builder.emit(entry, "GetElementPtr", [values[descriptor.length_address_id], zero], slot)
     builder.emit(entry, "Load", [slot], length)
-    maximum = min((2**63 - 1 - 8) // layout_for(dtype).byte_size
-                  for dtype in (*descriptor.column_dtypes, *pool.column_dtypes, "int64", "int"))
+    dtypes = (*descriptor.column_dtypes, "int64", "int",
+              *(dtype for pool in pools for dtype in pool.column_dtypes))
+    maximum = min((2**63 - 1 - 8) // layout_for(dtype).byte_size for dtype in dtypes)
     carrier = hash_index_carrier(descriptor)
     carrier_id = None if carrier is None else descriptor.column_value_ids[carrier]
     if carrier is not None:
         maximum = _hash_index_capacity_limit(maximum)
     maximum_value = builder.const(entry, maximum, dtype="int64")
     valid = None
-    for op, left, right in (("Ge", required, zero), ("Ge", required_stride, zero),
+    for op, left, right in (("Ge", required, zero),
                             ("Ge", length, zero), ("Le", length, capacity),
-                            ("Ge", stride, zero), ("Le", capacity, maximum_value),
-                            ("Ge", pool_capacity, zero), ("Le", pool_capacity, maximum_value),
-                            ("Le", stride, maximum_value), ("Le", required, maximum_value),
-                            ("Le", required_stride, maximum_value)):
+                            ("Le", capacity, maximum_value), ("Le", required, maximum_value),
+                            *((op, value, bound)
+                              for value in (*strides, *pool_capacities, *required_strides)
+                              for op, bound in (("Ge", zero), ("Le", maximum_value))),
+                            *(("Eq", values[pool.shape_stride_value_id], one)
+                              for pool in pools if pool.shape_stride_value_id is not None)):
         predicate = builder.fresh("bool")
         builder.emit(entry, op, [left, right], predicate)
         if valid is None:
@@ -1087,22 +1110,37 @@ def _lower_sequence_child_pool_reserve(descriptor, *, function_name):
             both = builder.fresh("bool")
             builder.emit(entry, "LAnd", [valid, predicate], both)
             valid = both
-    builder.cond(entry, valid, old_stride_check, invalid)
-    old_positive_stride = builder.fresh("bool")
-    builder.emit(old_stride_check, "Gt", [stride, zero], old_positive_stride)
-    builder.cond(old_stride_check, old_positive_stride, old_limit_check, check)
-    old_outer_limit, old_product_fits = builder.fresh("int64"), builder.fresh("bool")
-    builder.emit(old_limit_check, "Div", [maximum_value, stride], old_outer_limit)
-    builder.emit(old_limit_check, "Le", [capacity, old_outer_limit], old_product_fits)
-    builder.cond(old_limit_check, old_product_fits, old_flat_check, invalid)
-    old_flat_count, old_pool_fits = builder.fresh("int64"), builder.fresh("bool")
-    builder.emit(old_flat_check, "Mul", [capacity, stride], old_flat_count)
-    builder.emit(old_flat_check, "Le", [old_flat_count, pool_capacity], old_pool_fits)
-    builder.cond(old_flat_check, old_pool_fits, check, invalid)
-    outer_fits, stride_fits, fits = (builder.fresh("bool") for _ in range(3))
-    builder.emit(check, "Le", [required, capacity], outer_fits)
-    builder.emit(check, "Le", [required_stride, stride], stride_fits)
-    builder.emit(check, "LAnd", [outer_fits, stride_fits], fits)
+    tail = builder.block("old_dimensions")
+    builder.cond(entry, valid, tail, invalid)
+    def product_checked(block, count, stride, label):
+        positive, divisor, limit, valid = (builder.fresh(dtype) for dtype in
+                                           ("bool", "int64", "int64", "bool"))
+        builder.emit(block, "Gt", [stride, zero], positive)
+        builder.emit(block, "Select", [positive, stride, one], divisor)
+        builder.emit(block, "Div", [maximum_value, divisor], limit)
+        builder.emit(block, "Le", [count, limit], valid)
+        fits = builder.block(label)
+        builder.cond(block, valid, fits, invalid)
+        flattened = builder.fresh("int64")
+        builder.emit(fits, "Mul", [count, stride], flattened)
+        return fits, flattened
+
+    for pool, stride, pool_capacity in zip(pools, strides, pool_capacities):
+        tail, old_flat_count = product_checked(tail, capacity, stride,
+                                               f"old_product_{pool.handle_column}")
+        old_pool_fits = builder.fresh("bool")
+        builder.emit(tail, "Le", [old_flat_count, pool_capacity], old_pool_fits)
+        checked = builder.block(f"old_pool_{pool.handle_column}")
+        builder.cond(tail, old_pool_fits, checked, invalid)
+        tail = checked
+    builder.branch(tail, check)
+    fits = builder.fresh("bool")
+    builder.emit(check, "Le", [required, capacity], fits)
+    for required_stride, stride in zip(required_strides, strides):
+        stride_fits, both = builder.fresh("bool"), builder.fresh("bool")
+        builder.emit(check, "Le", [required_stride, stride], stride_fits)
+        builder.emit(check, "LAnd", [fits, stride_fits], both)
+        fits = both
     builder.cond(check, fits, unchanged, dimensions)
 
     def geometric(block, current, requested, label):
@@ -1142,26 +1180,29 @@ def _lower_sequence_child_pool_reserve(descriptor, *, function_name):
         return done, value
 
     tail, new_capacity = geometric(dimensions, capacity, required, "outer")
-    tail, new_stride = geometric(tail, stride, required_stride, "child")
-    positive_stride = builder.fresh("bool")
-    builder.emit(tail, "Gt", [new_stride, zero], positive_stride)
-    builder.cond(tail, positive_stride, product_check, stride_check)
-    builder.branch(stride_check, allocate)
-    outer_limit, product_fits = builder.fresh("int64"), builder.fresh("bool")
-    builder.emit(product_check, "Div", [maximum_value, new_stride], outer_limit)
-    builder.emit(product_check, "Le", [new_capacity, outer_limit], product_fits)
-    builder.cond(product_check, product_fits, allocate, invalid)
-    flattened = builder.fresh("int64")
-    builder.emit(allocate, "Mul", [new_capacity, new_stride], flattened)
+    pool_growth = []
+    for pool, stride, required_stride in zip(pools, strides, required_strides):
+        tail, new_stride = geometric(tail, stride, required_stride, f"child_{pool.handle_column}")
+        tail, flattened = product_checked(tail, new_capacity, new_stride,
+                                          f"new_product_{pool.handle_column}")
+        pool_growth.append((pool, stride, new_stride, flattened))
+    builder.branch(tail, allocate)
     replacements = {}
     carrier_count = (None if carrier is None
                      else _hash_index_arena_count(builder, allocate, new_capacity))
     allocation_specs = (
         *((column, dtype, carrier_count if column == carrier_id else new_capacity, length)
           for column, dtype in zip(descriptor.column_value_ids, descriptor.column_dtypes)),
-        (pool.length_value_id, "int64", new_capacity, length),
-        *(() if pool.status_value_id is None else ((pool.status_value_id, "int", new_capacity, length),)),
-        *((column, dtype, flattened, None) for column, dtype in zip(pool.column_value_ids, pool.column_dtypes)),
+        *(item for pool, _old, _new, flattened in pool_growth for item in (
+            (pool.length_value_id, "int64", new_capacity, length),
+            *(() if pool.shape_value_id is None else (
+                (pool.shape_value_id, "int32", new_capacity, length),
+                (pool.rank_value_id, "int32", new_capacity, length),
+            )),
+            *(() if pool.status_value_id is None else ((pool.status_value_id, "int", new_capacity, length),)),
+            *((column, dtype, flattened, None)
+              for column, dtype in zip(pool.column_value_ids, pool.column_dtypes)),
+        )),
     )
     for column, dtype, count, copy_count in allocation_specs:
         fresh = builder.fresh("ptr")
@@ -1176,41 +1217,50 @@ def _lower_sequence_child_pool_reserve(descriptor, *, function_name):
     more_rows = builder.fresh("bool")
     builder.emit(row_header, "Lt", [row, length], more_rows)
     builder.cond(row_header, more_rows, row_body, publish)
-    length_address, row_length = builder.fresh("ptr"), builder.fresh("int64")
-    builder.emit(row_body, "GetElementPtr", [values[pool.length_value_id], row], length_address)
-    builder.emit(row_body, "Load", [length_address], row_length)
-    nonnegative, within_stride, row_valid = (builder.fresh("bool") for _ in range(3))
-    builder.emit(row_body, "Ge", [row_length, zero], nonnegative)
-    builder.emit(row_body, "Le", [row_length, stride], within_stride)
-    builder.emit(row_body, "LAnd", [nonnegative, within_stride], row_valid)
-    builder.cond(row_body, row_valid, item_header, invalid)
-    item, item_next = builder.fresh("int64"), builder.fresh("int64")
-    builder.emit(item_header, "Phi", [zero, item_next], item,
-                 attributes={"incoming_blocks": (row_body.name, item_latch.name)})
-    more_items = builder.fresh("bool")
-    builder.emit(item_header, "Lt", [item, row_length], more_items)
-    builder.cond(item_header, more_items, item_body, row_latch)
-    old_base, new_base, old_index, new_index = (builder.fresh("int64") for _ in range(4))
-    builder.emit(item_body, "Mul", [row, stride], old_base)
-    builder.emit(item_body, "Mul", [row, new_stride], new_base)
-    builder.emit(item_body, "Add", [old_base, item], old_index)
-    builder.emit(item_body, "Add", [new_base, item], new_index)
-    for column, dtype in zip(pool.column_value_ids, pool.column_dtypes):
-        old_address, new_address, value = builder.fresh("ptr"), builder.fresh("ptr"), builder.fresh(dtype)
-        builder.emit(item_body, "GetElementPtr", [values[column], old_index], old_address)
-        builder.emit(item_body, "Load", [old_address], value)
-        builder.emit(item_body, "GetElementPtr", [replacements[column], new_index], new_address)
-        builder.emit(item_body, "Store", [value, new_address])
-    builder.branch(item_body, item_latch)
-    builder.emit(item_latch, "Add", [item, one], item_next)
-    builder.branch(item_latch, item_header)
+    tail = row_body
+    for pool, stride, new_stride, _flattened in pool_growth:
+        item_header, item_body, item_latch, next_pool = (
+            builder.block(f"pool_{pool.handle_column}_{label}")
+            for label in ("item_header", "item_body", "item_latch", "done")
+        )
+        length_address, row_length = builder.fresh("ptr"), builder.fresh("int64")
+        builder.emit(tail, "GetElementPtr", [values[pool.length_value_id], row], length_address)
+        builder.emit(tail, "Load", [length_address], row_length)
+        nonnegative, within_stride, row_valid = (builder.fresh("bool") for _ in range(3))
+        builder.emit(tail, "Ge", [row_length, zero], nonnegative)
+        builder.emit(tail, "Le", [row_length, stride], within_stride)
+        builder.emit(tail, "LAnd", [nonnegative, within_stride], row_valid)
+        builder.cond(tail, row_valid, item_header, invalid)
+        item, item_next = builder.fresh("int64"), builder.fresh("int64")
+        builder.emit(item_header, "Phi", [zero, item_next], item,
+                     attributes={"incoming_blocks": (tail.name, item_latch.name)})
+        more_items = builder.fresh("bool")
+        builder.emit(item_header, "Lt", [item, row_length], more_items)
+        builder.cond(item_header, more_items, item_body, next_pool)
+        old_base, new_base, old_index, new_index = (builder.fresh("int64") for _ in range(4))
+        builder.emit(item_body, "Mul", [row, stride], old_base)
+        builder.emit(item_body, "Mul", [row, new_stride], new_base)
+        builder.emit(item_body, "Add", [old_base, item], old_index)
+        builder.emit(item_body, "Add", [new_base, item], new_index)
+        for column, dtype in zip(pool.column_value_ids, pool.column_dtypes):
+            old_address, new_address, value = builder.fresh("ptr"), builder.fresh("ptr"), builder.fresh(dtype)
+            builder.emit(item_body, "GetElementPtr", [values[column], old_index], old_address)
+            builder.emit(item_body, "Load", [old_address], value)
+            builder.emit(item_body, "GetElementPtr", [replacements[column], new_index], new_address)
+            builder.emit(item_body, "Store", [value, new_address])
+        builder.branch(item_body, item_latch)
+        builder.emit(item_latch, "Add", [item, one], item_next)
+        builder.branch(item_latch, item_header)
+        tail = next_pool
+    builder.branch(tail, row_latch)
     builder.emit(row_latch, "Add", [row, one], row_next)
     builder.branch(row_latch, row_header)
     for column, fresh in replacements.items():
         builder.emit(publish, "Store", [fresh, values[column]])
     builder.emit(publish, "Store", [new_capacity, capacity])
-    builder.emit(publish, "Store", [flattened, values[pool.capacity_value_id]])
-    builder.emit(publish, "Store", [new_stride, stride])
+    for pool, stride, new_stride, flattened in pool_growth:
+        builder.emit(publish, "Store", [flattened, values[pool.capacity_value_id]])
+        builder.emit(publish, "Store", [new_stride, stride])
     published = publish
     if carrier is not None:
         published = _hash_index_rebuild(
@@ -1223,10 +1273,12 @@ def _lower_sequence_child_pool_reserve(descriptor, *, function_name):
                  attributes={"incoming_blocks": tuple(block.name for block, _ in outcomes)})
     builder.emit(result, "Ret", [status])
     function = Function(function_name or f"ssa_sequence_{descriptor.sequence_id}_reserve",
-                        [*storage, required, required_stride], builder.blocks, metadata={
+                        [*storage, required, *required_strides], builder.blocks, metadata={
         "ssa_sequence_operation": "reserve", "sequence_id": descriptor.sequence_id,
         "required_capacity_value_id": required.id,
-        "required_child_capacity_value_id": required_stride.id,
+        **({"required_child_capacity_value_id": required_strides[0].id}
+           if len(required_strides) == 1 else {}),
+        "required_child_capacity_value_ids": tuple(value.id for value in required_strides),
         "heap_owner_value_id": owner.id,
         "sequence_array_argument_ids": _storage_array_ids(descriptor, storage),
         "growth_policy": "checked_geometric", "retired_arena_lifetime": "owner_release",
@@ -1654,6 +1706,175 @@ def lower_record_sequence_append_with_child_copy(
         raise_when_full=raise_when_full)
 
 
+
+def lower_positional_sequence_append_with_child_copy(
+    destination: SSASequenceDescriptor,
+    sources: tuple[SSASequenceDescriptor, ...],
+    *,
+    function_name: str | None = None,
+) -> SSASequenceLowering:
+    """Append the already-admitted source spans as one positional row.
+
+    The source caller supplies the exact fresh, nonescaping readonly views.
+    This physical writer checks their storage and extents, reserves every
+    ordinal together, and publishes the shared length after every copy.
+    """
+    unsupported = _unsupported_destination(
+        destination, "append_positional_child_copy", allow_dynamic=True,
+        allow_positional_children=True,
+    )
+    if unsupported is not None:
+        return unsupported
+    pools = destination.positional_child_pools
+    if (not pools or len(pools) != len(sources)
+            or destination.capacity_policy is not SSASequenceCapacityPolicy.DYNAMIC):
+        raise ValueError("positional copy requires matching owned dynamic child pools")
+    used = set(_sequence_descriptor_identity_ids(destination))
+    for pool, source in zip(pools, sources):
+        source_ids = set(_sequence_descriptor_identity_ids(source))
+        if (len(pool.column_value_ids) != 1 or not pool.writable
+                or source.writable or source.child_pools or source.key_columns
+                or source.live_flags_value_id is not None or any(source.column_shapes)
+                or len(source.column_value_ids) != 1 or len(source.column_dtypes) != 1
+                or pool.column_dtypes != source.column_dtypes
+                or used.intersection(source_ids)):
+            raise ValueError("positional copy requires disjoint readonly leaf spans with matching layouts")
+        used.update(source_ids)
+    name = function_name or f"ssa_sequence_{destination.sequence_id}_append_positional_child_copy"
+    reserve_lowering = lower_sequence_reserve(destination, function_name=name + "__reserve")
+    if not reserve_lowering.complete:
+        return reserve_lowering
+    reserve = reserve_lowering.entry
+    destination_storage = _storage_values(destination)
+    source_storage = tuple((source, _storage_values(source)) for source in sources)
+    storage = (*destination_storage, *(value for _source, values in source_storage for value in values))
+    values = {value.id: value for value in storage}
+    builder = _Builder(_first_fresh_identity(destination, *sources, values=storage))
+    entry, validate, grow, copy, publish, invalid, result = (builder.block(label) for label in (
+        "entry", "validate", "grow", "copy", "publish", "invalid", "result",
+    ))
+    zero, one, two = (builder.const(entry, value, dtype="int64") for value in (0, 1, 2))
+
+    def load_length(block, value_id):
+        address, count = builder.fresh("ptr"), builder.fresh("int64")
+        builder.emit(block, "GetElementPtr", [values[value_id], zero], address)
+        builder.emit(block, "Load", [address], count)
+        return address, count
+
+    valid = builder.const(entry, True, dtype="bool")
+    counts = []
+    for pool, source in zip(pools, sources):
+        _, count = load_length(entry, source.length_address_id)
+        nonnegative, fits, bounded, both = (builder.fresh("bool") for _ in range(4))
+        builder.emit(entry, "Ge", [count, zero], nonnegative)
+        builder.emit(entry, "Le", [count, values[source.capacity_value_id]], fits)
+        builder.emit(entry, "LAnd", [nonnegative, fits], bounded)
+        if pool.shape_value_id is not None:
+            dimension_fits, exact = builder.fresh("bool"), builder.fresh("bool")
+            limit = builder.const(entry, 2**31 - 1, dtype="int64")
+            builder.emit(entry, "Le", [count, limit], dimension_fits)
+            builder.emit(entry, "LAnd", [bounded, dimension_fits], exact)
+            bounded = exact
+        builder.emit(entry, "LAnd", [valid, bounded], both)
+        valid = both
+        counts.append(count)
+    builder.cond(entry, valid, validate, invalid)
+
+    def reserve_call(block, rows, required_strides, passed):
+        arguments = {
+            **values, reserve.metadata["required_capacity_value_id"]: rows,
+            **dict(zip(reserve.metadata["required_child_capacity_value_ids"], required_strides)),
+        }
+        status, ready = builder.fresh("int"), builder.fresh("bool")
+        builder.emit(block, "Call", [arguments[formal.id] for formal in reserve.args],
+                     status, attributes={"callee": reserve.name})
+        builder.emit(block, "Lt", [status, two], ready)
+        builder.cond(block, ready, passed, result)
+        return status
+
+    validated = reserve_call(validate, zero, (zero,) * len(pools), grow)
+    length_address, row = load_length(grow, destination.length_address_id)
+    required = builder.fresh("int64")
+    builder.emit(grow, "Add", [row, one], required)
+    reserved = reserve_call(grow, required, counts, copy)
+    tail = copy
+    for pool, source, count in zip(pools, sources, counts):
+        ordinal = pool.handle_column
+        header, body, latch, done = (builder.block(f"copy_{ordinal}_{label}")
+                                     for label in ("header", "body", "latch", "done"))
+        base = builder.fresh("int64")
+        builder.emit(tail, "Mul", [row, values[pool.row_stride_value_id]], base)
+        builder.branch(tail, header)
+        index, following = builder.fresh("int64"), builder.fresh("int64")
+        builder.emit(header, "Phi", [zero, following], index,
+                     attributes={"incoming_blocks": (tail.name, latch.name)})
+        more = builder.fresh("bool")
+        builder.emit(header, "Lt", [index, count], more)
+        builder.cond(header, more, body, done)
+        destination_index = builder.fresh("int64")
+        builder.emit(body, "Add", [base, index], destination_index)
+        _copy_child_span_columns(
+            builder, body, values, source.column_value_ids, pool.column_value_ids,
+            source.column_dtypes, index, destination_index,
+        )
+        builder.branch(body, latch)
+        builder.emit(latch, "Add", [index, one], following)
+        builder.branch(latch, header)
+        tail = done
+    builder.branch(tail, publish)
+    for pool, count in zip(pools, counts):
+        members = [
+            (pool.length_value_id, count),
+            (destination.column_value_ids[pool.handle_column], row),
+        ]
+        if pool.status_value_id is not None:
+            members.append((pool.status_value_id, builder.const(publish, 0)))
+        if pool.shape_value_id is not None:
+            dimension = builder.fresh("int32")
+            builder.emit(publish, "Cast", [count], dimension,
+                         attributes={"target_dtype": "int32"})
+            members.extend((
+                (pool.shape_value_id, dimension),
+                (pool.rank_value_id, builder.const(publish, 1, dtype="int32")),
+            ))
+        for member, value in members:
+            address = builder.fresh("ptr")
+            builder.emit(publish, "GetElementPtr", [values[member], row], address)
+            builder.emit(publish, "Store", [value, address])
+    builder.emit(publish, "Store", [required, length_address])
+    inserted = _status_branch(builder, publish, 1, result)
+    rejected = _status_branch(builder, invalid, 2, result)
+    status = builder.fresh("int")
+    builder.emit(result, "Phi", [validated, reserved, inserted, rejected], status,
+                 attributes={"incoming_blocks": (validate.name, grow.name, publish.name, invalid.name)})
+    builder.emit(result, "Ret", [status])
+    function = Function(name, list(storage), builder.blocks, metadata={
+        "ssa_sequence_operation": "append_positional_child_copy",
+        "sequence_id": destination.sequence_id,
+        "heap_owner_value_id": destination.heap_owner_value_id,
+        "sequence_array_argument_ids": (
+            *_storage_array_ids(destination, destination_storage),
+            *(value_id for source, storage in source_storage
+              for value_id in _storage_array_ids(source, storage)),
+        ),
+        "named_outputs": (("status", status.id),),
+    })
+    return SSASequenceLowering((function, *reserve_lowering.functions))
+
+
+def _copy_child_span_columns(
+    builder, block, values, source_ids, destination_ids, dtypes, source_index, destination_index,
+):
+    for source_id, destination_id, dtype in zip(source_ids, destination_ids, dtypes):
+        source_address, destination_address, value = (
+            builder.fresh("ptr"), builder.fresh("ptr"), builder.fresh(dtype)
+        )
+        builder.emit(block, "GetElementPtr", [values[source_id], source_index], source_address)
+        builder.emit(block, "Load", [source_address], value)
+        builder.emit(block, "GetElementPtr", [values[destination_id], destination_index], destination_address)
+        builder.emit(block, "Store", [value, destination_address])
+
+
 def _lower_child_copy_after_admission(destination, source, *, function_name,
                                      first_value_id, raise_when_full):
     """Physical copy shared by admitted append and absent-only key insertion.
@@ -1707,8 +1928,6 @@ def _lower_child_copy_after_admission(destination, source, *, function_name,
     )
     values = {value.id: value for value in storage}
     destination_columns = tuple(values[value_id] for value_id in destination.column_value_ids)
-    child_columns = tuple(values[value_id] for value_id in pool.column_value_ids)
-    source_columns = tuple(values[value_id] for value_id in source.column_value_ids)
 
     entry = builder.block("entry")
     copy_header = builder.block("copy_header")
@@ -1787,20 +2006,10 @@ def _lower_child_copy_after_admission(destination, source, *, function_name,
     builder.emit(copy_body, "Add", [
         row_offset, copy_index,
     ], destination_index)
-    for column_index, (source_column, child_column) in enumerate(zip(source_columns, child_columns)):
-        source_address = builder.fresh("ptr")
-        source_value = builder.fresh(source.column_dtypes[column_index])
-        destination_address = builder.fresh("ptr")
-        builder.emit(copy_body, "GetElementPtr", [
-            source_column, copy_index,
-        ], source_address)
-        builder.emit(copy_body, "Load", [source_address], source_value)
-        builder.emit(copy_body, "GetElementPtr", [
-            child_column, destination_index,
-        ], destination_address)
-        builder.emit(copy_body, "Store", [
-            source_value, destination_address,
-        ])
+    _copy_child_span_columns(
+        builder, copy_body, values, source.column_value_ids, pool.column_value_ids,
+        source.column_dtypes, copy_index, destination_index,
+    )
     if pool.live_flags_value_id is not None:
         child_live_address = builder.fresh("ptr")
         child_live_value = live_one
