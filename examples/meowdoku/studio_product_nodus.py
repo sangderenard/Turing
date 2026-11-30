@@ -15,12 +15,15 @@ the owner explicitly releases request/result payloads after reconciliation.
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import sys
 
 
 _MODULES = {}
-DEFAULT_NODUS_TOOLS = Path(__file__).resolve().parents[3] / "nodus" / "tools"
+# Managed checkouts are nested under srv/state/content rather than beside
+# Nodus. The host may name the exact installed tools directory explicitly.
+DEFAULT_NODUS_TOOLS = Path(os.environ.get("NODUS_TOOLS", Path(__file__).resolve().parents[3] / "nodus" / "tools"))
 # A measured full Studio scene is 28,460,700 raw JSON bytes, about 38 MB when
 # base64-wrapped. The existing store's 32 MiB default cannot retain that product.
 # Explicitly configure result PayloadStore(max_bytes=SCENE_PRODUCT_MAX_BYTES).

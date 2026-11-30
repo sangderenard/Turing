@@ -13,6 +13,46 @@ const sha=async bytes=>[...new Uint8Array(await crypto.subtle.digest("SHA-256",b
   .map(x=>x.toString(16).padStart(2,"0")).join("");
 const filename=value=>typeof value==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value)&&!value.includes("..");
 
+export async function requestStudioCompiledProduct(capture,springMaterial,{signal,fetcher=fetch,pollMs=250,timeoutMs=240000}={}) {
+  if(!Number.isSafeInteger(pollMs)||pollMs<1||!Number.isSafeInteger(timeoutMs)||timeoutMs<1)
+    throw new RangeError("Invalid Studio compile polling interval");
+  const requestId=crypto.randomUUID().replaceAll("-","");
+  const call=async(url,options={})=>{
+    abort(signal);
+    const response=await fetcher(url,{cache:"no-store",credentials:"same-origin",signal,...options});
+    const value=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(value.error||`Studio compilation HTTP ${response.status}`);
+    abort(signal);
+    return value;
+  };
+  const submitted=await call("/api/compute/requests",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({request_id:requestId,operation:"studio.scene-physics",
+      arguments:{capture,spring_material:springMaterial}})});
+  const id=submitted.compute_id;
+  if(typeof id!=="string"||!/^[0-9a-f]{32}$/.test(id)||submitted.operation!=="studio.scene-physics")
+    throw new Error("Studio compiler did not return its owned request identity");
+  const statusUrl=`/api/compute/requests/${id}`,started=performance.now();
+  let status=submitted;
+  while(!["committed","refused","failed","uncertain"].includes(status.state)) {
+    if(performance.now()-started>timeoutMs)throw new Error("Studio compilation did not finish within its request window");
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{signal?.removeEventListener("abort",onAbort);resolve();},pollMs);
+      const onAbort=()=>{clearTimeout(timer);reject(new Error("Hidden Studio preparation was canceled"));};
+      signal?.addEventListener("abort",onAbort,{once:true});
+      if(signal?.aborted)onAbort();
+    });
+    status=await call(statusUrl);
+  }
+  if(status.state!=="committed")throw new Error(status.detail||`Studio compilation ${status.state}`);
+  const productUrl=`${statusUrl}/product`;
+  if(status.result?.product_url!==productUrl)throw new Error("Studio compiler returned an unrelated product URL");
+  const product=await call(productUrl);
+  if(product.schema!=="turing.studio-scene-physics-product.v1"||
+      product.manifestUrl!==`${statusUrl}/files/${product.receipt?.manifest}`)
+    throw new Error("Studio compiler returned an unrelated manifest");
+  return product;
+}
+
 // The server's raw bytes carry its canonical number spelling. Hash those
 // exact bytes, then compare parsed captures structurally; never recreate a
 // Python JSON digest using JavaScript's different float serialization.
@@ -81,7 +121,7 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
     throw new Error("Native species radius differs from the compiled subject contract");
   if(uniforms.emit_rate!==0)throw new Error("Hidden preparation may not emit replacement particles");
   validateStudioRigidBinding({handoff:{uniforms},manifest,rigidScene,rayOriginM:saved.state.frame.rayOriginM});
-  const url=new URL(bundle.manifestUrl);
+  const url=new URL(bundle.manifestUrl,globalThis.location?.href??"http://localhost/");
   if(!["http:","https:"].includes(url.protocol)||url.username||url.password||url.search||url.hash||
       url.pathname.split("/").at(-1)!==receipt.manifest)
     throw new Error("Native product needs its explicit immutable manifest URL");

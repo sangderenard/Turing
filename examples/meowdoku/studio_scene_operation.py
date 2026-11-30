@@ -1,0 +1,58 @@
+"""Exact displayed Studio scene -> compiled product for the existing Nodus queue.
+
+The build owns no session or renderer. The queue admits, authorizes and commits
+the result; the browser still has to execute and stage the product before use.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+SCHEMA = "turing.studio-scene-physics-request.v1"
+PRODUCT_SCHEMA = "turing.studio-scene-physics-product.v1"
+MAX_RESULT_BYTES = 48 * 1024 * 1024
+
+
+def build_scene_request(request):
+    if (not isinstance(request, dict) or set(request) != {"schema", "capture", "spring_material"}
+            or request["schema"] != SCHEMA or not isinstance(request["capture"], dict)):
+        raise ValueError("an exact displayed Studio capture and spring material are required")
+    from meowdoku.studio_scene_prepare import build_visible_scene
+
+    with TemporaryDirectory(prefix="studio-scene-physics-") as scratch:
+        built = build_visible_scene(request["capture"], scratch,
+                                    spring_material=request["spring_material"])
+        receipt = built["receipt"]
+        files = {name: (Path(built["directory"]) / name).read_bytes().decode("utf-8")
+                 for name in receipt["files"]}
+    product = {"schema": PRODUCT_SCHEMA, "receipt": receipt, "files": files}
+    validate_compiled_bundle(product)
+    return product
+
+
+def validate_compiled_bundle(product):
+    """Check every persisted compiler byte before account-owned publication."""
+    if (not isinstance(product, dict) or set(product) != {"schema", "receipt", "files"}
+            or product["schema"] != PRODUCT_SCHEMA):
+        raise ValueError("invalid compiled Studio product")
+    receipt, files = product["receipt"], product["files"]
+    if (not isinstance(receipt, dict) or receipt.get("schema") != "turing.studio-compiled-candidate.v1"
+            or receipt.get("stage") != "compiled-not-executed" or not isinstance(files, dict)
+            or set(files) != set(receipt.get("files", {}))):
+        raise ValueError("compiled Studio receipt is incomplete")
+    for name, record in receipt["files"].items():
+        if (not isinstance(name, str) or not name or name.startswith(".") or ".." in name
+                or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-" for ch in name)
+                or not isinstance(record, dict) or not isinstance(files[name], str)):
+            raise ValueError("invalid compiled Studio artifact")
+        raw = files[name].encode("utf-8")
+        if len(raw) != record.get("bytes") or hashlib.sha256(raw).hexdigest() != record.get("sha256"):
+            raise ValueError("compiled Studio artifact differs from its receipt")
+    if receipt.get("manifest") not in files or receipt.get("capture") not in files:
+        raise ValueError("compiled Studio manifest or capture is absent")
+    if len(json.dumps(product, allow_nan=False, separators=(",", ":")).encode("utf-8")) > MAX_RESULT_BYTES:
+        raise ValueError("compiled Studio product exceeds the Nodus result budget")
+    return True
