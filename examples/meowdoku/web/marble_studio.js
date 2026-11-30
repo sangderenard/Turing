@@ -679,19 +679,55 @@ function refreshSceneMesh(){
 }
 function setupObjSubjects(run) {
   if(!$('obj-asset'))return;
-  const uploadObjAsset=async readPayload=>{
+  const importRun=(status,working,action)=>run(async()=>{
+    status.textContent=working;
+    try { await action(); }
+    catch(error){status.textContent=error.message||String(error);throw error;}
+  });
+  const uploadObjAsset=async (payload,status)=>{
     const identityResponse=await fetch('/api/whoami',{cache:'no-store'});
     if(!identityResponse.ok)throw new Error(`Cannot check Studio upload access (HTTP ${identityResponse.status})`);
     const identity=await identityResponse.json();
     if(!identity.capabilities?.includes('studio_write'))
       throw new Error('Sign in with Studio write access to upload an OBJ or scene ZIP. Public library subjects remain available.');
-    const response=await fetch('/api/obj_assets',{method:'POST',headers:{'Content-Type':'application/json','X-Meowdoku-Marble':'1'},
-      body:JSON.stringify(await readPayload())});
-    if(!response.headers.get('content-type')?.toLowerCase().includes('application/json'))
-      throw new Error(`OBJ upload HTTP ${response.status}: the server or proxy returned a non-JSON response`);
-    const result=await response.json();
-    if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
-    return result;
+    const obj=payload.obj instanceof Blob?payload.obj:new Blob([payload.obj]);
+    const mtl=payload.mtl==null?null:payload.mtl instanceof Blob?payload.mtl:new Blob([payload.mtl]);
+    const request=async (action,{token='',kind='',offset=0,body=null}={})=>{
+      const response=await fetch('/api/obj_assets',{method:'POST',headers:{
+        'X-Meowdoku-Marble':'1','X-OBJ-Upload-Action':action,
+        ...(token?{'X-OBJ-Upload-Token':token}:{}),
+        ...(kind?{'X-OBJ-Upload-Kind':kind,'X-OBJ-Upload-Offset':String(offset)}:{}),
+        ...(body?{'Content-Type':typeof body==='string'?'application/json':'application/octet-stream'}:{})},
+        ...(body?{body}:{})});
+      if(!response.headers.get('content-type')?.toLowerCase().includes('application/json'))
+        throw new Error(`OBJ upload HTTP ${response.status}: the server or proxy returned a non-JSON response`);
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
+      return result;
+    };
+    const {token,chunkBytes}=await request('begin',{body:JSON.stringify({name:payload.name,objBytes:obj.size,mtlBytes:mtl?.size||0})});
+    let finished=false;
+    try {
+      const total=obj.size+(mtl?.size||0);let sent=0;
+      for(const [kind,source] of [['obj',obj],['mtl',mtl]])if(source)
+        for(let offset=0;offset<source.size;offset+=chunkBytes){
+          const end=Math.min(offset+chunkBytes,source.size);
+          await request('append',{token,kind,offset,body:source.slice(offset,end)});
+          sent+=end-offset;
+          status.textContent=`Uploading ${payload.name}: ${Math.round(sent/total*100)}%`;
+        }
+      await request('finish',{token});
+      status.textContent=`Parsing ${payload.name} in the existing Studio OBJ loader…`;
+      for(;;){
+        const outcome=await request('status',{token});
+        if(outcome.status==='complete'){finished=true;return outcome.result;}
+        if(outcome.status==='failed')throw new Error(outcome.error||'OBJ import failed');
+        if(outcome.status!=='processing')throw new Error(`Unexpected OBJ import state: ${outcome.status}`);
+        await new Promise(resolve=>setTimeout(resolve,1000));
+      }
+    } finally {
+      if(!finished)void request('abort',{token}).catch(()=>{});
+    }
   };
   const assertIdle=()=>{
     if(!$('photo-cancel').disabled||$('live-rays')?.checked||$('preview-engine').value==='particle')
@@ -701,7 +737,7 @@ function setupObjSubjects(run) {
     assertIdle();if(!digest)throw new Error('Select an OBJ from your library');
     if(objectAutosave.dirty) {
       if(objectAutosave.enabled)await objectAutosave.flush();
-      else if(!confirm('Replace the subject and discard unsaved edits? Save a version or file first to keep them.'))return;
+      else if(!confirm('Replace the subject and discard unsaved edits? Save a version or file first to keep them.'))return false;
     }
     const before=objectSnapshotKey(captureObjectSnapshot()),asset=await ensureObjAsset(digest);
     assertIdle();if(before!==objectSnapshotKey(captureObjectSnapshot()))throw new Error('Subject changed while loading. Current edits kept.');
@@ -712,18 +748,26 @@ function setupObjSubjects(run) {
     opticalControls?.restore({});
     rebuild();syncMaterial();objectEdited();
     $('frame-marble').click();
-    objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; optical closure is checked at exposure. Mechanics are unavailable.${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
+    const omitted=asset.geometry.omitted_degenerate_triangles||0;
+    const omittedNote=omitted?` ${omitted.toLocaleString()} zero-area source triangles omitted from render geometry.`:'';
+    $('obj-import-status').textContent=`Loaded ${asset.name} as the Studio subject.${omittedNote}`;
+    objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; optical closure is checked at exposure. Mechanics are unavailable.${omittedNote}${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
+    return true;
   };
   $('obj-refresh').addEventListener('click',()=>run(refreshObjSubjects));
-  $('obj-use').addEventListener('click',()=>run(()=>useSubject($('obj-asset').value)));
-  $('obj-upload').addEventListener('click',()=>run(async()=>{
+  $('obj-use').addEventListener('click',()=>importRun($('obj-import-status'),'Opening selected subject…',async()=>{
+    if(!await useSubject($('obj-asset').value))$('obj-import-status').textContent='Subject selection cancelled.';
+  }));
+  $('obj-upload').addEventListener('click',()=>importRun($('obj-import-status'),'Reading and uploading OBJ…',async()=>{
     assertIdle();
     const file=$('obj-file').files[0],mtl=$('obj-mtl').files[0];
     if(!file)throw new Error('Choose an OBJ file');
-    const result=await uploadObjAsset(async()=>({name:file.name,obj:await file.text(),...(mtl?{mtl:await mtl.text()}:{})}));
-    await refreshObjSubjects(result.digest);await useSubject(result.digest);
+    const result=await uploadObjAsset({name:file.name,obj:file,mtl},$('obj-import-status'));
+    await refreshObjSubjects(result.digest);
+    if(await useSubject(result.digest))$('obj-import-status').textContent='OBJ uploaded. '+$('obj-import-status').textContent;
+    else $('obj-import-status').textContent='OBJ uploaded; subject selection cancelled.';
   }));
-  $('scene-zip').addEventListener('change',()=>run(async()=>{
+  $('scene-zip').addEventListener('change',()=>importRun($('scene-status'),'Reading scene ZIP…',async()=>{
     const file=$('scene-zip').files[0];if(!file)return;
     sceneArchive=await readObjSceneArchive(await file.arrayBuffer());
     const select=$('scene-variant');select.replaceChildren(...sceneArchive.map((item,index)=>new Option(item.name,String(index))));
@@ -731,15 +775,15 @@ function setupObjSubjects(run) {
     select.disabled=false;$('scene-open').disabled=false;
     $('scene-status').textContent=`${sceneArchive.length} complete OBJ scene${sceneArchive.length===1?'':'s'} found. Choose one archive edition.`;
   }));
-  $('scene-open').addEventListener('click',()=>run(async()=>{
+  $('scene-open').addEventListener('click',()=>importRun($('scene-status'),'Uploading and opening selected scene…',async()=>{
     assertIdle();const selected=sceneArchive?.[Number($('scene-variant').value)];
     if(!selected)throw new Error('Choose a scene from the ZIP');
-    const result=await uploadObjAsset(async()=>({name:selected.name,obj:selected.obj,...(selected.mtl?{mtl:selected.mtl}:{})}));
+    const result=await uploadObjAsset({name:selected.name,obj:selected.obj,mtl:selected.mtl},$('scene-status'));
     const asset=await ensureObjAsset(result.digest);
     importedSceneAsset=asset;sceneGeometryCache.clear();updateSceneMaterialRows();importedSceneKey='';refreshSceneMesh();
     photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;
     $('scene-clear').disabled=false;
-    $('scene-status').textContent=`Opened ${selected.name}: ${asset.geometry.material_names.length} original materials, ${asset.geometry.material_ids.length} triangles. Source saved privately.`;
+    $('scene-status').textContent=`Opened ${selected.name}: ${asset.geometry.material_names.length} original materials, ${asset.geometry.material_ids.length} triangles.${asset.geometry.omitted_degenerate_triangles?` ${asset.geometry.omitted_degenerate_triangles.toLocaleString()} zero-area source triangles omitted from render geometry.`:''} Source saved privately.`;
   }));
   $('scene-clear').addEventListener('click',()=>run(()=>{
     assertIdle();importedSceneAsset=null;updateSceneMaterialRows();sceneGeometryCache.clear();refreshSceneMesh();photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import {defaultStudioScale, validateStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip,
-  radiusFromSlider, sliderFromRadius} from '../examples/meowdoku/web/marble_studio_scale.js';
+  radiusFromSlider, sliderFromRadius, TABLE_SUBJECT_CLEARANCE_FRACTION} from '../examples/meowdoku/web/marble_studio_scale.js';
 import {defaultStudioTable, tableFloorDrop, studioTableFaces} from '../examples/meowdoku/web/marble_studio_table.js';
 import {studioRoomBounds} from '../examples/meowdoku/web/marble_room.js';
 import {studioPlacementWarnings} from '../examples/meowdoku/web/marble_table_lights.js';
@@ -24,7 +24,8 @@ for (const bad of [null,{}, {version:2,mode:'fixed',unitMm:10}, {version:1,mode:
 for (const radius of [0,NaN,Infinity,201,'10']) assert.throws(()=>studioScaleTransform(state,radius,true));
 for (const radius of [.1,10,25,200]) {
   const t=studioScaleTransform(state,radius,true);
-  near(t.subjectCenter[1]-t.subjectRadius,-1); near(t.unitM,.01); near(t.radiusM,radius/1000);
+  near(t.subjectCenter[1]-t.subjectRadius,-1+t.subjectRadius*TABLE_SUBJECT_CLEARANCE_FRACTION);
+  near(t.unitM,.01); near(t.radiusM,radius/1000);
   assert.deepEqual(studioScaleTransform(state,radius,false).subjectCenter,[0,0,0]);
   const legacy=studioScaleTransform(undefined,radius,true);near(legacy.subjectRadius,1);near(legacy.unitM,radius/1000);
   const off=studioScaleTransform(undefined,radius,false);near(off.unitM,.11/3.45);assert.equal(off.fovDegrees,18);
@@ -40,7 +41,7 @@ const context=vm.createContext({$:id=>nodes[id],OBJECT_CENTER,STUDIO_LIGHTS,ids:
   defaultStudioScale,studioScaleTransform,studioFrameDistance,sliderFromRadius,defaultStudioTable,
   tableFloorDrop,studioTableFaces,studioRoomBounds,photoCameraFromStudio,
   studioLighting:{table:{getState:()=>table},scale:{getState:()=>profile,sync(){}}},
-  savedPhotoRadius:.01,lastPreviewSubjectTransform:null,studioOrbitTarget:[0,0,0],yaw:-.5,pitch:.2,distance:3.45,
+  savedPhotoRadius:.01,lastPreviewSubjectTransform:null,studioOrbitTarget:[0,0,0],freeCameraEye:null,lightField:null,yaw:-.5,pitch:.2,distance:3.45,
   tables:{pbr:{table:{floats_per_record:16},data:new Float32Array(pbr)}},
   checkerboardFaces:()=>[],backdropRollFaces:()=>[],goboFaces:()=>[],
   computeFixtureRoles:()=>({fixtureRoles:[],roleColor:STUDIO_LIGHTS.map(()=>[1,1,1]),roleStrength:STUDIO_LIGHTS.map(()=>0)}),
@@ -108,11 +109,13 @@ context.radiusFromSlider=radiusFromSlider;context.canvas={clientWidth:400,client
 context.liveRay={cameraChanged:()=>cameraChanges++};context.photo={applyLensCamera:camera=>camera,
   lensFov:value=>value,lensMinimumFocus:()=>.001,focusLensAt:value=>{context.focusedAt=value;},status:message=>{context.photoStatus=message;}};
 nodes['photo-camera']={value:'builtin'};
+nodes['studio-orbit-lock']={checked:false,addEventListener(){}};
+nodes['studio-camera-height']={value:'',addEventListener(){}};
 vm.runInContext(source.slice(source.indexOf('  $("marble-scale-slider").addEventListener'),source.indexOf('  for(const field of ["paint-a-color"')),context);
 nodes['marble-scale-slider'].value=String(sliderFromRadius(25));sliderEvents[0]();
 assert.equal(nodes['radius-mm'].value,'25');assert.equal(radiusInputs,1,'Slider emits the same actual radius edit used by autosave');
 const priorTarget=copy(context.studioOrbitTarget),priorDistance=context.distance;frameEvents[0]();
-assert.equal(cameraChanges,1);near(context.studioOrbitTarget[1],1.5);assert(context.distance>priorDistance);
+assert.equal(cameraChanges,1);near(context.studioOrbitTarget[1],studioScaleTransform(state,25,true).subjectCenter[1]);assert(context.distance>priorDistance);
 context.studioOrbitTarget=priorTarget;context.distance=priorDistance;
 const originalScene=run('sceneForPhoto()'),originalCamera=run('studioPhotoCamera()');
 const design={seed:17,'base-shape':'marble',kind:'clear',shell:'glass',eye:'glass',accent:'glass',
@@ -147,7 +150,7 @@ for (const radiusMm of [1,10,25,200]) {
   context.photographicCameraBinding.hold(originalCamera);
   assert.deepEqual(run('studioPhotoCamera()'),originalCamera,'Held photographic pose is unchanged by subject size');
   context.photographicCameraBinding.follow();
-  near(center[1]-radiusMm/1000,-.01);
+  near(center[1]-radiusMm/1000,-.01+(radiusMm/1000)*TABLE_SUBJECT_CLEARANCE_FRACTION);
   const transform=studioScaleTransform(profile,radiusMm,true);
   near(center[1],transform.subjectCenter[1]*transform.unitM);
   const wire=packMarblePhoto(geometry,saved.digest,{...camera,object_center_m:center,fixtures:scene,sphereCoverage:'exact'});
@@ -172,7 +175,7 @@ const giant=studioScaleTransform(state,200,true);
 const warning=studioPlacementWarnings(({...defaultStudioTable(),width:5.2,length:3,height:3.02,material:"marble_clear_glass",skirt:{enabled:false,material:"black_felt"}}),[],studioRoomBounds(3,3),{center:giant.subjectCenter,radius:giant.subjectRadius});
 assert.match(warning.table,/beyond the room/);assert.match(warning.table,/overhangs/);
 if(process.argv.includes('--json'))console.log(JSON.stringify({cases}));
-else console.log('Marble scale: actual mesh/PBR identity, mass r^3/inertia r^5, fixed rig and camera, contact, migration, invalid-edit recovery and still/live wire passed');
+else console.log('Marble scale: actual mesh/PBR identity, mass r^3/inertia r^5, fixed rig and camera, table clearance, migration, invalid-edit recovery and still/live wire passed');
 
 // Exposure snapshots use current radius without changing the saved-object owner.
 table=({...defaultStudioTable(),width:5.2,length:3,height:3.02,material:"marble_clear_glass",skirt:{enabled:false,material:"black_felt"}});profile=state;nodes['radius-mm'].value='2';context.savedPhotoRadius=.025;
@@ -182,24 +185,25 @@ assert.notDeepEqual(run('studioPhotoSubjectCenter(false)'),run('studioPhotoSubje
 near(context.savedPhotoRadius,.025);
 
 const shop=studioScaleTransform(defaultStudioScale(),25,true);
-near(shop.unitM,.3048);near(shop.radiusM,.025);near(shop.subjectCenter[1]-shop.subjectRadius,-1);
+near(shop.unitM,.3048);near(shop.radiusM,.025);
+near(shop.subjectCenter[1]-shop.subjectRadius,-1+shop.subjectRadius*TABLE_SUBJECT_CLEARANCE_FRACTION);
 near(shop.subjectRadius,.025/.3048);
 near(8*shop.unitM,2.4384);near(4*shop.unitM,1.2192);
 assert.deepEqual(validateStudioScale({version:1,mode:'fixed',unitMm:10}),state);
 if(!process.argv.includes('--json'))console.log('New shop one-foot units preserve independent marble radius and saved mm rigs');
 
-// Tangency uses physical radius and actual table top, never a memorized centre.
+// The authored clearance stays above the actual table top at every scale.
 for(const unitMm of [.1,10,200,304.8])for(const radiusMm of [.1,1,10,25,100,200]){
  const t=studioScaleTransform({version:1,mode:'fixed',unitMm},radiusMm,true);
  const table=defaultStudioTable(),faces=studioTableFaces(table,{[table.material]:0,black_felt:1});
  const top=Math.max(...faces.flatMap(f=>f.slice(0,3).map(v=>v[1])));
- near(t.subjectCenter[1]-t.subjectRadius,top);
+ near(t.subjectCenter[1]-t.subjectRadius,top+t.subjectRadius*TABLE_SUBJECT_CLEARANCE_FRACTION);
  near(t.subjectRadius*t.unitM,radiusMm/1000);
  // A sphere's only minimum-Y point is centre+[0,-radius,0].
  for(const theta of [.001,.1,Math.PI/2,Math.PI])
   assert.ok(t.subjectCenter[1]-t.subjectRadius*Math.cos(theta)>top);
 }
-if(!process.argv.includes('--json'))console.log('Physical marble size and unique spherical table-contact point survive all supported rig units/radii');
+if(!process.argv.includes('--json'))console.log('Physical marble size and spherical table clearance survive all supported rig units/radii');
 
 for(const radius of [.1,1,10,25,200])for(const scale of [1,6,8]){
  const t=studioScaleTransform(defaultStudioScale(),radius,true),d=studioFrameDistance(t,1,.001);
