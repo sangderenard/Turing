@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import os
 import re
 import shutil
+import tempfile
 from typing import Callable, Iterable
 
 
@@ -25,6 +26,8 @@ _TEMPORARY_FILE = re.compile(
     r"\.tmp(?:[0-9]+|\.[0-9]+(?:\.[0-9]+)?)?\Z"
 )
 _TEMPORARY_DIRECTORY = re.compile(r"temporary-(?:tiles|cache|spill)\Z")
+_TRANSIENT_NATIVE_PRODUCT = re.compile(r"native-run-[1-9][0-9]*-[a-z0-9_]+\Z")
+_NATIVE_PAYLOAD = "native"
 
 
 def _lock(stream, *, blocking: bool) -> bool:
@@ -94,6 +97,62 @@ def _product_is_leased(product: Path) -> bool:
         # An unreadable lease is not permission to delete its product.
         return True
     return False
+
+
+def _discard_transient_native_product(product: Path) -> None:
+    try:
+        payload = product / _NATIVE_PAYLOAD
+        if payload.resolve() != payload:
+            return
+        # Keep the lease file outside the payload so a locked Windows DLL
+        # leaves enough ownership information to retry on the next build.
+        shutil.rmtree(payload)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    try:
+        (product / _PRODUCT_LEASE).unlink(missing_ok=True)
+        product.rmdir()
+    except OSError:
+        pass
+
+
+@contextmanager
+def transient_native_compiler_product(parent: str | Path):
+    """Hold scratch for a process-resident native build under an OS lease.
+
+    Windows keeps a resident DLL locked through interpreter shutdown.
+    Subsequent builds retry deletion after the operating system releases it.
+    """
+
+    root = Path(parent).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    for child in root.iterdir():
+        if _TRANSIENT_NATIVE_PRODUCT.fullmatch(child.name) is None:
+            continue
+        try:
+            if (child.resolve() == child
+                    and (child / _PRODUCT_LEASE).is_file()
+                    and (child / _NATIVE_PAYLOAD).is_dir()
+                    and not _product_is_leased(child)):
+                _discard_transient_native_product(child)
+        except (OSError, RuntimeError):
+            # Ignore inaccessible paths and symlink loops in the build root.
+            continue
+
+    owner = os.getpid()
+    product = Path(tempfile.mkdtemp(prefix=f"native-run-{owner}-", dir=root))
+    try:
+        with compiler_product_lease(product):
+            # Publishing the payload after taking the lease makes a newly
+            # created directory ineligible for another writer's cleanup.
+            payload = product / _NATIVE_PAYLOAD
+            payload.mkdir()
+            yield payload
+    finally:
+        if os.getpid() == owner:
+            _discard_transient_native_product(product)
 
 
 def _prune_directories(
@@ -225,4 +284,5 @@ __all__ = [
     "prune_abandoned_product_temporaries",
     "prune_stale_fingerprint_products",
     "prune_stale_orbital_profile_products",
+    "transient_native_compiler_product",
 ]

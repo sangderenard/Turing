@@ -14,9 +14,10 @@ one.
 from __future__ import annotations
 
 import argparse
-import os
+import atexit
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -54,23 +55,31 @@ class NativeEvaluator:
         """``contract`` names the work-contract preset the compile runs
         under (``develop`` when None): ``fast`` licenses FMA contraction
         and fast-math, ``eigen`` links Eigen's GEMM for the kernels."""
+        from src.compiler.build_product_retention import transient_native_compiler_product
         from src.compiler.llvm_training_runtime import compile_native_graph_forward
         from src.compiler.work_contract import PRESETS, scoped_work_contract
         self.net, self.batch, self.contract = net, int(batch), contract or "develop"
         name = f"chess_eval_c{net.channels}_h{net.hidden}_b{self.batch}_{self.contract}"
         started = time.perf_counter()
-        with scoped_work_contract(PRESETS[self.contract]):
-            # Traced under the contract too: the front end reads the active
-            # kernel lane's capability manifest while it records the program.
-            outputs, bindings, self.shapes = _trace(net.channels, net.hidden, self.batch, name)
-            self.forward = compile_native_graph_forward(
-                outputs, bindings=bindings, source="ConvValueNet.forward_both + masked softmax",
-                # One directory per process: Windows will not overwrite a DLL
-                # another process (the live server) has loaded.
-                name=name, directory=Path(directory) / name / f"p{os.getpid()}")
-        self.compile_seconds = time.perf_counter() - started
-        self.ids = dict(self.forward.input_value_ids)
-        self.value_id, self.policy_id = self.forward.output_value_ids
+        with ExitStack() as lifetime:
+            scratch = lifetime.enter_context(transient_native_compiler_product(directory))
+            with scoped_work_contract(PRESETS[self.contract]):
+                # The trace reads the active kernel lane's capability manifest.
+                outputs, bindings, self.shapes = _trace(net.channels, net.hidden, self.batch, name)
+                self.forward = compile_native_graph_forward(
+                    outputs, bindings=bindings, source="ConvValueNet.forward_both + masked softmax",
+                    name=name, directory=scratch)
+            self.compile_seconds = time.perf_counter() - started
+            self.ids = dict(self.forward.input_value_ids)
+            self.value_id, self.policy_id = self.forward.output_value_ids
+            for suffix in (".pdb", ".lib"):
+                try:
+                    (scratch / f"{name}{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    # Retry with the rest of the scratch after the lease ends.
+                    pass
+            # The native residency table holds the DLL for the whole process.
+            atexit.register(lifetime.pop_all().close)
 
     def _weights(self) -> dict[int, np.ndarray]:
         with self.net.lock:
