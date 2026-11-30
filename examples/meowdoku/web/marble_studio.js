@@ -402,26 +402,7 @@ function configureSimMotion() {
   simStatus();
 }
 async function startSim() {
-  if(lastGeometry?.imported)throw new Error("Supplied OBJ mechanics are not certified; sphere-contact simulation is unavailable.");
-  if(!sim.base) {
-    const count=Math.max(1,Math.min(16,Math.floor(+$('preview-count').value||1)));
-    $('preview-count').value=String(count);
-    const response=await fetch(`/api/marble_preview_spec?count=${count}`,{cache:"no-store"});
-    if(!response.ok)throw new Error(`compiled preview spec HTTP ${response.status}`);
-    sim.base=await response.json();
-  }
-  if(!sim.runtime) sim.runtime=new ComputeRuntime({onStatus:simStatus,onSamples:()=>{},onSupport:()=>{}});
-  sim.spec=marblePreviewSpec(sim.base,{...readPhysical(document),"sim-omega":Number($("sim-omega").value)},++sim.epoch);
-  sim.runtime.setGravity(0,0,-1);
-  sim.runtime.sync(sim.spec);
-  await sim.runtime.queue;
-  if(!sim.runtime.ready)throw new Error(sim.runtime.error||"compiled particle unavailable");
-  sim.map=previewLawToScene(sim.spec.view,sim.spec.depth,sim.spec.uniforms.r0);
-  dispose(sim.cageOpaque);dispose(sim.cageGlass);
-  const cage=simCage(sim.spec);sim.cageOpaque=cage.opaque;sim.cageGlass=cage.glass;
-  configureSimMotion();
-  sim.status=`Compiled toy course · ${sim.spec.studio_count} identical marble${sim.spec.studio_count===1?"":"s"} · real soft-sphere contacts`;
-  simStatus();
+  throw new Error("The separate sphere course has been removed from Marble Studio; full-scene native physics must use the displayed-scene handoff.");
 }
 const resetRoll=()=>{rollState={position:[0,0,0],orientation:[1,0,0,0],angularVelocity:[0,0,0]};};
 const objectStatus=(message)=>{$("object-status").textContent=message;};

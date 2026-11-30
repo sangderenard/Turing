@@ -4134,27 +4134,6 @@ def make_handler(sessions: Sessions):
             if path == "/api/marble_objects":
                 account = self._account()
                 return self._json({"entries": sessions.marble_objects.for_account(account["id"] if account else None).entries()})
-            if path == "/api/marble_preview_spec":
-                # The Studio drive uses the same compiled 4k SDF toy course and
-                # contact law as Marble Madness in an independent 1–16 marble run.
-                # Opening Studio does not replace the user's game.
-                from urllib.parse import parse_qs
-                try:
-                    count = int((parse_qs(self.path.partition("?")[2]).get("count") or ["1"])[0])
-                except ValueError:
-                    return self.send_error(400, "invalid marble count")
-                if not 1 <= count <= 16:
-                    return self.send_error(400, "marble count must be 1–16")
-                preview = MarbleMadness()
-                spec = preview.state()["compute"]
-                spec["uniforms"]["emit_rate"] = 0.16 if count > 1 else 1.0e9
-                # The existing start-column contract initializes age. IDs above
-                # count stay parked for this run; the product and contact law stay
-                # the same 4k compiled toy rather than pretending N is a new size.
-                ages = [0.0] * count + [-1.0e9] * (preview.n - count)
-                spec["start"] = {"age_f32": base64.b64encode(struct.pack(f"<{preview.n}f", *ages)).decode("ascii")}
-                spec["studio_count"] = count
-                return self._json(spec)
             if path.startswith("/api/marble_objects/"):
                 try:
                     account = self._account()
