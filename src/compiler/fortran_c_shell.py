@@ -25182,6 +25182,7 @@ def _class_surface_ssa_program(
     section_outputs: dict[str, tuple[Any, ...]] = {}
     export_symbols: list[str] = []
     lowering_failures: list[tuple[str, Any]] = []
+    pending_source_scans = []
     # The definition catalogue is not the program.  `_walk_planned_shells`
     # says so itself: compiling ONE entrypoint must not mistake catalogue
     # entries for executed children.  Its `function_shells` are the
@@ -34362,7 +34363,17 @@ def _class_surface_ssa_program(
                 for callsite_id, reason in external_reference_call_shortfalls
             )
         if shortfalls:
-            lowering_failures.extend((symbol, item) for item in shortfalls)
+            from .tensor_ssa_lowering import pending_source_scan_geometry
+
+            for item in shortfalls:
+                pending_scan = pending_source_scan_geometry(
+                    module_ir, symbol, graph_obj, local_plan_calls, item,
+                    book=current_identity_book(),
+                )
+                if pending_scan is None:
+                    lowering_failures.append((symbol, item))
+                else:
+                    pending_source_scans.append((pending_scan, item))
         lowering_failures.extend(
             (
                 symbol,
@@ -64330,6 +64341,17 @@ def _class_surface_ssa_program(
             lowered_module, tensor_ssa_reference,
             finalize_private_owners=False,
         )
+        if pending_source_scans:
+            from .tensor_ssa_lowering import linked_source_scan_geometry_fulfilled
+
+            unfulfilled = tuple(
+                (pending.caller, item) for pending, item in pending_source_scans
+                if not linked_source_scan_geometry_fulfilled(
+                    lowered_module, pending, book=current_identity_book(),
+                )
+            )
+            if unfulfilled:
+                raise SSALoweringIncompleteError(unfulfilled)
         if late_tensor_shortfalls:
             lowered_module.metadata["late_tensor_lowering_shortfalls"] = tuple(
                 {

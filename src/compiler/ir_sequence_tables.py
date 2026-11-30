@@ -1730,10 +1730,11 @@ def lower_positional_sequence_append_with_child_copy(
             or destination.capacity_policy is not SSASequenceCapacityPolicy.DYNAMIC):
         raise ValueError("positional copy requires matching owned dynamic child pools")
     from ..transmogrifier.dtype_layout import layout_for
-
     used = set(_sequence_descriptor_identity_ids(destination))
     source_columns, source_values, source_arrays, source_extents = [], [], [], []
     for pool, source in zip(pools, sources):
+        if len(pool.column_value_ids) != 1 or len(pool.column_dtypes) != 1:
+            raise ValueError("positional copy requires one explicit child column")
         if isinstance(source, SSASequenceDescriptor):
             source_ids = set(_sequence_descriptor_identity_ids(source))
             if (source.writable or source.child_pools or source.key_columns

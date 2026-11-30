@@ -9,7 +9,7 @@ import math
 import os
 import re
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping
 
 import networkx as nx
@@ -426,6 +426,7 @@ class SSALoweringShortfall:
     name: str
     location: str
     reason: str
+    pending_scan_result: int | None = field(default=None, compare=False)
 
 
 class SSALoweringIncompleteError(ValueError):
@@ -35344,6 +35345,7 @@ def lower_control_sections_to_ssa(
                 item.operation,
                 f"{item.function}:{item.block}",
                 item.reason,
+                pending_scan_result=item.pending_scan_result,
             )
             for item in complete_tensor_call_closure(
                 module, tensor_ssa_reference, finalize_private_owners=False,

@@ -8,6 +8,7 @@ import pytest
 from src.compiler.ir_sequence_tables import (
     lower_positional_sequence_append_with_child_copy,
     lower_sequence_allocate,
+    lower_sequence_append,
 )
 from src.compiler.ssa_heap_allocation import heap_release
 from src.compiler.ssa_record_return_state import map_sequence_descriptor
@@ -48,6 +49,10 @@ def test_ordinals_and_frame_mappings_are_exact():
         replace(table, positional_child_pools=(table.child_pools[0], second))
     with pytest.raises(ValueError, match="disjoint readonly"):
         lower_positional_sequence_append_with_child_copy(table, (sources[0], sources[0]))
+    with pytest.raises(ValueError, match="disjoint readonly"):
+        lower_positional_sequence_append_with_child_copy(table, (sources[0], replace(sources[1], writable=True)))
+    with pytest.raises(ValueError, match="explicit positional child-pool writer"):
+        lower_sequence_append(table)
     remap = {value_id: value_id + 100 for value_id in sequence_member_roles(table)}
     mapped = map_sequence_descriptor(table, remap, sequence_id=101, child_table_pool=None)
     assert mapped.heap_owner_value_id == 106

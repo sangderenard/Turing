@@ -6,15 +6,57 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import re
 import tempfile
 import threading
 import numpy as np
 
-MAX_BYTES = 16 * 1024 * 1024
-MAX_TRIANGLES = 500000
 _DIGEST = re.compile(r'^[0-9a-f]{64}$')
+UPLOAD_LOCK = threading.Lock()
+# UPLOAD_LOCK is held while the body is read, so one client sending slowly
+# must not keep every other import on 503. Each receive may wait at most
+# UPLOAD_RECV_TIMEOUT seconds, and the whole body must arrive within
+# UPLOAD_GRACE_SECONDS plus length / UPLOAD_MIN_RATE seconds.
+UPLOAD_RECV_TIMEOUT = 15.0
+UPLOAD_GRACE_SECONDS = 30.0
+UPLOAD_MIN_RATE = 64 * 1024
+
+
+def upload_capacity(directory):
+    """Admit against current machine headroom, without a fixed OBJ size cap.
+
+    The incumbent importer materializes Python faces, NumPy triangles and
+    JSON. Reserve 64 source-body bytes of RAM per uploaded byte and retain
+    two GiB for the shared server. A single upload holds UPLOAD_LOCK so two
+    concurrent imports cannot each spend the same headroom.
+    """
+    if os.name == 'nt':
+        import ctypes
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong),
+                        ('total_phys', ctypes.c_ulonglong), ('available_phys', ctypes.c_ulonglong),
+                        ('total_page', ctypes.c_ulonglong), ('available_page', ctypes.c_ulonglong),
+                        ('total_virtual', ctypes.c_ulonglong), ('available_virtual', ctypes.c_ulonglong),
+                        ('available_extended', ctypes.c_ulonglong)]
+        memory = MemoryStatus()
+        memory.length = ctypes.sizeof(memory)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
+            raise AssetError('Cannot measure available memory for OBJ import', 503)
+        available = memory.available_phys
+    else:
+        try:
+            line = next(line for line in Path('/proc/meminfo').read_text().splitlines()
+                        if line.startswith('MemAvailable:'))
+            available = int(line.split()[1]) * 1024
+        except (OSError, StopIteration, ValueError) as exc:
+            raise AssetError('Cannot measure available memory for OBJ import', 503) from exc
+    temporary = shutil.disk_usage(tempfile.gettempdir()).free
+    stored = shutil.disk_usage(Path(directory).parent).free
+    memory_budget = max(0, (available - 2 * 1024**3) // 64)
+    disk_budget = min(temporary, stored) // 4
+    return min(memory_budget, disk_budget)
 
 _BUNNY_OBJ = Path(__file__).with_name('web') / 'stanford-bunny.obj'
 _BUNNY_DIGEST = '17da289976dbf54a2992a6bb170a9429c704ec8e565b91e5aaaf22f26b67b6c6'
@@ -42,15 +84,7 @@ class Store:
         self.lock = threading.Lock()
         self._loader = None
 
-    def _parse(self, obj, mtl):
-        # Bound allocations before the existing importer triangulates polygons.
-        triangles = 0
-        for line in obj.splitlines():
-            fields = line.split()
-            if fields and fields[0].lower() == 'f':
-                triangles += max(0, len(fields) - 3)
-                if triangles > MAX_TRIANGLES:
-                    raise AssetError('OBJ exceeds the triangle limit', 413)
+    def _parse(self, obj, mtl, *, geometry=True):
         # Text inputs only: mtllib is never resolved against a server path.
         if self._loader is None:
             spec = importlib.util.spec_from_file_location('studio_obj_loader', self.spectral_root / 'camera_designer' / 'obj_loader.py')
@@ -61,12 +95,17 @@ class Store:
             vertices, ids, pbr, names = self._loader(obj, mtl)
         except (ValueError, IndexError, OverflowError) as exc:
             raise AssetError(str(exc)) from exc
-        if not 0 < len(vertices) <= MAX_TRIANGLES or not np.isfinite(vertices).all() or not np.isfinite(pbr).all():
-            raise AssetError('OBJ exceeds the triangle limit or contains nonfinite values')
-        tri = vertices.astype(np.float64)
-        cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        if np.any(np.linalg.norm(cross, axis=1) == 0):
-            raise AssetError('OBJ contains a degenerate triangle')
+        if not len(vertices) or not np.isfinite(vertices).all() or not np.isfinite(pbr).all():
+            raise AssetError('OBJ has no finite triangles or materials')
+        # Check in chunks so validation does not duplicate the entire mesh as
+        # float64 scratch arrays just when the source exceeds the former cap.
+        for start in range(0, len(vertices), 65536):
+            tri = vertices[start:start + 65536].astype(np.float64)
+            cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            if np.any(np.linalg.norm(cross, axis=1) == 0):
+                raise AssetError('OBJ contains a degenerate triangle')
+        if not geometry:
+            return None
         return {'vertices': vertices.reshape(-1).tolist(), 'material_ids': ids.tolist(),
                 'pbr': pbr.reshape(-1).tolist(), 'material_names': list(names)}
 
@@ -130,9 +169,7 @@ class Store:
             raise AssetError('Name must be 1..80 characters')
         if not isinstance(value['obj'], str) or not value['obj'] or ('mtl' in value and not isinstance(value['mtl'], str)):
             raise AssetError('OBJ and MTL must be text')
-        if len(value['obj'].encode('utf-8')) + len(value.get('mtl', '').encode('utf-8')) > MAX_BYTES:
-            raise AssetError('OBJ source is too large', 413)
-        self._parse(value['obj'], value.get('mtl'))
+        self._parse(value['obj'], value.get('mtl'), geometry=False)
         source = {'owner': account_id, 'name': value['name'].strip(), 'obj': value['obj'], 'mtl': value.get('mtl')}
         digest = self._digest(source)
         with self.lock:

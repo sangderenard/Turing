@@ -7,6 +7,8 @@ import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFace
 const publishedStudio = document.documentElement.dataset.meowdokuStatic === "studio";
 if (!publishedStudio) await import("./loading_panel.js");
 import {ensureObjAsset, importedMechanics} from "./marble_imported_object.js";
+import {readObjSceneArchive} from './marble_scene_archive.js';
+import {importedSceneFaces} from './marble_imported_scene.js';
 // A close-up on the same exported Pluck Phong shader and MaterialDatabase
 // tables used by the game. All edits are local to this preview.
 import { marbleMass } from "./marble_mass.js";
@@ -39,13 +41,13 @@ import {fabricWallMesh,fabricTableDrapePose,fabricCycloramaPose,fabricTableConta
 import { setupStudioLighting, LIGHTING_PROFILE_FIELDS } from "./marble_studio_lighting.js";
 import { STUDIO_LIGHTS } from "./marble_light_strengths.js";
 import { studioRoomBounds } from "./marble_room.js";
-import { defaultStudioTable, tableFloorDrop } from "./marble_studio_table.js";
+import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio_table.js";
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
-import { isOpaquePreviewMaterial, triangleCentres, transparentTriangleOrder } from "./marble_glass_preview.js";
-import { STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RUNTIME_MATERIAL_ROWS, studioMaterialExtras, studioMaterialBase, savedMaterialRows } from "./marble_materials.js";
+import { isOpaquePreviewMaterial, triangleCentres, transparentTriangleOrder, transparentDepthCategories } from "./marble_glass_preview.js";
+import { STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RUNTIME_MATERIAL_ROWS, STUDIO_SCENE_MATERIAL_BASE, studioMaterialExtras, studioMaterialBase, savedMaterialRows } from "./marble_materials.js";
 import {validateSceneMaterialEdits} from "./marble_scene_materials.js";
 import {createOpticalMaterialControls} from "./marble_studio_optical.js";
 import {restoreOpticalSurfaceRows,prepareOpticalSnapshot} from "./marble_optical_authoring.js";
@@ -88,6 +90,9 @@ let studioSceneRevision=0,lastStudioFrame=null;
 // bake. Exact captured data is still compared before ownership transfers.
 for(const event of ["input","change","studio-lens-change"])document.addEventListener(event,e=>{if(!e.target?.closest?.('#camera-toolbox, #phong-capture-controls, #phong-field-categories, #camera-trigger-grid'))studioSceneRevision++;},true);
 let suppliedSubjectAsset=null;
+let sceneArchive=null,importedSceneAsset=null,importedSceneMesh=null,importedSceneKey='';
+let importedSceneTransparentFaces=[];
+const sceneGeometryCache=new Map();
 let objectAutosave=null, savedObjectSnapshot=null, objectKey="", objectEditQueued=false, applyingObject=false, objectLoadIntent=0;
 // Keep the ray-traced photo's "Current Studio orbit and zoom" camera option
 // actually the same scene as the Phong preview, not just the same angle.
@@ -175,16 +180,24 @@ function floatTexture(table, unit, authoredRows = table.data.length / table.floa
   // 20 spare records reserved for runtime-authored materials (the Studio
   // light fixtures: 10 distinct emissive rows + 1 shared black housing row +
   // 1 bright debug-label row, then 8 shop emitters), beyond authored rows.
-  const data = new Float32Array((authoredRows + STUDIO_RUNTIME_MATERIAL_ROWS)*table.floats_per_record), width = 256, height = Math.max(1, Math.ceil(data.length / width));
+  let data = new Float32Array((authoredRows + STUDIO_RUNTIME_MATERIAL_ROWS)*table.floats_per_record);
+  const width = 256;
   data.set(table.data);
   const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  const update = () => { const padded = new Float32Array(width * height); padded.set(data);
+  const result={data,table,update:null,original:data.slice(),ensureRows(rows){
+    const needed=rows*table.floats_per_record;
+    if(needed<=data.length)return;
+    const maxHeight=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if(Math.ceil(needed/width)>maxHeight)throw new Error(`Imported material table exceeds this GPU's ${maxHeight}-row texture capacity`);
+    const grown=new Float32Array(needed);grown.set(data);data=grown;result.data=data;
+  }};
+  const update = () => { const height=Math.max(1,Math.ceil(data.length/width));
+    const padded = new Float32Array(width * height); padded.set(data);
     gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, padded); };
-  update();
-  return { data, table, update, original: data.slice() };
+  result.update=update;update();return result;
 }
 function flatArray(unit, pixel) {
   const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
@@ -193,13 +206,19 @@ function flatArray(unit, pixel) {
   gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, 1, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([...pixel,...pixel]));
 }
 function mesh(faces) {
-  const pos = [], normal = [], material = [], group = [];
-  for (const [a,b,c,id,n,gid=0] of faces) for (const [k,p] of [a,b,c].entries()) {
-    pos.push(...p); normal.push(...n[k]); material.push(id); group.push(gid);
+  const count=faces.length*3;
+  const pos=new Float32Array(count*3),normal=new Float32Array(count*3);
+  const material=new Int32Array(count),group=new Int32Array(count);
+  for(let faceIndex=0;faceIndex<faces.length;faceIndex++){
+    const [a,b,c,id,n,gid=0]=faces[faceIndex];
+    for(let k=0;k<3;k++){
+      const vertex=faceIndex*3+k,point=[a,b,c][k],offset=vertex*3;
+      pos.set(point,offset);normal.set(n[k],offset);material[vertex]=id;group[vertex]=gid;
+    }
   }
   const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
   const buffers = [];
-  for (const [index, data, integerAttribute] of [[0,new Float32Array(pos),false],[1,new Float32Array(normal),false],[2,new Int32Array(material),true],[4,new Int32Array(group),true]]) {
+  for (const [index, data, integerAttribute] of [[0,pos,false],[1,normal,false],[2,material,true],[4,group,true]]) {
     const buffer = gl.createBuffer(); buffers.push(buffer); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); gl.enableVertexAttribArray(index);
     if (integerAttribute) gl.vertexAttribIPointer(index, 1, gl.INT, 0, 0);
@@ -207,7 +226,7 @@ function mesh(faces) {
   }
   gl.bindVertexArray(null);
   const categories=faces.map(face=>face.sceneCategory??null);
-  const resource={ vao, buffers, count: pos.length/3, categories, categoryRuns:fieldCategoryRuns(categories) };
+  const resource={ vao, buffers, count, categories, categoryRuns:fieldCategoryRuns(categories) };
   const responseSources=copiedResponseSources(faces);
   if(responseSources) {
     resource.responseSources=responseSources;
@@ -224,6 +243,7 @@ function transparentMesh(faces) {
   const result=mesh(faces),buffer=gl.createBuffer();
   result.buffers.push(buffer);result.indexBuffer=buffer;
   result.centres=triangleCentres(faces);result.sortAxis=null;
+  result.depthCategories=transparentDepthCategories(faces);
   result.slabFaces=new Map();
   faces.forEach((face,i)=>{if(face.tabletop)result.slabFaces.set(i,face[4][0]);});
   gl.bindVertexArray(result.vao);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);
@@ -236,7 +256,7 @@ function drawTransparent(result,modelView,setCategory=null) {
   const sortView=result.slabFaces?.size?modelView:[modelView[2],modelView[6],modelView[10]];
   if(!result.sortAxis||sortView.some((v,k)=>v!==result.sortAxis[k])) {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,result.indexBuffer);
-    const order=transparentTriangleOrder(result.centres,modelView,result.slabFaces);
+    const order=transparentTriangleOrder(result.centres,modelView,result.slabFaces,result.depthCategories,TABLE_TOP_Y);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,order,gl.DYNAMIC_DRAW);
     result.sortedCategoryRuns=fieldCategoryRuns(result.categories,order);
     result.sortAxis=Array.from(sortView);
@@ -441,7 +461,7 @@ function captureObjectSnapshot() {
     generator:design["base-shape"]==="obj"?"meowdoku-imported-object-v1":"meowdoku-marble-object-v1",design,
     materials:{index:{...ids},extra:{coated:coatedId,paintA:paintAId,paintB:paintBId},
       tables:Object.fromEntries(Object.entries(tables).map(([name,table])=>[name,
-        {stride:table.table.floats_per_record,data:Array.from(table.data)}]))},
+        {stride:table.table.floats_per_record,data:Array.from(table.data.subarray(0,(FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE)*table.table.floats_per_record))}]))},
     physical:readPhysical(document)});
 }
 function objectEdited() {
@@ -604,15 +624,81 @@ async function refreshObjSubjects(selected='') {
   }
   select.value=selected;return entries;
 }
+function sceneGeometry(channel='studio'){
+  if(!importedSceneAsset)return null;
+  const table=studioTableState(channel),bounds=studioRoomBounds(studioRoomScale(channel),tableFloorDrop(table));
+  const placement=$('scene-placement').value;
+  const width=Number($('scene-width').value);
+  if(!Number.isFinite(width)||width<.05||width>8)throw new Error('Scene width must be 0.05–8 Studio units');
+  const supportY=placement==='place'&&table.enabled?TABLE_TOP_Y:bounds.floorY;
+  const key=JSON.stringify([importedSceneAsset.digest,width,supportY,FIXTURE_MAT_BASE]);
+  if(sceneGeometryCache.has(key))return sceneGeometryCache.get(key);
+  const result=importedSceneFaces(importedSceneAsset,{width,supportY,
+    materialBase:FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE});
+  sceneGeometryCache.clear();sceneGeometryCache.set(key,result);return result;
+}
+function updateSceneMaterialRows(){
+  if(!tables)return;
+  const previous=updateSceneMaterialRows.count||0;
+  if(!importedSceneAsset&&!previous)return;
+  const count=importedSceneAsset?importedSceneAsset.geometry.pbr.length/16:0;
+  const pbr=importedSceneAsset?.geometry.pbr||[];
+  const rows=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE+count;
+  for(const table of Object.values(tables))table.ensureRows(rows);
+  const base=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE;
+  for(let i=0;i<Math.max(previous,count);i++){
+    const p=base+i,ps=tables.pbr.table.floats_per_record,hs=tables.phong.table.floats_per_record,
+      ts=tables.texstack.table.floats_per_record;
+    tables.pbr.data.fill(0,p*ps,(p+1)*ps);
+    if(i<count)tables.pbr.data.set(pbr.slice(i*16,i*16+16),p*ps);
+    tables.phong.data.copyWithin(p*hs,ids.white_plaster*hs,(ids.white_plaster+1)*hs);
+    tables.texstack.data.fill(0,p*ts,(p+1)*ts);
+    tables.texstack.data[p*ts]=-1;tables.texstack.data[p*ts+1]=-1;
+    tables.texstack.data[p*ts+3]=-1;tables.texstack.data[p*ts+8]=1;
+  }
+  for(const table of [tables.pbr,tables.phong,tables.texstack])table.update();
+  updateSceneMaterialRows.count=count;
+}
+function refreshSceneMesh(){
+  if(!importedSceneAsset){dispose(importedSceneMesh);
+    importedSceneMesh=null;importedSceneTransparentFaces=[];importedSceneKey='';sceneGlassKey=null;return;}
+  const table=studioTableState('studio');
+  const key=JSON.stringify([importedSceneAsset.digest,$('scene-placement').value,$('scene-width').value,
+    table.enabled,tableFloorDrop(table),studioRoomScale()]);
+  if(key===importedSceneKey)return;
+  const geometry=sceneGeometry(),opaque=[],glass=[];
+  const base=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE;
+  for(const face of geometry.faces){
+    const row=face[3]-base,pbr=importedSceneAsset.geometry.pbr.slice(row*16,row*16+16);
+    (isOpaquePreviewMaterial(pbr[5],pbr[7])?opaque:glass).push(face);
+  }
+  const nextOpaque=mesh(opaque);
+  dispose(importedSceneMesh);
+  importedSceneMesh=nextOpaque;importedSceneTransparentFaces=glass;
+  importedSceneKey=key;sceneGlassKey=null;
+}
 function setupObjSubjects(run) {
   if(!$('obj-asset'))return;
+  const uploadObjAsset=async readPayload=>{
+    const identityResponse=await fetch('/api/whoami',{cache:'no-store'});
+    if(!identityResponse.ok)throw new Error(`Cannot check Studio upload access (HTTP ${identityResponse.status})`);
+    const identity=await identityResponse.json();
+    if(!identity.capabilities?.includes('studio_write'))
+      throw new Error('Sign in with Studio write access to upload an OBJ or scene ZIP. Public library subjects remain available.');
+    const response=await fetch('/api/obj_assets',{method:'POST',headers:{'Content-Type':'application/json','X-Meowdoku-Marble':'1'},
+      body:JSON.stringify(await readPayload())});
+    if(!response.headers.get('content-type')?.toLowerCase().includes('application/json'))
+      throw new Error(`OBJ upload HTTP ${response.status}: the server or proxy returned a non-JSON response`);
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
+    return result;
+  };
   const assertIdle=()=>{
     if(!$('photo-cancel').disabled||$('live-rays')?.checked||$('preview-engine').value==='particle')
       throw new Error('Finish the exposure and select the visual preview with live rays off before replacing the subject.');
   };
-  $('obj-refresh').addEventListener('click',()=>run(refreshObjSubjects));
-  $('obj-use').addEventListener('click',()=>run(async()=>{
-    assertIdle();const digest=$('obj-asset').value;if(!digest)throw new Error('Select an OBJ from your library');
+  const useSubject=async digest=>{
+    assertIdle();if(!digest)throw new Error('Select an OBJ from your library');
     if(objectAutosave.dirty) {
       if(objectAutosave.enabled)await objectAutosave.flush();
       else if(!confirm('Replace the subject and discard unsaved edits? Save a version or file first to keep them.'))return;
@@ -625,16 +711,39 @@ function setupObjSubjects(run) {
     $('coverage').value='0';$('band-count').value='0';$('object-name').value=asset.name;
     opticalControls?.restore({});
     rebuild();syncMaterial();objectEdited();
+    $('frame-marble').click();
     objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; optical closure is checked at exposure. Mechanics are unavailable.${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
-  }));
+  };
+  $('obj-refresh').addEventListener('click',()=>run(refreshObjSubjects));
+  $('obj-use').addEventListener('click',()=>run(()=>useSubject($('obj-asset').value)));
   $('obj-upload').addEventListener('click',()=>run(async()=>{
+    assertIdle();
     const file=$('obj-file').files[0],mtl=$('obj-mtl').files[0];
     if(!file)throw new Error('Choose an OBJ file');
-    if(file.size>8*1024*1024||(mtl&&mtl.size>1024*1024))throw new Error('OBJ or MTL exceeds upload limit');
-    const response=await fetch('/api/obj_assets',{method:'POST',headers:{'Content-Type':'application/json','X-Meowdoku-Marble':'1'},
-      body:JSON.stringify({name:file.name,obj:await file.text(),...(mtl?{mtl:await mtl.text()}:{})})});
-    const result=await response.json();if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
-    await refreshObjSubjects(result.digest);objectStatus('OBJ saved privately in your library. Select Use subject to replace the preview.');
+    const result=await uploadObjAsset(async()=>({name:file.name,obj:await file.text(),...(mtl?{mtl:await mtl.text()}:{})}));
+    await refreshObjSubjects(result.digest);await useSubject(result.digest);
+  }));
+  $('scene-zip').addEventListener('change',()=>run(async()=>{
+    const file=$('scene-zip').files[0];if(!file)return;
+    sceneArchive=await readObjSceneArchive(await file.arrayBuffer());
+    const select=$('scene-variant');select.replaceChildren(...sceneArchive.map((item,index)=>new Option(item.name,String(index))));
+    select.value=String(Math.max(0,sceneArchive.findIndex(item=>item.name==='CornellBox-Original')));
+    select.disabled=false;$('scene-open').disabled=false;
+    $('scene-status').textContent=`${sceneArchive.length} complete OBJ scene${sceneArchive.length===1?'':'s'} found. Choose one archive edition.`;
+  }));
+  $('scene-open').addEventListener('click',()=>run(async()=>{
+    assertIdle();const selected=sceneArchive?.[Number($('scene-variant').value)];
+    if(!selected)throw new Error('Choose a scene from the ZIP');
+    const result=await uploadObjAsset(async()=>({name:selected.name,obj:selected.obj,...(selected.mtl?{mtl:selected.mtl}:{})}));
+    const asset=await ensureObjAsset(result.digest);
+    importedSceneAsset=asset;sceneGeometryCache.clear();updateSceneMaterialRows();importedSceneKey='';refreshSceneMesh();
+    photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;
+    $('scene-clear').disabled=false;
+    $('scene-status').textContent=`Opened ${selected.name}: ${asset.geometry.material_names.length} original materials, ${asset.geometry.material_ids.length} triangles. Source saved privately.`;
+  }));
+  $('scene-clear').addEventListener('click',()=>run(()=>{
+    assertIdle();importedSceneAsset=null;updateSceneMaterialRows();sceneGeometryCache.clear();refreshSceneMesh();photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;
+    $('scene-clear').disabled=true;$('scene-status').textContent='Imported scene removed from this view.';
   }));
   run(refreshObjSubjects);
 }
@@ -849,9 +958,11 @@ function studioBuilderOptions(channel="studio",saved=false) {
     JSON.stringify(lighting.backdrops?.[fabricMotion.index])===JSON.stringify(studioLighting?.backdrops?.getState()?.[fabricMotion.index])&&
     JSON.stringify(lighting.table)===JSON.stringify(studioTableState('studio'))&&
     Number(lighting.controls['backdrop-layers'])===Number(studioControlValue('backdrop-layers','studio')));
+  const scene=sceneGeometry(channel);
   return {lighting,subject:studioSubjectTransform(saved,channel),geometrySubject:studioSubjectTransform(false,channel),
     materials:{ids,fixtureMaterialBase:FIXTURE_MAT_BASE,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record}},
-    fabricPositions:preview?fabricPositions:undefined};
+    fabricPositions:preview?fabricPositions:undefined,
+    importedScene:scene?{...scene,digest:importedSceneAsset.digest,mode:$('scene-placement').value}:null};
 }
 function studioRoomScale(channel="studio") { return Number(studioControlValue("room-scale",channel) || 3); }
 function studioTableState(channel="studio") { return studioRenderState(channel)?.table ?? studioLighting?.table?.getState() ?? defaultStudioTable(); }
@@ -1012,6 +1123,7 @@ function rebuildTable() {
   tableFaces("studio",part=>{
     for(const face of withSceneCategory(part.faces,STUDIO_SCENE_PART_GROUP.table)) {
       face.tabletop=part.id==="slab";
+      if(face.tabletop)face.previewDepthCategory='table';
       table.push(face);
     }
   });
@@ -1036,7 +1148,11 @@ function transparentSet(model) {
       const [a,b,c,id,ns,gid=0]=face;
       return copyResponseIdentity(face,[transformPoint(model,a),transformPoint(model,b),transformPoint(model,c),id,ns.map(normal),gid]);
     });
-    dispose(sceneGlass); sceneGlass=transparentMesh([...tableTransparentFaces,...standTransparentFaces,...shopTransparentFaces,...withSceneCategory(faces,'subject')]); sceneGlassKey=key;
+    const replacing=!!importedSceneAsset&&$('scene-placement').value==='replace';
+    dispose(sceneGlass);sceneGlass=transparentMesh([
+      ...(!replacing?tableTransparentFaces:[]),...(!replacing?standTransparentFaces:[]),
+      ...(!replacing?shopTransparentFaces:[]),...withSceneCategory(importedSceneTransparentFaces,'room'),
+      ...withSceneCategory(faces,'subject')]);sceneGlassKey=key;
   }
   return sceneGlass;
 }
@@ -1167,7 +1283,8 @@ export function sceneForPhoto(saved = true,{timedExposure=false}={}) {
   const key=JSON.stringify([saved,timedExposure,builder.lighting,builder.subject,
     builder.geometrySubject,builder.materials.pbr.data,shopEmissionProfiles,
     studioLighting?.strengths.getSolo?.("exposure"),studioSceneRevision,
-    lightField?.responseInformationRequested===true]);
+    lightField?.responseInformationRequested===true,builder.importedScene?.digest,
+    builder.importedScene?.mode,builder.importedScene?.scale]);
   if(key===photoSceneCacheKey)return photoSceneCacheValue;
   const value=buildStudioPhotoFixtures({...builder,rayOriginM:OBJECT_CENTER,shopEmissionProfiles,
     timedExposure,
@@ -1202,19 +1319,25 @@ function captureCurrentStudioScene() {
     throw new Error("Wait for the current camera movement to reach its displayed frame before capturing");
   if($("debug-coords")?.checked)throw new Error("Switch off coordinate glyphs before capturing the current scene");
   const parts=[],collect=prefix=>part=>parts.push({...part,id:`${prefix}/${part.id}`});
-  if(studioControlValue("checker","studio")) {
-    checkerboardFaces("studio",collect("room"));backdropRollFaces("studio",collect("backdrop"));
+  const replacing=!!importedSceneAsset&&$("scene-placement").value==="replace";
+  if(!replacing){
+    if(studioControlValue("checker","studio")) {
+      checkerboardFaces("studio",collect("room"));backdropRollFaces("studio",collect("backdrop"));
+    }
+    tableFaces("studio",collect("table"));programmerFaces("studio",collect("programmer"));goboFaces("studio",collect("gobo"));
+    buildFixtureFaces(displayed.fixtureRoles,FIXTURE_HOUSING_MAT,collect("fixture"));
+    lightStandFacesForStudio("studio",displayed.fixtureRoles,collect("stand"));
+    backdropSupportFacesForStudio("studio",collect("backdrop-holder"));
+    shopLightFacesForStudio("studio",collect("shop"));
   }
-  tableFaces("studio",collect("table"));programmerFaces("studio",collect("programmer"));goboFaces("studio",collect("gobo"));
-  buildFixtureFaces(displayed.fixtureRoles,FIXTURE_HOUSING_MAT,collect("fixture"));
-  lightStandFacesForStudio("studio",displayed.fixtureRoles,collect("stand"));
-  backdropSupportFacesForStudio("studio",collect("backdrop-holder"));
-  shopLightFacesForStudio("studio",collect("shop"));
+  const scene=sceneGeometry('studio');
+  if(scene)parts.push({id:`imported/${importedSceneAsset.digest}`,bodyId:`imported/${importedSceneAsset.digest}`,
+    closed:false,convex:false,sourceAsset:importedSceneAsset.digest,faces:scene.faces});
   const data=tables.pbr.data.slice(),stride=tables.pbr.table.floats_per_record;
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,displayed.roleColor,displayed.roleStrength);
   writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,shopLightState("studio"),{profiles:shopEmissionProfiles});
   return {revision:studioSceneRevision,state:packStudioScene({channel:"studio",unitM:displayed.subject.unitM,
-    rayOriginM:OBJECT_CENTER,room:displayed.room,parts,pbr:{data,stride},
+    rayOriginM:OBJECT_CENTER,room:replacing?null:displayed.room,parts,pbr:{data,stride},
     subject:{id:"subject",faces:[...lastGeometry.interior,...lastGeometry.glass],model:displayed.model,
       radius:displayed.subject.subjectRadius,motion:displayed.motion,
       phong:{interiorCount:lastGeometry.interior.length,glassCount:lastGeometry.glass.length,bubbles:structuredClone(lastGeometry.bubbles??[])}},
@@ -1648,6 +1771,8 @@ function frame(now=0) {
   else gl.clearColor(0.035,0.075,0.12,1);
   gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
   if (P && interior) {
+    refreshSceneMesh();
+    const replacingScene=!!importedSceneAsset&&$('scene-placement').value==='replace';
     const follow=isMarbleChase();
     let cameraDistance=simOn?Math.max(distance,7):distance;
     const baseView=multiply(translate(-cameraDistance),multiply(rotateX(pitch),rotateY(yaw)));
@@ -1730,7 +1855,8 @@ function frame(now=0) {
     };
     const drawGlassMesh=(resource,matrix,sorted=true,category=null)=>{
       if(!resource?.count)return;
-      if(secondaryActive){transparentDraws.push({resource,matrix,sorted,category});return;}
+      if(secondaryActive||dofActive)transparentDraws.push({resource,matrix,sorted,category});
+      if(secondaryActive)return;
       setTransform(matrix);if(sorted)drawOwnedTransparent(resource,matrix,category);
       else drawOwnedMesh(resource,category);
     };
@@ -1816,20 +1942,25 @@ function frame(now=0) {
     gl.vertexAttribI4ui(7,0,0,0,0);
     gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND); gl.depthMask(true);
-    if (!simOn && tableOpaque?.count) {
+    if (!simOn&&!replacingScene&&tableOpaque?.count) {
       drawOpaqueMesh(tableOpaque,view);setTransform(mv);
     }
-    if(standOpaque?.count) {
+    if(!replacingScene&&standOpaque?.count) {
       drawOpaqueMesh(standOpaque,view);setTransform(mv);
     }
     if (simOn&&sim.cageOpaque) {
       drawOpaqueMesh(sim.cageOpaque,multiply(view,caseM));setTransform(mv);
-    } else if (!simOn&&studioControlValue("checker") && checkerMesh) {
+    } else if (!simOn&&!replacingScene&&studioControlValue("checker") && checkerMesh) {
       drawOpaqueMesh(checkerMesh,view,false,STUDIO_SCENE_PART_GROUP.room);
       if (backdropMesh && backdropMesh.count) {
         drawOpaqueMesh(backdropMesh,view,false,STUDIO_SCENE_PART_GROUP.backdrop);
       }
       setTransform(mv);
+    }
+    if(importedSceneMesh?.count){
+      integer(P,"uEnableEmissionDirect",1);
+      drawOpaqueMesh(importedSceneMesh,view,false,STUDIO_SCENE_PART_GROUP.room);
+      integer(P,"uEnableEmissionDirect",0);setTransform(mv);
     }
     // Real emissive light-fixture geometry: visible quads, sized and shaped
     // per photographic role, each with its own PBR row (not shared) so its
@@ -1868,8 +1999,8 @@ function frame(now=0) {
     // (fixed room constants, or the live camera axis for fill), exactly
     // like the checkerboard backdrop and the marble itself -- drawn with
     // the same `view` matrix, not an identity-transform shortcut.
-    drawOpaqueMesh(fixtureMeshes,view,true,STUDIO_SCENE_PART_GROUP.fixture);
-    if(shopOpaque?.count)drawOpaqueMesh(shopOpaque,view,true);
+    if(!replacingScene)drawOpaqueMesh(fixtureMeshes,view,true,STUDIO_SCENE_PART_GROUP.fixture);
+    if(!replacingScene&&shopOpaque?.count)drawOpaqueMesh(shopOpaque,view,true);
     integer(P,"uEnableEmissionDirect",0);
     setTransform(mv);
     if(haveParticle) for(const model of simOn?particleObjects:[object]) {
@@ -1880,7 +2011,7 @@ function frame(now=0) {
       gl.disable(gl.BLEND);gl.depthMask(true);
       drawOpaqueMesh(glassOpaque,modelView,false,simOn?null:"subject");
       gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
-      if(!simOn&&(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length)) {
+      if(!simOn&&(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||importedSceneTransparentFaces.length)) {
         drawGlassMesh(transparentSet(multiply(object,preview)),view);
       } else drawGlassMesh(glass,modelView,true,simOn?null:"subject");
     }
@@ -1904,6 +2035,22 @@ function frame(now=0) {
             if(sorted)drawOwnedTransparent(resource,matrix,category);else drawOwnedMesh(resource,category);}}});
       drawingProgram=P;gl.useProgram(P);setTransform(mv);
     }
+    if(dofActive&&transparentDraws.length) {
+      // The color pass blended glass without writing depth. Give the lens its
+      // nearest visible glass depth instead of the opaque table behind it.
+      // This depth-only pass does not alter any of the finished glass colors.
+      const priorDepthFunc=gl.getParameter(gl.DEPTH_FUNC),priorColorMask=gl.getParameter(gl.COLOR_WRITEMASK);
+      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.BLEND);
+      gl.colorMask(false,false,false,false);gl.depthMask(true);
+      try {
+        for(const {resource,matrix} of transparentDraws) {
+          setTransform(matrix);gl.bindVertexArray(resource.vao);
+          gl.drawArrays(gl.TRIANGLES,0,resource.count);
+        }
+      } finally {
+        gl.bindVertexArray(null);gl.colorMask(...priorColorMask);gl.depthFunc(priorDepthFunc);
+      }
+    }
     gl.depthMask(true); gl.disable(gl.BLEND); gl.bindVertexArray(null);
     const lighting=studioRenderState("studio");
     if(lastStudioFrame&&(lastStudioFrame.geometry!==lastGeometry||lastStudioFrame.lighting!==lighting))studioSceneRevision++;
@@ -1921,7 +2068,7 @@ function frame(now=0) {
     if(dofActive)try {
       studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar});
       dofStatus(opticsError?`Showing last valid Phong optics: ${opticsError}`:
-        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Opaque-depth approximation; 64 px blur-radius limit.`);
+        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Nearest-surface depth; 64 px blur-radius limit.`);
     }catch(error){studioDof.cancel();$("studio-dof").checked=false;if(recordingLens)throw error;dofStatus(`Phong DOF unavailable: ${error.message}`);}
     else if(!$("studio-dof")?.checked&&!$("studio-dof-status")?.textContent.startsWith("Phong DOF unavailable"))dofStatus("Phong DOF off. Photos and live rays retain their lens settings.");
     if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);

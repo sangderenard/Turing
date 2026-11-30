@@ -39,12 +39,14 @@ import argparse
 import base64
 import os
 import json
+import io
 import re
 import secrets
 import sqlite3
 import struct
 import sys
 import threading
+import tempfile
 import time
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
@@ -3386,7 +3388,7 @@ def make_handler(sessions: Sessions):
                 path = getattr(self, "path", "").split("?", 1)[0]
                 self.send_header("Cache-Control", "no-store" if path in
                                  ("/marble_studio.html", "/marble_studio.js", "/marble_drive_input.js", "/marble_chase_camera.js", "/marble_studio_scene.js", "/marble_studio_transition.js", "/marble_studio_phong.js", "/marble_studio_dof.js", "/marble_autofocus.js", "/marble_camera_toolbox.js", "/marble_camera_toolbox_mount.js", "/marble_spot_sample.js", "/marble_rangefinder.js", "/marble_rangefinder_panel.js", "/marble_camera_binding.js", "/marble_object.js",
-                                  "/marble_mesh.js", "/dice_mesh.js", "/marble_photo.js", "/marble_live.js", "/marble_downloads.js", "/marble_autosave.js", "/marble_object_snapshot.js", "/marble_imported_object.js", "/marble_geometry_policy.js", "/marble_film_response.js", "/marble_film_science.js",
+                                  "/marble_mesh.js", "/dice_mesh.js", "/marble_photo.js", "/marble_live.js", "/marble_downloads.js", "/marble_autosave.js", "/marble_object_snapshot.js", "/marble_imported_object.js", "/marble_imported_scene.js", "/marble_scene_archive.js", "/marble_geometry_policy.js", "/marble_film_response.js", "/marble_film_science.js",
                                   "/marble_room.js", "/marble_studio_lighting.js", "/marble_light_strengths.js", "/marble_backdrop.js",
                                   "/marble_glass_preview.js", "/marble_materials.js", "/marble_studio_surfaces.js",
                                   "/marble_studio_table.js", "/marble_studio_scale.js", "/marble_table_lights.js", "/marble_bubbles.js",
@@ -4780,12 +4782,44 @@ def make_handler(sessions: Sessions):
                     return self._json({"error": "Log in to add an OBJ asset"}, HTTPStatus.UNAUTHORIZED)
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
-                    if self.headers.get("Transfer-Encoding") or not 0 < length <= obj_assets_mod.MAX_BYTES:
+                    if self.headers.get("Transfer-Encoding") or length <= 0:
                         self.close_connection = True
                         raise obj_assets_mod.AssetError("OBJ upload size is invalid", 413)
                     if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
                         raise obj_assets_mod.AssetError("Expected application/json")
-                    result = sessions.obj_assets.put(json.loads(self.rfile.read(length)), account["id"])
+                    if not obj_assets_mod.UPLOAD_LOCK.acquire(blocking=False):
+                        self.close_connection = True
+                        raise obj_assets_mod.AssetError("Another OBJ import is running", 503)
+                    try:
+                        if length > obj_assets_mod.upload_capacity(sessions.obj_assets.directory):
+                            self.close_connection = True
+                            raise obj_assets_mod.AssetError("OBJ exceeds current server memory or disk headroom", 413)
+                        deadline = time.monotonic() + obj_assets_mod.UPLOAD_GRACE_SECONDS + length / obj_assets_mod.UPLOAD_MIN_RATE
+                        previous_timeout = self.connection.gettimeout()
+                        self.connection.settimeout(obj_assets_mod.UPLOAD_RECV_TIMEOUT)
+                        try:
+                            with tempfile.TemporaryFile() as body:
+                                left = length
+                                while left:
+                                    try:
+                                        chunk = self.rfile.read1(min(left, 1024 * 1024))
+                                    except TimeoutError:
+                                        self.close_connection = True
+                                        raise obj_assets_mod.AssetError("OBJ upload stalled", 408) from None
+                                    if not chunk:
+                                        raise obj_assets_mod.AssetError("Truncated OBJ upload")
+                                    body.write(chunk)
+                                    left -= len(chunk)
+                                    if left and time.monotonic() > deadline:
+                                        self.close_connection = True
+                                        raise obj_assets_mod.AssetError("OBJ upload is too slow", 408)
+                                self.connection.settimeout(previous_timeout)
+                                body.seek(0)
+                                result = sessions.obj_assets.put(json.load(io.TextIOWrapper(body, encoding="utf-8")), account["id"])
+                        finally:
+                            self.connection.settimeout(previous_timeout)
+                    finally:
+                        obj_assets_mod.UPLOAD_LOCK.release()
                     return self._json(result, HTTPStatus.CREATED)
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))
