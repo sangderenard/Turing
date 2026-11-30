@@ -8113,13 +8113,12 @@ class LLVMExecution:
         try:
             self.artifact.reset_validation_error()
             self.artifact.entry()(self.pointers, self.extents)
-            validation_error = self.artifact.take_validation_error()
-            if validation_error:
-                from .native_faults import validation_fault
+            if self.artifact._uses_validation_runtime():
+                from .native_faults import check_native_validation
 
-                raise validation_fault(
-                    validation_error,
-                    f"LLVM runtime validation failed with code {validation_error}",
+                check_native_validation(
+                    self.artifact._library, self.artifact.take_validation_error,
+                    "LLVM runtime",
                 )
             if self.artifact.external_slots:
                 from .external_functions import check_external_faults

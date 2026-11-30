@@ -1504,10 +1504,14 @@ def _aggregate_binds_by_member(
     # positional members, so the callee's subscript read the third leaf, a
     # key (3 for 5; silent).  Rule: a mapping or set is a keyed table, not a
     # positional aggregate; it is bound whole, as its storage.
-    if (
-        (caller_graph.nodes.get(int(actual_id), {}).get("attributes") or {})
-        .get("aggregate_kind") in {"dict", "set", "frozenset"}
-    ):
+    actual = caller_graph.nodes.get(int(actual_id), {}).get("attributes") or {}
+    if actual.get("aggregate_kind") in {"dict", "set", "frozenset"}:
+        return False
+    # A positional tail binds one tuple. Iteration needs its length and
+    # ordered rows even when all member identities are already available.
+    if (actual.get("variadic_positional_parameter") == parameter
+            and actual.get("source_aggregate_layout_row")
+            and callee_graph.graph.get("variadic_positional_parameter") == parameter):
         return False
     escapes_elsewhere = any(
         int(argument) == int(actual_id)
@@ -6690,6 +6694,8 @@ def _build_shell_hierarchy_plan(
                     raise ValueError(f"native interface has no exact record binding for {parameter}")
                 logical_formals[parameter] = candidates[0]
             edges = _expanded_callsite_argument_edges(graph, node_id)
+            from .call_argument_binding import require_collected_variadic_formal
+            require_collected_variadic_formal(declaration.metadata, positional, edges)
             bindings = []
             for parent, role in edges:
                 position = _positional_argument_index(role)
@@ -6788,6 +6794,11 @@ def _build_shell_hierarchy_plan(
                 else _method_parameter_layout(declaration_graph)
             )
             call_parents = tuple(call_parents)
+            from .call_argument_binding import require_collected_variadic_formal
+            if declaration_graph is not None:
+                require_collected_variadic_formal(declaration_graph.graph, declaration_positional_parameters, call_parents)
+            else:
+                require_collected_variadic_formal(child_graph.graph, positional_parameters, call_parents)
             parents = tuple(parent for parent, _role in call_parents)
             argument_bindings = []
             if constructor_call and receiver_parameter is not None:
@@ -6839,7 +6850,7 @@ def _build_shell_hierarchy_plan(
                         if receiver_parameter is not None
                         else declaration_receiver_parameter
                     )
-                elif role.startswith("kw:"):
+                elif role.startswith(("kw:", "variadic:")):
                     name = role.split(":", 1)[1]
                 elif role.startswith("closure:"):
                     name = role.split(":", 1)[1]
@@ -39046,7 +39057,8 @@ def _post_callsite_loop_element_classes(
             # valid even when iteration requires passing the whole storage
             # instead of splitting the list into member arguments.
             if not (
-                isinstance(actual_expression, (ast.List, ast.Tuple))
+                (isinstance(actual_expression, (ast.List, ast.Tuple))
+                 or (caller.G.nodes[int(actual_id)].get("attributes") or {}).get("variadic_positional_parameter") == parameter)
                 and int(formal_id) not in _mutated_sequence_node_ids(
                     specialized.G
                 )
