@@ -190,6 +190,8 @@ class StudioVisibleBake:
         if type(age) not in (int,float) or not math.isfinite(age) or age<0:
             raise ValueError("displayed graph age is missing")
         graph=self.subject_mesh.indexed_surface(identity_scale=self.radius_m)
+        if self.subject_kind == "d20":
+            graph=graph.with_diametral_struts()
         count=len(graph.vertices)
         columns={name:np.zeros(count,dtype=np.float32) for name in F.STATE}
         for i,local in enumerate(graph.vertices):

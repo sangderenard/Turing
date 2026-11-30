@@ -83,7 +83,8 @@ def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
     assert bake.subject_mesh.material_ids[0]==source[3]
     graph=bake.subject_mesh.indexed_surface(identity_scale=bake.radius_m)
     seeded,state=bake.spring_graph_state(min(.001,bake.radius_m/4))
-    assert seeded==graph
+    assert seeded==graph.with_diametral_struts()
+    assert len(seeded.interior_edges)==len(seeded.vertices)//2
     model=die['state']['subject']['model'];local=graph.vertices[0]
     expected=[bake.subject_center_m[k]+sum(model[4*j+k]/die['state']['subject']['radius']*local[j]
                                            for j in range(3)) for k in range(3)]

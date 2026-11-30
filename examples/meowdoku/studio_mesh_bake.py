@@ -58,6 +58,38 @@ class IndexedMeshSurface:
     source_ids: tuple
     material_ids: tuple
     max_identification_offset: float
+    interior_edges: tuple = ()
+
+    def with_diametral_struts(self):
+        """Tie symmetric exterior nodes across the volume without adding grains.
+
+        The rendered/collision mesh remains the exact authored surface. This
+        construction is admitted only when every mirrored node has one exact
+        counterpart, so an arbitrary asymmetric OBJ cannot silently acquire
+        guessed interior structure.
+        """
+        center = tuple(sum(point[axis] for point in self.vertices) / len(self.vertices)
+                       for axis in range(3))
+        scale = max(math.dist(point, center) for point in self.vertices)
+        quantum = scale * 1e-9
+        lookup = {tuple(round((point[axis] - center[axis]) / quantum) for axis in range(3)): i
+                  for i, point in enumerate(self.vertices)}
+        if len(lookup) != len(self.vertices):
+            raise ValueError("diametral struts require unique exterior nodes")
+        neighbors = [set(row) for row in self.neighbors]
+        struts = set()
+        for i, point in enumerate(self.vertices):
+            key = tuple(round((center[axis] - point[axis]) / quantum) for axis in range(3))
+            j = lookup.get(key)
+            if j is None or j == i or math.dist(self.vertices[j],
+                    tuple(2 * center[axis] - point[axis] for axis in range(3))) > scale * 1e-9:
+                raise ValueError("diametral struts require exact mirrored exterior nodes")
+            neighbors[i].add(j)
+            struts.add((min(i, j), max(i, j)))
+        return IndexedMeshSurface(self.vertices, self.triangles, self.edges,
+                                  tuple(tuple(sorted(row)) for row in neighbors),
+                                  self.source_ids, self.material_ids,
+                                  self.max_identification_offset, tuple(sorted(struts)))
 
     def fountain_spring_columns(self, *, stiffness, damping, group=0):
         """Paired exact-surface edges for fountain3d's optional spring inputs.

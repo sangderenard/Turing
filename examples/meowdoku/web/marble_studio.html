@@ -478,7 +478,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <label>Dice marking style<select id="marking-mode"><option value="flat">Flat dye</option><option value="recessed">Recessed relief</option><option value="raised">Raised relief</option></select></label>
     <label>Mark scale <output id="mark-scale-out"></output><input id="mark-scale" type="range" min="30" max="90" value="72"></label>
     <label>Relief depth <output id="relief-depth-out"></output><input id="relief-depth" type="range" min="0" max="80" value="20"></label>
-    <label>Numeral mesh detail <output id="dice-detail-out">48</output><input id="dice-detail" type="range" min="24" max="96" step="8" value="48"></label>
+    <label>Numeral mesh detail <output id="dice-detail-out">48</output><input id="dice-detail" type="range" min="8" max="96" step="4" value="48"></label>
     <output id="dice-detail-cost" class="wide">Estimated D20: 138,240 triangles at detail 48</output>
     <label>Die inclusion size <output id="die-inclusion-size-out">100%</output><input id="die-inclusion-size" type="range" min="10" max="100" value="100"></label>
     <label>Bevel radius / body radius <output id="dice-bevel-out">0.04</output><input id="dice-bevel" type="range" min="0" max="160" value="40"></label>
@@ -518,7 +518,11 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <p class="wide">Closed triangle volume integrals provide the first and second mass moments, center of mass, and moment of inertia tensor. Separate inclusions displace shell material. Enamel uses a thin-film area estimate. Dice marking material uses Pluck optics; raised and recessed relief currently retains body density, so a differing mark density is unresolved. Dice rolling needs polyhedron contact dynamics.</p>
   </div>
   <h2>Preview motion</h2><div class="grid">
-    <label>Engine<select id="preview-engine"><option value="visual">Visual preview</option><option value="scene-physics" disabled>Full Studio scene physics · preparing</option></select></label>
+    <label>Engine<select id="preview-engine"><option value="visual">Visual preview</option><option value="scene-physics">Compiled full Studio scene physics</option></select></label>
+    <label>Graph node contact radius (mm)<input id="physics-node-radius-mm" type="number" min="0.1" max="20" step="0.1" value="0.5"></label>
+    <label>Graph node density (kg/m³)<input id="physics-density" type="number" min="0.01" step="1" value="1200"></label>
+    <label>Spring stiffness (N/m)<input id="physics-stiffness" type="number" min="0.000001" step="0.001" value="1"></label>
+    <label>Spring damping (N·s/m)<input id="physics-damping" type="number" min="0" step="0.00001" value="0.0002"></label>
     <label>Camera<select id="preview-camera"><option value="marble">Auto chase marble</option><option value="marble-fixed">Chase with fixed heading</option><option value="case">Case view</option></select></label>
     <button type="button" id="chase-recenter" disabled>Recenter chase (R)</button>
     <label>Concurrent marbles<input id="preview-count" type="number" min="1" max="16" step="1" value="1"></label>
@@ -528,8 +532,8 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <label>Cycles per second<input id="preview-hz" type="range" min="0.05" max="2" step="0.05" value="0.5"><output id="preview-hz-out">0.50 Hz</output></label>
     <label>Phase offset<input id="preview-phase" type="range" min="0" max="360" step="1" value="0"><output id="preview-phase-out">0°</output></label>
     <label>Rock arc<input id="preview-arc" type="range" min="5" max="180" step="1" value="60"><output id="preview-arc-out">60°</output></label>
-    <p class="wide">Visual preview moves the displayed object only; it is the cheap close-up option. Particle simulation runs 1-16 copies of the current design in the same compiled toy course as Marble Madness: ramps, throat, and pegs have native wall contacts. Click the view and hold WASD/arrows, or use the camera-oriented D-pad, to tilt its gravity direction. Keyboard drive stops when the view loses focus. Auto chase follows particle 0 with a level horizon, smooth aim and a short look-ahead. Drag to orbit, scroll to zoom, or press R to recenter. Heading stays fixed while steering; after you release, it gently turns behind the rolling marble. Fixed-heading chase never turns automatically. Every copy shares the selected radius, density, friction, restitution, and rolling settings. Different saved designs need a verified four-species assignment; the current law still uses spherical contact and scalar moment of inertia.</p>
-    <output id="preview-sim-status" class="wide">Full-scene physics is being connected to the displayed Studio scene. The separate sphere toy is no longer available here.</output>
+    <p class="wide">Compiled physics uses the displayed Studio geometry and spring graph contact points. The four graph settings above are the physical contract for non-spherical subjects. Selecting this engine compiles the current scene and begins from its displayed pose; returning to Visual preview stops that run.</p>
+    <output id="preview-sim-status" class="wide">Select compiled physics to prepare this Studio scene.</output>
   </div>
   </div>
   <h2>Material</h2><div id="material-editor" class="grid">

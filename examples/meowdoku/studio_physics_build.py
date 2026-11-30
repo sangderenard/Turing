@@ -248,6 +248,7 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     }
     if spring_slots:
         manifest["spring_graph"]={"digest":graph_digest,"nodes":active,"edges":len(spring_surface.edges),
+            "interiorEdges":len(spring_surface.interior_edges),
             "sourceTriangleIds":list(spring_surface.source_ids),
             "triangles":[list(triangle) for triangle in spring_surface.triangles],
             "maxIdentificationOffset":spring_surface.max_identification_offset,
