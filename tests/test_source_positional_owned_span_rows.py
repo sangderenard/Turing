@@ -174,8 +174,41 @@ def test_authored_positional_pool_geometry(offsets, read_offsets, tmp_path, monk
             damage.setattr(type(book), "latest_ref", missing_body_edge)
             assert positional_child_tensor_geometry(module, function, contract) is None
         branch = header.instrs[-1]
+        assert next(iter(function.blocks)) == "entry"
+        with monkeypatch.context() as damage:
+            reordered = {header.name: header, **function.blocks}
+            assert next(iter(reordered)) == header.name and "entry" in reordered
+            damage.setattr(function, "blocks", reordered)
+            assert positional_child_tensor_geometry(module, function, contract) is None
         with monkeypatch.context() as damage:
             damage.setitem(branch.attributes, "true_target", branch.attributes["false_target"])
+            assert positional_child_tensor_geometry(module, function, contract) is None
+        true_body, exit_name = (branch.attributes[key] for key in ("true_target", "false_target"))
+        with monkeypatch.context() as damage:
+            damage.setitem(branch.attributes, "true", exit_name)
+            assert positional_child_tensor_geometry(module, function, contract) is None
+        for name in phi.attributes["incoming_blocks"]:
+            terminal = function.blocks[name].instrs[-1]
+            assert terminal.op == "Br" and terminal.attributes["target"] == header.name
+            with monkeypatch.context() as damage:
+                damage.setitem(terminal.attributes, "target", true_body)
+                assert positional_child_tensor_geometry(module, function, contract) is None
+                assert any(finding.kind == "positional-child-geometry"
+                           for finding in sequence_lifetime_findings(module))
+        exit_block = function.blocks[exit_name]
+        terminal = exit_block.instrs[-1]
+        assert terminal.op == "Ret" and not exit_block.successors
+        with monkeypatch.context() as damage:
+            damage.setattr(terminal, "op", "Br")
+            damage.setattr(terminal, "args", [])
+            damage.setattr(terminal, "attributes", {"target": true_body})
+            assert positional_child_tensor_geometry(module, function, contract) is None
+            # Make the false edge's detour coherent with the projected CFG.
+            # Header and body still dominate the read as nodes; only the
+            # exact true-edge test detects how it became reachable.
+            damage.setattr(exit_block, "successors", [true_body])
+            dominators = CorrelationTable._dominators(function)[true_body]
+            assert {header.name, true_body} <= dominators and exit_name not in dominators
             assert positional_child_tensor_geometry(module, function, contract) is None
         control_sources = [cell for cell, _ in book.edges_into(contract) if cell.page == CONTROL_PROGRAM]
         program, = control_sources

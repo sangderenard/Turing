@@ -125,6 +125,7 @@ def positional_child_tensor_geometry(module, function, contract):
         LOAD, LOOP_SCOPE, PHI_LOOP_HEADER, SSA_BLOCK, SSA_CONTROL_EDGE,
         ControlBlockKind, TENSOR_SHAPE_CONCORDANCE,
     )
+    from .deployment_outlining import _branch_targets
     from .identity_concordance import CorrelationTable, identity_book, loop_scope_owner
     from .source_owned_child_read_phase import owned_child_read_phase_sources
     from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
@@ -315,6 +316,54 @@ def positional_child_tensor_geometry(module, function, contract):
     if branch.op != "CondBr" or len(branch.args) != 1:
         return None
     body = branch.attributes.get("true_target")
+    # Dominance uses the projected successors, while emitters follow the
+    # terminator's live targets. Refuse any reachable discrepancy before
+    # the graph can prove a path that the emitted loop does not take.
+    entry = next(iter(function.blocks))
+    if "entry" in function.blocks and entry != "entry":
+        return None
+    pending, graph = [entry], {}
+    while pending:
+        name = pending.pop()
+        if name in graph:
+            continue
+        block = function.blocks.get(name)
+        if block is None:
+            return None
+        terminals = tuple(op for op in block.instrs
+                          if op.op.casefold() in {"br", "condbr", "ret", "return", "trap"})
+        if len(terminals) != 1 or terminals[0] is not block.instrs[-1]:
+            return None
+        terminal, = terminals
+        opcode = terminal.op.casefold()
+        if opcode == "br" and not terminal.args:
+            targets = _branch_targets(terminal)
+        elif opcode == "condbr" and len(terminal.args) == 1:
+            targets = _branch_targets(terminal)
+            if any(key in terminal.attributes and terminal.attributes[key] != target
+                   for key, target in zip(("true", "false"), targets, strict=True)):
+                return None
+        elif opcode in {"ret", "return"} or (terminal.op == "Trap" and terminal.attributes.get("fault_exit")):
+            targets = ()
+        else:
+            return None
+        if tuple(block.successors) != targets or any(target not in function.blocks for target in targets):
+            return None
+        graph[name] = targets
+        pending.extend(targets)
+    if {name for name, targets in graph.items() if header in targets} != set(incoming):
+        return None
+    # A node dominator does not prove that this specific edge was taken.
+    # For example, a false path through the exit could still enter the body.
+    pending, without_read_edge = [entry], set()
+    while pending:
+        name = pending.pop()
+        if name in without_read_edge:
+            continue
+        without_read_edge.add(name)
+        pending.extend(target for target in graph[name] if (name, target) != (header, body))
+    if handle_address[0].name in without_read_edge:
+        return None
     dominators = CorrelationTable._dominators(function).get(handle_address[0].name, ())
     comparison = {"lt": "Lt", "gt": "Gt"}.get(loop_fact.extra[4])
     condition_id = int(branch.args[0].id)
