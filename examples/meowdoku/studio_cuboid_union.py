@@ -14,6 +14,21 @@ import hashlib
 from meowdoku.studio_environment import _part
 
 
+# The complete stage programmer's exact arrangement has 4,862 native
+# vertices/edges/triangles. Keep the ordinary boundary limit for all other
+# sources; an authored cuboid union has its own bounded cell arrangement and
+# independent manifold proof before the compiler sees it.
+CUBOID_UNION_MAX_FEATURES = 8192
+
+
+def native_feature_capacity(record):
+    provenance = record.get("sourceProvenance") or {}
+    if (provenance.get("schema") == "turing.studio-cuboid-outer-union.v1"
+            and record.get("embeddedBoundaryEvidence") == provenance.get("embeddedBoundaryEvidence")):
+        return CUBOID_UNION_MAX_FEATURES
+    return 4096
+
+
 @dataclass(frozen=True)
 class CuboidUnion:
     body_id: str
@@ -165,7 +180,7 @@ def build_cuboid_union(mesh, parts, *, max_cells=8192):
     # arrangement is an embedded manifold. No force query is needed here.
     from meowdoku.studio_mesh_manifold import NativeMeshBoundary
     NativeMeshBoundary(vertices,triangles,triangle_ids,closed=True,body_id=body_id,
-                       embedded_boundary_evidence=evidence)
+                       embedded_boundary_evidence=evidence,max_features=CUBOID_UNION_MAX_FEATURES)
     overlapping=any(all(min(a[2][k],b[2][k])>max(a[1][k],b[1][k]) for k in range(3))
                     for i,a in enumerate(boxes) for b in boxes[i+1:])
     proof=(("cell_interiors","pairwise-disjoint-existing-plane-intervals"),
