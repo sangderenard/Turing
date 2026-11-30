@@ -72,13 +72,17 @@ def editor(db, page_id, actor, caps, *, body=None, deploy=None, content=None, ac
     return _state(db, page_id)
 
 
-def section(db, page_id):
+def section(db, page_id, *, courtyard=False):
     """Called only after development_view has authorized this post's viewer."""
     ensure(db)
     row = db.execute("SELECT contracts FROM dev_page_projects WHERE page_id=?", (page_id,)).fetchone()
     if not row or not row[0]:
         return ""
-    parts = ["<h2>Contracts</h2>"]
+    parts = []
+    if courtyard:
+        parts.append('<p><a href="/worldmap.html?page=' + html.escape(page_id, quote=True)
+                     + '">Open project courtyard</a></p>')
+    parts.append("<h2>Contracts</h2>")
     for contract in json.loads(row[0]):
         parts.append("<details><summary>" + html.escape(contract["identity"]) + "</summary>")
         for file in contract["files"]:

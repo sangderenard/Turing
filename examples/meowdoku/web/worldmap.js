@@ -112,6 +112,26 @@ const PALETTE = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948
 const OTHER = "#7b7f87";
 const PORTAL_CAP = 400, LINK_CAP = 200;
 
+/** Keep the original line endings outside a textarea edit (DOM text always uses LF). */
+export function applyDraftInput(raw, value) {
+  const previous = raw.replace(/\r\n?/g, "\n");
+  if (value === previous) return raw;
+  let first = 0, oldEnd = previous.length, newEnd = value.length;
+  while (first < oldEnd && first < newEnd && previous[first] === value[first]) first++;
+  while (oldEnd > first && newEnd > first && previous[oldEnd - 1] === value[newEnd - 1]) {
+    oldEnd--; newEnd--;
+  }
+  let left = first, right = oldEnd, normalizedAt = 0;
+  for (const match of raw.matchAll(/\r\n/g)) {
+    const index = match.index - normalizedAt++;
+    if (index < first) left++;
+    if (index < oldEnd) right++;
+    else break;
+  }
+  const newline = raw.slice(left).match(/\r\n|\r|\n/)?.[0] || raw.match(/\r\n|\r|\n/)?.[0] || "\n";
+  return raw.slice(0, left) + value.slice(first, newEnd).replaceAll("\n", newline) + raw.slice(right);
+}
+
 function startPage() {
   const snapshot = document.documentElement.hasAttribute("data-published-map");
   if (!snapshot) {
@@ -199,6 +219,51 @@ function startPage() {
     setStatus("Choose a repository region. Each map is a generated snapshot, not live Git status.");
   }
 
+  async function openCourtyard(params) {
+    const { status, body } = await getJson("/api/worldmap/unit?" + params);
+    if (status !== 200 || !body?.graph) return setStatus(body?.error || "Could not open this courtyard.", true);
+    const box = $("overview"), region = body.graph.regions[0];
+    box.replaceChildren(el("h2", region.name));
+    const walk = target => {
+      const query = new URLSearchParams(params);
+      query.set("address", target);
+      return "/worldmap.html?" + query;
+    };
+    function link(label, href) {
+      const anchor = el("a", label);
+      anchor.href = href;
+      return anchor;
+    }
+    if (body.offset !== null) {
+      const label = el("label", "Start at lot ");
+      const position = document.createElement("input");
+      position.type = "range"; position.min = "0"; position.max = String(body.length - 1);
+      position.value = String(body.offset);
+      const output = el("output", String(body.offset + 1));
+      position.addEventListener("input", () => { output.value = String(Number(position.value) + 1); });
+      position.addEventListener("change", () => location.assign(walk(body.region + "@" + position.value)));
+      label.append(position, output);
+      box.append(label);
+    }
+    for (const opening of region.openings || []) if (opening.href) box.append(link("Way out", opening.href));
+    const lots = el("ul");
+    const editable = new Set(body.editable_files || []);
+    for (const lot of region.buildings) {
+      const item = el("li", lot.name);
+      for (const opening of lot.openings || []) {
+        if (opening.href) item.append(" ", link(lot.source_kind === "folder" ? "Enter folder" : "Home folder", opening.href));
+      }
+      if (lot.source_kind === "file") {
+        const inspect = new URLSearchParams({ repo: body.repo, commit: body.commit, file: lot.module });
+        if (editable.has(lot.module)) inspect.set("project_page", params.get("page"));
+        item.append(" ", link("Inspect file", "/worldmap.html?" + inspect));
+      }
+      lots.append(item);
+    }
+    box.append(lots);
+    setStatus(body.length ? `Showing lots ${(body.offset || 0) + 1}–${(body.offset || 0) + region.buildings.length} of ${body.length}.` : "This courtyard is empty.");
+  }
+
   async function loadIndex() {
     const { status, body } = await getJson("/api/worldmap/index");
     if (status !== 200 || !body) return setStatus(status === 403 ? "Developer access is required." : "Could not load the index (" + status + ").", true);
@@ -220,6 +285,14 @@ function startPage() {
     sel.addEventListener("change", () => loadMap(sel.value));
     $("all-repos").addEventListener("click", showOverview);
     showOverview();
+    const params = new URLSearchParams(location.search);
+    if (params.has("file") && params.has("repo") && params.has("commit")) {
+      await loadMap(params.get("repo") + "|" + params.get("commit"));
+      if (!S.map) return;
+      const index = S.map.rooms.findIndex((_, i) => roomPath(i) === params.get("file"));
+      if (index >= 0) jumpTo(index);
+      else setStatus("That file is absent from this commit.", true);
+    }
   }
 
   async function loadMap(value) {
@@ -231,6 +304,10 @@ function startPage() {
     if (request !== mapRequest) return;
     if (status !== 200 || !body || !body.regions) return setStatus(status === 404 ? "That map is missing." : "Could not load the map (" + status + ").", true);
     S.map = body; S.idx = buildIndex(body); S.adj = buildAdjacency(body);
+    if (!snapshot) {
+      $("open-courtyard").href = "/worldmap.html?" + new URLSearchParams({repo: dir, commit, address: ""});
+      $("open-courtyard").hidden = false;
+    }
     S.paths = null; S.matches = null; S.sel = -1; S.region = -1; S.hover = -1; S.view = 0;
     $("overview").hidden = true;
     for (const id of ["map-controls", "crumbs", "agent-section", "map-layout", "stats", "legend"]) $(id).hidden = false;
@@ -390,6 +467,49 @@ function startPage() {
       ? "No incoming references were found in this compiled snapshot; entry points and unresolved references still need inspection."
       : `${room.in} incoming and ${room.out} outgoing references were found in this compiled snapshot.`;
     row.append(el("span", observation, "mut"));
+    const context = new URLSearchParams(location.search);
+    if (!snapshot && context.has("project_page") && context.get("file") === path && context.get("commit") === S.map.commit) {
+      const button = el("button", "Edit in my checkout");
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        const message = $("action-status");
+        try {
+          const query = new URLSearchParams({page: context.get("project_page"), repo: context.get("repo"),
+                                             commit: context.get("commit"), file: path});
+          const result = await getJson("/api/worldmap/edit-target?" + query);
+          if (result.status !== 200) throw new Error(result.body?.error || "Checkout unavailable.");
+          const target = result.body;
+          async function checkout(operation, body) {
+            const response = await fetch("/api/checkouts/" + operation, {method: "POST", credentials: "same-origin",
+              headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+            const value = await response.json();
+            if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+            return value;
+          }
+          const draft = await checkout("read", target);
+          const label = el("label", "Private draft · " + target.branch + " · " + path);
+          const input = el("textarea"); input.rows = 12; input.value = draft.text;
+          label.append(input);
+          const save = el("button", "Save private draft"); save.type = "button";
+          let base = draft.sha256;
+          let rawText = draft.text;
+          input.addEventListener("input", () => { rawText = applyDraftInput(rawText, input.value); });
+          save.addEventListener("click", async () => {
+            save.disabled = true;
+            try {
+              const value = await checkout("edit", {...target, expected_sha256: base, new: rawText});
+              base = value.sha256;
+              message.textContent = "Private draft saved in " + target.branch + ".";
+            } catch (error) { message.textContent = error.message; }
+            finally { save.disabled = false; }
+          });
+          button.replaceWith(label, save);
+          input.focus();
+        } catch (error) { message.textContent = error.message; button.disabled = false; }
+      });
+      row.append(button);
+    }
     const target = el("input");
     target.type = "text"; target.placeholder = "Destination path within this repository";
     target.setAttribute("aria-label", `Move destination for ${path}`);
@@ -556,6 +676,11 @@ function startPage() {
     for (const item of [document.querySelector("nav"), $("repo"), $("all-repos"), document.querySelector(".agent-map-shelf")]) item.hidden = true;
     loadMap("").catch(error => setStatus("Could not read the published map: " + error.message, true));
   } else {
+    const params = new URLSearchParams(location.search);
+    if (params.has("address") || params.has("page")) {
+      openCourtyard(params).catch(error => setStatus(error.message, true));
+      return;
+    }
     loadIndex();
     setInterval(() => { if (!document.hidden && S.map) loadPresence(); }, 20000);
     setInterval(() => tickAgentCountdowns($("agent-locations")), 1000);

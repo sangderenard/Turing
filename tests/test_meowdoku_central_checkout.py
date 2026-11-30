@@ -45,6 +45,47 @@ def call(world, operation, user=ANN, username="ann", **body):
                                 operation=operation, body={"repository": "work", **body})
 
 
+def test_two_pinned_editors_resolve_one_private_draft_and_reject_a_moved_head(world):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    opened = call(world, "open", branch="ann/pinned")
+    target = {"branch": "ann/pinned", "path": "base.txt", "expected_head": opened["head"]}
+    a = call(world, "read", **target)
+    b = call(world, "read", **target)
+    assert a == b and a["text"].strip() == "base"
+    gate = Barrier(2)
+    database = world["db"].execute("PRAGMA database_list").fetchone()[2]
+    def save(text):
+        conn = sqlite3.connect(database, isolation_level=None)
+        try:
+            gate.wait(timeout=5)
+            try:
+                result = call({**world, "db": conn}, "edit", **target, expected_sha256=a["sha256"], new=text)
+                return 200, result["sha256"]
+            except central_checkout.CheckoutError as error:
+                return error.status, error.message
+        finally:
+            conn.close()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, ["one draft\n", "other draft\n"]))
+    assert sorted(code for code, _ in results) == [200, 409]
+    saved = call(world, "read", **target)
+    assert saved["text"] in ("one draft\n", "other draft\n")
+    assert saved["sha256"] == next(value for code, value in results if code == 200)
+    assert (world["work"] / "base.txt").read_text().strip() == "base"
+    with pytest.raises(central_checkout.CheckoutError) as denied:
+        call(world, "read", user=BOB, username="bob", **target)
+    assert denied.value.status == 404
+    branch_review.set_identity(world["db"], user_id=ANN, name="Ann", email="ann@example.invalid")
+    committed = call(world, "commit", branch=target["branch"], message="Review this private draft")
+    assert committed["head"] != opened["head"]
+    with pytest.raises(central_checkout.CheckoutError, match="moved") as stale:
+        call(world, "edit", **target, expected_sha256=saved["sha256"], new="stale")
+    assert stale.value.status == 409
+    assert (world["work"] / "base.txt").read_text().strip() == "base"
+
+
 def test_an_account_edits_commits_and_lands_without_running_git(world):
     db = world["db"]
     opened = call(world, "open", branch="ann/first")

@@ -1,6 +1,11 @@
 // node tests/worldmap_layout_check.mjs : the pure treemap layout of examples/meowdoku/web/worldmap.js
 import assert from "node:assert/strict";
-import { buildIndex, layoutMap, hitTest, buildAdjacency } from "../examples/meowdoku/web/worldmap.js";
+import { applyDraftInput, buildIndex, layoutMap, hitTest, buildAdjacency } from "../examples/meowdoku/web/worldmap.js";
+
+assert.equal(applyDraftInput("a\r\nb\nc\r", "a\nb\nc\n"), "a\r\nb\nc\r");
+assert.equal(applyDraftInput("a\r\nb\nc\r", "a\nB\nc\n"), "a\r\nB\nc\r");
+assert.equal(applyDraftInput("a\r\nb\r\n", "a\nx\nb\n"), "a\r\nx\r\nb\r\n");
+assert.equal(applyDraftInput("", "new\n"), "new\n");
 
 function synth(nRooms, seed = 7) {
   let s = seed;
