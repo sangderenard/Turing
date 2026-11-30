@@ -68478,6 +68478,7 @@ def _lower_ast_source_to_ssa_impl(
         or inferred_record_schemas
         or inferred_sequence_record_views
         or has_authored_tensor_parameters
+        or index_dispatch
     ):
         # Type the physical Python/native boundary before topology reduction.
         # This is declarative ABI information only: it does not instantiate a

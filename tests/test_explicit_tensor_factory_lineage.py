@@ -18,6 +18,39 @@ from src.compiler.extraction_contract import ExtractionContract, ExtractionContr
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 
 
+def test_dispatch_only_contract_survives_without_any_physical_argument_abi():
+    declaration = {
+        "function": "root",
+        "factory": "src.common.tensors.compression.octet_lz._tensor",
+        "backend": "src.common.tensors.numpy_backend.NumPyTensorOperations",
+        "getitem": "src.common.tensors.abstraction.AbstractTensor.__getitem__",
+        "result": "owned_rank_one_int64_tensor",
+    }
+    contract = ExtractionContract(
+        Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({
+        "records": {}, "bindings": [], "values": [], "tensor_index_dispatch": [declaration],
+    })
+    seen = []
+
+    def capture(graph):
+        entry = graph.function_table.entry("root")
+        seen.extend((graph.G.graph.get("program_abi"), entry.graph.G.graph.get("program_abi")))
+
+    with AbstractTensor.use_backend("numpy"), pytest.raises(
+        ExtractionContractError, match="NumPy factory lineage absent at call",
+    ):
+        lower_ast_source_to_ssa(
+            "def root(x: int) -> int:\n    return int(_tensor([x]).sum().item())\n",
+            "root", python_bindings={"_tensor": _tensor},
+            extraction_contract=contract, resolved_process_graph_sink=capture,
+            tensor_ssa_reference=c_backend_repository_ssa_reference(),
+            progress=lambda _: None, progress_bars=False,
+        )
+
+    assert seen == [contract.program_abi.receipt()] * 2
+
+
 def test_contracted_factory_calls_bind_distinct_results_and_current_source(monkeypatch):
     class CheckedAllCalls(Exception):
         pass
