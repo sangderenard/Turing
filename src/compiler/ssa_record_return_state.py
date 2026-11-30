@@ -790,6 +790,15 @@ def assign_record_descriptor(table, record_id, descriptor, sources, *, stage):
     )
 
 
+#: Fixed-width native spellings a scalar record field may declare as its
+#: physical dtype.  Python spellings (``int``/``float``) and structural labels
+#: (``row``, identity text) are not physical evidence.
+_NATIVE_SCALAR_FIELD_DTYPES = frozenset({
+    "bool", "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64", "float32", "float64",
+})
+
+
 def normalize_declared_scalar_record_shapes(module):
     """Enforce the physical shape promised by scalar record descriptors.
 
@@ -826,7 +835,7 @@ def normalize_declared_scalar_record_shapes(module):
                 for value_id in field.value_ids:
                     fields_by_value.setdefault(int(value_id), []).append((
                         int(record_id), str(field.name),
-                        str(field.storage_identity),
+                        str(field.storage_identity), field.dtype,
                     ))
         for value_id, owners in fields_by_value.items():
             values = tuple(occurrences.get(value_id, {}).values())
@@ -837,18 +846,37 @@ def normalize_declared_scalar_record_shapes(module):
             book = table.book
             cells = tuple(dict.fromkeys(
                 book.current_ref(RECORD_DESCRIPTOR, (table.owner, record_id))
-                for record_id, _field_name, _identity in owners
+                for record_id, _field_name, _identity, _dtype in owners
             ))
             scalar_cell = book.post(
                 RECORD_SCALAR_SHAPE, (str(symbol), value_id), (prior_shape, ()),
                 stage=RECORD_RETURN_REPAIR, provenance=Derived(cells), mode=Mode.REVISE,
             )
             value_cell = book.current_ref(SSA_VALUE, (function_scope_of(function), value_id))
-            dtype = book.page(SSA_VALUE).cell(value_cell.row, value_cell.column).dtype
+            recorded = book.page(SSA_VALUE).cell(value_cell.row, value_cell.column)
+            dtype = recorded.dtype
+            # Program: ``class S: __init__ sets self.check = 0``; ``root``
+            # reads ``S().check``.  Wrong record: the (1,) self slot became a
+            # scalar with KEEP_PHYSICAL, its row had no physical dtype, and
+            # the reader refused it (missing_physical_dtype).  Rule: the
+            # scalar record field's declared native dtype is the physical
+            # ABI evidence for its slot; it fills an absent physical dtype
+            # only when every owning field states the same fixed-width
+            # spelling.  The semantic dtype never fills it.
+            declared = {_dtype for _r, _n, _i, _dtype in owners}
+            physical = KEEP_PHYSICAL
+            if (getattr(recorded, "physical_dtype", None) is None
+                    and len(declared) == 1
+                    and next(iter(declared)) in _NATIVE_SCALAR_FIELD_DTYPES):
+                physical = {
+                    "physical_dtype": next(iter(declared)),
+                    "storage": "scalar", "rank": 0,
+                }
             for occurrence in values:
                 publish_ssa_value_type(
                     function, occurrence, dtype=dtype, shape=(),
                     sources=(scalar_cell,), stage=RECORD_RETURN_REPAIR, book=book,
+                    physical=physical,
                 )
             value.accounting = {
                 **dict(value.accounting or {}),
@@ -861,7 +889,7 @@ def normalize_declared_scalar_record_shapes(module):
                 "function": str(symbol),
                 "value_id": int(value_id),
                 "prior_shape": prior_shape,
-                "record_fields": tuple(owners),
+                "record_fields": tuple(owner[:3] for owner in owners),
                 "priority": "declared_record_storage",
                 "tie_policy": "incumbent",
             })
