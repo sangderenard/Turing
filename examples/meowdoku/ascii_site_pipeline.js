@@ -84,7 +84,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
       const start=performance.now();
       if(advanced?.width!==latest.width||advanced?.height!==latest.height)advanced=new ImageData(latest.width,latest.height);
       rasterDevice().paintFrame(profile,ids,masks,advanced);
-      displayRaster(advanced);shownAt=performance.now();
+      displayRaster(advanced,ids);shownAt=performance.now();
       paintCost=.75*paintCost+.25*(performance.now()-start);
       stage=type==='plastic'?'Plastic':'Refined';trained=learned;lastShown=id;stats[type]++;
       return true;
