@@ -2,8 +2,9 @@
 // No scheduler, renderer, active-scene mutation, fetch endpoint or UI lives here.
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {studioCapturedPhysicsFrame,STUDIO_NATIVE_STATE} from "./marble_studio_physics.js";
-import {studioDisplayedStart,studioDynamicGeometry} from "./marble_studio_dynamic.js";
+import {studioDisplayedStart,studioDynamicGeometry,studioGraphDynamicGeometry} from "./marble_studio_dynamic.js";
 import {validateStudioRigidBinding} from "./marble_studio_checkpoint.js";
+import {decodeStateStart} from "./compute_state.js";
 
 const encoder=new TextEncoder(),digestPattern=/^[0-9a-f]{64}$/;
 const same=(a,b)=>sameStudioTransitionState(a,b);
@@ -43,26 +44,48 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
     throw new Error("Capture, whole mesh and native product identities differ");
   if(!same(rigidScene.frame,{unitM:frame.unitM,originM:frame.originM})||!same(rigidScene.room,frame.room))
     throw new Error("Compiled native frame differs from the displayed Studio room");
-  if(rec?.n!==1||!Number.isSafeInteger(rec.pad)||rec.pad<1||rec.pad>16||rec.display_stride!==1||
+  const graph=receipt.subjectMotionModel==="spring-graph-v1"?manifest.spring_graph:null;
+  const graphProduct=!!graph;
+  if(!Number.isSafeInteger(rec?.n)||!Number.isSafeInteger(rec?.pad)||rec.n<1||rec.pad<rec.n||
+      (graphProduct?(rec.n!==rec.pad||rec.n!==graph.nodes||rec.n>100000||
+        graph.intergrain!==false||manifest.law?.pair_contacts!==false||
+        !Array.isArray(graph.triangles)||graph.triangles.length!==saved.state.subject.faces.length||
+        !Array.isArray(graph.sourceTriangleIds)||graph.sourceTriangleIds.some((id,i)=>id!==`subject:${i}`)):
+        (receipt.subjectMotionModel!=="single-marble-v1"||rec.n!==1||rec.pad>16))||rec.display_stride!==1||
       !same(manifest.law?.state,STUDIO_NATIVE_STATE)||!Number.isFinite(manifest.law.dt)||manifest.law.dt<=0||
       !filename(rec.wgsl)||!digestPattern.test(rec.wgsl_sha256)||receipt.files[rec.wgsl]?.sha256!==rec.wgsl_sha256||
       !Number.isSafeInteger(receipt.files[rec.wgsl]?.bytes)||receipt.files[rec.wgsl].bytes<1)
-    throw new Error("Compiled product does not contain this exact one-marble native ABI");
+    throw new Error("Compiled product does not contain this exact Studio native ABI");
   // The current isolated builder emits WGSL only. A future WASM lane needs
   // equivalent binary/ABI receipt checking before it can join this boundary.
   if(rec.wasm||rec.wasm_abi)throw new Error("Hidden Studio WASM byte admission is not implemented");
+  if(graphProduct) {
+    if(!digestPattern.test(graph.digest)||!Number.isSafeInteger(manifest.law.spring_slots)||manifest.law.spring_slots<1||
+        graph.triangles.some(triangle=>!Array.isArray(triangle)||triangle.length!==3||
+          new Set(triangle).size!==3||triangle.some(i=>!Number.isSafeInteger(i)||i<0||i>=rec.n))||
+        !Number.isFinite(graph.material?.density)||graph.material.density<=0||
+        !Number.isFinite(graph.material?.stiffness)||graph.material.stiffness<=0||
+        !Number.isFinite(graph.material?.damping)||graph.material.damping<0||
+        rec.uniforms?.spring_intergrain!==0)
+      throw new Error("Compiled graph topology or material is invalid");
+    decodeStateStart({state_f32:manifest.initial_state_f32},rec.pad,STUDIO_NATIVE_STATE);
+  }
   const uniforms=rec.uniforms;
-  for(let i=0;i<4;i++)if(uniforms?.[`r${i}`]!==Math.fround(frame.radiusM)||uniforms?.[`swell${i}`]!==0)
-    throw new Error("Native species radius differs from the displayed marble");
+  const contactRadius=graphProduct?graph.material?.nodeRadiusM:frame.radiusM;
+  if(!Number.isFinite(contactRadius)||contactRadius<=0||contactRadius>frame.radiusM)
+    throw new Error("Native subject contact radius is invalid");
+  for(let i=0;i<4;i++)if(uniforms?.[`r${i}`]!==Math.fround(contactRadius)||uniforms?.[`swell${i}`]!==0)
+    throw new Error("Native species radius differs from the compiled subject contract");
   if(uniforms.emit_rate!==0)throw new Error("Hidden preparation may not emit replacement particles");
   validateStudioRigidBinding({handoff:{uniforms},manifest,rigidScene,rayOriginM:saved.state.frame.rayOriginM});
   const url=new URL(bundle.manifestUrl);
   if(!["http:","https:"].includes(url.protocol)||url.username||url.password||url.search||url.hash||
       url.pathname.split("/").at(-1)!==receipt.manifest)
     throw new Error("Native product needs its explicit immutable manifest URL");
-  const seed=studioDisplayedStart(saved,frame,rec.pad);
-  const spec={manifest:url.href,size:"studio",epoch:saved.revision,studio_count:1,
-    relativeProductAssets:true,uniforms:structuredClone(uniforms),start:seed.start};
+  const seed=graphProduct?{state_f32:structuredClone(manifest.initial_state_f32)}:
+    studioDisplayedStart(saved,frame,rec.pad).start;
+  const spec={manifest:url.href,size:"studio",epoch:saved.revision,studio_count:rec.n,
+    relativeProductAssets:true,uniforms:structuredClone(uniforms),start:seed};
   // ComputeRuntime invokes this before capability/device work and again after
   // its await. It verifies what it fetched, not only the caller's metadata.
   const validateManifest=(loaded,request)=>{
@@ -90,7 +113,9 @@ export async function prepareStudioNativeCandidate({capture,compiled,createRunti
       throw new Error("Native candidate is not paused at its actual displayed first frame");
     validateStudioRigidBinding({handoff:checkpoint,manifest:admitted.manifest,rigidScene:admitted.rigidScene,
       rayOriginM:admitted.capture.state.frame.rayOriginM});
-    const dynamic=studioDynamicGeometry(admitted.capture,admitted.frame,checkpoint,admitted.manifest.sizes.studio.pad);
+    const graph=admitted.manifest.spring_graph;
+    const dynamic=graph?studioGraphDynamicGeometry(admitted.capture,admitted.frame,graph,runtime.points(),checkpoint):
+      studioDynamicGeometry(admitted.capture,admitted.frame,checkpoint,admitted.manifest.sizes.studio.pad);
     return {runtime,checkpoint,dynamic,frame:admitted.frame,manifest:admitted.manifest,
       rigidScene:admitted.rigidScene,receipt:admitted.receipt};
   } catch(error) {
