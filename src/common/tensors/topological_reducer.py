@@ -27792,7 +27792,9 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 int(entry.reference.address), declared_element,
             )
 
-    def propagate_returned_receiver_types(target_graph: Any) -> None:
+    def propagate_returned_receiver_types(
+        target_graph: Any, *, before_lexical_binding: bool = False,
+    ) -> None:
         target_class_table = graph.G.graph.get("class_table", {})
         calls = tuple(target_graph.nodes(data=True))
         for _node_id, call_data in calls:
@@ -27921,8 +27923,29 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         str(returned_class).rsplit(".", 1)[-1]
                     ) or ()
                 )
+                caller_scope = _source_numeric_scope(target_graph)
+                result_row = (caller_scope, int(_node_id))
+                result_book = current_identity_book()
+                awaiting_method_binding = (
+                    before_lexical_binding and isinstance(expression.func, ast.Attribute)
+                )
+                callable_cell = (
+                    result_book.latest_ref(_CALLABLE_IDENTITY, result_row)
+                    if awaiting_method_binding else None
+                )
+                # The derive_current cut initially carries the imported
+                # IdentityBook.page reference. The lexical receiver binds
+                # the authored method. Keep the early class view, but only
+                # publish a method address when its exact call binding owns it.
+                address_proven = not awaiting_method_binding or (
+                    callable_cell is not None
+                    and result_book.page(_CALLABLE_IDENTITY).cell(
+                        callable_cell.row, callable_cell.column,
+                    ) == callee_reference
+                )
                 if (
                     not carries_width
+                    and address_proven
                     and callee_entry is not None
                     and callee_entry.graph is not None
                 ):
@@ -27943,12 +27966,10 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         equivalent_entries,
                         key=lambda entry: int(entry.reference.address),
                     ) if equivalent_entries else callee_entry
-                    caller_scope = _source_numeric_scope(target_graph)
-                    result_row = (caller_scope, int(_node_id))
-                    result_book = current_identity_book()
                     result_sources = tuple(dict.fromkeys(
                         cell for cell in (
                             node_identity_cell(target_graph, int(_node_id)),
+                            callable_cell,
                             result_book.latest_ref(
                                 _FUNCTION_ADDRESS,
                                 (function_address_identity(canonical_entry),),
@@ -27986,7 +28007,6 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 # produces the value states the width. Posting width 1 here
                 # contradicted ``x.exp()`` on a two-limb ``x``.
                 if return_declaration_cell is not None and not carries_width:
-                    caller_scope = _source_numeric_scope(target_graph)
                     result_sources = tuple(dict.fromkeys(
                         cell for cell in (
                             node_identity_cell(target_graph, int(_node_id)),
@@ -30571,7 +30591,9 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
         # Normalize attributes with returned receiver classes already
         # attached.  This lets a field on an authored method result inherit
         # the class's aggregate/storage contract just like ``self.field``.
-        propagate_returned_receiver_types(function_graph.G)
+        propagate_returned_receiver_types(
+            function_graph.G, before_lexical_binding=True,
+        )
         local_mapping_contracts = dict(class_field_mapping_contracts)
         local_owner = method_owners.get(node_id)
         if local_owner is not None:
