@@ -41468,9 +41468,11 @@ class ProcessGraphGLSLDeployment(TiledObject):
                     "recursive_scc_backedge"
                     if recursive_unit is not None else "callsite_shell"
                 )
+                from .concordance_declarations import CALL_BINDING
                 from .identity_concordance import current_identity_book
 
-                callsite_identity = current_identity_book().page(
+                book = current_identity_book()
+                callsite_identity = book.page(
                     "source_callsite_activation_concordance"
                 )
                 caller_metadata = owner.process_graph.G.graph
@@ -41531,17 +41533,26 @@ class ProcessGraphGLSLDeployment(TiledObject):
                         f"recorded={incumbent_reference!r}, "
                         f"resolved={activation_fact!r}"
                     )
-                if incumbent_reference is None:
-                    # The call's ``call_binding`` row (caller scope, call
-                    # node) DERIVED from the call node's cell and the
-                    # callee's ``function_address`` cell; the activation
-                    # record DERIVED from that binding (plan 80, A2.8).  The
-                    # recursion unit stays in the fact tuple (R6).
+                # The activation is shared by the authored caller. The call
+                # binding belongs to the current lexical fork and must cite
+                # that fork's own canonical call node.
+                lexical_scope = caller_metadata.get("lexical_read_scope")
+                binding_row = (
+                    None if lexical_scope is None
+                    else (tuple(lexical_scope), int(node_id))
+                )
+                binding_cell = (
+                    None if binding_row is None
+                    else book.latest_ref(CALL_BINDING, binding_row)
+                )
+                if (incumbent_reference is None or binding_cell is None
+                        or binding_cell.row != binding_row):
                     binding_cell = _post_call_binding(
                         owner.process_graph, int(node_id), reference,
                         "constructor" if attributes.get("constructor_ref")
                         is not None else "callsite_shell",
                     )
+                if incumbent_reference is None:
                     # A call with no binding row stands on the call node's
                     # own identity cell.
                     if binding_cell is None:
