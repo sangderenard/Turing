@@ -710,6 +710,13 @@ export class ComputeRuntime {
     if (spec.epoch !== this.epoch) {
       // Validate a new seed before replacing any of the previous run's state.
       const start = spec.start ? decodeStart(spec.start, this.rec.pad, this.manifest.law.state) : null;
+      const staticFeeds = this.manifest.law.static_feeds || [];
+      if (staticFeeds.length) {
+        if (staticFeeds.some(name => this.rec.wgsl_abi.feed_slots[name] === undefined))
+          throw new Error("Compiled static feed is absent from the native product");
+        this.named = {...this.named, ...decodeStateStart({state_f32:this.manifest.initial_named_f32},
+          this.rec.pad, staticFeeds)};
+      }
       const rotations = decodeStateOrientations(spec.start, Math.min(this.rec.n, angularCount), start);
       this.epoch = spec.epoch; this.uniforms = { ...spec.uniforms };
       this.start = start; this.startRotations = rotations;
@@ -1189,7 +1196,7 @@ export class ComputeRuntime {
   #sample(rest) {
     const spec = this.sampleSpec, n = rest.x.length;
     const { bytes, channels } = sampleRasterAt(this.raster, rest.x, rest.y, n, spec.into);
-    this.named = Object.fromEntries(spec.into.map((name, c) => [name, channels[c]]));
+    this.named = {...this.named, ...Object.fromEntries(spec.into.map((name, c) => [name, channels[c]]))};
     this.note = "image mapped at the rest positions";
     const post = spec.post;
     if (n <= post.max_ids) {

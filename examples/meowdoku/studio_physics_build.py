@@ -11,7 +11,10 @@ import inspect
 import json
 import math
 import sys
+import base64
 from pathlib import Path
+
+import numpy as np
 
 from meowdoku import fountain3d as F, fountain3d_build as B, studio_contacts
 from meowdoku import studio_environment
@@ -24,10 +27,11 @@ def topology(environment):
              "materialIds": part.materials} for part in environment.parts]
 
 
-def digest(environment, pad, active, dt=F.DT, spring_slots=0):
+def digest(environment, pad, active, dt=F.DT, spring_slots=0, pair_contacts=True, graph_digest=""):
     source = "\0".join((B._sources(), inspect.getsource(studio_contacts),
                          inspect.getsource(studio_environment), inspect.getsource(sys.modules[__name__]),
-                         json.dumps(topology(environment), sort_keys=True), str(pad), str(active), repr(dt), str(spring_slots)))
+                         json.dumps(topology(environment), sort_keys=True), str(pad), str(active), repr(dt), str(spring_slots),
+                         str(pair_contacts), graph_digest))
     if hasattr(environment, "geometry_contract"):
         from meowdoku import studio_mesh_environment, studio_mesh_manifold
         source += "\0" + "\0".join((inspect.getsource(studio_mesh_environment), inspect.getsource(studio_mesh_manifold),
@@ -45,7 +49,7 @@ def environment_for(packet):
     return StudioMeshEnvironment(packet)
 
 
-def trace(environment, pad=2, active=1, contract=B.WGSL_CONTRACT, *, dt=F.DT, spring_slots=0):
+def trace(environment, pad=2, active=1, contract=B.WGSL_CONTRACT, *, dt=F.DT, spring_slots=0, pair_contacts=True):
     from src.common.tensors.accelerator_backends.ssa_backend import SSATensorOperations, SSATensorProgram
     from src.compiler.work_contract import PRESETS, scoped_work_contract
     if type(pad) is not int or type(active) is not int or not 1 <= active <= pad:
@@ -57,15 +61,17 @@ def trace(environment, pad=2, active=1, contract=B.WGSL_CONTRACT, *, dt=F.DT, sp
         bindings = {name: SSATensorOperations.input(program, (pad,) if name in F.STATE + F.CONSTANTS or name in spring_columns else ())
                     for name in names}
         with program.activate():
-            produced = environment.law(pad, active, dt=dt, spring_slots=spring_slots)(*(bindings[name] for name in names))
+            produced = environment.law(pad, active, dt=dt, spring_slots=spring_slots,
+                                       pair_contacts=pair_contacts)(*(bindings[name] for name in names))
         outputs = [item.data.value for item in produced]
     return program, outputs, bindings
 
 
-def passes(environment, pad=2, active=1, *, dt=F.DT, spring_slots=0):
+def passes(environment, pad=2, active=1, *, dt=F.DT, spring_slots=0, pair_contacts=True):
     from src.compiler import ssa_webgpu_backend as webgpu
     from src.compiler.work_contract import PRESETS, scoped_work_contract
-    program, outputs, bindings = trace(environment, pad, active, dt=dt, spring_slots=spring_slots)
+    program, outputs, bindings = trace(environment, pad, active, dt=dt,
+                                       spring_slots=spring_slots, pair_contacts=pair_contacts)
     ids = {name: int(binding.data.value.id) for name, binding in bindings.items()}
     with scoped_work_contract(PRESETS[B.WGSL_CONTRACT]):
         product = webgpu.emit_tensor_program_passes(
@@ -94,7 +100,24 @@ def physical_step(radius, gravity=9.81, rest_overlap_fraction=.01):
             "gravity": gravity, "rest_overlap_fraction": gravity / (omega * omega * radius)}
 
 
-def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
+def spring_step(resolution, radius, stiffness, damping, max_degree):
+    """Keep the incumbent symplectic step inside the graph's spring/dashpot bound."""
+    mass=(4.0/3.0)*math.pi*radius**3*min(row[2] for row in F.SPECIES)
+    spring_omega=math.sqrt(2.0*max_degree*stiffness/mass)
+    damping_rate=max_degree*damping/mass
+    ratio=max(1.0,spring_omega/F.OMEGA_MAX,damping_rate*F.DT)
+    if not math.isfinite(ratio):
+        raise ValueError("spring material exceeds finite native timestep range")
+    substeps=max(resolution["substeps"],2**max(0,math.ceil(math.log2(ratio))))
+    result={**resolution,"dt":F.DT/substeps,"substeps":substeps,
+            "spring_omega":spring_omega,"spring_damping_rate":damping_rate}
+    if not math.isfinite(result["dt"]) or result["dt"]<=0:
+        raise ValueError("spring material underflows the native timestep")
+    return result
+
+
+def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
+          spring_surface=None, spring_stiffness=None, spring_damping=None):
     """Write a genuine ComputeRuntime-compatible product for a validated scene.
 
     This is an explicit potentially expensive build, never a request-time
@@ -105,11 +128,28 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
     from src.compiler.deployment_classification import WebGPUComputeCostModel, webgpu_compute_payoff
     environment = environment_for(packet)
     resolution = physical_step(radius)
-    if active > F.K_RUN_MAX:
+    spring_slots=0
+    initial_named_f32={}
+    if spring_surface is not None:
+        from meowdoku.studio_mesh_bake import IndexedMeshSurface
+        if not isinstance(spring_surface,IndexedMeshSurface) or len(spring_surface.vertices)!=active or pad!=active:
+            raise ValueError("the native spring graph must cover every compiled subject node exactly")
+        spring_slots,columns=spring_surface.fountain_spring_columns(
+            stiffness=spring_stiffness,damping=spring_damping)
+        resolution=spring_step(resolution,radius,float(spring_stiffness),float(spring_damping),spring_slots)
+        for name in F.spring_graph_arguments(spring_slots):
+            if name=="spring_intergrain":continue
+            values=np.asarray(columns[name],dtype=np.float32)
+            if values.shape!=(pad,) or not np.all(np.isfinite(values)):
+                raise ValueError("spring graph feed is not a finite native column")
+            initial_named_f32[name]=base64.b64encode(values.astype('<f4',copy=False).tobytes()).decode('ascii')
+    pair_contacts=spring_surface is None
+    if pair_contacts and active > F.K_RUN_MAX:
         raise ValueError("Studio active count exceeds the exact native neighbor-walk bound")
     uniforms = F.uniforms(n=active, gravity=(0, -9.81, 0))
     uniforms.update(environment.grid_uniforms(radius, active))
     uniforms.update(environment.uniforms())
+    if spring_surface is not None:uniforms["spring_intergrain"]=F._f32(0)
     # The single physical radius must reach the species, emitter and swelling
     # paths as well as rs. Never pass it through the toy slider's 5..20mm clamp.
     for i in range(len(F.SPECIES)):
@@ -117,14 +157,16 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
         uniforms[f"swell{i}"] = F._f32(0)
     uniforms["emit_rate"] = F._f32(0)
     uniforms["omega"] = F._f32(resolution["omega"])
-    product, program, outputs, ids = passes(environment, pad, active, dt=resolution["dt"])
+    product, program, outputs, ids = passes(environment, pad, active, dt=resolution["dt"],
+        spring_slots=spring_slots,pair_contacts=pair_contacts)
     model = WebGPUComputeCostModel()
     payoff = webgpu_compute_payoff(program.module, "fountain_step", outputs=outputs,
                                   model=model, dispatches=product.dispatches)
-    names = environment.arguments
-    uniform_names = F.UNIFORMS + environment.input_names
+    names = environment.arguments_with_springs(spring_slots)
+    uniform_names = F.UNIFORMS + (("spring_intergrain",) if spring_slots else ()) + environment.input_names
     output_ids = [int(v.id) for v in outputs]
-    fingerprint = digest(environment, pad, active, resolution["dt"])
+    graph_digest=hashlib.sha256(json.dumps(initial_named_f32,sort_keys=True).encode()).hexdigest() if spring_slots else ""
+    fingerprint = digest(environment, pad, active, resolution["dt"],spring_slots,pair_contacts,graph_digest)
     prefix = f"studio_physics_{fingerprint}"
     record = {
         "tag": "studio", "n": active, "pad": pad, "variant": "studio",
@@ -154,19 +196,22 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
     (destination / record["wgsl"]).write_text(product.source, encoding="utf-8", newline="\n")
     if wasm:
         from meowdoku import graph_wasm
-        shapes = {name: ((pad,) if name in F.STATE + F.CONSTANTS else ()) for name in names}
+        shapes = {name: ((pad,) if name in F.STATE + F.CONSTANTS or name in initial_named_f32 else ()) for name in names}
         abi = graph_wasm._compile(prefix, shapes,
-            lambda b: environment.law(pad, active, dt=resolution["dt"])(*(b[name] for name in names)),
+            lambda b: environment.law(pad, active, dt=resolution["dt"],spring_slots=spring_slots,
+                                      pair_contacts=pair_contacts)(*(b[name] for name in names)),
             F.OUTPUTS, B.WASM_CONTRACT, destination, {"argument_names": list(names), "count": pad})
         record.update(wasm=prefix + ".wasm", wasm_abi=prefix + ".abi.json", wasm_buffers=len(abi["order"]))
         record["route"] = "webgpu-compute" if payoff.pays else "wasm"
     manifest = {
         "schema": B.SCHEMA, "sizes": {"studio": record}, "initial": {}, "emit_span": 0,
-        "cost_model": model.__dict__,
+        "cost_model": model.__dict__, "initial_named_f32": initial_named_f32,
         "law": {"arguments": list(names), "state": list(F.STATE), "constants": list(F.CONSTANTS),
                 "uniforms": list(uniform_names), "outputs": list(F.OUTPUTS), "diagnostics": list(F.DIAGNOSTICS),
                 "dt": resolution["dt"], "runtime_inputs": list(F.RUNTIME_INPUTS + environment.input_names),
-                "gravity": 9.81, "k_run_max": F.K_RUN_MAX, "depth_max": F.DEPTH_MAX},
+                "gravity": 9.81, "k_run_max": F.K_RUN_MAX, "depth_max": F.DEPTH_MAX,
+                "static_feeds":list(initial_named_f32),"pair_contacts":pair_contacts,
+                "spring_slots":spring_slots},
         "points": {"x": "x", "y": "y", "z": "z", "vx": "vx", "vy": "vy", "vz": "vz",
                    "rgb": ["cr", "cg", "cb"], "live": "shown", "radius": "rad", "rest_speed": .15, "bytes": 20},
         "settle": {**F.SETTLE, "sample": F.SETTLE["sample"] * resolution["substeps"]},
@@ -176,6 +221,11 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
         "scene_digest": hashlib.sha256(json.dumps(packet, sort_keys=True, allow_nan=False).encode()).hexdigest(),
         "contact_resolution": resolution,
     }
+    if spring_slots:
+        manifest["spring_graph"]={"digest":graph_digest,"nodes":active,"edges":len(spring_surface.edges),
+            "sourceTriangleIds":list(spring_surface.source_ids),
+            "maxIdentificationOffset":spring_surface.max_identification_offset,
+            "intergrain":False}
     if hasattr(environment, "geometry_contract"):
         manifest["geometry_contract"] = environment.geometry_contract
     if "sourceCaptureDigest" in packet:

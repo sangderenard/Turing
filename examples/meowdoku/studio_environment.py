@@ -197,9 +197,9 @@ class StudioEnvironment:
                 inside = inside * valid * F.as_float(distance >= -radius)
         return inside
 
-    def law(self, pad, active=None, *, dt=F.DT, spring_slots=0):
+    def law(self, pad, active=None, *, dt=F.DT, spring_slots=0, pair_contacts=True):
         return F.make_law(pad, active, sdf=False, environment=self, dt=dt,
-                          spring_slots=spring_slots)
+                          spring_slots=spring_slots, pair_contacts=pair_contacts)
 
     def grid_uniforms(self, radius, active=1):
         """Exact spatial-hash range, independent of render fitting/species clamps.

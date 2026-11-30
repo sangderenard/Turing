@@ -80,7 +80,7 @@ try {
 
   class Product {
     constructor() { this.pool = []; this.frameBytes = 40; this.resets = 0; this.restores = 0; this.stepped = 0; this.reset({named: initial, uniforms: {force: 1}}); }
-    reset({named, uniforms}) {this.resets++; this.state = Object.fromEntries(names.map(name => [name, new Float32Array(named[name] || pad)])); this.uniforms = {...uniforms};}
+    reset({named, uniforms}) {this.resets++; this.named={...named}; this.state = Object.fromEntries(names.map(name => [name, new Float32Array(named[name] || pad)])); this.uniforms = {...uniforms};}
     setUniform(name, value) {this.uniforms[name] = value;}
     step(count) {
       this.stepped += count;
@@ -124,6 +124,20 @@ try {
     runtime.steps = end * snap; runtime.shown = shown; runtime.play.jump(shown);
     return {runtime, expected};
   }
+
+  await check("compiled spring columns reach the same native reset as the state", async () => {
+    const {runtime}=fixture({end:0});
+    const graph=Float32Array.from([1,0,3,2]);
+    const packed=btoa(String.fromCharCode(...new Uint8Array(graph.buffer)));
+    runtime.manifest.law.static_feeds=["spring_j0"];
+    runtime.manifest.initial_named_f32={spring_j0:packed};
+    runtime.manifest.sizes.small.wgsl_abi={feed_slots:{spring_j0:1}};
+    runtime.sync({...runtime.spec,epoch:2,start:encoded});
+    await runtime.queue;
+    assert.equal(runtime.error,null);
+    assert.deepEqual(Array.from(runtime.product.named.spring_j0),Array.from(graph));
+    assert.deepEqual(Array.from(runtime.product.state.x),Array.from(initial.x));
+  });
 
   await check("recording waits for one compiled snapshot before publishing the Phong frame", async () => {
     const {runtime} = fixture();

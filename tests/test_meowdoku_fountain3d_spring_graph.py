@@ -11,7 +11,7 @@ from meowdoku import fountain3d as F
 from src.common.tensors import AbstractTensor
 
 
-def _step(*, groups=(0, 0), enabled=1, intergrain=0, positions=(0.1, 0.22)):
+def _step(*, groups=(0, 0), enabled=1, intergrain=0, positions=(0.1, 0.22), pair_contacts=True):
     n = 2
     columns = F.initial_columns(n, mix=0.0)
     columns["x"] = np.asarray(positions, dtype=np.float64)
@@ -35,7 +35,7 @@ def _step(*, groups=(0, 0), enabled=1, intergrain=0, positions=(0.1, 0.22)):
                    spring_on0=np.full(n, enabled, dtype=np.float64))
     names = F.ARGUMENTS + F.spring_graph_arguments(1)
     args = [AbstractTensor.get_tensor(np.asarray(columns[name], dtype=np.float64)) for name in names]
-    result = F.make_law(n, n, sdf=False, spring_slots=1)(*args)
+    result = F.make_law(n, n, sdf=False, spring_slots=1, pair_contacts=pair_contacts)(*args)
     return {name: np.broadcast_to(np.asarray(value.numpy(), dtype=np.float64), (n,)).copy()
             for name, value in zip(F.OUTPUTS, result)}
 
@@ -63,3 +63,14 @@ def test_graph_contract_requires_positive_fixed_degree():
         F.spring_graph_arguments(0)
     with pytest.raises(ValueError):
         F.make_law(2, spring_slots=-1)
+    with pytest.raises(ValueError, match="spring graph"):
+        F.make_law(2, pair_contacts=False)
+
+
+def test_single_graph_omits_grain_pair_search_but_keeps_spring_force():
+    off = _step(enabled=0, pair_contacts=False)
+    on = _step(pair_contacts=False)
+    change = on["vx_next"] - off["vx_next"]
+    assert change[0] > 0 and change[1] < 0
+    assert change[0] + change[1] == pytest.approx(0, abs=1e-10)
+    assert np.all(on["n_drop"] == 0)

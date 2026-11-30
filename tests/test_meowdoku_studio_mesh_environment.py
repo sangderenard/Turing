@@ -11,6 +11,7 @@ sys.path[:0]=[str(ROOT),str(ROOT/"examples")]
 from meowdoku import fountain3d as F,studio_physics_build as B
 from meowdoku.studio_environment import StudioEnvironment,SCHEMA
 from meowdoku.studio_mesh_environment import StudioMeshEnvironment,CONTACT_MODEL
+from meowdoku.studio_mesh_bake import StudioMeshBake
 from src.common.tensors import AbstractTensor as T
 
 
@@ -99,6 +100,37 @@ def test_studio_law_traces_the_fountain_spring_graph_with_scene_contacts():
     for name in ("spring_group","spring_j0","spring_rest0","spring_k0","spring_damp0","spring_on0"):
         assert bindings[name].shape==(2,)
     assert bindings["spring_intergrain"].shape==()
+
+
+def test_native_product_carries_exact_surface_spring_feeds(tmp_path):
+    vertices=((0,0,0),(.01,0,0),(0,.01,0),(0,0,.01))
+    triangles=((0,2,1),(0,1,3),(0,3,2),(1,2,3))
+    faces=[[*[vertices[i] for i in tri],0] for tri in triangles]
+    mesh=StudioMeshBake.from_faces(faces,source_ids=[f"die:{i}" for i in range(4)],frame_id="test-die")
+    surface=mesh.indexed_surface(identity_scale=.01)
+    source={"schema":SCHEMA,"room":{"low":[-.5,.001,-.5],"high":[.5,1,.5]},"parts":[]}
+    manifest=B.build(source,tmp_path,radius=.001,pad=4,active=4,wasm=False,
+                     spring_surface=surface,spring_stiffness=1e-5,spring_damping=0)
+    rec=manifest["sizes"]["studio"]
+    assert manifest["law"]["pair_contacts"] is False
+    assert manifest["law"]["spring_slots"]==3
+    assert manifest["spring_graph"]["nodes"]==4
+    assert manifest["spring_graph"]["sourceTriangleIds"]==[f"die:{i}" for i in range(4)]
+    assert set(manifest["law"]["static_feeds"])==set(manifest["initial_named_f32"])
+    assert set(manifest["law"]["static_feeds"])<=set(rec["wgsl_abi"]["feed_slots"])
+    assert rec["uniforms"]["spring_intergrain"]==0
+    assert rec["wgsl_abi"]["dispatches"]<8
+    resolution=manifest["contact_resolution"]
+    assert resolution["spring_omega"]*resolution["dt"]<=F.OMEGA_MAX*F.DT
+    assert resolution["spring_damping_rate"]*resolution["dt"]<=1
+
+
+def test_graph_material_reduces_the_native_step_before_force_integration():
+    base=B.physical_step(.001)
+    step=B.spring_step(base,.001,1200,.5,3)
+    assert step["dt"]<base["dt"]
+    assert step["spring_omega"]*step["dt"]<=F.OMEGA_MAX*F.DT
+    assert step["spring_damping_rate"]*step["dt"]<=1
 
 
 def test_same_body_disjoint_open_boundaries_are_proved_not_relabelled():
