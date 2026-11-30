@@ -145,6 +145,20 @@ def test_real_room_table_capture_enters_full_native_feature_environment(capture)
     assert np.asarray(validity.data).item()==1
 
 
+def test_general_source_triangle_packet_retains_complete_rendered_scene(capture):
+    from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL
+    bake=StudioVisibleBake.from_capture(capture)
+    packet=bake.scene_triangle_packet()
+    env=StudioTriangleSoupEnvironment(packet)
+    assert packet['contact_model']==SOUP_CONTACT_MODEL
+    expected={bake.mesh.source_ids[i] for part in bake.parts
+              if part.construction!='inward-room-plane' for i in part.source_indices}
+    actual={source for part in packet['parts'] for source in part['sourceTriangleIds']}
+    assert actual==expected
+    assert len(actual)==sum(len(part['triangles']) for part in packet['parts'])
+    assert {part.body_id for part in env.parts}=={'table'}
+
+
 def test_default_felt_skirt_has_one_closed_native_table_boundary(capture):
     script="""
       import fs from 'node:fs';

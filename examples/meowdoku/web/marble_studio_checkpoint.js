@@ -106,7 +106,8 @@ export function validateStudioRigidBinding({handoff,manifest,rigidScene,rayOrigi
   if(canonical(topology)!==canonical(manifest.source_topology))throw new Error("Checkpoint native topology differs from the product");
   if(rigidScene.contact_model!==undefined||manifest.geometry_contract!==undefined) {
     const contract=manifest.geometry_contract;
-    if(rigidScene.contact_model!=="native-local-features-v1"||contract?.contact_model!==rigidScene.contact_model||
+    if(!["native-local-features-v1","nearest-source-triangle-v1"].includes(rigidScene.contact_model)||
+        contract?.contact_model!==rigidScene.contact_model||
         contract.snapshot_vertices!=="immutable-native-f32"||!Array.isArray(contract.boundaries)||contract.boundaries.length!==rigidScene.parts.length)
       throw new Error("Checkpoint mesh contact model differs from the built native product");
     rigidScene.parts.forEach((part,i)=>{

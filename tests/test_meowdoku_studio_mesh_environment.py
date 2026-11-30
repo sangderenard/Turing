@@ -15,6 +15,29 @@ from meowdoku.studio_mesh_bake import StudioMeshBake
 from src.common.tensors import AbstractTensor as T
 
 
+def test_general_source_surface_uses_one_nearest_contact_across_overlapping_parts():
+    from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL
+
+    packet={'schema':SCHEMA,'contact_model':SOUP_CONTACT_MODEL,
+        'room':{'low':[-1,-1,-1],'high':[1,1,1]},'parts':[
+        {'id':'floor','bodyId':'shared','vertices':[[0,0,0],[1,0,0],[0,0,1]],
+         'triangles':[[0,1,2],[0,0,0]],'materialIds':[1,1],
+         'sourceTriangleIds':['floor:0','floor:degenerate']},
+        {'id':'crossing','bodyId':'shared','vertices':[[.5,-1,0],[.5,1,0],[.5,0,1]],
+         'triangles':[[0,1,2]],'materialIds':[2],'sourceTriangleIds':['crossing:0']}]}
+    env=StudioTriangleSoupEnvironment(packet)
+    tensor=lambda value:T.get_tensor(np.asarray([value],dtype=np.float32))
+    uniforms={name:tensor(value) for name,value in env.uniforms().items()}
+    contacts=[]
+    env.contacts(tuple(map(tensor,[.2,.1,.2])),tensor(.2),tensor(1),uniforms,
+                 lambda depth,live,normal:contacts.append((float(depth.data[0]),float(live.data[0]),
+                                                            tuple(float(v.data[0]) for v in normal))))
+    assert len(contacts)==7  # Six real room planes, then one source surface.
+    assert contacts[-1][0]==pytest.approx(.1,abs=2e-7)
+    assert contacts[-1][1]==1
+    assert contacts[-1][2]==pytest.approx((0,1,0),abs=2e-7)
+
+
 def packet(corner=False):
     vertices=[[0,.2,-.2],[0,.2,.2],[.2,.2,.2],[.2,.2,-.2]]
     triangles=[[0,1,2],[0,2,3]]

@@ -43,7 +43,10 @@ def environment_for(packet):
     """Explicit source-only product choice; never selects the legacy toy."""
     if packet.get("contact_model") is None:
         return StudioEnvironment(packet)
-    from meowdoku.studio_mesh_environment import StudioMeshEnvironment, CONTACT_MODEL
+    from meowdoku.studio_mesh_environment import StudioMeshEnvironment,StudioTriangleSoupEnvironment,CONTACT_MODEL,SOUP_CONTACT_MODEL
+
+    if packet["contact_model"] == SOUP_CONTACT_MODEL:
+        return StudioTriangleSoupEnvironment(packet)
     if packet["contact_model"] != CONTACT_MODEL:
         raise ValueError("unsupported Studio contact model")
     return StudioMeshEnvironment(packet)

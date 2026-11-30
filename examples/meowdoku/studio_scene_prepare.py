@@ -244,6 +244,47 @@ class StudioVisibleBake:
             raise ValueError("the native spherical law requires an authored marble")
         return self.scene_feature_packet()
 
+    def scene_triangle_packet(self):
+        """Retain every displayed source triangle for two-sided nearest contact.
+
+        This mode does not demand a conforming union from overlapping fixtures
+        or an imported mesh. Its unsigned nearest-surface force is exact for a
+        particle outside a union, while inside-solid recovery is not asserted.
+        """
+        import numpy as np
+        from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL
+
+        room_parts=[p for p in self.parts if p.construction=="inward-room-plane"]
+        self._verify_room(room_parts)
+        records=[]
+        for part in self.parts:
+            if part.construction=="inward-room-plane":continue
+            vertices=[];lookup={};triangles=[];rounding=0.0
+            for index in part.source_indices:
+                tri=[]
+                for point in self.mesh.triangles[index]:
+                    rounded=tuple(float(np.float32(v)) for v in point)
+                    rounding=max(rounding,*(abs(v-w) for v,w in zip(point,rounded)))
+                    if rounded not in lookup:lookup[rounded]=len(vertices);vertices.append(rounded)
+                    tri.append(lookup[rounded])
+                triangles.append(tri)
+            records.append({"id":part.id,"bodyId":part.body_id,"closed":False,"convex":False,
+                "vertices":[list(v) for v in vertices],"triangles":triangles,
+                "materialIds":[self.mesh.material_ids[i] for i in part.source_indices],
+                "sourceTriangleIds":[self.mesh.source_ids[i] for i in part.source_indices],
+                "sourceProvenance":{"sourcePartId":part.id,"authoredBodyId":part.body_id,
+                    "authoredClosed":part.closed,"authoredConstruction":part.construction,
+                    "meshDigest":self.mesh.digest,"sourceTriangleIndices":list(part.source_indices),
+                    "contactRule":"nearest-two-sided-source-triangle",
+                    "maxCoordinateRounding":rounding}})
+        packet={"schema":SCHEMA,"contact_model":SOUP_CONTACT_MODEL,
+            "frame":{"unitM":self.unit_m,"originM":list(self.origin_m)},
+            "room":{"low":list(self.room[0]),"high":list(self.room[1])},"parts":records,
+            "sourceCaptureDigest":self.capture_digest,"sourceMeshDigest":self.mesh.digest,
+            "sourceRevision":self.revision}
+        StudioTriangleSoupEnvironment(packet)
+        return packet
+
     def scene_feature_packet(self):
         """Admit complete current-source bodies through native local features.
 
@@ -369,7 +410,7 @@ def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
     from meowdoku.studio_physics_build import build
     snapshot=StudioVisibleBake.from_capture(capture)
     if snapshot.subject_kind=="marble":
-        packet=snapshot.feature_packet()
+        packet=snapshot.scene_triangle_packet()
         radius,pad,active=snapshot.radius_m,2,1
         spring_args={}
     else:
@@ -377,7 +418,7 @@ def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
             raise ValueError("non-spherical Studio motion requires an explicit spring material contract")
         radius=spring_material["node_radius_m"]
         graph,state=snapshot.spring_graph_state(radius)
-        packet=snapshot.scene_feature_packet()
+        packet=snapshot.scene_triangle_packet()
         pad=active=len(graph.vertices)
         spring_args={"spring_surface":graph,"initial_state":state,
                      "spring_stiffness":spring_material["stiffness"],
