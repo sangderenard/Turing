@@ -13,8 +13,9 @@ const wait=async expression=>{
 try{
   await b.goto(page+'?demo=still');
   await wait("document.querySelector('#share')?.disabled===false");
-  await b.eval("pause.click();const spec=model.adaptive['mono:Original'];spec.fast.encoder=spec.fast.decoder=spec.fast.bias=spec.encoder=spec.decoder=spec.bias='';profilePicker.value=String(model.profiles.findIndex(p=>p.glyphSet==='Original'&&p.colorMode==='rgb'));el('color-mode').value='mono';el('train').checked=true;el('cold-start').checked=true;activateProfile();resize()");
+  await b.eval("pause.click();const spec=model.adaptive['mono:Original'];spec.fast.encoder=spec.fast.decoder=spec.fast.bias=spec.encoder=spec.decoder=spec.bias='';profilePicker.value=String(model.profiles.findIndex(p=>p.glyphSet==='Original'&&p.colorMode==='rgb'));el('color-mode').value='mono';el('cold-start').click()");
   await wait('pipeline!==null');
+  assert.equal(await b.eval("el('train').checked"),true);
   const blank=await b.eval("(()=>{const spec=model.adaptive['mono:Original'].cold,decoder=decodeWeights(spec.decoder),pixels=out.getImageData(0,0,dst.width,dst.height).data;return {zero:decoder.every(x=>x===0),black:pixels.every(x=>x===0),updates:pipeline.stats.coldUpdates,share:new URLSearchParams(new URL(settingsLink()).hash.slice(1)).get('cold')}})()");
   assert.deepEqual(blank,{zero:true,black:true,updates:0,share:'1'});
   await b.eval("el('pace').value='0';pace();pause.click()");

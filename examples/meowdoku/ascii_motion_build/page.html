@@ -392,7 +392,6 @@ async function changeSource(keepPlayback=false){
 }
 function activateProfile(){
   adaptive=el('train').checked;
-  el('cold-start').disabled=!adaptive;
   const glyphSet=model.profiles[Number(profilePicker.value)].glyphSet,colorMode=el('color-mode').value;
   selectedProfile=model.profiles.find(p=>p.glyphSet===glyphSet&&p.colorMode===colorMode);
   profile=adaptive&&glyphSet==='Extended refiner'
