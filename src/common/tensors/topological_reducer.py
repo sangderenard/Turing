@@ -9068,6 +9068,19 @@ def _normalize_lexical_values(
     if navigation_table is None:
         navigation_table = build_class_navigation_table(graph)
         graph.G.graph["_class_navigation_table"] = navigation_table
+    # The ClassDef's lexical binding and its semantic identity are both in
+    # Map IR. A retained imported class can have a local binding spelling
+    # while its constructor and method receiver share the authored identity.
+    source_class_objects = {}
+    source_class_identities = {}
+    for object_map in (graph.G.graph.get("map_ir") or {}).get("objects", ()):
+        source_class_objects.setdefault(object_map["class_name"], []).append(
+            object_map
+        )
+        if object_map["class_node_id"] is not None:
+            source_class_identities[tuple(object_map["class_node_id"][:2])] = (
+                object_map["class_identity"]
+            )
     parameter_class_names: dict[str, str] = {}
     parameter_contract_declared: set[str] = set()
     parameter_numeric_descriptors: dict[str, NumericFeatureDescriptor] = {}
@@ -10379,6 +10392,7 @@ def _normalize_lexical_values(
                 str(annotation_fact)
             )
         receiver_class_proof: tuple = ()
+        receiver_class_identity = None
         if (class_identity is None and method_owner is not None
                 and name == receiver_formal):
             # Program: the AbstractTensor YoungMan; ``__init__`` writes
@@ -10411,6 +10425,9 @@ def _normalize_lexical_values(
             if method_cell is not None and owner_class_cell is not None and not subclassed:
                 class_identity = str(method_owner)
                 receiver_class_proof = (method_cell, owner_class_cell)
+                receiver_class_identity = source_class_identities.get(
+                    owner_class_cell.row
+                )
         if class_identity is not None:
             # A typed parameter already IS an instance of its declared class.
             # ``class_ref`` has the narrower, executable meaning "this node
@@ -10529,7 +10546,7 @@ def _normalize_lexical_values(
         # Same program/rule as ``canonical_known_class_identities``: a
         # spelling admitted from ``known_class_identities`` posts as its
         # canonical identity (every admitted spelling has one by construction).
-        posted_class_identity = (
+        posted_class_identity = receiver_class_identity or (
             canonical_known_class_identities[class_identity]
             if class_identity in canonical_known_class_identities
             and numeric_descriptor is None
@@ -14009,15 +14026,49 @@ def _normalize_lexical_values(
                 if "precision" not in _NUMERIC_TYPE_FEATURES.get(
                     str(expression.func.id), frozenset(),
                 ):
+                    from ...compiler.concordance_declarations import CLASS_DECLARATION
+
+                    class_objects = source_class_objects.get(expression.func.id, ())
+                    if len(class_objects) > 1:
+                        # A pursued tree can retain identically spelled
+                        # classes from different modules. Prefer the exact
+                        # static binding, or a declaration in this module's
+                        # own top-level lexical namespace.
+                        static_class = static_bindings.get(expression.func.id)
+                        binding_row = (
+                            (static_class.__module__, static_class.__qualname__)
+                            if isinstance(static_class, type)
+                            else (value_class_scope[0], expression.func.id)
+                        )
+                        class_objects = tuple(
+                            record for record in class_objects
+                            if record["class_node_id"] is not None
+                            and tuple(record["class_node_id"][:2]) == binding_row
+                        )
+                    if len(class_objects) != 1:
+                        raise ValueError(
+                            f"source class construction {expression.func.id!r} "
+                            "requires one ingested class declaration"
+                        )
+                    object_map = class_objects[0]
+                    class_row = object_map["class_node_id"]
+                    class_cell = (
+                        current_identity_book().latest_ref(
+                            CLASS_DECLARATION, tuple(class_row[:2]),
+                        )
+                        if class_row is not None else None
+                    )
+                    if class_cell is None or construction_cell is None:
+                        raise ValueError(
+                            f"source class construction {expression.func.id!r} "
+                            "lacks its exact value or class declaration"
+                        )
                     _concord_source_value_class(
                         value_class_scope,
                         int(node_id),
-                        str(expression.func.id),
+                        object_map["class_identity"],
                         source="source class construction",
-                        provenance=(
-                            _Derived((construction_cell,))
-                            if construction_cell is not None else None
-                        ),
+                        provenance=_Derived((construction_cell, class_cell)),
                     )
             if (
                 isinstance(expression.func, ast.Attribute)
@@ -30729,6 +30780,10 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
         independent typing channel.
         """
 
+        from ...compiler.source_constructor_field_demand import (
+            constructor_initializer, source_constructor_declaration,
+        )
+
         entries = {
             int(entry.reference.address): entry
             for entry in function_table
@@ -30897,9 +30952,6 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 constructed = False
                 constructor_cells: tuple = ()
                 if callee_ref is None and call_attributes.get("class_ref") is not None:
-                    from ...compiler.source_constructor_field_demand import (
-                        constructor_initializer,
-                    )
                     initializer = constructor_initializer(
                         caller_entry.graph, caller_scope, int(call_id),
                         entries_by_scope, book=current_identity_book(),
@@ -31667,10 +31719,17 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                     )
                     if receiver_declarations:
                         annotation_cell = receiver_declarations[0]
+                    constructed_declaration = source_constructor_declaration(
+                        binding_book, actual_class_cell,
+                    )
                     class_declarations = tuple(
                         source for source in memory_sources
                         if source.page == CLASS_DECLARATION
-                        and source.row == (caller_scope[0], concorded[0])
+                        and (
+                            source == constructed_declaration
+                            if constructed_declaration is not None
+                            else source.row == (caller_scope[0], concorded[0])
+                        )
                         and (source in annotation_sources or any(
                             declared.row[:2] == source.row
                             for declared in receiver_declarations

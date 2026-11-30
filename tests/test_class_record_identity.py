@@ -176,3 +176,70 @@ def test_pursued_class_keeps_lexical_qualification(module, qualname):
                                (module, pursued["class_identity"])) is None
     finally:
         end_identity_book(token)
+
+@pytest.mark.parametrize("shadow", (False, True))
+def test_projected_constructor_class_matches_authored_method_receiver(shadow):
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+    from src.compiler.concordance_declarations import (
+        SOURCE_CALL_ACTUAL_FORMAL, SOURCE_FUNCTION_REACHABILITY, SOURCE_VALUE_CLASS,
+    )
+    from src.compiler.source_constructor_field_demand import source_constructor_declaration
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+
+    tree = ast.parse("""
+class Counter:
+    def __init__(self, start: int):
+        self.start: int = start
+
+    def read(self) -> int:
+        return self.start
+
+def root(start: int) -> int:
+    counter = Counter(start)
+    return counter.read()
+""")
+    class_def, root = tree.body
+    root._source_pursuit_active = True
+    module = "test_projected_counter"
+    class_def._python_source_identity = (module, "Counter")
+    if shadow:
+        root._python_source_identity = (module, "root")
+        other = ast.parse("class Counter: pass").body[0]
+        other._python_source_identity = ("other_projected_counter", "Counter")
+        tree.body.append(other)
+    for method in class_def.body:
+        method._python_source_identity = (module, f"Counter.{method.name}")
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        graph.build_from_ast(tree)
+        reduce_abstract_tensor_topology(graph)
+        declaration = book.latest_ref(CLASS_DECLARATION, (module, "Counter"))
+        page = book.page(SOURCE_VALUE_CLASS)
+        constructions = tuple(
+            book.latest_ref(SOURCE_VALUE_CLASS, row)
+            for row in page.rows()
+            if row[0][1] == "root"
+            and page.latest(row)[2] == "source class construction"
+        )
+        assert constructions
+        for construction in constructions:
+            assert page.latest(construction.row)[:2] == (f"{module}.Counter", 1)
+        reachability = book.page(SOURCE_FUNCTION_REACHABILITY)
+        init_reach, = (
+            row for row in reachability.rows()
+            if row[0][1] == "root" and row[2] == (module, "Counter.__init__")
+        )
+        construction = book.latest_ref(SOURCE_VALUE_CLASS, init_reach[:2])
+        assert declaration is not None
+        assert source_constructor_declaration(book, construction) == declaration
+        actual_formal, = (
+            row for row in book.page(SOURCE_CALL_ACTUAL_FORMAL).rows()
+            if row[0] == construction.row[0] and row[2] == (module, "Counter.read")
+        )
+        receiver = book.latest_ref(SOURCE_VALUE_CLASS, (actual_formal[2], actual_formal[3]))
+        assert page.latest(receiver.row)[:2] == (f"{module}.Counter", 1)
+        assert construction in {cause for cause, _ in book.edges_into(receiver)}
+    finally:
+        end_identity_book(token)

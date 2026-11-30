@@ -2542,6 +2542,7 @@ class CorrelationTable:
             SOURCE_GUARDED_MAPPING_PAYLOAD, SOURCE_MAPPING_GET_READ,
             SOURCE_SPAN, SOURCE_VALUE_CLASS,
         )
+        from .source_constructor_field_demand import source_constructor_declaration
         book = (getattr(module, 'metadata', {}) or {}).get('identity_book')
         if book is None:
             return []
@@ -2628,8 +2629,7 @@ class CorrelationTable:
                         and len(declarations) == 1
                         and class_fact[1:] == (1, 'source class construction')
                         and class_cell.row == (read_fact[1].row[0], stored.row[-1])
-                        and declarations[0].row == (read_fact[1].row[0][0],
-                                                     class_fact[0])
+                        and declarations[0] == source_constructor_declaration(book, class_cell)
                         and method.row[:2] == declarations[0].row
                         and method_span.row[:2] == declarations[0].row
                         and book.page(SOURCE_SPAN).cell(
@@ -3501,7 +3501,9 @@ class CorrelationTable:
         # binding, and is checked against its recomputed proof
         # (source_constructor_field_demand.candidate_constructor_receiver_aliases).
         from .concordance_declarations import CANONICAL_VALUE as _CANONICAL_VALUE
-        from .source_constructor_field_demand import candidate_constructor_receiver_aliases
+        from .source_constructor_field_demand import (
+            candidate_constructor_receiver_aliases, source_constructor_declaration,
+        )
         table = getattr(module, "function_table", None)
         constructed = {} if table is None else {
             row: (fact, set(causes))
@@ -3530,7 +3532,7 @@ class CorrelationTable:
                     and actual_class.row == (row[0], int(row[1]))
                     and isinstance(class_fact, tuple) and len(class_fact) == 3
                     and class_fact[2] == "source class construction"
-                    and declaration.page == CLASS_DECLARATION and class_fact[0] == declaration.row[1]
+                    and declaration == source_constructor_declaration(book, actual_class)
                     and self_fact is not None and formal_binding.row[1] == "self" and self_fact.authored
                     and int(self_fact.value_id) == int(row[3])
                     and memory.row == (row[2], "self")
@@ -3581,6 +3583,7 @@ class CorrelationTable:
                 and tuple(source.row[:2]) == tuple(declaration.row)
                 for source in memory_sources
             )
+            actual_declaration = source_constructor_declaration(book, actual_class)
             valid = (
                 binding in sources
                 and all(cell in sources for cell in (
@@ -3597,10 +3600,13 @@ class CorrelationTable:
                 and declaration in memory_sources
                 and (declaration in annotation_sources or receiver_proof)
                 and declaration.page == CLASS_DECLARATION
-                and declaration.row[0] == row[0][0]
                 and actual_class.row == (row[0], actual.row[-1])
                 and isinstance(class_fact, tuple) and len(class_fact) >= 2
-                and class_fact[0] == declaration.row[1]
+                and (
+                    declaration == actual_declaration
+                    if actual_declaration is not None
+                    else declaration.row == (row[0][0], class_fact[0])
+                )
                 and isinstance(contract, ParameterContract)
                 and contract.name == binding_fact[2]
                 and contract.transfer is ParameterTransfer.ALIAS
