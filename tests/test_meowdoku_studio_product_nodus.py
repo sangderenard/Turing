@@ -4,6 +4,7 @@ socketpair/temp stores only. No browser, live service, C++ negotiator or rendere
 is started; the test injects the existing protocol's native-side frames.
 """
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 import importlib.util
 import os
@@ -178,6 +179,53 @@ def test_uncertain_commit_is_held_without_side_effect_replay(stores, failure):
         assert len(calls) == 1
         assert producer.uncertain and producer.error is not None
         assert stores[2]._path(handle).exists()
+    finally:
+        engine.close()
+        b.close()
+
+
+@pytest.mark.parametrize("allow_commit", [True, False])
+def test_delayed_federated_payload_uses_the_current_route_once(stores, tmp_path, allow_commit):
+    native, contract, loan, dispatcher = prepare(stores)
+    _, storage = adapter.nodus_modules()
+    replica = storage.PayloadStore(tmp_path / "remote-requests", max_bytes=4096)
+    identity = adapter._request_identity(dispatcher.prefix, contract)
+    raw = stores[1].export(contract[3], identity)
+    dispatcher.requests = replica
+    with pytest.raises(ValueError, match="handle differs"):
+        dispatcher.receive_request(loan, contract[3] + 1, raw, digest=sha256(raw).hexdigest())
+    dispatcher.receive_request(loan, contract[3], raw, digest=sha256(raw).hexdigest())
+    handle = dispatcher.dispatch(loan)
+    raw = stores[2].export(handle, adapter._result_identity(dispatcher.prefix, loan.values()))
+    digest = sha256(raw).hexdigest()
+    owner_results = storage.PayloadStore(tmp_path / "home-results", max_bytes=4096)
+    commits = []
+    def commit(product):
+        if not allow_commit:
+            return -1
+        commits.append(product)
+        return 1
+    producer = adapter.StudioProductProducer(contract, prefix=dispatcher.prefix, results=owner_results,
+                                             commit=commit, await_delivery=True)
+    a, b = socket.socketpair()
+    b.setblocking(False)
+    engine = native.EnginePeer(a, producer)
+    try:
+        route = native.encode_route((*loan.values(), handle))
+        assert not producer.receive_result(engine, handle, raw, digest=digest)
+        b.sendall(route)
+        assert receive(b, [engine], native)[0][1][-1] == native.DECISION_HOLD
+        assert not producer.receive_result(engine, handle + 1, raw, digest=digest)
+        with pytest.raises(ValueError, match="digest differs"):
+            producer.receive_result(engine, handle, raw, digest="0" * 64)
+        assert not commits and not list(owner_results.directory.glob("*.json"))
+        assert producer.receive_result(engine, handle, raw, digest=digest)
+        expected = native.DECISION_COMMIT if allow_commit else native.DECISION_REJECT
+        assert receive(b, [engine], native)[0][1][-1] == expected
+        assert not producer.receive_result(engine, handle, raw, digest=digest)
+        b.sendall(route)
+        assert receive(b, [engine], native)[0][1][-1] == expected
+        assert len(commits) == int(allow_commit)
     finally:
         engine.close()
         b.close()
