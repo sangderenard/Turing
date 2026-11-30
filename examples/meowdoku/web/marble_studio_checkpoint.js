@@ -115,6 +115,9 @@ export function validateStudioRigidBinding({handoff,manifest,rigidScene,rayOrigi
         contract?.contact_model!==rigidScene.contact_model||
         contract.snapshot_vertices!=="immutable-native-f32"||!Array.isArray(contract.boundaries)||contract.boundaries.length!==rigidScene.parts.length)
       throw new Error("Checkpoint mesh contact model differs from the built native product");
+    if(rigidScene.contact_model==="nearest-source-triangle-v1"&&
+        contract.room_contacts!==(rigidScene.room!==null))
+      throw new Error("Checkpoint room contact mode differs from the built native product");
     rigidScene.parts.forEach((part,i)=>{
       const boundary=contract.boundaries[i];
       if(boundary.id!==part.id||boundary.bodyId!==(part.bodyId??part.id)||
