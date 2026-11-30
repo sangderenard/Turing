@@ -31,15 +31,17 @@ def _validate_child_storage(module, name, sid):
         return None
     lifetime_cell, fact = lifetime
     descriptor = table.sequences[sid]
-    pool = descriptor.child_table_pool
-    if (fact.kind is not SequenceLifetimeKind.LOCAL_NEW or pool is None
+    pools = descriptor.child_pools
+    if (fact.kind is not SequenceLifetimeKind.LOCAL_NEW or not pools
             or descriptor.capacity_policy is not SSASequenceCapacityPolicy.DYNAMIC
-            or fact.owner_cell is None or not pool.writable
-            or descriptor.key_columns or descriptor.live_flags_value_id is not None
-            or pool.key_columns or pool.live_flags_value_id is not None
-            or any(x is not None for x in (pool.shape_value_id,pool.rank_value_id,pool.shape_stride_value_id))
-            or not 0 <= pool.handle_column < len(descriptor.column_value_ids)
-            or len(pool.column_dtypes) != len(pool.column_value_ids)):
+            or fact.owner_cell is None
+            or descriptor.key_columns or descriptor.live_flags_value_id is not None):
+        return None
+    if any(not pool.writable or pool.key_columns or pool.live_flags_value_id is not None
+           or not 0 <= pool.handle_column < len(descriptor.column_value_ids)
+           or len(pool.column_dtypes) != len(pool.column_value_ids)
+           or (pool.shape_value_id is not None and not descriptor.positional_child_pools)
+           for pool in pools):
         return None
     descriptor_cell = book.latest_ref(SEQUENCE_DESCRIPTOR, (table.owner,sid))
     causes = {p for p,_ in book.edges_into(descriptor_cell)}
@@ -49,13 +51,22 @@ def _validate_child_storage(module, name, sid):
             or tuple(_fact(book,owner_role)) != ((sid,('heap_owner_value_id',)),)
             or descriptor_cell not in {p for p,_ in book.edges_into(owner_role)}):
         return None
-    members = [(value_id, ('child_pool','column',index), dtype, True)
-               for index,(value_id,dtype) in enumerate(zip(pool.column_value_ids,pool.column_dtypes))]
-    members.extend(((pool.length_value_id,('child_pool','length_value_id'),'int64',True),
-                    (pool.capacity_value_id,('child_pool','capacity_value_id'),'int64',False),
-                    (pool.row_stride_value_id,('child_pool','row_stride_value_id'),'int64',False)))
-    if pool.status_value_id is not None:
-        members.append((pool.status_value_id,('child_pool','status_value_id'),'int',True))
+    members = []
+    for pool in pools:
+        prefix = (('positional_child_pool', pool.handle_column) if descriptor.positional_child_pools
+                  else ('child_pool',))
+        members.extend((value_id, (*prefix, 'column', index), dtype, True)
+                       for index, (value_id, dtype) in enumerate(
+                           zip(pool.column_value_ids, pool.column_dtypes, strict=True)))
+        for attribute, dtype, arena in (
+            ('length_value_id', 'int64', True), ('capacity_value_id', 'int64', False),
+            ('row_stride_value_id', 'int64', False), ('status_value_id', 'int', True),
+            ('shape_value_id', 'int32', True), ('rank_value_id', 'int32', True),
+            ('shape_stride_value_id', 'int64', False),
+        ):
+            value_id = getattr(pool, attribute)
+            if value_id is not None:
+                members.append((value_id, (*prefix, attribute), dtype, arena))
     ids = [value_id for value_id,_,_,_ in members]
     outer = {*descriptor.column_value_ids,descriptor.length_address_id,descriptor.capacity_value_id,
              descriptor.status_address_id,descriptor.heap_owner_value_id}

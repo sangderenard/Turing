@@ -8,20 +8,22 @@ from .concordance_declarations import (
     PROCESS_GRAPH_OPERANDS, RETURN_SITE_SLOT, ROOT, SHELL, Arm, ControlBlockKind,
     SOURCE_CLOSURE_ENVIRONMENT, SOURCE_CLOSURE_FREE_NAMES, SOURCE_CLOSURE_CAPTURE,
     NAME_BINDING, INGESTION_VALUE, SOURCE_ACTIVITY_SCOPE, SOURCE_ACTIVITY_NODE,
-    SOURCE_ACTIVITY_EDGE,
+    SOURCE_ACTIVITY_EDGE, VALUE_TYPE_ABI,
 )
-from .source_sequence_lifetime import _same_origin, _ast_kind
+from .source_sequence_lifetime import _same_origin, _ast_kind, _builtin_call
 
 
-def owned_child_read_phase_sources(book, scope, sequence_id, consumer_loop_cell, target_id):
+def owned_child_read_phase_sources(book, scope, sequence_id, consumer_loop_cell, target_id,
+                                  *, positional_target_ids=()):
     """Return exact closed read-phase evidence, or refuse unsupported control."""
     try:
-        return _read_phase(book, scope, int(sequence_id), consumer_loop_cell, int(target_id))
+        return _read_phase(book, scope, int(sequence_id), consumer_loop_cell, int(target_id),
+                           tuple(map(int, positional_target_ids)))
     except (ValueError, KeyError, AttributeError, TypeError):
         return None
 
 
-def _read_phase(book, scope, sid, loop_source, target_id):
+def _read_phase(book, scope, sid, loop_source, target_id, positional_target_ids):
     proof = set()
 
     def fact(cell):
@@ -100,13 +102,44 @@ def _read_phase(book, scope, sid, loop_source, target_id):
     # The source target relation must be independently posted, not inferred
     # from a caller-supplied integer or a matching variable spelling.
     bindings = getattr(program, 'iterable_bindings', ())
-    if (resident, target, loop_fact.extra[0]) not in bindings:
+    zip_cell = None
+    targets = (target,)
+    if positional_target_ids:
+        if len(positional_target_ids) != 2 or len(set(positional_target_ids)) != 2:
+            return None
+        targets = tuple(book.latest_ref(CANONICAL_VALUE, (scope, value_id))
+                        for value_id in positional_target_ids)
+        if target not in targets:
+            return None
+        for item in targets:
+            fact(item)
+        actual = tuple((value, ordinal)
+                       for source, value, induction, ordinal in program.projected_iterable_bindings
+                       if source == resident and induction == loop_fact.extra[0])
+        if actual != tuple((value, ordinal) for ordinal, value in enumerate(targets)):
+            return None
+        loop_operands = fact(book.latest_ref(PROCESS_GRAPH_OPERANDS, loop_source.row))
+        iterable = tuple(value for value, role in loop_operands if role == "iterable")
+        if len(iterable) != 1:
+            return None
+        zip_cell, = iterable
+        zipped = _builtin_call(book, zip_cell, "builtins.zip")
+        if zipped is None:
+            return None
+        origin, zip_operands = zipped
+        fact(origin)
+        if sum(operand == resident and role.startswith("arg:")
+               for operand, role in fact(zip_operands)) != 1:
+            return None
+    elif (resident, target, loop_fact.extra[0]) not in bindings:
         return None
-    if not {resident,target} <= {p for p,_ in book.edges_into(programs[0])}:
+    if not {resident, *targets} <= {p for p,_ in book.edges_into(programs[0])}:
         return None
     consumer_placement = fact(book.latest_ref(CONTROL_BLOCK_PLACEMENT, (scope, consumer)))
-    if (consumer_placement.parent != ROOT or consumer_placement.arm != Arm.ROOT_SEQUENCE
-            or consumer not in program.root_blocks):
+    if not positional_target_ids and (
+        consumer_placement.parent != ROOT or consumer_placement.arm != Arm.ROOT_SEQUENCE
+        or consumer not in program.root_blocks
+    ):
         return None
 
     def root_position(cell):
@@ -147,7 +180,8 @@ def _read_phase(book, scope, sid, loop_source, target_id):
             fact(cell)
         return members
 
-    pools, views = family(resident), family(target)
+    consumer_root = root_position(consumer)
+    pools, views = family(resident), set().union(*(family(item) for item in targets))
     if pools.intersection(views):
         return None
     from types import SimpleNamespace
@@ -195,7 +229,7 @@ def _read_phase(book, scope, sid, loop_source, target_id):
                 return None
             if not {destination, effect, *arguments} <= {p for p, _ in book.edges_into(cell)}:
                 return None
-            if root_position(cell) >= consumer_placement.ordinal:
+            if root_position(cell) >= consumer_root:
                 return None
             mutation_effects.add(effect)
         if (current.kind == ControlBlockKind.SEQUENCE_QUERY and current.extra == ('length',)
@@ -217,6 +251,24 @@ def _read_phase(book, scope, sid, loop_source, target_id):
                     'value:JoinedStr','value:FormattedValue','value:NamedExpr',
                     'value:ListComp','value:SetComp','value:DictComp','value:GeneratorExp'}:
                 if row not in operand_rows or book.latest_ref(PROCESS_GRAPH_OPERANDS,row) is None:
+                    if positional_target_ids and _ast_kind(book, source) == "value:Tuple":
+                        authored = fact(source)
+                        tree = authored[authored.index("field:node.ast") + 1:
+                                        authored.index("field:node.label")]
+                        loop_ast = fact(loop_source)
+                        target_start = loop_ast.index("value:target") + 2
+                        target_stop = loop_ast.index("value:iter", target_start)
+                        target_tree = loop_ast[target_start:target_stop]
+                        # The nested zip target is a destructuring declaration:
+                        # only Tuple/Name stores, with no operand evaluation.
+                        if (authored[1] == loop_ast[1] and "value:Store" in tree
+                            and sum(target_tree[index:index + len(tree)] == tree
+                                    for index in range(len(target_tree))) == 1
+                            and not set(tree).intersection({
+                            "value:Load", "value:Call", "value:Subscript",
+                            "value:Attribute", "value:Starred",
+                        })):
+                            continue
                     return None
     for row in operand_rows:
         if row[0] != scope:
@@ -235,10 +287,28 @@ def _read_phase(book, scope, sid, loop_source, target_id):
                     continue
                 if node == loop_source and role == 'iterable':
                     continue
+                if zip_cell is not None and node == zip_cell and role.startswith("arg:"):
+                    continue
                 if node in length_effects:
                     continue
                 return None
             if node in length_effects or _ast_kind(book, node) == 'value:Compare':
                 continue
+            if positional_target_ids and role == "base" and _ast_kind(book, node) == "value:Subscript":
+                authored = fact(node)
+                operation = authored[authored.index("field:node.op") + 1]
+                indexes = tuple(value for value, kind in operands if kind == "index")
+                if operation != "value:Indexed" or len(indexes) != 1:
+                    return None
+                index = fact(book.latest_ref(VALUE_TYPE_ABI, indexes[0].row))
+                physical = tuple(index.physical_alternatives)
+                output = fact(book.latest_ref(VALUE_TYPE_ABI, node.row))
+                output_layouts = tuple(output.physical_alternatives)
+                if (len(physical) == 1 and physical[0].identity == "builtins.int"
+                        and physical[0].rank == 0 and physical[0].storage == "scalar"
+                        and len(output_layouts) == 1
+                        and output_layouts[0].identity in {"builtins.int", "builtins.float", "builtins.bool"}
+                        and output_layouts[0].rank == 0 and output_layouts[0].storage == "scalar"):
+                    continue
             return None
     return tuple(sorted(proof, key=lambda cell: repr(cell.key)))
