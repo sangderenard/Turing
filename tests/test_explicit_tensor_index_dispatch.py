@@ -90,7 +90,10 @@ def test_prefix_forks_bind_powers_like_to_current_root_factory(monkeypatch):
     from src.common.tensors.compression.octet_lz import _int, _MODULI, _prefix_hashes, _tensor
     from src.common.tensors.topological_reducer import _source_numeric_scope
     from src.compiler import native_tensor_family as family
-    from src.compiler.concordance_declarations import PROCESS_GRAPH_OPERANDS, SOURCE_VALUE_CLASS
+    from src.compiler.concordance_declarations import (
+        CANONICAL_VALUE, PLANNER_SPECIALIZATION_PAGE, PROCESS_GRAPH_OPERANDS, SOURCE_VALUE_CLASS,
+    )
+    from src.compiler.hierarchical_plan import PlanCall
     from src.compiler.identity_concordance import Ref
 
     source = """
@@ -126,7 +129,9 @@ def root(octets_data: bytes, positions_data: bytes, safe_data: bytes, source_dat
         verify_factories(book, caller, calls, children, **kwargs)
         if caller.G.graph.get("function_name") != "root":
             return
-        shell = sys._getframe(1).f_locals["shell"]
+        frame = sys._getframe(1)
+        assert "shell" in frame.f_locals, "factory observer requires the active shell"
+        shell = frame.f_locals["shell"]
         selected = tuple(
             (plan, child)
             for plan in calls
@@ -165,6 +170,37 @@ def root(octets_data: bytes, positions_data: bytes, safe_data: bytes, source_dat
                 with monkeypatch.context() as scoped:
                     scoped.setattr(type(book), "edges_into", damaged)
                     assert not read(book, caller, plan, child, calls, children)
+            prefix_scope = child.process_graph.G.graph["lexical_read_scope"]
+            nested = tuple(
+                (nested_plan, nested_shell.process_graph.G.graph["lexical_read_scope"])
+                for nested_plan in plan.callee.items if isinstance(nested_plan, PlanCall)
+                for nested_shell in (child.callsite_function_shells.get(nested_plan.callsite_id),)
+                if nested_shell is not None
+                and nested_shell.process_graph.G.graph.get("function_name") == "_powers"
+            )
+            assert len(nested) == 2
+            first, sibling = (
+                book.latest_ref(CANONICAL_VALUE, (prefix_scope, nested_plan.callsite_id))
+                for nested_plan, _ in nested
+            )
+            literal, sibling_literal = (
+                book.latest_ref(PLANNER_SPECIALIZATION_PAGE, (nested_scope, "modulus"))
+                for _, nested_scope in nested
+            )
+            assert first is not None and sibling is not None and first != sibling
+            assert literal is not None and sibling_literal is not None and literal != sibling_literal
+            assert first in {source for source, _ in book.edges_into(literal)}
+            assert sibling in {source for source, _ in book.edges_into(sibling_literal)}
+
+            def crossed_nested_call(self, ref, *args, **kwargs):
+                edges = incoming(self, ref, *args, **kwargs)
+                if ref != literal:
+                    return edges
+                return tuple((sibling if source == first else source, stage) for source, stage in edges)
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(type(book), "edges_into", crossed_nested_call)
+                assert not read(book, caller, plan, child, calls, children)
         assert len(set(formals)) == 4
         raise ProofObserved
 

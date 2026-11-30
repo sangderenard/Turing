@@ -439,7 +439,11 @@ def numpy_factory_call_lineage(book, caller, plan_call, child, declaration):
 
 
 def _numpy_liked_argument_sources(book, caller, plan, child, name, actual):
-    """Carry one proved NumPy operand through the chosen literal-specialized call."""
+    """Read an exact operand/formal from the selected call.
+
+    Literal specializations identify the selection and require explicit actuals.
+    The named operand comes from the operand ledger and PlanCall binding.
+    """
     from .call_argument_binding import _callsite_parameter_name, _method_parameter_layout
     from .concordance_declarations import (
         CALL_BINDING, CANONICAL_VALUE, FUNCTION_ADDRESS, PLANNER_SPECIALIZATION_PAGE,
