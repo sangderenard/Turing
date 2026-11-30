@@ -6270,6 +6270,28 @@ def _concorded_value_type_descriptor(
     }
 
 
+def _hierarchy_value_descriptor(
+    graph: Any, value_id: int, descriptor: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Complete an unresolved tensor width from the same value's physical ABI."""
+    if descriptor is None:
+        # Bytes calls, for example, need only the exact booked ABI descriptor.
+        return _concorded_value_type_descriptor(graph, value_id)
+    if str(descriptor.get("dtype") or "").casefold() not in {"", "unknown"}:
+        return descriptor
+
+    # In the bounded LZ call chain the _prefix_hashes octets formal already
+    # has its dynamic vector geometry. Its singleton linked ABI records the
+    # element width chosen by the authored _tensor(...).to_dtype("int64").
+    physical = _concorded_value_type_descriptor(graph, value_id)
+    if (physical is not None
+            and descriptor.get("rank") == physical["rank"]
+            and descriptor.get("shape") == physical["shape"]
+            and descriptor.get("metadata_state", "static") == physical.get("metadata_state", "static")):
+        return {**descriptor, "dtype": physical["dtype"]}
+    return descriptor
+
+
 def _settle_region_value_obligation(
     graph: Any, value_id: int, dtype: str, producer_cells: tuple = (),
 ) -> None:
@@ -6411,14 +6433,7 @@ def _build_shell_hierarchy_plan(
         descriptor = _tensor_descriptor(
             graph, int(value_id), _DescriptorQuery(),
         )
-        if descriptor is not None:
-            return descriptor
-        # ``bytes(header)`` has no tensor operation descriptor, but its exact
-        # copied value already owns a singleton builtins.bytes physical ABI.
-        # Hierarchy freezing must read that authoritative row rather than
-        # drop the value from ``PlanClosure.value_shapes`` and ask SSA
-        # lowering to reconstruct a type from the Add that consumes it.
-        return _concorded_value_type_descriptor(graph, int(value_id))
+        return _hierarchy_value_descriptor(graph, int(value_id), descriptor)
 
     # An Indexed successor used to unpack a multi-result source call is a
     # call-boundary projection, not a numerical gather owned by a region.

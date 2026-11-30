@@ -1931,6 +1931,39 @@ def test_singleton_value_type_abi_supplies_dynamic_region_descriptor():
         end_identity_book(token)
 
 
+def test_hierarchy_keeps_geometry_and_reads_only_an_exact_missing_width():
+    from src.compiler.glsl_deployment_strategy import _hierarchy_value_descriptor
+
+    graph = ProcessGraph(materialize_memory=False)
+    scope = ("prefix_hashes", 5)
+    graph.G.graph["lexical_read_scope"] = scope
+    physical_class = "src.common.tensors.abstraction.AbstractTensor"
+    partial = {"rank": 1, "shape": (), "metadata_state": "dynamic", "dtype": "unknown"}
+    book, token = begin_identity_book()
+    try:
+        for subject, dtypes in ((1, ("int64",)), (2, ("int64", "float64"))):
+            canonical = book.post(
+                CANONICAL_VALUE, (scope, subject), ("octets", subject),
+                stage=INGESTION, provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
+            )
+            arms = tuple(ValueTypeABIAlternative(
+                physical_class, "span", dtype, (), 1, (), (canonical,), metadata_state="dynamic",
+            ) for dtype in dtypes)
+            book.post(
+                VALUE_TYPE_ABI, canonical.row, ValueTypeABIFact((physical_class,), (), arms),
+                stage=INGESTION, provenance=Derived((canonical,)), mode=Mode.CONCORD,
+            )
+        assert _hierarchy_value_descriptor(graph, 1, partial) == {**partial, "dtype": "int64"}
+        assert _hierarchy_value_descriptor(graph, 2, partial) is partial
+        assert _hierarchy_value_descriptor(graph, 3, partial) is partial
+        for overrides in ({"rank": 2}, {"shape": (8,)}, {"metadata_state": "static"},
+                          {"dtype": "uint8"}):
+            local = {**partial, **overrides}
+            assert _hierarchy_value_descriptor(graph, 1, local) is local
+    finally:
+        end_identity_book(token)
+
+
 def test_topk_indices_projection_and_ensure_tensor_keep_dynamic_vector():
     """Named top-k indices are int64; ensure_tensor follows its argument."""
 
