@@ -8,7 +8,7 @@ from src.common.tensors.abstraction import AbstractTensor
 from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import c_backend_repository_ssa_reference
 from src.compiler import source_owned_child_read_phase
 from src.compiler.concordance_declarations import (
-    CONTROL_PROGRAM, CONTROL_VALUE_BINDING, SHELL, TENSOR_HEAP_RELEASE_BINDING,
+    CONTROL_PROGRAM, CONTROL_VALUE_BINDING, SHELL, SSA_CONTROL_EDGE, TENSOR_HEAP_RELEASE_BINDING,
     TENSOR_SHAPE_CONCORDANCE, TENSOR_SOURCE_OWNED_RETURN, BindingKind,
 )
 from src.compiler.extraction_contract import ExtractionContract
@@ -17,7 +17,7 @@ from src.compiler.identity_concordance import CorrelationTable, identity_book
 from src.compiler.ssa_c_backend import emit_ssa_module_to_c
 from src.compiler.source_sequence_child_lifetime import positional_child_tensor_geometry
 from src.compiler.source_sequence_lifetime import sequence_lifetime_findings
-from src.compiler.ssa_record_return_state import function_scope_of
+from src.compiler.ssa_record_return_state import function_scope_of, posted_ssa_value_fact
 from src.compiler.tensor_ssa_lowering import positional_span_consumer_evidence
 
 
@@ -29,14 +29,18 @@ def root(count: int):
     addends = _OFFSETS
     rows = [make(count + offset) for offset in addends]
     total = 0.0
-    for (left, right), offset in zip(rows, addends):
+    for (left, right), offset in zip(rows, _READ_OFFSETS):
         total = total + 10 * len(left) + len(right) + offset
     return total
 """
 
 
-@pytest.mark.parametrize("offsets", [(0,), (0, 1)], ids=["one-row", "two-rows"])
-def test_authored_positional_pool_geometry(offsets, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("offsets", "read_offsets"),
+    [((0,), (0,)), ((0, 1), (0, 1)), ((0, 1), (5,)), ((0,), (5, 7))],
+    ids=["one-row", "two-rows", "shorter-peer", "longer-peer"],
+)
+def test_authored_positional_pool_geometry(offsets, read_offsets, tmp_path, monkeypatch):
     reads = []
     read_phase = source_owned_child_read_phase.owned_child_read_phase_sources
 
@@ -60,7 +64,9 @@ def test_authored_positional_pool_geometry(offsets, tmp_path, monkeypatch):
     })
     module, _, (export,) = lower_ast_source_to_ssa(
         SOURCE, "root", name="source_positional_pool",
-        python_bindings={"AbstractTensor": AbstractTensor, "_OFFSETS": offsets},
+        python_bindings={
+            "AbstractTensor": AbstractTensor, "_OFFSETS": offsets, "_READ_OFFSETS": read_offsets,
+        },
         extraction_contract=contract, tensor_ssa_reference=c_backend_repository_ssa_reference(),
         progress=lambda _: None, progress_bars=False,
     )
@@ -126,6 +132,51 @@ def test_authored_positional_pool_geometry(offsets, tmp_path, monkeypatch):
                        for finding in sequence_lifetime_findings(module))
         finally:
             address.args[1] = induction
+        phi = definitions[induction.id]
+        header = next(block for block in function.blocks.values()
+                      if any(op is phi for op in block.instrs))
+        condition = definitions[header.instrs[-1].args[0].id]
+        update = definitions[phi.args[1].id]
+        length = next(op for op in definitions.values()
+                      if op.op == "Load" and op.attributes.get("binding") == "resident_iterable_length")
+        resident, pool = next((descriptor, pool)
+                              for descriptor in module.sequence_tables[export].sequences.values()
+                              for pool in descriptor.positional_child_pools
+                              if pool.shape_value_id == original_shape.id)
+        other_length = next(value for value in function.args if value.id == pool.length_value_id)
+        capacity = next(value for value in function.args if value.id == resident.capacity_value_id)
+        for instruction, position, replacement in (
+            (condition, 1, length.res), (phi, 0, update.args[1]),
+            (update, 1, phi.args[0]), (phi, 1, phi.args[0]),
+            (length, 0, capacity), (length, 0, other_length),
+        ):
+            original = instruction.args[position]
+            assert replacement.id != original.id
+            if replacement is other_length:
+                assert posted_ssa_value_fact(function, replacement.id, book=book).physical_dtype == "int64"
+            else:
+                assert replacement.dtype == original.dtype
+            try:
+                instruction.args[position] = replacement
+                assert positional_child_tensor_geometry(module, function, contract) is None
+                assert any(finding.kind == "positional-child-geometry"
+                           for finding in sequence_lifetime_findings(module))
+            finally:
+                instruction.args[position] = original
+        body_edge, = (cell for cell in geometries[ordinal][1]
+                      if cell.page == SSA_CONTROL_EDGE and cell.row[-1] == "body")
+        page_latest = type(book).latest_ref
+        with monkeypatch.context() as damage:
+            def missing_body_edge(self, page, row, *extra, **options):
+                if self is book and page == body_edge.page and row == body_edge.row:
+                    return None
+                return page_latest(self, page, row, *extra, **options)
+            damage.setattr(type(book), "latest_ref", missing_body_edge)
+            assert positional_child_tensor_geometry(module, function, contract) is None
+        branch = header.instrs[-1]
+        with monkeypatch.context() as damage:
+            damage.setitem(branch.attributes, "true_target", branch.attributes["false_target"])
+            assert positional_child_tensor_geometry(module, function, contract) is None
         control_sources = [cell for cell, _ in book.edges_into(contract) if cell.page == CONTROL_PROGRAM]
         program, = control_sources
         page_latest = type(book).latest_ref
@@ -181,6 +232,6 @@ def test_authored_positional_pool_geometry(offsets, tmp_path, monkeypatch):
                if op.op == "Ret" for value in op.args)
     for count in (0, 1, 2, 3, 7):
         execution = artifact.prepare_execution({port: np.asarray(count, dtype="int64")})
-        expected = sum(10 * len(range(count + off)) + len(range(count + off + 2)) + off
-                       for off in offsets)
+        expected = sum(10 * len(range(count + off)) + len(range(count + off + 2)) + addend
+                       for off, addend in zip(offsets, read_offsets))
         assert np.asarray(execution.run().buffers[output]).item() == expected

@@ -118,8 +118,11 @@ def _validate_child_storage(module, name, sid):
 
 def positional_child_tensor_geometry(module, function, contract):
     """Read the live view of one closed, local positional child selection."""
+    import ast
+
     from .concordance_declarations import (
-        ADDRESS, CONTROL_BLOCK, CONTROL_PROGRAM, LOOP_SCOPE, PHI_LOOP_HEADER,
+        ADDRESS, CANONICAL_VALUE, CONTROL_BLOCK, CONTROL_EXPRESSION, CONTROL_PREDICATE, CONTROL_PROGRAM,
+        LOAD, LOOP_SCOPE, PHI_LOOP_HEADER, SSA_BLOCK, SSA_CONTROL_EDGE,
         ControlBlockKind, TENSOR_SHAPE_CONCORDANCE,
     )
     from .identity_concordance import CorrelationTable, identity_book, loop_scope_owner
@@ -187,10 +190,11 @@ def positional_child_tensor_geometry(module, function, contract):
         bundle, = births[0][1]
         if bundle.page != CELL_SET:
             return None
-        operands = tuple(parent for parent, _ in book.edges_into(bundle))
-        if {cell.key for cell in operands} != set(_fact(book, bundle)):
+        operands = {parent.key: parent for parent, _ in book.edges_into(bundle)}
+        keys = tuple(_fact(book, bundle))
+        if len(keys) != len(operands) or set(keys) != set(operands):
             return None
-        return bundle, operands
+        return bundle, tuple(operands[key] for key in keys)
 
     shape_read = read(shape, "GetElementPtr", 2)
     rank_read = read(rank, "Load", 1)
@@ -216,7 +220,7 @@ def positional_child_tensor_geometry(module, function, contract):
                   == (handle_address[2][0], shape_read[2][0], rank_address[2][0], shape_delta[2][1]))
     if len(pools) != 1 or shape_delta[2][0] != handle:
         return None
-    (sequence_id, _, pool), = pools
+    (sequence_id, descriptor, pool), = pools
     resident = validated_sequence_child_storage(module, function.name, sequence_id)
     if resident is None:
         return None
@@ -259,11 +263,13 @@ def positional_child_tensor_geometry(module, function, contract):
     address_mint = mint_operands(handle_read[2][0], ADDRESS)
     if phi is None or index_mint is None or address_mint is None:
         return None
-    expected_address_operands = {(scope, value) for value in handle_address[2]}
-    if (loop.row[2] not in index_mint[1]
-            or {cell.row for cell in address_mint[1] if cell.page == SSA_VALUE} != expected_address_operands
-            or len(address_mint[1]) != 2):
+    expected_address_operands = tuple((scope, value) for value in handle_address[2])
+    if (len(index_mint[1]) != 4 or index_mint[1][-1] != loop.row[2]
+            or any(cell.page != SSA_VALUE or cell.row[0] != scope for cell in index_mint[1][:3])
+            or any(cell.page != SSA_VALUE for cell in address_mint[1])
+            or tuple(cell.row for cell in address_mint[1]) != expected_address_operands):
         return None
+    start, stop, step = (int(cell.row[-1]) for cell in index_mint[1][:3])
     boundary = book.latest_ref(LOOP_SCOPE, (
         loop_scope_owner(function.name), int(loop.row[2].row[-1]), "boundary",
     ))
@@ -272,23 +278,125 @@ def positional_child_tensor_geometry(module, function, contract):
         return None
     header, latch, exit_block = _fact(book, boundary)
     phi_attributes = definitions[index][0][2].attributes
+    incoming = tuple(phi_attributes.get("incoming_blocks", ()))
+    loop_fact = _fact(book, loop)
     if (phi[0].name != header or phi_attributes.get("source_loop_node_id") != int(loop.row[2].row[-1])
-            or phi_attributes.get("source_name") != _fact(book, loop).extra[0]
-            or tuple(phi_attributes.get("incoming_blocks", ()))[-1:] != (latch,)
+            or phi_attributes.get("source_name") != loop_fact.extra[0]
+            or len(incoming) != 2 or incoming[1] != latch
+            or incoming[0] not in function.blocks or header not in function.blocks[incoming[0]].successors
+            or phi[2][0] != start
             or handle_address[0].name in {header, latch, exit_block}):
+        return None
+
+    def literal(value_id, value):
+        widened = read(value_id, "Cast", 1)
+        if (widened is not None
+                and definitions[value_id][0][2].attributes.get("binding") == "loop_range_width"):
+            value_id = widened[2][0]
+        literal_def = read(value_id, "Const", 0)
+        if literal_def is None:
+            return False
+        authored = definitions[value_id][0][2].attributes.get("value")
+        return type(authored) is int and authored == value
+
+    if (loop_fact.extra[1:2] != ("0",) or loop_fact.extra[3:5] != ("1", "lt")
+            or not literal(start, 0) or not literal(step, 1)):
+        return None
+    backedge = read(phi[2][1], "Add", 2)
+    backedge_mint = mint_operands(phi[2][1], CONTROL_EXPRESSION)
+    if (backedge is None or backedge[0].name != latch or backedge[2] != (index, step)
+            or tuple(backedge[0].successors) != (header,)
+            or backedge_mint is None
+            or tuple((cell.page, cell.row) for cell in backedge_mint[1]) != (
+                (SSA_VALUE, (scope, index)), (SSA_VALUE, (scope, step)),
+            )):
         return None
     branch = phi[0].instrs[-1]
     if branch.op != "CondBr" or len(branch.args) != 1:
         return None
     body = branch.attributes.get("true_target")
     dominators = CorrelationTable._dominators(function).get(handle_address[0].name, ())
-    condition = tuple(item for item in phi[0].instrs
-                      if item.res is not None and item.res.id == branch.args[0].id
-                      and item.op in {"Lt", "Gt"}
-                      and len(item.args) == 2 and int(item.args[0].id) == index)
-    if (len(condition) != 1 or branch.attributes.get("false_target") != exit_block
+    comparison = {"lt": "Lt", "gt": "Gt"}.get(loop_fact.extra[4])
+    condition_id = int(branch.args[0].id)
+    condition = read(condition_id, comparison, 2)
+    condition_mint = mint_operands(condition_id, CONTROL_PREDICATE)
+    if (condition is None or condition[0] is not phi[0] or condition[2] != (index, stop)
+            or condition_mint is None
+            or tuple((cell.page, cell.row) for cell in condition_mint[1]) != (
+                (SSA_VALUE, (scope, index)), (SSA_VALUE, (scope, stop)),
+            )
+            or branch.attributes.get("false_target") != exit_block
             or tuple(phi[0].successors) != (body, exit_block)
             or header not in dominators or body not in dominators or exit_block in dominators):
+        return None
+
+    def edge(before, after, arm, predicate=None):
+        ends = tuple(book.latest_ref(SSA_BLOCK, (scope, function.name, block))
+                     for block in (before, after))
+        if None in ends:
+            return None
+        ref = book.latest_ref(SSA_CONTROL_EDGE, (scope, function.name, *ends, arm))
+        if ref is None or _fact(book, ref) is not True:
+            return None
+        sources = {parent for parent, _ in book.edges_into(ref)}
+        if not set(ends) <= sources or (predicate is not None and not any(
+                parent.page == SSA_VALUE and parent.row == (scope, predicate)
+                for parent in sources)):
+            return None
+        return ref
+
+    loop_edges = (
+        edge(incoming[0], header, "flow"), edge(latch, header, "flow"),
+        edge(header, body, "body", condition_id), edge(header, exit_block, "orelse", condition_id),
+    )
+    if None in loop_edges:
+        return None
+    try:
+        source_stop = ast.parse(loop_fact.extra[2], mode="eval").body
+    except SyntaxError:
+        return None
+    expressions = source_stop.args if (
+        isinstance(source_stop, ast.Call) and isinstance(source_stop.func, ast.Name)
+        and source_stop.func.id == "min" and not source_stop.keywords and len(source_stop.args) >= 2
+    ) else (source_stop,)
+    resident_name = f"__iterable_extent_{sequence_id}__"
+    if (any(not isinstance(item, ast.Name) for item in expressions)
+            or sum(item.id == resident_name for item in expressions) != 1):
+        return None
+    length_position = next(index for index, item in enumerate(expressions) if item.id == resident_name)
+    bound = stop
+    bound_cells = []
+    preheader = function.blocks[incoming[0]]
+    leaves = []
+    for _ in expressions[1:]:
+        minimum = read(bound, "Select", 3)
+        minimum_mint = mint_operands(bound, CONTROL_EXPRESSION)
+        if (minimum is None or minimum[0] is not preheader or minimum_mint is None
+                or tuple((cell.page, cell.row) for cell in minimum_mint[1]) != tuple(
+                    (SSA_VALUE, (scope, value)) for value in minimum[2])):
+            return None
+        comparison_id, candidate, incumbent = minimum[2]
+        less = read(comparison_id, "Lt", 2)
+        less_mint = mint_operands(comparison_id, CONTROL_PREDICATE)
+        if (less is None or less[0] is not preheader or less[1] >= minimum[1]
+                or less[2] != (candidate, incumbent) or less_mint is None
+                or tuple((cell.page, cell.row) for cell in less_mint[1]) != (
+                    (SSA_VALUE, (scope, candidate)), (SSA_VALUE, (scope, incumbent)),
+                )):
+            return None
+        leaves.append(candidate)
+        bound = incumbent
+        bound_cells.extend((minimum_mint[0], less_mint[0]))
+    extents = (bound, *reversed(leaves))
+    length = extents[length_position]
+    length_read = read(length, "Load", 1)
+    length_mint = mint_operands(length, LOAD)
+    if (length_read is None or length_read[0] is not preheader
+            or length_read[2] != (descriptor.length_address_id,) or length_mint is None
+            or tuple((cell.page, cell.row) for cell in length_mint[1]) != (
+                (SSA_VALUE, (scope, descriptor.length_address_id)),
+                (CANONICAL_VALUE, (program.row[0], sequence_id)),
+            )):
         return None
     read_phase = owned_child_read_phase_sources(
         book, loop.row[0], sequence_id, loop.row[2], target,
@@ -309,4 +417,8 @@ def positional_child_tensor_geometry(module, function, contract):
         for source, _ in book.edges_into(cell)
     )) for cell in ssa_cells):
         return None
-    return values, (contract, *ssa_cells, *resident, boundary, index_mint[0], address_mint[0])
+    return values, (
+        contract, *ssa_cells, *resident, boundary,
+        index_mint[0], address_mint[0], backedge_mint[0], condition_mint[0],
+        *loop_edges, *bound_cells, length_mint[0],
+    )
