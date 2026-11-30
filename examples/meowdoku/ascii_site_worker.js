@@ -86,12 +86,6 @@ function pixels(view,rows){
     view[i*spec.pixels+j]=normalized[current.packed[rows[i]*spec.pixels+j]];
 }
 
-function decay(){
-  models.decay_site_weights.v[1].fill(decayPercent);
-  for(const bank of state.weights)decayBank(models.decay_site_weights,bank);
-  self.postMessage({type:'decay',percent:decayPercent});
-}
-
 function projectTargets(rows){
   const dirty=rows.filter(row=>!state.targetValid[row]);
   if(!dirty.length)return;
@@ -144,7 +138,6 @@ function rerender(rows){
 function begin(frame){
   if(!state||current.width!==frame.width||current.height!==frame.height)state=createState(frame.groups.length);
   current=frame;sweep=0;step=0;learned=0;completed=false;
-  decay();
   const all=banks.map(()=>[]);refiner.reset();
   for(let row=0;row<frame.groups.length;row++){
     const group=frame.groups[row];all[group].push(row);refiner.queue(group,row);
@@ -173,7 +166,7 @@ function startSweep(){
   }
   if(!remaining){
     completed=true;self.postMessage({type:'settled',id:current.id,learned,visits:state.visits.slice()});
-  }else if(sweep)decay();
+  }
 }
 
 function train(rows){
@@ -239,7 +232,11 @@ function train(rows){
     if(previous)kernel.v[2].set(previous);
     kernel.run();previous=kernel.out;
     gather(update.v[0],state.weights[t],rows,8);update.v[1].set(previous);update.run();
-    scatter(state.weights[t],update.out,rows,8);
+    if(t===2){
+      const decay=models.decay_site_weights;
+      decay.v[0].set(update.out);decay.v[1].fill(decayPercent);decay.run();
+      scatter(state.weights[t],decay.out,rows,8);
+    }else scatter(state.weights[t],update.out,rows,8);
   }
   return selected;
 }
@@ -287,7 +284,7 @@ function work(id,deadline,paced=false){
 self.onmessage=async ({data})=>{
   try{
     if(data.type==='init')await initialize(data);
-    else if(data.type==='decayRate')decayPercent=data.percent;
+    else if(data.type==='decayRate')decayPercent=Math.max(0.1,Math.min(100,data.percent));
     else if(data.type==='frame')begin(data);
     else if(data.type==='budget')work(data.id,data.deadline,data.paced);
   }catch(error){self.postMessage({type:'error',message:error.message});}

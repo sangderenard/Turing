@@ -3,7 +3,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
   const workerText=[
     'const decodeAscii='+decodeAscii.toString()+';',
     'const decodeWeights='+decodeWeights.toString()+';',
-    bindSiteKernel.toString(),bindSiteHead.toString(),decayBank.toString(),
+    bindSiteKernel.toString(),bindSiteHead.toString(),
     bindAsciiClassifier.toString(),bindAsciiRefiner.toString(),siteWorkerSource
   ].join('\n');
   const url=URL.createObjectURL(new Blob([workerText],{type:'text/javascript'}));
@@ -32,10 +32,6 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     if(data.type==='error'){fail(data.message);return;}
     if(data.type==='ready'){fast.centers=data.coarseCenters;ready=true;dispatch();return;}
     if(data.type==='budgetDone'){grantPending=false;return;}
-    if(data.type==='decay'){
-      if(fast.weights){fastKernels.decay.v[1].fill(data.percent);decayBank(fastKernels.decay,fast.weights);}
-      return;
-    }
     if(data.type==='weights'){
       if(!fast.weights)fast.weights=new Float64Array(data.sites*8);
       for(let i=0;i<data.indices.length;i++){

@@ -21,7 +21,7 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 <div id="pace-row" hidden><label for="pace">Minimum solver step time</label><select id="pace"><option value="0">No delay</option><option value="100">100 ms</option><option value="250" selected>250 ms</option><option value="500">500 ms</option><option value="1000">1 second</option></select></div>
 <div><label for="ghost">Frame ghosting</label><select id="ghost"><option value="off">Off</option><option value="blend">Blend frames</option><option value="lighten">Lighten trails</option></select></div>
 <div id="persistence-row" hidden><label for="persistence">Ghost persistence · <output id="persistence-value">55%</output></label><input id="persistence" type="range" min="0" max="95" value="55"></div>
-<div id="decay-row"><label for="decay">Weight decay per update · <output id="decay-value">0.5%</output></label><input id="decay" type="range" min="0" max="100" step="0.1" value="0.5"></div>
+<div id="decay-row"><label for="decay">Plastic weight decay per update · <output id="decay-value">0.5%</output></label><input id="decay" type="range" min="0.1" max="100" step="0.1" value="0.5"></div>
 <div id="budget-row"><label for="train-budget">Learning time per frame · <output id="budget-value">4 ms</output></label><input id="train-budget" type="range" min="1" max="4" step="1" value="4"></div>
 <button type="button" id="clear-weights">Reset learned weights</button>
 <button type="button" id="save-image" disabled>Save image</button>
@@ -160,11 +160,11 @@ window.addEventListener('resize',fitDisplay);
 async function prepareFast(key,spec){
   if(!fastKernels.has(key))fastKernels.set(key,(async()=>{
     const graph=spec.plastic;
-    const [kernel,projection,decay,project,accept]=await Promise.all(['fast','fast_encoder','decay_site_weights','project','site_accept'].map(k=>bindSiteKernel(graph.kernels[k])));
+    const [kernel,projection,project,accept]=await Promise.all(['fast','fast_encoder','project','site_accept'].map(k=>bindSiteKernel(graph.kernels[k])));
     const head=bindSiteHead(kernel,projection,decodeWeights(graph.synthesis));
     head.bind([decodeWeights(spec.fast.encoder),decodeWeights(spec.fast.decoder)],decodeWeights(spec.fast.bias));
     project.v[1].set(decodeWeights(graph.axes));for(let k=0;k<8;k++)accept.v[3][k*2+1]=1;
-    return {head,decay,project,accept};
+    return {head,project,accept};
   })());
   return fastKernels.get(key);
 }
