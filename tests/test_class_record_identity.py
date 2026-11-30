@@ -318,3 +318,74 @@ def root(value: int) -> int:
             )
     finally:
         end_identity_book(token)
+
+
+@pytest.mark.parametrize("different", (False, True))
+def test_lexical_method_result_uses_its_exact_declared_class(different):
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+    from src.compiler.concordance_declarations import (
+        CALLABLE_IDENTITY, FUNCTION_RETURN_ANNOTATION, SOURCE_CALL_RESULT_IDENTITY,
+    )
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+
+    tree = ast.parse("""
+class Ref:
+    def __init__(self, row: int):
+        self.row: int = row
+
+class Book:
+    def _post(self, row: int) -> Ref:
+        return Ref(row)
+
+    def _post_taking_readers(self, row: int) -> tuple[Ref, list]:
+        target = self._post(row)
+        return target, []
+
+def root(row: int):
+    return Book()._post_taking_readers(row)
+""")
+    ref, owner, root = tree.body
+    module = "projected_ref"
+    for definition in (ref, owner):
+        definition._python_source_identity = (module, definition.name)
+        for method in definition.body:
+            method._python_source_identity = (module, f"{definition.name}.{method.name}")
+    if different:
+        other = ast.parse("class OtherRef: pass").body[0]
+        tree.body.insert(1, other)
+        owner.body[0].body[0].value.func.id = "OtherRef"
+    root._source_pursuit_active = True
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        graph.build_from_ast(tree)
+        if different:
+            with pytest.raises(ValueError, match="source call result identity concordance disagreement"):
+                reduce_abstract_tensor_topology(graph)
+            return
+        reduce_abstract_tensor_topology(graph)
+        scope = (module, "Book._post_taking_readers")
+        page = book.page(SOURCE_CALL_RESULT_IDENTITY)
+        selected = book.page(CALLABLE_IDENTITY)
+        rows = tuple(row for row in page.rows() if row[0] == scope)
+        assert rows
+        annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, (module, "Book._post"))
+        declaration = book.latest_ref(CLASS_DECLARATION, (module, "Ref"))
+        assert annotation is not None and declaration is not None
+        address, = {page.latest(row)[0] for row in rows}
+        assert all(page.latest(row) == (address, f"{module}.Ref", 1) for row in rows)
+        bound_rows = tuple(row for row in rows if selected.latest(row) is not None)
+        assert bound_rows and all(selected.latest(row) == address for row in bound_rows)
+        assert any(
+            {annotation, declaration, book.latest_ref(CALLABLE_IDENTITY, row)} <= {
+                cause for cause, _ in book.edges_into(
+                    book.latest_ref(SOURCE_CALL_RESULT_IDENTITY, row)
+                )
+            }
+            for row in bound_rows
+        )
+        outer = tuple(page.latest(row)[1] for row in page.rows() if row[0][1] == "root")
+        assert outer and set(outer) == {"builtins.tuple"}
+    finally:
+        end_identity_book(token)

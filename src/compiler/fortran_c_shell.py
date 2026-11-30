@@ -24680,6 +24680,7 @@ def _publish_linked_field_physical_rows(module_ir, lowered_control, graph_obj, l
         LINKED_VALUE_ABI_SETTLEMENT, SSA_VALUE, SSAValueFact,
     )
     from .frame_identity_book import _frame_owner_book
+    from .ssa_record_return_state import _NATIVE_SCALAR_FIELD_DTYPES
 
     contract_scope = _frame_book_scope(lowered_control)
     for function in module_ir.functions.values():
@@ -24711,6 +24712,24 @@ def _publish_linked_field_physical_rows(module_ir, lowered_control, graph_obj, l
                 "storage": str(contract["storage"]),
                 "rank": int(contract["rank"]),
             }
+            # Program: ``class S`` whose ``__init__`` sets ``self.check = 0``
+            # and whose method ``use`` stores ``self.check = (...) % P`` and
+            # then returns ``self.check`` (issue 6116ccdf, corpus c795).
+            # Wrong record: the reload after the store got storage/rank from
+            # this field contract but no physical dtype, and the C reader
+            # refused it (missing_physical_dtype).  Rule: as for the record
+            # slot (normalize_declared_scalar_record_shapes), a scalar field
+            # contract's declared fixed-width native dtype is the physical
+            # ABI evidence; it fills an ABSENT physical dtype only.  Python
+            # spellings and structural labels never fill it.
+            declared_dtype = str(contract.get("dtype") or "")
+            if (
+                physical["storage"] == "scalar"
+                and physical["rank"] == 0
+                and fact.physical_dtype is None
+                and declared_dtype in _NATIVE_SCALAR_FIELD_DTYPES
+            ):
+                physical["physical_dtype"] = declared_dtype
             _revise_ssa_value(
                 function, int(value_id), dtype=fact.dtype, shape=fact.shape,
                 stage=LINKED_VALUE_ABI_SETTLEMENT,
@@ -33167,6 +33186,88 @@ def _class_surface_ssa_program(
             late_class_page = late_book.page(
                 _LATE_SOURCE_VALUE_CLASS.name
             )
+            from .control_source import concordant_projected_iterable_binding
+            from .resident_sequence_materialization import (
+                complete_positional_tensor_row_producers,
+                positional_tensor_return_member_class_sources,
+                positional_tensor_row_layouts,
+            )
+            from ..common.tensors.topological_reducer import _concord_source_value_class
+
+            from .native_tensor_family import require_numpy_factory_calls
+            require_numpy_factory_calls(
+                late_book, graph, local_plan_calls, callsite_callee_graphs,
+                programme_dispatch=program_abi.get("tensor_index_dispatch") or (),
+            )
+
+            projected_bindings = tuple(
+                (int(source), int(target), int(ordinal))
+                for source, target, _, ordinal in control.projected_iterable_bindings
+                if type(ordinal) is int and ordinal in (0, 1)
+            )
+            if projected_bindings:
+                mutations = tuple(_control_sequence_mutations(control.root))
+                positional_layouts = positional_tensor_row_layouts(
+                    late_book, late_type_scope, mutations,
+                )
+                for source, target, ordinal in projected_bindings:
+                    layout = positional_layouts.get(source)
+                    relation = concordant_projected_iterable_binding(graph, target)
+                    if layout is None or relation is None or relation[:2] != (source, ordinal):
+                        continue
+                    dtype = layout[0][ordinal]
+                    if dtype != "int64" or target in native_value_type_abi:
+                        continue
+                    producers = complete_positional_tensor_row_producers(
+                        graph_obj, source, mutations,
+                    )
+                    proofs = tuple(
+                        positional_tensor_return_member_class_sources(
+                            late_book, graph, site, members[ordinal], ordinal,
+                            callsite_callee_graphs[site],
+                        )
+                        if site in callsite_callee_graphs
+                        and sum(int(call.callsite_id) == site for call in local_plan_calls) == 1
+                        else ()
+                        for site, members in producers
+                    )
+                    target_cell = _identity_cell(graph_obj, target)
+                    if target_cell is None or not proofs or not all(proofs):
+                        continue
+                    identity = "src.common.tensors.abstraction.AbstractTensor"
+                    sources = tuple(dict.fromkeys((
+                        target_cell, relation[2], *layout[1],
+                        *(cell for proof in proofs for cell in proof),
+                    )))
+                    _concord_source_value_class(
+                        late_numeric_scope, target, identity,
+                        source="positional iterable return-member class",
+                        provenance=_LateDerived(sources),
+                    )
+                    class_cell = late_book.latest_ref(
+                        _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, target),
+                    )
+                    contract = {
+                        "python_type": identity, "storage": "span", "dtype": dtype,
+                        "rank": 1, "shape": (), "metadata_state": "dynamic",
+                    }
+                    linked_value_type_source_cells_by_graph.setdefault(
+                        id(graph_obj), {},
+                    )[target] = (class_cell, *sources)
+                    arms = _physical_type_arms(graph_obj, target, contract)
+                    if (len(arms) != 1 or arms[0].identity != identity
+                            or arms[0].storage != "span" or arms[0].rank != 1
+                            or arms[0].dtype != dtype or arms[0].metadata_state != "dynamic"):
+                        continue
+                    fact = _LateValueTypeABIFact((identity,), (), arms)
+                    late_book.post(
+                        _LATE_VALUE_TYPE_ABI, (tuple(late_type_scope), target), fact,
+                        stage=SHELL_HANDOFF, provenance=_LateDerived((class_cell, *sources)),
+                        mode=Mode.CONCORD,
+                    )
+                    native_value_type_abi[target] = fact
+                    graph_obj.graph.setdefault("linked_value_abi", {})[target] = contract
+
             for sequence_id, _policy, _columns, _writable in (
                 sequence_declarations
             ):
@@ -66158,6 +66259,17 @@ def _lower_ast_source_to_ssa_impl(
         raise TypeError(
             "extraction_contract must be a path or ExtractionContract"
         )
+    index_dispatch = tuple(getattr(
+        getattr(extraction_policy, "program_abi", None), "tensor_index_dispatch", (),
+    ))
+    if index_dispatch:
+        from .identity_concordance import current_identity_book
+        from .native_tensor_family import selected_numpy_vector_index_source
+
+        for declaration in index_dispatch:
+            selected_numpy_vector_index_source(
+                declaration, extraction_policy.fingerprint, book=current_identity_book(),
+            )
     glsl_tree = None
     glsl_source_receipt = None
     if str(source_language).casefold() == "glsl":
@@ -68385,6 +68497,7 @@ def _lower_ast_source_to_ssa_impl(
         or inferred_record_schemas
         or inferred_sequence_record_views
         or has_authored_tensor_parameters
+        or index_dispatch
     ):
         # Type the physical Python/native boundary before topology reduction.
         # This is declarative ABI information only: it does not instantiate a

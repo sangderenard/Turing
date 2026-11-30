@@ -5437,6 +5437,162 @@ def _abstract_tensor_operator_class(
     return tensor, definition
 
 
+def _installed_static_tensor_cat_signature(target, *, ingest=True):
+    """Read the declared signature only for the actually resolved installed cat."""
+    import inspect
+
+    from .abstraction import AbstractTensor
+    from .power_scale import _STATIC_CAT_INSTALLATION
+    from ...compiler.concordance_declarations import SOURCE_CALLABLE_SIGNATURE
+    from ...transmogrifier.graph.graph_express2 import ingest_callable_signature_by_reference
+
+    entry = _STATIC_CAT_INSTALLATION
+    if entry is None:
+        return None
+    original = entry.original
+    if (
+        entry.descriptor.__func__ is not target
+        or inspect.getattr_static(AbstractTensor, "cat", None) is not entry.descriptor
+        or target.__code__ is not entry.seam_code
+        or original.__code__ is not entry.original_code
+        or getattr(target, "__wrapped__", None) is not original
+        or getattr(original, "__wrapped__", None) is not None
+    ):
+        return None
+    try:
+        closure = inspect.getclosurevars(target).nonlocals
+    except ValueError:
+        return None
+    if set(closure) != {"name", "rule", "original"} or (
+        closure["name"], closure["rule"],
+    ) != ("cat", "align") or closure["original"] is not original:
+        return None
+    expected_chain = tuple(
+        (function.__module__, function.__qualname__, hashlib.sha256(
+            code.co_code + repr(tuple(code.co_names)).encode("utf-8")
+        ).hexdigest())
+        for function, code in ((target, entry.seam_code), (original, entry.original_code))
+    )
+    book = current_identity_book()
+    symbol = _static_symbol_definition_cell(target)
+    if symbol is None or book.page(symbol.page).cell(symbol.row, symbol.column).digest != expected_chain[0][2]:
+        return None
+    signature = book.latest_ref(SOURCE_CALLABLE_SIGNATURE, (symbol,))
+    if signature is None and ingest:
+        signature = ingest_callable_signature_by_reference(target)
+    if signature is None:
+        return None
+    definition, chain, _ = book.page(SOURCE_CALLABLE_SIGNATURE).cell(signature.row, signature.column)
+    if chain != expected_chain or definition.row[:2] != (AbstractTensor.__module__, "AbstractTensor.cat"):
+        return None
+    return signature
+
+
+def _abstract_tensor_static_cat_class(graph, node_id, data, scope, page):
+    """Class the authored static cat result from its installed seam and first tensor."""
+    import inspect
+
+    from .abstraction import AbstractTensor
+    from ...compiler.concordance_declarations import (
+        INGESTION_VALUE, SOURCE_CALLABLE_SIGNATURE, STATIC_REFERENCE_USE,
+    )
+    from ...compiler.intrinsic_result_layouts import declared_return_class
+    from ...compiler.process_graph_facts import operands
+
+    target = getattr(graph, "G", graph)
+    expression = data.get("expr_obj")
+    attributes = data.get("attributes") or {}
+    reference_id = attributes.get("operator_reference_node")
+    if (
+        not isinstance(expression, ast.Call) or not expression.args
+        or any(isinstance(argument, ast.Starred) for argument in expression.args)
+        or any(keyword.arg is None for keyword in expression.keywords)
+        or attributes.get("static_python_reference") != "AbstractTensor.cat"
+        or type(reference_id) is not int
+    ):
+        return None
+    book = current_identity_book()
+    call = node_identity_cell(graph, int(node_id))
+    callee = _occurrence_cell(graph, expression.func)
+    if call is None or callee is None:
+        return None
+    uses = []
+    use_page = book.page(STATIC_REFERENCE_USE)
+    for row in use_page.rows():
+        if row[1:] != (id(expression.func), reference_id):
+            continue
+        use = book.latest_ref(STATIC_REFERENCE_USE, row)
+        reference = book.latest_ref(INGESTION_VALUE, (row[0], reference_id))
+        if use is None or reference is None or use_page.cell(use.row, use.column).path != "AbstractTensor.cat":
+            continue
+        causes = {source for source, _ in book.edges_into(use)}
+        signatures = tuple(
+            source for source in causes if source.page == SOURCE_CALLABLE_SIGNATURE
+            and source.row[0] in causes
+            and book.latest_ref(source.page, source.row) == source
+            and book.latest_ref(source.row[0].page, source.row[0].row) == source.row[0]
+        )
+        if len(signatures) == 1 and {callee, reference} <= causes:
+            uses.append((use, signatures[0]))
+    if len(uses) != 1:
+        return None
+    (use, signature), = uses
+    descriptor = inspect.getattr_static(AbstractTensor, "cat", None)
+    if not isinstance(descriptor, staticmethod) or signature != _installed_static_tensor_cat_signature(
+        descriptor.__func__, ingest=False,
+    ):
+        return None
+
+    try:
+        arguments, arguments_cell = operands(graph, int(node_id))
+        outer, = (value for value, role in arguments if role == "arg:0")
+        outer_data = target.nodes[int(outer.row[-1])]
+        if (
+            outer.row[0] != call.row[0]
+            or node_identity_cell(graph, int(outer.row[-1])) != outer
+            or not isinstance(outer_data.get("expr_obj"), ast.Tuple)
+        ):
+            return None
+        members, members_cell = operands(graph, int(outer.row[-1]))
+    except (ValueError, KeyError):
+        return None
+    layout = book.latest_ref(_SOURCE_AGGREGATE_LAYOUT, outer.row)
+    if layout is None or not members or any(role != "elts" for _, role in members):
+        return None
+    layout_fact = book.page(_SOURCE_AGGREGATE_LAYOUT).cell(layout.row, layout.column)
+    if (layout_fact.aggregate_kind != "tuple"
+            or tuple(member.value_cell for member in layout_fact.members)
+            != tuple(member for member, _ in members)
+            or outer not in {parent for parent, _ in book.edges_into(layout)}):
+        return None
+    first = members[0][0]
+    first_id = int(first.row[-1])
+    first_value = target.nodes[first_id].get("value_id", first_id) if first_id in target else None
+    if first_value is None or first.row[0] != call.row[0] or node_identity_cell(graph, first_id) != first:
+        return None
+    first_class = book.latest_ref(_SOURCE_VALUE_CLASS, (scope, int(first_value)))
+    if (
+        first_class is None or first_class.row != (scope, int(first_value))
+        or _canonical_source_class_identity(page.cell(first_class.row, first_class.column)[0])
+        != "src.common.tensors.abstraction.AbstractTensor"
+    ):
+        return None
+
+    expected = (AbstractTensor.__module__, "AbstractTensor.cat")
+    result, result_sources = declared_return_class(book, expected)
+    if result != "src.common.tensors.abstraction.AbstractTensor":
+        return None
+    _concord_source_value_class(
+        scope, int(data.get("value_id", node_id)), result,
+        source="authored static AbstractTensor.cat result",
+        provenance=_Derived((
+            call, use, signature, arguments_cell, outer, layout, members_cell,
+            first, first_class, *result_sources,
+        )),
+    )
+    return result
+
+
 def _abstract_tensor_method_result_class(
     graph: Any, node_id: int, data: Mapping[str, Any], scope: Any, page: Any,
 ) -> str | None:
@@ -5467,6 +5623,10 @@ def _abstract_tensor_method_result_class(
     value_id = int(data.get("value_id", node_id))
     if page.latest((scope, value_id)) is not None:
         return None
+    if method_name == "cat":
+        static_result = _abstract_tensor_static_cat_class(graph, node_id, data, scope, page)
+        if static_result is not None:
+            return static_result
     receiver = next((
         int(parent) for parent, role in data.get("parents") or ()
         if str(role) in {"operand", "arg:0"} and int(parent) in target
@@ -11012,7 +11172,7 @@ def _normalize_lexical_values(
         )
 
     def post_static_reference_use(
-        occurrence: Any, node_id: int, path: str,
+        occurrence: Any, node_id: int, path: str, target: Any = None,
     ) -> int:
         """One ``static_reference_use`` row for the authored occurrence that
         resolved to the shared StaticReference ``node_id`` (edges lane C):
@@ -11028,11 +11188,25 @@ def _normalize_lexical_values(
         use_cell = _occurrence_cell(graph, occurrence)
         if use_cell is None:
             return node_id
+        definition = static_reference_definition_cells.get(int(node_id))
+        signature = (
+            _installed_static_tensor_cat_signature(target) if path == "AbstractTensor.cat" else None
+        )
+        if signature is not None and signature.row[0] != definition:
+            signature = None
+        factory_sources = ()
+        if path == "_tensor":
+            from ...compiler.native_tensor_family import numpy_factory_definition_sources
+            factory_sources = numpy_factory_definition_sources(
+                target, book=current_identity_book(),
+            )
         cells = tuple(dict.fromkeys(
             cell for cell in (
                 use_cell,
-                static_reference_definition_cells.get(int(node_id)),
+                definition,
                 _posted_node_identity_cell(graph, int(node_id)),
+                signature,
+                *factory_sources,
             )
             if cell is not None
         ))
@@ -11066,7 +11240,7 @@ def _normalize_lexical_values(
             if (cached.get("type") == "StaticReference" and
                     (cached.get("attributes") or {}).get("static_python_reference") == reference.path):
                 return post_static_reference_use(
-                    reference.occurrence, existing, reference.path,
+                    reference.occurrence, existing, reference.path, target,
                 )
         # Lexical normalization can remove an already-resolved reference
         # projection. Recreate its compiler symbol from the real reference;
@@ -11164,7 +11338,7 @@ def _normalize_lexical_values(
             static_reference_definition_cells[int(node_id)] = definition_cell
         static_reference_nodes[key] = node_id
         return post_static_reference_use(
-            reference.occurrence, node_id, reference.path,
+            reference.occurrence, node_id, reference.path, target,
         )
 
     def post_intrinsic_parameter_defaults(
@@ -11235,7 +11409,7 @@ def _normalize_lexical_values(
             defaults[str(name)] = receipt
 
     def first_class_function_node(
-        name: str, reference: Any, *, occurrence: Any = None,
+        name: str, reference: Any, *, occurrence: Any = None, target: Any = None,
     ) -> int:
         """Represent a source function used as data by its table address.
 
@@ -11247,7 +11421,7 @@ def _normalize_lexical_values(
         address = int(reference.address)
         existing = first_class_function_nodes.get(address)
         if existing is not None:
-            return post_static_reference_use(occurrence, existing, name)
+            return post_static_reference_use(occurrence, existing, name, target)
         definition_cell = function_address_cell(address)
         node_id = new_node(
             "StaticReference",
@@ -11265,7 +11439,7 @@ def _normalize_lexical_values(
         # ``function_address`` row and the node's own cell (plan 60, 3.8).
         post_callable_identity(int(node_id), address)
         first_class_function_nodes[address] = node_id
-        return post_static_reference_use(occurrence, node_id, name)
+        return post_static_reference_use(occurrence, node_id, name, target)
 
     def post_callable_identity(
         node_id: int,
@@ -12740,10 +12914,15 @@ def _normalize_lexical_values(
                     and function_reference is not None
                 ):
                     _remove_node(graph, node_id)
+                    static_target = None
+                    if expression.id == "_tensor" and inspect.isfunction(static_value):
+                        source_identity = static_value.__module__, static_value.__qualname__
+                        lexical_target = function_table.reference_by_source_identity(source_identity)
+                        if lexical_target == function_reference:
+                            static_target = static_value
                     return first_class_function_node(
-                        expression.id,
-                        function_reference,
-                        occurrence=expression,
+                        expression.id, function_reference,
+                        occurrence=expression, target=static_target,
                     )
                 if (
                     producer_id is None
@@ -15277,6 +15456,32 @@ def _normalize_lexical_values(
                 result_class = call_attributes.get(
                     "result_class_ref", call_attributes.get("class_ref")
                 )
+                result_book = current_identity_book()
+                selected_callee = None
+                return_sources = ()
+                if result_class is not None and callee_reference is not None:
+                    try:
+                        selected_callee = function_table.entry(int(callee_reference))
+                    except KeyError:
+                        pass
+                if selected_callee is not None and isinstance(expression.func, ast.Attribute):
+                    callable_row = (value_class_scope, int(node_id))
+                    callable_cell = result_book.latest_ref(_CALLABLE_IDENTITY, callable_row)
+                    if (
+                        callable_cell is not None
+                        and result_book.page(_CALLABLE_IDENTITY).cell(
+                            callable_cell.row, callable_cell.column,
+                        ) == callee_reference
+                    ):
+                        from ...compiler.intrinsic_result_layouts import mapped_declared_return_class
+
+                        mapped_class, sources = mapped_declared_return_class(
+                            result_book, selected_callee, source_class_identities,
+                        )
+                        if mapped_class is not None:
+                            result_class = mapped_class
+                            return_sources = (callable_cell, *sources)
+                            call_attributes["result_class_ref"] = mapped_class
                 if result_class is not None:
                     # A width is recorded only where the source states it;
                     # a Precision-bearing result whose width is computed is
@@ -15316,13 +15521,9 @@ def _normalize_lexical_values(
                     # but no predecessor edge; a compilation-unit cut then
                     # quite correctly exposes the broken chain.
                     result_cell = None
-                    if callee_reference is not None:
-                        callee_entry = next((
-                            entry for entry in function_table
-                            if int(entry.reference.address)
-                            == int(callee_reference)
-                        ), None)
-                        if callee_entry is not None and callee_entry.graph is not None:
+                    if selected_callee is not None:
+                        callee_entry = selected_callee
+                        if callee_entry.graph is not None:
                             callee_identity = tuple(
                                 callee_entry.graph.G.graph.get(
                                     "authored_function_identity"
@@ -15352,6 +15553,7 @@ def _normalize_lexical_values(
                                         _FUNCTION_ADDRESS,
                                         (function_address_identity(canonical_entry),),
                                     ),
+                                    *return_sources,
                                 )
                                 if cell is not None
                             ))
@@ -27926,6 +28128,8 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
     ) -> None:
         target_class_table = graph.G.graph.get("class_table", {})
         calls = tuple(target_graph.nodes(data=True))
+        result_book = current_identity_book()
+        caller_scope = _source_numeric_scope(target_graph)
         for _node_id, call_data in calls:
             expression = call_data.get("expr_obj")
             if not isinstance(expression, ast.Call):
@@ -27954,35 +28158,34 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 None if callee_reference is None
                 else returned_class_by_reference.get(int(callee_reference))
             )
-            # The spill_pages Name call cached the bare return spelling
-            # SpillResult. Its constructor records the retained class's Map
-            # IR identity. The exact return declaration selects the same
-            # class in both views and supplies the missing causal edge.
+            result_row = (caller_scope, int(_node_id))
+            method_call = isinstance(expression.func, ast.Attribute)
+            callable_cell = (
+                result_book.latest_ref(_CALLABLE_IDENTITY, result_row)
+                if method_call else None
+            )
+            method_bound = callable_cell is not None and (
+                result_book.page(_CALLABLE_IDENTITY).cell(
+                    callable_cell.row, callable_cell.column,
+                ) == callee_reference
+            )
+            # Direct and lexically selected method calls read the authored
+            # declaration before the spelling cache becomes a result fact.
             if (
                 returned_class is not None
-                and isinstance(expression.func, ast.Name)
                 and callee_entry is not None
+                and (isinstance(expression.func, ast.Name) or method_bound)
             ):
-                from ...compiler.intrinsic_result_layouts import declared_return_class
+                from ...compiler.intrinsic_result_layouts import mapped_declared_return_class
 
-                identity = callee_entry.metadata.get("source_identity")
-                if callee_entry.graph is not None:
-                    identity = callee_entry.graph.G.graph.get(
-                        "authored_function_identity"
-                    ) or identity
-                if identity:
-                    book = current_identity_book()
-                    _, sources = declared_return_class(book, tuple(identity))
-                    if sources:
-                        annotation, declaration = sources
-                        exact_class = returned_class_identities.get(declaration.row)
-                        if exact_class is not None and book.latest_ref(
-                            declaration.page, declaration.row,
-                        ) == declaration:
-                            returned_class = exact_class
-                            return_sources = sources
-                            return_declaration_cell = annotation
-                            annotation_source = "authored function return annotation"
+                mapped_class, sources = mapped_declared_return_class(
+                    result_book, callee_entry, returned_class_identities,
+                )
+                if mapped_class is not None:
+                    returned_class = mapped_class
+                    return_sources = sources
+                    return_declaration_cell = sources[0]
+                    annotation_source = "authored function return annotation"
             if returned_class is None:
                 from ...compiler.intrinsic_result_layouts import intrinsic_return_class
                 returned_class, return_sources = intrinsic_return_class(
@@ -28081,26 +28284,12 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         str(returned_class).rsplit(".", 1)[-1]
                     ) or ()
                 )
-                caller_scope = _source_numeric_scope(target_graph)
-                result_row = (caller_scope, int(_node_id))
-                result_book = current_identity_book()
-                awaiting_method_binding = (
-                    before_lexical_binding and isinstance(expression.func, ast.Attribute)
-                )
-                callable_cell = (
-                    result_book.latest_ref(_CALLABLE_IDENTITY, result_row)
-                    if awaiting_method_binding else None
-                )
+                awaiting_method_binding = before_lexical_binding and method_call
                 # The derive_current cut initially carries the imported
                 # IdentityBook.page reference. The lexical receiver binds
                 # the authored method. Keep the early class view, but only
                 # publish a method address when its exact call binding owns it.
-                address_proven = not awaiting_method_binding or (
-                    callable_cell is not None
-                    and result_book.page(_CALLABLE_IDENTITY).cell(
-                        callable_cell.row, callable_cell.column,
-                    ) == callee_reference
-                )
+                address_proven = not awaiting_method_binding or method_bound
                 if (
                     not carries_width
                     and address_proven
@@ -28127,7 +28316,7 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                     result_sources = tuple(dict.fromkeys(
                         cell for cell in (
                             node_identity_cell(target_graph, int(_node_id)),
-                            callable_cell,
+                            callable_cell if method_bound else None,
                             result_book.latest_ref(
                                 _FUNCTION_ADDRESS,
                                 (function_address_identity(canonical_entry),),

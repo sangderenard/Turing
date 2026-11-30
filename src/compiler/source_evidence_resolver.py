@@ -215,13 +215,18 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
 def _sequence_mutation_span_source(book, value, block):
     """Read a generated helper's exact control and physical registration."""
     from .concordance_declarations import (
-        CONTROL_BLOCK, CONTROL_SSA_CONDITIONAL, ControlBlockKind, SSABlockKind,
+        CONTROL_BLOCK, CONTROL_SSA, CONTROL_SSA_CONDITIONAL, ControlBlockKind, SSABlockKind,
     )
 
     if block is None or book.page(block.page).cell(block.row, block.column) != SSABlockKind.SEQUENCE_HELPER:
         return None
     edges = book.edges_into(value)
-    if len(edges) != 2 or any(stage != CONTROL_SSA_CONDITIONAL for _, stage in edges):
+    # The mutation posts both edges in one control stage: CONTROL_SSA for an
+    # unconditional append (corpus c376), CONTROL_SSA_CONDITIONAL inside a
+    # branch or loop arm. The stage records where it was posted, not a
+    # different registration, so both admit the same exact (control, source).
+    stages = {stage for _, stage in edges}
+    if len(edges) != 2 or len(stages) != 1 or not stages <= {CONTROL_SSA, CONTROL_SSA_CONDITIONAL}:
         return None
     parents = {ref.page: ref for ref, _ in edges}
     control, source = parents.get(CONTROL_BLOCK), parents.get(SSA_VALUE)

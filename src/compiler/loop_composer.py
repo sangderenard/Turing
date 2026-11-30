@@ -583,6 +583,125 @@ def _post_loop_carried_binding(
     )
 
 
+def selected_loop_return_sources(book, graph, result_id):
+    """Read a single authored return rewritten to its exact carried result."""
+    from .concordance_declarations import (
+        BindingFact, CANONICAL_VALUE, ContainerKind, INGESTION_VALUE, LOOP_CARRIED_BINDING,
+        LOOP_COMPOSER, LOOP_RESULT_PORT_BINDING, NAME_BINDING, PROCESS_GRAPH_OPERANDS,
+        READ_SCOPE_FORK, RETURN_SITE_CONTAINER, RETURN_SITE_SLOT, SCOPE_ORIGIN, ScopeFork,
+    )
+    from .identity_concordance import Ref, _canonical_identity_base
+
+    target = graph.G
+    scope = tuple(target.graph.get("lexical_read_scope") or ())
+    if not scope:
+        return ()
+
+    def current(page, row):
+        ref = book.latest_ref(page, row)
+        return (None, None) if ref is None else (ref, book.page(page).cell(row, ref.column))
+
+    result, fact = current(CANONICAL_VALUE, (scope, result_id))
+    port, binding = current(LOOP_RESULT_PORT_BINDING, (scope, result_id))
+    edges, operands = current(PROCESS_GRAPH_OPERANDS, (scope, result_id))
+    data = target.nodes.get(result_id, {})
+    if (None in (result, port, edges) or not isinstance(fact, tuple) or fact[:2] != ("LoopResult", "loopresult")
+            or not isinstance(binding, str) or not binding
+            or (result, LOOP_COMPOSER) not in book.edges_into(port)
+            or data.get("type") != "LoopResult"
+            or tuple(role for _, role in operands) != ("control", "value")):
+        return ()
+    (loop, _), (update, _) = operands
+    if any(ref.page != CANONICAL_VALUE or ref.row[0] != scope
+           or book.latest_ref(ref.page, ref.row) != ref for ref in (loop, update)):
+        return ()
+    loop_id, update_id = loop.row[1], update.row[1]
+    live_ports = tuple(data.get("parents") or ())
+    attributes = data.get("attributes") or {}
+    if (len(live_ports) != 2 or set(live_ports) != {(loop_id, "control"), (update_id, "value")}
+            or attributes.get("binding_name") != binding or attributes.get("loop_id") != loop_id
+            or attributes.get("result_kind") != "carried"
+            or not {result, loop, update} <= {ref for ref, _ in book.edges_into(edges)}):
+        return ()
+
+    carried = book.page(LOOP_CARRIED_BINDING)
+    match = tuple(row for row in carried.scope_rows(scope)
+                  if row[1] == loop_id and binding in (carried.latest(row) or ()))
+    if len(match) != 1:
+        return ()
+    carry_row, = match
+    carry, names = current(LOOP_CARRIED_BINDING, carry_row)
+    if carry is None or names != (binding,) or carry_row[2] != update_id:
+        return ()
+    seed_id = carry_row[3]
+    loop_data = target.nodes.get(loop_id, {})
+    loop_attributes = loop_data.get("attributes") or {}
+    authored_carries = loop_attributes.get("loop_carried_bindings") or {}
+    result_ports = loop_attributes.get("loop_result_ports") or {}
+    if (authored_carries.get(binding) != (seed_id, update_id)
+            or result_ports.get(binding) != result_id
+            or tuple(name for name, value in result_ports.items() if value == result_id) != (binding,)):
+        return ()
+    seed, _ = current(CANONICAL_VALUE, (scope, seed_id))
+    minted = book.mint_of(result)
+    if (seed is None or seed == update or minted is None or minted[0].name != "loop_result_port"
+            or minted[1] not in ((loop,), (carry,))):
+        return ()
+    carry_parents = {ref for ref, stage in book.edges_into(carry) if stage == LOOP_COMPOSER}
+    if loop not in carry_parents:
+        return ()
+    versions = {}
+    for ref in carry_parents:
+        if ref.page != NAME_BINDING or ref.row[:2] != (scope, binding):
+            continue
+        current_ref, version = current(NAME_BINDING, ref.row)
+        if current_ref != ref or not isinstance(version, BindingFact) or version.value_id in versions:
+            return ()
+        versions[version.value_id] = ref
+    if set(versions) != {seed_id, update_id}:
+        return ()
+
+    sites = target.graph.get("return_site_spans") or {}
+    if len(sites) != 1:
+        return ()
+    site, = sites
+    if (not isinstance(site, Ref) or site.page != INGESTION_VALUE
+            or book.latest_ref(site.page, site.row) != site):
+        return ()
+    returned_name = graph.node_map.get(site.row[1])
+    if not isinstance(returned_name, ast.Name) or returned_name.id != binding:
+        return ()
+    row = (scope, site, 0)
+    container, kind = current(RETURN_SITE_CONTAINER, (scope, site))
+    slot, payload = current(RETURN_SITE_SLOT, row)
+    if kind != ContainerKind.VALUE or slot is None or payload != result:
+        return ()
+    slot_parents = {ref for ref, stage in book.edges_into(slot) if stage == LOOP_COMPOSER}
+    previous = tuple(ref for ref in slot_parents
+                     if ref.page == RETURN_SITE_SLOT and ref.row == row and ref.column + 1 == slot.column)
+    if len(previous) != 1 or not {result, site} <= slot_parents:
+        return ()
+    previous, = previous
+    before = book.page(RETURN_SITE_SLOT).cell(row, previous.column)
+    inherited = ()
+    if before != update:
+        origin, fork = current(SCOPE_ORIGIN, (scope,))
+        if (not isinstance(fork, ScopeFork) or not fork.copy_on_read or fork.projection is not None
+                or not isinstance(before, Ref) or before.page != CANONICAL_VALUE
+                or before.row != (tuple(fork.source_scope), update_id)
+                or _canonical_identity_base(book, update) != before
+                or book.latest_ref(before.page, before.row) != before):
+            return ()
+        original, original_value = current(RETURN_SITE_SLOT, (tuple(fork.source_scope), site, 0))
+        if original is None or original_value != before or (original, READ_SCOPE_FORK) not in book.edges_into(previous):
+            return ()
+        inherited = (origin, original, before)
+    return (
+        result, port, edges, loop, carry, seed, update, versions[seed_id], versions[update_id],
+        site, container, slot, previous, *inherited,
+    )
+
+
 def _post_loop_region_membership(
     graph: Any, loop_id: int, region_indices: tuple,
 ) -> None:

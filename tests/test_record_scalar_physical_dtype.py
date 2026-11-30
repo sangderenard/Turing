@@ -69,3 +69,57 @@ def test_constant_initialised_field_slot_has_int64_physical_layout():
 def test_python_spellings_and_labels_are_not_physical_evidence():
     assert {"int64", "float64", "bool"} <= _NATIVE_SCALAR_FIELD_DTYPES
     assert not {"int", "float", "row", "S", None} & _NATIVE_SCALAR_FIELD_DTYPES
+
+
+METHOD_SOURCE = '''
+class S:
+    def __init__(self):
+        self.check = 0
+
+    def use(self, hi: int):
+        self.check = (self.check * 31 + hi) % 1000003
+        return self.check
+
+
+def root(n: int):
+    s = S()
+    return s.use(n)
+'''
+
+
+def test_field_reload_after_store_has_physical_dtype_and_runs(tmp_path):
+    # Issue 6116ccdf0a7c46109684ba357cd60e39 (variant v5): ``use`` stores
+    # ``self.check`` and then returns ``self.check``.  The reload after the
+    # store got storage/rank from its linked field contract
+    # (_publish_linked_field_physical_rows) but no physical dtype, so C
+    # emission refused ``use__specialized`` value 9 with
+    # missing_physical_dtype.
+    import numpy as np
+
+    module, _, exports = lower_ast_source_to_ssa(
+        METHOD_SOURCE, "root", name="record_field_reload_physical",
+        extraction_contract=ExtractionContract(CONTRACT),
+        progress=lambda message: None, progress_bars=False,
+    )
+    artifact = emit_ssa_to_c(module, exports[0])
+    assert not artifact.shortfalls, artifact.shortfalls
+    root = module.functions[exports[0]]
+    outputs = [
+        value
+        for block in root.blocks.values()
+        for instruction in block.instrs
+        if instruction.op == "Ret" and not instruction.attributes.get("fault_exit")
+        for value in instruction.args
+    ]
+    assert len(outputs) == 1
+    parameters = dict(root.metadata["parameter_names"])
+    artifact.compile(tmp_path / "native")
+    for n in (0, 7, 1000010):
+        execution = artifact.prepare_execution(
+            {parameters["n"]: np.array(n, dtype=np.int64)}
+        ).run()
+        namespace = {}
+        exec(METHOD_SOURCE, namespace)
+        expected = namespace["root"](n)
+        got = int(execution.buffers[int(outputs[0].id)].reshape(-1)[0])
+        assert got == expected, (n, got, expected)

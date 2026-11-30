@@ -40693,8 +40693,10 @@ def _callsite_literal_shell_type(
             else:
                 # The cells of THIS callsite's argument prove the copy's
                 # literal (design 7.1) and the authored formal's literal.
-                specialization_cells[parameter] = _argument_identity_cells(
-                    caller, int(parent),
+                from ..common.tensors.topological_reducer import node_identity_cell
+                specialization_cells[parameter] = (
+                    node_identity_cell(caller, int(node_id)),
+                    *_argument_identity_cells(caller, int(parent)),
                 )
                 declared_dtype = _source_declared_scalar_dtype(
                     caller, int(parent),
@@ -41624,9 +41626,13 @@ class ProcessGraphGLSLDeployment(TiledObject):
                 incumbent_planned = planned_callsite_shells.get(
                     planned_identity
                 )
+                from .native_tensor_family import concord_numpy_liked_arange_activation
+
                 if incumbent_planned is not None:
-                    owner.callsite_function_shells[node_id] = (
-                        incumbent_planned
+                    owner.callsite_function_shells[node_id] = incumbent_planned
+                    concord_numpy_liked_arange_activation(
+                        owner.process_graph, int(node_id), reference,
+                        incumbent_planned.process_graph,
                     )
                     continue
                 planned = shell_type(
@@ -41646,6 +41652,10 @@ class ProcessGraphGLSLDeployment(TiledObject):
                 # instead of unfolding the same subtree once per path.
                 planned_callsite_shells[planned_identity] = planned
                 owner.callsite_function_shells[node_id] = planned
+                concord_numpy_liked_arange_activation(
+                    owner.process_graph, int(node_id), reference,
+                    planned.process_graph,
+                )
                 plan_callsites(
                     planned,
                     (*active_references, reference),

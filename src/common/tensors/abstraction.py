@@ -3592,9 +3592,17 @@ try:
     AbstractTensor.randoms = staticmethod(_wrap_creation_fn("randoms", AbstractTensor.randoms))
 except Exception:
     pass
+_ARANGE_CREATION_INSTALLATION = None
 try:
-    # Ensure arange/range also support requires_grad + tape and force global tape when requested
-    AbstractTensor.arange = staticmethod(_wrap_creation_fn("arange", AbstractTensor.arange))
+    # Ensure arange/range also support requires_grad + tape and force global tape when requested.
+    _arange_original = AbstractTensor.arange
+    _arange_descriptor = staticmethod(_wrap_creation_fn("arange", _arange_original))
+    AbstractTensor.arange = _arange_descriptor
+    _ARANGE_CREATION_INSTALLATION = (
+        _arange_descriptor, _arange_original, _arange_descriptor.__func__.__code__,
+        _arange_original.__code__, _attach_requires_and_record,
+        _attach_requires_and_record.__code__,
+    )
 except Exception:
     pass
 try:
