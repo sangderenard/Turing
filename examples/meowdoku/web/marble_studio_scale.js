@@ -1,4 +1,5 @@
 import {TABLE_TOP_Y} from './marble_studio_table.js';
+import {reliefCenterHeight} from './marble_relief.js';
 import {FOCUS_MIN_M, FOCUS_MAX_M} from './marble_lens_controls.js';
 
 export const LEGACY_STUDIO_UNIT_M = .11 / 3.45;
@@ -16,7 +17,7 @@ export function validateStudioScale(value) {
   return {version: 1, mode: 'fixed', unitMm: value.unitMm};
 }
 
-export function studioScaleTransform(state, radiusMm, tableEnabled) {
+export function studioScaleTransform(state, radiusMm, tableEnabled, relief) {
   state = validateStudioScale(state);
   if (!Number.isFinite(radiusMm) || radiusMm < .1 || radiusMm > 200)
     throw new RangeError('Marble radius must be between 0.1 and 304.8 mm');
@@ -25,7 +26,7 @@ export function studioScaleTransform(state, radiusMm, tableEnabled) {
   const subjectRadius = radiusM / unitM;
   // Table-on sets maintain bottom contact, not a centre lock. Table-off
   // retains its original origin, including legacy floor-level photographs.
-  const subjectCenter = [0, tableEnabled ? TABLE_TOP_Y + subjectRadius : 0, 0];
+  const subjectCenter = [0, tableEnabled ? TABLE_TOP_Y + reliefCenterHeight(relief) + subjectRadius : 0, 0];
   return {unitM, radiusM, subjectRadius, subjectCenter,
     fovDegrees: state.mode === 'legacy' && !tableEnabled ? 18 : 360 / 7};
 }

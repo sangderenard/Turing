@@ -1,3 +1,5 @@
+import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marble_relief.js';
+import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows} from './studio_scene_builder.js';
@@ -561,6 +563,35 @@ function objectLibraryControls() {
   window.addEventListener("beforeunload",event=>{if(objectAutosave.dirty){event.preventDefault();event.returnValue="";}});
   run(refreshObjects);
   setupObjSubjects(run);
+  setupReliefControls(run);
+}
+function setupReliefControls(run){
+  const place=packet=>{
+    const mount=$('relief-mount').value,width=$('relief-width').valueAsNumber,height=$('relief-height').valueAsNumber;
+    readRelief(packet);
+    studioLighting.table.setRelief({mount,width,height,packet});
+    const current=studioLighting.table.getState().relief;
+    if(current?.packet!==packet||current.width!==width||current.height!==height||current.mount!==mount)
+      throw Error('Studio rejected this relief placement.');
+    $('relief-status').textContent='Mounted on '+mount+'.';
+  };
+  const action=fn=>()=>run(async()=>{try{await fn();}catch(e){$('relief-status').textContent=e.message;throw e;}});
+  $('relief-obj').onclick=action(async()=>{
+    const digest=$('obj-asset').value;if(!digest)throw Error('Choose a heightfield in the OBJ library.');
+    place(packetFromObj((await ensureObjAsset(digest)).geometry));
+  });
+  $('relief-depth-file').onchange=action(async()=>{
+    const file=$('relief-depth-file').files[0];if(!file)return;
+    const id=ids[$('relief-material').value],stride=tables.pbr.table.floats_per_record;
+    place(await depthImagePacket(file,Array.from(tables.pbr.data.slice(id*stride,id*stride+16))));
+    $('relief-depth-file').value='';
+  });
+  $('relief-material').replaceChildren(...Object.keys(ids).filter(n=>read('pbr',ids[n],5)===0&&read('pbr',ids[n],7)===1).sort().map(n=>new Option(n.replaceAll('_',' '),n)));
+  $('relief-material').value='white_plaster';
+  for(const id of ['relief-mount','relief-width','relief-height'])$(id).onchange=action(()=>{
+    const current=studioLighting.table.getState().relief;if(current)place(current.packet);
+  });
+  $('relief-clear').onclick=action(()=>{studioLighting.table.setRelief(null);$('relief-status').textContent='Relief removed.';});
 }
 async function refreshObjSubjects(selected='') {
   const response=await fetch('/api/obj_assets',{cache:'no-store'});
@@ -594,7 +625,7 @@ function setupObjSubjects(run) {
     $('coverage').value='0';$('band-count').value='0';$('object-name').value=asset.name;
     opticalControls?.restore({});
     rebuild();syncMaterial();objectEdited();
-    objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; solid optics and mechanics are not certified.${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
+    objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; optical closure is checked at exposure. Mechanics are unavailable.${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
   }));
   $('obj-upload').addEventListener('click',()=>run(async()=>{
     const file=$('obj-file').files[0],mtl=$('obj-mtl').files[0];
@@ -852,7 +883,8 @@ function mountStageProgrammer() {
 }
 function studioSubjectTransform(saved = false, channel = saved ? "exposure" : "studio") {
   const radiusMm = saved && savedPhotoRadius !== null ? savedPhotoRadius * 1000 : Number($("radius-mm").value);
-  return studioScaleTransform(studioRenderState(channel)?.scale ?? studioLighting?.scale?.getState() ?? defaultStudioScale(), radiusMm, studioTableState(channel).enabled);
+  const table=studioTableState(channel);
+  return studioScaleTransform(studioRenderState(channel)?.scale ?? studioLighting?.scale?.getState() ?? defaultStudioScale(),radiusMm,table.enabled,table.relief);
 }
 function studioPreviewSubjectTransform() {
   try {lastPreviewSubjectTransform = studioSubjectTransform();}
@@ -968,6 +1000,11 @@ function rebuildShopMeshes() {
   return geometry;
 }
 function rebuildTable() {
+  const r=studioTableState('studio').relief;
+  if(r){
+    writeReliefRows({data:tables.pbr.data,stride:tables.pbr.table.floats_per_record},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,r);
+    tables.pbr.update();
+  }
   dispose(tableOpaque); const opaque=[]; tableTransparentFaces=[];
   // Free-standing gobos share the existing furniture partition and world-space
   // glass sort, including when their front and back use different materials.
@@ -1198,6 +1235,7 @@ function syncMaterial() {
   opticalControls?.refresh();
 }
 function rebuild(options = {}) {
+  if ($("base-shape").value === "obj") $("photo-sphere-coverage").value = "mesh";
   // Initial geometry construction must not discard a resumed finished photo.
   if (options.invalidatePhoto !== false && !applyingObject) { photo.stale(); objectEdited(); }
   const design=readSubjectDesign();
@@ -1775,6 +1813,7 @@ function frame(now=0) {
     integer(P,"uShadowEnabled",0); integer(P,"uShadowLightCount",0);
     gl.uniformMatrix4fv(loc(P,"uShadowMatrices[0]"),false,identity());
     gl.vertexAttribI4i(4,0,0,0,0); gl.vertexAttribI4i(5,1,0,0,0); gl.vertexAttrib3f(6,0,0,0); gl.vertexAttrib2f(3,0,0);
+    gl.vertexAttribI4ui(7,0,0,0,0);
     gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND); gl.depthMask(true);
     if (!simOn && tableOpaque?.count) {
@@ -1903,7 +1942,7 @@ async function boot() {
   try {
     if (!gl) return;
     const [vertex,fragment,assets]=await Promise.all([
-      fetch("shaders/base_material.webgl.vert.glsl").then((r)=>{ if(!r.ok) throw Error(`vertex shader ${r.status}`); return r.text(); }),
+      fetch("shaders/base_material.webgl.studio.vert.glsl").then((r)=>{ if(!r.ok) throw Error(`vertex shader ${r.status}`); return r.text(); }),
       fetch("shaders/base_material.webgl.shadow.frag.glsl").then((r)=>{ if(!r.ok) throw Error(`fragment shader ${r.status}`); return r.text(); }),
       fetch("assets.json").then((r)=>{ if(!r.ok) throw Error(`materials ${r.status}`); return r.json(); })]);
     loading?.initializing("Marble Studio shaders and materials");
@@ -1949,7 +1988,7 @@ async function boot() {
     {
       const texStride=tables.texstack.table.floats_per_record;
       const texBase=(slot)=>(FIXTURE_MAT_BASE+slot)*texStride;
-      for (let slot=0;slot<STUDIO_RUNTIME_MATERIAL_ROWS;slot++) {
+      for (let slot=0;slot<STUDIO_RELIEF_MATERIAL_BASE;slot++) {
         const b=texBase(slot);
         for (let i=0;i<texStride;i++) tables.texstack.data[b+i]=0;
         tables.texstack.data[b+0]=-1; tables.texstack.data[b+1]=-1; tables.texstack.data[b+3]=-1; // emit/color/remit layer: no UV texture
@@ -1963,6 +2002,9 @@ async function boot() {
       }
       tables.texstack.update();
     }
+    const ph=tables.phong,phStride=ph.table.floats_per_record;
+    for(let i=0;i<16;i++)ph.data.copyWithin((FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE+i)*phStride,ids.white_plaster*phStride,(ids.white_plaster+1)*phStride);
+    ph.update();
     const names=Object.keys(ids).filter((name)=>Number.isInteger(ids[name])).sort();
     for (const [select,initial] of [["shell","marble_clear_glass"],["confetti-material","metal_gold"],["mark-material","metal_gold"],["backdrop-material","stone_onyx"],
       ["floor-material-a","white_plaster"],["floor-material-b","white_plaster"],

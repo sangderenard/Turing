@@ -1,0 +1,11 @@
+{
+  "label": "Studio Phong · default cat’s-eye marble orbit",
+  "file": "studio-default-marble.mp4",
+  "mime": "video/mp4",
+  "source": "Full orbit of Marble Studio’s default subject and lighting, with focus on the near glass surface for each frame.",
+  "orbitSteps": 240,
+  "width": 1280,
+  "height": 960,
+  "exposureEV": -2.5,
+  "apertureRadiusM": 0.00010
+}

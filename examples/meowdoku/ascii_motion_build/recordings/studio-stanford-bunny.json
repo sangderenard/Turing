@@ -1,0 +1,13 @@
+{
+  "label": "Studio Phong \u00b7 Stanford Bunny in jade",
+  "file": "studio-stanford-bunny.mp4",
+  "mime": "video/mp4",
+  "source": "Stanford Bunny, Stanford Computer Graphics Laboratory (Stanford Scan). OBJ conversion and hole repair by Morgan McGuire, Computer Graphics Archive. https://graphics.stanford.edu/data/3Dscanrep/ https://casual-effects.com/data/ https://github.com/burito/models/tree/e55a5f84fe6d140a87b7df741077e3fa69e98f9a/bunny",
+  "obj": "17da289976dbf54a2992a6bb170a9429c704ec8e565b91e5aaaf22f26b67b6c6",
+  "orbitSteps": 144,
+  "width": 1280,
+  "height": 960,
+  "exposureEV": -1.5,
+  "apertureRadiusM": 0.0001,
+  "shell": "stone_jade"
+}

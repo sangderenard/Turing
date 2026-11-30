@@ -21,6 +21,10 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 <div id="persistence-row" hidden><label for="persistence">Ghost persistence · <output id="persistence-value">55%</output></label><input id="persistence" type="range" min="0" max="95" value="55"></div>
 <div id="decay-row"><label for="decay">Weight decay per update · <output id="decay-value">0.5%</output></label><input id="decay" type="range" min="0" max="100" step="0.1" value="0.5"></div>
 <button type="button" id="clear-weights">Clear weights</button>
+<button type="button" id="share" disabled>Share settings</button>
+<output id="share-status" aria-live="polite"></output>
+<input id="share-url" hidden readonly aria-label="Configuration link">
+<button type="button" id="start-camera" hidden>Start this device’s camera</button>
 <button hidden type="button" id="stop-camera">Stop camera</button>
 <dl class="readout"><div><dt>Display pass</dt><dd id="display-pass">—</dd></div><div id="fallback-row" hidden><dt>Fast-only frames</dt><dd id="fallback-count">0</dd></div><div id="learning-row" hidden><dt>Trained channel sites</dt><dd id="site-count">0</dd></div><div id="tier-row" hidden><dt title="Direct learning steps in Fast, Refined, Plastic order">Fast / Refined / Plastic updates</dt><dd id="tier-counts">0 / 0 / 0</dd></div><div><dt>Glyph cell</dt><dd id="cell">—</dd></div><div><dt>Grid</dt><dd id="grid">—</dd></div><div><dt>Frames/s</dt><dd id="fps">—</dd></div></dl></aside></section>
 <footer><button type="button" id="toggle" disabled>Pause</button><span id="status" role="status">Loading checkpoint…</span><time id="time"></time></footer></main>
@@ -47,6 +51,44 @@ let nextImageAt=0,imageLoops=0,imagePending=false,imageEnded=false,deferredFrame
 let fullFrame=true,raster,mode='clock';
 let playing=!matchMedia('(prefers-reduced-motion: reduce)').matches, elapsed=0,lastTick=0,lastFrame=0,frames=0,statsAt=0,lastVideo=-1,generation=0;
 let videoFrame=0,frameCallback;
+const sharedControls=['detail','pace','ghost','persistence','decay'];
+let waitingForMedia=false;
+function settingsLink(){
+  const params=new URLSearchParams({v:'1',source:picker.value,profile:adaptive?'adaptive':profile.name,playing:playing?'1':'0'});
+  for(const id of sharedControls)params.set(id,el(id).value);
+  const url=new URL(location.href);url.search='';url.hash=params.toString();return url.href;
+}
+function restoreSettings(){
+  const params=new URLSearchParams(location.hash.slice(1));
+  if(params.get('v')!=='1')return;
+  for(const id of sharedControls){
+    const input=el(id),value=params.get(id);
+    if(value===null||value==='')continue;
+    if(input.options){
+      if([...input.options].some(o=>o.value===value))input.value=value;
+    }else if(Number.isFinite(Number(value))&&+value>=+input.min&&+value<=+input.max)input.value=value;
+  }
+  const name=params.get('profile'),index=model.profiles.findIndex(p=>p.name===name);
+  if(name==='adaptive'||index>=0)profilePicker.value=name==='adaptive'?'adaptive':String(index);
+  if(['0','1'].includes(params.get('playing')))playing=params.get('playing')==='1';
+  const source=params.get('source');
+  if(source==='image'||source==='local')picker.add(new Option(source==='image'?'Local image':'Local video',source));
+  if([...picker.options].some(o=>o.value===source))picker.value=source;
+  waitingForMedia=['image','local','camera'].includes(picker.value);
+  el('decay-value').textContent=el('decay').value+'%';
+  el('persistence-value').textContent=el('persistence').value+'%';
+  el('persistence-row').hidden=el('ghost').value==='off';
+}
+async function shareSettings(){
+  const url=settingsLink(),status=el('share-status'),manual=el('share-url');
+  status.textContent='';manual.hidden=true;
+  if(typeof navigator.share==='function'){
+    try{await navigator.share({title:'ASCII motion settings',url});return;}
+    catch(error){if(error.name==='AbortError')return;}
+  }
+  try{await navigator.clipboard.writeText(url);status.textContent='Settings link copied.';}
+  catch{manual.value=url;manual.hidden=false;manual.select();status.textContent='Copy this settings link.';}
+}
 function imageMode(){return mode==='image'||mode==='still-robot';}
 function still(){return imageMode()&&imageSource?.count===1;}
 function pace(){
@@ -211,7 +253,7 @@ async function advanceImage(){
     if(rev===generation){playing=false;imageEnded=true;transport();statusLine.textContent='Could not decode image frame '+(next+1)+'.';}
   }finally{if(rev===generation)imagePending=false;}
 }
-async function changeSource(){
+async function changeSource(keepPlayback=false){
   pipeline?.close();pipeline=null;generation++;video.pause();mode=picker.value;elapsed=0;lastTick=0;el('time').textContent='';fullFrame=true;
   if(cameraStream){cameraStream.getTracks().forEach(track=>track.stop());cameraStream=null}
   video.srcObject=null;
@@ -220,6 +262,13 @@ async function changeSource(){
   if(frameCallback!==undefined)video.cancelVideoFrameCallback(frameCallback);
   videoFrame=0;frameCallback=undefined;
   const rev=generation;
+  el('start-camera').hidden=!(waitingForMedia&&mode==='camera');
+  if(waitingForMedia){
+    stopButton.hidden=true;pause.disabled=true;configure(1,1);
+    statusLine.textContent=mode==='camera'?'Start your camera to use these settings.':'Open a local file to use these settings.';
+    return;
+  }
+  pause.disabled=false;
   if(imageMode()){
     video.onloadeddata=video.onerror=null;video.removeAttribute('src');video.load();
     ctx.clearRect(0,0,src.width,src.height);out.clearRect(0,0,dst.width,dst.height);
@@ -254,7 +303,7 @@ async function changeSource(){
         if(rev!==generation){stream.getTracks().forEach(track=>track.stop());return}
         cameraStream=stream;
         for(const track of stream.getVideoTracks())track.onended=()=>{if(rev===generation)leaveCamera('Camera disconnected.')};
-        video.srcObject=stream;playing=true;transport();
+        video.srcObject=stream;if(!keepPlayback)playing=true;transport();
       }catch(error){
         if(rev===generation)leaveCamera(error.name==='NotAllowedError'?'Camera permission was declined.':error.name==='NotFoundError'?'No camera found.':'Camera unavailable. Check your device and try again.');
       }
@@ -309,8 +358,14 @@ async function start(){
   }
   if(demo==='still'){picker.value='still-robot';playing=true;}
   if(recordings.has(demo)){picker.value=demo;playing=true;}
+  restoreSettings();
+  window.addEventListener('hashchange',()=>{
+    if(new URLSearchParams(location.hash.slice(1)).get('v')==='1')location.reload();
+  });
   activateProfile();profilePicker.onchange=()=>{activateProfile();resize()};
-  picker.onchange=changeSource;
+  picker.onchange=()=>{waitingForMedia=(picker.value==='image'&&!imageFile)||(picker.value==='local'&&!localUrl);changeSource();};
+  el('share').disabled=false;el('share').onclick=shareSettings;
+  el('start-camera').onclick=()=>{waitingForMedia=false;changeSource(true);};
   detail.onchange=resize;
   stopButton.onclick=()=>leaveCamera('Camera stopped.');
   window.addEventListener('pagehide',e=>{if(mode==='camera')leaveCamera('Camera stopped.');pipeline?.close();pipeline=null;
@@ -323,12 +378,13 @@ async function start(){
     const key=isImage?'image':'local';
     if(!picker.querySelector('[value='+key+']'))picker.add(new Option(isImage?'Local image':'Local video',key));
     if(isImage){
-      imageFile=item;profilePicker.value='adaptive';activateProfile();playing=true;
+      imageFile=item;
+      if(!waitingForMedia){profilePicker.value='adaptive';activateProfile();playing=true;}
     }else{
       if(localUrl)URL.revokeObjectURL(localUrl);
       localUrl=URL.createObjectURL(item);localVideoName=item.name;
     }
-    picker.value=key;changeSource();
+    waitingForMedia=false;picker.value=key;changeSource();
   };
   el('pace').onchange=pace;
   el('decay').oninput=()=>{el('decay-value').textContent=el('decay').value+'%';pipeline?.setDecay(Number(el('decay').value));};

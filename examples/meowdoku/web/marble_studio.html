@@ -420,10 +420,19 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
   <h2>Supplied subject</h2><div class="grid">
     <label class="wide">OBJ library<select id="obj-asset"><option value="">Choose a supplied OBJ</option></select></label>
     <button id="obj-refresh" type="button">Refresh OBJ library</button><button id="obj-use" type="button">Use subject</button>
+    <label>Relief placement<select id="relief-mount"><option value="table">Plaque on product table</option><option value="floor">Plaque on floor</option></select></label>
+    <label>Relief width (Studio units)<input id="relief-width" type="number" min="0.01" max="20" step="0.01" value="0.16"></label>
+    <label>Relief height (Studio units)<input id="relief-height" type="number" min="0" max="2" step="0.001" value="0.006"></label>
+    <button type="button" id="relief-obj">Mount selected heightfield OBJ</button>
+    <label>Depth image material<select id="relief-material"></select></label>
+    <label>Local depth image<input type="file" accept="image/*" id="relief-depth-file"></label>
+    <button type="button" id="relief-clear">Remove relief</button><output id="relief-status" role="status"></output>
+    <a class="wide" href="stanford-bunny.obj" download>Download the Stanford Bunny OBJ</a>
+    <p class="wide">Stanford Computer Graphics Laboratory scan. Hole-filled OBJ edition by Morgan McGuire, <a href="https://casual-effects.com/data/">Computer Graphics Archive</a>.</p>
     <label>OBJ file<input id="obj-file" type="file" accept=".obj"></label>
     <label>Optional MTL<input id="obj-mtl" type="file" accept=".mtl"></label>
     <button id="obj-upload" type="button">Save OBJ privately</button>
-    <p class="wide">Supplied geometry is kept as supplied, with flat face normals and a Studio shell material override. No automatic hole repair or solid certification. Mass, inertia and rolling remain unavailable. Original source materials stay in the asset.</p>
+    <p class="wide">Supplied geometry is kept as supplied, with flat face normals and a Studio shell material override. Optical exposures check shell closure and outward winding. Mass, inertia and rolling remain unavailable. Original source materials stay in the asset.</p>
   </div>
   <h2>Shape</h2><div class="grid">
     <label>Base solid<select id="base-shape"><option value="obj">Supplied OBJ subject</option><option value="marble" selected>Spherical marble</option><option value="d4">D4 tetrahedron</option><option value="d6">D6 cube</option><option value="d8">D8 octahedron</option><option value="d10">D10 trapezohedron</option><option value="d12">D12 dodecahedron</option><option value="d20">D20 icosahedron</option></select></label>

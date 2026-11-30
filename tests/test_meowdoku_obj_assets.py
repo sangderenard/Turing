@@ -42,7 +42,9 @@ def test_private_immutable_and_public_access(library):
     value = {'name': 'Triangle', 'obj': OBJ}
     digest = store.put(value, alice)['digest']
     assert store.put(value, alice)['duplicate']
-    assert store.entries() == [] and store.entries(bob) == []
+    for viewer in (None, bob):
+        assert [item['name'] for item in store.entries(viewer)] == ['Stanford Bunny']
+        assert not store.entries(viewer)[0]['owned']
     for user in (None, bob):
         with pytest.raises(obj_assets.AssetError) as exc:
             store.source(digest, user)
@@ -85,7 +87,7 @@ def test_imported_snapshots_and_photo_bind_source(library, tmp_path):
 def test_invalid_or_external_sources_refused(library, body):
     store, alice, _ = library
     with pytest.raises(obj_assets.AssetError): store.put(body, alice)
-    assert store.entries(alice) == []
+    assert [item['name'] for item in store.entries(alice)] == ['Stanford Bunny']
 
 
 def test_javascript_packet_matches_python(library, tmp_path):
@@ -126,21 +128,21 @@ def test_http_library_isolation_and_bounded_upload(tmp_path):
         connection.close()
         return status, raw
     try:
-        assert request('POST', '/api/obj_assets', body={'name':'T','obj':OBJ})[0] == 401
+        assert request('POST', '/api/obj_assets', body={'name':'T','obj':OBJ})[0] == 403
         status, raw = request('POST', '/api/obj_assets', alice, {'name':'T','obj':OBJ})
         assert status == 201, raw
         digest = json.loads(raw)['digest']
         for user in (None, bob):
-            assert json.loads(request('GET', '/api/obj_assets', user)[1]) == {'entries':[]}
+            assert [e['name'] for e in json.loads(request('GET', '/api/obj_assets', user)[1])['entries']] == ['Stanford Bunny']
             for suffix in ('', '/source', '/mtl'):
                 assert request('GET', '/api/obj_assets/' + digest + suffix, user)[0] == 404
         assert request('GET', '/api/obj_assets/' + digest + '/source', alice) == (200, OBJ.encode())
-        assert json.loads(request('GET', '/api/account/assets', alice)[1])['obj_assets'][0]['owned']
+        assert any(e['digest']==digest and e['owned'] for e in json.loads(request('GET', '/api/account/assets', alice)[1])['obj_assets'])
         sessions.obj_assets.publish(digest, alice, attribution='Alice test fixture')
-        assert json.loads(request('GET', '/api/obj_assets')[1])['entries'][0]['readOnly']
+        assert any(e['digest']==digest and e['readOnly'] for e in json.loads(request('GET', '/api/obj_assets')[1])['entries'])
         assert request('GET', '/api/obj_assets/' + digest + '/source') == (200, OBJ.encode())
         assert json.loads(request('GET', '/api/obj_assets/' + digest)[1])['geometry']['vertices']
-        assert request('POST', '/api/obj_assets', body={'name':'Guest', 'obj':OBJ})[0] == 401
+        assert request('POST', '/api/obj_assets', body={'name':'Guest', 'obj':OBJ})[0] == 403
         assert request('POST', '/api/obj_assets', alice, {'name':'T','obj':OBJ}, {'Content-Length': str(obj_assets.MAX_BYTES+1)})[0] == 413
     finally:
         httpd.shutdown(); httpd.server_close(); sessions.marble_photos._sweep_stop.set()

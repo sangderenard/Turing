@@ -37,6 +37,8 @@ from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN
 from .marble_camera_back import apply_camera_back
 
 MAX_UPLOAD_BYTES = 48 * 1024 * 1024
+MAX_METADATA_BYTES = 2 * 1024 * 1024
+MAX_CONFIG_WITH_FIXTURES = 8 * 1024 * 1024
 MAX_TRIANGLES = 500_000
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _IMAGE = re.compile(r"^preview-[0-9]{6}\.png$")
@@ -1029,7 +1031,7 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
     # this bounds JSON parsing/allocation before the geometry policy is read.
     # Whole upload stays within 48 MiB, including saved geometry; the final
     # combined marble + fixture count is checked by preflight_triangle_budget.
-    if reserved or not 2 <= config_size <= 2 * 1024 * 1024 or not 1 <= count <= MAX_TRIANGLES:
+    if reserved or not 2 <= config_size <= MAX_CONFIG_WITH_FIXTURES or not 1 <= count <= MAX_TRIANGLES:
         raise PhotoError("invalid MRP1 header")
     expected = 16 + config_size + count * (9 * 4 + 9 * 4 + 4)
     if len(raw) != expected:
@@ -1040,6 +1042,16 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
         raise PhotoError("invalid MRP1 config JSON") from None
     if not isinstance(request, dict):
         raise PhotoError("invalid photo request")
+    if config_size > MAX_METADATA_BYTES:
+        # Stage coordinates and triangle material IDs travel in the fixtures
+        # JSON. Keep the original metadata limit for everything else.
+        fixtures = request.get("fixtures")
+        if not isinstance(fixtures, dict):
+            raise PhotoError("photo metadata exceeds the size limit")
+        metadata = {**request, "fixtures": {k: v for k, v in fixtures.items()
+                                            if k not in ("vertices", "material_ids")}}
+        if len(json.dumps(metadata, separators=(",", ":")).encode("utf-8")) > MAX_METADATA_BYTES:
+            raise PhotoError("photo metadata exceeds the size limit")
     snapshot = request.get("object_snapshot")
     if snapshot is not None:
         # Exposure ownership needs an immutable validated source, not a library

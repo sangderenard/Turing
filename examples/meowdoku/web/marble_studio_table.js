@@ -1,4 +1,5 @@
 // Photography furniture, separate from the saved subject and particle course.
+import {validateRelief} from './marble_relief.js';
 export const TABLE_FLOOR_DROP = 3;
 export const TABLE_TOP_Y = -1;
 export const TABLE_THICKNESS = 0.12;
@@ -35,7 +36,8 @@ export function validateStudioTable(value, materialNames) {
   const skirt=value.skirt??{enabled:false,material:"black_felt"};
   if(!skirt || typeof skirt.enabled!=="boolean" || typeof skirt.material!=="string" ||
       (skirt.enabled && !new Set(materialNames).has(skirt.material)))throw new Error("Invalid table skirt settings");
-  return {version: 1, enabled: value.enabled, material: value.material, ...dimensions, skirt:{enabled:skirt.enabled,material:skirt.material}};
+  return {version: 1, enabled: value.enabled, material: value.material, ...dimensions, skirt:{enabled:skirt.enabled,material:skirt.material},
+    ...(value.relief?{relief:validateRelief(value.relief)}:{})};
 }
 // The original room floor is Y=-1.02 and the contact plane is Y=-1.
 // Height edits change the floor/supports, never the marble or tabletop.
@@ -157,6 +159,6 @@ export function createStudioTableControls(container, materialNames, onChange, va
   skirt.addEventListener("change",()=>change({...state,skirt:{...state.skirt,enabled:skirt.checked}}));
   skirtMaterial.addEventListener("change",()=>change({...state,skirt:{...state.skirt,material:skirtMaterial.value}}));
   sync();
-  return {getState: () => ({...state,skirt:{...state.skirt}}), setState(value) {state = validateStudioTable(value, materialNames); sync();},
+  return {setRelief(relief){const next={...state};if(relief)next.relief=relief;else delete next.relief;change(next);},getState: () => ({...state,skirt:{...state.skirt}}), setState(value) {state = validateStudioTable(value, materialNames); sync();},
     ownsControl: id => id === enabled.id || id === material.id || id===skirt.id || id===skirtMaterial.id || Object.values(dimensionInputs).some(input => id === input.id)};
 }

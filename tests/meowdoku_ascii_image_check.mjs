@@ -95,12 +95,26 @@ try{
   }
   await b.eval("picker.value='roll';changeSource()");
   assert(await b.eval("!imageSource&&!imageFrame&&el('pace-row').hidden"));
-  for(const [id,material] of [['studio-phong-solids','black felt'],['studio-jade-ruby-d20','jade']]){
+  for(const [id,material,width] of [['studio-phong-solids','black felt',480],['studio-jade-ruby-d20','jade',480],['studio-default-marble','marble',1280],['studio-stanford-bunny','Bunny',1280]]){
     assert(await b.eval(`[...picker.options].some(o=>o.value===${JSON.stringify(id)}&&o.text.includes(${JSON.stringify(material)}))`));
     await b.eval(`picker.value=${JSON.stringify(id)};picker.dispatchEvent(new Event('change'))`);
     await wait(`mode===${JSON.stringify(id)}&&video.currentSrc===recordings.get(mode).url&&video.currentTime>.15&&pipeline?.stats.frames>1`);
-    assert(await b.eval("statusLine.textContent===recordings.get(mode).label&&video.videoWidth===480"));
+    assert(await b.eval('statusLine.textContent===recordings.get(mode).label&&video.videoWidth==='+width));
   }
+  const share=await b.eval(`(async()=>{
+    el('decay').value='31';el('persistence').value='42';
+    Object.defineProperty(navigator,'share',{configurable:true,value:async({url})=>{window.sharedURL=url}});
+    el('share').click();return window.sharedURL;
+  })()`);
+  await b.goto(share);
+  await wait("document.querySelector('#share')?.disabled===false&&mode==='studio-stanford-bunny'&&video.videoWidth===1280");
+  assert.equal(await b.eval('settingsLink()'),share);
+  const local=new URL(share),params=new URLSearchParams(local.hash.slice(1));params.set('source','image');local.hash=params;
+  await b.goto(local.href);await wait("document.querySelector('#share')?.disabled===false&&mode==='image'&&waitingForMedia");
+  assert.equal(await b.eval("imageFile===undefined&&pause.disabled"),true);
+  params.set('source','camera');local.hash=params;await b.goto(local.href);
+  await wait("document.querySelector('#share')?.disabled===false&&mode==='camera'&&waitingForMedia");
+  assert(await b.eval("!cameraStream&&!el('start-camera').hidden"));
   assert.deepEqual(b.logs.filter(v=>v.startsWith('EXCEPTION')),[]);
   console.log(JSON.stringify({still,steps:events.map(e=>e[0]),ghost,animations:['GIF','APNG']}));
 }finally{b.close();}

@@ -107,8 +107,8 @@ export function prepareOpticalSnapshot(snapshot,mesh,shell) {
     if(d.region_media||d.optical_media)throw new RangeError('Legacy mode cannot contain active optical media.');
     return;
   }
-  if(!['marble','d4','d6','d8','d10','d12','d20'].includes(d['base-shape'])||+d.coverage!==0||+d['band-count']!==0||+snapshot.physical['radius-mm']<1)
-    throw new RangeError('Optical volumes require an uncoated generated host with radius at least 1 mm.');
+  if(!['marble','d4','d6','d8','d10','d12','d20','obj'].includes(d['base-shape'])||+d.coverage!==0||+d['band-count']!==0||+snapshot.physical['radius-mm']<1)
+    throw new RangeError('Optical volumes require an uncoated host with radius at least 1 mm.');
   if(d['base-shape']!=='marble'&&+d['bubble-count']>0)throw new RangeError('Optical die bubbles are not yet supported.');
   const regions=regionMediaFromGeometry(mesh,shell,a.mode);
   const {materials}=authoredOpticalMedia(a.materials,regions);

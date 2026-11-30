@@ -1,5 +1,6 @@
 """Immutable owner-scoped OBJ sources, parsed by Spectral's existing importer."""
 from __future__ import annotations
+from functools import lru_cache
 import hashlib
 import importlib.util
 import json
@@ -14,6 +15,19 @@ import numpy as np
 MAX_BYTES = 16 * 1024 * 1024
 MAX_TRIANGLES = 500000
 _DIGEST = re.compile(r'^[0-9a-f]{64}$')
+
+_BUNNY_OBJ = Path(__file__).with_name('web') / 'stanford-bunny.obj'
+_BUNNY_DIGEST = '17da289976dbf54a2992a6bb170a9429c704ec8e565b91e5aaaf22f26b67b6c6'
+_BUNNY_CREDIT = 'Stanford Bunny, Stanford Computer Graphics Laboratory (Stanford Scan). OBJ conversion and hole repair by Morgan McGuire, Computer Graphics Archive. https://graphics.stanford.edu/data/3Dscanrep/ https://casual-effects.com/data/ https://github.com/burito/models/tree/e55a5f84fe6d140a87b7df741077e3fa69e98f9a/bunny'
+
+
+@lru_cache(maxsize=1)
+def _bunny_source():
+    data = _BUNNY_OBJ.read_bytes()
+    if hashlib.sha256(data).hexdigest() != _BUNNY_DIGEST:
+        raise AssetError('Bundled Stanford Bunny identity mismatch', 500)
+    return data.decode('ascii')
+
 
 class AssetError(ValueError):
     def __init__(self, message, status=400):
@@ -59,6 +73,9 @@ class Store:
     def _record(self, digest):
         if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
             raise AssetError('OBJ asset unavailable', 404)
+        if digest == _BUNNY_DIGEST:
+            return {'owner': 'studio-example', 'name': 'Stanford Bunny', 'obj': _bunny_source(),
+                    'mtl': None, 'visibility': 'public', 'attribution': _BUNNY_CREDIT}
         try:
             value = json.loads((self.directory / (digest + '.json')).read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -80,7 +97,7 @@ class Store:
             raise AssetError('OBJ asset unavailable', 404)
         out = {'digest': digest, 'name': value['name'], 'visibility': value['visibility'],
                'owned': account_id == value['owner'], 'readOnly': True,
-               'source_sha256': hashlib.sha256(value['obj'].encode('utf-8')).hexdigest(),
+               'source_sha256': digest if digest == _BUNNY_DIGEST else hashlib.sha256(value['obj'].encode('utf-8')).hexdigest(),
                'has_mtl': value['mtl'] is not None, 'attribution': value.get('attribution', ''),
                'mechanicsCertified': False}
         if geometry:
@@ -95,7 +112,7 @@ class Store:
         return value.encode('utf-8')
 
     def entries(self, account_id=None):
-        out = []
+        out = [self.get(_BUNNY_DIGEST, account_id, geometry=False)]
         for path in self.directory.glob('*.json'):
             try:
                 out.append(self.get(path.stem, account_id, geometry=False))
@@ -148,6 +165,8 @@ class Store:
 
         No HTTP visibility mutation exists. Public assets remain immutable.
         """
+        if digest == _BUNNY_DIGEST:
+            raise AssetError('Bundled examples are read-only', 403)
         with self.lock:
             value = self._record(digest)
             if verified_owner_id != value['owner']:

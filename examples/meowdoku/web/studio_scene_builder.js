@@ -1,5 +1,8 @@
 // Studio's existing scene construction, shared by the page and non-browser callers.
 // Inputs are captured values. No page, controls, asset fetch, renderer or job.
+import {reliefFaces,writeReliefRows} from './marble_relief.js';
+import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
+import {TABLE_TOP_Y} from './marble_studio_table.js';
 import {studioLightingRackGeometry} from './marble_lighting_racks.js';
 import {wallRelativeFixtureDefaults} from './marble_light_placement.js';
 import {applyLightTools,defaultLightTools} from './marble_light_tools.js';
@@ -329,7 +332,11 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
   const backdropRollFaces=onPart=>backdropFaces({count:Number(control('backdrop-layers')),material:control('backdrop-material'),
     sweep:control('backdrop-sweep'),layers:lighting.backdrops??defaultBackdropLayers(),wallZ:bounds.backZ,floorY:bounds.floorY,table,
     fabricPositions},ids,onPart);
-  const tableFaces=onPart=>studioTableFaces(table,ids,bounds.floorY,onPart);
+  const tableFaces=onPart=>{
+    const base=studioTableFaces(table,ids,bounds.floorY,onPart),r=table.relief;
+    if(!r||(r.mount==='table'&&!table.enabled))return base;
+    return base.concat(reliefFaces(r,r.mount==='table'?TABLE_TOP_Y:bounds.floorY,fixtureMaterialBase+STUDIO_RELIEF_MATERIAL_BASE,onPart));
+  };
   const programmerFaces=onPart=>control('stage-programmer-enabled')?stageProgrammerFaces(bounds,table,ids,onPart):[];
   const goboFaces=onPart=>studioGoboFaces(lighting.gobos,ids,onPart);
   const lightStandFaces=(fixtureRoles,onPart)=>{
@@ -387,6 +394,7 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
   // Use the canonical buffer and the same per-light emission writer as Phong.
   // The compact upload only rekeys IDs. It never invents another material row.
   const stride=sourcePbr.stride,data=new Float32Array(sourcePbr.data);
+  writeReliefRows({data,stride},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,lighting.table?.relief);
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,roleColor,roleStrength);
   writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,lighting.shopLights,{channel:"exposure",profiles:shopEmissionProfiles,timedExposure});
   const used=[...new Set([...Array.from({length:STUDIO_LIGHTS.length+1},(_,i)=>FIXTURE_MAT_BASE+i),
@@ -506,7 +514,7 @@ export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOr
   // the legacy geometry builders' fallback behavior through this public entry.
   const names=Object.keys(materials.ids);
   lighting=validateStudioLighting(lighting,studioLightingFields(names),names);
-  const subject=studioScaleTransform(lighting.scale,Number(objectSnapshot.physical['radius-mm']),lighting.table.enabled);
+  const subject=studioScaleTransform(lighting.scale,Number(objectSnapshot.physical['radius-mm']),lighting.table.enabled,lighting.table.relief);
   const records=new Map((lighting.materialEdits?.materials??[]).filter(m=>m.optical).map(m=>[materials.ids[m.name],m.optical]));
   const fixtures=buildStudioPhotoFixtures({lighting,materials,subject,rayOriginM,shopEmissionProfiles,solo,timedExposure,getOpticalRecord:id=>records.get(id)});
   return {fixtures,object_center_m:rayOriginM.map((v,i)=>v+subject.subjectCenter[i]*subject.unitM),camera:structuredClone(camera),objectSnapshot};
