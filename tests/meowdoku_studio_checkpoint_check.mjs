@@ -3,7 +3,7 @@ import {webcrypto,createHash} from 'node:crypto';
 import {encodeStateStart} from '../examples/meowdoku/web/compute_state.js';
 import {geometrySha256} from '../examples/meowdoku/web/marble_object.js';
 import {packMarblePhoto,OBJECT_CENTER} from '../examples/meowdoku/web/marble_photo.js';
-import {createStudioCheckpoint,verifyStudioCheckpoint} from '../examples/meowdoku/web/marble_studio_checkpoint.js';
+import {createStudioCheckpoint,verifyStudioCheckpoint,validateStudioRigidBinding} from '../examples/meowdoku/web/marble_studio_checkpoint.js';
 globalThis.crypto??=webcrypto;
 
 const names=['x','y','z','vx','vy','vz','wx','wy','wz','age','rs'];
@@ -58,6 +58,22 @@ const oldToy=input();delete oldToy.manifest.scene_schema;
 await assert.rejects(createStudioCheckpoint(oldToy),/shared native scene frame/);
 const movedRoom=input();movedRoom.rigidScene.room.high[0]+=.1;
 await assert.rejects(createStudioCheckpoint(movedRoom),/room differs/);
+const roomlessScene={schema:rigidScene.schema,frame:{unitM:.01,originM:[0,0,0]},room:null,
+  contact_model:'nearest-source-triangle-v1',parts:[{id:'imported/scene',bodyId:'imported/scene',closed:false,
+    vertices:[[0,0,0],[1,0,0],[0,1,0]],triangles:[[0,1,2]],materialIds:[0],sourceTriangleIds:['imported/scene:0']}]};
+const roomlessTopology=[{id:'imported/scene',bodyId:'imported/scene',closed:false,vertices:3,
+  triangles:[[0,1,2]],materialIds:[0]}];
+const roomlessManifest={scene_schema:roomlessScene.schema,source_frame:roomlessScene.frame,
+  source_topology:roomlessTopology,geometry_contract:{contact_model:'nearest-source-triangle-v1',
+    snapshot_vertices:'immutable-native-f32',room_contacts:false,
+    boundaries:[{id:'imported/scene',bodyId:'imported/scene',sourceTriangleIds:['imported/scene:0']}]}};
+const roomlessUniforms={};
+roomlessScene.parts[0].vertices.forEach((point,i)=>point.forEach((value,k)=>
+  roomlessUniforms[`studio_p0_v${i}_${'xyz'[k]}`]=Math.fround(value)));
+assert.deepEqual(validateStudioRigidBinding({handoff:{uniforms:roomlessUniforms},manifest:roomlessManifest,
+  rigidScene:roomlessScene,rayOriginM:[0,0,.18]}),[0,0,.18]);
+assert.throws(()=>validateStudioRigidBinding({handoff:{uniforms:{...roomlessUniforms,studio_room_low_x:0}},
+  manifest:roomlessManifest,rigidScene:roomlessScene,rayOriginM:[0,0,.18]}),/room inputs/);
 const noPose=input();delete noPose.handoff.start.orientations_xyzw;
 await assert.rejects(createStudioCheckpoint(noPose),/every active body's/);
 const badGeometry=input();new DataView(badGeometry.photoPacket).setFloat32(badGeometry.photoPacket.byteLength-76,.2,true);
