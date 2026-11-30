@@ -438,6 +438,173 @@ def numpy_factory_call_lineage(book, caller, plan_call, child, declaration):
             actual, actual_class, formal, container, slot, returned, child_result, *lineage)
 
 
+def _numpy_liked_argument_sources(book, caller, plan, child, name, actual):
+    """Carry one proved NumPy operand through the chosen literal-specialized call."""
+    from .call_argument_binding import _callsite_parameter_name, _method_parameter_layout
+    from .concordance_declarations import (
+        CALL_BINDING, CANONICAL_VALUE, FUNCTION_ADDRESS, PLANNER_SPECIALIZATION_PAGE,
+        PROCESS_GRAPH_OPERANDS, CallResolution, SpecializationFact, SpecializationSource,
+    )
+    from ..transmogrifier.function_table import function_address_identity
+
+    scope = tuple(caller.G.graph.get("lexical_read_scope") or ())
+    child_scope = tuple(child.G.graph.get("lexical_read_scope") or ())
+    if actual.page != CANONICAL_VALUE or actual.row[0] != scope:
+        return None, ()
+
+    def current(page, row):
+        ref = book.latest_ref(page, row)
+        return (None, None) if ref is None else (ref, book.page(page).cell(row, ref.column))
+
+    def sources(ref):
+        return {parent for parent, _ in book.edges_into(ref)}
+
+    row = (scope, plan.callsite_id)
+    call, _ = current(CANONICAL_VALUE, row)
+    address_binding, resolution = current(CALL_BINDING, row)
+    operand_binding, operands = current(PROCESS_GRAPH_OPERANDS, row)
+    if (None in (call, address_binding, operand_binding)
+            or getattr(resolution, "resolution", None) != CallResolution.CALLSITE_SHELL
+            or resolution.callee != child.G.graph.get("function_ref")
+            or call not in sources(operand_binding)):
+        return None, ()
+    entry = caller.function_table.entry(resolution.callee)
+    address, callee = current(FUNCTION_ADDRESS, (function_address_identity(entry),))
+    if callee != resolution.callee or not {call, address} <= sources(address_binding):
+        return None, ()
+    receiver, positions, _ = _method_parameter_layout(child.G)
+    actuals = {}
+    for value, role in operands:
+        parameter = _callsite_parameter_name(role, receiver, positions)
+        if parameter is None:
+            continue
+        if (parameter in actuals or value.row[0] != scope or book.latest_ref(value.page, value.row) != value
+                or value not in sources(operand_binding)):
+            return None, ()
+        actuals[parameter] = value
+    if actuals.get(name) != actual:
+        return None, ()
+
+    formals = tuple(
+        formal for caller_id, formal in plan.argument_bindings
+        if caller_id == actual.row[1]
+        and child.G.nodes.get(formal, {}).get("type") == "Input"
+        and (child.G.nodes[formal].get("attributes") or {}).get("binding_name") == name
+    )
+    if len(formals) != 1:
+        return None, ()
+    formal, _ = current(CANONICAL_VALUE, (child_scope, formals[0]))
+    if formal is None:
+        return None, ()
+
+    specialized = []
+    for row in book.page(PLANNER_SPECIALIZATION_PAGE).scope_rows(child_scope):
+        literal, fact = current(PLANNER_SPECIALIZATION_PAGE, row)
+        if not isinstance(fact, SpecializationFact) or fact.source != SpecializationSource.LITERAL:
+            continue
+        if row[1] not in actuals or not {call, actuals[row[1]]} <= sources(literal):
+            return None, ()
+        specialized.append(literal)
+    if not specialized:
+        return None, ()
+    return formal, (call, address_binding, address, operand_binding, actual, formal, *specialized)
+
+
+def numpy_powers_like_sources(book, caller, plan, prefix_shell, root_calls, root_children):
+    """Read both authored powers-like actuals from one proved prefix activation."""
+    from ..common.tensors.topological_reducer import _source_numeric_scope
+    from .concordance_declarations import CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS
+    from .extraction_contract import ExtractionContractError, ProgramABITensorIndexDispatch
+    from .hierarchical_plan import PlanCall
+
+    source = "src.common.tensors.compression.octet_lz"
+    prefix = prefix_shell.process_graph
+    if tuple(prefix.G.graph.get("authored_function_identity") or ()) != (source, "_prefix_hashes"):
+        return ()
+    scope = tuple(caller.G.graph.get("lexical_read_scope") or ())
+    row = (scope, plan.callsite_id)
+    operands = book.page(PROCESS_GRAPH_OPERANDS).latest(row)
+    if not operands:
+        return ()
+    octets = tuple(value for value, role in operands if role == "arg:0")
+    if len(octets) != 1 or octets[0].page != CANONICAL_VALUE or octets[0].row[0] != scope:
+        return ()
+    octets, = octets
+    factory_site = octets.row[1]
+    factory_class = book.latest_ref(SOURCE_VALUE_CLASS, (_source_numeric_scope(caller.G), factory_site))
+    if factory_class is None:
+        return ()
+    class_fact = book.page(SOURCE_VALUE_CLASS).cell(factory_class.row, factory_class.column)
+    if not isinstance(class_fact, tuple) or class_fact[:2] != ("src.common.tensors.abstraction.AbstractTensor", 1):
+        return ()
+    class_sources = {parent for parent, _ in book.edges_into(factory_class)}
+    definitions = tuple(
+        parent for parent in class_sources
+        if parent.page == NATIVE_TENSOR_FAMILY_SOURCE and parent.row[1:] == ("__getitem__", 0)
+    )
+    calls = tuple(candidate for candidate in root_calls if candidate.callsite_id == factory_site)
+    factory_child = root_children.get(factory_site)
+    if len(definitions) != 1 or len(calls) != 1 or factory_child is None:
+        return ()
+    definition, = definitions
+    if book.latest_ref(definition.page, definition.row) != definition:
+        return ()
+    fact = book.page(definition.page).cell(definition.row, definition.column)
+    if not isinstance(fact, tuple) or len(fact) != 9:
+        return ()
+    fingerprint, sep, function = definition.row[0].partition(":")
+    authored = tuple(caller.G.graph.get("authored_function_identity") or ())
+    if len(authored) != 2 or function != (
+        authored[1] if authored[0].startswith("<string:") else ".".join(authored)
+    ) or not sep:
+        return ()
+    try:
+        declaration = ProgramABITensorIndexDispatch(**dict(fact[0]))
+        if declaration.function != function or selected_numpy_vector_index_source(
+            declaration, fingerprint, book=book,
+        ) != definition:
+            return ()
+    except (ExtractionContractError, TypeError, ValueError):
+        return ()
+    factory = numpy_factory_call_lineage(book, caller, calls[0], factory_child, definition)
+    if not factory or octets not in factory or not set(factory) <= class_sources:
+        return ()
+    prefix_formal, prefix_proof = _numpy_liked_argument_sources(
+        book, caller, plan, prefix, "octets", octets,
+    )
+    if not prefix_proof:
+        return ()
+    sites = tuple(
+        node for node, data in prefix.G.nodes(data=True)
+        for expression in (data.get("expr_obj"),)
+        if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name)
+        and expression.func.id == "_powers"
+    )
+    if len(sites) != 2:
+        return ()
+    proved = []
+    for site in sites:
+        choices = tuple(
+            child_plan for child_plan in plan.callee.items
+            if isinstance(child_plan, PlanCall) and child_plan.callsite_id == site
+        )
+        shell = prefix_shell.callsite_function_shells.get(site)
+        if len(choices) != 1 or shell is None:
+            return ()
+        child = shell.process_graph
+        if tuple(child.G.graph.get("authored_function_identity") or ()) != (source, "_powers"):
+            return ()
+        formal, proof = _numpy_liked_argument_sources(
+            book, prefix, choices[0], child, "like", prefix_formal,
+        )
+        if not proof:
+            return ()
+        proved.append((child, formal, tuple(dict.fromkeys((factory_class, *factory, *prefix_proof, *proof)))))
+    if proved[0][1] == proved[1][1]:
+        return ()
+    return tuple(proved)
+
+
 def require_numpy_factory_calls(book, caller, calls, children, *, programme_dispatch):
     """Verify direct contracted factories while the exact PlanCalls are live."""
     if not programme_dispatch:
