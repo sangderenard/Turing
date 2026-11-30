@@ -155,10 +155,12 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
         parts=[];provenance=[]
         for record in packet.get("parts",()):
             ident=record.get("id");body=record.get("bodyId",ident)
+            group=record.get("contactGroup","environment")
             vertices=_points(record.get("vertices"),ident or "source part")
             triangles=record.get("triangles");materials=record.get("materialIds")
             sources=record.get("sourceTriangleIds")
             if (not isinstance(ident,str) or not ident or not isinstance(body,str) or not body or
+                not isinstance(group,str) or not group or
                 not isinstance(triangles,list) or not triangles or
                 not isinstance(materials,list) or len(materials)!=len(triangles) or
                 not isinstance(sources,list) or len(sources)!=len(triangles) or len(set(sources))!=len(sources)):
@@ -169,7 +171,7 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             if any(type(m) is not int or m<0 for m in materials) or any(not isinstance(s,str) or not s for s in sources):
                 raise ValueError(f"{ident}: invalid source material or triangle identity")
             parts.append(Part(ident,body,False,tuple(map(tuple,vertices)),tuple(map(tuple,triangles)),tuple(materials)))
-            provenance.append({"id":ident,"bodyId":body,"sourceTriangleIds":list(sources),
+            provenance.append({"id":ident,"bodyId":body,"contactGroup":group,"sourceTriangleIds":list(sources),
                 "sourceProvenance":copy.deepcopy(record.get("sourceProvenance"))})
         if not parts or len({p.id for p in parts})!=len(parts):
             raise ValueError("source-triangle scene needs distinct nonempty parts")

@@ -58,6 +58,17 @@ def test_real_room_table_capture_preserves_every_triangle_and_native_ray_frame(c
     assert bake.mesh.triangles[0][0][0]!=1
 
 
+def test_contact_group_and_body_owner_follow_exact_scene_triangles(capture):
+    changed=copy.deepcopy(capture)
+    table=next(part for part in changed['state']['parts'] if part['id'].startswith('table/'))
+    table['contactGroup']='terrain'
+    packet=StudioVisibleBake.from_capture(changed).scene_triangle_packet()
+    record=next(part for part in packet['parts'] if part['id']==table['id'])
+    assert record['contactGroup']=='terrain'
+    assert record['bodyId']==table['bodyId']
+    assert len(record['sourceTriangleIds'])==len(table['faces'])
+
+
 def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
     script="""
       import fs from 'node:fs';

@@ -38,6 +38,7 @@ class StudioSourcePart:
     closed: bool
     convex: bool
     source_indices: tuple
+    contact_group: str = "environment"
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,9 @@ class StudioVisibleBake:
             seen.add(ident)
             if type(part.get("closed")) is not bool or type(part.get("convex")) is not bool:
                 raise ValueError(f"{ident}: authored topology metadata is missing")
+            contact_group=part.get("contactGroup", "environment")
+            if not isinstance(contact_group,str) or not contact_group:
+                raise ValueError(f"{ident}: contact group must be a nonempty name")
             indices = []
             if not part.get("faces"):
                 raise ValueError(f"{ident}: empty source component")
@@ -133,7 +137,7 @@ class StudioVisibleBake:
                 expected_ids.append(face[3]);expected_sources.append({"partId":ident,"bodyId":body,"triangle":ti})
             if part.get("firstTriangle") != indices[0] or part.get("triangleCount") != len(indices):
                 raise ValueError(f"{ident}: source triangle ranges differ from displayed order")
-            parts.append(StudioSourcePart(ident,body,part.get("construction",""),part["closed"],part["convex"],tuple(indices)))
+            parts.append(StudioSourcePart(ident,body,part.get("construction",""),part["closed"],part["convex"],tuple(indices),contact_group))
         if ray.get("vertices") != expected_vertices or ray.get("normals") != expected_normals or ray.get("material_ids") != expected_ids or state.get("triangleSources") != expected_sources:
             raise ValueError("ray geometry/material/source identities differ from the captured Studio faces")
         subject_faces=subject.get("faces")
@@ -294,7 +298,7 @@ class StudioVisibleBake:
                     if rounded not in lookup:lookup[rounded]=len(vertices);vertices.append(rounded)
                     tri.append(lookup[rounded])
                 triangles.append(tri)
-            records.append({"id":part.id,"bodyId":part.body_id,"closed":False,"convex":False,
+            records.append({"id":part.id,"bodyId":part.body_id,"contactGroup":part.contact_group,"closed":False,"convex":False,
                 "vertices":[list(v) for v in vertices],"triangles":triangles,
                 "materialIds":[self.mesh.material_ids[i] for i in part.source_indices],
                 "sourceTriangleIds":[self.mesh.source_ids[i] for i in part.source_indices],
