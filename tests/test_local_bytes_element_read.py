@@ -109,11 +109,10 @@ def test_bytearray_copy_of_parameter_lowers_and_runs(tmp_path, result):
     assert len(outputs) == 1
     namespace = {}
     exec(source, namespace)
-    # The C lane of ``len(out)`` stops at a separate storage proof for the
-    # root formal (private-root-storage-unproven), issue
-    # 773b094fbc1547d7a41b941c14775d16; LLVM runs it.
-    lanes = ("c", "llvm") if result.startswith("out[") else ("llvm",)
-    for lane in lanes:
+    # The C lane of ``len(out)`` used to stop at the root formal's storage
+    # proof (private-root-storage-unproven, issue
+    # 773b094fbc1547d7a41b941c14775d16); both lanes run it now.
+    for lane in ("c", "llvm"):
         for index, data in enumerate((b"\x00", b"\x07\x01", b"\xff\x02\x03")):
             assert _run(
                 module, export, parameters, outputs, lane,
@@ -180,22 +179,25 @@ def test_float_index_of_bytearray_stays_refused(index):
         _lowered(source, "bytes_element_float")
 
 
-def test_computed_index_class_settles_before_the_read():
+@pytest.mark.parametrize("index", ("len(out) - 1", "len(data) - 1"))
+def test_computed_index_class_settles_before_the_read(tmp_path, index):
     # A computed index (``len(out) - 1``) has no class when the Subscript is
     # reduced; the operator fixed point settles it to int, then the read
-    # takes ``builtins.int`` on a later round (codex 1239).  The native run
-    # of this shape stops at a separate C storage proof for the root formal
-    # (private-root-storage-unproven), filed as its own issue; on main the
-    # read was refused earlier, at the class gate.
+    # takes ``builtins.int`` on a later round (codex 1239).
+    # Issue 773b094fbc1547d7a41b941c14775d16: the C lane then refused the
+    # root formal that holds ``out``'s hoisted column pointer
+    # (private-root-storage-unproven).  Its pointer-cell proof lives in the
+    # callee that declares ``out``; a literal index had only hidden that by
+    # sizing the arena from the constant address.
     source = (
         "def mk(data: bytes) -> int:\n"
         "    out = bytearray()\n"
         "    for x in data:\n"
         "        out.append(x)\n"
-        "    i = len(out) - 1\n"
+        f"    i = {index}\n"
         "    return out[i] + 1\n"
     ) + ROOT
-    module, _export, _parameters, outputs = _lowered(source, "bytes_element_computed")
+    module, export, parameters, outputs = _lowered(source, "bytes_element_computed")
     assert len(outputs) == 1
     book = module.metadata["identity_book"]
     page = book.page(SOURCE_VALUE_CLASS)
@@ -209,3 +211,11 @@ def test_computed_index_class_settles_before_the_read():
         == ("builtins.int", 1, "authored bytes element read")
         for fact in facts
     )
+    namespace = {}
+    exec(source, namespace)
+    for lane in ("c", "llvm"):
+        for position, data in enumerate((b"\x00", b"\x07\x01", b"\xff\x02\x03")):
+            assert _run(
+                module, export, parameters, outputs, lane,
+                tmp_path / f"{lane}{position}", data,
+            ) == namespace["root"](data), (lane, data)
