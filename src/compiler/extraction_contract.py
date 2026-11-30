@@ -934,6 +934,37 @@ class ProgramABIKernelLibrary:
 
 
 @dataclass(frozen=True, slots=True)
+class ProgramABITensorIndexDispatch:
+    """The concrete source implementation admitted for vector subscripting."""
+
+    function: str
+    factory: str
+    backend: str
+    getitem: str
+    result: str
+
+    def __post_init__(self) -> None:
+        if not self.function or not all(part.isidentifier() for part in self.function.split(".")):
+            raise ExtractionContractError("tensor index dispatch requires an exact function")
+        if (
+            self.factory != "src.common.tensors.compression.octet_lz._tensor"
+            or self.backend != "src.common.tensors.numpy_backend.NumPyTensorOperations"
+            or self.getitem != "src.common.tensors.abstraction.AbstractTensor.__getitem__"
+            or self.result != "owned_rank_one_int64_tensor"
+        ):
+            raise ExtractionContractError("unsupported source tensor index dispatch contract")
+
+    def receipt(self) -> dict[str, str]:
+        return {
+            "function": self.function,
+            "factory": self.factory,
+            "backend": self.backend,
+            "getitem": self.getitem,
+            "result": self.result,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ProgramABIContract:
     """Typed host/native boundary independent of Python object identity."""
 
@@ -941,6 +972,7 @@ class ProgramABIContract:
     bindings: tuple[ProgramABIBinding, ...] = ()
     values: tuple[ProgramABIValueBinding, ...] = ()
     kernel_libraries: tuple[ProgramABIKernelLibrary, ...] = ()
+    tensor_index_dispatch: tuple[ProgramABITensorIndexDispatch, ...] = ()
 
     @classmethod
     def from_mapping(cls, raw: Any) -> "ProgramABIContract":
@@ -948,7 +980,9 @@ class ProgramABIContract:
             return cls()
         if not isinstance(raw, Mapping):
             raise ExtractionContractError("program_abi must be a mapping")
-        extra = sorted(set(raw) - {"records", "bindings", "values", "kernel_libraries"})
+        extra = sorted(set(raw) - {
+            "records", "bindings", "values", "kernel_libraries", "tensor_index_dispatch",
+        })
         if extra:
             raise ExtractionContractError(
                 f"program_abi has unknown fields {extra}"
@@ -1137,7 +1171,21 @@ class ProgramABIContract:
                 str(library_raw["function"]),
                 {str(lane): int(count) for lane, count in versions_raw.items()},
             ))
-        return cls(records, tuple(bindings), tuple(values), tuple(libraries))
+        raw_index_dispatch = raw.get("tensor_index_dispatch", [])
+        if not isinstance(raw_index_dispatch, list):
+            raise ExtractionContractError("program_abi.tensor_index_dispatch must be a list")
+        index_dispatch = []
+        for item in raw_index_dispatch:
+            if not isinstance(item, Mapping) or set(item) != {
+                "function", "factory", "backend", "getitem", "result",
+            } or any(not isinstance(value, str) for value in item.values()):
+                raise ExtractionContractError(
+                    "tensor index dispatch requires function, factory, backend, getitem and result strings"
+                )
+            index_dispatch.append(ProgramABITensorIndexDispatch(**item))
+        if len({item.function for item in index_dispatch}) != len(index_dispatch):
+            raise ExtractionContractError("duplicate source function in tensor index dispatch")
+        return cls(records, tuple(bindings), tuple(values), tuple(libraries), tuple(index_dispatch))
 
     def kernel_library_for(
         self, function_name: str, *, method_owner: str | None = None,
@@ -1213,6 +1261,9 @@ class ProgramABIContract:
             **({"kernel_libraries": [
                 library.receipt() for library in self.kernel_libraries
             ]} if self.kernel_libraries else {}),
+            **({"tensor_index_dispatch": [
+                item.receipt() for item in self.tensor_index_dispatch
+            ]} if self.tensor_index_dispatch else {}),
         }
 
 

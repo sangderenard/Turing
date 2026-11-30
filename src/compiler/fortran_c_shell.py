@@ -66234,6 +66234,17 @@ def _lower_ast_source_to_ssa_impl(
         raise TypeError(
             "extraction_contract must be a path or ExtractionContract"
         )
+    index_dispatch = tuple(getattr(
+        getattr(extraction_policy, "program_abi", None), "tensor_index_dispatch", (),
+    ))
+    if index_dispatch:
+        from .identity_concordance import current_identity_book
+        from .native_tensor_family import selected_numpy_vector_index_source
+
+        for declaration in index_dispatch:
+            selected_numpy_vector_index_source(
+                declaration, extraction_policy.fingerprint, book=current_identity_book(),
+            )
     glsl_tree = None
     glsl_source_receipt = None
     if str(source_language).casefold() == "glsl":

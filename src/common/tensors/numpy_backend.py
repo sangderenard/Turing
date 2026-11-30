@@ -1052,4 +1052,5 @@ class NumPyTensorOperations(AbstractTensor):
 
     # _tensor_from_list is provided centrally by AbstractTensor; do not duplicate here.
 
+_AUTHORED_NUMPY_TENSOR_CLASS = NumPyTensorOperations
 register_backend("numpy", NumPyTensorOperations)
