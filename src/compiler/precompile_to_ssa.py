@@ -8056,7 +8056,9 @@ class _ControlSSABuilder(TiledObject):
             )
             row_dtype = child_data.dtype
         else:
-            if selected_sequence or not read_phase_sources:
+            if (selected_sequence or not read_phase_sources
+                    or None in (positional_pool.shape_value_id, positional_pool.rank_value_id,
+                                positional_pool.shape_stride_value_id)):
                 raise ValueError("positional child row lacks exact closed read phase")
             child_data = self.ssa_value_objects[positional_pool.column_value_ids[0]]
             child_lengths = self.ssa_value_objects[positional_pool.length_value_id]
@@ -8120,6 +8122,53 @@ class _ControlSSABuilder(TiledObject):
             row_base,
             attributes={**attributes, "binding": "nested_row_base"},
         )
+        if positional_pool is not None:
+            shape_data = self.ssa_value_objects[positional_pool.shape_value_id]
+            rank_data = self.ssa_value_objects[positional_pool.rank_value_id]
+            shape_stride = self.ssa_value_objects[positional_pool.shape_stride_value_id]
+            shape_offset = self.fresh_value(
+                dtype="int64", transform=CONTROL_EXPRESSION, operands=(handle, shape_stride),
+            )
+            shape = self.fresh_value(
+                dtype="int32", shape=(1,), transform=ADDRESS, operands=(shape_data, shape_offset),
+                physical={"physical_dtype": "int32", "storage": "span", "rank": 1},
+            )
+            rank_address = self.fresh_value(
+                dtype="ptr", transform=ADDRESS, operands=(rank_data, handle),
+            )
+            rank = self.fresh_value(
+                dtype="int32", transform=LOAD, operands=(rank_address,),
+                physical={"physical_dtype": "int32", "storage": "scalar", "rank": 0},
+            )
+            count = self.fresh_value(
+                dtype="int32", transform=LOAD, operands=(shape,),
+                physical={"physical_dtype": "int32", "storage": "scalar", "rank": 0},
+            )
+            self.emit(Handler.Mul, [handle, shape_stride], shape_offset)
+            self.emit(Handler.GetElementPtr, [shape_data, shape_offset], shape)
+            self.emit(Handler.GetElementPtr, [rank_data, handle], rank_address)
+            self.emit(Handler.Load, [rank_address], rank)
+            # This sealed positional pool writes its one shape cell from
+            # the same int32 copy count used to initialize each row.
+            self.emit(Handler.Load, [shape], count)
+            contract = {
+                "program_abi_storage": "span", "program_abi_rank": 1,
+                "tensor_metadata_state": "dynamic",
+                "tensor_shape_value_id": int(shape.id),
+                "tensor_rank_value_id": int(rank.id),
+                "tensor_element_count_value_id": int(count.id),
+                "source": "control-positional-tensor-lookup",
+            }
+            contract_cell = self._post_tensor_shape_contract(
+                int(target_id), contract, handle, row_base, shape, rank, count,
+                child_data, shape_data, rank_data, shape_stride, *read_phase_sources,
+            )
+            self._revise_value(
+                row_base, contract_cell,
+                physical={"physical_dtype": row_dtype, "storage": "span", "rank": 1},
+            )
+            row_base.accounting.update(contract)
+            row_base.accounting.update(self._posted_physical_accounting(row_base))
         self._bind(
             int(target_id), row_base, BindingKind.SEQUENCE_RESULT,
             child_data, offset,
