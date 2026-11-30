@@ -115,3 +115,134 @@ def _validate_child_storage(module, name, sid):
             return None
         proof.update((cell,role_cell,bundle,*seen,*(p for p,_ in book.edges_into(bundle))))
     return tuple(sorted(proof,key=lambda c:repr(c.key)))
+
+def positional_child_tensor_geometry(module, function, contract):
+    """Read the live view of one closed, local positional child selection."""
+    from .concordance_declarations import (
+        CONTROL_BLOCK, CONTROL_PROGRAM, ControlBlockKind, TENSOR_SHAPE_CONCORDANCE,
+    )
+    from .identity_concordance import identity_book
+    from .source_owned_child_read_phase import owned_child_read_phase_sources
+    from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
+
+    book = identity_book(module)
+    scope = function_scope_of(function)
+    if (contract is None or contract.page != TENSOR_SHAPE_CONCORDANCE
+            or contract.row[0] != scope
+            or book.latest_ref(contract.page, contract.row) != contract):
+        return None
+    fact = _fact(book, contract)
+    if (not isinstance(fact, dict) or fact.get("source") != "control-positional-tensor-lookup"
+            or (fact.get("program_abi_storage"), fact.get("program_abi_rank"),
+                fact.get("tensor_metadata_state")) != ("span", 1, "dynamic")):
+        return None
+    shape, rank, count = (fact.get(f"tensor_{kind}_value_id")
+                          for kind in ("shape", "rank", "element_count"))
+    if any(type(value) is not int for value in (shape, rank, count)):
+        return None
+    causes = {parent for parent, _ in book.edges_into(contract)}
+    programs = [cell for cell in causes if cell.page == CONTROL_PROGRAM]
+    loops = [cell for cell in causes if cell.page == CONTROL_BLOCK
+             and cell.row[1] is ControlBlockKind.LOOP]
+    if len(programs) != 1:
+        return None
+    program, = programs
+    if book.latest_ref(program.page, program.row) != program:
+        return None
+
+    definitions = {}
+    for block in function.blocks.values():
+        for position, instruction in enumerate(block.instrs):
+            if instruction.res is not None:
+                definitions.setdefault(int(instruction.res.id), []).append((block, position, instruction))
+
+    def read(value_id, opcode, operands):
+        matches = definitions.get(value_id, ())
+        if len(matches) != 1:
+            return None
+        block, position, instruction = matches[0]
+        if instruction.op != opcode or len(instruction.args) != operands:
+            return None
+        return block, position, tuple(int(value.id) for value in instruction.args)
+
+    shape_read = read(shape, "GetElementPtr", 2)
+    rank_read = read(rank, "Load", 1)
+    count_read = read(count, "Load", 1)
+    if None in (shape_read, rank_read, count_read) or count_read[2] != (shape,):
+        return None
+    rank_address = read(rank_read[2][0], "GetElementPtr", 2)
+    shape_delta = read(shape_read[2][1], "Mul", 2)
+    if rank_address is None or shape_delta is None:
+        return None
+    handle = rank_address[2][1]
+    handle_read = read(handle, "Load", 1)
+    handle_address = None if handle_read is None else read(handle_read[2][0], "GetElementPtr", 2)
+    if handle_address is None:
+        return None
+    table = module.sequence_tables.get(function.name)
+    if table is None:
+        return None
+    pools = tuple((sid, descriptor, pool) for sid, descriptor in table.sequences.items()
+                  for pool in descriptor.positional_child_pools
+                  if (descriptor.column_value_ids[pool.handle_column], pool.shape_value_id,
+                      pool.rank_value_id, pool.shape_stride_value_id)
+                  == (handle_address[2][0], shape_read[2][0], rank_address[2][0], shape_delta[2][1]))
+    if len(pools) != 1 or shape_delta[2][0] != handle:
+        return None
+    (sequence_id, _, pool), = pools
+    resident = validated_sequence_child_storage(module, function.name, sequence_id)
+    if resident is None:
+        return None
+    selected = tuple((value, datum) for cell in causes
+                     if cell.page == SSA_VALUE and cell.row[0] == scope
+                     and (value := cell.row[-1]) not in {shape, rank, count}
+                     and (datum := read(value, "GetElementPtr", 2)) is not None
+                     and datum[2][0] == pool.column_value_ids[0])
+    if len(selected) != 1:
+        return None
+    (data_id, data_read), = selected
+    data_delta = read(data_read[2][1], "Mul", 2)
+    if data_delta is None or data_delta[2] != (handle, pool.row_stride_value_id):
+        return None
+    items = (handle_address, handle_read, data_delta, data_read,
+             shape_delta, shape_read, rank_address, rank_read, count_read)
+    if (any(item[0] is not data_read[0] for item in items)
+            or tuple(item[1] for item in items) != tuple(sorted(item[1] for item in items))):
+        return None
+
+    target = int(contract.row[1])
+    projections = _fact(book, program).projected_iterable_bindings
+    matching = []
+    for loop in loops:
+        if loop.row[0] != program.row[0] or book.latest_ref(loop.page, loop.row) != loop:
+            continue
+        projected = tuple(
+            (value.row[-1], ordinal) for sequence, value, induction, ordinal in projections
+            if sequence.row[-1] == sequence_id and induction == _fact(book, loop).extra[0]
+        )
+        if (tuple(ordinal for _, ordinal in projected) == (0, 1)
+                and (target, pool.handle_column) in projected):
+            matching.append((loop, projected))
+    if len(matching) != 1:
+        return None
+    (loop, projected), = matching
+    read_phase = owned_child_read_phase_sources(
+        book, loop.row[0], sequence_id, loop.row[2], target,
+        positional_target_ids=tuple(value for value, _ in projected),
+    )
+    if not read_phase or not set(read_phase) <= causes:
+        return None
+    values = (data_id, shape, rank, count)
+    physical = tuple(posted_ssa_value_fact(function, value, book=book) for value in values)
+    if any(item is None for item in physical) or tuple(
+        (item.physical_dtype, item.storage, item.rank) for item in physical
+    ) != ((pool.column_dtypes[0], "span", 1), ("int32", "span", 1),
+          ("int32", "scalar", 0), ("int32", "scalar", 0)):
+        return None
+    ssa_cells = tuple(book.latest_ref(SSA_VALUE, (scope, value)) for value in values)
+    if not all(cell is not None and (cell in causes or any(
+        source.page == SSA_VALUE and source.row == cell.row and source in causes
+        for source, _ in book.edges_into(cell)
+    )) for cell in ssa_cells):
+        return None
+    return values, (contract, *ssa_cells, *resident)

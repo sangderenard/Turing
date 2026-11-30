@@ -8,12 +8,16 @@ from src.common.tensors.abstraction import AbstractTensor
 from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import c_backend_repository_ssa_reference
 from src.compiler import source_owned_child_read_phase
 from src.compiler.concordance_declarations import (
-    CONTROL_PROGRAM, SHELL, TENSOR_HEAP_RELEASE_BINDING, TENSOR_SOURCE_OWNED_RETURN,
+    CONTROL_PROGRAM, CONTROL_VALUE_BINDING, SHELL, TENSOR_HEAP_RELEASE_BINDING,
+    TENSOR_SHAPE_CONCORDANCE, TENSOR_SOURCE_OWNED_RETURN, BindingKind,
 )
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import CorrelationTable, identity_book
 from src.compiler.ssa_c_backend import emit_ssa_module_to_c
+from src.compiler.source_sequence_child_lifetime import positional_child_tensor_geometry
+from src.compiler.source_sequence_lifetime import sequence_lifetime_findings
+from src.compiler.ssa_record_return_state import function_scope_of
 from src.compiler.tensor_ssa_lowering import positional_span_consumer_evidence
 
 
@@ -61,8 +65,9 @@ def test_authored_positional_pool_geometry(offsets, tmp_path, monkeypatch):
         progress=lambda _: None, progress_bars=False,
     )
     assert CorrelationTable.build(module).findings(module) == []
-    assert len(reads) == 2 and all(proof for _, _, proof in reads)
-    for args, kwargs, _ in reads:
+    by_target = {args[-1]: (args, kwargs) for args, kwargs, _ in reads}
+    assert len(by_target) == 2 and all(proof for _, _, proof in reads)
+    for args, kwargs in by_target.values():
         targets = kwargs["positional_target_ids"]
         assert read_phase(*args, positional_target_ids=targets[::-1]) is None
         source_book, scope, *_ = args
@@ -77,6 +82,42 @@ def test_authored_positional_pool_geometry(offsets, tmp_path, monkeypatch):
 
     function = module.functions[export]
     book = identity_book(module)
+    contracts = tuple(
+        book.latest_ref(TENSOR_SHAPE_CONCORDANCE, row)
+        for row in book.page(TENSOR_SHAPE_CONCORDANCE).scope_rows(function_scope_of(function))
+        if book.page(TENSOR_SHAPE_CONCORDANCE).latest(row).get("source") == "control-positional-tensor-lookup"
+    )
+    assert len(contracts) == 2
+    geometries = tuple(positional_child_tensor_geometry(module, function, contract)
+                       for contract in contracts)
+    assert all(geometries)
+    assert set(geometries[0][0]).isdisjoint(geometries[1][0])
+    shape_reads = tuple(next(instruction for block in function.blocks.values()
+                             for instruction in block.instrs
+                             if instruction.res is not None and instruction.res.id == values[1])
+                        for values, _ in geometries)
+    for ordinal, contract in enumerate(contracts):
+        restored = book.page(CONTROL_VALUE_BINDING).latest(contract.row)
+        assert restored.kind is BindingKind.RESTORED
+        assert restored.ssa_value.row[-1] != geometries[ordinal][0][0]
+        original_shape = shape_reads[ordinal].args[0]
+        try:
+            shape_reads[ordinal].args[0] = shape_reads[1 - ordinal].args[0]
+            assert positional_child_tensor_geometry(module, function, contract) is None
+            assert any(finding.kind == "positional-child-geometry"
+                       for finding in sequence_lifetime_findings(module))
+        finally:
+            shape_reads[ordinal].args[0] = original_shape
+        control_sources = [cell for cell, _ in book.edges_into(contract) if cell.page == CONTROL_PROGRAM]
+        program, = control_sources
+        page_latest = type(book).latest_ref
+        with monkeypatch.context() as damage:
+            def missing_read_program(self, page, row, *extra, **options):
+                if self is book and page == program.page and row == program.row:
+                    return None
+                return page_latest(self, page, row, *extra, **options)
+            damage.setattr(type(book), "latest_ref", missing_read_program)
+            assert positional_child_tensor_geometry(module, function, contract) is None
     copies = [op for block in function.blocks.values() for op in block.instrs
               if "ssa_positional_span_sources" in op.attributes]
     assert len(copies) == len(offsets)

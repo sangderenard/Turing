@@ -313,6 +313,10 @@ def _descriptor_retired(table, sequence_id):
 
 def sequence_lifetime_findings(module):
     from .identity_concordance import Finding
+    from .concordance_declarations import TENSOR_SHAPE_CONCORDANCE
+    from .source_sequence_child_lifetime import positional_child_tensor_geometry
+    from .ssa_record_return_state import function_scope_of
+
     book = dict(getattr(module,'metadata',{}) or {}).get('identity_book')
     if book is None:
         return ()
@@ -320,7 +324,6 @@ def sequence_lifetime_findings(module):
     for row in book.page(SEQUENCE_STORAGE_LIFETIME).rows():
         try:
             _validate(book,book.latest_ref(SEQUENCE_STORAGE_LIFETIME,row))
-            from .ssa_record_return_state import function_scope_of
             tables = getattr(module, 'sequence_tables', {})
             owners = [name for name, function in module.functions.items()
                       if function_scope_of(function) == row[0] and name in tables]
@@ -333,4 +336,18 @@ def sequence_lifetime_findings(module):
             validated_sequence_lifetime(module, matches[0], row[1])
         except (ValueError,KeyError,AttributeError,TypeError) as error:
             findings.append(Finding('sequence-lifetime-unproven',str(row[0]),int(row[1]),str(error)))
+    for row in book.page(TENSOR_SHAPE_CONCORDANCE).rows():
+        fact = book.page(TENSOR_SHAPE_CONCORDANCE).latest(row)
+        if not isinstance(fact, dict) or fact.get("source") != "control-positional-tensor-lookup":
+            continue
+        contract = book.latest_ref(TENSOR_SHAPE_CONCORDANCE, row)
+        matches = tuple(function for function in module.functions.values()
+                        if function_scope_of(function) == row[0]
+                        and function.name in module.sequence_tables
+                        and positional_child_tensor_geometry(module, function, contract) is not None)
+        if len(matches) != 1:
+            findings.append(Finding(
+                "positional-child-geometry", str(row[0]), int(row[1]),
+                "positional child geometry lacks its live ordinal and closed read phase",
+            ))
     return tuple(findings)
