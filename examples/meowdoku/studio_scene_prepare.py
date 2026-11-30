@@ -195,7 +195,7 @@ class StudioVisibleBake:
         connected sheets use their actual indexed feature boundary. All
         blockers are collected and no partial usable product is returned.
         """
-        from meowdoku.studio_cuboid_union import build_cuboid_union
+        from meowdoku.studio_cuboid_union import build_cuboid_union,native_feature_capacity
         from meowdoku.studio_mesh_environment import StudioMeshEnvironment,CONTACT_MODEL
         from meowdoku.studio_mesh_manifold import NativeMeshBoundary
         from meowdoku.studio_mesh_embedding import verify_native_embedding
@@ -252,7 +252,8 @@ class StudioVisibleBake:
                             "maxCoordinateRounding":rounding,"embeddingProof":proof.to_data()}}
                 # Admission now, before the expensive compiler or device work.
                 NativeMeshBoundary(record["vertices"],record["triangles"],record["sourceTriangleIds"],
-                    closed=record["closed"],body_id=body,embedded_boundary_evidence=record["embeddedBoundaryEvidence"])
+                    closed=record["closed"],body_id=body,embedded_boundary_evidence=record["embeddedBoundaryEvidence"],
+                    max_features=native_feature_capacity(record))
                 records.append(record)
             except ValueError as error:
                 blockers.append({"part_id":body,"source_parts":[p.id for p in parts],
