@@ -82,6 +82,21 @@ def test_none_value_evaluates_as_absence_not_a_numeric_sentinel():
     assert evaluated.returned == (None,)
 
 
+@pytest.mark.parametrize(("operation", "expected"), [("Shl", 12), ("Shr", 3)])
+def test_authored_integer_shift_rejects_a_negative_count(operation, expected):
+    from src.transmogrifier.ssa import BasicBlock, Function, Instr, IRModule, SSAValue
+
+    left, count, result = (SSAValue(index, dtype="int64") for index in range(3))
+    shift = Instr(operation, [left, count], result, attributes={"source_type": "BinOp"})
+    function = Function("shift", [left, count], {"entry": BasicBlock("entry", [
+        shift, Instr("Ret", [result], None),
+    ])})
+    evaluator = SSAReferenceEvaluator(IRModule({"shift": function}))
+    assert evaluator.run("shift", {0: 6, 1: 1}).returned == (expected,)
+    with pytest.raises(ValueError, match="^negative shift count$"):
+        evaluator.run("shift", {0: 6, 1: -1})
+
+
 def test_scalar_bit_shift_uses_the_planners_canonical_spelling():
     from src.transmogrifier.ssa import BasicBlock, Function, Instr, SSAValue
 

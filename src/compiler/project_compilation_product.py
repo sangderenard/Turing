@@ -4532,11 +4532,16 @@ def source_region_integral_accounting(
 def _source_region_module(module: Any, function_name: str) -> Any:
     """Detach one audited source region and its function-scoped ABI tables."""
 
+    from dataclasses import fields
     from ..transmogrifier.ssa import IRModule
+    from .concordance_declarations import REGION_SIGNATURE
+    from .ssa_record_return_state import accepted_ssa_component, function_scope_of, ssa_value_identity_cell
+    from .structural_concordance import function_value_structure
 
     name = str(function_name)
-    return IRModule(
-        {name: module.functions[name]},
+    function = module.functions[name]
+    region = IRModule(
+        {name: function},
         recursion_table={
             name: module.recursion_table[name]
             for _ in (0,) if name in module.recursion_table
@@ -4567,10 +4572,46 @@ def _source_region_module(module: Any, function_name: str) -> Any:
         },
         metadata={
             "source_region_integral": dict(
-                module.functions[name].metadata["source_region_integral"]
+                function.metadata["source_region_integral"]
             ),
         },
     )
+    book = (function.metadata["accepted_ssa_component"]["identity_book"]
+            if accepted_ssa_component(function) else module.metadata.get("identity_book"))
+    receipt = region.metadata["source_region_integral"]
+    parent = module.functions.get(receipt.get("owner"))
+    scope = function_scope_of(function)
+    if (book is None or parent is None or function_scope_of(parent) != scope
+            or receipt.get("region_index") is None
+            or "capture_value_ids" not in receipt or "output_value_ids" not in receipt):
+        return region
+    signature = book.latest_ref(REGION_SIGNATURE, (scope, int(receipt["region_index"])))
+    if signature is None:
+        return region
+    boundary = book.page(REGION_SIGNATURE).cell(signature.row, signature.column)
+    if (tuple(boundary.feeds) != tuple(receipt["capture_value_ids"])
+            or tuple(boundary.feeds) != tuple(int(value.id) for value in function.args)
+            or tuple(boundary.outputs) != tuple(receipt["output_value_ids"])):
+        return region
+
+    roots, visit = _concordance_ref_collector()
+    roots.add(signature)
+    for field in fields(region):
+        visit(getattr(region, field.name))
+    value_ids = {int(value.id) for value in function.args}
+    value_ids.update(
+        int(instruction.res.id) for block in function.blocks.values()
+        for instruction in block.instrs if instruction.res is not None
+    )
+    for value_id in sorted(value_ids):
+        if ssa_value_identity_cell(function, value_id, book=book) is None:
+            return region
+        roots.add(function_value_structure(function, value_id, book=book)[1])
+    # The exact region signatures and live value decisions carry their owner
+    # through detachment. Instruction receipts also own independent decisions,
+    # such as the division safety policy on _compression_effort's shift count.
+    region.metadata["identity_book"] = book.project_cells(roots)
+    return region
 
 
 def verify_structural_resident_table_integral(
@@ -5495,10 +5536,10 @@ def _resolved_unit_references(
                          for ref in units[index].get("function_references") or ()}))
 
 
-def project_process_graph_acceptance(graph, references, book=None):
-    """The source records' exact Ref roots, projected through existing edges."""
+def _concordance_ref_collector():
+    """Collect exact Ref roots carried by source records, without crossing linked modules."""
     from dataclasses import fields, is_dataclass
-    from .identity_concordance import Ref, current_identity_book
+    from .identity_concordance import Ref
     from ..transmogrifier.ssa import IRModule
     roots, seen = set(), set()
 
@@ -5531,6 +5572,14 @@ def project_process_graph_acceptance(graph, references, book=None):
             for declared in fields(value):
                 visit(getattr(value, declared.name))
 
+    return roots, visit
+
+
+def project_process_graph_acceptance(graph, references, book=None):
+    """The source records' exact Ref roots, projected through existing edges."""
+    from .identity_concordance import current_identity_book
+
+    roots, visit = _concordance_ref_collector()
     owner = book or graph.G.graph.get("compilation_unit_identity_book") or current_identity_book()
     from .concordance_declarations import (
         CANONICAL_VALUE, CLASS_DECLARATION, CLASS_FIELD_DECLARATION,
