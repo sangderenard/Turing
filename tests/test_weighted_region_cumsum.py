@@ -2,6 +2,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from src.common.tensors import AbstractTensor
 from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
@@ -9,7 +10,8 @@ from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
 )
 from src.compiler import tensor_ssa_lowering as tensor
 from src.compiler.concordance_declarations import (
-    TENSOR_OWNED_HEAP_BINDING, TENSOR_RUNTIME_SCAN_GEOMETRY,
+    TENSOR_OWNED_HEAP_BINDING, TENSOR_RUNTIME_BROADCAST_VALIDITY,
+    TENSOR_RUNTIME_SCAN_GEOMETRY,
 )
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
@@ -28,7 +30,8 @@ def root(values: AbstractTensor, count: int):
 """
 
 
-def test_weighted_source_scan_retains_its_transport_and_owner(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("reverse_mul", "expected_offset"), [(False, 8), (True, 5)])
+def test_weighted_source_scan_retains_its_transport_and_owner(monkeypatch, tmp_path, reverse_mul, expected_offset):
     contract = ExtractionContract(
         Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
     ).with_program_abi({
@@ -43,6 +46,7 @@ def test_weighted_source_scan_retains_its_transport_and_owner(monkeypatch, tmp_p
     })
     original = tensor.pending_source_scan_geometry
     keys = []
+    checked_offsets = []
 
     def inspect(module, caller, graph, plans, item, *, book):
         pending = original(module, caller, graph, plans, item, book=book)
@@ -64,13 +68,37 @@ def test_weighted_source_scan_retains_its_transport_and_owner(monkeypatch, tmp_p
         keys.append(pending)
         return pending
 
+    fulfill = tensor.linked_source_scan_geometry_fulfilled
+
+    def inspect_fulfillment(module, pending, *, book):
+        assert fulfill(module, pending, book=book)
+        weighted = pending.weighted
+        feed = weighted.pending_feed_id
+        broadcast = book.page(TENSOR_RUNTIME_BROADCAST_VALIDITY).latest((
+            pending.scope, weighted.function, weighted.multiply_result_id,
+        ))
+        assert broadcast[1 if reverse_mul else 2] == feed
+        offset = 5 if broadcast[3] == feed else 8
+        assert offset == expected_offset
+        assert broadcast[3 if offset == 5 else 4] == feed
+        region = module.functions[weighted.function]
+        metadata, _ = tensor._dynamic_tensor_geometry_evidence(module, region, feed)
+        assert tuple(value.id for value in metadata) == broadcast[offset:offset + 3]
+        other_offset = 8 if offset == 5 else 5
+        assert broadcast[offset:offset + 3] != broadcast[other_offset:other_offset + 3]
+        checked_offsets.append(offset)
+        return True
+
+    monkeypatch.setattr(tensor, "linked_source_scan_geometry_fulfilled", inspect_fulfillment)
     monkeypatch.setattr(tensor, "pending_source_scan_geometry", inspect)
     module, _, exports = lower_ast_source_to_ssa(
-        SOURCE, "root", name="weighted_region_cumsum",
+        SOURCE.replace("values * inverse", "inverse * values") if reverse_mul else SOURCE,
+        "root", name="weighted_region_cumsum",
         extraction_contract=contract, python_bindings={"AbstractTensor": AbstractTensor},
         tensor_ssa_reference=c_backend_repository_ssa_reference(), progress_bars=False,
     )
     pending, = keys
+    assert checked_offsets == [expected_offset]
     assert not CorrelationTable.build(module).findings(module)
 
     book = identity_book(module)
