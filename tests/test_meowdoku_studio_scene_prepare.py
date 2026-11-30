@@ -6,11 +6,13 @@ import shutil
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/"examples")]
 from meowdoku.studio_scene_prepare import StudioVisibleBake,StudioSceneAdmissionError
+from meowdoku import fountain3d as F
 
 
 @pytest.fixture(scope="module")
@@ -56,6 +58,127 @@ def test_real_room_table_capture_preserves_every_triangle_and_native_ray_frame(c
     assert bake.mesh.triangles[0][0][0]!=1
 
 
+def test_contact_group_and_body_owner_follow_exact_scene_triangles(capture):
+    changed=copy.deepcopy(capture)
+    table=next(part for part in changed['state']['parts'] if part['id'].startswith('table/'))
+    table['contactGroup']='terrain'
+    packet=StudioVisibleBake.from_capture(changed).scene_triangle_packet()
+    record=next(part for part in packet['parts'] if part['id']==table['id'])
+    assert record['contactGroup']=='terrain'
+    assert record['bodyId']==table['bodyId']
+    assert len(record['sourceTriangleIds'])==len(table['faces'])
+
+
+def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
+    script="""
+      import fs from 'node:fs';
+      import {diceSolid} from './examples/meowdoku/web/dice_mesh.js';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      const die=diceSolid('d20',{shellMaterial:0,markMaterial:0,subdivisions:12,bevelRadius:.04});
+      s.authoring.object.design['base-shape']='d20';
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts:s.parts,
+        subject:{...s.subject,faces:die.glass,phong:{interiorCount:0,glassCount:die.glass.length,bubbles:[]}},pbr:{stride:16,data:s.ray.pbr},
+        camera:s.camera,authoring:s.authoring})}));
+    """
+    die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+                                  input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    bake=StudioVisibleBake.from_capture(die)
+    assert bake.subject_kind=="d20"
+    assert len(bake.mesh.triangles)==len(capture["state"]["ray"]["material_ids"])
+    assert len(bake.subject_mesh.triangles)==len(die["state"]["subject"]["faces"])
+    assert len(bake.subject_mesh.triangles)>1000
+    source=die["state"]["subject"]["faces"][0]
+    assert bake.subject_mesh.triangles[0][0]==tuple(v*bake.radius_m for v in source[0])
+    assert bake.subject_mesh.material_ids[0]==source[3]
+    graph=bake.subject_mesh.indexed_surface(identity_scale=bake.radius_m)
+    seeded,state=bake.spring_graph_state(min(.001,bake.radius_m/4))
+    assert seeded==graph.with_diametral_struts()
+    assert len(seeded.interior_edges)==len(seeded.vertices)//2
+    model=die['state']['subject']['model'];local=graph.vertices[0]
+    expected=[bake.subject_center_m[k]+sum(model[4*j+k]/die['state']['subject']['radius']*local[j]
+                                           for j in range(3)) for k in range(3)]
+    np.testing.assert_allclose([state[k][0] for k in 'xyz'],expected,rtol=0,atol=2e-7)
+    assert all(len(state[name])==len(graph.vertices) for name in F.STATE)
+    spinning=copy.deepcopy(die)
+    spinning['state']['subject']['motion'].update(velocityM=[.1,.2,.3],angularVelocity=[0,0,2])
+    rotated=StudioVisibleBake.from_capture(spinning)
+    _,moving=rotated.spring_graph_state(min(.001,bake.radius_m/4))
+    offset=np.asarray(expected)-np.asarray(bake.subject_center_m)
+    np.testing.assert_allclose([moving[k][0] for k in ('vx','vy','vz')],
+                               [.1-2*offset[1],.2+2*offset[0],.3],rtol=0,atol=2e-7)
+    assert len(graph.triangles)==len(bake.subject_mesh.triangles)
+    assert len(graph.edges)>len(graph.vertices)
+    assert max(map(len,graph.neighbors))<=10
+    assert graph.max_identification_offset<=bake.radius_m*1e-12
+    slots,springs=graph.fountain_spring_columns(stiffness=1200,damping=0.5)
+    assert slots==max(map(len,graph.neighbors))
+    assert springs["spring_intergrain"]==0
+    for i,row in enumerate(graph.neighbors):
+        for slot,j in enumerate(row):
+            assert springs[f"spring_j{slot}"][i]==j
+            assert springs[f"spring_on{slot}"][i]==1
+            reciprocal=graph.neighbors[j].index(i)
+            assert springs[f"spring_rest{slot}"][i]==pytest.approx(springs[f"spring_rest{reciprocal}"][j])
+    scene=bake.scene_feature_packet()
+    assert scene["sourceCaptureDigest"]==bake.capture_digest
+    assert {part["bodyId"] for part in scene["parts"]}=={"table"}
+    with pytest.raises(ValueError,match="spherical law"):
+        bake.feature_packet()
+
+
+def test_displayed_d20_compiles_full_scene_spring_product(capture, tmp_path):
+    from meowdoku.studio_scene_prepare import build_visible_scene
+    script="""
+      import fs from 'node:fs';
+      import {diceSolid} from './examples/meowdoku/web/dice_mesh.js';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      const die=diceSolid('d20',{shellMaterial:0,markMaterial:0,subdivisions:12,bevelRadius:.04});
+      s.authoring.object.design['base-shape']='d20';
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts:s.parts,
+        subject:{...s.subject,faces:die.glass,phong:{interiorCount:0,glassCount:die.glass.length,bubbles:[]}},pbr:{stride:16,data:s.ray.pbr},
+        camera:s.camera,authoring:s.authoring})}));
+    """
+    die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+        input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    material={"node_radius_m":.001,"density":1.,"stiffness":1e-5,"damping":0.}
+    result=build_visible_scene(die,tmp_path,spring_material=material)
+    manifest=result["manifest"]
+    assert manifest["spring_graph"]["nodes"]>20
+    assert manifest["spring_graph"]["intergrain"] is False
+    assert manifest["geometry_contract"]["boundaries"]
+    assert result["receipt"]["stage"]=="compiled-not-executed"
+
+
+def test_d20_open_interior_stays_rendered_while_closed_exterior_owns_contacts(capture):
+    script="""
+      import fs from 'node:fs';
+      import {diceSolid} from './examples/meowdoku/web/dice_mesh.js';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      const die=diceSolid('d20',{shellMaterial:0,markMaterial:0,subdivisions:12,bevelRadius:.04});
+      const n=[0,0,1],inside=[[[0,0,0],[.1,0,0],[0,.1,0],0,[n,n,n]]];
+      s.authoring.object.design['base-shape']='d20';
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts:s.parts,
+        subject:{...s.subject,faces:[...inside,...die.glass],
+          phong:{interiorCount:1,glassCount:die.glass.length,bubbles:[]}},
+        pbr:{stride:16,data:s.ray.pbr},camera:s.camera,authoring:s.authoring})}));
+    """
+    die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+        input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    bake=StudioVisibleBake.from_capture(die)
+    with pytest.raises(ValueError,match="paired outward"):
+        bake.subject_mesh.indexed_surface(identity_scale=bake.radius_m)
+    graph,_=bake.spring_graph_state(min(.001,bake.radius_m/4))
+    assert len(graph.triangles)==len(die["state"]["subject"]["faces"])-1
+    assert graph.source_ids[0]=="subject:1"
+    assert len(graph.interior_edges)==len(graph.vertices)//2
+
+
 def test_compound_refusal_returns_source_parts_not_partial_geometry(capture):
     bake=StudioVisibleBake.from_capture(capture)
     with pytest.raises(StudioSceneAdmissionError) as raised:
@@ -83,6 +206,43 @@ def test_real_room_table_capture_enters_full_native_feature_environment(capture)
     p=tuple(scalar([v]) for v in bake.subject_center_m)
     validity=env.contains(p,scalar([bake.radius_m]),uniforms)
     assert np.asarray(validity.data).item()==1
+
+
+def test_general_source_triangle_packet_retains_complete_rendered_scene(capture):
+    from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL
+    bake=StudioVisibleBake.from_capture(capture)
+    packet=bake.scene_triangle_packet()
+    env=StudioTriangleSoupEnvironment(packet)
+    assert packet['contact_model']==SOUP_CONTACT_MODEL
+    expected={bake.mesh.source_ids[i] for part in bake.parts
+              if part.construction!='inward-room-plane' for i in part.source_indices}
+    actual={source for part in packet['parts'] for source in part['sourceTriangleIds']}
+    assert actual==expected
+    assert len(actual)==sum(len(part['triangles']) for part in packet['parts'])
+    assert {part.body_id for part in env.parts}=={'table'}
+
+
+def test_roomless_imported_scene_uses_its_actual_faces_without_room_forces(capture):
+    from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment
+    script="""
+      import fs from 'node:fs';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:null,
+        parts:s.parts.filter(p=>p.construction!=='inward-room-plane'),subject:s.subject,
+        pbr:{stride:16,data:s.ray.pbr},camera:s.camera,authoring:s.authoring})}));
+    """
+    roomless=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+        input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    bake=StudioVisibleBake.from_capture(roomless)
+    packet=bake.scene_triangle_packet()
+    env=StudioTriangleSoupEnvironment(packet)
+    assert bake.room is None and packet['room'] is None and env.bounds is None
+    assert not any(name.startswith('studio_room_') for name in env.input_names)
+    assert len(packet['parts'])==len(roomless['state']['parts'])
+    assert sum(len(p['triangles']) for p in packet['parts'])==len(bake.mesh.triangles)
+    assert set(env.uniforms())==set(env.input_names)
 
 
 def test_default_felt_skirt_has_one_closed_native_table_boundary(capture):
@@ -152,8 +312,8 @@ def test_scene_revision_frame_and_profile_remain_bound(capture):
     with pytest.raises(ValueError,match="not Exposure"):
         StudioVisibleBake.from_capture(changed)
     changed=copy.deepcopy(capture);changed["state"]["room"]=None
-    with pytest.raises(ValueError,match="room is absent"):
-        StudioVisibleBake.from_capture(changed)
+    with pytest.raises(ValueError,match="room faces require"):
+        StudioVisibleBake.from_capture(changed).scene_triangle_packet()
     with pytest.raises(ValueError,match="capacity"):
         StudioVisibleBake.from_capture(capture,max_triangles=20)
 

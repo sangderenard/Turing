@@ -7,13 +7,15 @@ Geometry/sign/feature failures enter the existing n_out diagnostic rather
 than silently dropping a contact and declaring a hidden first frame ready.
 """
 from meowdoku import fountain3d as F
-from meowdoku.studio_contacts import room_planes
+from meowdoku.studio_contacts import room_planes,closest_triangle
 from meowdoku.studio_environment import StudioEnvironment,Part,ROOM_NAMES,SCHEMA,_points
 from meowdoku.studio_mesh_manifold import NativeMeshBoundary
 from meowdoku.studio_cuboid_union import native_feature_capacity
 import copy
 
 CONTACT_MODEL="native-local-features-v1"
+SOUP_CONTACT_MODEL="nearest-source-triangle-v1"
+INDEXED_CONTACT_FEEDS=("scene_contact_distance","scene_contact_nx","scene_contact_ny","scene_contact_nz")
 BODY_BOUNDARY_PAIR_BUDGET=50000
 
 
@@ -126,3 +128,97 @@ class StudioMeshEnvironment(StudioEnvironment):
             inside=inside*F.as_float(diag["sign_ambiguous"]==0.0)*F.as_float(diag["singular_features"]==0.0)
             inside=inside*F.as_float(diag["nearest_distance"]>=-radius)
         return inside
+
+
+class StudioTriangleSoupEnvironment(StudioEnvironment):
+    """One nearest two-sided source surface for arbitrary Studio mesh parts.
+
+    Outside a union of overlapping source solids, the nearest source triangle
+    is necessarily exterior: a segment to an interior triangle crosses the
+    union boundary first. This exact unsigned surface rule also accepts open,
+    disconnected and nonmanifold imported meshes. It does not infer enclosed
+    volume or resolve a particle already started inside a solid; the incumbent
+    fountain wall force remains the only integrator/contact law.
+    """
+    def __init__(self,packet,*,indexed_contact=False):
+        import numpy as np
+        from meowdoku.studio_environment import Part
+
+        if packet.get("schema")!=SCHEMA or packet.get("contact_model")!=SOUP_CONTACT_MODEL:
+            raise ValueError("explicit source-triangle Studio contact contract required")
+        room=packet.get("room")
+        if room is None:
+            self.bounds=None
+        else:
+            bounds=_points([room["low"],room["high"]],"room bounds")
+            if np.any(bounds[0]>=bounds[1]):raise ValueError("room bounds must strictly increase")
+            self.bounds=tuple(map(tuple,bounds))
+        parts=[];provenance=[]
+        for record in packet.get("parts",()):
+            ident=record.get("id");body=record.get("bodyId",ident)
+            group=record.get("contactGroup","environment")
+            vertices=_points(record.get("vertices"),ident or "source part")
+            triangles=record.get("triangles");materials=record.get("materialIds")
+            sources=record.get("sourceTriangleIds")
+            if (not isinstance(ident,str) or not ident or not isinstance(body,str) or not body or
+                not isinstance(group,str) or not group or
+                not isinstance(triangles,list) or not triangles or
+                not isinstance(materials,list) or len(materials)!=len(triangles) or
+                not isinstance(sources,list) or len(sources)!=len(triangles) or len(set(sources))!=len(sources)):
+                raise ValueError("source triangle part needs complete identity, materials and faces")
+            if any(len(t)!=3 or any(type(i) is not int or not 0<=i<len(vertices) for i in t)
+                   for t in triangles):
+                raise ValueError(f"{ident}: invalid native source triangle indices")
+            if any(type(m) is not int or m<0 for m in materials) or any(not isinstance(s,str) or not s for s in sources):
+                raise ValueError(f"{ident}: invalid source material or triangle identity")
+            parts.append(Part(ident,body,False,tuple(map(tuple,vertices)),tuple(map(tuple,triangles)),tuple(materials)))
+            provenance.append({"id":ident,"bodyId":body,"contactGroup":group,"sourceTriangleIds":list(sources),
+                "sourceProvenance":copy.deepcopy(record.get("sourceProvenance"))})
+        if not parts or len({p.id for p in parts})!=len(parts):
+            raise ValueError("source-triangle scene needs distinct nonempty parts")
+        self.parts=tuple(parts)
+        self.indexed_contact=bool(indexed_contact)
+        self.dynamic_input_names=INDEXED_CONTACT_FEEDS if self.indexed_contact else ()
+        self.input_names=(ROOM_NAMES if self.bounds is not None else ())+(INDEXED_CONTACT_FEEDS if self.indexed_contact else
+            tuple(self.vertex_name(i,j,k) for i,p in enumerate(parts) for j in range(len(p.vertices)) for k in range(3)))
+        self.geometry_contract={"contact_model":SOUP_CONTACT_MODEL,"snapshot_vertices":"immutable-native-f32",
+            "surface_rule":"nearest-two-sided-source-triangle","enclosed_volume_sign":False,
+            "room_contacts":self.bounds is not None,
+            "boundaries":provenance}
+        if self.indexed_contact:self.geometry_contract["indexed_contact"]=True
+
+    def contacts(self,p,radius,live,a,wall):
+        from src.common.tensors import AbstractTensor as T
+        if self.bounds is not None:
+            low,high=tuple(a[k] for k in ROOM_NAMES[:3]),tuple(a[k] for k in ROOM_NAMES[3:])
+            for distance,normal in room_planes(p,low,high):
+                wall(F._cap(radius-distance,6.0*radius),live,normal)
+        if self.indexed_contact:
+            distance=a["scene_contact_distance"]
+            normal=tuple(a[f"scene_contact_n{axis}"] for axis in "xyz")
+            wall(F._cap(radius-distance,6.0*radius),live*F.as_float(distance<1.0e29),normal)
+            return
+        zero=p[0]*0.0;distance=zero+1.0e30;valid=zero;normal=(zero,zero,zero)
+        for i,part in enumerate(self.parts):
+            for triangle in self._triangles(i,a):
+                candidate,candidate_normal,_,okay=closest_triangle(p,*triangle)
+                take=(okay>0.0)&((valid<0.5)|(candidate<distance))
+                distance=T.where(take,candidate,distance)
+                normal=tuple(T.where(take,candidate_normal[k],normal[k]) for k in range(3))
+                valid=valid+F.as_float(take)*(1.0-valid)
+        wall(F._cap(radius-distance,6.0*radius),live*valid,normal)
+
+    def uniforms(self):
+        values={}
+        if self.bounds is not None:
+            values.update(zip(ROOM_NAMES,(v for side in self.bounds for v in side)))
+        if not self.indexed_contact:
+            values.update({self.vertex_name(i,j,k): vertex[k]
+                           for i,part in enumerate(self.parts)
+                           for j,vertex in enumerate(part.vertices) for k in range(3)})
+        return {name:F._f32(value) for name,value in values.items()}
+
+    def contains(self,p,radius,a):
+        if self.bounds is None:
+            return p[0]*0.0+1.0
+        return super().contains(p,radius,a)

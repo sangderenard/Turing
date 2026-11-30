@@ -11,7 +11,56 @@ sys.path[:0]=[str(ROOT),str(ROOT/"examples")]
 from meowdoku import fountain3d as F,studio_physics_build as B
 from meowdoku.studio_environment import StudioEnvironment,SCHEMA
 from meowdoku.studio_mesh_environment import StudioMeshEnvironment,CONTACT_MODEL
+from meowdoku.studio_mesh_bake import StudioMeshBake
 from src.common.tensors import AbstractTensor as T
+
+
+def test_general_source_surface_uses_one_nearest_contact_across_overlapping_parts():
+    from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL
+
+    packet={'schema':SCHEMA,'contact_model':SOUP_CONTACT_MODEL,
+        'room':{'low':[-1,-1,-1],'high':[1,1,1]},'parts':[
+        {'id':'floor','bodyId':'shared','vertices':[[0,0,0],[1,0,0],[0,0,1]],
+         'triangles':[[0,1,2],[0,0,0]],'materialIds':[1,1],
+         'sourceTriangleIds':['floor:0','floor:degenerate']},
+        {'id':'crossing','bodyId':'shared','vertices':[[.5,-1,0],[.5,1,0],[.5,0,1]],
+         'triangles':[[0,1,2]],'materialIds':[2],'sourceTriangleIds':['crossing:0']}]}
+    env=StudioTriangleSoupEnvironment(packet)
+    tensor=lambda value:T.get_tensor(np.asarray([value],dtype=np.float32))
+    uniforms={name:tensor(value) for name,value in env.uniforms().items()}
+    contacts=[]
+    env.contacts(tuple(map(tensor,[.2,.1,.2])),tensor(.2),tensor(1),uniforms,
+                 lambda depth,live,normal:contacts.append((float(depth.data[0]),float(live.data[0]),
+                                                            tuple(float(v.data[0]) for v in normal))))
+    assert len(contacts)==7  # Six real room planes, then one source surface.
+    assert contacts[-1][0]==pytest.approx(.1,abs=2e-7)
+    assert contacts[-1][1]==1
+    assert contacts[-1][2]==pytest.approx((0,1,0),abs=2e-7)
+
+
+def test_indexed_source_contact_feeds_the_same_fountain_wall_force():
+    from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL,INDEXED_CONTACT_FEEDS
+
+    source={'schema':SCHEMA,'contact_model':SOUP_CONTACT_MODEL,
+        'room':{'low':[-1,.001,-1],'high':[1,1,1]},'parts':[
+        {'id':'floor','bodyId':'terrain','vertices':[[0,.2,0],[1,.2,0],[0,.2,1]],
+         'triangles':[[0,1,2]],'materialIds':[1],'sourceTriangleIds':['floor:0']}]}
+    exact=StudioTriangleSoupEnvironment(source)
+    indexed=StudioTriangleSoupEnvironment(source,indexed_contact=True)
+    assert indexed.dynamic_input_names==INDEXED_CONTACT_FEEDS
+    assert all(name in indexed.input_names for name in INDEXED_CONTACT_FEEDS)
+    assert not any(name.startswith('part_') for name in indexed.input_names)
+    base=columns(exact,(.2,.205,.2))
+    near=columns(indexed,(.2,.205,.2))
+    near.update(scene_contact_distance=np.asarray([.005,1e30],np.float32),
+                scene_contact_nx=np.zeros(2,np.float32),
+                scene_contact_ny=np.asarray([1,0],np.float32),
+                scene_contact_nz=np.zeros(2,np.float32))
+    a=step(exact,base);b=step(indexed,near)
+    for name in F.OUTPUTS:
+        np.testing.assert_allclose(a[name],b[name],rtol=2e-5,atol=1e-7,err_msg=name)
+    product,_,_,ids=B.passes(indexed,pad=2,active=1)
+    assert product.complete and ids['scene_contact_distance'] in product.feed_slots
 
 
 def packet(corner=False):
@@ -88,6 +137,56 @@ def test_full_feature_particle_product_uses_existing_translator(tmp_path):
     assert manifest["geometry_contract"]["boundaries"][0]["sourceTriangleIds"]==["surface:0","surface:1"]
     assert set(F.STATE)<=set(rec["wgsl_abi"]["feed_slots"])
     assert "studio_p0_v0_y" in rec["wgsl_abi"]["uniform_index"]
+
+
+def test_studio_law_traces_the_fountain_spring_graph_with_scene_contacts():
+    source=packet();env=StudioMeshEnvironment(source)
+    program,outputs,bindings=B.trace(env,pad=2,active=2,spring_slots=1)
+    names=env.arguments_with_springs(1)
+    assert tuple(bindings)==names
+    assert len(outputs)==len(F.OUTPUTS)
+    for name in ("spring_group","spring_j0","spring_rest0","spring_k0","spring_damp0","spring_on0"):
+        assert bindings[name].shape==(2,)
+    assert bindings["spring_intergrain"].shape==()
+
+
+def test_native_product_carries_exact_surface_spring_feeds(tmp_path):
+    vertices=((0,0,0),(.01,0,0),(0,.01,0),(0,0,.01))
+    triangles=((0,2,1),(0,1,3),(0,3,2),(1,2,3))
+    faces=[[*[vertices[i] for i in tri],0] for tri in triangles]
+    mesh=StudioMeshBake.from_faces(faces,source_ids=[f"die:{i}" for i in range(4)],frame_id="test-die")
+    surface=mesh.indexed_surface(identity_scale=.01)
+    state={name:np.zeros(4,dtype=np.float32) for name in F.STATE}
+    for i,p in enumerate(surface.vertices):
+        state['x'][i]=p[0];state['y'][i]=p[1]+.5;state['z'][i]=p[2]
+    state['age'][:]=1;state['rs'][:]=.001
+    source={"schema":SCHEMA,"room":{"low":[-.5,.001,-.5],"high":[.5,1,.5]},"parts":[]}
+    manifest=B.build(source,tmp_path,radius=.001,pad=4,active=4,wasm=False,
+                     spring_surface=surface,spring_stiffness=1e-5,spring_damping=0,
+                     spring_density=1,initial_state=state)
+    rec=manifest["sizes"]["studio"]
+    assert manifest["law"]["pair_contacts"] is False
+    assert manifest["law"]["spring_slots"]==3
+    assert manifest["spring_graph"]["nodes"]==4
+    assert manifest["spring_graph"]["sourceTriangleIds"]==[f"die:{i}" for i in range(4)]
+    assert manifest["spring_graph"]["triangles"]==[list(triangle) for triangle in surface.triangles]
+    assert set(manifest["law"]["static_feeds"])==set(manifest["initial_named_f32"])
+    assert set(manifest["initial_state_f32"])==set(F.STATE)
+    assert set(manifest["law"]["static_feeds"])<=set(rec["wgsl_abi"]["feed_slots"])
+    assert rec["uniforms"]["spring_intergrain"]==0
+    assert all(rec["uniforms"][f"rho{i}"]==1 for i in range(4))
+    assert rec["wgsl_abi"]["dispatches"]<8
+    resolution=manifest["contact_resolution"]
+    assert resolution["spring_omega"]*resolution["dt"]<=F.OMEGA_MAX*F.DT
+    assert resolution["spring_damping_rate"]*resolution["dt"]<=1
+
+
+def test_graph_material_reduces_the_native_step_before_force_integration():
+    base=B.physical_step(.001)
+    step=B.spring_step(base,.001,1200,.5,3)
+    assert step["dt"]<base["dt"]
+    assert step["spring_omega"]*step["dt"]<=F.OMEGA_MAX*F.DT
+    assert step["spring_damping_rate"]*step["dt"]<=1
 
 
 def test_same_body_disjoint_open_boundaries_are_proved_not_relabelled():

@@ -318,6 +318,16 @@ BODY_DIAGNOSTICS = ("body_th", "body_om", "body_tq")
 BODY_SHAPES = ("waterwheel", "sdf_toy")
 BODY_ARGUMENTS = STATE + BODY_STATE + CONSTANTS + UNIFORMS + BODY_UNIFORMS
 BODY_OUTPUTS = tuple(f"{s}_next" for s in STATE + BODY_STATE) + ("cr", "cg", "cb", "rad", "shown") + DIAGNOSTICS + BODY_DIAGNOSTICS
+
+
+def spring_graph_arguments(slots: int) -> tuple[str, ...]:
+    """Runtime columns for paired node edges in the optional fountain graph."""
+    if type(slots) is not int or slots < 1:
+        raise ValueError("spring graph needs a positive fixed neighbor capacity")
+    return ("spring_group", "spring_intergrain") + tuple(
+        name for slot in range(slots) for name in
+        (f"spring_j{slot}", f"spring_rest{slot}", f"spring_k{slot}",
+         f"spring_damp{slot}", f"spring_on{slot}"))
 WHEEL_RADIUS = 0.30                    # the wheel's outer reach at the reference basin (x the basin scale s)
 WHEEL_HUB = 0.2                        # hub radius / reach
 WHEEL_PADDLE_HALF = 0.012              # paddle half thickness (about one grain radius: it does not scale with the basin)
@@ -1101,7 +1111,7 @@ def sdf_field(x, y, z, q):
     return (AbstractTensor.where(pick > 0.5, d_s, d_f),) + tuple(f_n[i] + pick * (s_n[i] - f_n[i]) for i in range(3))
 
 
-def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = False, *, environment=None, dt=DT):
+def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = False, *, environment=None, dt=DT, spring_slots=0, pair_contacts=True):
     """The fountain law over ``n`` ids; ``active`` of them (default all) are ever emitted, the rest stay parked.
     The chamber, inlet, species table and every tunable are runtime uniforms: see ``uniforms``.  ``sdf`` = False compiles the SDF walls out
     (the law as it was before them; the reference the tests hold ``sdf_on = 0`` bit-identical to)."""
@@ -1112,6 +1122,12 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
     if not math.isfinite(dt) or not 0 < dt <= DT:
         raise ValueError("native timestep must be positive and no larger than the default")
     names = BODY_ARGUMENTS if body else ARGUMENTS
+    if type(spring_slots) is not int or spring_slots < 0:
+        raise ValueError("spring_slots must be a nonnegative fixed capacity")
+    if type(pair_contacts) is not bool or (not pair_contacts and not spring_slots):
+        raise ValueError("pair contacts may be disabled only for a spring graph")
+    if spring_slots:
+        names = names + spring_graph_arguments(spring_slots)
     if environment is not None:
         if sdf or body:
             raise ValueError("authored environments require sdf=False and body=False")
@@ -1120,8 +1136,8 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             raise ValueError("environment input names must be unique and independent")
         names = names + extra
     active = int(n if active is None else active)
-    stages = merge_exchange_stages(n)
-    search_steps = int(math.ceil(math.log2(n + 1))) + 1
+    stages = merge_exchange_stages(n) if pair_contacts else ()
+    search_steps = int(math.ceil(math.log2(n + 1))) + 1 if pair_contacts else 0
     scan_shifts = reduction_shifts(n)
     queue = max(1, int(active * QUEUE_STEPS * dt / EMIT_SPAN))        # the armed queue's length, in ids
     nsp = len(SPECIES)
@@ -1222,22 +1238,24 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         # ---- sort of (cell, id) pairs by Knuth's merge exchange (any length, no padding): each stage
         # is a gather of the partner and a compare-exchange; the pairs of one stage are disjoint
         top_i = float(n - 1)
-        for (pp, dd, rr) in stages:
-            b_self = (pid * (1.0 / pp)).floor() - 2.0 * (pid * (1.0 / (2 * pp))).floor()
-            pj = (pid - float(dd)).clamp(0.0, top_i)
-            b_other = (pj * (1.0 / pp)).floor() - 2.0 * (pj * (1.0 / (2 * pp))).floor()
-            lower = as_float((b_self - float(rr)).abs() < 0.5) * as_float(pid + float(dd) < float(n))
-            upper = as_float((b_other - float(rr)).abs() < 0.5) * as_float(pid >= float(dd)) * (1.0 - lower)
-            partner = pid + float(dd) * (lower - upper)
-            oc = kc.index_select(0, partner)
-            oi = ki.index_select(0, partner)
-            less = as_float(kc < oc) + as_float((kc - oc).abs() < 0.5) * as_float(ki < oi)
-            keep_self = (1.0 - lower - upper) + lower * less + upper * (1.0 - less)
-            kc = AbstractTensor.where(keep_self > 0.5, kc, oc)
-            ki = AbstractTensor.where(keep_self > 0.5, ki, oi)
+        if pair_contacts:
+            for (pp, dd, rr) in stages:
+                b_self = (pid * (1.0 / pp)).floor() - 2.0 * (pid * (1.0 / (2 * pp))).floor()
+                pj = (pid - float(dd)).clamp(0.0, top_i)
+                b_other = (pj * (1.0 / pp)).floor() - 2.0 * (pj * (1.0 / (2 * pp))).floor()
+                lower = as_float((b_self - float(rr)).abs() < 0.5) * as_float(pid + float(dd) < float(n))
+                upper = as_float((b_other - float(rr)).abs() < 0.5) * as_float(pid >= float(dd)) * (1.0 - lower)
+                partner = pid + float(dd) * (lower - upper)
+                oc = kc.index_select(0, partner)
+                oi = ki.index_select(0, partner)
+                less = as_float(kc < oc) + as_float((kc - oc).abs() < 0.5) * as_float(ki < oi)
+                keep_self = (1.0 - lower - upper) + lower * less + upper * (1.0 - less)
+                kc = AbstractTensor.where(keep_self > 0.5, kc, oc)
+                ki = AbstractTensor.where(keep_self > 0.5, ki, oi)
         # ---- the 3x3x3 neighbourhood: nine runs of the sorted cells (the three x-adjacent cells of one (y, z) pair are
         # contiguous in the index), each SEARCHED and WALKED at once, so no run's bounds are held across the others
-        t_emit, act, arming, live, pending, cx, cy, cz, searching, gridded = frame(True)
+        if pair_contacts:
+            t_emit, act, arming, live, pending, cx, cy, cz, searching, gridded = frame(True)
         zero = x * 0.0
         f_ = [zero, zero, zero]
         q_ = [zero, zero, zero]
@@ -1245,6 +1263,8 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         top = float(n - 1)
         own = []                            # what this id is (its species values), derived at the FIRST walk: after the first search
         # reads the sorted cells, so no value is derived in the sort's last dispatch and carried into the next (it would hold a slot)
+        if not pair_contacts:
+            own.append(current(pid, species(pid)))
 
         def walk(lo, hi, ok):
             """The particle-particle contacts of one run: forces from the neighbours' state."""
@@ -1258,6 +1278,11 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                 valid = as_float(idx < hi) * ok * searching * as_float(k_run > float(slot) + 0.5)
                 j = ki.index_select(0, idx.clamp(0.0, top))
                 valid = valid * as_float((j - pid).abs() > 0.5)
+                if spring_slots:
+                    # Nodes within one grain are joined by its graph, not by
+                    # the fountain's sphere-sphere grain contact law.
+                    same_grain = as_float((a["spring_group"] - a["spring_group"].index_select(0, j)).abs() < 0.5)
+                    valid = valid * (1.0 - same_grain)
                 vyj = vy.index_select(0, j)
                 armed_j = as_float(vyj < ARMED * 0.5)                           # an armed neighbour is a slot, not a body
                 xj = x.index_select(0, j)
@@ -1301,30 +1326,31 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                     f_[k] = f_[k] + force[k]
                     q_[k] = q_[k] + torque[k]
 
-        for dz in (-1.0, 0.0, 1.0):
-            layer = cz + dz
-            ok_z = as_float(layer >= 0.0) * as_float(layer <= lays - 1.0)
-            layc = _cap_i(layer.clamp(0.0, 1.0e9), lays - 1.0)
-            for dy in (-1.0, 0.0, 1.0):
-                row = cy + dy
-                ok = ok_z * as_float(row >= 0.0) * as_float(row <= rows - 1.0)
-                rowc = _cap_i(row.clamp(0.0, 1.0e9), rows - 1.0)
-                base = (layc * rows + rowc) * cols
-                c_lo = base + _cap_i((cx - 1.0).clamp(0.0, 1.0e9), cols - 1.0)
-                c_hi = base + _cap_i((cx + 1.0).clamp(0.0, 1.0e9), cols - 1.0)
-                ends = []
-                for target in (c_lo, c_hi + 1.0):
-                    lo = cx * 0.0
-                    hi = cx * 0.0 + float(n)
-                    for _ in range(search_steps):
-                        mid = ((lo + hi) * 0.5).floor()
-                        probe = kc.index_select(0, mid.clamp(0.0, top))
-                        run_live = as_float(lo < hi)
-                        below = as_float(probe < target)
-                        lo = AbstractTensor.where(run_live * below > 0.5, mid + 1.0, lo)
-                        hi = AbstractTensor.where(run_live * (1.0 - below) > 0.5, mid, hi)
-                    ends.append(lo)
-                walk(ends[0], ends[1], ok)
+        if pair_contacts:
+            for dz in (-1.0, 0.0, 1.0):
+                layer = cz + dz
+                ok_z = as_float(layer >= 0.0) * as_float(layer <= lays - 1.0)
+                layc = _cap_i(layer.clamp(0.0, 1.0e9), lays - 1.0)
+                for dy in (-1.0, 0.0, 1.0):
+                    row = cy + dy
+                    ok = ok_z * as_float(row >= 0.0) * as_float(row <= rows - 1.0)
+                    rowc = _cap_i(row.clamp(0.0, 1.0e9), rows - 1.0)
+                    base = (layc * rows + rowc) * cols
+                    c_lo = base + _cap_i((cx - 1.0).clamp(0.0, 1.0e9), cols - 1.0)
+                    c_hi = base + _cap_i((cx + 1.0).clamp(0.0, 1.0e9), cols - 1.0)
+                    ends = []
+                    for target in (c_lo, c_hi + 1.0):
+                        lo = cx * 0.0
+                        hi = cx * 0.0 + float(n)
+                        for _ in range(search_steps):
+                            mid = ((lo + hi) * 0.5).floor()
+                            probe = kc.index_select(0, mid.clamp(0.0, top))
+                            run_live = as_float(lo < hi)
+                            below = as_float(probe < target)
+                            lo = AbstractTensor.where(run_live * below > 0.5, mid + 1.0, lo)
+                            hi = AbstractTensor.where(run_live * (1.0 - below) > 0.5, mid, hi)
+                        ends.append(lo)
+                    walk(ends[0], ends[1], ok)
         blocked, dropped, _contacts = blk
         radius, density, mass, mu, zeta, roll, radius0 = own[0]
         inertia = 0.4 * mass * radius * radius
@@ -1389,6 +1415,27 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             else:
                 sdf_gone = x * 0.0
         tb = zero
+        if spring_slots:
+            # Each undirected edge is supplied at both endpoints. The force is
+            # central and equal/opposite, so contact forces produce the die's
+            # rotation through the graph without a separate spin rule.
+            for slot in range(spring_slots):
+                j = a[f"spring_j{slot}"].clamp(0.0, top)
+                group_j = a["spring_group"].index_select(0, j)
+                same_group = as_float((a["spring_group"] - group_j).abs() < 0.5)
+                edge = a[f"spring_on{slot}"] * (same_group + (1.0 - same_group) * a["spring_intergrain"])
+                dx = x.index_select(0, j) - x
+                dy = y.index_select(0, j) - y
+                dz = z.index_select(0, j) - z
+                length = (dx * dx + dy * dy + dz * dz + 1.0e-30).sqrt()
+                radial = ((vx.index_select(0, j) - vx) * dx +
+                          (vy.index_select(0, j) - vy) * dy +
+                          (vz.index_select(0, j) - vz) * dz) / length
+                magnitude = edge * (a[f"spring_k{slot}"] * (length - a[f"spring_rest{slot}"]) +
+                                    a[f"spring_damp{slot}"] * radial) / length
+                f_[0] = f_[0] + magnitude * dx
+                f_[1] = f_[1] + magnitude * dy
+                f_[2] = f_[2] + magnitude * dz
         if body:
             # ---- the HINGED BODY (waterwheel), the 2-D law's: a hub disc and ``body_np`` capsule paddles in the body frame (hinge ``body_x, body_y``,
             # angle ``bth``), extruded through the depth (the contact is in the x-y plane; its normal has no z part).  The N paddles are ONE

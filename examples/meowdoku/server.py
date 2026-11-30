@@ -2925,13 +2925,44 @@ def make_handler(sessions: Sessions):
             self._classify()
             account, origin, tier = self._account(), self._origin, self._tier
             keys = ["account:" + str(account["id"])] if account is not None else []
+            # Compiled assets stay under the same account/capability gate as
+            # their Nodus receipt. ComputeRuntime fetches these immutable bytes
+            # by manifest-relative URL after the browser verifies the receipt.
+            file_match = re.fullmatch(r"/api/compute/requests/([0-9a-f]{32})/files/([A-Za-z0-9][A-Za-z0-9_.-]*)", path)
+            if method == "GET" and file_match:
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if account is None:
+                    return self._json({"error": "sign in to read compute files"}, 401)
+                if self.path.partition("?")[2]:
+                    return self._json({"error": "compute file routes accept no query parameters"}, 400)
+                try:
+                    service = sessions.studio_pictures
+                    if service is None:
+                        return self._json({"error": "no Nodus compute destination configured"}, 503)
+                    receipt = service.status(account["id"], file_match[1])
+                    if receipt.get("schema") != "speaktome.compute.v1":
+                        return self._json({"error": "not found"}, 404)
+                    if not self._require(service.capability(receipt["operation"])):
+                        return
+                    data = service.product_file(account["id"], file_match[1], file_match[2])
+                except PictureError as error:
+                    return self._json({"error": str(error)}, error.status)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json" if file_match[2].endswith(".json") else "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             def recheck_for(capability):
                 def recheck():
                     principal = authz_mod.principal_from(account, origin, tier, sessions.accounts_db)
                     return account is not None and capability in authz_mod.capabilities(principal, sessions.authz_policy.get())
                 return recheck
             return shared_rest.compute_route(self, path, method, service=sessions.studio_pictures,
-                owners=keys, recheck_for=recheck_for, ComputeError=PictureError, MAX_BODY=MAX_BODY)
+                owners=keys, recheck_for=recheck_for, ComputeError=PictureError, MAX_BODY=max(MAX_BODY, 32 * 1024 * 1024 - 4096))
 
         # ---- [SITE] /site/<map>/...: a declared map as pages (speaktome_api.site); each map names its own capability.
         def _site_get(self, path):

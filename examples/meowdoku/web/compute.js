@@ -60,6 +60,7 @@ import { mobroadInputs, mobroadTarget, mobroadPather } from "./mobroad.js";     
 import { caseFlipAt, caseFlipSteps, lawAxis, rotateLawVector } from "./case_motion.js";
 import { integrateAngular } from "./marble_rotation.js";
 import { EmojiTumble, EMOJI_TUMBLE_LIMIT } from "./emoji_tumble.js";
+import { StudioIndexedContactGpu } from "./studio_indexed_contact_gpu.js";
 const NO_TINT = new Float32Array(4);     // the colour source "simulation": no override
 
 async function json(url) {
@@ -253,6 +254,7 @@ ${commit}
     this.group = this.device.createBindGroup({ layout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.head } }] });
     this.packGroup = this.device.createBindGroup({ layout: packLayout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.pts } }] });
     if (this.emojiBuffer) this.emojiGroup = this.device.createBindGroup({ layout: packLayout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.emojiBuffer } }] });
+    if(rec.indexed_contact){this.contact=new StudioIndexedContactGpu();await this.contact.init(this.device,rec.indexed_contact,this,fetchComputeText);}
     this.stepMs = 0;
   }
 
@@ -282,6 +284,7 @@ ${commit}
   #encodeSteps(encoder, count) {
     const g = this.abi.groups;
     for (let k = 0; k < count; k++) {
+      this.contact?.encode(encoder);
       const pass = encoder.beginComputePass();
       pass.setBindGroup(0, this.group);
       for (const pipeline of this.pipelines) { pass.setPipeline(pipeline); pass.dispatchWorkgroups(g[0], g[1], 1); }
@@ -429,7 +432,7 @@ ${commit}
     await this.device.queue.onSubmittedWorkDone();
     await Promise.all([...this.errorScopes]);
   }
-  destroy() { for (const b of [...(this.lanes || []), this.head, this.pts, this.emojiBuffer]) b?.destroy(); for (const s of this.stages || []) s.buffer.destroy(); this.device.destroy(); }
+  destroy() { this.contact?.destroy(); for (const b of [...(this.lanes || []), this.head, this.pts, this.emojiBuffer]) b?.destroy(); for (const s of this.stages || []) s.buffer.destroy(); this.device.destroy(); }
 }
 
 // ---------------------------------------------------------------- wasm route
@@ -653,6 +656,7 @@ export class ComputeRuntime {
     this.emojiTumble = new EmojiTumble(); this.emojiTumbleOn = false;
     this.kicked = false; this.channel = null; this.lastDone = 0; this.diagAt = 0; this.resimming = false;
     this.stepsDone = 0; this.stepsPerSec = 0;
+    this.lockstep = false;
     this.lawInputs = {}; this.gravity = null; this.vibration = null; this.nudge = null; this.capBytes = (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0 ? 64 : 192) * 1048576;
   }
 
@@ -708,7 +712,17 @@ export class ComputeRuntime {
     }
     if (spec.epoch !== this.epoch) {
       // Validate a new seed before replacing any of the previous run's state.
-      const start = spec.start ? decodeStart(spec.start, this.rec.pad, this.manifest.law.state) : null;
+      const start = spec.start ? decodeStart(spec.start, this.rec.pad, this.manifest.law.state)
+        : this.manifest.initial_state_f32 && Object.keys(this.manifest.initial_state_f32).length
+          ? decodeStateStart({state_f32:this.manifest.initial_state_f32},this.rec.pad,this.manifest.law.state)
+          : null;
+      const staticFeeds = this.manifest.law.static_feeds || [];
+      if (staticFeeds.length) {
+        if (staticFeeds.some(name => this.rec.wgsl_abi.feed_slots[name] === undefined))
+          throw new Error("Compiled static feed is absent from the native product");
+        this.named = {...this.named, ...decodeStateStart({state_f32:this.manifest.initial_named_f32},
+          this.rec.pad, staticFeeds)};
+      }
       const rotations = decodeStateOrientations(spec.start, Math.min(this.rec.n, angularCount), start);
       this.epoch = spec.epoch; this.uniforms = { ...spec.uniforms };
       this.start = start; this.startRotations = rotations;
@@ -737,6 +751,8 @@ export class ComputeRuntime {
     if (spec.relativeProductAssets) {
       for (const name of ["wgsl", "wasm", "wasm_abi"])
         if (rec[name]) rec[name] = new URL(rec[name], spec.manifest).href;
+      if(this.manifest.indexed_contact)rec.indexed_contact={...this.manifest.indexed_contact,
+        wgsl:new URL(this.manifest.indexed_contact.wgsl,spec.manifest).href};
     }
     // The compiler decides (rec.route, from its verdict); the browser can only veto.
     const v = rec.verdict, model = this.manifest.cost_model;
@@ -1188,7 +1204,7 @@ export class ComputeRuntime {
   #sample(rest) {
     const spec = this.sampleSpec, n = rest.x.length;
     const { bytes, channels } = sampleRasterAt(this.raster, rest.x, rest.y, n, spec.into);
-    this.named = Object.fromEntries(spec.into.map((name, c) => [name, channels[c]]));
+    this.named = {...this.named, ...Object.fromEntries(spec.into.map((name, c) => [name, channels[c]]))};
     this.note = "image mapped at the rest positions";
     const post = spec.post;
     if (n <= post.max_ids) {
@@ -1245,7 +1261,7 @@ export class ComputeRuntime {
 
   #canSubmit() {
     const p = this.product, settle = this.settleMode;
-    if (!this.ready || !p || !this.running || !this.spec || this.resimming || this.preparing || this.retiring || this.play.mode !== "live") return false;
+    if (!this.ready || !p || !this.running || this.lockstep || !this.spec || this.resimming || this.preparing || this.retiring || this.play.mode !== "live") return false;
     if (!p.canBatch() || this.inflight >= (settle ? 1 : MAX_IN_FLIGHT)) return false;      // settle reads each sample before going on, so it is exact
     if (settle && this.steps >= this.#stop()) return false;
     if (!this.turbo && this.lead >= LEAD_FRAMES) return false;
@@ -1348,6 +1364,7 @@ export class ComputeRuntime {
   // --- per displayed frame: move the cursor through the recording ---
   frame(now) {
     if (!this.ready || !this.spec || !this.tape) return;
+    if (this.lockstep) { this.last = now; return; }
     if (this.handoffPaused) { this.last = now; return; }
     const elapsed = Math.min(0.1, Math.max(0, now - this.last));
     this.last = now;
@@ -1359,6 +1376,59 @@ export class ComputeRuntime {
     const speed = this.spec.speed ?? 1, dt = this.manifest.law.dt;
     this.shown = this.play.advance(this.turbo ? 0 : elapsed * speed / (this.snap * dt), this.tape, { turbo: this.turbo, maxLead: 4 * LEAD_FRAMES });
     if (this.play.mode === "live") this.#kick();      // the display used up some of the buffer
+  }
+
+  // One compiled snapshot, read back and published before Studio draws it.
+  // The normal pump is stopped while a recording owns this frame boundary.
+  async beginLockstep() {
+    if (!this.ready || !this.product || !this.tape || this.play.mode !== "live")
+      throw new Error("A live compiled particle product is required for frame recording.");
+    const token = this.token, product = this.product;
+    this.running = false;
+    while (this.inflight > 0) await new Promise(resolve => setTimeout(resolve, 2));
+    await product.idle();
+    if (token !== this.token || product !== this.product || !this.ready)
+      throw new Error("Particle product changed before frame recording began.");
+    if (this.tape.hi !== this.steps / this.snap)
+      throw new Error("Particle readback did not reach the recording boundary.");
+    this.lockstep = true;
+    this.shown = this.tape.hi;
+    this.play.jump(this.shown);
+  }
+
+  async stepLockstep() {
+    if (!this.lockstep || !this.ready || !this.product || this.inflight || this.tape.hi !== this.steps / this.snap)
+      throw new Error("Particle recording lost its exact frame boundary.");
+    const first = this.tape.hi + 1, started = performance.now(), token = this.token;
+    this.#applyInputs(false);
+    this.inflight++;
+    try {
+      const result = await this.product.batch({frames: 1, snapEvery: this.snap,
+        diagAt: [0], keyAt: [], emojiSpin: this.emojiTumbleOn});
+      this.inflight--;
+      if (token !== this.token) {
+        this.#release({frames:result.frames,keys:result.keys.filter(Boolean).map(key=>({snap:key.payload}))});
+        throw new Error("Particle product changed during frame recording.");
+      }
+      this.steps += this.snap;
+      this.#land(token, first, 1, result, started);
+      if (this.tape.hi !== first) throw new Error("Particle frame readback was not published.");
+      this.shown = first;
+      this.play.jump(first);
+      return {frame: first, step: this.steps, modelSeconds: this.steps * this.manifest.law.dt};
+    } catch (error) {
+      if (this.inflight) this.inflight--;
+      this.running = false;
+      throw error;
+    }
+  }
+
+  endLockstep() {
+    if (!this.lockstep) return;
+    this.lockstep = false;
+    this.last = performance.now() / 1000;
+    this.running = !!this.ready && !!this.spec && this.play.mode === "live";
+    this.#kick();
   }
 
   // the packed points to draw now (the cursor's frame of the recording)
