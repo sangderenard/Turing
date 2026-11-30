@@ -4780,6 +4780,47 @@ def make_handler(sessions: Sessions):
                 account = self._account()
                 if account is None:
                     return self._json({"error": "Log in to add an OBJ asset"}, HTTPStatus.UNAUTHORIZED)
+                upload_action = self.headers.get('X-OBJ-Upload-Action')
+                if upload_action:
+                    try:
+                        if self.headers.get('X-Meowdoku-Marble') != '1':
+                            raise obj_assets_mod.AssetError('Missing Studio upload header', 403)
+                        length = int(self.headers.get('Content-Length') or 0)
+                        if self.headers.get('Transfer-Encoding') or length < 0:
+                            raise obj_assets_mod.AssetError('OBJ upload size is invalid', 413)
+                        store = sessions.obj_assets
+                        token = self.headers.get('X-OBJ-Upload-Token', '')
+                        if upload_action == 'begin':
+                            if not 0 < length <= 4096:
+                                raise obj_assets_mod.AssetError('OBJ upload metadata is invalid', 413)
+                            meta = json.loads(self.rfile.read(length))
+                            if not isinstance(meta, dict):
+                                raise obj_assets_mod.AssetError('OBJ upload metadata must be an object')
+                            result = store.begin_upload(account['id'], meta.get('name'),
+                                                        meta.get('objBytes'), meta.get('mtlBytes'))
+                            return self._json(result, HTTPStatus.CREATED)
+                        if upload_action == 'append':
+                            if not 0 < length <= obj_assets_mod.UPLOAD_CHUNK_BYTES:
+                                raise obj_assets_mod.AssetError('OBJ upload chunk size is invalid', 413)
+                            data = self.rfile.read(length)
+                            if len(data) != length:
+                                raise obj_assets_mod.AssetError('Truncated OBJ upload chunk')
+                            result = store.append_upload(token, account['id'],
+                                self.headers.get('X-OBJ-Upload-Kind'),
+                                int(self.headers.get('X-OBJ-Upload-Offset', '-1')), data)
+                            return self._json(result)
+                        if length:
+                            raise obj_assets_mod.AssetError('Unexpected OBJ upload body')
+                        if upload_action == 'finish':
+                            return self._json(store.finish_upload(token, account['id']), HTTPStatus.ACCEPTED)
+                        if upload_action == 'status':
+                            return self._json(store.upload_status(token, account['id']))
+                        if upload_action == 'abort':
+                            return self._json(store.abort_upload(token, account['id']))
+                        raise obj_assets_mod.AssetError('Unknown OBJ upload action')
+                    except (ValueError, TypeError) as error:
+                        self.close_connection = True
+                        return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if self.headers.get("Transfer-Encoding") or length <= 0:

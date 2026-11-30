@@ -9,8 +9,10 @@ import os
 import shutil
 from pathlib import Path
 import re
+import secrets
 import tempfile
 import threading
+import time
 import numpy as np
 
 _DIGEST = re.compile(r'^[0-9a-f]{64}$')
@@ -22,15 +24,17 @@ UPLOAD_LOCK = threading.Lock()
 UPLOAD_RECV_TIMEOUT = 15.0
 UPLOAD_GRACE_SECONDS = 30.0
 UPLOAD_MIN_RATE = 64 * 1024
+UPLOAD_CHUNK_BYTES = 512 * 1024
 
 
 def upload_capacity(directory):
     """Admit against current machine headroom, without a fixed OBJ size cap.
 
     The incumbent importer materializes Python faces, NumPy triangles and
-    JSON. Reserve 64 source-body bytes of RAM per uploaded byte and retain
-    two GiB for the shared server. A single upload holds UPLOAD_LOCK so two
-    concurrent imports cannot each spend the same headroom.
+    JSON. Reserve 16 source-body bytes of RAM per uploaded byte and retain
+    two GiB for the shared server. The 74 MB dragon OBJ was measured at
+    0.71 GiB peak through store, load, and geometry JSON; 16x exceeds that.
+    A single upload holds UPLOAD_LOCK during parsing.
     """
     if os.name == 'nt':
         import ctypes
@@ -54,7 +58,7 @@ def upload_capacity(directory):
             raise AssetError('Cannot measure available memory for OBJ import', 503) from exc
     temporary = shutil.disk_usage(tempfile.gettempdir()).free
     stored = shutil.disk_usage(Path(directory).parent).free
-    memory_budget = max(0, (available - 2 * 1024**3) // 64)
+    memory_budget = max(0, (available - 2 * 1024**3) // 16)
     disk_budget = min(temporary, stored) // 4
     return min(memory_budget, disk_budget)
 
@@ -83,6 +87,89 @@ class Store:
         self.spectral_root = Path(spectral_root)
         self.lock = threading.Lock()
         self._loader = None
+        self._upload_lock = threading.Lock()
+        self._upload = None
+
+    def _checked_upload(self, token, account_id):
+        upload = self._upload
+        if not upload or upload['token'] != token or upload['owner'] != account_id:
+            raise AssetError('OBJ upload session unavailable', 404)
+        return upload
+
+    def begin_upload(self, account_id, name, obj_bytes, mtl_bytes):
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+            raise AssetError('Name must be 1..80 characters')
+        if any(type(n) is not int or n < 0 for n in (obj_bytes, mtl_bytes)) or not obj_bytes:
+            raise AssetError('OBJ upload byte counts are invalid')
+        if obj_bytes + mtl_bytes > upload_capacity(self.directory):
+            raise AssetError('OBJ exceeds current server memory or disk headroom', 413)
+        with self._upload_lock:
+            old = self._upload
+            if old and old['state'] in ('receiving', 'processing'):
+                if old['state'] == 'processing' or time.monotonic() - old['updated'] < 900:
+                    raise AssetError('Another OBJ import is running', 503)
+                old['obj'].close(); old['mtl'].close()
+            self._upload = {'token': secrets.token_hex(16), 'owner': account_id,
+                            'name': name.strip(), 'obj': tempfile.TemporaryFile(),
+                            'mtl': tempfile.TemporaryFile(), 'expected': {'obj': obj_bytes, 'mtl': mtl_bytes},
+                            'received': {'obj': 0, 'mtl': 0}, 'state': 'receiving',
+                            'updated': time.monotonic(), 'result': None, 'error': None}
+            return {'token': self._upload['token'], 'chunkBytes': UPLOAD_CHUNK_BYTES}
+
+    def append_upload(self, token, account_id, kind, offset, data):
+        with self._upload_lock:
+            upload = self._checked_upload(token, account_id)
+            if upload['state'] != 'receiving' or kind not in ('obj', 'mtl'):
+                raise AssetError('OBJ upload is not receiving this source')
+            if type(offset) is not int or offset != upload['received'][kind]:
+                raise AssetError('OBJ upload chunk offset mismatch')
+            if not data or len(data) > UPLOAD_CHUNK_BYTES or offset + len(data) > upload['expected'][kind]:
+                raise AssetError('OBJ upload chunk exceeds its declared source length', 413)
+            upload[kind].write(data)
+            upload['received'][kind] += len(data)
+            upload['updated'] = time.monotonic()
+            return {'received': upload['received'][kind]}
+
+    def finish_upload(self, token, account_id):
+        with self._upload_lock:
+            upload = self._checked_upload(token, account_id)
+            if upload['state'] != 'receiving' or upload['received'] != upload['expected']:
+                raise AssetError('OBJ upload is incomplete')
+            upload['state'] = 'processing'
+            upload['updated'] = time.monotonic()
+        def process():
+            try:
+                upload['obj'].seek(0); upload['mtl'].seek(0)
+                value = {'name': upload['name'], 'obj': upload['obj'].read().decode('utf-8', errors='replace')}
+                if upload['expected']['mtl']:
+                    value['mtl'] = upload['mtl'].read().decode('utf-8', errors='replace')
+                with UPLOAD_LOCK:
+                    result = self.put(value, account_id)
+                error = None
+            except Exception as exc:
+                result = None
+                error = str(exc) or type(exc).__name__
+            finally:
+                upload['obj'].close(); upload['mtl'].close()
+            with self._upload_lock:
+                upload['result'], upload['error'] = result, error
+                upload['state'] = 'failed' if error else 'complete'
+                upload['updated'] = time.monotonic()
+        threading.Thread(target=process, name='studio-obj-import', daemon=True).start()
+        return {'status': 'processing'}
+
+    def upload_status(self, token, account_id):
+        with self._upload_lock:
+            upload = self._checked_upload(token, account_id)
+            return {'status': upload['state'], 'result': upload['result'], 'error': upload['error']}
+
+    def abort_upload(self, token, account_id):
+        with self._upload_lock:
+            upload = self._checked_upload(token, account_id)
+            if upload['state'] == 'receiving':
+                upload['obj'].close(); upload['mtl'].close()
+                upload['state'] = 'aborted'
+            return {'status': upload['state']}
 
     def _parse(self, obj, mtl, *, geometry=True):
         # Text inputs only: mtllib is never resolved against a server path.
@@ -97,17 +184,25 @@ class Store:
             raise AssetError(str(exc)) from exc
         if not len(vertices) or not np.isfinite(vertices).all() or not np.isfinite(pbr).all():
             raise AssetError('OBJ has no finite triangles or materials')
-        # Check in chunks so validation does not duplicate the entire mesh as
-        # float64 scratch arrays just when the source exceeds the former cap.
+        # Zero-area native triangles cannot shade or have a face normal. Keep
+        # the original OBJ source unchanged, and omit only those exact faces
+        # from the render geometry, preserving all remaining face order.
+        keep = np.ones(len(vertices), dtype=np.bool_)
         for start in range(0, len(vertices), 65536):
             tri = vertices[start:start + 65536].astype(np.float64)
             cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-            if np.any(np.linalg.norm(cross, axis=1) == 0):
-                raise AssetError('OBJ contains a degenerate triangle')
+            keep[start:start + len(tri)] = np.linalg.norm(cross, axis=1) != 0
+        omitted = int(len(keep) - np.count_nonzero(keep))
+        if omitted:
+            vertices = vertices[keep]
+            ids = ids[keep]
+        if not len(vertices):
+            raise AssetError('OBJ has no nondegenerate triangles')
         if not geometry:
             return None
         return {'vertices': vertices.reshape(-1).tolist(), 'material_ids': ids.tolist(),
-                'pbr': pbr.reshape(-1).tolist(), 'material_names': list(names)}
+                'pbr': pbr.reshape(-1).tolist(), 'material_names': list(names),
+                'omitted_degenerate_triangles': omitted}
 
     def _record(self, digest):
         if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
