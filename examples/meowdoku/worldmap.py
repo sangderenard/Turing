@@ -105,7 +105,7 @@ def served_unit(paths, repo, commit, address, *, contract=None, page=None):
             "length": unit.length, "capacity": model.capacity, "graph": graph}
 
 
-def project_unit(paths, db, page, actor, caps, address):
+def _project_snapshot(paths, db, page, actor, caps):
     from meowdoku import authored_pages, dev_page_projects
     from src.compiler.project_contract import parse_project_contract
 
@@ -129,5 +129,42 @@ def project_unit(paths, db, page, actor, caps, address):
             if error.status != 404:
                 raise
             continue
-        return served_unit(paths, repo, head, address, contract=contract, page=page)
+        return repo, head, contract, bound[2]
     raise WorldMapError("no prepared scan for the bound project commit", 404)
+
+
+def _has_checkout(db, actor, contract):
+    from meowdoku import central_checkout
+    return any((r["repository"], r["branch"]) == (contract.branch["repository"], contract.branch["name"])
+               for r in central_checkout.listing(db, actor))
+
+
+def project_unit(paths, db, page, actor, caps, address):
+    repo, head, contract, owner = _project_snapshot(paths, db, page, actor, caps)
+    result = served_unit(paths, repo, head, address, contract=contract, page=page)
+    if actor == owner and contract.mode == "branch" and _has_checkout(db, actor, contract):
+        result["editable_files"] = [lot["module"] for lot in result["graph"]["regions"][0]["buildings"]
+                                    if lot["source_kind"] == "file" and contract.includes(lot["module"])]
+    return result
+
+
+def edit_target(paths, db, page, actor, caps, repo, commit, path):
+    from src.compiler.repo_world_scan import room_identity
+
+    selected, head, contract, owner = _project_snapshot(paths, db, page, actor, caps)
+    if actor != owner or contract.mode != "branch":
+        raise WorldMapError("this file has no editable project checkout for this account", 403)
+    if (selected, head) != (repo, commit):
+        raise WorldMapError("the selected file and bound project revision differ", 409)
+    if not isinstance(path, str) or not contract.includes(path):
+        raise WorldMapError("file outside the project's selected sources", 404)
+    file = _scan_path(paths, repo, head)
+    stat = file.stat()
+    scan = _prepared_scan(file, head, stat.st_mtime_ns, stat.st_size)
+    identity = room_identity(head, path)
+    if not any(r["identity"] == identity and r["path"] == path for r in scan["rooms"]):
+        raise WorldMapError("file absent from the selected scan", 404)
+    if not _has_checkout(db, actor, contract):
+        raise WorldMapError("the project's managed checkout is closed", 409)
+    return {"repository": contract.branch["repository"], "branch": contract.branch["name"],
+            "path": path, "expected_head": head}

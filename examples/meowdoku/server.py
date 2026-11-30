@@ -2954,6 +2954,18 @@ def make_handler(sessions: Sessions):
                     # The scheduler may run under a different Windows account from this web service.
                     days = os.environ.get("SPEAKTOME_AGENT_DAYS") or None
                     return self._json(agent_presence_mod.snapshot(sessions.accounts_db, agent_days=days))
+                if path == "/api/worldmap/edit-target":
+                    from contextlib import closing
+                    values = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+                    if set(values) != {"page", "repo", "commit", "file"} or any(len(v) != 1 for v in values.values()):
+                        return self._json({"error": "select one project, repository, revision and file"}, 400)
+                    try:
+                        with closing(authored_pages.connect(sessions.accounts_db)) as db:
+                            return self._json(worldmap_mod.edit_target(sessions.state, db, values["page"][0],
+                                              self._principal().user_id, self._caps(), values["repo"][0],
+                                              values["commit"][0], values["file"][0]))
+                    except authored_pages.PageError as error:
+                        return self._json({"error": str(error)}, error.status)
                 if path == "/api/worldmap/unit":
                     values = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
                     if any(len(v) != 1 for v in values.values()) or set(values) - {"page", "address", "repo", "commit"}:

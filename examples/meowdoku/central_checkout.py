@@ -19,6 +19,12 @@ The account then works through declared operations only, each a name and typed a
             {repository, branch, abort: true}      give up an unfinished merge
     close   {repository, branch}            remove the working folder (it must be committed); the branch stays
 
+For an edit opened from a commit-pinned file, read additionally accepts expected_head and returns head and sha256.
+The pinned edit accepts repository, branch, path, expected_head, expected_sha256 and new (the complete new UTF-8
+text). A moved HEAD or a changed private draft returns 409. Both calls resolve the account's own checkout. The
+read and all worktree changes share a lock scoped to that checkout. A successful edit changes its working copy.
+Commit and submission for review remain explicit operations.
+
 [MERGE] The one Git act beyond committing that an account reaches, and still a declared operation, not a command line.
 ``from`` must be the repository's default branch or a branch registered in this repository (branch_review: a central
 checkout or a registered branch, anyone's), never this branch itself. The working folder must be committed first and
@@ -41,8 +47,10 @@ Only this account's own checkouts are reachable. A path is relative to the worki
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
+from contextlib import contextmanager, nullcontext
 import time
 from pathlib import Path
 
@@ -629,6 +637,51 @@ def listing(db, user_id) -> list:
     return [{"repository": r[0], "branch": r[1], "base": r[2], "opened_at": r[3]} for r in rows]
 
 
+@contextmanager
+def _checkout_operation(row):
+    """Serialize changes to one managed worktree across service processes."""
+    from meowdoku.deploy.file_lock import acquire_lock, release_lock
+
+    folder = Path(row["path"])
+    lock = folder.with_name("." + folder.name + ".operation.lock")
+    deadline = time.monotonic() + 10
+    while (handle := acquire_lock(lock)) is None:
+        if time.monotonic() >= deadline:
+            raise CheckoutError("the checkout is busy; retry this operation", 409)
+        time.sleep(.025)
+    try:
+        yield
+    finally:
+        release_lock(handle)
+
+
+def _pinned_read(row, body):
+    head, path = body.get("expected_head"), body.get("path")
+    if not isinstance(head, str) or len(head) != 40 or any(c not in "0123456789abcdef" for c in head):
+        raise CheckoutError("expected_head must be a full commit ID")
+    target(row["path"], path)
+    if head != _git(row["path"], "rev-parse", "HEAD"):
+        raise CheckoutError("the checkout has moved from the selected commit", 409)
+    if _git(row["path"], "cat-file", "-t", head + ":" + path, check=False) != "blob":
+        raise CheckoutError("the selected commit does not contain this file", 404)
+    result = read(row, path)
+    return {**result, "head": head, "sha256": hashlib.sha256(result["text"].encode("utf-8")).hexdigest()}
+
+
+def _pinned_edit(row, body):
+    if set(body) != {"repository", "branch", "path", "expected_head", "expected_sha256", "new"}:
+        raise CheckoutError("a pinned edit requires the new whole text and the read revision")
+    previous = _pinned_read(row, body)
+    if body["expected_sha256"] != previous["sha256"]:
+        raise CheckoutError("this private draft changed; reload it before saving", 409)
+    replacement = body["new"]
+    if not isinstance(replacement, str):
+        raise CheckoutError("new must be UTF-8 text")
+    path = body["path"]
+    return {**write(row, path, replacement), "files": [path], "format": "pinned",
+            "sha256": hashlib.sha256(replacement.encode("utf-8")).hexdigest()}
+
+
 def run(db, policy, root, *, user_id, username, operation, body) -> dict:
     """One declared operation for the signed-in account; recorded whether it succeeds or not."""
     ensure(db)
@@ -642,30 +695,35 @@ def run(db, policy, root, *, user_id, username, operation, body) -> dict:
             result["server"] = branch_servers.lend(db, repository=repository, branch=branch, user_id=user_id)   # [LOAN]
         else:
             row = _mine(db, user_id=user_id, repository=repository, branch=branch)
-            if operation == "files":
-                result = files(row, path or "")
-            elif operation == "read":
-                result = read(row, path)
-            elif operation == "write":
-                result = write(row, path, body.get("text"))
-            elif operation == "remove":
-                result = remove(row, path)
-            elif operation == "edit":
-                result = edit(row, body)
-            elif operation == "status":
-                result = status(row)
-            elif operation == "diff":
-                result = diff(row, path)
-            elif operation == "commit":
-                result = commit(db, row, user_id=user_id, message=body.get("message"))
-            elif operation == "merge":
-                result = merge(db, policy, row, user_id=user_id, source=body.get("from"), message=body.get("message"),
-                               abort=body.get("abort") is True)
-            else:
-                result = close(db, policy, row)
-                ended = branch_servers.release(db, row["repository"], row["branch"])                       # [LOAN]
-                if ended is not None:
-                    result["server"] = {"ended": branch_servers.name(ended)}
+            guarded = "expected_head" in body or "expected_sha256" in body
+            if guarded and operation not in ("read", "edit"):
+                raise CheckoutError("revision guards apply to checkout read and edit")
+            changes = operation in {"write", "edit", "remove", "commit", "merge", "close"}
+            with _checkout_operation(row) if changes or guarded else nullcontext():
+                if operation == "files":
+                    result = files(row, path or "")
+                elif operation == "read":
+                    result = _pinned_read(row, body) if guarded else read(row, path)
+                elif operation == "write":
+                    result = write(row, path, body.get("text"))
+                elif operation == "remove":
+                    result = remove(row, path)
+                elif operation == "edit":
+                    result = _pinned_edit(row, body) if guarded else edit(row, body)
+                elif operation == "status":
+                    result = status(row)
+                elif operation == "diff":
+                    result = diff(row, path)
+                elif operation == "commit":
+                    result = commit(db, row, user_id=user_id, message=body.get("message"))
+                elif operation == "merge":
+                    result = merge(db, policy, row, user_id=user_id, source=body.get("from"), message=body.get("message"),
+                                   abort=body.get("abort") is True)
+                else:
+                    result = close(db, policy, row)
+                    ended = branch_servers.release(db, row["repository"], row["branch"])                       # [LOAN]
+                    if ended is not None:
+                        result["server"] = {"ended": branch_servers.name(ended)}
     except CheckoutError as error:
         _record(db, who, repository, branch, operation, path, error=error.message)
         raise

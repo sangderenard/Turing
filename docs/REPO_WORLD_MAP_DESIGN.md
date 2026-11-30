@@ -412,8 +412,14 @@ check and bound project commit govern the request. An optional `address` selects
 a unit or treadmill offset. The response carries the canonical graph and its
 window bounds. The browser follows folder and home doors and opens a file in
 the existing commit-specific inspection panel. The writer must already have
-prepared the matching full scan. First-person treadmill travel, the contention
-dial, file editing inside a building and passage into the wilderness remain open.
+prepared the matching full scan. A project owner inspecting a scoped file from
+a branch courtyard can open its text in their existing managed checkout.
+Reading pins the file's commit and private UTF-8 bytes. Saving checks both
+under the checkout lock and leaves the edit in the owner's working folder.
+Another authorized viewer can inspect the same file and propose a review.
+Commit and submission for review use the existing checkout operations.
+Standalone space editing, first-person treadmill travel, the contention dial
+and passage into the wilderness remain open.
 
 ## 7a. Measurement of the whole workspace from GitHub (observed, 2026-11-11)
 

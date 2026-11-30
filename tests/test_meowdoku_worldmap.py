@@ -144,6 +144,19 @@ view: {name: sources}
     assert home["page"] == page and get(home)[2]["region"] == initial["region"]
     assert get({"page": page, "commit": COMMIT})[0] == 400
     assert get({"page": page}, other)[0] == 404
+    target = {"page": page, "repo": DIR, "commit": COMMIT, "file": "garden/f1026.py"}
+    def edit_target(values, headers=owner):
+        return _call(server.port, "/api/worldmap/edit-target?" + urlencode(values), headers=headers)
+    assert edit_target(target)[0] == 409  # an opened project need not still have a checkout
+    assert edit_target({**target, "file": "other.txt"})[0] == 404
+    assert edit_target({**target, "file": "garden/absent.py"})[0] == 404
+    with authored_pages.connect(server.sessions.accounts_db) as db:
+        authored_pages.sharing(db, uid, page, body={"visibility": "developers", "group_id": None,
+                                                    "expected_revision": 0, "sign_off": False})
+    assert get({"page": page}, other)[0] == 200
+    assert "editable_files" not in get({"page": page}, other)[2]
+    assert edit_target(target, other)[0] == 403
+    assert edit_target({**target, "commit": "f" * 40})[0] == 409
 
 
 def test_dev_gets_index_and_map(server):
