@@ -231,6 +231,12 @@ def root(octets_data: bytes, positions_data: bytes, safe_data: bytes, source_dat
                 scoped.setattr(NumPyTensorOperations, "__add__", lambda self, other: self)
                 assert not read_add(book, caller, plan, child, calls, children)
                 assert read_multiply(book, caller, plan, child, calls, children)
+            with monkeypatch.context() as scoped:
+                replacement = lambda self, other: self
+                scoped.setattr(AbstractTensor, "__add__", replacement)
+                assert NumPyTensorOperations.__add__ is replacement
+                assert not read_add(book, caller, plan, child, calls, children)
+                assert read_multiply(book, caller, plan, child, calls, children)
             for graph, formal, _ in proof:
                 add, add_sources = next((ref, causes) for ref, causes in additions if ref.row[0] == formal.row[0])
                 own_mul, sibling_mul = sorted(
