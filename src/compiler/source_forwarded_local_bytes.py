@@ -20,11 +20,13 @@ def _sources(fact):
 def _candidate(module, name, data_id):
     function = module.functions.get(name)
     table = module.sequence_tables.get(name)
-    entry = public_source_entry(module, name)
-    if function is None or table is None or entry is None:
+    if function is None or table is None:
         return None
     arguments = {value.id: value for value in function.args}
     if data_id not in arguments or not (arguments[data_id].accounting or {}).get("heap_element_dtype"):
+        return None
+    entry = public_source_entry(module, name)
+    if entry is None:
         return None
     instructions = tuple(i for block in function.blocks.values() for i in block.instrs)
     returns = [tuple(v.id for v in i.args) for i in instructions if i.op == "Ret" and not i.attributes.get("fault_exit")]
@@ -119,6 +121,9 @@ def validated_public_return(module, public):
     source = book.latest_ref(FORWARDED_LOCAL_BYTES_RETURN, public.row)
     if desc is None or source is None or table.sequences.get(data_id) != mapped:
         return None
+    descriptor_causes = {p for p, _ in book.edges_into(desc)}
+    if not {inputs[1], *inputs[4], *inputs[5]}.issubset(descriptor_causes):
+        return None
     expected = ForwardedLocalBytesReturn(*inputs, desc, owner)
     if (book.page(source.page).cell(source.row, source.column) != expected
             or {p for p, _ in book.edges_into(source)} != set(_sources(expected))
@@ -146,10 +151,12 @@ def publish(module, outputs, exports):
         incumbent = table.sequences.get(row[1])
         if incumbent is not None and incumbent != mapped:
             continue
+        proof = (inputs[1], *inputs[4], *inputs[5])
         if incumbent is None:
-            _frame_register_sequence(module.functions[name], table, mapped, inputs[1], *inputs[4], *inputs[5],
-                                     stage=SHELL_HANDOFF)
+            _frame_register_sequence(module.functions[name], table, mapped, *proof, stage=SHELL_HANDOFF)
         desc = book.latest_ref(SEQUENCE_DESCRIPTOR, (table.owner, row[1]))
+        if desc is None or not set(proof).issubset({p for p, _ in book.edges_into(desc)}):
+            continue
         fact = ForwardedLocalBytesReturn(*inputs, desc, owner)
         page = book.registry.declare_page(FORWARDED_LOCAL_BYTES_RETURN.name,
                                           FORWARDED_LOCAL_BYTES_RETURN.row_fields, ForwardedLocalBytesReturn)

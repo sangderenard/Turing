@@ -10,6 +10,7 @@ from src.compiler.call_argument_binding import (
     _method_parameter_layout,
     _variadic_parameter_layout,
     positional_variadic_tail,
+    require_collected_variadic_formal,
 )
 
 
@@ -55,6 +56,22 @@ def test_positional_tail_refuses_unproved_or_conflicting_call_shapes(expression)
     signature = ast.parse("def f(x, *values, mode=0): pass").body[0].args
     with pytest.raises(ValueError):
         positional_variadic_tail(ast.parse(expression, mode="eval").body, signature, ())
+
+
+def test_leaked_scalar_tail_can_never_become_an_empty_specialization():
+    source = {"variadic_positional_parameter": "rest"}
+    with pytest.raises(ValueError, match="no proved tuple"):
+        require_collected_variadic_formal(source, ("fixed",), ((81, "arg:0"), (27, "arg:1")))
+    require_collected_variadic_formal(source, ("fixed",), ((81, "arg:0"), (73, "variadic:rest")))
+    require_collected_variadic_formal(source, ("fixed",), ((81, "arg:0"),))
+    with pytest.raises(ValueError, match="conflicting"):
+        require_collected_variadic_formal(source, (), ((81, "variadic:rest"), (73, "variadic:rest")))
+
+
+def test_retained_signature_with_only_variadic_name_is_not_fixed_positional():
+    graph = SimpleNamespace(graph={"function_parameters": ("values",),
+                                   "variadic_positional_parameter": "values"})
+    assert _method_parameter_layout(graph) == (None, (), ("values",))
 
 
 def test_named_tail_cannot_drop_a_missing_lexical_operand():

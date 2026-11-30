@@ -6675,6 +6675,8 @@ def _build_shell_hierarchy_plan(
                     raise ValueError(f"native interface has no exact record binding for {parameter}")
                 logical_formals[parameter] = candidates[0]
             edges = _expanded_callsite_argument_edges(graph, node_id)
+            from .call_argument_binding import require_collected_variadic_formal
+            require_collected_variadic_formal(declaration.metadata, positional, edges)
             bindings = []
             for parent, role in edges:
                 position = _positional_argument_index(role)
@@ -6773,6 +6775,11 @@ def _build_shell_hierarchy_plan(
                 else _method_parameter_layout(declaration_graph)
             )
             call_parents = tuple(call_parents)
+            from .call_argument_binding import require_collected_variadic_formal
+            if declaration_graph is not None:
+                require_collected_variadic_formal(declaration_graph.graph, declaration_positional_parameters, call_parents)
+            else:
+                require_collected_variadic_formal(child_graph.graph, positional_parameters, call_parents)
             parents = tuple(parent for parent, _role in call_parents)
             argument_bindings = []
             if constructor_call and receiver_parameter is not None:

@@ -39,7 +39,11 @@ def _method_parameter_layout(graph: Any) -> tuple[
     all_parameters = tuple(metadata.get("function_parameters", ()))
     # An explicit empty tuple is the authored signature of f(*args) or
     # f(*, key). Only older graphs lacking the layout need the fallback.
-    positional = tuple(metadata.get("positional_parameters", all_parameters))
+    declared = metadata.get("positional_parameters")
+    if declared is None:
+        excluded = {*metadata.get("keyword_only_parameters", ()), *_variadic_parameter_layout(graph)}
+        declared = (name for name in all_parameters if name not in excluded)
+    positional = tuple(declared)
     binding = metadata.get("method_binding")
     receiver = None
     if binding == "instance":
@@ -95,6 +99,20 @@ def positional_variadic_tail(call, signature, inputs):
     if len(values) != len(roles):
         raise ValueError("variadic input has an unresolved positional argument")
     return tuple((values[role], role) for role in roles)
+
+
+def require_collected_variadic_formal(metadata, fixed_positional, edges):
+    """Reject a call frame that would ignore or scalar-bind its remaining arguments."""
+    name = metadata.get("variadic_positional_parameter")
+    if name is None:
+        return
+    roles = tuple(str(role) for _, role in edges)
+    if any((index := _positional_argument_index(role)) is not None and index >= len(fixed_positional)
+           for role in roles):
+        raise ValueError(f"call has positional values but no proved tuple binding for *{name}")
+    packed = [role for role in roles if role.startswith("variadic:")]
+    if packed and packed != [f"variadic:{name}"]:
+        raise ValueError(f"call has a conflicting positional tuple binding for *{name}")
 
 
 def _callsite_parameter_name(
