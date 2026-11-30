@@ -24037,12 +24037,131 @@ def _immutable_bytes_result_source(graph_obj, node_id):
     page = book.page(RETURN_SITE_SLOT)
     for site, index in slots:
         operand = page.latest((scope, site, index)) if site is not None else None
-        if (site is None or site != source or getattr(operand, "page", None) != CANONICAL_VALUE
-                or origin_cell(book, operand) != source):
+        if (site is None or getattr(operand, "page", None) != CANONICAL_VALUE
+                or origin_cell(book, operand) != source
+                or (site != source
+                    and not _bytes_snapshot_is_last_write(graph_obj, int(node_id), sources[0]))):
             raise ConcordanceRefusal(
                 "bytes snapshot before its authored return requires independent storage"
             )
     return sources[0]
+
+
+def _bytes_snapshot_is_last_write(graph_obj, snapshot_id, source_id):
+    """``b = bytes(out); return b`` may share out's arena only when nothing
+    can touch that storage once the snapshot is taken.
+
+    Program: ``b = bytes(out); out.append(7); return b``.  Wrong record:
+    returning out's arena returned the appended byte too, so the snapshot
+    needs storage of its own.  Rule: every other use of the source storage
+    (any node of its alias class: the birth, loop results, store versions)
+    that may write ends before the snapshot's span begins, and none lies in
+    a loop that also encloses the snapshot (a later iteration would run it
+    after the snapshot).  Reads (``len(out)``, ``out[i]``, iteration,
+    another ``bytes(out)``) leave the bytes unchanged and may come later.
+    A use not known to read counts as a write; a write without a span, or
+    any doubt, refuses.
+    """
+    from .resident_sequence_materialization import _loop_carried_storage_aliases
+
+    def span(node_id):
+        value = graph_obj.nodes[node_id].get("source_span") or {}
+        try:
+            start = (int(value["line"]), int(value["column"]))
+            end = (int(value["end_line"]), int(value["end_column"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+        # A reversed range is not usable evidence of where the node lies.
+        return (start, end) if start <= end else None
+
+    aliases = _loop_carried_storage_aliases(graph_obj)
+
+    def root(node_id):
+        seen = set()
+        while node_id in aliases and node_id not in seen:
+            seen.add(node_id)
+            node_id = int(aliases[node_id])
+        return node_id
+
+    snapshot = span(snapshot_id)
+    if snapshot is None or source_id not in graph_obj:
+        return False
+    storage = root(int(source_id))
+    members = {
+        int(node_id) for node_id in graph_obj.nodes
+        if root(int(node_id)) == storage
+    } | {int(source_id)}
+    # A loop without a usable span cannot be shown not to enclose the
+    # snapshot, so it refuses (fail-closed) instead of being skipped.
+    loops = []
+    for node_id, data in graph_obj.nodes(data=True):
+        if str(data.get("type") or "") not in {"For", "While", "AsyncFor"}:
+            continue
+        loop = span(node_id)
+        if loop is None:
+            return False
+        if loop[0] <= snapshot[0] and snapshot[1] <= loop[1]:
+            loops.append(loop)
+    # A store version (``out[0] = 7``) is itself a member of the class, so
+    # the members are checked like every other write to the storage.  Only
+    # a use known to read (``len(out)``, ``out[i]``, ``for x in out``, a
+    # second ``bytes(out)``) may come after the snapshot; any other use,
+    # including a call whose effects are unknown, counts as a write.
+    uses = set(members)
+    for member in members:
+        roles = {}
+        for child, role in graph_obj.nodes[member].get("children") or ():
+            roles.setdefault(int(child), set()).add(str(role))
+        for child in graph_obj.successors(member):
+            child = int(child)
+            if child in members or not all(
+                _bytes_storage_use_reads(graph_obj, child, role)
+                for role in roles.get(child) or {None}
+            ):
+                uses.add(child)
+        uses |= {child for child, child_roles in roles.items() if not all(
+            _bytes_storage_use_reads(graph_obj, child, role) for role in child_roles
+        )}
+    uses.discard(int(snapshot_id))
+    for child in uses:
+        use = span(child)
+        if use is None or not use[1] <= snapshot[0]:
+            return False
+        if any(loop[0] <= use[0] and use[1] <= loop[1] for loop in loops):
+            return False
+    return True
+
+
+_BYTES_STORAGE_READ_CALLEES = frozenset({"len", "bytes"})
+
+
+def _bytes_storage_use_reads(graph_obj, use_id, role):
+    """True only for a use that reads the storage and cannot write it:
+    an argument of ``len``/``bytes``, the base of ``out[i]``, or the
+    iterable of a ``for``.  An unknown role or callee is not a read."""
+    if role is None or use_id not in graph_obj:
+        return False
+    kind = str(graph_obj.nodes[use_id].get("type") or "")
+    if role == "base":
+        return kind == "Indexed"
+    if role == "iterable":
+        # Only the sync ``for`` form is produced by ingestion for this
+        # storage; ``async for`` stays in the fail-closed loop scan.
+        return kind == "For"
+    if kind != "Call" or not role.startswith("arg:"):
+        return False
+    callees = [
+        parent for parent in graph_obj.predecessors(use_id)
+        if any(int(child) == int(use_id) and edge == "callee"
+               for child, edge in graph_obj.nodes[parent].get("children") or ())
+    ]
+    if len(callees) != 1:
+        return False
+    callee = graph_obj.nodes[callees[0]]
+    attributes = callee.get("attributes") or {}
+    return (str(callee.get("type") or "") == "StaticReference"
+            and attributes.get("reference_kind") == "static_symbol"
+            and attributes.get("static_python_reference") in _BYTES_STORAGE_READ_CALLEES)
 
 
 def _settle_linked_dynamic_sequences(
