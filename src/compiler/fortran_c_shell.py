@@ -27662,7 +27662,10 @@ def _class_surface_ssa_program(
                 or declared_annotation_dtype
                 or descriptor_width
                 or (primitive_receipt or {}).get("dtype")
-                or ""
+                # _compact's values * mask has a dynamic span descriptor
+                # with an explicitly unresolved element width. Its physical
+                # arm carries that same width through _place into _zeros.
+                or (exact_dtype if storage == "span" else "")
             )
             if dtype in {"", "unknown"} and exact_dtype not in {
                 "", "unknown",
