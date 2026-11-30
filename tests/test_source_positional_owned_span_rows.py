@@ -9,11 +9,13 @@ from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import c_backend
 from src.compiler import source_owned_child_read_phase
 from src.compiler.concordance_declarations import (
     CONTROL_PROGRAM, CONTROL_VALUE_BINDING, SHELL, SSA_CONTROL_EDGE, TENSOR_HEAP_RELEASE_BINDING,
-    TENSOR_SHAPE_CONCORDANCE, TENSOR_SOURCE_OWNED_RETURN, BindingKind,
+    SCALAR_INTEGER_WIDTH, SSA_VALUE, TENSOR_SHAPE_CONCORDANCE, TENSOR_SOURCE_OWNED_RETURN,
+    BindingKind, IntegerWidthDecision,
 )
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import CorrelationTable, identity_book
+from src.compiler.ir_indexing import _selected_metadata_load_widths
 from src.compiler.ssa_c_backend import emit_ssa_module_to_c
 from src.compiler.source_sequence_child_lifetime import positional_child_tensor_geometry
 from src.compiler.source_sequence_lifetime import sequence_lifetime_findings
@@ -100,6 +102,71 @@ def test_authored_positional_pool_geometry(offsets, read_offsets, tmp_path, monk
     assert set(geometries[0][0]).isdisjoint(geometries[1][0])
     definitions = {op.res.id: op for block in function.blocks.values()
                    for op in block.instrs if op.res is not None}
+    scope = function_scope_of(function)
+    instructions = tuple(op for block in function.blocks.values() for op in block.instrs)
+    metadata_widths = _selected_metadata_load_widths(book, scope, export, instructions)
+    assert set(metadata_widths) == {value for geometry, _ in geometries for value in geometry[2:]}
+    for value_id, proof in metadata_widths.items():
+        ref = book.latest_ref(SCALAR_INTEGER_WIDTH, (scope, value_id))
+        width = book.page(SCALAR_INTEGER_WIDTH).cell(ref.row, ref.column)
+        assert width.decision is IntegerWidthDecision.KEPT_DECLARED
+        assert width.dtype == "int32"
+        assert set(proof) <= {parent for parent, _ in book.edges_into(ref)}
+    for ordinal, (values, _) in enumerate(geometries):
+        _, _, rank, count = values
+        sibling_rank = geometries[1 - ordinal][0][2]
+        for load, bad_address in (
+            (definitions[rank], definitions[count].args[0]),
+            (definitions[count], definitions[rank].args[0]),
+            (definitions[rank], definitions[sibling_rank].args[0]),
+        ):
+            with monkeypatch.context() as damage:
+                damage.setattr(load, "args", [bad_address])
+                remaining = _selected_metadata_load_widths(book, scope, export, instructions)
+                assert rank not in remaining and count not in remaining
+                assert sibling_rank in remaining
+        rank_address = definitions[definitions[rank].args[0].id]
+        sibling_rank_address = definitions[definitions[sibling_rank].args[0].id]
+        handle_address = definitions[definitions[rank_address.args[1].id].args[0].id]
+        sibling_handle_address = definitions[
+            definitions[sibling_rank_address.args[1].id].args[0].id
+        ]
+        handle_cell = book.latest_ref(SSA_VALUE, (scope, handle_address.res.id))
+        sibling_handle_cell = book.latest_ref(SSA_VALUE, (scope, sibling_handle_address.res.id))
+        mint_of = type(book).mint_of
+
+        def crossed_handle_mint(self, cell):
+            if self is book and cell == handle_cell:
+                cell = sibling_handle_cell
+            return mint_of(self, cell)
+
+        with monkeypatch.context() as damage:
+            damage.setattr(handle_address, "args", list(sibling_handle_address.args))
+            damage.setattr(type(book), "mint_of", crossed_handle_mint)
+            remaining = _selected_metadata_load_widths(book, scope, export, instructions)
+            assert rank not in remaining and count not in remaining
+            assert sibling_rank in remaining
+    first, sibling = contracts
+    contract_page = book.page(TENSOR_SHAPE_CONCORDANCE)
+    latest = type(contract_page).latest
+    edges_into = type(book).edges_into
+
+    def crossed_contract(self, row):
+        if self is contract_page and row == first.row:
+            row = sibling.row
+        return latest(self, row)
+
+    def crossed_causes(self, cell):
+        if self is book and cell == first:
+            cell = sibling
+        return edges_into(self, cell)
+
+    with monkeypatch.context() as damage:
+        damage.setattr(type(contract_page), "latest", crossed_contract)
+        damage.setattr(type(book), "edges_into", crossed_causes)
+        remaining = _selected_metadata_load_widths(book, scope, export, instructions)
+        assert set(remaining) == set(geometries[1][0][2:])
+        assert all(first not in proof for proof in remaining.values())
     shape_reads = tuple(next(instruction for block in function.blocks.values()
                              for instruction in block.instrs
                              if instruction.res is not None and instruction.res.id == values[1])
