@@ -232,9 +232,11 @@ def selected_numpy_vector_index_source(declaration, fingerprint, *, book):
     if (len(raw_type_body) != 1
             or ast.dump(raw_type_body[0]) != ast.dump(ast.parse("return self.tensor_type_").body[0])):
         refuse()
-    cast = source_witness(
-        inspect.getattr_static(AbstractTensor, "to_dtype"), abstraction, "AbstractTensor.to_dtype",
-    )
+    public_cast = inspect.getattr_static(AbstractTensor, "to_dtype")
+    if (inspect.getattr_static(backend, "to_dtype") is not public_cast
+            or AbstractTensor._preferred_device is not None):
+        refuse()
+    cast = source_witness(public_cast, abstraction, "AbstractTensor.to_dtype")
     backend_cast = source_witness(
         inspect.getattr_static(backend, "to_dtype_"), backend_module, f"{name}.to_dtype_",
     )
@@ -283,6 +285,215 @@ def selected_numpy_vector_index_source(declaration, fingerprint, *, book):
         NATIVE_TENSOR_FAMILY_SOURCE, row, fact, stage=INGESTION,
         provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
     )
+
+
+def numpy_factory_definition_sources(target, *, book):
+    """Read only the contracted definitions for this exact lexical factory object."""
+    from .concordance_declarations import STATIC_SYMBOL_DEFINITION
+
+    page = book.pages.get(NATIVE_TENSOR_FAMILY_SOURCE.name)
+    if page is None:
+        return ()
+    candidates = tuple(
+        (row, fact) for row in page.rows()
+        if row[1:] == ("__getitem__", 0)
+        for fact in (page.latest(row),)
+        if isinstance(fact, tuple) and len(fact) == 9
+    )
+    if not candidates:
+        return ()
+    from ..common.tensors.compression import octet_lz
+    from ..common.tensors.topological_reducer import _static_symbol_definition_cell
+    from ..transmogrifier.graph.graph_express2 import ingest_callable_signature_by_reference
+
+    if target is not octet_lz._tensor:
+        return ()
+    signature = ingest_callable_signature_by_reference(target)
+    symbol = _static_symbol_definition_cell(target)
+    if (signature is None or symbol is None or symbol.page != STATIC_SYMBOL_DEFINITION
+            or signature.row[0] != symbol):
+        return ()
+    return (symbol, signature, *(
+        book.latest_ref(NATIVE_TENSOR_FAMILY_SOURCE, row)
+        for row, _ in candidates
+    ))
+
+
+def numpy_factory_call_lineage(book, caller, plan_call, child, declaration):
+    """Join the exact lexical factory use to its selected child and return slot."""
+    from .concordance_declarations import (
+        CALL_BINDING, CANONICAL_VALUE, FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS,
+        READ_SCOPE_FORK, RETURN_SITE_CONTAINER, RETURN_SITE_SLOT, SCOPE_ORIGIN,
+        SOURCE_CALLABLE_SIGNATURE, STATIC_REFERENCE_USE, STATIC_SYMBOL_DEFINITION,
+        CallResolution, ContainerKind,
+    )
+    from .identity_concordance import Ref, _canonical_identity_base
+    from ..common.tensors.topological_reducer import _occurrence_cell, _source_numeric_scope
+    from ..transmogrifier.function_table import function_address_identity
+
+    graph = caller.G
+    scope = tuple(graph.graph.get("lexical_read_scope") or ())
+    child_scope = tuple(child.graph.get("lexical_read_scope") or ())
+    call_id = int(plan_call.callsite_id)
+    data = graph.nodes.get(call_id, {})
+    expression = data.get("expr_obj")
+    if not scope or not child_scope or not isinstance(expression, ast.Call):
+        return ()
+
+    def current(page, row):
+        ref = book.latest_ref(page, row)
+        return (None, None) if ref is None else (ref, book.page(page).cell(row, ref.column))
+
+    def sources(ref):
+        return {parent for parent, _ in book.edges_into(ref)}
+
+    call, _ = current(CANONICAL_VALUE, (scope, call_id))
+    binding, binding_fact = current(CALL_BINDING, (scope, call_id))
+    operand, operands = current(PROCESS_GRAPH_OPERANDS, (scope, call_id))
+    if (None in (call, binding, operand)
+            or getattr(binding_fact, "resolution", None) != CallResolution.CALLSITE_SHELL
+            or binding_fact.callee != child.graph.get("function_ref")
+            or call not in sources(operand)
+            or book.latest_ref(declaration.page, declaration.row) != declaration):
+        return ()
+    entry = caller.function_table.entry(binding_fact.callee)
+    address, address_fact = current(FUNCTION_ADDRESS, (function_address_identity(entry),))
+    if (address is None or address_fact != binding_fact.callee
+            or not {call, address} <= sources(binding)):
+        return ()
+
+    definition_fact = book.page(declaration.page).cell(declaration.row, declaration.column)
+    factory_module, _, factory_name = dict(definition_fact[0])["factory"].rpartition(".")
+    expected_symbol, _ = current(STATIC_SYMBOL_DEFINITION, (factory_module, factory_name, ""))
+    occurrence = _occurrence_cell(caller, expression.func)
+    uses = []
+    use_page = book.page(STATIC_REFERENCE_USE)
+    for row in use_page.rows():
+        if row[1] != id(expression.func):
+            continue
+        use, fact = current(STATIC_REFERENCE_USE, row)
+        if use is None or getattr(fact, "path", None) != "_tensor":
+            continue
+        read = sources(use)
+        signatures = tuple(
+            parent for parent in read if parent.page == SOURCE_CALLABLE_SIGNATURE
+            and book.latest_ref(parent.page, parent.row) == parent
+            and parent.row[0] == expected_symbol
+        )
+        if (occurrence is not None and expected_symbol is not None
+                and {occurrence, address, declaration, expected_symbol} <= read
+                and len(signatures) == 1):
+            uses.append((use, signatures[0]))
+    if len(uses) != 1:
+        return ()
+
+    actuals = tuple(value for value, role in operands if role == "arg:0")
+    if len(actuals) != 1 or len(plan_call.argument_bindings) != 1:
+        return ()
+    (actual_id, formal_id), = plan_call.argument_bindings
+    actual, = actuals
+    formal, _ = current(CANONICAL_VALUE, (child_scope, int(formal_id)))
+    actual_class, actual_type = current(SOURCE_VALUE_CLASS, (_source_numeric_scope(graph), int(actual_id)))
+    if (actual.row != (scope, int(actual_id)) or formal is None
+            or book.latest_ref(actual.page, actual.row) != actual
+            or not isinstance(actual_type, tuple) or actual_type[:2] != ("builtins.bytes", 1)):
+        return ()
+
+    sites = child.graph.get("return_site_spans") or {}
+    if len(sites) != 1 or len(plan_call.result_bindings) != 1:
+        return ()
+    site, = sites
+    container, kind = current(RETURN_SITE_CONTAINER, (child_scope, site))
+    slot, returned = current(RETURN_SITE_SLOT, (child_scope, site, 0))
+    (returned_id, caller_result), = plan_call.result_bindings
+    child_result, _ = current(CANONICAL_VALUE, (child_scope, int(returned_id)))
+    if (kind != ContainerKind.VALUE or not isinstance(returned, Ref)
+            or returned.page != CANONICAL_VALUE or child_result is None
+            or book.latest_ref(returned.page, returned.row) != returned
+            or int(caller_result) != call_id
+            or _canonical_identity_base(book, child_result) != returned):
+        return ()
+
+    # Complete child scopes may read the original slot through an exact
+    # copy-on-read chain. Projected regions and sibling slots cannot stand in.
+    lineage = []
+    current_scope = child_scope
+    current_slot = slot
+    while True:
+        origin, fork = current(SCOPE_ORIGIN, (current_scope,))
+        if fork is None:
+            break
+        if origin is None or not fork.copy_on_read or fork.projection is not None:
+            return ()
+        source_scope = tuple(fork.source_scope)
+        parent, parent_payload = current(RETURN_SITE_SLOT, (source_scope, site, 0))
+        if (parent is None or parent_payload != returned
+                or (parent, READ_SCOPE_FORK) not in book.edges_into(current_slot)):
+            return ()
+        lineage.extend((origin, parent))
+        current_scope, current_slot = source_scope, parent
+    if returned.row != (current_scope, int(returned_id)):
+        return ()
+    return (declaration, call, binding, address, operand, expected_symbol, *uses[0],
+            actual, actual_class, formal, container, slot, returned, child_result, *lineage)
+
+
+def require_numpy_factory_calls(book, caller, calls, children, *, programme_dispatch):
+    """Verify direct contracted factories while the exact PlanCalls are live."""
+    if not programme_dispatch:
+        return
+    from .extraction_contract import ExtractionContractError
+
+    graph = caller.G
+    authored = tuple(graph.graph.get("authored_function_identity") or ())
+    if len(authored) != 2:
+        return
+    module, function = map(str, authored)
+    full_name = function if module.startswith("<string:") else f"{module}.{function}"
+    matching = tuple(item for item in programme_dispatch if item["function"] == full_name)
+    if not matching:
+        return
+    if len(matching) != 1:
+        raise ExtractionContractError(f"{full_name}: duplicate NumPy factory declarations")
+    declaration, = matching
+    page = book.page(NATIVE_TENSOR_FAMILY_SOURCE)
+    definitions = tuple(
+        (book.latest_ref(NATIVE_TENSOR_FAMILY_SOURCE, row), page.latest(row))
+        for row in page.rows()
+        if row[1:] == ("__getitem__", 0) and row[0].endswith(f":{full_name}")
+    )
+    from ..common.tensors.topological_reducer import _concord_source_value_class, _source_numeric_scope
+
+    factory_sites = tuple(
+        int(node_id) for node_id, data in graph.nodes(data=True)
+        for expression in (data.get("expr_obj"),)
+        if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name)
+        and expression.func.id == "_tensor"
+    )
+    if not factory_sites:
+        return
+    if len(definitions) != 1:
+        raise ExtractionContractError(f"{full_name}: expected one current NumPy backend declaration")
+    (definition, fact), = definitions
+    if definition is None or not isinstance(fact, tuple) or len(fact) != 9 or dict(fact[0]) != declaration:
+        raise ExtractionContractError(f"{full_name}: current NumPy backend declaration disagrees")
+    from .extraction_contract import ProgramABITensorIndexDispatch
+    if selected_numpy_vector_index_source(
+        ProgramABITensorIndexDispatch(**declaration), definition.row[0].split(":", 1)[0], book=book,
+    ) != definition:
+        raise ExtractionContractError(f"{full_name}: current NumPy backend declaration changed")
+    for site in factory_sites:
+        candidates = tuple(plan for plan in calls if int(plan.callsite_id) == site)
+        child = children.get(site)
+        if len(candidates) != 1 or child is None:
+            raise ExtractionContractError(f"{full_name}: NumPy factory activation absent at call {site}")
+        proof = numpy_factory_call_lineage(book, caller, candidates[0], child, definition)
+        if not proof:
+            raise ExtractionContractError(f"{full_name}: NumPy factory lineage absent at call {site}")
+        _concord_source_value_class(
+            _source_numeric_scope(graph), site, "src.common.tensors.abstraction.AbstractTensor",
+            source="contracted NumPy factory result", provenance=Derived(proof),
+        )
 
 
 def post_result_family(reference, operation, function, kernel, receiver,
