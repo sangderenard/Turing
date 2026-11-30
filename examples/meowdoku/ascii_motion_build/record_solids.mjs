@@ -6,7 +6,8 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 // Run against a served Studio checkout with its normal asset catalogue.
-const scene=JSON.parse(readFileSync(new URL('recordings/studio-phong-solids.json',import.meta.url),'utf8'));
+const recipe=process.argv[3]??'studio-phong-solids';
+const scene=JSON.parse(readFileSync(new URL('recordings/'+recipe+'.json',import.meta.url),'utf8'));
 async function record(scene){
   const el=id=>document.getElementById(id),sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   for(let i=0;i<240&&el('phong-capture-start')?.disabled!==false;i++)await sleep(100);
@@ -14,11 +15,26 @@ async function record(scene){
   const set=(id,value,event='change')=>{
     const node=el(id);node.value=value;node.dispatchEvent(new Event(event,{bubbles:true}));
   };
-  set('bubble-count',0);set('kind','clear');set('dice-detail',18);set('base-shape','d20');
+  set('bubble-count',0);set('kind','clear');set('dice-detail',scene.diceDetail??24);set('base-shape','d20');
   const materials=[...document.querySelectorAll('select')].filter(x=>[...x.options].some(o=>o.value===scene.material)).map(x=>x.id);
-  const materialFor=id=>id==='studio-table-material'?scene.tableMaterial:scene.material;
+  const materialsById={'studio-table-material':scene.tableMaterial,'shell':scene.body?.material,'mark-material':scene.numerals?.material};
+  const materialFor=id=>materialsById[id]??scene.material;
   for(const id of materials)if(el(id).value!==materialFor(id))set(id,materialFor(id));
-  set('marking-mode','recessed');
+  set('marking-mode',scene.numerals?.style??'recessed');
+  if(scene.numerals){
+    set('die-shell-preset','custom');
+    set('mark-scale',scene.numerals.scale);set('relief-depth',scene.numerals.depth);
+    // These are the live Phong material buffers edited by Studio's surface panel.
+    set('optical-mode','legacy');
+    for(const [layer,surface] of [['glass',scene.body],['mark',scene.numerals]]){
+      set('layer',layer);
+      for(const [property,value] of Object.entries(surface.finish)){
+        if(el(property).disabled)throw Error('Studio locked the '+layer+' '+property+' control.');
+        set(property,value,'input');
+        if(el(property).value!==String(value))throw Error('Studio rejected '+layer+' '+property);
+      }
+    }
+  }
   set('lighting-rack-shop-dimmer',scene.shopDimmer,'input');
   set('lighting-rack-house-dimmer',scene.stageDimmer,'input');
   for(const [role,level] of Object.entries(scene.lightLevels))set(role+'-studio-strength',level,'input');
