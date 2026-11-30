@@ -10,6 +10,7 @@ from meowdoku import fountain3d as F
 from meowdoku.studio_contacts import room_planes
 from meowdoku.studio_environment import StudioEnvironment,Part,ROOM_NAMES,SCHEMA,_points
 from meowdoku.studio_mesh_manifold import NativeMeshBoundary
+from meowdoku.studio_cuboid_union import native_feature_capacity
 import copy
 
 CONTACT_MODEL="native-local-features-v1"
@@ -79,7 +80,8 @@ class StudioMeshEnvironment(StudioEnvironment):
                 raise ValueError("a feature boundary needs a stable part identity")
             boundary=NativeMeshBoundary(record.get("vertices"),record.get("triangles"),record.get("sourceTriangleIds",()),
                 closed=record.get("closed"),body_id=body,
-                embedded_boundary_evidence=record.get("embeddedBoundaryEvidence"))
+                embedded_boundary_evidence=record.get("embeddedBoundaryEvidence"),
+                max_features=native_feature_capacity(record))
             materials=record.get("materialIds")
             if not isinstance(materials,(list,tuple)) or len(materials)!=len(boundary.triangles) or any(type(m) is not int or m<0 for m in materials):
                 raise ValueError("every feature triangle must retain its source material identity")
