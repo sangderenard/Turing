@@ -129,6 +129,29 @@ def test_real_room_table_capture_enters_full_native_feature_environment(capture)
     assert np.asarray(validity.data).item()==1
 
 
+def test_default_felt_skirt_has_one_closed_native_table_boundary(capture):
+    script="""
+      import fs from 'node:fs';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      import {defaultStudioTable,studioTableFaces} from './examples/meowdoku/web/marble_studio_table.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      const parts=s.parts.filter(part=>part.bodyId!=='table');
+      studioTableFaces(defaultStudioTable(),{marble_milk_glass:0,black_felt:0},s.room.floorY,
+        part=>parts.push({...part,id:'table/'+part.id}));
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts,
+        subject:s.subject,pbr:{stride:16,data:s.ray.pbr},camera:s.camera,authoring:s.authoring})}));
+    """
+    changed=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+                                      input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    bake=StudioVisibleBake.from_capture(changed)
+    packet=bake.scene_feature_packet()
+    table=next(part for part in packet["parts"] if part["bodyId"]=="table")
+    assert table["closed"] is True
+    assert len(table["sourceProvenance"]["sourcePartIds"])==9
+    assert len(table["sourceProvenance"]["internalInterfaces"])>4
+
+
 def test_actual_rotated_gobo_enters_feature_packet_with_independent_embedding_proof(capture):
     script="""
       import fs from 'node:fs';
