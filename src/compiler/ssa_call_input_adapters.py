@@ -1430,7 +1430,7 @@ def _adapt_physical_call_inputs_round(
     from .source_evidence_resolver import (
         PhysicalLayoutEvidence, require_physical_layout,
     )
-    from .ssa_record_return_state import function_scope_of
+    from .ssa_record_return_state import function_scope_of, ssa_block_identity_cell
     report = progress or (lambda _message: None)
     started = time.monotonic()
     report(
@@ -1630,6 +1630,7 @@ def _adapt_physical_call_inputs_round(
                             # before choosing any numeric call conversion.
                             physical = require_physical_layout(
                                 function_scope_of(caller), int(actual.id),
+                                function_block=ssa_block_identity_cell(caller, block_name),
                             )
                             if not isinstance(physical, PhysicalLayoutEvidence):
                                 from .identity_concordance import ConcordanceRefusal
@@ -1661,7 +1662,9 @@ def _adapt_physical_call_inputs_round(
                             formal_book, formal_digest = _frame_owner_book(callee)
                             formal_physical = require_physical_layout(
                                 function_scope_of(callee), int(formal.id),
-                                book=formal_book,
+                                book=formal_book, function_block=ssa_block_identity_cell(
+                                    callee, callee.metadata.get("entry_block") or "entry", book=formal_book,
+                                ),
                             )
                             if not isinstance(formal_physical, PhysicalLayoutEvidence):
                                 from .identity_concordance import ConcordanceRefusal

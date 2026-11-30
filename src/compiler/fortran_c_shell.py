@@ -23906,6 +23906,100 @@ def _native_row_dtype(dtype: Any) -> bool:
     )
 
 
+def _owned_concat_return_proof(graph_obj, value_id, is_concat, book):
+    """Prove the authored bytes Add tree and the exact slot returning it."""
+    from .concordance_declarations import CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS, RETURN_SITE_SLOT
+    from .concorded_literals import origin_cell
+    from .source_bytes_concat_class import _class_matches_operand
+    from .source_evidence_resolver import require_class
+    from ..common.tensors.topological_reducer import _source_numeric_scope
+
+    source_scope = graph_obj.graph.get("lexical_read_scope")
+    class_scope = _source_numeric_scope(graph_obj)
+
+    def visit(value_id, active=frozenset()):
+        if value_id in active:
+            return None
+        result_cell = book.latest_ref(CANONICAL_VALUE, (source_scope, int(value_id)))
+        if result_cell is None:
+            return None
+        if not is_concat(value_id):
+            evidence = require_class(
+                class_scope, int(value_id), book=book,
+            )
+            if (getattr(evidence, "class_identity", None) != "builtins.bytes"
+                    or evidence.class_cell is None
+                    or not _class_matches_operand(book, evidence.class_cell, result_cell)):
+                return None
+            return (), (evidence.class_cell,)
+        operand_cell = book.latest_ref(
+            PROCESS_GRAPH_OPERANDS, (source_scope, int(value_id)),
+        )
+        if operand_cell is None:
+            return None
+        operand_fact = book.page(PROCESS_GRAPH_OPERANDS).cell(
+            operand_cell.row, operand_cell.column,
+        )
+        # bytes(header) + bytes(data) has authored operands 13/14,
+        # while sequence lowering uses their resident arenas 8/1.
+        # Comparing the source operand row to those arena identities
+        # discarded both exact bytes classes and left the returned
+        # concat without an owner. Source semantics come from the
+        # authoritative operand row; storage aliases stay on their
+        # existing planning/descriptor records.
+        if (
+            not isinstance(operand_fact, tuple)
+            or len(operand_fact) != 2
+            or tuple(role for _cell, role in operand_fact) != ("lhs", "rhs")
+            or any(
+                cell.page != result_cell.page
+                or cell.row[0] != result_cell.row[0]
+                for cell, _role in operand_fact
+            )
+            or result_cell not in {
+                parent for parent, _stage in book.edges_into(
+                    operand_cell
+                )
+            }
+        ):
+            return None
+        lhs_cell, rhs_cell = (cell for cell, _role in operand_fact)
+        lhs_proof = visit(int(lhs_cell.row[1]), active | {value_id})
+        rhs_proof = visit(int(rhs_cell.row[1]), active | {value_id})
+        if lhs_proof is None or rhs_proof is None:
+            return None
+        return (
+            (*lhs_proof[0], *rhs_proof[0], operand_cell),
+            (*lhs_proof[1], *rhs_proof[1]),
+        )
+
+    chain = visit(value_id)
+    if chain is None:
+        return None
+    result_cell = book.latest_ref(CANONICAL_VALUE, (source_scope, int(value_id)))
+    try:
+        result_origin = origin_cell(book, result_cell)
+    except ValueError:
+        return None
+    return_slots = []
+    for row in book.page(RETURN_SITE_SLOT).rows():
+        cell = book.latest_ref(RETURN_SITE_SLOT, row)
+        fact = book.page(RETURN_SITE_SLOT).cell(
+            cell.row, cell.column,
+        )
+        if not hasattr(fact, "page") or fact.page != result_cell.page:
+            continue
+        try:
+            same = origin_cell(book, fact) == result_origin
+        except ValueError:
+            continue
+        if same:
+            return_slots.append(cell)
+    if len(return_slots) != 1:
+        return None
+    return result_cell, return_slots[0], *chain
+
+
 def _settle_linked_dynamic_sequences(
     graphs: tuple[Any, ...], edges: tuple[tuple[Any, int, Any, int], ...],
     argument_sites: frozenset[tuple[int, int, int]] = frozenset(),
@@ -24093,6 +24187,20 @@ def _settle_linked_dynamic_sequences(
                 (graph_obj.graph.get("identity_table") or {}).get(str(name), ())
             )
         }
+        # A linked bytes concatenation returns a fresh arena whose row count
+        # follows its operands. Settle the caller and callee together before
+        # either descriptor is born, using the same source operands and
+        # class evidence that the public owned-return writer requires.
+        def is_add(value_id):
+            node = graph_obj.nodes.get(int(value_id), {})
+            return (node.get("type") or node.get("op")) == "Add"
+
+        for value_id in output_ids:
+            key = (id(graph_obj), value_id)
+            if key in linked and value_id not in _bounds and is_add(value_id):
+                proof = _owned_concat_return_proof(graph_obj, value_id, is_add, book)
+                if proof is not None:
+                    seeds.add(key)
         # ``r = [0] * 3; return r``: a replicated list is born here as a
         # display is, and is returned to the caller the same way.
         returned_born_lists = local_lists | {
@@ -33494,13 +33602,9 @@ def _class_surface_ssa_program(
         # and return slot already have exact source identities; admit only
         # that proven bytes chain to the incumbent owned-heap path.
         from .concordance_declarations import (
-            PROCESS_GRAPH_OPERANDS as _OWN_OPERANDS,
-            RETURN_SITE_SLOT as _OWN_RETURN_SITE_SLOT,
             SOURCE_OWNED_SEQUENCE_RETURN as _OWN_SOURCE_RETURN,
             SourceOwnedSequenceReturn as _SourceOwnedSequenceReturn,
         )
-        from .concorded_literals import origin_cell as _owned_origin
-        from .source_evidence_resolver import require_class as _owned_class
 
         owned_source_returns = []
         concat_by_result = {
@@ -33510,97 +33614,25 @@ def _class_surface_ssa_program(
             if kind == "bytes" and lhs_scalar is None and rhs_scalar is None
         }
 
-        def _owned_concat_proof(value_id, active=frozenset()):
-            if value_id in active:
-                return None
-            operands = concat_by_result.get(int(value_id))
-            if operands is None:
-                evidence = _owned_class(
-                    late_numeric_scope, int(value_id), book=late_book,
-                )
-                if getattr(evidence, "class_identity", None) != "builtins.bytes":
-                    return None
-                return (), (evidence.class_cell,)
-            result_cell = _identity_cell(graph_obj, int(value_id))
-            operand_cell = late_book.latest_ref(
-                _OWN_OPERANDS, (late_type_scope, int(value_id)),
-            )
-            if None in (result_cell, operand_cell):
-                return None
-            operand_fact = late_book.page(_OWN_OPERANDS).cell(
-                operand_cell.row, operand_cell.column,
-            )
-            # bytes(header) + bytes(data) has authored operands 13/14,
-            # while sequence lowering uses their resident arenas 8/1.
-            # Comparing the source operand row to those arena identities
-            # discarded both exact bytes classes and left the returned
-            # concat without an owner. Source semantics come from the
-            # authoritative operand row; storage aliases stay on their
-            # existing planning/descriptor records.
-            if (
-                not isinstance(operand_fact, tuple)
-                or len(operand_fact) != 2
-                or tuple(role for _cell, role in operand_fact) != ("lhs", "rhs")
-                or any(
-                    cell.page != result_cell.page
-                    or cell.row[0] != result_cell.row[0]
-                    for cell, _role in operand_fact
-                )
-                or result_cell not in {
-                    parent for parent, _stage in late_book.edges_into(
-                        operand_cell
-                    )
-                }
-            ):
-                return None
-            lhs_cell, rhs_cell = (cell for cell, _role in operand_fact)
-            lhs_proof = _owned_concat_proof(int(lhs_cell.row[1]), active | {value_id})
-            rhs_proof = _owned_concat_proof(int(rhs_cell.row[1]), active | {value_id})
-            if lhs_proof is None or rhs_proof is None:
-                return None
-            return (
-                (*lhs_proof[0], *rhs_proof[0], operand_cell),
-                (*lhs_proof[1], *rhs_proof[1]),
-            )
-
         if late_book is not None and late_type_scope is not None:
             for result_id in sorted(output_history_ids & concat_by_result.keys()):
                 if result_id in sequence_capacity_bounds:
                     continue
-                result_cell = _identity_cell(graph_obj, result_id)
-                proof = _owned_concat_proof(result_id)
-                if result_cell is None or proof is None:
+                proof = _owned_concat_return_proof(
+                    graph_obj, result_id, concat_by_result.__contains__, late_book,
+                )
+                if proof is None:
                     continue
-                return_slots = []
-                for row in late_book.page(_OWN_RETURN_SITE_SLOT).rows():
-                    cell = late_book.latest_ref(_OWN_RETURN_SITE_SLOT, row)
-                    fact = late_book.page(_OWN_RETURN_SITE_SLOT).cell(
-                        cell.row, cell.column,
-                    )
-                    if not hasattr(fact, "page") or fact.page != result_cell.page:
-                        continue
-                    try:
-                        same = _owned_origin(late_book, fact) == _owned_origin(
-                            late_book, result_cell,
-                        )
-                    except ValueError:
-                        continue
-                    if same:
-                        return_slots.append(cell)
-                if len(return_slots) != 1:
-                    continue
-                operand_cells, class_cells = proof
-                if not class_cells or any(cell is None for cell in class_cells):
-                    continue
+                result_cell, return_slot, operand_cells, class_cells = proof
                 receipt = late_book.post(
                     _OWN_SOURCE_RETURN, (late_type_scope, result_id),
                     _SourceOwnedSequenceReturn(
-                        result_cell, return_slots[0],
+                        result_cell, return_slot,
                         tuple(operand_cells), tuple(class_cells),
                     ),
                     stage=SHELL_HANDOFF,
                     provenance=_LateDerived(tuple(dict.fromkeys((
-                        result_cell, return_slots[0],
+                        result_cell, return_slot,
                         *operand_cells, *class_cells,
                     )))),
                     mode=Mode.CONCORD,
