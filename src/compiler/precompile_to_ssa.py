@@ -19986,6 +19986,8 @@ class _ControlSSABuilder(TiledObject):
                 "ssa_sequence_operation": "append_child_copy" if borrowed_span_sources else operation,
                 "sequence_id": int(destination.sequence_id),
                 "source_effect_node_id": int(mutation.effect_node_id),
+                **({"return_edge_source_sequence_id": int(mutation.argument_value_ids[0])}
+                   if mutation.argument_kind == "return_edge_sequence" else {}),
                 **({"source_sequence_snapshot_cell": mutation.snapshot_cell}
                    if mutation.snapshot_cell is not None else {}),
                 "native_type_tag_sequence": native_type_tag_sequence_receipt,
