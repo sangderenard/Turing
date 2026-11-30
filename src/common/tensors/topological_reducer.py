@@ -5725,6 +5725,70 @@ def _project_iterated_mapping_key_classes(
     return changed
 
 
+def _post_bytes_element_read_class(
+    graph: Any, node_id: int, data: Mapping, expression: ast.Subscript,
+    scope: Any,
+) -> bool:
+    """Publish ``builtins.int`` for an integer element read of bytes.
+
+    Program: ``out = bytearray(); ...; return out[len(out) - 1] + 1``
+    (issue c50fc686).  Wrong record: only a bytes *parameter* element read
+    settled, through its ABI span dtype; a local bytearray/bytes base had
+    its class but its element read had none, and the host-scalar gate
+    refused it with missing_source_value_class.  Rule: an Indexed read whose
+    base class row is builtins.bytes or builtins.bytearray and whose index
+    class row is builtins.int or builtins.bool is an int, DERIVED from the
+    read's node cell, the base class cell and the index class cell.  This
+    runs in the numeric fixed point, so a computed index (``len(out) - 1``)
+    takes its class first.  A slice, a tuple subscript (``out[0, 0]``) or
+    an index whose class is float or unknown (``out[1.5]``) gets no row and
+    stays refused at the host-scalar gate (codex 1232, 1237).
+    """
+
+    from ...compiler.concordance_declarations import SOURCE_VALUE_CLASS
+
+    if isinstance(expression.slice, (ast.Slice, ast.Tuple)):
+        return False
+    target = getattr(graph, "G", graph)
+    book = current_identity_book()
+    value_id = int(data.get("value_id", node_id))
+    if book.page(SOURCE_VALUE_CLASS).latest((scope, value_id)) is not None:
+        return False
+    parents = {
+        str(role): int(parent) for parent, role in data.get("parents") or ()
+    }
+    if set(parents) != {"base", "index"}:
+        return False
+    cells = tuple(
+        book.latest_ref(SOURCE_VALUE_CLASS, (scope, int(
+            target.nodes[parents[role]].get("value_id", parents[role])
+            if parents[role] in target else parents[role]
+        )))
+        for role in ("base", "index")
+    )
+    if any(cell is None for cell in cells):
+        return False
+    base_class, index_class = (
+        _canonical_source_class_identity(
+            book.page(SOURCE_VALUE_CLASS).cell(cell.row, cell.column)[0]
+        )
+        for cell in cells
+    )
+    if (
+        base_class not in {"builtins.bytes", "builtins.bytearray"}
+        or index_class not in {"builtins.int", "builtins.bool"}
+    ):
+        return False
+    _concord_source_value_class(
+        scope, value_id, "builtins.int",
+        source="authored bytes element read",
+        provenance=_Derived(tuple(dict.fromkeys(filter(None, (
+            node_identity_cell(graph, int(node_id)), *cells,
+        ))))),
+    )
+    return True
+
+
 def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
     """Publish the class of every builtin scalar operator result.
 
@@ -5911,6 +5975,15 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
         )
         if method_class is not None:
             changed = True
+            continue
+        if (
+            isinstance(expression, ast.Subscript)
+            and str(data.get("type") or "") == "Indexed"
+        ):
+            if _post_bytes_element_read_class(
+                graph, int(node_id), data, expression, scope,
+            ):
+                changed = True
             continue
         if conditional_phi:
             roles = ("body", "orelse")
