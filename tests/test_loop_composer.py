@@ -1894,6 +1894,114 @@ def test_nested_zip_target_type_derives_from_exact_call_member_cell():
     }
 
 
+@pytest.mark.parametrize("case", (
+    "pair", "mixed_append", "scalar_append", "extra_write", "hidden_use",
+))
+def test_authored_zip_pair_layout_requires_every_live_use(monkeypatch, case):
+    from pathlib import Path
+
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.compiler import glsl_deployment_strategy as planner
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.identity_concordance import (
+        committed_sequence_row_layout,
+        concordant_shape_transformation_state,
+        shape_scope_of,
+    )
+    from src.compiler.loop_composer import exact_zip_projected_iterable_bindings
+    from src.compiler.process_graph_facts import operands
+
+    source = """
+def root(edge_pairs: AbstractTensor, edge_midpoints: AbstractTensor):
+    active_edges = []
+    for edge_idx, (v1, v2) in enumerate(edge_pairs):
+        v1 = int(v1)
+        v2 = int(v2)
+        if v1 != v2:
+            active_edges.append((v1, v2))
+    total = 0
+    for midpoint, edge in zip(edge_midpoints, active_edges):
+        total = total + edge[0] + edge[1]
+    return total
+"""
+    after_appends = {
+        "mixed_append": "        else:\n            active_edges.append((float(v1), v2))\n    total = 0",
+        "scalar_append": "        else:\n            active_edges.append(v1)\n    total = 0",
+        "extra_write": "    active_edges.insert(0, (5, 6))\n    total = 0",
+        "hidden_use": "    total = len(active_edges)",
+    }
+    if case in after_appends:
+        source = source.replace("    total = 0", after_appends[case])
+
+    class Observed(Exception):
+        pass
+
+    original = planner._publish_exact_zip_loop_target_descriptors
+
+    def observe(graph):
+        G = graph.G
+        for loop, data in G.nodes(data=True):
+            expression = data.get("expr_obj")
+            if not isinstance(expression, ast.For) or not (
+                isinstance(expression.iter, ast.Call)
+                and isinstance(expression.iter.func, ast.Name)
+                and expression.iter.func.id == "zip"
+            ):
+                continue
+            iterable, = (parent for parent, role in data["parents"] if role == "iterable")
+            bindings = exact_zip_projected_iterable_bindings(
+                graph, loop, iterable, data["attributes"]["loop_target_bindings"].items(),
+                f"iteration_{loop}",
+            )
+            sequence, target, _, projection = bindings[1]
+            assert projection is None
+            if case == "hidden_use":
+                (consumer, role), = (
+                    (child, role) for child, role in G.nodes[sequence]["children"]
+                    if G.nodes[child].get("attributes", {}).get("extraction_identity") == "builtins.len"
+                )
+                operand_fact, _ = operands(graph, consumer)
+                assert any(cell.row[-1] == sequence and edge == role for cell, edge in operand_fact)
+                G.nodes[sequence]["children"].remove((consumer, role))
+                G.nodes[consumer]["parents"].remove((sequence, role))
+                assert operands(graph, consumer)[0] == operand_fact
+            original(graph)
+            scope = shape_scope_of(graph)
+            layout = committed_sequence_row_layout(scope, sequence)
+            if case == "pair":
+                assert layout is not None
+                assert layout.column_dtypes == ("int64", "int64")
+                assert layout.column_shapes == ((), ())
+                assert concordant_shape_transformation_state(scope, target) is None
+            else:
+                assert layout is None
+            raise Observed()
+        return original(graph)
+
+    monkeypatch.setattr(planner, "_publish_exact_zip_loop_target_descriptors", observe)
+    contract = ExtractionContract(
+        Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {
+                "function": "root", "parameter": name, "storage": "span",
+                "dtype": dtype, "rank": 2, "shape": shape,
+                "python_type": "src.common.tensors.abstraction.AbstractTensor",
+            }
+            for name, dtype, shape in (
+                ("edge_pairs", "int64", [6, 2]), ("edge_midpoints", "float64", [6, 3]),
+            )
+        ],
+    })
+    with pytest.raises(Observed):
+        lower_ast_source_to_ssa(
+            source, "root", name=f"authored_zip_pair_{case}", extraction_contract=contract,
+            python_bindings={"AbstractTensor": AbstractTensor},
+            progress=lambda _: None, progress_bars=False,
+        )
+
+
 def test_structural_fold_refreshes_retained_loop_order_after_removing_constants():
     from src.compiler.glsl_deployment_strategy import _dependency_order
 
