@@ -92,6 +92,8 @@ def test_authored_positional_pool_geometry(offsets, tmp_path, monkeypatch):
                        for contract in contracts)
     assert all(geometries)
     assert set(geometries[0][0]).isdisjoint(geometries[1][0])
+    definitions = {op.res.id: op for block in function.blocks.values()
+                   for op in block.instrs if op.res is not None}
     shape_reads = tuple(next(instruction for block in function.blocks.values()
                              for instruction in block.instrs
                              if instruction.res is not None and instruction.res.id == values[1])
@@ -108,6 +110,22 @@ def test_authored_positional_pool_geometry(offsets, tmp_path, monkeypatch):
                        for finding in sequence_lifetime_findings(module))
         finally:
             shape_reads[ordinal].args[0] = original_shape
+        data = definitions[geometries[ordinal][0][0]]
+        offset = definitions[data.args[1].id]
+        handle = definitions[offset.args[0].id]
+        address = definitions[handle.args[0].id]
+        induction = address.args[1]
+        other_row = next(op.res for op in function.blocks["entry"].instrs
+                         if op.op == "Const" and op.res.dtype == induction.dtype
+                         and op.attributes.get("value") == 0)
+        assert other_row.id != induction.id
+        try:
+            address.args[1] = other_row
+            assert positional_child_tensor_geometry(module, function, contract) is None
+            assert any(finding.kind == "positional-child-geometry"
+                       for finding in sequence_lifetime_findings(module))
+        finally:
+            address.args[1] = induction
         control_sources = [cell for cell, _ in book.edges_into(contract) if cell.page == CONTROL_PROGRAM]
         program, = control_sources
         page_latest = type(book).latest_ref

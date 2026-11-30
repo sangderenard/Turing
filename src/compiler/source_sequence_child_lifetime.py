@@ -119,9 +119,10 @@ def _validate_child_storage(module, name, sid):
 def positional_child_tensor_geometry(module, function, contract):
     """Read the live view of one closed, local positional child selection."""
     from .concordance_declarations import (
-        CONTROL_BLOCK, CONTROL_PROGRAM, ControlBlockKind, TENSOR_SHAPE_CONCORDANCE,
+        ADDRESS, CONTROL_BLOCK, CONTROL_PROGRAM, LOOP_SCOPE, PHI_LOOP_HEADER,
+        ControlBlockKind, TENSOR_SHAPE_CONCORDANCE,
     )
-    from .identity_concordance import identity_book
+    from .identity_concordance import CorrelationTable, identity_book, loop_scope_owner
     from .source_owned_child_read_phase import owned_child_read_phase_sources
     from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
 
@@ -164,6 +165,32 @@ def positional_child_tensor_geometry(module, function, contract):
         if instruction.op != opcode or len(instruction.args) != operands:
             return None
         return block, position, tuple(int(value.id) for value in instruction.args)
+
+    def mint_operands(value_id, transform):
+        cell = book.latest_ref(SSA_VALUE, (scope, value_id))
+        if cell is None:
+            return None
+        pending, seen, births = [cell], set(), []
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            birth = book.mint_of(current)
+            if birth is not None:
+                births.append(birth)
+            else:
+                pending.extend(parent for parent, _ in book.edges_into(current)
+                               if parent.page == SSA_VALUE and parent.row == cell.row)
+        if len(births) != 1 or births[0][0] != transform or len(births[0][1]) != 1:
+            return None
+        bundle, = births[0][1]
+        if bundle.page != CELL_SET:
+            return None
+        operands = tuple(parent for parent, _ in book.edges_into(bundle))
+        if {cell.key for cell in operands} != set(_fact(book, bundle)):
+            return None
+        return bundle, operands
 
     shape_read = read(shape, "GetElementPtr", 2)
     rank_read = read(rank, "Load", 1)
@@ -226,6 +253,43 @@ def positional_child_tensor_geometry(module, function, contract):
     if len(matching) != 1:
         return None
     (loop, projected), = matching
+    index = handle_address[2][1]
+    phi = read(index, "Phi", 2)
+    index_mint = mint_operands(index, PHI_LOOP_HEADER)
+    address_mint = mint_operands(handle_read[2][0], ADDRESS)
+    if phi is None or index_mint is None or address_mint is None:
+        return None
+    expected_address_operands = {(scope, value) for value in handle_address[2]}
+    if (loop.row[2] not in index_mint[1]
+            or {cell.row for cell in address_mint[1] if cell.page == SSA_VALUE} != expected_address_operands
+            or len(address_mint[1]) != 2):
+        return None
+    boundary = book.latest_ref(LOOP_SCOPE, (
+        loop_scope_owner(function.name), int(loop.row[2].row[-1]), "boundary",
+    ))
+    if (boundary is None
+            or loop.row[2] not in {parent for parent, _ in book.edges_into(boundary)}):
+        return None
+    header, latch, exit_block = _fact(book, boundary)
+    phi_attributes = definitions[index][0][2].attributes
+    if (phi[0].name != header or phi_attributes.get("source_loop_node_id") != int(loop.row[2].row[-1])
+            or phi_attributes.get("source_name") != _fact(book, loop).extra[0]
+            or tuple(phi_attributes.get("incoming_blocks", ()))[-1:] != (latch,)
+            or handle_address[0].name in {header, latch, exit_block}):
+        return None
+    branch = phi[0].instrs[-1]
+    if branch.op != "CondBr" or len(branch.args) != 1:
+        return None
+    body = branch.attributes.get("true_target")
+    dominators = CorrelationTable._dominators(function).get(handle_address[0].name, ())
+    condition = tuple(item for item in phi[0].instrs
+                      if item.res is not None and item.res.id == branch.args[0].id
+                      and item.op in {"Lt", "Gt"}
+                      and len(item.args) == 2 and int(item.args[0].id) == index)
+    if (len(condition) != 1 or branch.attributes.get("false_target") != exit_block
+            or tuple(phi[0].successors) != (body, exit_block)
+            or header not in dominators or body not in dominators or exit_block in dominators):
+        return None
     read_phase = owned_child_read_phase_sources(
         book, loop.row[0], sequence_id, loop.row[2], target,
         positional_target_ids=tuple(value for value, _ in projected),
@@ -245,4 +309,4 @@ def positional_child_tensor_geometry(module, function, contract):
         for source, _ in book.edges_into(cell)
     )) for cell in ssa_cells):
         return None
-    return values, (contract, *ssa_cells, *resident)
+    return values, (contract, *ssa_cells, *resident, boundary, index_mint[0], address_mint[0])
