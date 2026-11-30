@@ -78,30 +78,49 @@ character and ink polarity are recorded in the downloadable archive.
 The monitor opens the 64-column robot paused with `?demo=robot` for
 Reversible ink and `?demo=robot-refined` for Extended refiner.
 
-**Adaptive mode** adds a plastic pass to the motion monitor. The fast result
-is available on the display thread. A worker groups sites for the refiner
-and trains the plastic graphs in batches of 64 RGB channel patches.
-Open `?demo=robot-plastic` to watch the paused frame settle, then press Play.
+**Adaptive mode** runs three site-conditioned Turing networks in the browser.
+Open `?demo=robot-plastic` for the paused learning robot. The Fast / Refined /
+Plastic counter counts direct training visits to each tier. Press Play to see
+the time-budgeted path on moving input.
 
-A site is one color channel at one glyph-grid location. Its state consists
-of eight activity values and eight connection weights in row-major buffers.
-The eight inputs describe mean and spatial contrast on the same two-by-four
-regions used to assess glyph likeness. On each update, the graph integrates
-squared residual activity, selects three connections, and adapts their
-gains. Together with the refined glyph these connections predict a new
-descriptor. The proposal competes with the current glyph on the actual
-patch. Strict improvement in eight-region squared error wins. Source and
-grid changes start a new population. During motion, weights and activity
-follow their screen locations while candidate glyphs follow current input.
+Fast uses the two-feature Reversible ink checkpoint. Refined uses the routed
+four-feature extended-glyph checkpoint. Each WebAssembly forward entry takes
+its own eight float64 weights per RGB channel site along with the input patch.
+The learned correction uses the eight spatial/contrast coordinates of the
+glyph cell. At initialization a compiled matmul folds the synthesis map into
+each feature encoder. Plastic has a separate eight-weight head and selects
+within the routed glyph bank against the current Refined glyph. Its decoder
+is constructed in the worker from the released font masks. The comparison
+kernel measures squared reconstruction error on the actual source patch.
 
-Turing compiles projection, activity, connection selection, weight update,
-prediction, glyph scoring and acceptance. At worker startup the plastic
-decoder derives its glyph descriptors from the shipped masks. Per-site
-weights begin at zero. The fast and refined models retain their fitted
-checkpoints. The raw kernel ZIP records shapes and buffers under `plastic/`.
+All three site banks start at zero. On a direct visit the compiled optimizer
+uses the tier's own glyph residual with learning rate 0.5. Plastic selects
+three contrast connections by residual activity. Refined receives 0.1 times
+the Plastic correction, and Fast receives 0.1 times the combined Refined
+correction. Feedback passes through in the same update. Every new worker
+frame and each further learning sweep decays the three adaptive banks by
+0.995. Source or grid changes start a new set of sites.
 
-The worker processes one submitted frame at a time and the display retains
-the newest outstanding input. A revision check drops superseded results.
-Each stable patch receives up to four updates. The worker rotates between
-glyph bins and sites so motion can interrupt a sweep. The display promotes
-available results when there is time before the next fast frame.
+The display computes Fast immediately with its latest synchronized Fast weights.
+The worker computes Refined and uses granted frame slack for training, checking
+the deadline between batches of at most 64 sites. The compiled allocator
+selects the tier with the highest squared glyph error divided by one plus
+its prior direct visits at the site. Four unsuccessful visits park that
+tier at that site. An improved glyph reopens it, and changed input reopens
+all three. Exact matches need no training. Revision checks keep late frames
+off the display. A held frame can use additional grants until the sites settle.
+
+The kernel ZIP records the forward, preparation and training ABIs under
+`extended-refiner/plastic/`. Its Fast and Refined seed parameters and routed
+glyph shortlists are bundled checkpoints. Browser JavaScript gathers and
+scatters rows, grants time, moves buffers and presents frames. The network
+arithmetic, error measurement, tier selection, decay and feedback execute
+in Turing-emitted WebAssembly.
+
+**Local images and frame trails.** Open image or video accepts stills, animated GIFs and APNGs as well as local videos. A still opens in Adaptive mode. The source stays fixed and the worker continues learning until the sites settle. The default 250 ms step delay holds the Fast result, the first Refined result and each successive learning batch on screen. Pause holds the current step. Choosing No delay lets the worker use its regular spare-time budget.
+
+GIF and APNG follow their encoded frame order, durations and loop counts. The page uses the browser image decoder and has a frame-compositing path for browsers without WebCodecs image decoding. Transparent input is composited over black for classification. The Lanczos-3 scaler uses Turing-compiled float64 tap weights and two WebGL2 convolution passes. Native-size input bypasses resampling. Devices without float framebuffer support use browser image scaling.
+
+Frame ghosting acts on the displayed ASCII rasters. Blend frames mixes the current image with the previous composite. Lighten trails keeps the brighter of the current frame and the faded previous composite. A pair of GPU textures holds the history. Changing the source, grid, profile or blend mode starts a fresh history. Training reads the original source.
+
+Rebuild the three export assets with `python examples/meowdoku/ascii_motion_build/build_site.py` from the Turing root. The recipe, checkpoint inputs, source template and compiled-kernel archive manifest are versioned together.

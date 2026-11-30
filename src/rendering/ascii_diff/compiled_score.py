@@ -96,8 +96,12 @@ def mask_bias(centers, scale):
     return (centers * centers) @ scale
 
 
-def site_classifier(patches, weights, synthesis, encoder, decoder, bias):
-    features = (patches + weights @ synthesis) @ encoder
+def site_encoder(synthesis, encoder):
+    return synthesis @ encoder
+
+
+def site_classifier(patches, weights, correction_encoder, encoder, decoder, bias):
+    features = patches @ encoder + weights @ correction_encoder
     logits = features @ decoder + bias
     return logits.argmax(dim=1)
 
@@ -125,8 +129,8 @@ def tier_visits(visits, serviced):
     return visits + serviced
 
 
-def tier_correction(target, glyph, weights, connections):
-    return 0.5 * connections * (target - glyph - weights)
+def tier_correction(target, glyph, connections):
+    return 0.5 * connections * (target - glyph)
 
 
 def tier_direct(correction, serviced):
@@ -152,7 +156,7 @@ def compile_site_graph():
         (tier_loss, (rows, rows, (8, 1)), (64, 1)),
         (tier_choose, (tiers, tiers), (64,)),
         (tier_visits, (tiers, tiers), tiers),
-        (tier_correction, (rows, rows, rows, rows), rows),
+        (tier_correction, (rows, rows, rows), rows),
         (tier_direct, (rows, rows), rows),
         (tier_feedback, (rows, rows, rows), rows),
     )
@@ -163,7 +167,9 @@ def compile_site_graph():
 def compile_site_heads(groups, slots):
     heads = {}
     for tier, width, count in (("fast", 2, groups), ("refined", 4, slots)):
-        shapes = [(64, 40), (64, 8), (8, 40), (40, width), (width, count), (64, count)]
+        shapes = [(64, 40), (64, 8), (8, width), (40, width), (width, count), (64, count)]
+        heads[tier+"_encoder"] = _compile_shaped(site_encoder, ("synthesis", "encoder"),
+                                                 [(8, 40), (40, width)], (8, width))
         heads[tier] = _compile_shaped(site_classifier, tuple(inspect.signature(site_classifier).parameters),
                                       shapes, (64,))
     heads["plastic"] = _compile_shaped(plastic_classifier, tuple(inspect.signature(plastic_classifier).parameters),
