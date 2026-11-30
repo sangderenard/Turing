@@ -628,13 +628,11 @@ def _storage_structure(read, authority, owner, value_id, sequence_owner, active=
     from ..transmogrifier.dtype_layout import resolve
 
     element_dtypes = tuple(descriptor.column_dtypes or ())
-    if descriptor.child_table_pool is not None:
-        element_dtypes += tuple(descriptor.child_table_pool.column_dtypes)
+    element_dtypes += tuple(dtype for pool in descriptor.child_pools for dtype in pool.column_dtypes)
     known_heap_layout = (
         descriptor.heap_owner_value_id is None
         or (len(descriptor.column_dtypes or ()) == len(descriptor.column_value_ids)
-            and (descriptor.child_table_pool is None or
-                 len(descriptor.child_table_pool.column_dtypes) == len(descriptor.child_table_pool.column_value_ids))
+            and all(len(pool.column_dtypes) == len(pool.column_value_ids) for pool in descriptor.child_pools)
             and all(resolve(dtype) is not None for dtype in element_dtypes))
     )
     native_members = []

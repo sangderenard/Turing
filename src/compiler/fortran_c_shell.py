@@ -64511,6 +64511,8 @@ def _class_surface_ssa_program(
     # first; the owner decision is made once, on the settled edge.
     from .ssa_heap_allocation import project_native_heap_call_contexts
     compile_substage("project native heap call contexts")
+    from .tensor_ssa_lowering import bind_source_positional_span_rows
+    bind_source_positional_span_rows(lowered_module)
     project_native_heap_call_contexts(all_functions)
     if tensor_ssa_reference is not None:
         # The frame binder forwards the storage identity, and this incumbent

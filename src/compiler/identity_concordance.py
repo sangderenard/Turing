@@ -7347,7 +7347,9 @@ class CorrelationTable:
                         release_ref.row, release_ref.column,
                     ))
                 valid = (
-                    release_fact == (row[2], fact[4], "entry")
+                    isinstance(release_fact, tuple) and len(release_fact) == 3
+                    and release_fact[:2] == (row[2], fact[4])
+                    and release_fact[2] in caller.blocks
                     and cell in {parent for parent, _stage in book.edges_into(
                         release_ref)}
                 )
@@ -7385,6 +7387,24 @@ class CorrelationTable:
             )
             caller = module.functions.get(str(row[1]))
             callee = module.functions.get(fact[0]) if valid else None
+            if (valid and caller is not None and callee is not None
+                    and function_scope_of(caller) == row[0]
+                    and callee.metadata.get("ssa_sequence_operation") == "append_positional_child_copy"):
+                from .tensor_ssa_lowering import positional_span_consumer_evidence
+
+                calls = tuple(ins for block in caller.blocks.values() for ins in block.instrs
+                              if ins.op == "Call" and ins.res is not None and ins.res.id == row[2]
+                              and ins.attributes.get("callee") == callee.name)
+                proof = (None if len(calls) != 1 else positional_span_consumer_evidence(
+                    module, caller, calls[0], fact[1], row[3], book=book,
+                ))
+                if (proof is None or proof[0] != fact[2] or fact[3]
+                        or not set(proof[1]) <= {source for source, _ in book.edges_into(cell)}):
+                    found.append(Finding(
+                        "tensor-heap-consumer-nonescape", caller.name, fact[1],
+                        "positional span copy has no exact load-only owner proof",
+                    ))
+                continue
             valid = (valid and caller is not None and callee is not None
                      and function_scope_of(caller) == row[0]
                      and "__planned_region_" in callee.name)
