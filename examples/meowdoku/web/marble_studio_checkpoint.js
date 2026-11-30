@@ -92,9 +92,14 @@ export function validateStudioRigidBinding({handoff,manifest,rigidScene,rayOrigi
       !Number.isFinite(frame?.unitM)||frame.unitM<=0||canonical(frame)!==canonical(manifest.source_frame))
     throw new Error("Checkpoint is not bound to this shared native scene frame");
   const nativeOrigin=vector(frame.originM,"native origin"),rayOrigin=vector(rayOriginM,"ray origin");
-  for(const side of ["low","high"])for(const [axis,name] of [..."xyz"].entries())
-    if(Math.fround(vector(rigidScene.room?.[side],"room bound")[axis])!==handoff.uniforms[`studio_room_${side}_${name}`])
-      throw new Error("Checkpoint room differs from the recorded native inputs");
+  if(rigidScene.room===null) {
+    if(Object.keys(handoff.uniforms).some(name=>name.startsWith("studio_room_")))
+      throw new Error("Checkpoint has room inputs for a roomless scene");
+  } else {
+    for(const side of ["low","high"])for(const [axis,name] of [..."xyz"].entries())
+      if(Math.fround(vector(rigidScene.room?.[side],"room bound")[axis])!==handoff.uniforms[`studio_room_${side}_${name}`])
+        throw new Error("Checkpoint room differs from the recorded native inputs");
+  }
   if(!Array.isArray(rigidScene.parts))throw new Error("Missing authored rigid parts");
   const topology=rigidScene.parts.map((part,i)=>{
     for(const [j,point] of part.vertices.entries())for(const [axis,name] of [..."xyz"].entries())

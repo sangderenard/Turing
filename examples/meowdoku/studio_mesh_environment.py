@@ -145,9 +145,14 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
 
         if packet.get("schema")!=SCHEMA or packet.get("contact_model")!=SOUP_CONTACT_MODEL:
             raise ValueError("explicit source-triangle Studio contact contract required")
-        bounds=_points([packet["room"]["low"],packet["room"]["high"]],"room bounds")
-        if np.any(bounds[0]>=bounds[1]):raise ValueError("room bounds must strictly increase")
-        self.bounds=tuple(map(tuple,bounds));parts=[];provenance=[]
+        room=packet.get("room")
+        if room is None:
+            self.bounds=None
+        else:
+            bounds=_points([room["low"],room["high"]],"room bounds")
+            if np.any(bounds[0]>=bounds[1]):raise ValueError("room bounds must strictly increase")
+            self.bounds=tuple(map(tuple,bounds))
+        parts=[];provenance=[]
         for record in packet.get("parts",()):
             ident=record.get("id");body=record.get("bodyId",ident)
             vertices=_points(record.get("vertices"),ident or "source part")
@@ -169,17 +174,19 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
         if not parts or len({p.id for p in parts})!=len(parts):
             raise ValueError("source-triangle scene needs distinct nonempty parts")
         self.parts=tuple(parts)
-        self.input_names=ROOM_NAMES+tuple(self.vertex_name(i,j,k) for i,p in enumerate(parts)
+        self.input_names=(ROOM_NAMES if self.bounds is not None else ())+tuple(self.vertex_name(i,j,k) for i,p in enumerate(parts)
             for j in range(len(p.vertices)) for k in range(3))
         self.geometry_contract={"contact_model":SOUP_CONTACT_MODEL,"snapshot_vertices":"immutable-native-f32",
             "surface_rule":"nearest-two-sided-source-triangle","enclosed_volume_sign":False,
+            "room_contacts":self.bounds is not None,
             "boundaries":provenance}
 
     def contacts(self,p,radius,live,a,wall):
         from src.common.tensors import AbstractTensor as T
-        low,high=tuple(a[k] for k in ROOM_NAMES[:3]),tuple(a[k] for k in ROOM_NAMES[3:])
-        for distance,normal in room_planes(p,low,high):
-            wall(F._cap(radius-distance,6.0*radius),live,normal)
+        if self.bounds is not None:
+            low,high=tuple(a[k] for k in ROOM_NAMES[:3]),tuple(a[k] for k in ROOM_NAMES[3:])
+            for distance,normal in room_planes(p,low,high):
+                wall(F._cap(radius-distance,6.0*radius),live,normal)
         zero=p[0]*0.0;distance=zero+1.0e30;valid=zero;normal=(zero,zero,zero)
         for i,part in enumerate(self.parts):
             for triangle in self._triangles(i,a):
@@ -189,3 +196,17 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
                 normal=tuple(T.where(take,candidate_normal[k],normal[k]) for k in range(3))
                 valid=valid+F.as_float(take)*(1.0-valid)
         wall(F._cap(radius-distance,6.0*radius),live*valid,normal)
+
+    def uniforms(self):
+        values={}
+        if self.bounds is not None:
+            values.update(zip(ROOM_NAMES,(v for side in self.bounds for v in side)))
+        values.update({self.vertex_name(i,j,k): vertex[k]
+                       for i,part in enumerate(self.parts)
+                       for j,vertex in enumerate(part.vertices) for k in range(3)})
+        return {name:F._f32(value) for name,value in values.items()}
+
+    def contains(self,p,radius,a):
+        if self.bounds is None:
+            return p[0]*0.0+1.0
+        return super().contains(p,radius,a)

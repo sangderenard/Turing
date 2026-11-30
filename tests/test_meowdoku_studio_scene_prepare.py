@@ -159,6 +159,29 @@ def test_general_source_triangle_packet_retains_complete_rendered_scene(capture)
     assert {part.body_id for part in env.parts}=={'table'}
 
 
+def test_roomless_imported_scene_uses_its_actual_faces_without_room_forces(capture):
+    from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment
+    script="""
+      import fs from 'node:fs';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:null,
+        parts:s.parts.filter(p=>p.construction!=='inward-room-plane'),subject:s.subject,
+        pbr:{stride:16,data:s.ray.pbr},camera:s.camera,authoring:s.authoring})}));
+    """
+    roomless=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+        input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    bake=StudioVisibleBake.from_capture(roomless)
+    packet=bake.scene_triangle_packet()
+    env=StudioTriangleSoupEnvironment(packet)
+    assert bake.room is None and packet['room'] is None and env.bounds is None
+    assert not any(name.startswith('studio_room_') for name in env.input_names)
+    assert len(packet['parts'])==len(roomless['state']['parts'])
+    assert sum(len(p['triangles']) for p in packet['parts'])==len(bake.mesh.triangles)
+    assert set(env.uniforms())==set(env.input_names)
+
+
 def test_default_felt_skirt_has_one_closed_native_table_boundary(capture):
     script="""
       import fs from 'node:fs';
@@ -226,8 +249,8 @@ def test_scene_revision_frame_and_profile_remain_bound(capture):
     with pytest.raises(ValueError,match="not Exposure"):
         StudioVisibleBake.from_capture(changed)
     changed=copy.deepcopy(capture);changed["state"]["room"]=None
-    with pytest.raises(ValueError,match="room is absent"):
-        StudioVisibleBake.from_capture(changed)
+    with pytest.raises(ValueError,match="room faces require"):
+        StudioVisibleBake.from_capture(changed).scene_triangle_packet()
     with pytest.raises(ValueError,match="capacity"):
         StudioVisibleBake.from_capture(capture,max_triangles=20)
 

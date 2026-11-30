@@ -70,13 +70,17 @@ class StudioVisibleBake:
             raise ValueError("the displayed Studio metre reference is missing")
         ray_origin = _vector(state["frame"].get("rayOriginM"), 3, "ray origin")
         bounds = state.get("room")
-        if not isinstance(bounds, dict):
-            raise ValueError("the rendered containing room is absent")
-        low = _vector([bounds.get(k) for k in ("leftX", "floorY", "backZ")], 3, "room low")
-        high = _vector([bounds.get(k) for k in ("rightX", "ceilingY", "frontZ")], 3, "room high")
-        if any(a >= b for a, b in zip(low, high)):
-            raise ValueError("invalid displayed room bounds")
-        origin = (0., (1-low[1])*unit, 0.)
+        if bounds is None:
+            low = high = None
+            origin = (0., 0., 0.)
+        else:
+            if not isinstance(bounds, dict):
+                raise ValueError("invalid displayed room")
+            low = _vector([bounds.get(k) for k in ("leftX", "floorY", "backZ")], 3, "room low")
+            high = _vector([bounds.get(k) for k in ("rightX", "ceilingY", "frontZ")], 3, "room high")
+            if any(a >= b for a, b in zip(low, high)):
+                raise ValueError("invalid displayed room bounds")
+            origin = (0., (1-low[1])*unit, 0.)
         native = lambda p: tuple(v*unit+origin[k] for k, v in enumerate(p))
         subject = state.get("subject", {})
         radius = subject.get("radius")
@@ -160,7 +164,8 @@ class StudioVisibleBake:
             source_ids=[f"subject:{i}" for i in range(len(subject_local_faces))],
             frame_id=frame_id+":subject-local",max_triangles=len(subject_local_faces))
         return cls(revision,raw,hashlib.sha256(raw).hexdigest(),unit,origin,ray_origin,
-                   (native(low),native(high)),radius*unit,center,subject_kind,subject_mesh,tuple(parts),mesh)
+                   (native(low),native(high)) if low is not None else None,
+                   radius*unit,center,subject_kind,subject_mesh,tuple(parts),mesh)
 
     def spring_graph_state(self, contact_radius_m):
         """Seed every exact exterior graph node from the displayed rigid pose.
@@ -255,7 +260,10 @@ class StudioVisibleBake:
         from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL
 
         room_parts=[p for p in self.parts if p.construction=="inward-room-plane"]
-        self._verify_room(room_parts)
+        if self.room is not None:
+            self._verify_room(room_parts)
+        elif room_parts:
+            raise ValueError("room faces require displayed room bounds")
         records=[]
         for part in self.parts:
             if part.construction=="inward-room-plane":continue
@@ -279,7 +287,8 @@ class StudioVisibleBake:
                     "maxCoordinateRounding":rounding}})
         packet={"schema":SCHEMA,"contact_model":SOUP_CONTACT_MODEL,
             "frame":{"unitM":self.unit_m,"originM":list(self.origin_m)},
-            "room":{"low":list(self.room[0]),"high":list(self.room[1])},"parts":records,
+            "room":{"low":list(self.room[0]),"high":list(self.room[1])} if self.room is not None else None,
+            "parts":records,
             "sourceCaptureDigest":self.capture_digest,"sourceMeshDigest":self.mesh.digest,
             "sourceRevision":self.revision}
         StudioTriangleSoupEnvironment(packet)
