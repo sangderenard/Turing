@@ -455,7 +455,8 @@ def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
                      "spring_stiffness":spring_material["stiffness"],
                      "spring_damping":spring_material["damping"],
                      "spring_density":spring_material["density"],
-                     "spring_exterior_start":len(snapshot.subject_mesh.triangles)-len(graph.triangles)}
+                     "spring_exterior_start":len(snapshot.subject_mesh.triangles)-len(graph.triangles),
+                     "indexed_contact":True}
     # Complete scene admission precedes the expensive compiler and any output.
     material_digest=("-"+hashlib.sha256(json.dumps(spring_material,sort_keys=True,allow_nan=False).encode()).hexdigest()[:20]
                      if spring_args else "")
@@ -477,6 +478,7 @@ def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
         # in the browser. A stale HTTP response or mutated local artifact must
         # not pair one capture with another product during hidden preparation.
         names=[receipt[key] for key in ("manifest","rigidScene","capture","wholeMesh")]+[record["wgsl"]]
+        if manifest.get("indexed_contact"):names.append(manifest["indexed_contact"]["wgsl"])
         if wasm:names.extend([record["wasm"],record["wasm_abi"]])
         receipt["files"]={name:{"sha256":hashlib.sha256((directory/name).read_bytes()).hexdigest(),
                                 "bytes":(directory/name).stat().st_size} for name in names}

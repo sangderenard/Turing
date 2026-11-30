@@ -21,6 +21,71 @@ from meowdoku import studio_environment
 from meowdoku.studio_environment import StudioEnvironment
 
 
+def indexed_contact_product(packet, destination, *, active, radius, prefix):
+    """Compile exact scene broad/narrow contact as a separate Turing pass.
+
+    The product includes source geometry columns, an explicit continuation
+    bound, and the ABI needed to copy its result into the fountain law.
+    """
+    from meowdoku.studio_contact_index import ContactTriangleIndex, contact_leaf_step_tensor
+    from src.common.tensors.accelerator_backends.ssa_backend import SSATensorOperations, SSATensorProgram
+    from src.compiler import ssa_webgpu_backend as webgpu
+    from src.compiler.work_contract import PRESETS, scoped_work_contract
+
+    index=ContactTriangleIndex.from_packet(packet)
+    pad=max(active,len(index.triangles),len(index.nodes))
+    node_columns=index.tensor_columns(pad)
+    triangle_columns=index.tensor_triangle_columns(pad)
+    with scoped_work_contract(PRESETS[B.WGSL_CONTRACT]):
+        program=SSATensorProgram("studio_indexed_contact")
+        span=lambda:SSATensorOperations.input(program,(pad,))
+        point=tuple(span() for _ in range(3));contact_radius=SSATensorOperations.input(program,())
+        cursor,distance,source=span(),span(),span()
+        normal=tuple(span() for _ in range(3))
+        nodes={name:span() for name in node_columns}
+        triangles={name:span() for name in triangle_columns}
+        with program.activate():
+            result=contact_leaf_step_tensor(point,contact_radius,cursor,distance,normal,source,
+                                             nodes,triangles,len(index.nodes),64)
+        outputs=(result[0],result[1],*result[2],result[3])
+        product=webgpu.emit_tensor_program_passes(program.module,"studio_indexed_contact",
+                                                  [v.data.value for v in outputs],count=pad)
+    if not product.complete:
+        raise RuntimeError("incomplete indexed Studio contact product: "+"; ".join(s.format() for s in product.shortfalls))
+    leaves=[node for node in index.nodes if node.count]
+    low=np.asarray([node.low for node in leaves],np.float64)
+    high=np.asarray([node.high for node in leaves],np.float64)
+    # Every pair of leaves visited by one point intersects after expanding
+    # both AABBs by the contact radius. This pairwise count is a conservative
+    # bound on leaves any particle can visit at one position.
+    overlap=np.all((low[:,None,:]-2*radius-1e-6<=high[None,:,:]) &
+                   (high[:,None,:]+2*radius+1e-6>=low[None,:,:]),axis=2)
+    max_leaves=int(np.max(np.sum(overlap,axis=1)))
+    rounds=max_leaves+math.ceil(len(index.nodes)/64)+1
+    feeds={**{"node_"+name:value for name,value in node_columns.items()},
+           **{"triangle_"+name:value for name,value in triangle_columns.items()}}
+    inputs={**{"point_"+axis:value for axis,value in zip("xyz",point)},
+            "cursor":cursor,"distance":distance,"source":source,
+            **{"normal_"+axis:value for axis,value in zip("xyz",normal)},
+            **{"node_"+name:nodes[name] for name in nodes},
+            **{"triangle_"+name:triangles[name] for name in triangles}}
+    names=("cursor","distance","normal_x","normal_y","normal_z","source")
+    filename=prefix+".contact.wgsl"
+    Path(destination,filename).write_text(product.source,encoding="utf-8",newline="\n")
+    return {"wgsl":filename,"wgsl_sha256":hashlib.sha256(product.source.encode()).hexdigest(),
+            "node_count":len(index.nodes),"triangle_count":len(index.triangles),
+            "pad":pad,"rounds":rounds,"max_overlapping_leaves":max_leaves,
+            "radius":float(np.float32(radius)),"steps_per_round":64,
+            "static_f32":{name:base64.b64encode(value.astype('<f4',copy=False).tobytes()).decode('ascii')
+                          for name,value in feeds.items()},
+            "abi":{"bindings":product.bindings,"slots_per_binding":product.slots_per_binding,
+                   "slots":product.slots,"groups":list(product.groups),"entries":list(product.entries),
+                   "feed_slots":{name:product.feed_slots[value.data.value.id] for name,value in inputs.items()
+                                 if value.data.value.id in product.feed_slots},
+                   "uniform_index":{"radius":product.uniform_index[contact_radius.data.value.id]},
+                   "output_slots":{name:product.output_slots[outputs[i].data.value.id] for i,name in enumerate(names)}}}
+
+
 def topology(environment):
     return [{"id": part.id, "bodyId": part.body_id, "closed": part.closed,
              "vertices": len(part.vertices), "triangles": part.triangles,
@@ -36,17 +101,21 @@ def digest(environment, pad, active, dt=F.DT, spring_slots=0, pair_contacts=True
         from meowdoku import studio_mesh_environment, studio_mesh_manifold
         source += "\0" + "\0".join((inspect.getsource(studio_mesh_environment), inspect.getsource(studio_mesh_manifold),
                                     json.dumps(environment.geometry_contract, sort_keys=True)))
+    if getattr(environment,"indexed_contact",False):
+        from meowdoku import studio_contact_index
+        source += "\0"+inspect.getsource(studio_contact_index)
+        source += "\0"+json.dumps([part.vertices for part in environment.parts],sort_keys=True)
     return hashlib.sha256(source.encode()).hexdigest()[:20]
 
 
-def environment_for(packet):
+def environment_for(packet,*,indexed_contact=False):
     """Explicit source-only product choice; never selects the legacy toy."""
     if packet.get("contact_model") is None:
         return StudioEnvironment(packet)
     from meowdoku.studio_mesh_environment import StudioMeshEnvironment,StudioTriangleSoupEnvironment,CONTACT_MODEL,SOUP_CONTACT_MODEL
 
     if packet["contact_model"] == SOUP_CONTACT_MODEL:
-        return StudioTriangleSoupEnvironment(packet)
+        return StudioTriangleSoupEnvironment(packet,indexed_contact=indexed_contact)
     if packet["contact_model"] != CONTACT_MODEL:
         raise ValueError("unsupported Studio contact model")
     return StudioMeshEnvironment(packet)
@@ -125,7 +194,8 @@ def spring_step(resolution, radius, stiffness, damping, max_degree, density=None
 
 def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
           spring_surface=None, spring_stiffness=None, spring_damping=None,
-          spring_density=None, initial_state=None, spring_exterior_start=0):
+          spring_density=None, initial_state=None, spring_exterior_start=0,
+          indexed_contact=False):
     """Write a genuine ComputeRuntime-compatible product for a validated scene.
 
     This is an explicit potentially expensive build, never a request-time
@@ -134,7 +204,9 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     """
     from src.compiler import ssa_webgpu_backend as webgpu
     from src.compiler.deployment_classification import WebGPUComputeCostModel, webgpu_compute_payoff
-    environment = environment_for(packet)
+    if indexed_contact and (spring_surface is None or wasm):
+        raise ValueError("indexed contact currently requires a WebGPU spring product")
+    environment = environment_for(packet,indexed_contact=indexed_contact)
     resolution = physical_step(radius)
     spring_slots=0
     initial_named_f32={}
@@ -221,6 +293,8 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     }
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
+    contact_record=(indexed_contact_product(packet,destination,active=active,radius=radius,prefix=prefix)
+                    if indexed_contact else None)
     (destination / record["wgsl"]).write_text(product.source, encoding="utf-8", newline="\n")
     if wasm:
         from meowdoku import graph_wasm
@@ -243,7 +317,11 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
                 "spring_slots":spring_slots},
         "points": {"x": "x", "y": "y", "z": "z", "vx": "vx", "vy": "vy", "vz": "vz",
                    "rgb": ["cr", "cg", "cb"], "live": "shown", "radius": "rad", "rest_speed": .15, "bytes": 20},
-        "settle": {**F.SETTLE, "sample": F.SETTLE["sample"] * resolution["substeps"]},
+        # Sampling is a recording/display interval, not a physics step. Keep
+        # the first full-scene frame inside the native handoff's 96-step
+        # allowance without changing dt, forces, or any spring/contact law.
+        "settle": {**F.SETTLE, "sample": min(96,F.SETTLE["sample"] * resolution["substeps"])
+                   if indexed_contact else F.SETTLE["sample"] * resolution["substeps"]},
         "species": [[item[0], radius, *item[2:]] for item in F.SPECIES],
         "scene_schema": packet["schema"], "source_topology": topology(environment),
         "source_frame": packet.get("frame"),
@@ -262,6 +340,7 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
             "maxIdentificationOffset":spring_surface.max_identification_offset,
             "intergrain":False,"material":{"nodeRadiusM":radius,"density":float(spring_density),
                                            "stiffness":float(spring_stiffness),"damping":float(spring_damping)}}
+    if contact_record is not None:manifest["indexed_contact"]=contact_record
     if hasattr(environment, "geometry_contract"):
         manifest["geometry_contract"] = environment.geometry_contract
     if "sourceCaptureDigest" in packet:

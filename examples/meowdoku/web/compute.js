@@ -60,6 +60,7 @@ import { mobroadInputs, mobroadTarget, mobroadPather } from "./mobroad.js";     
 import { caseFlipAt, caseFlipSteps, lawAxis, rotateLawVector } from "./case_motion.js";
 import { integrateAngular } from "./marble_rotation.js";
 import { EmojiTumble, EMOJI_TUMBLE_LIMIT } from "./emoji_tumble.js";
+import { StudioIndexedContactGpu } from "./studio_indexed_contact_gpu.js";
 const NO_TINT = new Float32Array(4);     // the colour source "simulation": no override
 
 async function json(url) {
@@ -253,6 +254,7 @@ ${commit}
     this.group = this.device.createBindGroup({ layout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.head } }] });
     this.packGroup = this.device.createBindGroup({ layout: packLayout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.pts } }] });
     if (this.emojiBuffer) this.emojiGroup = this.device.createBindGroup({ layout: packLayout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.emojiBuffer } }] });
+    if(rec.indexed_contact){this.contact=new StudioIndexedContactGpu();await this.contact.init(this.device,rec.indexed_contact,this,fetchComputeText);}
     this.stepMs = 0;
   }
 
@@ -282,6 +284,7 @@ ${commit}
   #encodeSteps(encoder, count) {
     const g = this.abi.groups;
     for (let k = 0; k < count; k++) {
+      this.contact?.encode(encoder);
       const pass = encoder.beginComputePass();
       pass.setBindGroup(0, this.group);
       for (const pipeline of this.pipelines) { pass.setPipeline(pipeline); pass.dispatchWorkgroups(g[0], g[1], 1); }
@@ -429,7 +432,7 @@ ${commit}
     await this.device.queue.onSubmittedWorkDone();
     await Promise.all([...this.errorScopes]);
   }
-  destroy() { for (const b of [...(this.lanes || []), this.head, this.pts, this.emojiBuffer]) b?.destroy(); for (const s of this.stages || []) s.buffer.destroy(); this.device.destroy(); }
+  destroy() { this.contact?.destroy(); for (const b of [...(this.lanes || []), this.head, this.pts, this.emojiBuffer]) b?.destroy(); for (const s of this.stages || []) s.buffer.destroy(); this.device.destroy(); }
 }
 
 // ---------------------------------------------------------------- wasm route
@@ -748,6 +751,8 @@ export class ComputeRuntime {
     if (spec.relativeProductAssets) {
       for (const name of ["wgsl", "wasm", "wasm_abi"])
         if (rec[name]) rec[name] = new URL(rec[name], spec.manifest).href;
+      if(this.manifest.indexed_contact)rec.indexed_contact={...this.manifest.indexed_contact,
+        wgsl:new URL(this.manifest.indexed_contact.wgsl,spec.manifest).href};
     }
     // The compiler decides (rec.route, from its verdict); the browser can only veto.
     const v = rec.verdict, model = this.manifest.cost_model;

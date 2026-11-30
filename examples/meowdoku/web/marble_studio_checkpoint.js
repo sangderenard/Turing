@@ -101,8 +101,33 @@ export function validateStudioRigidBinding({handoff,manifest,rigidScene,rayOrigi
         throw new Error("Checkpoint room differs from the recorded native inputs");
   }
   if(!Array.isArray(rigidScene.parts))throw new Error("Missing authored rigid parts");
+  const contact=manifest.indexed_contact,compiledIndex=contact&&manifest.geometry_contract?.indexed_contact===true;
+  let triangleColumns=null;
+  if(compiledIndex) {
+    if(!Number.isSafeInteger(contact.pad)||!Number.isSafeInteger(contact.triangle_count)||
+        contact.triangle_count!==rigidScene.parts.reduce((sum,part)=>sum+part.triangles.length,0))
+      throw new Error("Compiled contact triangle count differs from the native scene");
+    triangleColumns={};
+    for(const corner of "abc")for(const axis of "xyz") {
+      const key=`triangle_${corner}_${axis}`,encoded=contact.static_f32?.[key];
+      if(typeof encoded!=="string")throw new Error("Compiled contact triangle column is missing");
+      const raw=atob(encoded);
+      if(raw.length!==contact.pad*4)throw new Error("Compiled contact triangle column length differs");
+      const bytes=Uint8Array.from(raw,char=>char.charCodeAt(0));
+      triangleColumns[key]=new DataView(bytes.buffer);
+    }
+    let triangleId=0;
+    for(const part of rigidScene.parts)for(const face of part.triangles) {
+      for(const [corner,vertexId] of face.entries())for(const [axis,name] of [..."xyz"].entries()) {
+        const actual=triangleColumns[`triangle_${"abc"[corner]}_${name}`].getFloat32(triangleId*4,true);
+        if(actual!==Math.fround(vector(part.vertices[vertexId],"native vertex")[axis]))
+          throw new Error("Compiled contact triangle differs from the admitted scene");
+      }
+      triangleId++;
+    }
+  }
   const topology=rigidScene.parts.map((part,i)=>{
-    for(const [j,point] of part.vertices.entries())for(const [axis,name] of [..."xyz"].entries())
+    if(!compiledIndex)for(const [j,point] of part.vertices.entries())for(const [axis,name] of [..."xyz"].entries())
       if(Math.fround(vector(point,"native vertex")[axis])!==handoff.uniforms[`studio_p${i}_v${j}_${name}`])
         throw new Error("Checkpoint vertices differ from the recorded native inputs");
     return {id:part.id,bodyId:part.bodyId??part.id,closed:part.closed,vertices:part.vertices.length,

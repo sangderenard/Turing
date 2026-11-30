@@ -140,6 +140,15 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
         rec.uniforms?.spring_intergrain!==0)
       throw new Error("Compiled graph topology or material is invalid");
     decodeStateStart({state_f32:manifest.initial_state_f32},rec.pad,STUDIO_NATIVE_STATE);
+    const contact=manifest.indexed_contact;
+    if(!contact||!filename(contact.wgsl)||!digestPattern.test(contact.wgsl_sha256)||
+       receipt.files?.[contact.wgsl]?.sha256!==contact.wgsl_sha256||
+       !Number.isSafeInteger(contact.rounds)||contact.rounds<1||
+       !Number.isSafeInteger(contact.pad)||contact.pad<rec.pad||
+       contact.radius!==Math.fround(graph.material.nodeRadiusM)||
+       !["scene_contact_distance","scene_contact_nx","scene_contact_ny","scene_contact_nz"]
+         .every(name=>rec.wgsl_abi.feed_slots[name]!==undefined))
+      throw new Error("Compiled spring graph lacks its exact indexed scene contact product");
   }
   const uniforms=rec.uniforms;
   const contactRadius=graphProduct?graph.material?.nodeRadiusM:frame.radiusM;
