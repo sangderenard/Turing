@@ -142,8 +142,11 @@ try{
   const source=join(scratch,'recording.webm');
   writeFileSync(source,Buffer.from(shot.base64,'base64'));
   const dest=fileURLToPath(new URL('recordings/'+scene.file,import.meta.url));
-  execFileSync('ffmpeg',['-hide_banner','-loglevel','error','-y','-i',source,'-vf',scene.width?'setpts=N/(24*TB)':'scale=480:-2:flags=lanczos',
-    '-fps_mode',scene.width?'cfr':'vfr',...(scene.width?['-r','24']:[]),'-an','-c:v','libx264','-crf','18','-pix_fmt','yuv420p','-movflags','+faststart',dest]);
+  const resize = scene.width ? '' : ',scale=480:-2:flags=lanczos';
+  const timestamps = scene.width ? 'setpts=N/(24*TB)' : 'setpts=PTS-STARTPTS';
+  execFileSync('ffmpeg',['-hide_banner','-loglevel','error','-y','-i',source,
+    '-vf',timestamps+resize+',fps=24','-an','-c:v','libx264','-profile:v','baseline',
+    '-level:v',scene.width?'3.2':'3.1','-crf','18','-pix_fmt','yuv420p','-movflags','+faststart',dest]);
   console.log('Recorded lens samples',shot.frames,'axial focus range (m)',shot.min,shot.max);
 }catch(error){
   console.error(await b.eval("['message','studio-dof-status','phong-capture-status'].map(id=>document.getElementById(id)?.textContent)"),b.logs.slice(-4));
