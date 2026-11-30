@@ -587,6 +587,8 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copyfile(HERE / "web" / name, out / name)
     for name in ("gem_cutter.js", "marble_stage_programmer.js", "marble_trigger_grid.js", "marble_phong_capture.js", "marble_secondary_field.js", "marble_field_categories.js", "marble_phong_id_pass.js", "marble_phong_visibility.js", "marble_optical_authoring.js", "marble_studio_optical.js", "marble_optical_diagnostic.js", "marble_lens_controls.js", "marble_camera_back.js", "marble_response_lineage.js", "marble_scene_responses.js", "marble_response_application.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
+    for name in ("marble_studio_native.js", "marble_studio_dynamic.js", "marble_studio_physics.js", "marble_studio_checkpoint.js"):
+        shutil.copyfile(HERE / "web" / name, out / name)
     for name in ("marble_calibration_watch.html", "marble_calibration_watch.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
     shutil.copyfile(HERE / "web" / "llms.txt", out / "llms.txt")   # [LLMS] directions for agents (llmstxt.org), case 7ab138b9
