@@ -1709,7 +1709,7 @@ def lower_record_sequence_append_with_child_copy(
 
 def lower_positional_sequence_append_with_child_copy(
     destination: SSASequenceDescriptor,
-    sources: tuple[SSASequenceDescriptor, ...],
+    sources: tuple[SSASequenceDescriptor | tuple[SSAValue, SSAValue], ...],
     *,
     function_name: str | None = None,
 ) -> SSASequenceLowering:
@@ -1729,27 +1729,47 @@ def lower_positional_sequence_append_with_child_copy(
     if (not pools or len(pools) != len(sources)
             or destination.capacity_policy is not SSASequenceCapacityPolicy.DYNAMIC):
         raise ValueError("positional copy requires matching owned dynamic child pools")
+    from ..transmogrifier.dtype_layout import layout_for
     used = set(_sequence_descriptor_identity_ids(destination))
+    source_columns, source_values, source_arrays, source_extents = [], [], [], []
     for pool, source in zip(pools, sources):
-        source_ids = set(_sequence_descriptor_identity_ids(source))
-        if (len(pool.column_value_ids) != 1 or not pool.writable
-                or source.writable or source.child_pools or source.key_columns
-                or source.live_flags_value_id is not None or any(source.column_shapes)
-                or len(source.column_value_ids) != 1 or len(source.column_dtypes) != 1
-                or pool.column_dtypes != source.column_dtypes
-                or used.intersection(source_ids)):
+        if len(pool.column_value_ids) != 1 or len(pool.column_dtypes) != 1:
+            raise ValueError("positional copy requires one explicit child column")
+        if isinstance(source, SSASequenceDescriptor):
+            source_ids = set(_sequence_descriptor_identity_ids(source))
+            if (source.writable or source.child_pools or source.key_columns
+                    or source.live_flags_value_id is not None or any(source.column_shapes)
+                    or len(source.column_value_ids) != 1 or len(source.column_dtypes) != 1
+                    or pool.column_dtypes != source.column_dtypes):
+                raise ValueError("positional copy requires disjoint readonly leaf spans with matching layouts")
+            storage = _storage_values(source)
+            source_columns.append(source.column_value_ids)
+            source_arrays.extend(_storage_array_ids(source, storage))
+            source_extents.append((source.length_address_id, source.capacity_value_id))
+        else:
+            data, count = source
+            if (layout_for(data.dtype).name != layout_for(pool.column_dtypes[0]).name
+                    or data.shape or count.shape or str(count.dtype) != "int32"
+                    or int(data.id) == int(count.id)):
+                raise ValueError("positional copy requires typed rank-one data and scalar extent formals")
+            storage = (data, count)
+            source_ids = {int(data.id), int(count.id)}
+            source_columns.append((int(data.id),))
+            source_arrays.append(int(data.id))
+            source_extents.append((int(count.id), None))
+        if not pool.writable or used.intersection(source_ids):
             raise ValueError("positional copy requires disjoint readonly leaf spans with matching layouts")
         used.update(source_ids)
+        source_values.extend(storage)
     name = function_name or f"ssa_sequence_{destination.sequence_id}_append_positional_child_copy"
     reserve_lowering = lower_sequence_reserve(destination, function_name=name + "__reserve")
     if not reserve_lowering.complete:
         return reserve_lowering
     reserve = reserve_lowering.entry
     destination_storage = _storage_values(destination)
-    source_storage = tuple((source, _storage_values(source)) for source in sources)
-    storage = (*destination_storage, *(value for _source, values in source_storage for value in values))
+    storage = (*destination_storage, *source_values)
     values = {value.id: value for value in storage}
-    builder = _Builder(_first_fresh_identity(destination, *sources, values=storage))
+    builder = _Builder(max(_first_fresh_identity(destination, values=storage), max(used) + 1))
     entry, validate, grow, copy, publish, invalid, result = (builder.block(label) for label in (
         "entry", "validate", "grow", "copy", "publish", "invalid", "result",
     ))
@@ -1763,11 +1783,17 @@ def lower_positional_sequence_append_with_child_copy(
 
     valid = builder.const(entry, True, dtype="bool")
     counts = []
-    for pool, source in zip(pools, sources):
-        _, count = load_length(entry, source.length_address_id)
+    for pool, (extent, capacity) in zip(pools, source_extents):
+        if capacity is None:
+            count = builder.fresh("int64")
+            builder.emit(entry, "Cast", [values[extent]], count, attributes={"target_dtype": "int64"})
+            source_capacity = count
+        else:
+            _, count = load_length(entry, extent)
+            source_capacity = values[capacity]
         nonnegative, fits, bounded, both = (builder.fresh("bool") for _ in range(4))
         builder.emit(entry, "Ge", [count, zero], nonnegative)
-        builder.emit(entry, "Le", [count, values[source.capacity_value_id]], fits)
+        builder.emit(entry, "Le", [count, source_capacity], fits)
         builder.emit(entry, "LAnd", [nonnegative, fits], bounded)
         if pool.shape_value_id is not None:
             dimension_fits, exact = builder.fresh("bool"), builder.fresh("bool")
@@ -1798,7 +1824,7 @@ def lower_positional_sequence_append_with_child_copy(
     builder.emit(grow, "Add", [row, one], required)
     reserved = reserve_call(grow, required, counts, copy)
     tail = copy
-    for pool, source, count in zip(pools, sources, counts):
+    for pool, columns, count in zip(pools, source_columns, counts):
         ordinal = pool.handle_column
         header, body, latch, done = (builder.block(f"copy_{ordinal}_{label}")
                                      for label in ("header", "body", "latch", "done"))
@@ -1814,8 +1840,8 @@ def lower_positional_sequence_append_with_child_copy(
         destination_index = builder.fresh("int64")
         builder.emit(body, "Add", [base, index], destination_index)
         _copy_child_span_columns(
-            builder, body, values, source.column_value_ids, pool.column_value_ids,
-            source.column_dtypes, index, destination_index,
+            builder, body, values, columns, pool.column_value_ids, pool.column_dtypes,
+            index, destination_index,
         )
         builder.branch(body, latch)
         builder.emit(latch, "Add", [index, one], following)
@@ -1854,8 +1880,7 @@ def lower_positional_sequence_append_with_child_copy(
         "heap_owner_value_id": destination.heap_owner_value_id,
         "sequence_array_argument_ids": (
             *_storage_array_ids(destination, destination_storage),
-            *(value_id for source, storage in source_storage
-              for value_id in _storage_array_ids(source, storage)),
+            *source_arrays,
         ),
         "named_outputs": (("status", status.id),),
     })

@@ -2778,6 +2778,14 @@ class _BookCallList(__import__("collections.abc").abc.MutableSequence):
     ) -> Any:
         records = list(self._records())
         records.append(value)
+        if sources:
+            from ..compiler.concordance_declarations import CALL_RECORD
+
+            # The appended fact still contains every incumbent call. Keep
+            # their result provenance when adding the new call's sources.
+            incumbent = self._page.book.latest_ref(CALL_RECORD, self._row)
+            if incumbent is not None:
+                sources = tuple(dict.fromkeys((incumbent, *sources)))
         return self._commit(records, sources=sources, stage=stage)
 
     def replace(

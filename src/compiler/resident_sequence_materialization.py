@@ -3827,6 +3827,62 @@ def _unrolled_call_tuple_rows(graph_obj, attributes):
     return rows
 
 
+
+def positional_tensor_row_layouts(book, scope, mutations):
+    """Read the exact ordered member layouts of unrolled local tuple rows."""
+    from .concordance_declarations import (
+        CALL_RESULT_PROJECTION, CALLSITE_RETURN_MEMBER, CANONICAL_VALUE,
+    )
+    from .source_sequence_lifetime import _ast_kind
+    from ..transmogrifier.dtype_layout import layout_for
+
+    if scope is None:
+        return {}
+    rows = {}
+    for mutation in mutations:
+        rows.setdefault(int(mutation.sequence_value_id), []).append(mutation)
+    result = {}
+    for sequence_id, writes in rows.items():
+        resident = book.latest_ref(CANONICAL_VALUE, (scope, sequence_id))
+        if resident is None or _ast_kind(book, resident) != "value:ListComp":
+            continue
+        if len(writes) < 2 or writes[0].operator != "clear" or writes[0].effect_node_id != sequence_id:
+            continue
+        layouts, causes = [], [resident]
+        for display_ordinal, write in enumerate(writes[1:]):
+            if (write.operator != "append" or write.argument_kind != "row"
+                    or write.display_member != (sequence_id, display_ordinal)
+                    or len(write.argument_value_ids) != 2
+                    or len(set(write.argument_value_ids)) != 2):
+                break
+            dtypes = []
+            for ordinal, member_id in enumerate(write.argument_value_ids):
+                member = book.latest_ref(CALLSITE_RETURN_MEMBER,
+                    (scope, write.effect_node_id, ordinal, member_id))
+                projection = book.latest_ref(CALL_RESULT_PROJECTION,
+                    (scope, write.effect_node_id, member_id))
+                if member is None or projection is None:
+                    break
+                layout = book.page(CALLSITE_RETURN_MEMBER).cell(member.row, member.column)
+                occurrence = book.page(CALL_RESULT_PROJECTION).cell(projection.row, projection.column)
+                if not isinstance(layout, tuple) or layout[2:4] != (1, "dynamic") or occurrence != (ordinal,):
+                    break
+                try:
+                    dtype = layout_for(layout[1])
+                except (TypeError, KeyError):
+                    break
+                if dtype.llvm_type == "ptr" or dtype.alignment > 8:
+                    break
+                dtypes.append(dtype.name)
+                causes.extend((member, projection))
+            if len(dtypes) != 2:
+                break
+            layouts.append(tuple(dtypes))
+        if len(layouts) == len(writes) - 1 and len(set(layouts)) == 1:
+            result[sequence_id] = (layouts[0], tuple(dict.fromkeys(causes)))
+    return result
+
+
 def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tuple[Any, ...]:
     """Publish ordinary list rows at their exact authored construction site.
 
