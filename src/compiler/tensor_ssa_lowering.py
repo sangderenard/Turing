@@ -359,8 +359,17 @@ def linked_source_scan_geometry_fulfilled(module, pending, *, book):
         inherited_fact = book.page(inherited.page).cell(inherited.row, inherited.column)
         broadcast_fact = book.page(broadcast.page).cell(broadcast.row, broadcast.column)
         signature = book.page(REGION_SIGNATURE).cell(weighted.signature.row, weighted.signature.column)
-        if (tuple(inherited_fact[:2]) != ("mod", weighted.multiply_result_id)
-                or tuple(broadcast_fact[:3]) != ("mul", *signature.feeds)):
+        if (not isinstance(inherited_fact, tuple) or len(inherited_fact) != 6
+                or inherited_fact[:2] != ("mod", weighted.multiply_result_id)
+                or not isinstance(broadcast_fact, tuple) or len(broadcast_fact) != 19
+                or broadcast_fact[:3] != ("mul", *signature.feeds)
+                or tuple(sorted(broadcast_fact[3:5])) != tuple(sorted(signature.feeds))):
+            return False
+        feed_offset = 5 if broadcast_fact[3] == feed else 8
+        feed_evidence = _dynamic_tensor_geometry_evidence(module, region, feed)
+        if (feed_evidence is None or geometry not in feed_evidence[1]
+                or tuple(value.id for value in feed_evidence[0])
+                != broadcast_fact[feed_offset:feed_offset + 3]):
             return False
         evidence = _dynamic_tensor_geometry_evidence(module, region, pending.source_id)
         regional_fact = book.page(regional_geometry.page).cell(regional_geometry.row, regional_geometry.column)
@@ -377,6 +386,52 @@ def linked_source_scan_geometry_fulfilled(module, pending, *, book):
         geometry.row, geometry.column,
     )
     return tuple(scan[4:7]) == tuple(source_geometry[2])
+
+
+def _complete_scan_source_owner_geometry(module, book):
+    """Concord the unchanged scan receipt with its late native source carrier."""
+    from .concordance_declarations import (
+        TENSOR_METADATA_RESULT_BINDING, TENSOR_OWNED_HEAP_BINDING,
+        TENSOR_RUNTIME_SCAN_GEOMETRY, TENSOR_SSA_LOWERING,
+    )
+    from .identity_concordance import Derived, Mode
+
+    page = book.page(TENSOR_RUNTIME_SCAN_GEOMETRY)
+    for row in page.rows():
+        receipt = book.latest_ref(TENSOR_RUNTIME_SCAN_GEOMETRY, row)
+        fact = page.cell(receipt.row, receipt.column)
+        function = module.functions.get(row[1])
+        if function is None or not isinstance(fact, tuple) or len(fact) != 9:
+            continue
+        evidence = _dynamic_tensor_geometry_evidence(module, function, fact[1])
+        if evidence is None or tuple(value.id for value in evidence[0]) != fact[4:7]:
+            continue
+        causes = {cell for cell, _stage in book.edges_into(receipt)}
+        missing = set(evidence[1]) - causes
+        if len(missing) != 1:
+            continue
+        owner, = missing
+        if (owner.page != TENSOR_OWNED_HEAP_BINDING
+                or owner != book.latest_ref(owner.page, owner.row)
+                or owner.row == row
+                or any(cell.page == owner.page and cell.row == owner.row for cell in causes)):
+            continue
+        metadata = tuple(
+            cell for cell in evidence[1]
+            if cell in causes and cell.page == TENSOR_METADATA_RESULT_BINDING
+            and cell.row[2:] == owner.row[1:]
+        )
+        if len(metadata) != 1:
+            continue
+        native = book.page(owner.page).cell(owner.row, owner.column)
+        projection = book.page(metadata[0].page).cell(metadata[0].row, metadata[0].column)
+        if (not isinstance(native, tuple) or len(native) != 4
+                or native[2] != projection[1][2] or projection[2] != fact[4:7]):
+            continue
+        book.post(
+            TENSOR_RUNTIME_SCAN_GEOMETRY, row, fact, stage=TENSOR_SSA_LOWERING,
+            provenance=Derived((metadata[0], owner)), mode=Mode.CONCORD,
+        )
 
 
 def _shared_geometry_formal(
@@ -2769,6 +2824,7 @@ def publish_computed_region_result_metadata(
     changed |= _publish_source_owned_return_bindings(module, book)
     if not finalize_private_owners:
         return changed
+    _complete_scan_source_owner_geometry(module, book)
 
     # Program: private arange -> cast -> sum returns a scalar. The two heap
     # owners are caller frame cells, and neither tensor escapes. Their
