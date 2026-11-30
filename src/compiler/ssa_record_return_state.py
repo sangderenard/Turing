@@ -3261,6 +3261,9 @@ def map_sequence_descriptor(
         live_flags_value_id=mapped(descriptor.live_flags_value_id),
         heap_owner_value_id=mapped(descriptor.heap_owner_value_id),
         child_table_pool=child_table_pool,
+        positional_child_pools=tuple(
+            map_child_pool(pool, remap) for pool in descriptor.positional_child_pools
+        ),
     )
 
 
