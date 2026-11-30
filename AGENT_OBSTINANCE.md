@@ -1,5 +1,16 @@
 # Agent Obstinance
 
+## 2026-11-30 - building a separate spring law beside the fountain
+
+The owner instructed me to add a spring graph to the existing fountain kernel.
+I first wrote an independent symbolic mesh law and a separate rigid contact
+law. Neither fed the fountain's force accumulator or its scene motion. That
+detour cost an extra compile and test pass and delayed the requested seam. I
+removed those laws and put the optional paired spring force into
+`examples/meowdoku/fountain3d.py:make_law`, with explicit graph columns made
+from the displayed D20 mesh. Full scene contact and a compiled site product
+still need proof; the eager graph checks do not establish either.
+
 ## 2026-11-30 - running uninspected native tests during a two-slot reservation
 
 I selected the full specialized parameter class projection test module alongside the

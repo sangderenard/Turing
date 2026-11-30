@@ -79,6 +79,20 @@ def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
     source=die["state"]["subject"]["faces"][0]
     assert bake.subject_mesh.triangles[0][0]==tuple(v*bake.radius_m for v in source[0])
     assert bake.subject_mesh.material_ids[0]==source[3]
+    graph=bake.subject_mesh.indexed_surface(identity_scale=bake.radius_m)
+    assert len(graph.triangles)==len(bake.subject_mesh.triangles)
+    assert len(graph.edges)>len(graph.vertices)
+    assert max(map(len,graph.neighbors))<=10
+    assert graph.max_identification_offset<=bake.radius_m*1e-12
+    slots,springs=graph.fountain_spring_columns(stiffness=1200,damping=0.5)
+    assert slots==max(map(len,graph.neighbors))
+    assert springs["spring_intergrain"]==0
+    for i,row in enumerate(graph.neighbors):
+        for slot,j in enumerate(row):
+            assert springs[f"spring_j{slot}"][i]==j
+            assert springs[f"spring_on{slot}"][i]==1
+            reciprocal=graph.neighbors[j].index(i)
+            assert springs[f"spring_rest{slot}"][i]==pytest.approx(springs[f"spring_rest{reciprocal}"][j])
     scene=bake.scene_feature_packet()
     assert scene["sourceCaptureDigest"]==bake.capture_digest
     assert {part["bodyId"] for part in scene["parts"]}=={"table"}
