@@ -1,0 +1,5 @@
+2026-11-30 Automatic verification of a declared variadic integer span returning bytes (MEASURED, named octet _header DLL on Windows)
+
+Use the physical variadic span declared by the product ABI and the authored VAR_POSITIONAL parameter to construct positional golden cases. The previous verifier stopped before native execution with "automatic bytes probes require named parameters". Empty, one-element and mixed-width nonnegative inputs now pass against the retained named product. The verification entry recorded three native calls with zero fallbacks. A fresh process reopened the persisted descriptor and replayed the golden cases before three further native calls, including 2**32. The changed-double physical element control refused verification. Existing named bytes and missing-descriptor controls passed (3 focused pytest tests).
+
+Retained DLL SHA-256 fac24ce2ef5a6677ac117de9a310dbd87a578db5da04a2d5f7f01b8f7afd6155. Golden receipt SHA-256 5c970ea38b18235dc99dab42482306ec43dbbd421f59a01f0cdb38175f509420. This receipt covers the named header in isolation. Verification of arguments arriving from the enclosing encoder remains separate.
