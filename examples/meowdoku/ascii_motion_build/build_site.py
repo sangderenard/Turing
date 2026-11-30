@@ -27,6 +27,17 @@ def reversible_profile(original):
                 bias=encode((-np.sum(centers**2,axis=1)).astype("<f8")))
 
 
+def monochrome_profile(source):
+    masks=np.frombuffer(base64.b64decode(source["atlas"]),np.uint8).reshape(-1,source["h"],source["w"])
+    encoder,projection=fit_appearance(masks)
+    centers=(masks.reshape(len(masks),-1)/255) @ glyph_quadrants(source["w"],source["h"]) @ projection
+    decoder=2*centers.T
+    encode=lambda a:base64.b64encode(a.astype("<f8").tobytes(order="C")).decode()
+    return dict(name="Monochrome",w=source["w"],h=source["h"],ramp=source["ramp"],
+                atlas=source["atlas"],encoder=encode(encoder),decoder=encode(decoder),
+                weights=encode(encoder@decoder),bias=encode(-np.sum(centers**2,axis=1)))
+
+
 def extended_profile(coarse):
     from src.rendering.ascii_diff.glyph_refiner import (
         FANOUT, extended_atlas, area_encoder, train_shortlists, fit_axes, local_weights,
@@ -114,6 +125,14 @@ if __name__ == "__main__":
         classifier = compile_kernel(w*h,count,classify=True,appearance="encoder" in profile)
         profile.update(classifierWasm=base64.b64encode(classifier.binary).decode(),
                        classifierEntry=classifier.name,classifierReserved=classifier.reserved_bytes)
+    monochrome=monochrome_profile(next(p for p in model["profiles"] if p["name"]=="Printable ASCII"))
+    monochrome["normalizedBytes"]=model["profiles"][0]["normalizedBytes"]
+    scorer=compile_kernel(monochrome["w"]*monochrome["h"],len(monochrome["ramp"]))
+    classifier=compile_kernel(monochrome["w"]*monochrome["h"],len(monochrome["ramp"]),classify=True,appearance=True)
+    monochrome.update(wasm=base64.b64encode(scorer.binary).decode(),entry=scorer.name,reserved=scorer.reserved_bytes,
+                      classifierWasm=base64.b64encode(classifier.binary).decode(),
+                      classifierEntry=classifier.name,classifierReserved=classifier.reserved_bytes)
+    model["profiles"].append(monochrome)
     model["clip"] = base64.b64encode((root/"turing-motion.mp4").read_bytes()).decode()
     model["recordings"] = []
     for manifest in sorted((root/"recordings").glob("*.json")):

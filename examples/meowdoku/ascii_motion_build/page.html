@@ -61,7 +61,7 @@ let videoFrame=0,frameCallback;
 const sharedControls=['color-mode','detail','pace','ghost','persistence','decay'];
 let waitingForMedia=false;
 function settingsLink(){
-  const params=new URLSearchParams({v:'1',source:picker.value,profile:adaptive?'adaptive':profile.name,playing:playing?'1':'0'});
+  const params=new URLSearchParams({v:'1',source:picker.value,profile:profilePicker.value==='adaptive'?'adaptive':model.profiles[Number(profilePicker.value)].name,playing:playing?'1':'0'});
   for(const id of sharedControls)params.set(id,el(id).value);
   const url=new URL(location.href);url.search='';url.hash=params.toString();return url.href;
 }
@@ -110,7 +110,9 @@ function textChannels(){
   return {columns,rows,channels};
 }
 function monochromeText(){
-  const {columns,rows,channels}=textChannels(),lines=channels.map(s=>s.split('\n'));
+  const {columns,rows,channels}=textChannels();
+  if(profile.name==='Monochrome')return channels[0];
+  const lines=channels.map(s=>s.split('\n'));
   const state=activePass.snapshot();
   return Array.from({length:rows},(_,y)=>Array.from({length:columns},(_,x)=>{
     const offset=y*columns+x,size=columns*rows;
@@ -245,6 +247,12 @@ function paintRoll(){
 }
 function classify(){
   const w=src.width,h=src.height,rgba=ctx.getImageData(0,0,w,h);
+  if(profile.name==='Monochrome'){
+    for(let i=0;i<rgba.data.length;i+=4){
+      const gray=Math.round(.2126*rgba.data[i]+.7152*rgba.data[i+1]+.0722*rgba.data[i+2]);
+      rgba.data[i]=rgba.data[i+1]=rgba.data[i+2]=gray;
+    }
+  }
   const fast=activePass.apply(rgba,fullFrame,pipeline?.fast);
   fullFrame=false;
   if(pipeline&&!pipeline.push(activePass.snapshot()))return;
@@ -386,8 +394,8 @@ async function changeSource(keepPlayback=false){
   }
 }
 function activateProfile(){
-  adaptive=profilePicker.value==='adaptive';
-  const index=adaptive?model.profiles.findIndex(p=>p.name==='Reversible ink'):Number(profilePicker.value);
+  adaptive=profilePicker.value==='adaptive'&&el('color-mode').value==='rgb';
+  const index=el('color-mode').value==='mono'?model.profiles.findIndex(p=>p.name==='Monochrome'):adaptive?model.profiles.findIndex(p=>p.name==='Reversible ink'):Number(profilePicker.value);
   profile=model.profiles[index];
   activePass=engines[index];
   el('cell').textContent=profile.w+' × '+profile.h+' px';
@@ -418,7 +426,7 @@ async function start(){
     recordings.set(id,{label,url:URL.createObjectURL(new Blob([bytes(data)],{type:mime}))});
     picker.add(new Option(label,id),picker.querySelector('[value=camera]'));
   }
-  model.profiles.forEach((p,i)=>profilePicker.add(new Option(p.name+' · '+(p.glyphCount??Array.from(p.ramp).length)+' glyphs',String(i))));
+  model.profiles.forEach((p,i)=>{if(p.name!=='Monochrome')profilePicker.add(new Option(p.name+' · '+(p.glyphCount??Array.from(p.ramp).length)+' glyphs',String(i)));});
   profilePicker.add(new Option('Adaptive · fast, refined, plastic','adaptive'));
   profilePicker.value='adaptive';
   detail.value='64';
@@ -443,6 +451,7 @@ async function start(){
   el('record-output').onclick=recordOutput;
   el('color-mode').onchange=()=>{
     if(captureRecorder?.state==='recording')captureRecorder.stop();
+    activateProfile();resize();
     el('mono-view').hidden=el('color-mode').value!=='mono';
     if(raster)displayRaster(raster);
   };
