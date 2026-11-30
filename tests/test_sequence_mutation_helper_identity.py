@@ -57,10 +57,10 @@ def test_mutation_status_retains_registered_helper_block_and_formal_inventory():
     cell = book.latest_ref(SSA_BLOCK,(helper.name,helper.name,label))
     page=book.page(SSA_BLOCK);key=(cell.row,cell.column);old=page.cells[key]
     try:
-        page.cells[key] = None
+        page._stamp(*key, None)
         assert read(helper) == ()
     finally:
-        page.cells[key] = old
+        page._stamp(*key, old)
     helper.blocks['unregistered'] = helper.blocks[label]
     try:
         assert read(helper) == ()
