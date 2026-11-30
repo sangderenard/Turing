@@ -2,7 +2,7 @@
 import pytest
 
 from src.compiler.concordance_declarations import (
-    CANONICAL_VALUE, CONTROL_BLOCK, CONTROL_SSA_CONDITIONAL, FORMAL_ACTUAL_OCCURRENCE,
+    CANONICAL_VALUE, CONTROL_BLOCK, CONTROL_SSA, CONTROL_SSA_CONDITIONAL, FORMAL_ACTUAL_OCCURRENCE,
     FRAME_BINDING, INGEST_SOURCE, SSA_BLOCK, SSA_VALUE, VALUE_TYPE_ABI,
     ControlBlockFact, ControlBlockKind, SSABlockKind, SSAValueFact, SSAValueOrigin,
     ValueTypeABIAlternative, ValueTypeABIFact,
@@ -11,9 +11,11 @@ from src.compiler.identity_concordance import Derived, Mode, Novel, begin_identi
 from src.compiler.source_evidence_resolver import PhysicalLayoutEvidence, UnresolvedSourceDemand, require_physical_layout
 
 
+# CONTROL_SSA: an unconditional append in the callee (corpus c376).
+@pytest.mark.parametrize("stage", [CONTROL_SSA_CONDITIONAL, CONTROL_SSA])
 @pytest.mark.parametrize("damage", [None, "other_control", "other_source", "unproved_parent",
-                                    "not_helper", "missing_call", "wrong_grow_actual"])
-def test_nested_sequence_helper_binds_live_call_and_exact_common_source(damage):
+                                    "not_helper", "missing_call", "wrong_grow_actual", "frame_stage"])
+def test_nested_sequence_helper_binds_live_call_and_exact_common_source(damage, stage):
     book, token = begin_identity_book()
     try:
         def post(page, row, value, parents=(), stage=FRAME_BINDING):
@@ -35,10 +37,11 @@ def test_nested_sequence_helper_binds_live_call_and_exact_common_source(damage):
                 mutation, None, (), (), (), None, ()), (owner,))
 
         trigger = control(source)
-        append = post(SSA_VALUE, ("append", 11), span, (parent, trigger), CONTROL_SSA_CONDITIONAL)
+        append = post(SSA_VALUE, ("append", 11), span, (parent, trigger), stage)
         reserve = post(SSA_VALUE, ("reserve", 11), span,
                        (other_parent if damage == "other_source" else parent,
-                        control(abi) if damage == "other_control" else trigger), CONTROL_SSA_CONDITIONAL)
+                        control(abi) if damage == "other_control" else trigger),
+                       FRAME_BINDING if damage == "frame_stage" else stage)
         def block(symbol, label, kind):
             return post(SSA_BLOCK, (symbol, symbol, label), kind, (source,))
 
