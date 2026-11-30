@@ -82,10 +82,11 @@ def sequence_child_pointer_cell(module, function_name, value_id):
         return None
     candidates = []
     for sid, descriptor in table.sequences.items():
-        pool = descriptor.child_table_pool
-        if pool is None:
-            continue
-        arenas = (*pool.column_value_ids, pool.length_value_id, pool.status_value_id)
+        arenas = tuple(
+            member for pool in descriptor.child_pools
+            for member in (*pool.column_value_ids, pool.length_value_id, pool.status_value_id,
+                           pool.shape_value_id, pool.rank_value_id) if member is not None
+        )
         if value_id in arenas:
             candidates.append((sid, arenas))
     if len(candidates) != 1:

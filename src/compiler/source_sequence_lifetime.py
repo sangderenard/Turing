@@ -74,7 +74,7 @@ def _local_birth(book, source):
         # not have this intrinsic ingestion identity.
         if tuple(role for _, role in _fact(book, operands)) == ("callee",):
             return (origin, operands)
-    if _ast_kind(book, source) == 'value:List':
+    if _ast_kind(book, source) in {'value:List', 'value:ListComp'}:
         return (source,)
     for row in book.page(SOURCE_SEQUENCE_CONSTRUCTOR_SNAPSHOT).rows():
         cell = book.latest_ref(SOURCE_SEQUENCE_CONSTRUCTOR_SNAPSHOT, row)

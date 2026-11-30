@@ -64489,6 +64489,16 @@ def _class_surface_ssa_program(
     # first; the owner decision is made once, on the settled edge.
     from .ssa_heap_allocation import project_native_heap_call_contexts
     compile_substage("project native heap call contexts")
+    for function in all_functions.values():
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                pending_row = instruction.attributes.get("ssa_deferred_positional_span_row")
+                if pending_row is not None:
+                    _control, members = pending_row
+                    raise ValueError(
+                        "positional span append has no bound fresh owned extents "
+                        f"for source ordinals {tuple(member.row[1:] for member in members)}"
+                    )
     project_native_heap_call_contexts(all_functions)
     if tensor_ssa_reference is not None:
         # The frame binder forwards the storage identity, and this incumbent
