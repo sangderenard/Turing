@@ -3,11 +3,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import c_backend_repository_ssa_reference
-from src.compiler.concordance_declarations import RESULT_STORAGE_BINDING, SOURCE_OWNED_SEQUENCE_RETURN
+from src.compiler.concordance_declarations import ARGUMENT_BINDING, SOURCE_OWNED_SEQUENCE_RETURN
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import CorrelationTable
-from src.compiler.ssa_record_return_state import ssa_value_identity_cell
 from src.compiler.ssa_storage_requirements import public_owned_sequence_returns
 from src.compiler.work_contract import active_contract, scoped_work_contract, with_expansion_policy
 from src.transmogrifier.ssa import SSASequenceCapacityPolicy
@@ -41,7 +40,7 @@ def root(data: bytes, dictionary: bytes) -> bytes:
     return module, root
 
 
-def test_linked_owned_concat_binds_the_entire_dynamic_arena(monkeypatch):
+def test_linked_owned_concat_binds_the_entire_dynamic_arena():
     module, root = lower_wrapper("dictionary + data")
     caller = module.functions[root]
     record, = (record for record in module.call_table[root] if record.resolution == "native_call")
@@ -68,20 +67,19 @@ def test_linked_owned_concat_binds_the_entire_dynamic_arena(monkeypatch):
     ):
         assert (formal, "caller_storage", actual) in record.frame_bindings
         assert actuals[formal] == actual
-        row = (root, record.callsite_id, formal, 0)
-        bound = book.page(RESULT_STORAGE_BINDING).latest(row)
-        value = ssa_value_identity_cell(caller, actual, book=book)
-        assert (bound.page, bound.row) == (value.page, value.row)
+        row = (child, root, formal, record.callsite_id)
+        assert book.page(ARGUMENT_BINDING).latest(row) == ("caller_storage", actual)
 
     # Dropping an operand's class evidence invalidates the bytes ownership claim.
     page = book.page(SOURCE_OWNED_SEQUENCE_RETURN)
     cell, = (book.latest_ref(SOURCE_OWNED_SEQUENCE_RETURN, row) for row in page.rows())
-    key = (cell.row, cell.column)
-    proof = page.cells[key]
+    proof = page.cell(cell.row, cell.column)
     assert not CorrelationTable._source_owned_sequence_return_findings(module)
-    with monkeypatch.context() as damaged:
-        damaged.setitem(page.cells, key, replace(proof, class_cells=proof.class_cells[:-1]))
+    try:
+        page._stamp(cell.row, cell.column, replace(proof, class_cells=proof.class_cells[:-1]))
         assert CorrelationTable._source_owned_sequence_return_findings(module)
+    finally:
+        page._stamp(cell.row, cell.column, proof)
 
 
 def test_forwarded_borrowed_bytes_keep_their_fixed_storage():
