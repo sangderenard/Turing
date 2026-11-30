@@ -11,6 +11,11 @@ from .source_sequence_selection import sequence_selection
 
 
 def _current_source(module, name, sid, *, call_authority=None):
+    """Return local producer evidence under a public entry or its checked caller record."""
+    if call_authority is not None:
+        from .concordance_declarations import CALL_RECORD
+        if call_authority.page != CALL_RECORD:
+            return None
     function = module.functions.get(name)
     table = module.sequence_tables.get(name)
     if function is None or table is None:

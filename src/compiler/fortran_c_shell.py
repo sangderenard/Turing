@@ -126,6 +126,7 @@ from .authored_parameter_abi import (
     _authored_tensor_parameter_value_abi as _authored_tensor_parameter_value_abi,
     _authored_text_parameter_transforms as _authored_text_parameter_transforms,
     _current_authored_parameter_annotations as _current_authored_parameter_annotations,
+    _authored_parameter_value_annotations as _authored_parameter_value_annotations,
 )
 from .frame_identity_book import (
     _RecordAbiMinter as _RecordAbiMinter,
@@ -8817,13 +8818,32 @@ def _graph_receiver_formal(graph: Any) -> str | None:
     return str(positional[0]) if positional else None
 
 
+def _homogeneous_aggregate_layout(book, attrs, scope):
+    """Return the physical scalar width and its ordered source evidence."""
+    from .concordance_declarations import SOURCE_AGGREGATE_LAYOUT, SOURCE_VALUE_CLASS, SourceAggregateLayout
+    row = attrs.get("source_aggregate_layout_row")
+    cell = None if row is None else book.latest_ref(SOURCE_AGGREGATE_LAYOUT, tuple(row))
+    if cell is None:
+        return None
+    layout = book.page(SOURCE_AGGREGATE_LAYOUT).cell(cell.row, cell.column)
+    if not isinstance(layout, SourceAggregateLayout) or not layout.members:
+        return None
+    member_cells = tuple(book.latest_ref(SOURCE_VALUE_CLASS, (scope, int(member.value_id)))
+                         for member in layout.members)
+    if None in member_cells:
+        return None
+    facts = tuple(book.page(SOURCE_VALUE_CLASS).cell(member.row, member.column) for member in member_cells)
+    scalars = {"builtins.int": "int64", "builtins.float": "float64", "builtins.bool": "bool"}
+    dtypes = {scalars.get(str(fact[0])) if int(fact[1]) == 1 else None for fact in facts}
+    if len(dtypes) != 1 or None in dtypes:
+        return None
+    return dtypes.pop(), layout, (cell, *member_cells)
+
+
 def _reduced_initializer_list_fields(graph: Any) -> dict:
     """Read list/primitive-handle fields from the reducer's exact identities."""
 
     from ..common.tensors.topological_reducer import _source_numeric_scope
-    from .concordance_declarations import (
-        SOURCE_AGGREGATE_LAYOUT, SOURCE_VALUE_CLASS, SourceAggregateLayout,
-    )
     from .identity_concordance import current_identity_book
     from .thread_operations import PROCESS_OPERATORS, PROCESS_RESULT_DTYPES
     from ..common.tensors.topological_reducer import node_identity_cell
@@ -8871,38 +8891,19 @@ def _reduced_initializer_list_fields(graph: Any) -> dict:
                 continue
             if attrs.get("aggregate_kind") != "list":
                 continue
-            row = attrs.get("source_aggregate_layout_row")
-            layout_cell = (None if row is None else
-                           book.latest_ref(SOURCE_AGGREGATE_LAYOUT, tuple(row)))
-            layout = (None if layout_cell is None else
-                      book.page(SOURCE_AGGREGATE_LAYOUT).cell(layout_cell.row, layout_cell.column))
-            if not isinstance(layout, SourceAggregateLayout) or not layout.members:
+            homogeneous = _homogeneous_aggregate_layout(book, attrs, scope)
+            if homogeneous is None:
                 unproved.add(field_cell)
                 continue
-            member_cells = tuple(book.latest_ref(
-                SOURCE_VALUE_CLASS, (scope, int(member.value_id)),
-            ) for member in layout.members)
-            facts = tuple(None if cell is None else book.page(SOURCE_VALUE_CLASS).cell(
-                cell.row, cell.column,
-            ) for cell in member_cells)
-            # These are the source scalar contracts already used by linked
-            # ABI settlement; Python bool must remain distinct from int.
-            dtypes = tuple({
-                "builtins.int": "int64", "builtins.float": "float64",
-                "builtins.bool": "bool",
-            }.get(str(fact[0])) if fact is not None and int(fact[1]) == 1 else None
-                for fact in facts)
-            if not dtypes or None in dtypes or len(set(dtypes)) != 1:
-                unproved.add(field_cell)
-                continue
-            receipt = {"storage": "span", "dtype": dtypes[0], "rank": 1,
+            dtype, _, proof = homogeneous
+            receipt = {"storage": "span", "dtype": dtype, "rank": 1,
                        "mutable": True, "aggregate_kind": "list"}
             previous = proven.get(field_cell)
             if previous is not None and previous[0] != receipt:
                 unproved.add(field_cell)
                 continue
             cells = tuple(dict.fromkeys((
-                *((previous[1]) if previous else ()), layout_cell, *member_cells,
+                *((previous[1]) if previous else ()), *proof,
             )))
             proven[field_cell] = receipt, cells
     return {cell: fact for cell, fact in proven.items() if cell not in unproved}
@@ -25455,6 +25456,27 @@ def _class_surface_ssa_program(
                     str(contract.get("storage") or ""),
                 ))
 
+        from ..common.tensors.topological_reducer import _source_numeric_scope
+        # A collected positional tuple crosses the call with one immutable
+        # row per proved member. Its generic Python tuple reference alone has
+        # no native data pointer or ordered element width.
+        for pack_node, pack_data in planned_graph.nodes(data=True):
+            pack_attrs = pack_data.get("attributes") or {}
+            if not pack_attrs.get("variadic_positional_parameter"):
+                continue
+            homogeneous = _homogeneous_aggregate_layout(shape_identity_book, pack_attrs, _source_numeric_scope(planned_graph))
+            if homogeneous is None:
+                raise ValueError("variadic positional tuple lacks a homogeneous native source layout")
+            dtype, layout, proof = homogeneous
+            if layout.aggregate_kind != "tuple":
+                raise ValueError("variadic positional binding must carry an immutable tuple")
+            value_id = int(pack_data.get("value_id", pack_node))
+            shape = (len(layout.members),)
+            value_contracts[value_id] = {"storage": "span", "dtype": dtype, "rank": 1, "shape": shape,
+                                         "mutable": False, "aggregate_kind": "tuple", "python_type": "builtins.tuple"}
+            linked_value_type_source_cells_by_graph.setdefault(id(planned_graph), {})[value_id] = proof
+            note_shape(planned_graph, value_id, ("collected positional tuple", shape, dtype, "span"), also=proof)
+
         # Program: ``v.batch(n, [97, 98, 2], [0, 2, 3])`` beside
         # ``self.batch(d, atoms, [0, len(atoms)])`` (b27).  Wrong record:
         # the copy whose ``offsets`` formal folded to the literal
@@ -25514,7 +25536,7 @@ def _class_surface_ssa_program(
         # a later heterogeneous container or ``isinstance`` boundary needs.
         # Abstract annotations deliberately add no runtime-class claim.
         for parameter_name, spelling in (
-            _current_authored_parameter_annotations(planned_graph).items()
+            _authored_parameter_value_annotations(planned_graph).items()
         ):
             try:
                 annotation = ast.parse(str(spelling), mode="eval").body

@@ -10295,7 +10295,13 @@ def _normalize_lexical_values(
                 annotation_cell.row, annotation_cell.column,
             )
         )
-        if numeric_descriptor is None and annotation_fact is not None:
+        is_positional_tail = statement.args.vararg is not None and statement.args.vararg.arg == name
+        if is_positional_tail:
+            # The arg annotation is the element's class; the formal is the
+            # collected tuple even when called with just one integer.
+            class_identity = "builtins.tuple"
+            numeric_descriptor = None
+        elif numeric_descriptor is None and annotation_fact is not None:
             numeric_descriptor = numeric_feature_descriptor(annotation_fact)
         if class_identity is None and numeric_descriptor is not None:
             class_identity = str(numeric_descriptor.type_name)

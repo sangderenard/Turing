@@ -68,6 +68,20 @@ def test_leaked_scalar_tail_can_never_become_an_empty_specialization():
         require_collected_variadic_formal(source, (), ((81, "variadic:rest"), (73, "variadic:rest")))
 
 
+def test_variadic_physical_value_is_an_immutable_span_of_its_annotated_elements():
+    from src.compiler.authored_parameter_abi import (
+        _authored_parameter_value_annotations, _current_authored_parameter_annotations,
+    )
+    from src.compiler.fortran_c_shell import _authored_annotation_field_receipt
+    graph = SimpleNamespace(graph={"function_parameter_annotations": {"count": "int", "values": "int"},
+                                   "variadic_positional_parameter": "values"})
+    values = _authored_parameter_value_annotations(graph)
+    assert values == {"count": "int", "values": "tuple[int, ...]"}
+    receipt = _authored_annotation_field_receipt(ast.parse(values["values"], mode="eval").body)
+    assert (receipt["storage"], receipt["dtype"], receipt["rank"], receipt["mutable"]) == ("span", "int64", 1, False)
+    assert _current_authored_parameter_annotations(graph)["values"] == "int"
+
+
 def test_retained_signature_with_only_variadic_name_is_not_fixed_positional():
     graph = SimpleNamespace(graph={"function_parameters": ("values",),
                                    "variadic_positional_parameter": "values"})
