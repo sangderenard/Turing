@@ -709,7 +709,10 @@ export class ComputeRuntime {
     }
     if (spec.epoch !== this.epoch) {
       // Validate a new seed before replacing any of the previous run's state.
-      const start = spec.start ? decodeStart(spec.start, this.rec.pad, this.manifest.law.state) : null;
+      const start = spec.start ? decodeStart(spec.start, this.rec.pad, this.manifest.law.state)
+        : this.manifest.initial_state_f32 && Object.keys(this.manifest.initial_state_f32).length
+          ? decodeStateStart({state_f32:this.manifest.initial_state_f32},this.rec.pad,this.manifest.law.state)
+          : null;
       const staticFeeds = this.manifest.law.static_feeds || [];
       if (staticFeeds.length) {
         if (staticFeeds.some(name => this.rec.wgsl_abi.feed_slots[name] === undefined))

@@ -108,17 +108,24 @@ def test_native_product_carries_exact_surface_spring_feeds(tmp_path):
     faces=[[*[vertices[i] for i in tri],0] for tri in triangles]
     mesh=StudioMeshBake.from_faces(faces,source_ids=[f"die:{i}" for i in range(4)],frame_id="test-die")
     surface=mesh.indexed_surface(identity_scale=.01)
+    state={name:np.zeros(4,dtype=np.float32) for name in F.STATE}
+    for i,p in enumerate(surface.vertices):
+        state['x'][i]=p[0];state['y'][i]=p[1]+.5;state['z'][i]=p[2]
+    state['age'][:]=1;state['rs'][:]=.001
     source={"schema":SCHEMA,"room":{"low":[-.5,.001,-.5],"high":[.5,1,.5]},"parts":[]}
     manifest=B.build(source,tmp_path,radius=.001,pad=4,active=4,wasm=False,
-                     spring_surface=surface,spring_stiffness=1e-5,spring_damping=0)
+                     spring_surface=surface,spring_stiffness=1e-5,spring_damping=0,
+                     spring_density=1,initial_state=state)
     rec=manifest["sizes"]["studio"]
     assert manifest["law"]["pair_contacts"] is False
     assert manifest["law"]["spring_slots"]==3
     assert manifest["spring_graph"]["nodes"]==4
     assert manifest["spring_graph"]["sourceTriangleIds"]==[f"die:{i}" for i in range(4)]
     assert set(manifest["law"]["static_feeds"])==set(manifest["initial_named_f32"])
+    assert set(manifest["initial_state_f32"])==set(F.STATE)
     assert set(manifest["law"]["static_feeds"])<=set(rec["wgsl_abi"]["feed_slots"])
     assert rec["uniforms"]["spring_intergrain"]==0
+    assert all(rec["uniforms"][f"rho{i}"]==1 for i in range(4))
     assert rec["wgsl_abi"]["dispatches"]<8
     resolution=manifest["contact_resolution"]
     assert resolution["spring_omega"]*resolution["dt"]<=F.OMEGA_MAX*F.DT

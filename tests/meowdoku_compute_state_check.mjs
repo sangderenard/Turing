@@ -131,8 +131,9 @@ try {
     const packed=btoa(String.fromCharCode(...new Uint8Array(graph.buffer)));
     runtime.manifest.law.static_feeds=["spring_j0"];
     runtime.manifest.initial_named_f32={spring_j0:packed};
+    runtime.manifest.initial_state_f32=encoded.state_f32;
     runtime.manifest.sizes.small.wgsl_abi={feed_slots:{spring_j0:1}};
-    runtime.sync({...runtime.spec,epoch:2,start:encoded});
+    runtime.sync({...runtime.spec,epoch:2});
     await runtime.queue;
     assert.equal(runtime.error,null);
     assert.deepEqual(Array.from(runtime.product.named.spring_j0),Array.from(graph));

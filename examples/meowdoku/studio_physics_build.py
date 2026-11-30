@@ -100,9 +100,12 @@ def physical_step(radius, gravity=9.81, rest_overlap_fraction=.01):
             "gravity": gravity, "rest_overlap_fraction": gravity / (omega * omega * radius)}
 
 
-def spring_step(resolution, radius, stiffness, damping, max_degree):
+def spring_step(resolution, radius, stiffness, damping, max_degree, density=None):
     """Keep the incumbent symplectic step inside the graph's spring/dashpot bound."""
-    mass=(4.0/3.0)*math.pi*radius**3*min(row[2] for row in F.SPECIES)
+    density=min(row[2] for row in F.SPECIES) if density is None else density
+    if not math.isfinite(density) or density<=0:
+        raise ValueError("spring node density must be finite and positive")
+    mass=(4.0/3.0)*math.pi*radius**3*density
     spring_omega=math.sqrt(2.0*max_degree*stiffness/mass)
     damping_rate=max_degree*damping/mass
     ratio=max(1.0,spring_omega/F.OMEGA_MAX,damping_rate*F.DT)
@@ -117,7 +120,8 @@ def spring_step(resolution, radius, stiffness, damping, max_degree):
 
 
 def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
-          spring_surface=None, spring_stiffness=None, spring_damping=None):
+          spring_surface=None, spring_stiffness=None, spring_damping=None,
+          spring_density=None, initial_state=None):
     """Write a genuine ComputeRuntime-compatible product for a validated scene.
 
     This is an explicit potentially expensive build, never a request-time
@@ -130,13 +134,25 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     resolution = physical_step(radius)
     spring_slots=0
     initial_named_f32={}
+    initial_state_f32={}
+    if initial_state is not None:
+        if set(initial_state)!=set(F.STATE):
+            raise ValueError("initial native state must contain every fountain state column")
+        for name in F.STATE:
+            values=np.asarray(initial_state[name],dtype=np.float32)
+            if values.shape!=(pad,) or not np.all(np.isfinite(values)):
+                raise ValueError("initial native state is not a finite full-length column")
+            initial_state_f32[name]=base64.b64encode(values.astype('<f4',copy=False).tobytes()).decode('ascii')
     if spring_surface is not None:
         from meowdoku.studio_mesh_bake import IndexedMeshSurface
         if not isinstance(spring_surface,IndexedMeshSurface) or len(spring_surface.vertices)!=active or pad!=active:
             raise ValueError("the native spring graph must cover every compiled subject node exactly")
         spring_slots,columns=spring_surface.fountain_spring_columns(
             stiffness=spring_stiffness,damping=spring_damping)
-        resolution=spring_step(resolution,radius,float(spring_stiffness),float(spring_damping),spring_slots)
+        if type(spring_density) not in (int,float):
+            raise ValueError("a spring graph requires authored node density")
+        resolution=spring_step(resolution,radius,float(spring_stiffness),float(spring_damping),
+                               spring_slots,float(spring_density))
         for name in F.spring_graph_arguments(spring_slots):
             if name=="spring_intergrain":continue
             values=np.asarray(columns[name],dtype=np.float32)
@@ -144,12 +160,16 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
                 raise ValueError("spring graph feed is not a finite native column")
             initial_named_f32[name]=base64.b64encode(values.astype('<f4',copy=False).tobytes()).decode('ascii')
     pair_contacts=spring_surface is None
+    if spring_surface is not None and not initial_state_f32:
+        raise ValueError("a spring graph product needs every displayed initial state column")
     if pair_contacts and active > F.K_RUN_MAX:
         raise ValueError("Studio active count exceeds the exact native neighbor-walk bound")
     uniforms = F.uniforms(n=active, gravity=(0, -9.81, 0))
     uniforms.update(environment.grid_uniforms(radius, active))
     uniforms.update(environment.uniforms())
     if spring_surface is not None:uniforms["spring_intergrain"]=F._f32(0)
+    if spring_surface is not None:
+        for i in range(len(F.SPECIES)):uniforms[f"rho{i}"]=F._f32(spring_density)
     # The single physical radius must reach the species, emitter and swelling
     # paths as well as rs. Never pass it through the toy slider's 5..20mm clamp.
     for i in range(len(F.SPECIES)):
@@ -165,7 +185,7 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     names = environment.arguments_with_springs(spring_slots)
     uniform_names = F.UNIFORMS + (("spring_intergrain",) if spring_slots else ()) + environment.input_names
     output_ids = [int(v.id) for v in outputs]
-    graph_digest=hashlib.sha256(json.dumps(initial_named_f32,sort_keys=True).encode()).hexdigest() if spring_slots else ""
+    graph_digest=hashlib.sha256(json.dumps((initial_named_f32,initial_state_f32),sort_keys=True).encode()).hexdigest() if spring_slots else ""
     fingerprint = digest(environment, pad, active, resolution["dt"],spring_slots,pair_contacts,graph_digest)
     prefix = f"studio_physics_{fingerprint}"
     record = {
@@ -206,6 +226,7 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     manifest = {
         "schema": B.SCHEMA, "sizes": {"studio": record}, "initial": {}, "emit_span": 0,
         "cost_model": model.__dict__, "initial_named_f32": initial_named_f32,
+        "initial_state_f32":initial_state_f32,
         "law": {"arguments": list(names), "state": list(F.STATE), "constants": list(F.CONSTANTS),
                 "uniforms": list(uniform_names), "outputs": list(F.OUTPUTS), "diagnostics": list(F.DIAGNOSTICS),
                 "dt": resolution["dt"], "runtime_inputs": list(F.RUNTIME_INPUTS + environment.input_names),
@@ -225,7 +246,8 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
         manifest["spring_graph"]={"digest":graph_digest,"nodes":active,"edges":len(spring_surface.edges),
             "sourceTriangleIds":list(spring_surface.source_ids),
             "maxIdentificationOffset":spring_surface.max_identification_offset,
-            "intergrain":False}
+            "intergrain":False,"material":{"nodeRadiusM":radius,"density":float(spring_density),
+                                           "stiffness":float(spring_stiffness),"damping":float(spring_damping)}}
     if hasattr(environment, "geometry_contract"):
         manifest["geometry_contract"] = environment.geometry_contract
     if "sourceCaptureDigest" in packet:

@@ -162,6 +162,47 @@ class StudioVisibleBake:
         return cls(revision,raw,hashlib.sha256(raw).hexdigest(),unit,origin,ray_origin,
                    (native(low),native(high)),radius*unit,center,subject_kind,subject_mesh,tuple(parts),mesh)
 
+    def spring_graph_state(self, contact_radius_m):
+        """Seed every exact exterior graph node from the displayed rigid pose.
+
+        Contact radius is supplied by the authored material contract. The
+        source faces and their graph indices remain separate and unchanged.
+        """
+        import numpy as np
+        from meowdoku import fountain3d as F
+
+        if not math.isfinite(contact_radius_m) or not 0 < contact_radius_m <= self.radius_m:
+            raise ValueError("an authored positive exterior-node contact radius is required")
+        subject=json.loads(self.capture_json)["state"]["subject"]
+        model=subject["model"]
+        radius=subject["radius"]
+        motion=subject.get("motion")
+        if not isinstance(motion,dict) or motion.get("mode")!="off":
+            raise ValueError("the spring graph requires the displayed motion-off seed")
+        velocity=_vector(motion.get("velocityM"),3,"displayed velocity")
+        angular=_vector(motion.get("angularVelocity"),3,"displayed angular velocity")
+        age=motion.get("age")
+        if type(age) not in (int,float) or not math.isfinite(age) or age<0:
+            raise ValueError("displayed graph age is missing")
+        graph=self.subject_mesh.indexed_surface(identity_scale=self.radius_m)
+        count=len(graph.vertices)
+        columns={name:np.zeros(count,dtype=np.float32) for name in F.STATE}
+        for i,local in enumerate(graph.vertices):
+            offset=tuple(sum(model[4*j+k]/radius*local[j] for j in range(3)) for k in range(3))
+            position=tuple(self.subject_center_m[k]+offset[k] for k in range(3))
+            spin=(angular[1]*offset[2]-angular[2]*offset[1],
+                  angular[2]*offset[0]-angular[0]*offset[2],
+                  angular[0]*offset[1]-angular[1]*offset[0])
+            for k,name in enumerate("xyz"):
+                columns[name][i]=position[k]
+                columns["v"+name][i]=velocity[k]+spin[k]
+                columns["w"+name][i]=angular[k]
+            columns["age"][i]=age
+            columns["rs"][i]=contact_radius_m
+        if any(not np.all(np.isfinite(values)) for values in columns.values()):
+            raise ValueError("displayed spring state exceeds finite native float32")
+        return graph,columns
+
     def convex_packet(self):
         """Real existing native product input; refuses any omitted component.
 
@@ -315,7 +356,7 @@ class StudioVisibleBake:
                 raise ValueError("the rendered room does not cover every declared wall exactly once")
 
 
-def build_visible_scene(capture,root,*,wasm=False):
+def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
     """Explicit isolated capture -> whole bake -> admitted native product.
 
     This does not execute physics, install renderers, publish files, or report
@@ -327,17 +368,35 @@ def build_visible_scene(capture,root,*,wasm=False):
     """
     from meowdoku.studio_physics_build import build
     snapshot=StudioVisibleBake.from_capture(capture)
-    packet=snapshot.feature_packet()  # complete admission before compilation
-    directory=Path(root)/snapshot.capture_digest
+    if snapshot.subject_kind=="marble":
+        packet=snapshot.feature_packet()
+        radius,pad,active=snapshot.radius_m,2,1
+        spring_args={}
+    else:
+        if not isinstance(spring_material,dict) or set(spring_material)!={"node_radius_m","density","stiffness","damping"}:
+            raise ValueError("non-spherical Studio motion requires an explicit spring material contract")
+        radius=spring_material["node_radius_m"]
+        graph,state=snapshot.spring_graph_state(radius)
+        packet=snapshot.scene_feature_packet()
+        pad=active=len(graph.vertices)
+        spring_args={"spring_surface":graph,"initial_state":state,
+                     "spring_stiffness":spring_material["stiffness"],
+                     "spring_damping":spring_material["damping"],
+                     "spring_density":spring_material["density"]}
+    # Complete scene admission precedes the expensive compiler and any output.
+    material_digest=("-"+hashlib.sha256(json.dumps(spring_material,sort_keys=True,allow_nan=False).encode()).hexdigest()[:20]
+                     if spring_args else "")
+    directory=Path(root)/(snapshot.capture_digest+material_digest)
     directory.mkdir(parents=True,exist_ok=False)
     try:
-        manifest=build(packet,directory,radius=snapshot.radius_m,pad=2,active=1,wasm=wasm)
+        manifest=build(packet,directory,radius=radius,pad=pad,active=active,wasm=wasm,**spring_args)
         (directory/"scene.capture.json").write_bytes(snapshot.capture_json)
         (directory/"scene.mesh.json").write_text(json.dumps(snapshot.mesh.to_data(),allow_nan=False),encoding="utf-8")
         (directory/"scene.rigid.json").write_text(json.dumps(packet,allow_nan=False),encoding="utf-8")
         record=manifest["sizes"]["studio"]
         receipt={"schema":"turing.studio-compiled-candidate.v1","stage":"compiled-not-executed",
             "sourceRevision":snapshot.revision,"captureDigest":snapshot.capture_digest,"meshDigest":snapshot.mesh.digest,
+            "subjectMotionModel":"spring-graph-v1" if spring_args else "single-marble-v1",
             "manifest":f"studio_physics_{record['source_digest']}.manifest.json",
             "rigidScene":"scene.rigid.json","capture":"scene.capture.json","wholeMesh":"scene.mesh.json",
             "nativeStepRequired":True,"rendererStagingRequired":True,"revisionCheckRequired":True}

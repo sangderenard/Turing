@@ -6,11 +6,13 @@ import shutil
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/"examples")]
 from meowdoku.studio_scene_prepare import StudioVisibleBake,StudioSceneAdmissionError
+from meowdoku import fountain3d as F
 
 
 @pytest.fixture(scope="module")
@@ -80,6 +82,20 @@ def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
     assert bake.subject_mesh.triangles[0][0]==tuple(v*bake.radius_m for v in source[0])
     assert bake.subject_mesh.material_ids[0]==source[3]
     graph=bake.subject_mesh.indexed_surface(identity_scale=bake.radius_m)
+    seeded,state=bake.spring_graph_state(min(.001,bake.radius_m/4))
+    assert seeded==graph
+    model=die['state']['subject']['model'];local=graph.vertices[0]
+    expected=[bake.subject_center_m[k]+sum(model[4*j+k]/die['state']['subject']['radius']*local[j]
+                                           for j in range(3)) for k in range(3)]
+    np.testing.assert_allclose([state[k][0] for k in 'xyz'],expected,rtol=0,atol=2e-7)
+    assert all(len(state[name])==len(graph.vertices) for name in F.STATE)
+    spinning=copy.deepcopy(die)
+    spinning['state']['subject']['motion'].update(velocityM=[.1,.2,.3],angularVelocity=[0,0,2])
+    rotated=StudioVisibleBake.from_capture(spinning)
+    _,moving=rotated.spring_graph_state(min(.001,bake.radius_m/4))
+    offset=np.asarray(expected)-np.asarray(bake.subject_center_m)
+    np.testing.assert_allclose([moving[k][0] for k in ('vx','vy','vz')],
+                               [.1-2*offset[1],.2+2*offset[0],.3],rtol=0,atol=2e-7)
     assert len(graph.triangles)==len(bake.subject_mesh.triangles)
     assert len(graph.edges)>len(graph.vertices)
     assert max(map(len,graph.neighbors))<=10
