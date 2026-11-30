@@ -24680,6 +24680,7 @@ def _publish_linked_field_physical_rows(module_ir, lowered_control, graph_obj, l
         LINKED_VALUE_ABI_SETTLEMENT, SSA_VALUE, SSAValueFact,
     )
     from .frame_identity_book import _frame_owner_book
+    from .ssa_record_return_state import _NATIVE_SCALAR_FIELD_DTYPES
 
     contract_scope = _frame_book_scope(lowered_control)
     for function in module_ir.functions.values():
@@ -24711,6 +24712,24 @@ def _publish_linked_field_physical_rows(module_ir, lowered_control, graph_obj, l
                 "storage": str(contract["storage"]),
                 "rank": int(contract["rank"]),
             }
+            # Program: ``class S`` whose ``__init__`` sets ``self.check = 0``
+            # and whose method ``use`` stores ``self.check = (...) % P`` and
+            # then returns ``self.check`` (issue 6116ccdf, corpus c795).
+            # Wrong record: the reload after the store got storage/rank from
+            # this field contract but no physical dtype, and the C reader
+            # refused it (missing_physical_dtype).  Rule: as for the record
+            # slot (normalize_declared_scalar_record_shapes), a scalar field
+            # contract's declared fixed-width native dtype is the physical
+            # ABI evidence; it fills an ABSENT physical dtype only.  Python
+            # spellings and structural labels never fill it.
+            declared_dtype = str(contract.get("dtype") or "")
+            if (
+                physical["storage"] == "scalar"
+                and physical["rank"] == 0
+                and fact.physical_dtype is None
+                and declared_dtype in _NATIVE_SCALAR_FIELD_DTYPES
+            ):
+                physical["physical_dtype"] = declared_dtype
             _revise_ssa_value(
                 function, int(value_id), dtype=fact.dtype, shape=fact.shape,
                 stage=LINKED_VALUE_ABI_SETTLEMENT,
