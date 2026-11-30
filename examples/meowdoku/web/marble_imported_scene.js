@@ -31,6 +31,7 @@ export function importedSceneFaces(asset,{width,supportY,materialBase}){
     const normal=cross.map(x=>x/length);
     faces.push([a,b,c,materialBase+materials[i],[normal,normal,normal]]);
   }
-  return {faces,rows:pbr.length/16,pbr,scale,bounds:{width,height:(maxY-minY)*scale,
-    depth:(maxZ-minZ)*scale}};
+  const height=(maxY-minY)*scale,depth=(maxZ-minZ)*scale;
+  return {faces,rows:pbr.length/16,pbr,scale,bounds:{width,height,depth},
+    frame:{center:[0,supportY+height/2,0],radius:Math.hypot(width,height,depth)/2}};
 }
