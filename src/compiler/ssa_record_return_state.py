@@ -542,6 +542,39 @@ def return_site_cells(metadata):
     return found
 
 
+def live_return_slot_values(graph):
+    """Resident operands of live return slots in this exact graph copy."""
+    from .concordance_declarations import CANONICAL_VALUE, READ_SCOPE_FORK, RETURN_SITE_SLOT
+    from .identity_concordance import Ref, current_identity_book
+
+    metadata = graph.G.graph
+    scope = metadata.get("lexical_read_scope")
+    if scope is None:
+        return
+    book = current_identity_book()
+    page = book.page(RETURN_SITE_SLOT)
+    sites = return_site_cells(metadata)
+    for span, slots in (metadata.get("return_slot_values") or {}).items():
+        site = sites.get(span)
+        if site is None:
+            continue
+        for position, value in enumerate(slots):
+            if value is None or value not in graph.G:
+                continue
+            source = page.latest((scope, site, position))
+            if not isinstance(source, Ref) or source.page != CANONICAL_VALUE:
+                continue
+            # A copy-on-read slot can still name its parent's canonical
+            # value. Only this operand's actual fork lineage can prove it.
+            cell = book.latest_ref(CANONICAL_VALUE, (scope, int(value)))
+            while cell is not None and cell != source:
+                parents = tuple(parent for parent, stage in book.edges_into(cell)
+                                if parent.page == CANONICAL_VALUE and stage == READ_SCOPE_FORK)
+                cell = parents[0] if len(parents) == 1 else None
+            if cell == source:
+                yield int(value)
+
+
 def return_site_cell_for(graph, expression):
     """The return-site cell of the return whose returned expression is
     ``expression`` in ``graph`` (a ProcessGraph or its networkx graph)."""

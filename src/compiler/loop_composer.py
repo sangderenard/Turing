@@ -2999,6 +2999,11 @@ def evaporate_unrolled_loops(
             for root in graph.roots
             if int(root) in graph.G
         }
+        # The final result is a graph root. An earlier return such as
+        # "if n == 0: return header(0)" is consumed by its live return
+        # slot, even when no graph edge leads from it to the final result.
+        from .ssa_record_return_state import live_return_slot_values
+        live.update(live_return_slot_values(graph))
         # These activations are semantically live through the exact call
         # binding, even when their return value is unused.  They are not
         # function result roots and must not be recast as such merely to

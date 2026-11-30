@@ -149,6 +149,63 @@ def test_loop_composer_unrolls_small_static_range():
     assert plan.loop.body_nodes
 
 
+@pytest.mark.parametrize("damage", [None, "missing", "sibling", "unreachable"])
+def test_unrolling_retains_an_early_return_call_and_its_operand(damage):
+    from src.compiler.concordance_declarations import CANONICAL_VALUE, RETURN_SITE_SLOT, RETURN_SITE_UNREACHABLE
+    from src.compiler.identity_concordance import Unresolved, current_identity_book
+    from src.compiler.process_graph_fusion import extract_clean_process_subgraph
+    from src.compiler.ssa_record_return_state import return_site_cells
+
+    graph = _function_graph(
+        "def header(x):\n"
+        "    return x + 1\n"
+        "def kernel(n):\n"
+        "    if n == 0:\n"
+        "        return header(0)\n"
+        "    result = n\n"
+        "    for index in range(2):\n"
+        "        result = result + index\n"
+        "    return result\n",
+        "kernel",
+    )
+    original = graph
+    graph = extract_clean_process_subgraph(original, original.G)
+    call, = (
+        node for node, data in graph.G.nodes(data=True)
+        if isinstance(expr := data.get("expr_obj"), ast.Call)
+        and ast.unparse(expr.func) == "header"
+    )
+    assert call not in graph.roots
+    slots = graph.G.graph["return_slot_values"]
+    site, = (site for site, values in slots.items() if tuple(values) == (call,))
+    if damage:
+        # Preserve the numeric projection as a worker would. It cannot
+        # establish liveness if this exact copy's evidence is damaged.
+        graph.G.graph["return_slot_values"] = dict(slots)
+        book = current_identity_book()
+        scope = graph.G.graph["lexical_read_scope"]
+        row = (scope, return_site_cells(graph.G.graph)[site], 0)
+        slot = book.latest_ref(RETURN_SITE_SLOT, row)
+        broken = None
+        if damage == "sibling":
+            sibling = extract_clean_process_subgraph(original, original.G)
+            broken = book.latest_ref(CANONICAL_VALUE, (sibling.G.graph["lexical_read_scope"], call))
+        elif damage == "unreachable":
+            broken = Unresolved(RETURN_SITE_UNREACHABLE, (slot,))
+        book.page(RETURN_SITE_SLOT)._stamp(row, slot.column, broken)
+    operands = tuple(graph.G.nodes[call]["parents"])
+    callee = graph.G.nodes[call]["attributes"]["callee_ref"]
+    plans = _glsl_composer().discover(graph)
+    assert plans and evaporate_unrolled_loops(graph, plans) == plans
+    if damage:
+        assert call not in graph.G
+        return
+    assert tuple(graph.G.graph["return_slot_values"][site]) == (call,)
+    assert graph.G.nodes[call]["attributes"]["callee_ref"] == callee
+    assert tuple(graph.G.nodes[call]["parents"]) == operands
+    assert all(graph.G.has_edge(parent, call) for parent, _role in operands)
+
+
 def test_static_unroll_clones_authored_calls_with_exact_argument_edges():
     graph = _function_graph(
         "def selected(parts, index):\n"
