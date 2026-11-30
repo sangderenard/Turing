@@ -57774,6 +57774,25 @@ def _class_surface_ssa_program(
                                     for instruction in block.instrs:
                                         if instruction is native_call:
                                             continue
+                                        if instruction.attributes.get(
+                                            "return_edge_source_sequence_id"
+                                        ) == int(caller_result_id):
+                                            # A divergent return copies the whole source arena.
+                                            # Follow its members through this exact result frame.
+                                            members = {}
+                                            if not _bind_sequence_storage_members(
+                                                members, caller_result_sequence, callee_result_sequence
+                                            ):
+                                                raise ValueError("return edge has incompatible sequence storage")
+                                            actuals = dict(zip(
+                                                (formal.id for formal in callee.args),
+                                                call_arguments, strict=True,
+                                            ))
+                                            instruction.args = [
+                                                actuals[members[arg.id]] if arg.id in members else arg
+                                                for arg in instruction.args
+                                            ]
+                                            continue
                                         instruction.args = [
                                             result
                                             if int(argument.id)

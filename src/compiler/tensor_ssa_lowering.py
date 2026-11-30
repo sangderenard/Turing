@@ -5504,6 +5504,20 @@ def propagate_repository_ssa_call_metadata(
                 ):
                     continue
                 old_contract_value = (value.accounting or {}).get(key)
+                if not authoritative and key in {"program_abi_storage", "program_abi_rank"}:
+                    # An occurrence can have an empty cache while its result
+                    # frame already owns a posted physical storage or rank.
+                    # The reverse call edge fills only missing fields.
+                    target_fact = posted_ssa_value_fact(
+                        function, int(value.id), book=identity_book(module),
+                    )
+                    if target_fact is not None:
+                        posted = target_fact.storage if key == "program_abi_storage" else target_fact.rank
+                        if posted is not None:
+                            if old_contract_value != posted:
+                                value.accounting = {**dict(value.accounting or {}), key: posted}
+                                changed = True
+                            continue
                 if old_contract_value is not None and not authoritative:
                     continue
                 if old_contract_value == source_contract_value:
