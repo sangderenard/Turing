@@ -32,6 +32,18 @@ export function dofFocusAt(uv,p,camera,aspect=1) {
   const shift=camera.tilt_shift??[0,0],tilt=camera.lens_tilt??[0,0],t=Math.tan(camera.fov_degrees*Math.PI/360);
   return p.focus/Math.max(.005,1-(2*uv[0]-1+shift[0])*t*aspect*Math.tan(tilt[1])-(2*uv[1]-1+shift[1])*t*Math.tan(tilt[0]));
 }
+
+// World-space metres relative to the Studio origin. The DOF pass measures
+// axial depth, including the slopes of a tilted focal plane.
+export function focusLensOnPoint(camera,view,focus_target_m,aperture_radius_m=camera.aperture_radius_m) {
+  if(focus_target_m?.length!==3||!Array.from(focus_target_m).every(Number.isFinite))
+    throw new RangeError('Recording needs a finite focus target in metres.');
+  const delta=Array.from(focus_target_m,(x,i)=>x-camera.eye_m[i]);
+  const component=row=>delta.reduce((sum,x,i)=>sum+x*view[i*4+row],0);
+  const [tiltX,tiltY]=camera.lens_tilt??[0,0];
+  return {focus_target_m:Array.from(focus_target_m),aperture_radius_m,
+    focus_distance_m:-component(2)-component(0)*Math.tan(tiltY)-component(1)*Math.tan(tiltX)};
+}
 const VERTEX=`#version 300 es
 void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}`;
 const FRAGMENT=`#version 300 es

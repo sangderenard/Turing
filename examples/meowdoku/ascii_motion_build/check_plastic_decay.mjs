@@ -40,6 +40,14 @@ return (async()=>{
   begin({...frame,id:2});
   for(const weights of state.weights)assert.deepEqual(weights,seeds.map(x=>.995*x));
   assert(state.activity.every(a=>a===.375));
+  for(const percent of [0,50,100]){
+    for(const weights of state.weights)weights.set(seeds);
+    await self.onmessage({data:{type:'decayRate',percent}});
+    decay();
+    for(const weights of state.weights)assert.deepEqual(weights,seeds.map(x=>(1-percent*.01)*x));
+    assert(state.activity.every(a=>a===.375));
+  }
+  await self.onmessage({data:{type:'decayRate',percent:.5}});
   const local=models.tier_correction;
   assert.equal(local.v.length,4); // target, actual glyph, connection mask, output
   local.v[0].fill(.75);local.v[1].fill(.25);local.v[2].fill(1);local.run();

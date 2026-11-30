@@ -115,6 +115,12 @@ if __name__ == "__main__":
         profile.update(classifierWasm=base64.b64encode(classifier.binary).decode(),
                        classifierEntry=classifier.name,classifierReserved=classifier.reserved_bytes)
     model["clip"] = base64.b64encode((root/"turing-motion.webm").read_bytes()).decode()
+    model["recordings"] = []
+    for manifest in sorted((root/"recordings").glob("*.json")):
+        recording = json.loads(manifest.read_text(encoding="utf-8"))
+        data = (manifest.parent/recording["file"]).read_bytes()
+        model["recordings"].append(dict(id=manifest.stem, label=recording["label"],
+                                        mime=recording["mime"], data=base64.b64encode(data).decode()))
     model["profiles"].append(extended_profile(model["profiles"][-1]))
     bundle = (root/"page.html").read_text(encoding="utf-8").replace("__MODEL__",json.dumps(model,separators=(",",":")))
     sources=turing/"examples/meowdoku"

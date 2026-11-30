@@ -13,7 +13,7 @@ export function phongCaptureFilename(type,date=new Date()) {
 
 export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=>document.createElement('canvas'),
   Recorder=globalThis.MediaRecorder,now=()=>performance.now(),setTimer=setTimeout,clearTimer=clearTimeout,
-  onState=()=>{},onArtifact=()=>{},limits=PHONG_CAPTURE_LIMITS}={}) {
+  onState=()=>{},onArtifact=()=>{},limits=PHONG_CAPTURE_LIMITS,lensForFrame=null}={}) {
   if(!canvas)throw Error('The displayed Studio canvas is required.');
   let photo=null,video=null,disposed=false,ready=false;
   const mime=phongRecordingMime(Recorder);
@@ -34,9 +34,9 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
     video=null;release(v);
     if(error||v.discard||disposed){const reason=error??new Error('Recording canceled.');v.reject(reason);emit(reason.message);return;}
     const blob=new Blob(v.chunks,{type:v.recorder?.mimeType||mime});
-    if(!blob.size){const reason=new Error('The browser produced no video frames.');v.reject(reason);emit(reason.message);return;}
+    if(!blob.size){const reason=new Error([v.reason,'The browser produced no video frames.'].filter(Boolean).join(' '));v.reject(reason);emit(reason.message);return;}
     const artifact={blob,filename:phongCaptureFilename(blob.type),width:v.width,height:v.height,fps:v.fps,
-      seconds:Math.max(0,(now()-v.started)/1000),reason:v.reason,kind:'video'};
+      frames:v.frames,seconds:Math.max(0,(now()-v.started)/1000),reason:v.reason,kind:'video'};
     v.resolve(artifact);onArtifact(artifact);emit(`${v.reason||'Recording finished.'} ${v.width} × ${v.height} video ready to download.`);
   }
   function stop(reason='Recording finished.'){
@@ -61,17 +61,35 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
       request.timer=setTimer(()=>{if(photo===request){photo=null;reject(new Error(request.encoding?'PNG encoding timed out.':'No completed Studio frame arrived.'));emit('Photo timed out.');}},10000);
       emit('Waiting for a completed Phong frame…');});
   }
-  function start({fps=30}={}){
+  function start({fps=30,lensForFrame:shotLens=lensForFrame}={}){
     if(disposed)throw Error('Capture is closed.');if(video)throw Error('A Phong recording is already active.');
     if(!mime)throw Error('Video recording is unavailable in this browser. PNG photos remain available.');
     if(![24,30,60].includes(fps))throw Error('Choose 24, 30 or 60 frames per second.');
     dimensions();
-    const v={state:'pending',fps,chunks:[],bytes:0,lastFrame:-Infinity,frames:0};
+    if((lensForFrame!==null||shotLens!==null)&&typeof shotLens!=='function')throw Error('A recording lens callback is required.');
+    const v={state:'pending',fps,chunks:[],bytes:0,lastFrame:-Infinity,frames:0,shotLens,prepared:false};
     v.done=new Promise((resolve,reject)=>{v.resolve=resolve;v.reject=reject;});
     // The UI receives errors through onState; a caller may also await done.
     v.done.catch(()=>{});video=v;
     v.timer=setTimer(()=>{if(video===v)finish(v,new Error('No completed Studio frame arrived.'));},10000);
     emit('Waiting to record the next completed Phong frame…');return v.done;
+  }
+  function recordingCamera(context){
+    const v=video;
+    if(!v?.shotLens||v.state==='stopping')return context.camera;
+    v.prepared=false;
+    const time=now();
+    v.skipFrame=time-v.lastFrame<1000/v.fps;
+    if(v.skipFrame)return {...context.camera,...v.lens};
+    const lens=v.shotLens({...context,frameIndex:v.frames,seconds:v.started===undefined?0:(time-v.started)/1000});
+    if(!Number.isFinite(lens?.focus_distance_m)||lens.focus_distance_m<=0||
+       !Number.isFinite(lens.aperture_radius_m)||lens.aperture_radius_m<0||
+       lens.focus_target_m?.length!==3||!Array.from(lens.focus_target_m).every(Number.isFinite))
+      throw Error('Each recording frame needs a positive focus distance, a 3D focus target and a nonnegative aperture radius in metres.');
+    v.prepared=true;
+    v.lens={focus_target_m:Array.from(lens.focus_target_m),
+      focus_distance_m:lens.focus_distance_m,aperture_radius_m:lens.aperture_radius_m};
+    return {...context.camera,...v.lens};
   }
   function frame(){
     if(disposed)return;const first=!ready;ready=true;
@@ -92,6 +110,9 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
     }
     const v=video;
     if(v&&v.state!=='stopping')try{
+      if(v.skipFrame){v.skipFrame=false;return;}
+      if(v.shotLens&&!v.prepared)throw Error('Recording frame reached capture without its lens.');
+      v.prepared=false;
       if(v.state==='pending'){
         clearTimer(v.timer);Object.assign(v,surface());
         if(typeof v.target.captureStream!=='function')throw Error('Canvas video capture is unavailable in this browser.');
@@ -113,7 +134,7 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
         emit(`Recording Phong at up to ${v.fps} fps, ${v.width} × ${v.height}. No audio. Stop to save.`);
       }
       if(frameSource().width!==v.width||frameSource().height!==v.height){stop('Recording stopped because the preview size changed.');return;}
-      const time=now();if(time-v.lastFrame>=1000/v.fps){v.context.drawImage(frameSource(),0,0);v.track?.requestFrame?.();v.lastFrame=time;v.frames++;}
+      const time=now();if(v.shotLens||time-v.lastFrame>=1000/v.fps){v.context.drawImage(frameSource(),0,0);v.track?.requestFrame?.();v.lastFrame=time;v.frames++;}
     }catch(error){finish(v,error);}
     else if(first&&!photo&&!v)emit('Ready. Capture the Phong canvas without starting a ray job.');
   }
@@ -121,7 +142,9 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
     if(photo){clearTimer(photo.timer);photo.reject(new Error('Capture closed.'));photo=null;}
     if(video){const v=video;v.discard=true;try{if(v.recorder?.state!=='inactive')v.recorder?.stop();}finally{finish(v,new Error('Capture closed.'));}}
   }
-  return {frame,fail,takePhoto,start,stop,dispose,get state(){return {ready,photoPending:!!photo,videoState:video?.state??'idle',videoSupported:!!mime};}};
+  return {frame,fail,takePhoto,start,stop,dispose,recordingCamera,
+    get trackingLens(){return !!video?.shotLens&&video.state!=='stopping';},
+    get state(){return {ready,photoPending:!!photo,videoState:video?.state??'idle',videoSupported:!!mime};}};
 }
 
 export function mountPhongCapture({doc=document,canvas,gl,urls=URL,...options}) {

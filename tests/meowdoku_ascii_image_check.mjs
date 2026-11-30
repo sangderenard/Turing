@@ -33,6 +33,18 @@ try{
   await b.eval("el('pace').value='0';pace();pause.click()");
   await wait('pipeline.finished&&pipeline.stats.visits.every(x=>x>0)');
   const still=await b.eval('({source:statusLine.textContent,step:pipeline.step,visits:pipeline.stats.visits})');
+  const cleared=await b.eval(`(()=>{
+    pause.click();
+    el('decay').value='7.5';el('decay').dispatchEvent(new Event('input'));
+    const source=imageFrame,old=pipeline;
+    el('clear-weights').click();
+    return [pipeline!==old,source===imageFrame,pipeline.fast.weights,pipeline.stats.visits,
+      pipeline.step,playing,el('decay-value').textContent,statusLine.textContent];
+  })()`);
+  assert.deepEqual(cleared,[true,true,null,[0,0,0],0,false,'7.5%','gradient.png']);
+  await new Promise(ok=>setTimeout(ok,350));
+  assert(await b.eval('pipeline.fast.weights===null&&pipeline.step===0'));
+  await b.eval('pause.click()');
   const ghost=await b.eval(`(()=>{
     const device=rasterDevice(),pixel=x=>new ImageData(new Uint8ClampedArray([x,0,0,255]),1,1);
     device.resetGhost();device.ghostFrame(pixel(200),'blend',.5);
@@ -41,6 +53,19 @@ try{
     const lighter=device.ghostFrame(pixel(40),'lighten',.5).data[0];
     device.resetGhost();return [mixed,lighter];})()`);
   assert.deepEqual(ghost,[120,100]);
+  const sizing=await b.eval(`(async()=>{
+    const c=document.createElement('canvas');c.width=73;c.height=59;
+    const context=c.getContext('2d');context.fillStyle='#fff';context.fillRect(0,0,c.width,c.height);
+    openFixture(await new Promise(ok=>c.toBlob(ok)),'white.png');
+    while(statusLine.textContent!=='white.png')await new Promise(ok=>setTimeout(ok,25));
+    const pixels=ctx.getImageData(0,0,src.width,src.height).data;
+    const grid=asciiGridShape(profile,24,73,5900),rect=dst.getBoundingClientRect();
+    return [src.width%profile.w,src.height%profile.h,pixels.every(v=>v>=254),
+      grid.width<24*profile.w,grid.height===48*profile.h,
+      Math.round(rect.width*devicePixelRatio)%(dst.width/profile.w),
+      Math.round(rect.height*devicePixelRatio)%(dst.height/profile.h)];
+  })()`);
+  assert.deepEqual(sizing,[0,0,true,true,true,0,0]);
   for(const [format,f] of Object.entries(fixtures)){
     const mime=format==='GIF'?'image/gif':'image/png',name=format==='GIF'?'moving.gif':'moving.apng';
     const results=await b.eval(`(async()=>{
@@ -70,6 +95,9 @@ try{
   }
   await b.eval("picker.value='roll';changeSource()");
   assert(await b.eval("!imageSource&&!imageFrame&&el('pace-row').hidden"));
+  await b.eval("picker.value='studio-phong-solids';changeSource()");
+  await wait("mode==='studio-phong-solids'&&video.currentTime>.15&&pipeline?.stats.frames>1");
+  assert(await b.eval("statusLine.textContent===recordings.get(mode).label&&video.videoWidth===480"));
   assert.deepEqual(b.logs.filter(v=>v.startsWith('EXCEPTION')),[]);
   console.log(JSON.stringify({still,steps:events.map(e=>e[0]),ghost,animations:['GIF','APNG']}));
 }finally{b.close();}

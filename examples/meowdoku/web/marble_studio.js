@@ -49,7 +49,7 @@ import {createOpticalMaterialControls} from "./marble_studio_optical.js";
 import {restoreOpticalSurfaceRows,prepareOpticalSnapshot} from "./marble_optical_authoring.js";
 import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
-import {createStudioDof,dofCameraFromView} from "./marble_studio_dof.js";
+import {createStudioDof,dofCameraFromView,focusLensOnPoint} from "./marble_studio_dof.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
 import {PhotographicCameraBinding,mountPhotographicCameraBinding,linkedPhotoOrbit,studioDisplayedSubjectCenter} from "./marble_camera_binding.js";
@@ -121,7 +121,9 @@ const photographicCameraControls=mountPhotographicCameraBinding({doc:document,bi
 // presented and cleared -- when the drawing buffer is preserved.
 const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserveDrawingBuffer: true });
 const studioDof=gl?createStudioDof(gl):null;
-const phongCapture=mountPhongCapture({doc:document,canvas,gl});
+const phongCapture=mountPhongCapture({doc:document,canvas,gl,
+  lensForFrame:({camera,view,subjectCenterM})=>focusLensOnPoint(camera,view,subjectCenterM)});
+export function startStudioPhongRecording(options){return phongCapture.start(options);}
 let lastDofOptics=null;
 function dofStatus(text){const out=$("studio-dof-status");if(out&&out.textContent!==text)out.textContent=text;}
 if (!gl) message.textContent = "WebGL 2 is required for this studio";
@@ -1586,8 +1588,9 @@ function frame(now=0) {
   let dofActive=false,secondaryActive=false;
   const ordinaryPrimary=P;
   const wantsSecondary=!!(P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked);
-  if(P&&interior&&$("studio-dof")?.checked)try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
-  catch(error){$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);}
+  const recordingLens=phongCapture.trackingLens;
+  if(P&&interior&&($("studio-dof")?.checked||recordingLens))try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
+  catch(error){$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);if(recordingLens)phongCapture.fail(error);}
   try {
   if(wantsSecondary) {
     P=fieldPrimary;
@@ -1644,7 +1647,14 @@ function frame(now=0) {
     try {dofCamera=photo.applyLensCamera(dofCamera,w/h);lastDofOptics={fov_degrees:dofCamera.fov_degrees,
       focus_distance_m:dofCamera.focus_distance_m,aperture_radius_m:dofCamera.aperture_radius_m};}
     catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
-    dofCamera=autofocus.camera(dofCamera);
+    if(recordingLens){
+      if(opticsError)throw Error(opticsError);
+      const center=particleWorld??subjectPosition;
+      const model=simOn?particleObjects[0]:multiply(object,preview);
+      dofCamera=phongCapture.recordingCamera({camera:dofCamera,view,subjectCenterM:center.map(x=>x*subject.unitM),
+        subjectPointM:local=>transformPoint(model,local).map(x=>x*subject.unitM),
+        subjectGeometry:simOn?null:lastGeometry});
+    }else dofCamera=autofocus.camera(dofCamera);
     const viewFovDegrees=dofCamera.fov_degrees;
     const clip=studioCameraClip(subject,cameraDistance,studioRoomBounds(studioRoomScale(),studioFloorDrop()),studioOrbitTarget);
     const viewFar=simOn?30:clip.far,viewNear=chase?Math.min(.01,chase.radius*.2):simOn ? .01 : clip.near;
@@ -1868,9 +1878,9 @@ function frame(now=0) {
       studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar});
       dofStatus(opticsError?`Showing last valid Phong optics: ${opticsError}`:
         `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Opaque-depth approximation; 64 px blur-radius limit.`);
-    }catch(error){studioDof.cancel();$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);}
+    }catch(error){studioDof.cancel();$("studio-dof").checked=false;if(recordingLens)throw error;dofStatus(`Phong DOF unavailable: ${error.message}`);}
     else if(!$("studio-dof")?.checked&&!$("studio-dof-status")?.textContent.startsWith("Phong DOF unavailable"))dofStatus("Phong DOF off. Photos and live rays retain their lens settings.");
-    if(dofActive && !opticsError)autofocus.frame(dofCamera);
+    if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);
   }
     // Copies the finished primary/secondary/DOF output, never the ray overlay.
     if(P&&interior)phongCapture.frame();
