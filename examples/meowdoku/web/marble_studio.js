@@ -69,6 +69,7 @@ if (publishedStudio) {
   document.querySelector("header a").hidden = true;
 }
 const canvas = $("view"), message = $("message");
+const phongExposure = $("phong-exposure");
 let studioLighting = null;
 let fabricMotion=null,fabricPositions=[];
 let triggerGrid = null;
@@ -1233,6 +1234,10 @@ function rebuild(options = {}) {
   reportMass(geometry);
 }
 function controls() {
+  if(phongExposure){
+    const showExposure=()=>{$("phong-exposure-out").value=Number(phongExposure.value)+" EV";};
+    phongExposure.addEventListener("input",showExposure);showExposure();
+  }
   const skipPhotoInvalidation=new Set(["object-name","saved-object","obj-asset","obj-file","obj-mtl","layer","preview-engine","preview-camera","preview-motion",
     "preview-axis","preview-hz","preview-phase","preview-arc","inertia-lock","roll-force-x","roll-force-z"]);
   const designChanged=(event)=>{
@@ -1761,7 +1766,7 @@ function frame(now=0) {
       gl.uniform3fv(loc(P,`uLightSpotDir[${i}]`),lightSpotDir[i]);
       gl.uniform2fv(loc(P,`uLightSpotCone[${i}]`),lightSpotCone[i]);
     }
-    field(P,"uLightCalibration",1); field(P,"uExposure",1); field(P,"uFieldGain",0);
+    field(P,"uLightCalibration",1); field(P,"uExposure",2**Number(phongExposure?.value??0)); field(P,"uFieldGain",0);
     if(!secondaryActive&&lightField?.hasReceivers)scalarFieldActive=lightField.bind(P,view,subject.unitM,OBJECT_CENTER);
     field(P,"uAmbientFloorGain",0); // no invisible indirect-light floor: pure emitter lighting only
     gl.uniformMatrix3fv(loc(P,"uCatCcmMatrix"),false,new Float32Array([1,0,0,0,1,0,0,0,1]));
