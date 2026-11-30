@@ -1845,7 +1845,8 @@ function frame(now=0) {
     };
     const drawGlassMesh=(resource,matrix,sorted=true,category=null)=>{
       if(!resource?.count)return;
-      if(secondaryActive){transparentDraws.push({resource,matrix,sorted,category});return;}
+      if(secondaryActive||dofActive)transparentDraws.push({resource,matrix,sorted,category});
+      if(secondaryActive)return;
       setTransform(matrix);if(sorted)drawOwnedTransparent(resource,matrix,category);
       else drawOwnedMesh(resource,category);
     };
@@ -2024,6 +2025,22 @@ function frame(now=0) {
             if(sorted)drawOwnedTransparent(resource,matrix,category);else drawOwnedMesh(resource,category);}}});
       drawingProgram=P;gl.useProgram(P);setTransform(mv);
     }
+    if(dofActive&&transparentDraws.length) {
+      // The color pass blended glass without writing depth. Give the lens its
+      // nearest visible glass depth instead of the opaque table behind it.
+      // This depth-only pass does not alter any of the finished glass colors.
+      const priorDepthFunc=gl.getParameter(gl.DEPTH_FUNC),priorColorMask=gl.getParameter(gl.COLOR_WRITEMASK);
+      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.BLEND);
+      gl.colorMask(false,false,false,false);gl.depthMask(true);
+      try {
+        for(const {resource,matrix} of transparentDraws) {
+          setTransform(matrix);gl.bindVertexArray(resource.vao);
+          gl.drawArrays(gl.TRIANGLES,0,resource.count);
+        }
+      } finally {
+        gl.bindVertexArray(null);gl.colorMask(...priorColorMask);gl.depthFunc(priorDepthFunc);
+      }
+    }
     gl.depthMask(true); gl.disable(gl.BLEND); gl.bindVertexArray(null);
     const lighting=studioRenderState("studio");
     if(lastStudioFrame&&(lastStudioFrame.geometry!==lastGeometry||lastStudioFrame.lighting!==lighting))studioSceneRevision++;
@@ -2041,7 +2058,7 @@ function frame(now=0) {
     if(dofActive)try {
       studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar});
       dofStatus(opticsError?`Showing last valid Phong optics: ${opticsError}`:
-        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Opaque-depth approximation; 64 px blur-radius limit.`);
+        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Nearest-surface depth; 64 px blur-radius limit.`);
     }catch(error){studioDof.cancel();$("studio-dof").checked=false;if(recordingLens)throw error;dofStatus(`Phong DOF unavailable: ${error.message}`);}
     else if(!$("studio-dof")?.checked&&!$("studio-dof-status")?.textContent.startsWith("Phong DOF unavailable"))dofStatus("Phong DOF off. Photos and live rays retain their lens settings.");
     if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);
