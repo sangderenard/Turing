@@ -287,6 +287,300 @@ def selected_numpy_vector_index_source(declaration, fingerprint, *, book):
     )
 
 
+def numpy_liked_arange_sources(backend, *, book):
+    """Read the installed creation seam for an already proved NumPy receiver."""
+    import hashlib
+    import numpy as np
+    from ..common.tensors import abstraction, numpy_backend
+    from ..transmogrifier.graph.graph_express2 import ingest_callable_signature_by_reference
+    from .concordance_declarations import SOURCE_CALLABLE_SIGNATURE, STATIC_SYMBOL_DEFINITION
+
+    installation = abstraction._ARANGE_CREATION_INSTALLATION
+    if installation is None or backend is not numpy_backend._AUTHORED_NUMPY_TENSOR_CLASS:
+        return ()
+    descriptor, original, wrapper_code, original_code, attach, attach_code = installation
+    tensor = abstraction.AbstractTensor
+    wrapper = descriptor.__func__
+    arange, arange_code, array_range = numpy_backend._AUTHORED_NUMPY_ARANGE
+    if (inspect.getattr_static(tensor, "arange", None) is not descriptor
+            or inspect.getattr_static(backend, "arange", None) is not descriptor
+            or inspect.getattr_static(backend, "arange_", None) is not arange
+            or arange.__code__ is not arange_code
+            or getattr(arange, "__wrapped__", None) is not None
+            or arange.__globals__.get("np") is not np or np.arange is not array_range
+            or wrapper.__code__ is not wrapper_code
+            or original.__code__ is not original_code
+            or getattr(wrapper, "__wrapped__", None) is not original
+            or getattr(original, "__wrapped__", None) is not None
+            or wrapper.__globals__.get("AbstractTensor") is not tensor
+            or wrapper.__globals__.get("_attach_requires_and_record") is not attach
+            or attach.__code__ is not attach_code
+            or getattr(attach, "__wrapped__", None) is not None):
+        return ()
+    try:
+        closure = inspect.getclosurevars(wrapper).nonlocals
+    except ValueError:
+        return ()
+    if set(closure) != {"op_name", "raw_fn"} or (
+        closure["op_name"] != "arange" or closure["raw_fn"] is not original
+    ):
+        return ()
+    proofs = []
+    for chain in ((wrapper, original), (arange,), (attach,)):
+        expected = tuple(
+            (fn.__module__, fn.__qualname__, hashlib.sha256(
+                fn.__code__.co_code + repr(tuple(fn.__code__.co_names)).encode("utf-8")
+            ).hexdigest())
+            for fn in chain
+        )
+        signature = ingest_callable_signature_by_reference(chain[0])
+        if (signature is None or signature.page != SOURCE_CALLABLE_SIGNATURE
+                or book.latest_ref(signature.page, signature.row) != signature):
+            return ()
+        symbol, = signature.row
+        definition, authored_chain, _ = book.page(signature.page).cell(signature.row, signature.column)
+        if (symbol.page != STATIC_SYMBOL_DEFINITION
+                or book.latest_ref(symbol.page, symbol.row) != symbol
+                or symbol.row[:2] != expected[0][:2]
+                or book.page(symbol.page).cell(symbol.row, symbol.column).digest != expected[0][2]
+                or book.latest_ref(definition.page, definition.row) != definition
+                or definition.row[:2] != expected[-1][:2] or authored_chain != expected):
+            return ()
+        proofs.extend((symbol, definition, signature))
+    return tuple(dict.fromkeys(proofs))
+
+
+def concord_numpy_liked_arange_activation(caller, call_id, reference, child):
+    """Keep the selected arange fork on its exact activation's binding."""
+    from .concordance_declarations import SCOPE_ORIGIN
+    from .identity_concordance import current_identity_book
+    from .planner_concordance_posts import _post_call_binding
+
+    source = "src.common.tensors.compression.octet_lz"
+    if (tuple(caller.G.graph.get("authored_function_identity") or ()) != (source, "_powers")
+            or tuple(child.G.graph.get("authored_function_identity") or ()) != (source, "_arange")
+            or child.G.graph.get("function_ref") != reference):
+        return
+    book = current_identity_book()
+    definitions = book.pages.get(NATIVE_TENSOR_FAMILY_SOURCE.name)
+    if definitions is None or not any(row[1:] == ("__getitem__", 0) for row in definitions.rows()):
+        return
+    scope = tuple(child.G.graph.get("lexical_read_scope") or ())
+    origin = book.latest_ref(SCOPE_ORIGIN, (scope,))
+    if origin is not None:
+        _post_call_binding(caller, call_id, reference, "callsite_shell", source_cells=(origin,))
+
+
+def numpy_liked_arange_result_sources(book, graph, result, count, like, definition):
+    """Join the returned cast to the exact static creation and type operands."""
+    from ..common.tensors.topological_reducer import _occurrence_cell
+    from .concordance_declarations import (
+        CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS, STATIC_REFERENCE_USE, STATIC_SYMBOL_DEFINITION,
+    )
+
+    scope = tuple(graph.G.graph.get("lexical_read_scope") or ())
+    if not scope or any(
+        value.page != CANONICAL_VALUE or value.row[0] != scope
+        or book.latest_ref(value.page, value.row) != value
+        for value in (result, count, like)
+    ):
+        return ()
+
+    def call(value, expected):
+        expression = graph.G.nodes.get(value.row[1], {}).get("expr_obj")
+        if not isinstance(expression, ast.Call) or ast.dump(expression) != ast.dump(
+            ast.parse(expected, mode="eval").body
+        ):
+            return None
+        return expression
+
+    def operands(value, roles):
+        proof = book.latest_ref(PROCESS_GRAPH_OPERANDS, value.row)
+        if proof is None:
+            return None, ()
+        entries = book.page(proof.page).cell(proof.row, proof.column)
+        if tuple(role for _, role in entries) != roles:
+            return None, ()
+        actuals = tuple(actual for actual, _ in entries)
+        if any(actual.page != CANONICAL_VALUE or actual.row[0] != scope
+               or book.latest_ref(actual.page, actual.row) != actual for actual in actuals):
+            return None, ()
+        sources = {source for source, _ in book.edges_into(proof)}
+        if not {value, *actuals} <= sources:
+            return None, ()
+        return proof, actuals
+
+    cast = call(result, 'AbstractTensor.arange(count, cls=type(like)).to_dtype("int64")')
+    if cast is None:
+        return ()
+    cast_edge, args = operands(result, ("arg:0", "operand"))
+    if cast_edge is None:
+        return ()
+    dtype, creation = args
+    literal = graph.G.nodes.get(dtype.row[1], {}).get("expr_obj")
+    create = call(creation, "AbstractTensor.arange(count, cls=type(like))")
+    if not isinstance(literal, ast.Constant) or literal.value != "int64" or create is None:
+        return ()
+    create_edge, args = operands(creation, ("arg:0", "kw:cls"))
+    if create_edge is None or args[0] != count:
+        return ()
+    kind = args[1]
+    type_call = call(kind, "type(like)")
+    type_edge, args = operands(kind, ("arg:0", "callee"))
+    if (type_call is None or type_edge is None or args[0] != like
+            or cast.func.value is not create or create.keywords[0].value is not type_call):
+        return ()
+
+    from ..common.tensors.numpy_backend import NumPyTensorOperations
+    from .extraction_contract import ExtractionContractError, ProgramABITensorIndexDispatch
+
+    if (definition.page != NATIVE_TENSOR_FAMILY_SOURCE
+            or definition.row[1:] != ("__getitem__", 0)
+            or book.latest_ref(definition.page, definition.row) != definition):
+        return ()
+    fact = book.page(definition.page).cell(definition.row, definition.column)
+    if not isinstance(fact, tuple) or len(fact) != 9:
+        return ()
+    fingerprint, separator, function = definition.row[0].partition(":")
+    declaration = ProgramABITensorIndexDispatch(**dict(fact[0]))
+    if not separator or declaration.function != function:
+        return ()
+    try:
+        if selected_numpy_vector_index_source(declaration, fingerprint, book=book) != definition:
+            return ()
+    except (ExtractionContractError, ValueError):
+        return ()
+    seam = numpy_liked_arange_sources(NumPyTensorOperations, book=book)
+    if not seam:
+        return ()
+    type_symbol = book.latest_ref(STATIC_SYMBOL_DEFINITION, ("builtins", "type", ""))
+    static_page = book.page(STATIC_REFERENCE_USE)
+    uses = []
+    for occurrence, path, symbol in (
+        (create.func, "AbstractTensor.arange", seam[0]),
+        (type_call.func, "type", type_symbol),
+    ):
+        expected = _occurrence_cell(graph, occurrence)
+        matches = []
+        if expected is None or symbol is None:
+            return ()
+        for row in static_page.rows():
+            if row[1] != id(occurrence):
+                continue
+            reference = book.latest_ref(STATIC_REFERENCE_USE, row)
+            sources = {source for source, _ in book.edges_into(reference)}
+            if (getattr(static_page.latest(row), "path", None) == path
+                    and {expected, symbol} <= sources):
+                matches.append(reference)
+        if len(matches) != 1:
+            return ()
+        uses.extend(matches)
+    return tuple(dict.fromkeys((
+        result, count, like, dtype, creation, kind, cast_edge, create_edge, type_edge,
+        definition, type_symbol, *uses, *seam,
+    )))
+
+
+def numpy_liked_arange_call_sources(book, caller, plan, child, like, definition):
+    """Read the arange result from one concrete bound caller operand and child."""
+    from ..common.tensors.topological_reducer import _occurrence_cell
+    from ..transmogrifier.function_table import function_address_identity
+    from .concordance_declarations import (
+        CALL_BINDING, CANONICAL_VALUE, FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS, READ_SCOPE_FORK,
+        RETURN_SITE_CONTAINER, RETURN_SITE_SLOT, SCOPE_ORIGIN, STATIC_REFERENCE_USE,
+        CallResolution, ContainerKind, ScopeFork,
+    )
+    from .identity_concordance import _canonical_identity_base
+
+    scope = tuple(caller.G.graph.get("lexical_read_scope") or ())
+    child_scope = tuple(child.G.graph.get("lexical_read_scope") or ())
+    if like.page != CANONICAL_VALUE or like.row[0] != scope:
+        return ()
+
+    def current(page, row):
+        ref = book.latest_ref(page, row)
+        return (None, None) if ref is None else (ref, book.page(page).cell(row, ref.column))
+
+    def sources(ref):
+        return {parent for parent, _ in book.edges_into(ref)}
+
+    row = (scope, plan.callsite_id)
+    call, _ = current(CANONICAL_VALUE, row)
+    binding, resolution = current(CALL_BINDING, row)
+    origin, fork = current(SCOPE_ORIGIN, (child_scope,))
+    operands, actuals = current(PROCESS_GRAPH_OPERANDS, row)
+    if (None in (call, binding, origin, operands)
+            or getattr(resolution, "resolution", None) != CallResolution.CALLSITE_SHELL
+            or resolution.callee != child.G.graph.get("function_ref")
+            or not isinstance(fork, ScopeFork) or not fork.copy_on_read or fork.projection is not None
+            or {parent for parent in sources(binding) if parent.page == SCOPE_ORIGIN} != {origin}
+            or call not in sources(operands)):
+        return ()
+    entry = caller.function_table.entry(resolution.callee)
+    address, callee = current(FUNCTION_ADDRESS, (function_address_identity(entry),))
+    if callee != resolution.callee or not {call, address} <= sources(binding):
+        return ()
+
+    expression = caller.G.nodes.get(plan.callsite_id, {}).get("expr_obj")
+    if (not isinstance(expression, ast.Call) or ast.dump(expression) != ast.dump(
+        ast.parse("_arange(count, like)", mode="eval").body
+    )):
+        return ()
+    occurrence = _occurrence_cell(caller, expression.func)
+    static = book.page(STATIC_REFERENCE_USE)
+    uses = []
+    for key in static.rows():
+        if key[1] != id(expression.func):
+            continue
+        use, fact = current(STATIC_REFERENCE_USE, key)
+        if (getattr(fact, "path", None) == "_arange"
+                and {occurrence, address} <= sources(use)):
+            uses.append(use)
+    if len(uses) != 1 or len(plan.argument_bindings) != 2 or tuple(
+        role for _, role in actuals
+    ) != ("arg:0", "arg:1"):
+        return ()
+    (count_actual, _), (like_actual, _) = actuals
+    (count_id, count_formal), (like_id, like_formal) = plan.argument_bindings
+    if (like_actual != like or like.row[1] != like_id
+            or count_actual.row != (scope, count_id)
+            or not {count_actual, like} <= sources(operands)
+            or any(book.latest_ref(ref.page, ref.row) != ref for ref in (count_actual, like))):
+        return ()
+    formals = []
+    for value, name in ((count_formal, "count"), (like_formal, "like")):
+        data = child.G.nodes.get(value, {})
+        ref, _ = current(CANONICAL_VALUE, (child_scope, value))
+        if (data.get("type") != "Input" or (data.get("attributes") or {}).get("binding_name") != name
+                or ref is None):
+            return ()
+        formals.append(ref)
+
+    sites = child.G.graph.get("return_site_spans") or {}
+    if len(sites) != 1 or len(plan.result_bindings) != 1:
+        return ()
+    (returned_id, caller_result), = plan.result_bindings
+    site, = sites
+    container, kind = current(RETURN_SITE_CONTAINER, (child_scope, site))
+    slot, returned = current(RETURN_SITE_SLOT, (child_scope, site, 0))
+    child_result, _ = current(CANONICAL_VALUE, (child_scope, returned_id))
+    original_slot, original_returned = current(RETURN_SITE_SLOT, (tuple(fork.source_scope), site, 0))
+    original_result, _ = current(CANONICAL_VALUE, (tuple(fork.source_scope), returned_id))
+    if (kind != ContainerKind.VALUE or caller_result != plan.callsite_id
+            or None in (slot, child_result, original_slot, original_result)
+            or returned != original_returned or returned != original_result
+            or (original_slot, READ_SCOPE_FORK) not in book.edges_into(slot)
+            or _canonical_identity_base(book, child_result) != returned):
+        return ()
+    result = numpy_liked_arange_result_sources(book, child, child_result, *formals, definition)
+    if not result:
+        return ()
+    return tuple(dict.fromkeys((
+        call, binding, origin, address, operands, uses[0], count_actual, like,
+        container, slot, original_slot, returned, *result,
+    )))
+
+
 def numpy_factory_definition_sources(target, *, book):
     """Read only the contracted definitions for this exact lexical factory object."""
     from .concordance_declarations import STATIC_SYMBOL_DEFINITION
