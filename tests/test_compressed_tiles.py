@@ -31,7 +31,7 @@ input()
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
         try:
             child_store = Path(child.stdout.readline().strip())
-            assert child_store.parent == tmp_path
+            assert child_store.parent.parent == tmp_path
             owner = DiskTileStore(tmp_path)
             survivor = owner.write(b"survivor", 1, compress=False)
             owner_path = Path(owner.path)
@@ -50,7 +50,30 @@ input()
     del survivor, next_owner
     gc.collect()
     assert not owner_path.exists()
-    assert list(tmp_path.iterdir()) == [legacy]
+    assert list(child_store.parent.iterdir()) == []
+    assert set(tmp_path.iterdir()) == {legacy, child_store.parent}
+
+
+def test_spill_sweep_skips_temp_root_and_preserves_unknown_contents(tmp_path, monkeypatch):
+    original_scandir = os.scandir
+    def checked_scandir(path):
+        assert Path(path) != tmp_path, "enumerated the shared temp root"
+        return original_scandir(path)
+    monkeypatch.setattr(os, "scandir", checked_scandir)
+    store = DiskTileStore(tmp_path)
+    tile = store.write(b"preserve", 1, compress=False)
+    data = Path(store.tile_path(tile))
+    unknown = data.parent / "product"
+    unknown.write_bytes(b"keep")
+    del tile, store
+    gc.collect()
+    for _ in range(3):
+        current = DiskTileStore(tmp_path)
+    assert unknown.read_bytes() == b"keep"
+    assert data.read_bytes() == b"preserve"
+    unknown.unlink()
+    next_owner = DiskTileStore(tmp_path)
+    assert not data.parent.exists()
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires a fork-inherited store")

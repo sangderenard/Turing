@@ -76,7 +76,10 @@ def _reclaim_tile_directory(path):
                         continue
                     if not _TILE_FILE.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
                         return
-                    os.unlink(entry.path)
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if _TILE_FILE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                        os.unlink(entry.path)
         marker.unlink()
         path.rmdir()
     except OSError:
@@ -99,7 +102,17 @@ class DiskTileStore:
 
     def __init__(self, directory=None):
         directory = directory or os.environ.get("TURING_IDENTITY_SPILL_DIR") or None
-        parent = Path(directory or tempfile.gettempdir()).resolve()
+        # The system temp root can contain many unrelated entries. Enumerate
+        # only this compiler's private spill namespace on the same volume.
+        namespace = ".turing-identity-spills-v1"
+        if hasattr(os, "getuid"):
+            namespace += f"-{os.getuid()}"
+        parent = Path(directory or tempfile.gettempdir()).resolve() / namespace
+        parent.mkdir(mode=0o700, exist_ok=True)
+        if parent.resolve() != parent:
+            raise OSError("identity tile spill namespace is a link")
+        if hasattr(os, "getuid") and parent.stat().st_uid != os.getuid():
+            raise OSError("identity tile spill namespace belongs to another user")
         for candidate in parent.glob("identity_tiles_*"):
             _reclaim_tile_directory(candidate)
         self.path = tempfile.mkdtemp(prefix="identity_tiles_", dir=parent)
