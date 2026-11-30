@@ -222,6 +222,45 @@ def root(octets_data: bytes, positions_data: bytes, safe_data: bytes, source_dat
                 with monkeypatch.context() as scoped:
                     scoped.setitem(graph.G.nodes[scalar.row[1]], "expr_obj", ast.Constant(value=False))
                     assert not read_multiply(book, caller, plan, child, calls, children)
+
+            read_add = family.numpy_powers_seed_add_sources
+            additions = read_add(book, caller, plan, child, calls, children)
+            assert len(additions) == 2
+            assert {cell.row[0] for cell, _ in additions} == {cell.row[0] for cell, _ in multiplies}
+            with monkeypatch.context() as scoped:
+                scoped.setattr(NumPyTensorOperations, "__add__", lambda self, other: self)
+                assert not read_add(book, caller, plan, child, calls, children)
+                assert read_multiply(book, caller, plan, child, calls, children)
+            for graph, formal, _ in proof:
+                add, add_sources = next((ref, causes) for ref, causes in additions if ref.row[0] == formal.row[0])
+                own_mul, sibling_mul = sorted(
+                    (ref for ref, _ in multiplies), key=lambda ref: ref.row[0] != formal.row[0],
+                )
+                assert own_mul in add_sources
+                operand_page = book.page(PROCESS_GRAPH_OPERANDS)
+                (lhs, _), (one, _) = operand_page.latest(add.row)
+                assert lhs == own_mul
+                node = graph.G.nodes[add.row[1]]
+                parent_roles = tuple(node["parents"])
+                with monkeypatch.context() as scoped:
+                    scoped.setitem(graph.G.nodes[one.row[1]], "expr_obj", ast.Constant(value=True))
+                    assert not read_add(book, caller, plan, child, calls, children)
+                with monkeypatch.context() as scoped:
+                    scoped.setitem(node, "parents", [
+                        (value, "rhs" if role == "lhs" else "lhs") for value, role in parent_roles
+                    ])
+                    assert not read_add(book, caller, plan, child, calls, children)
+                read_cell = type(operand_page).cell
+
+                def crossed_multiply(page, row, column, default=None):
+                    value = read_cell(page, row, column, default)
+                    if page is operand_page and row == add.row:
+                        return ((sibling_mul, "lhs"), (one, "rhs"))
+                    return value
+
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(type(operand_page), "cell", crossed_multiply)
+                    assert not read_add(book, caller, plan, child, calls, children)
         assert len(set(formals)) == 4
         raise ProofObserved
 

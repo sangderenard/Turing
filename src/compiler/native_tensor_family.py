@@ -740,8 +740,8 @@ def numpy_factory_call_lineage(book, caller, plan_call, child, declaration):
             actual, actual_class, formal, container, slot, returned, child_result, *lineage)
 
 
-def _numpy_seed_multiply_dispatch_sources(book):
-    """Verify the inherited NumPy multiply dispatch used by the arithmetic seed."""
+def _numpy_seed_multiply_dispatch_sources(book, *, include_add=False):
+    """Verify ordinary NumPy seed dispatch for multiply and, when asked, add."""
     import sys
 
     import numpy as np
@@ -812,6 +812,11 @@ def _numpy_seed_multiply_dispatch_sources(book):
         (inspect.getattr_static(backend, "tensor_from_list_", None), numpy_backend, "NumPyTensorOperations.tensor_from_list_"),
         (inspect.getattr_static(backend, "_torch_dtype_to_numpy", None), numpy_backend, "NumPyTensorOperations._torch_dtype_to_numpy"),
     )
+    if include_add:
+        add = inspect.getattr_static(tensor, "__add__", None)
+        if inspect.getattr_static(backend, "__add__", None) is not add:
+            return ()
+        methods = (*methods, (add, abstraction, "AbstractTensor.__add__"))
     proof = []
     for method, module, name in methods:
         if (sys.modules.get(module.__name__) is not module
@@ -1006,6 +1011,19 @@ def numpy_powers_like_sources(book, caller, plan, prefix_shell, root_calls, root
 
 def numpy_powers_seed_multiply_sources(book, caller, plan, prefix_shell, root_calls, root_children):
     """Read each exact arange receiver multiplied by authored int zero."""
+    return _numpy_powers_seed_sources(
+        book, caller, plan, prefix_shell, root_calls, root_children, include_add=False,
+    )
+
+
+def numpy_powers_seed_add_sources(book, caller, plan, prefix_shell, root_calls, root_children):
+    """Read each exact seed as the proved multiplication plus authored int one."""
+    return _numpy_powers_seed_sources(
+        book, caller, plan, prefix_shell, root_calls, root_children, include_add=True,
+    )
+
+
+def _numpy_powers_seed_sources(book, caller, plan, prefix_shell, root_calls, root_children, *, include_add):
     from ..common.tensors.topological_reducer import _occurrence_cell
     from ..transmogrifier.ssa_registry import Handler
     from .concordance_declarations import (
@@ -1020,7 +1038,7 @@ def numpy_powers_seed_multiply_sources(book, caller, plan, prefix_shell, root_ca
     likes = numpy_powers_like_sources(book, caller, plan, prefix_shell, root_calls, root_children)
     if not likes:
         return ()
-    dispatch = _numpy_seed_multiply_dispatch_sources(book)
+    dispatch = _numpy_seed_multiply_dispatch_sources(book, include_add=include_add)
     if not dispatch:
         return ()
 
@@ -1057,6 +1075,26 @@ def numpy_powers_seed_multiply_sources(book, caller, plan, prefix_shell, root_ca
             return (), ()
         return operands, (value, origin, operator, inputs)
 
+    def integer_literal(graph, scalar, expected):
+        literal, literal_sources = literal_from_identity(book, scalar)
+        constant = graph.G.nodes.get(scalar.row[1], {}).get("expr_obj")
+        scalar_base = _canonical_identity_base(book, scalar)
+        try:
+            scalar_origin = origin_cell(book, scalar)
+        except ValueError:
+            return ()
+        if (type(literal) is not int or literal != expected or not isinstance(constant, ast.Constant)
+                or type(constant.value) is not int or constant.value != expected
+                or scalar_origin != _occurrence_cell(graph, constant)
+                or book.latest_ref(scalar_base.page, scalar_base.row) != scalar_base
+                or book.latest_ref(scalar_origin.page, scalar_origin.row) != scalar_origin
+                or not literal_sources or any(ref.page != SOURCE_LITERAL_VALUE
+                    or book.latest_ref(ref.page, ref.row) != ref
+                    or scalar_base not in {parent for parent, _ in book.edges_into(ref)}
+                    for ref in literal_sources)):
+            return ()
+        return (scalar, scalar_base, scalar_origin, *literal_sources)
+
     proved = []
     for graph, like, ancestry in likes:
         picks = tuple(
@@ -1090,22 +1128,11 @@ def numpy_powers_seed_multiply_sources(book, caller, plan, prefix_shell, root_ca
         if not multiply_path:
             return ()
         receiver, scalar = multiply_inputs
-        literal, literal_sources = literal_from_identity(book, scalar)
-        constant = graph.G.nodes.get(scalar.row[1], {}).get("expr_obj")
-        scalar_base = _canonical_identity_base(book, scalar)
-        try:
-            scalar_origin = origin_cell(book, scalar)
-        except ValueError:
+        zero = integer_literal(graph, scalar, 0)
+        if not zero:
             return ()
-        if (type(literal) is not int or literal != 0 or not isinstance(constant, ast.Constant)
-                or type(constant.value) is not int or constant.value != 0
-                or scalar_origin != _occurrence_cell(graph, constant)
-                or book.latest_ref(scalar_base.page, scalar_base.row) != scalar_base
-                or book.latest_ref(scalar_origin.page, scalar_origin.row) != scalar_origin
-                or not literal_sources or any(ref.page != SOURCE_LITERAL_VALUE
-                    or book.latest_ref(ref.page, ref.row) != ref
-                    or scalar_base not in {parent for parent, _ in book.edges_into(ref)}
-                    for ref in literal_sources)):
+        one = integer_literal(graph, seed_inputs[1], 1) if include_add else ()
+        if include_add and not one:
             return ()
         calls = tuple(
             item for item in powers.callee.items if isinstance(item, PlanCall)
@@ -1119,9 +1146,9 @@ def numpy_powers_seed_multiply_sources(book, caller, plan, prefix_shell, root_ca
         )
         if not received or receiver not in received:
             return ()
-        proved.append((multiply, tuple(dict.fromkeys((
-            *ancestry, *returned, *seed_path, *multiply_path, scalar, scalar_base, scalar_origin,
-            *literal_sources, *received, *dispatch,
+        proved.append((seed if include_add else multiply, tuple(dict.fromkeys((
+            *ancestry, *returned, *seed_path, *multiply_path, *zero, *one,
+            *received, *dispatch,
         )))))
     return tuple(proved)
 
