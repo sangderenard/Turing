@@ -14451,6 +14451,7 @@ def lower_tensor_calls_to_repository_ssa(
                 # none), and each span is then conformed to the result's
                 # runtime geometry before the selection runs over it.
                 broadcast_pair = tuple(data_args)
+                checked_float_equal = False
                 if (operation == "where" and len(data_args) == 3
                         and select_geometry is None
                         and instruction.res is not None):
@@ -14839,14 +14840,20 @@ def lower_tensor_calls_to_repository_ssa(
                             (*axis_indices, *alignment_values,
                              *dimensions, *count_values),
                         ))
-                        if operation == "where" and len(broadcast_pair) == 2:
-                            # Each span arm is conformed to the selection's
-                            # runtime geometry by the typed broadcast kernel
-                            # of its own element (a Boolean mask stays one
-                            # byte per element: broadcast_bool); the rank-0
-                            # arm is read once. The selection then runs over
-                            # one shared geometry, as a declared Sum's
-                            # same-shape selection does.
+                        result_fact = posted_ssa_value_fact(function, int(result.id), book=book)
+                        checked_float_equal = (
+                            operation == "equal"
+                            and result_fact is not None
+                            and result_fact.dtype == result_fact.physical_dtype == "bool"
+                            and result_fact.storage == "span" and result_fact.rank == broadcast_rank
+                            and all(fact.dtype == fact.physical_dtype == "float64"
+                                    for fact in operand_facts)
+                            and private_dynamic_result(result)
+                        )
+                        if checked_float_equal or (operation == "where" and len(broadcast_pair) == 2):
+                            # Raw equality and selection both consume conformed
+                            # spans. Each operand retains its physical element
+                            # type while its data takes the checked output shape.
                             from .concordance_declarations import (
                                 TENSOR_ELEMENTWISE_EXTENT_BINDING as _CONFORM_EXTENT,
                                 TENSOR_SSA_LOWERING as _CONFORM_STAGE,
@@ -14858,10 +14865,10 @@ def lower_tensor_calls_to_repository_ssa(
                                 function_scope_of as _conform_scope,
                             )
                             pair_ids = {int(value.id) for value in broadcast_pair}
-                            conformed_select = []
+                            conformed_operands = []
                             for operand in data_args:
                                 if int(operand.id) not in pair_ids:
-                                    conformed_select.append(operand)
+                                    conformed_operands.append(operand)
                                     continue
                                 operand_fact = posted_ssa_value_fact(
                                     function, int(operand.id), book=book,
@@ -14931,35 +14938,34 @@ def lower_tensor_calls_to_repository_ssa(
                                     "shape": output_shape, "rank": rank,
                                     "element_count": count,
                                 }
-                                conformed_select.append(conformed)
-                            data_args = conformed_select
-                            instruction.args = list(conformed_select)
-                            select_cells = tuple(dict.fromkeys((
-                                *geometry_cells, *static_cells,
-                                *(ssa_value_identity_cell(
-                                    function, int(value.id), book=book,
-                                ) for value in (
-                                    *conformed_select, result,
-                                    output_shape, rank, count,
-                                )),
-                            )))
-                            if any(cell is None for cell in select_cells):
-                                raise ValueError(
-                                    "broadcast selection lost its exact SSA cells"
+                                conformed_operands.append(conformed)
+                            data_args = conformed_operands
+                            instruction.args = list(conformed_operands)
+                            if operation == "where":
+                                select_cells = tuple(dict.fromkeys((
+                                    *geometry_cells, *static_cells,
+                                    *(ssa_value_identity_cell(
+                                        function, int(value.id), book=book,
+                                    ) for value in (
+                                        *conformed_operands, result,
+                                        output_shape, rank, count,
+                                    )),
+                                )))
+                                if any(cell is None for cell in select_cells):
+                                    raise ValueError(
+                                        "broadcast selection lost its exact SSA cells"
+                                    )
+                                book.post(
+                                    _CONFORM_EXTENT,
+                                    (_conform_scope(function), function.name,
+                                     int(result.id)),
+                                    ("where", *(int(value.id) for value in conformed_operands),
+                                     int(output_shape.id), int(rank.id), int(count.id)),
+                                    stage=_CONFORM_STAGE,
+                                    provenance=_ConformDerived(select_cells),
+                                    mode=_ConformMode.CONCORD,
                                 )
-                            book.post(
-                                _CONFORM_EXTENT,
-                                (_conform_scope(function), function.name,
-                                 int(result.id)),
-                                ("where", *(int(value.id) for value in conformed_select),
-                                 int(output_shape.id), int(rank.id), int(count.id)),
-                                stage=_CONFORM_STAGE,
-                                provenance=_ConformDerived(select_cells),
-                                mode=_ConformMode.CONCORD,
-                            )
-                            select_geometry = (
-                                (output_shape, rank, count), select_cells,
-                            )
+                                select_geometry = ((output_shape, rank, count), select_cells)
                 from .ssa_record_return_state import posted_ssa_value_fact
                 result_physical = posted_ssa_value_fact(
                     function, int(result.id), book=book,
@@ -17992,7 +17998,8 @@ def lower_tensor_calls_to_repository_ssa(
                         function_scope_of, posted_ssa_value_fact,
                     )
                     kept_count = (
-                        unary_geometry[0][2] if unary_geometry is not None
+                        mixed_runtime_geometry[int(result.id)] if checked_float_equal
+                        else unary_geometry[0][2] if unary_geometry is not None
                         else scalar_geometry[2][0][2]
                         if scalar_geometry is not None
                         and book.latest_ref(

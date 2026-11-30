@@ -8739,7 +8739,8 @@ class CorrelationTable:
                         physical = posted_ssa_value_fact(
                             function, source_id, book=book,
                         )
-                        return (not float_call or physical is not None
+                        return (not (float_call or float_equal)
+                                or physical is not None
                                 and physical.physical_dtype == "float64"
                                 and physical.storage == "span")
                     if not float_call:
@@ -9000,6 +9001,18 @@ class CorrelationTable:
                     ) == signature
                     and len(source.args) == 2
                 )
+                # Raw equality keeps its Boolean result while the checked
+                # operands use the float64 broadcast kernel.
+                float_equal = (
+                    operation == "equal"
+                    and source is not None
+                    and _SHAPED_SSA_OPERATIONS.get(source.op) == "equal"
+                    and len(source.args) == 2
+                    and wide_fact.dtype == wide_fact.physical_dtype == "float64"
+                    and narrow_fact.dtype == narrow_fact.physical_dtype == "float64"
+                    and result_fact.dtype == result_fact.physical_dtype == "bool"
+                    and output_desc.dtype == "bool"
+                )
                 # The float lane lowers the authored binary to the incumbent
                 # binary_double Call. Its result is still the logical tensor;
                 # output argument 2 is the distinct owned data carrier.
@@ -9028,7 +9041,7 @@ class CorrelationTable:
                     and len(source.args) == 3
                 )
                 valid = valid and (
-                    (raw_int64 or float_call or selection)
+                    (raw_int64 or float_call or float_equal or selection)
                     and helper_call is not None
                     and helper_call.attributes.get("callee") == helper_name
                     and len(helper_call.args) == 5
@@ -9155,7 +9168,7 @@ class CorrelationTable:
                     if valid:
                         broadcast_callee = (
                             None if selection
-                            else "broadcast_double" if float_call
+                            else "broadcast_double" if float_call or float_equal
                             else "broadcast_int64"
                         )
                         input_geometry = tuple(
@@ -9184,6 +9197,44 @@ class CorrelationTable:
                                 strict=True,
                             ))
                         )
+                if valid and float_equal:
+                    checked_block = function.blocks[pass_name]
+                    owners = book.page(TENSOR_OWNED_HEAP_BINDING)
+                    boolean_owner = owners.latest(row)
+                    valid = (
+                        output_desc.data_value_id is not None
+                        and output_desc.heap_owner_value_id is not None
+                        and boolean_owner == (
+                            output_desc.data_value_id, output_desc.heap_owner_value_id,
+                            output_count, "bool",
+                        )
+                        and definitions[row[2]][0][0] is checked_block
+                    )
+                    carriers = {output_desc.data_value_id}
+                    for broadcast_call in broadcast_calls:
+                        value_id = int(broadcast_call.res.id)
+                        conformed = table.by_id(value_id)
+                        physical = posted_ssa_value_fact(function, value_id, book=book)
+                        carrier = int(broadcast_call.args[1].id)
+                        valid = (
+                            valid and len(broadcast_call.args) == 6
+                            and definitions[value_id][0][0] is checked_block
+                            and checked_block.instrs.index(broadcast_call)
+                            < checked_block.instrs.index(source)
+                            and carrier not in carriers
+                            and conformed is not None and conformed.data_value_id == carrier
+                            and conformed.heap_owner_value_id is not None
+                            and (conformed.shape_value_id, conformed.rank_value_id,
+                                 conformed.element_count_value_id)
+                            == (output_shape, output_rank, output_count)
+                            and owners.latest((*row[:2], value_id)) == (
+                                carrier, conformed.heap_owner_value_id, output_count, "float64",
+                            )
+                            and physical is not None
+                            and (physical.physical_dtype, physical.storage, physical.rank)
+                            == ("float64", "span", wide_fact.rank)
+                        )
+                        carriers.add(carrier)
                 if valid and narrow_fact.rank == wide_fact.rank:
                     valid = aligned == narrow_shape
                 elif valid:
