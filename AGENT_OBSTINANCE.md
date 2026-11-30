@@ -935,3 +935,12 @@ and failed with exit 128 in the MCP checkout. It made no repository change.
 The cost was one failed command and an avoidable violation of the user's
 narrow instruction. Inspecting the helper and passing its `--branch` option
 would have kept Git CLI out of the command path.
+
+## 2026-11-29 — direct clang adapter in the ASCII demo
+
+I compiled a bespoke raster, glyph selection and animation adapter directly
+with clang when the owner wanted the demo to exercise Turing. I also tested
+plain float64 SSA in the WGSL emitter before trying the two-limb source
+contract. Correcting those choices required rebuilding the release, adding
+the missing row-wise argmax lowering, and checking the actual Studio frame
+capture instead of just a synthetic GL canvas.

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import time
 import numpy as np
 from src.rendering.render_chooser import RenderChooser
+
+
+def roll_displacement(t: float, period: float, extent: float):
+    return math.sin(6.283185307179586 * t / period) * extent / 4.0
 
 
 def roll_image(img: np.ndarray, t: int, period_y: int, period_x: int) -> np.ndarray:
@@ -14,8 +19,8 @@ def roll_image(img: np.ndarray, t: int, period_y: int, period_x: int) -> np.ndar
     respective axes.  The shifts are quarter amplitude of the image size.
     """
 
-    shift_y = int(np.sin(2 * np.pi * t / period_y) * img.shape[0] / 4)
-    shift_x = int(np.sin(2 * np.pi * t / period_x) * img.shape[1] / 4)
+    shift_y = int(roll_displacement(t, period_y, img.shape[0]))
+    shift_x = int(roll_displacement(t, period_x, img.shape[1]))
     return np.roll(np.roll(img, shift_y, axis=0), shift_x, axis=1)
 
 

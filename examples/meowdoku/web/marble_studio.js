@@ -219,19 +219,22 @@ function transparentMesh(faces) {
   const result=mesh(faces),buffer=gl.createBuffer();
   result.buffers.push(buffer);result.indexBuffer=buffer;
   result.centres=triangleCentres(faces);result.sortAxis=null;
+  result.slabFaces=new Map();
+  faces.forEach((face,i)=>{if(face.tabletop)result.slabFaces.set(i,face[4][0]);});
   gl.bindVertexArray(result.vao);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);
   gl.bindVertexArray(null);
   return result;
 }
 function drawTransparent(result,modelView,setCategory=null) {
   gl.bindVertexArray(result.vao);
-  const axis=[modelView[2],modelView[6],modelView[10]];
-  if(!result.sortAxis||axis.some((v,k)=>v!==result.sortAxis[k])) {
+  // Centroid depths depend on view direction. Slab facing also depends on eye position.
+  const sortView=result.slabFaces?.size?modelView:[modelView[2],modelView[6],modelView[10]];
+  if(!result.sortAxis||sortView.some((v,k)=>v!==result.sortAxis[k])) {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,result.indexBuffer);
-    const order=transparentTriangleOrder(result.centres,modelView);
+    const order=transparentTriangleOrder(result.centres,modelView,result.slabFaces);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,order,gl.DYNAMIC_DRAW);
     result.sortedCategoryRuns=fieldCategoryRuns(result.categories,order);
-    result.sortAxis=axis;
+    result.sortAxis=Array.from(sortView);
   }
   if(setCategory)for(const run of result.sortedCategoryRuns) {
     setCategory(run.category);gl.drawElements(gl.TRIANGLES,run.count,gl.UNSIGNED_INT,run.first*4);
@@ -965,7 +968,14 @@ function rebuildTable() {
   dispose(tableOpaque); const opaque=[]; tableTransparentFaces=[];
   // Free-standing gobos share the existing furniture partition and world-space
   // glass sort, including when their front and back use different materials.
-  for(const face of [...withSceneCategory(tableFaces(),STUDIO_SCENE_PART_GROUP.table),
+  const table=[];
+  tableFaces("studio",part=>{
+    for(const face of withSceneCategory(part.faces,STUDIO_SCENE_PART_GROUP.table)) {
+      face.tabletop=part.id==="slab";
+      table.push(face);
+    }
+  });
+  for(const face of [...table,
     ...withSceneCategory(programmerFaces(),STUDIO_SCENE_PART_GROUP.programmer),
     ...withSceneCategory(goboFaces(),STUDIO_SCENE_PART_GROUP.gobo)])
     (isOpaquePreviewMaterial(read("pbr",face[3],5),read("pbr",face[3],7))?opaque:tableTransparentFaces).push(face);

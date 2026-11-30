@@ -11,7 +11,7 @@ export function phongCaptureFilename(type,date=new Date()) {
   return `marble-phong-${date.toISOString().replace(/[-:.]/g,'')}.${ext}`;
 }
 
-export function createPhongCapture({canvas,makeCanvas=()=>document.createElement('canvas'),
+export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=>document.createElement('canvas'),
   Recorder=globalThis.MediaRecorder,now=()=>performance.now(),setTimer=setTimeout,clearTimer=clearTimeout,
   onState=()=>{},onArtifact=()=>{},limits=PHONG_CAPTURE_LIMITS}={}) {
   if(!canvas)throw Error('The displayed Studio canvas is required.');
@@ -19,14 +19,14 @@ export function createPhongCapture({canvas,makeCanvas=()=>document.createElement
   const mime=phongRecordingMime(Recorder);
   function emit(text){if(!disposed)onState({text,photoPending:!!photo,videoState:video?.state??'idle',ready,videoSupported:!!mime});}
   function dimensions(){
-    const {width,height}=canvas;
+    const {width,height}=frameSource();
     if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<1||height<1||width*height>limits.pixels)
       throw Error('Capture needs a canvas between 1 and 16 million pixels. Reduce the window size.');
     return {width,height};
   }
   function surface(){const size=dimensions(),target=makeCanvas();target.width=size.width;target.height=size.height;
     const context=target.getContext('2d',{alpha:false});if(!context)throw Error('Canvas capture is unavailable.');
-    context.drawImage(canvas,0,0);return {target,context,...size};}
+    context.drawImage(frameSource(),0,0);return {target,context,...size};}
   function release(v){clearTimer(v.timer);clearTimer(v.watchdog);for(const track of v.stream?.getTracks()??[])track.stop();
     if(v.target){v.target.width=1;v.target.height=1;}}
   function finish(v,error=null){
@@ -112,8 +112,8 @@ export function createPhongCapture({canvas,makeCanvas=()=>document.createElement
         v.timer=setTimer(()=>stop('Recording stopped at the two-minute limit.'),limits.seconds*1000);
         emit(`Recording Phong at up to ${v.fps} fps, ${v.width} × ${v.height}. No audio. Stop to save.`);
       }
-      if(canvas.width!==v.width||canvas.height!==v.height){stop('Recording stopped because the preview size changed.');return;}
-      const time=now();if(time-v.lastFrame>=1000/v.fps){v.context.drawImage(canvas,0,0);v.track?.requestFrame?.();v.lastFrame=time;v.frames++;}
+      if(frameSource().width!==v.width||frameSource().height!==v.height){stop('Recording stopped because the preview size changed.');return;}
+      const time=now();if(time-v.lastFrame>=1000/v.fps){v.context.drawImage(frameSource(),0,0);v.track?.requestFrame?.();v.lastFrame=time;v.frames++;}
     }catch(error){finish(v,error);}
     else if(first&&!photo&&!v)emit('Ready. Capture the Phong canvas without starting a ray job.');
   }
@@ -127,7 +127,26 @@ export function createPhongCapture({canvas,makeCanvas=()=>document.createElement
 export function mountPhongCapture({doc=document,canvas,gl,urls=URL,...options}) {
   const $=id=>doc.getElementById(id),photo=$('phong-capture-photo'),start=$('phong-capture-start'),stop=$('phong-capture-stop'),fps=$('phong-capture-fps');
   const links=new Map();
-  const capture=createPhongCapture({canvas,...options,onState(state){
+  const picker=$('phong-ascii-profile'), columns=$('phong-ascii-width'), image=$('phong-ascii-image');
+  let pass=null, generation=0, loading=false;
+  const status=$('phong-ascii-status');
+  async function selectPass(){
+    const version=++generation;
+    if(capture.state.videoState!=='idle')capture.stop('Recording stopped on filter change.').catch(report);
+    pass=null;loading=!!picker.value;image.hidden=true;status.textContent='';
+    if(!picker.value)return;
+    capture.fail(new Error('Waiting for the selected ASCII classifier.'));
+    status.textContent='Loading ASCII classifier…';
+    try{
+      const {createAsciiPass}=await import('./ascii-motion-pass.js');
+      const selected=await createAsciiPass(picker.value);
+      if(version===generation){loading=false;pass=selected;status.textContent='Waiting for a completed Phong frame.';}
+    }catch(error){if(version===generation){loading=false;picker.value='';status.textContent=error.message;}}
+  }
+  picker?.addEventListener('change',selectPass);
+  columns?.addEventListener('change',()=>{if(capture.state.videoState!=='idle')capture.stop('Recording stopped on grid change.').catch(report);});
+  function frameSource(){return pass && !image.hidden ? image : canvas;}
+  const capture=createPhongCapture({canvas,frameSource,...options,onState(state){
     $('phong-capture-status').textContent=state.text;
     photo.disabled=!gl||!state.ready||state.photoPending;
     start.disabled=!gl||!state.ready||!state.videoSupported||state.videoState!=='idle';
@@ -150,5 +169,18 @@ export function mountPhongCapture({doc=document,canvas,gl,urls=URL,...options}) 
   });
   photo.disabled=start.disabled=true;stop.disabled=true;
   if(!capture.state.videoSupported)$('phong-capture-status').textContent='This browser supports PNG photos but not video recording.';
+  const completedFrame=capture.frame;
+  capture.frame=()=>{
+    if(loading)return;
+    if(pass){
+      try{
+        pass.draw(canvas,image.getContext('2d'),Number(columns.value));
+        if(image.hidden){image.hidden=false;status.textContent='ASCII preview, PNG and video use the completed Phong frame.';}
+      }catch(error){pass=null;image.hidden=true;picker.value='';status.textContent=error.message;
+        capture.fail(error);return;}
+    }
+    completedFrame();
+  };
   return capture;
+
 }

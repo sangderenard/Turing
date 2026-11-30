@@ -1,3 +1,4 @@
+import {defaultStudioTable,studioTableFaces} from '../examples/meowdoku/web/marble_studio_table.js';
 import assert from "node:assert/strict";
 import {isOpaquePreviewMaterial,triangleCentres,transparentTriangleOrder} from "../examples/meowdoku/web/marble_glass_preview.js";
 assert(isOpaquePreviewMaterial(0,1),"opaque materials retain opaque pass");
@@ -13,4 +14,28 @@ assert.deepEqual([...transparentTriangleOrder(centres,identity)],[3,4,5,6,7,8,0,
 const reverse=[...identity];reverse[10]=-1;
 assert.deepEqual([...transparentTriangleOrder(centres,reverse)],[0,1,2,6,7,8,3,4,5]);
 assert.equal(transparentTriangleOrder([],identity).length,0);
+// Keep both sides of the slab and blend its exits first, also when the
+// camera crosses the tabletop without rotating. Other meshes keep their slots.
+const slabNormals=new Map();
+const table=studioTableFaces(defaultStudioTable(),{marble_milk_glass:0,black_felt:1},-5,part=>{
+  if(part.id==='slab')part.faces.forEach((face,i)=>slabNormals.set(i,face[4][0]));
+});
+const tableCentres=triangleCentres(table);
+const order=transparentTriangleOrder(tableCentres,identity);
+for(const eye of [[2,1,2],[2,-2,2],[0,-1.06,0]]) {
+  const view=identity.slice();
+  for(let k=0;k<3;k++)view[12+k]=-eye[k];
+  const sorted=transparentTriangleOrder(tableCentres,view,slabNormals);
+  const slab=[];
+  for(let k=0;k<sorted.length;k+=3) {
+    const id=sorted[k]/3;
+    if(!slabNormals.has(id))assert.equal(sorted[k],order[k]);
+    else slab.push(id);
+    assert.equal(sorted[k+1],sorted[k]+1);
+    assert.equal(sorted[k+2],sorted[k]+2);
+  }
+  assert.equal(new Set(slab).size,12);
+  const facing=slab.map(id=>Number(slabNormals.get(id).reduce((sum,n,k)=>sum+n*(eye[k]-tableCentres[id][k]),0)>0));
+  assert.deepEqual(facing,[...facing].sort());
+}
 console.log("PASS preview transparency: opaque/transparent partition and camera-dependent back-to-front triangles");
