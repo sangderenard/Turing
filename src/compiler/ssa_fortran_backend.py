@@ -992,6 +992,7 @@ class _FunctionEmitter:
         callee_native_symbols: Mapping[str, str] | None = None,
         extent_namespace: str = "",
         release_heap_owners: bool = False,
+        owned_sequence_result=None,
         dynamic_extent_aliases: Mapping[int, int] | None = None,
         owned_tensor_bindings: Mapping[str, Sequence[Any]] | None = None,
     ):
@@ -1325,6 +1326,7 @@ class _FunctionEmitter:
         self._heap_views: set[int] = set(self._heap_elements)
         self._heap_indexed: set[int] = set()
         self.release_heap_owners = bool(release_heap_owners)
+        self.owned_sequence_result = owned_sequence_result
         from .compiled_program_api import is_frame_workspace
         source_parameter_names = {
             int(value_id): str(name)
@@ -1873,7 +1875,7 @@ class _FunctionEmitter:
             return f"{carrier}_v"
         return f"{carrier}_v(1:int({self._operand(SSAValue(count, 'int32', ()))}, c_int))"
 
-    def _call_operand(self, value: SSAValue, *, array_expected: bool) -> str:
+    def _call_operand(self, value: SSAValue, *, array_expected: bool, formal: SSAValue | None) -> str:
         """Render one call operand, folding a repository address to a section.
 
         SSA represents a selected nested row as ``GetElementPtr(child, off)``.
@@ -1883,6 +1885,11 @@ class _FunctionEmitter:
         temporary copy or runtime object.
         """
 
+        # An append helper takes the mutable pointer cell so growth can replace
+        # the allocation. An ordinary numeric array formal takes its elements.
+        if (formal is not None and formal.dtype == "ptr" and int(value.id) in self._heap_elements
+                and (formal.accounting or {}).get("heap_element_dtype") is not None):
+            return self._operand(value)
         if array_expected:
             producer = self._address_producers.get(int(value.id))
             if producer is not None:
@@ -3214,7 +3221,7 @@ class _FunctionEmitter:
         for argument_index, value in enumerate(instr.args):
             array_expected = argument_index in array_positions
             operand = self._call_operand(
-                value, array_expected=array_expected
+                value, array_expected=array_expected, formal=self._resolved_formal(str(callee), argument_index)
             )
             if not array_expected:
                 operand = self._coerce_call_operand(
@@ -3366,7 +3373,7 @@ class _FunctionEmitter:
         call_operands = []
         for position, value in enumerate(instr.args):
             operand = self._call_operand(
-                value, array_expected=position in array_positions
+                value, array_expected=position in array_positions, formal=self._resolved_formal(callee, position)
             )
             typed = self._typed(value)
             if position not in array_positions and tuple(typed.shape):
@@ -5444,7 +5451,7 @@ class _FunctionEmitter:
         return None
 
     # -- statement emission ------------------------------------------------
-    def _entry_heap_release_lines(self) -> list[str]:
+    def _entry_heap_release_lines(self, *, success=False) -> list[str]:
         """Release the entry frame's heap arenas on every exit.
 
         The entry owns its frame's heap, as the C and LLVM wrappers do:
@@ -5459,6 +5466,8 @@ class _FunctionEmitter:
             f"    call turing_heap_release({_name(argument)})"
             for argument in self.function.args
             if int(argument.id) in self._frame_heap_owner_ids
+            and not (success and self.owned_sequence_result is not None
+                     and int(argument.id) == self.owned_sequence_result.owner_id)
         ]
 
     def _emit_block(self, block: BasicBlock, body: list[str]) -> None:
@@ -5589,7 +5598,7 @@ class _FunctionEmitter:
                             f"    {_name(output)} = "
                             f"{_name(SSAValue(carrier, 'ptr', ()))}"
                         )
-                body.extend(self._entry_heap_release_lines())
+                body.extend(self._entry_heap_release_lines(success=not instr.attributes.get("fault_exit")))
                 body.append("    return")
                 continue
 
@@ -5934,7 +5943,9 @@ class _FunctionEmitter:
                     "new output; a heap sequence result has no Fortran ABI",
                 ))
         if self.release_heap_owners and any(
-            int(value.id) in self._heap_elements for value in self.outputs
+            int(value.id) in self._heap_elements and (
+                self.owned_sequence_result is None or int(value.id) != self.owned_sequence_result.data_id
+            ) for value in self.outputs
         ):
             self.shortfalls.append(FortranShortfall(
                 "Ret", "",
@@ -6351,6 +6362,7 @@ def emit_function(
     callee_native_symbols: Mapping[str, str] | None = None,
     extent_namespace: str = "",
     release_heap_owners: bool = False,
+    owned_sequence_result=None,
     dynamic_extent_aliases: Mapping[int, int] | None = None,
     owned_tensor_bindings: Mapping[str, Sequence[Any]] | None = None,
 ) -> FortranSubroutine:
@@ -6409,6 +6421,7 @@ def emit_function(
         callee_native_symbols=callee_native_symbols,
         extent_namespace=extent_namespace,
         release_heap_owners=release_heap_owners,
+        owned_sequence_result=owned_sequence_result,
         dynamic_extent_aliases=dynamic_extent_aliases,
         owned_tensor_bindings=owned_tensor_bindings,
     ).emit()
@@ -7742,6 +7755,7 @@ def emit_module(
     # particular, aggregate loads frequently carry no dtype occurrence of
     # their own, while logical consumers provide stronger evidence than a
     # provisional numeric default inherited from Python scalar handling.
+    variadic_spans = {}
     function_value_dtypes: dict[str, dict[int, str]] = {}
     logical_dtype_ids: dict[str, set[int]] = {}
     for function_name, function in functions.items():
@@ -7811,6 +7825,19 @@ def emit_module(
                 # integer and be compared with zero at emission.
         for value_id in logical_ids:
             dtypes[value_id] = "bool"
+        variadic = function.metadata.get("variadic_positional_parameter")
+        table = module_sequence_tables.get(function_name)
+        if variadic and table is not None:
+            parameter_ids = dict(function.metadata.get("parameter_names", ()))
+            sid = parameter_ids.get(variadic)
+            descriptor = table.sequences.get(sid)
+            if (descriptor is not None and descriptor.heap_owner_value_id is None
+                    and tuple(descriptor.column_value_ids) == (sid,)
+                    and tuple(descriptor.column_dtypes) == ("int64",) and dtypes.get(sid) in ("int", "int64")):
+                # *values: int is an array of the descriptor's int64 elements.
+                # The generic SSA integer spelling alone would emit a 32-bit array.
+                dtypes[sid] = descriptor.column_dtypes[0]
+                variadic_spans[function_name] = {"parameter": variadic, "sequence_id": sid}
         function_value_dtypes[str(function_name)] = dtypes
         logical_dtype_ids[str(function_name)] = logical_ids
 
@@ -8176,6 +8203,14 @@ def emit_module(
         if instruction.op in {"Call", "call"}
     }
 
+    from . import fortran_owned_result
+    owned_results = {}
+    if isinstance(module, IRModule):
+        for function_name in functions.keys() - called_functions:
+            result = fortran_owned_result.single_result(module, function_name, named_outputs.get(function_name, ()))
+            if result is not None:
+                owned_results[function_name] = result
+
     def emit_subroutines(
         signatures: Mapping[str, Sequence[str]],
         formal_dtypes: Mapping[str, Sequence[str]] | None = None,
@@ -8219,6 +8254,7 @@ def emit_module(
                 callee_native_symbols=native_symbols,
                 extent_namespace=extent_namespaces[function_name],
                 release_heap_owners=function_name not in called_functions,
+                owned_sequence_result=owned_results.get(function_name),
                 dynamic_extent_aliases=extent_aliases.get(function_name, {}),
                 owned_tensor_bindings=owned_tensor_bindings,
             )
@@ -8478,6 +8514,20 @@ def emit_module(
             })
         if surfaces:
             sequence_output_surfaces[function_name] = surfaces
+    owned_result_contracts = {}
+    for ordinal, entry in enumerate(entry_points):
+        result = owned_results.get(entry.name)
+        if result is None:
+            continue
+        procedure = f"turing_result_release_{ordinal}"
+        occupied = {symbol.casefold() for symbol in native_symbols.values()}
+        while procedure.casefold() in occupied:
+            procedure += "_r"
+        if entry.symbol + "_release_owned_results" in functions:
+            raise FortranEmissionError(f"owned-result release symbol collides with an entry of {name}")
+        release_source, contract = fortran_owned_result.publish_release(entry, result, procedure)
+        lines[-1:-1] = release_source
+        owned_result_contracts[entry.name] = contract
     sequence_runtime_bindings: dict[str, list[dict[str, Any]]] = {}
     sequence_source_transforms = {
         function_name: {
@@ -8570,6 +8620,10 @@ def emit_module(
                 *parameter.extents,
             )))
             for extent in parameter_extents:
+                # A source span's length cell has the same authored name, but its
+                # one physical slot stays one even when the returned bytes grow.
+                if function_name in owned_results and extent == "extent_1" and parameter.shape == (1,):
+                    continue
                 if extent in extent_runtime_policies:
                     extent_runtime_policies[extent] = (
                         f"source_length:{parameter.source_name}"
@@ -8815,6 +8869,8 @@ def emit_module(
                 "turing.repository-ssa-sequence-output-surfaces.v1"
             ),
             "sequence_output_surfaces": sequence_output_surfaces,
+            **({"variadic_spans": variadic_spans} if variadic_spans else {}),
+            **({"owned_sequence_results": owned_result_contracts} if owned_result_contracts else {}),
             "sequence_runtime_binding_schema": (
                 "turing.repository-ssa-sequence-runtime-bindings.v1"
             ),
@@ -9166,7 +9222,7 @@ _FORTRAN_ABI_NUMPY_DTYPES["c_void_p"] = np.dtype(np.uintp)
 class FortranCoreExecution:
     """Allocated buffers and a bound packed entry, mirroring the LLVM face."""
 
-    def __init__(self, buffers, entry, pointers, count, slots=()):
+    def __init__(self, buffers, entry, pointers, count, slots=(), owned_result=None, release=None):
         self.buffers = buffers
         self._entry = entry
         self._pointers = pointers
@@ -9174,10 +9230,19 @@ class FortranCoreExecution:
         # Pointer-table entries do not own their NumPy allocations. Extent
         # cells also need to live through every repeated native invocation.
         self._slots = tuple(slots)
+        self._owned_result = owned_result
+        self._release = release
+        self._physical_buffers = dict(buffers) if owned_result else None
 
     def run(self) -> "FortranCoreExecution":
         if not self._entry(self._pointers, self._count):
             raise RuntimeError("packed Fortran entry rejected its arguments")
+        if self._owned_result is not None:
+            from .runtime_abi import copy_owned_sequence_results
+            try:
+                self.buffers.update(copy_owned_sequence_results(self._physical_buffers, (self._owned_result,)))
+            finally:
+                self._release(self._pointers)
         return self
 
 
@@ -9196,6 +9261,8 @@ class FortranCoreNative:
     #: its own runtime, and unloading it takes the process down, so a library
     #: is loaded once, never unloaded, and re-used by every later variant that
     #: resolves to the same path.
+    _owned_contract = None
+    _release = None
     _LIBRARIES: dict = _native_residency._RESIDENT
     # ``os.add_dll_directory`` search handles are active only while the handle
     # lives.  The compiled API already publishes the exact runtime dependency
@@ -9212,22 +9279,17 @@ class FortranCoreNative:
         symbol = f"{entry_record.symbol}__packed"
         resolved = str(Path(library_path).resolve())
         library = FortranCoreNative._LIBRARIES.get(resolved)
+        metadata = {} if api is None else dict(api.metadata)
+        published_path = Path(resolved).with_suffix(".api.yaml")
+        # The library publishes its loader paths and ownership/release metadata
+        # beside its executable, including when a caller has just its entry.
+        if published_path.is_file() and (api is None or library is None):
+            from .compiled_program_api import load_api
+
+            metadata.update(load_api(published_path).get("metadata") or {})
+        self._metadata = metadata
         if library is None:
             if os.name == "nt" and hasattr(os, "add_dll_directory"):
-                metadata = {} if api is None else dict(api.metadata)
-                # Compilation appends its selected runtime paths to the API it
-                # publishes beside the DLL.  Callers often still hold the
-                # emitter's pre-build API object, so the artifact's own exact
-                # contract is authoritative for loader dependencies.
-                published_path = Path(resolved).with_suffix(".api.yaml")
-                if published_path.is_file():
-                    from .compiled_program_api import load_api
-
-                    published = load_api(published_path)
-                    metadata = {
-                        **metadata,
-                        **dict(published.get("metadata") or {}),
-                    }
                 for dependency in metadata.get("runtime_dependencies", ()):
                     dependency_path = Path(str(dependency["path"])).resolve()
                     directory = str(dependency_path.parent)
@@ -9243,6 +9305,11 @@ class FortranCoreNative:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t,
         ]
         self._packed = function
+        self._owned_contract = metadata.get("owned_sequence_results", {}).get(entry_record.name)
+        self._release = None
+        if self._owned_contract:
+            from .fortran_owned_result import bind_release
+            self._release = bind_release(library, self._owned_contract)
 
     def prepare_execution(self, feeds, *, extent_overrides=None) -> FortranCoreExecution:
         import ctypes
@@ -9278,7 +9345,8 @@ class FortranCoreNative:
                 fed = feeds.get(value_id)
                 count = _element_count(parameter, extents)
                 if fed is None:
-                    if parameter.role in {"input", "inout"}:
+                    owned_data = self._owned_contract and value_id == self._owned_contract["ports"][0]
+                    if parameter.role in {"input", "inout"} and not owned_data:
                         raise ValueError(f"missing Fortran feed {value_id}")
                     held = np.zeros(count, dtype=dtype)
                 else:
@@ -9290,7 +9358,7 @@ class FortranCoreNative:
         # Local sequence workspaces are caller-owned in Fortran. Publish the
         # capacity of the actual allocations through the EXISTING descriptor,
         # just as C/LLVM publish their privately owned root allocations.
-        metadata = {} if self._api is None else dict(self._api.metadata)
+        metadata = self._metadata if hasattr(self, "_metadata") else self._api.metadata
         descriptors = {int(item["sequence_id"]): item for item in
             (metadata.get("sequence_tables") or {}).get(self._entry_record.name, ())}
         pointer_parameters = {
@@ -9336,4 +9404,5 @@ class FortranCoreNative:
         ))
         return FortranCoreExecution(
             buffers, self._packed, pointers, len(slots), slots,
+            self._owned_contract["ports"] if self._owned_contract else None, self._release,
         )

@@ -29936,7 +29936,9 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 "ProcessGraph function extraction requires its authoritative "
                 "BitTensorMemoryGraph topology"
             )
-        function_graph.G = graph.G._induced_copy(included)
+        # A lexical body is a cut of the whole source graph. Its physical
+        # arena grows with its own records through the normal allocator.
+        function_graph.G = graph.G._induced_copy(included, inherit_capacity=False)
         function_graph.MG = function_graph.G.bit_tensor_memory_graph
         # NetworkX copies each node-data dictionary but not mutable values
         # nested inside it.  Topology normalization writes the ``attributes``

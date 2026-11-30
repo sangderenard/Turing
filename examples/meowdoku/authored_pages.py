@@ -8,6 +8,7 @@ file. A release marker controls both feed membership and direct reads.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import json
@@ -460,22 +461,59 @@ def product_origin(configured, request_host, *, site_origin=None):
     return "https://" + host.lower() + (":" + port if port else "")
 
 
-def _product_frame(title, url):
+FRAME_HOST = (Path(__file__).parent / "web" / "product-frame-host.js").read_text(encoding="utf-8")
+FRAME_HOST_HASH = base64.b64encode(hashlib.sha256(FRAME_HOST.encode("utf-8")).digest()).decode("ascii")
+
+
+def _product_frame(title, url, origin, *, declared, fit="viewport"):
+    attributes = f' data-product-origin="{origin}" data-fit="{fit}"' if declared else ""
+    script = "<script>" + FRAME_HOST + "</script>" if declared else ""
     return (f'<iframe title="{title}" src="{url}" sandbox="allow-scripts allow-pointer-lock" '
-            'referrerpolicy="no-referrer" allowfullscreen></iframe>')
+            f'referrerpolicy="no-referrer" allowfullscreen{attributes}></iframe>' + script)
 
 
-def release_product_shell(db, page_id, origin):
-    """The site's script-free public frame. Only a release contributes a title and product URL."""
+def _public_record(db, page_id, origin):
     if not origin:
         raise PageError("separate product origin is unavailable", 503)
-    row = db.execute("SELECT title FROM authored_pages WHERE id=? AND stage='release'", (page_id,)).fetchone()
+    row = db.execute("SELECT title,page_contract,kind,bundle_inventory FROM authored_pages WHERE id=? AND stage='release'",
+                     (page_id,)).fetchone()
     if not row:
         replica = publication_reconciliation.release(db, page_id)
         if replica:
             row = replica[1]
     if not row or not PAGE_ID.fullmatch(page_id):
         raise PageError("page not found", 404)
+    return row
+
+
+def release_file_index(db, page_id, origin):
+    """Use only the sealed local or signed replicated inventory for the requested public release."""
+    from urllib.parse import quote
+    row = _public_record(db, page_id, origin)
+    if row["kind"] != "bundle":
+        raise PageError("no published bundle files", 404)
+    if "bundle_inventory" in row.keys():
+        files = json.loads(row["bundle_inventory"])
+    else:
+        files = {path: (info["bytes"], info["sha256"]) for path, info in row["assets"].items()}
+    items = []
+    for path, (size, digest) in sorted(files.items()):
+        url = origin + "/p/" + page_id + "/" + quote(path, safe="/") + "?download=1"
+        items.append(f'<li><a href="{url}" rel="noreferrer">{html.escape(path)}</a> · {size:,} bytes '
+                     f'<small><code>{html.escape(digest)}</code></small></li>')
+    title = html.escape(row["title"])
+    return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
+            f'content="width=device-width,initial-scale=1"><title>{title} files</title>'
+            '<style>body{font:1rem/1.5 system-ui;max-width:75rem;margin:1rem auto;padding:0 1rem}'
+            'li{margin:.65rem 0;overflow-wrap:anywhere}small{display:block}</style>'
+            f'<main><h1>{title} files</h1><a href="?view=product">Open product</a><ul>'
+            + "".join(items) + "</ul></main></html>").encode()
+
+
+def release_product_shell(db, page_id, origin):
+    """The site's isolated public product frame."""
+    row = _public_record(db, page_id, origin)
+    files_link = '<a href="?view=files">Product files</a>' if row["kind"] == "bundle" else ""
     title = html.escape(row["title"], quote=True)
     url = origin + "/p/" + page_id + "/"
     return f"""<!doctype html>
@@ -487,8 +525,8 @@ header{{display:flex;align-items:center;justify-content:space-between;gap:1rem;p
 h1{{font-size:1.125rem;margin:0;overflow-wrap:anywhere}}a{{flex:none}}
 iframe{{display:block;flex:1;width:100%;border:0}}
 </style></head><body><main><header><h1>{title}</h1>
-<a href="{url}" rel="noreferrer">Open full page</a></header>
-{_product_frame(title, url)}
+{files_link}<a href="{url}" rel="noreferrer">Open full page</a></header>
+{_product_frame(title, url, origin, declared=row["page_contract"] is not None)}
 </main></body></html>""".encode("utf-8")
 
 
@@ -522,7 +560,8 @@ def development_view(db, page_id, actor, caps, *, origin=None):
     product = ""
     if selected:
         url = origin + "/p/" + selected + "/"
-        product = _product_frame(title, url) + f'<p><a href="{url}" rel="noreferrer">Open full page</a></p>'
+        declared = descriptor(db, selected, site="release")["page_contract"] is not None
+        product = _product_frame(title, url, origin, declared=declared, fit="content") + f'<p><a href="{url}" rel="noreferrer">Open full page</a></p>'
     return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width,initial-scale=1"><title>{title}</title>'
             '<style>body{margin:0;font:1rem system-ui;color-scheme:light dark}main{padding:1rem}'

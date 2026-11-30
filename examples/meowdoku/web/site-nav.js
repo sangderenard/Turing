@@ -882,8 +882,7 @@ async function main() {
     link("Browse the site", "/browse", caps.has("dev_ui")),                        // /browse answers 403 without dev_ui (server.py _browse_get)
     link("Help: the manual", "/manual/", caps.has("view_site")),
     link("Repository world map", "/worldmap.html", caps.has("dev_ui")),
-    link("Math lab", "/mathlab.html", caps.has("compile_submit")),
-    link("Source divider", "/divider.html", caps.has("compile_submit")),
+    link("Turing compiler", "/compiler.html", caps.has("compile_submit")),
     link("Marble studio", "/marble_studio.html", caps.has("dev_ui")),
     link("T4 wave arena", "/wave_arena.html", caps.has("dev_ui")),
     link("Creature studio", "/mechanical_creature_studio.html", caps.has("dev_ui")),

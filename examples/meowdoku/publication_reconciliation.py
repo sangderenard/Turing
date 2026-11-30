@@ -163,13 +163,19 @@ def ingest(db, product_root, arrivals, mesh, writer):
     """Apply only complete immutable releases; any signed subset can arrive again after a partition."""
     if not isinstance(writer, str) or not DIGEST.fullmatch(writer):
         raise ValueError("expected a pinned 32-byte writer lineage")
+    def verified():
+        for path in arrivals:
+            if path.stat().st_size > records.MAX_ITEM:
+                raise ValueError("oversized mesh envelope")
+            yield mesh.open(path.read_bytes(), writer)
+    return _apply_verified(db, product_root, verified(), writer)
+
+
+def _apply_verified(db, product_root, messages, writer):
     root = Path(product_root).resolve() / "public-page-mesh" / writer
     root.mkdir(parents=True, exist_ok=True)
     decisions = []
-    for path in arrivals:
-        if path.stat().st_size > records.MAX_ITEM:
-            raise ValueError("oversized mesh envelope")
-        data = mesh.open(path.read_bytes(), writer)
+    for data in messages:
         if data.startswith(PREFERENCE):
             event = json.loads(data[len(PREFERENCE):])
             if (not isinstance(event, dict) or set(event) != {"id", "source_ref", "selected", "changed_at"}
@@ -303,7 +309,20 @@ def _owner(db, actor, source):
 
 def owner_versions(db, actor, source):
     _owner(db, actor, source)
-    return {**versions(db, source), "source_ref": records.source_ref(source)}
+    source_ref = records.source_ref(source)
+    # A replica is a candidate only after native verification and complete public
+    # asset ingestion. An equal title or account name never implies a shared source.
+    writers = db.execute("""
+        SELECT writer, peer_source_ref, MAX(linked) FROM (
+            SELECT writer, peer_source_ref, 1 AS linked FROM page_source_writers
+            WHERE source_page_id=?
+            UNION ALL
+            SELECT writer, source_ref, 0 FROM mesh_public_releases WHERE source_ref=?
+        ) GROUP BY writer, peer_source_ref ORDER BY writer, peer_source_ref
+    """, (source, source_ref))
+    return {**versions(db, source), "source_ref": source_ref,
+            "writers": [{"writer": writer, "peer_source_ref": peer_source, "linked": bool(linked)}
+                        for writer, peer_source, linked in writers]}
 
 
 def current(db, release_id):
@@ -335,7 +354,7 @@ def bind(db, actor, source, writer, peer_source, allow):
         else:
             db.execute("DELETE FROM page_source_writers WHERE source_page_id=? AND writer=? AND peer_source_ref=?",
                        (source, writer, peer_source))
-    return versions(db, source)
+    return owner_versions(db, actor, source)
 
 
 def select(db, actor, source, strategy, key, request_id=None):
@@ -358,6 +377,14 @@ def select(db, actor, source, strategy, key, request_id=None):
     return versions(db, source)
 
 
+def preference_records(db):
+    for event_id, source, selected, changed_at in db.execute(
+            "SELECT id,source_page_id,selected_release_id,changed_at FROM page_release_preferences"):
+        event = {"id": event_id, "source_ref": records.source_ref(source),
+                 "selected": selected, "changed_at": changed_at}
+        yield event_id, PREFERENCE + json.dumps(event, sort_keys=True).encode()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="action", required=True)
@@ -377,11 +404,8 @@ def main(argv=None):
             parser.error("invalid Nodus reader lineage")
         header = b"NRS1" + struct.pack("<I", len(args.reader)) + b"".join(bytes.fromhex(r) for r in args.reader)
         with closing(sqlite3.connect(args.accounts_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            for event_id, source, selected, changed_at in db.execute(
-                    "SELECT id,source_page_id,selected_release_id,changed_at FROM page_release_preferences"):
-                event = {"id": event_id, "source_ref": records.source_ref(source),
-                         "selected": selected, "changed_at": changed_at}
-                records._queue(args.source_folder, header + PREFERENCE + json.dumps(event, sort_keys=True).encode(), "2")
+            for _, data in preference_records(db):
+                records._queue(args.source_folder, header + data, "2")
         for f in sorted(args.records.glob("*.rec")):
             data = f.read_bytes()
             if not data.startswith((records.MANIFEST, records.BLOB)) or len(header) + len(data) > records.MAX_ITEM:

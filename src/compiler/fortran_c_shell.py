@@ -10144,6 +10144,10 @@ def emit_native_c_shell_source(
     """
 
     entry = _entrypoint(module, entrypoint)
+    if entry.name in getattr(module.api, "metadata", {}).get("owned_sequence_results", {}):
+        # The flat standalone file writes the scalar pointer cell itself. It
+        # has no sized output record or consumer for the returned allocation.
+        raise FortranEmissionError("standalone Fortran host has no owned sequence result sink")
     parameters = tuple(entry.parameters)
     extents = _extent_values(entry, extent_overrides)
     values = tuple(item for item in parameters if item.role != "extent")
@@ -29204,6 +29208,9 @@ def _class_surface_ssa_program(
             f"loop={_loop_id}, initial={_initial_id}, "
             f"updated={_updated_id}, gap={_loop_gap!r}"
         )
+    from .planner_concordance_posts import post_bound_display_rows
+    post_bound_display_rows(linked_value_edges, graph_wrappers, shape_identity_book)
+
     # Hierarchy plans freeze each numerical region's value shapes.  The
     # exact call-edge ABI contracts above are deliberately settled before
     # region partitioning, so plans made earlier during graph preparation
@@ -34461,6 +34468,9 @@ def _class_surface_ssa_program(
             )
             authored_parameters = tuple(graph_obj.graph.get("function_parameters") or ())
             lowered_control.metadata["authored_parameters"] = authored_parameters
+            variadic = graph_obj.graph.get("variadic_positional_parameter")
+            if variadic is not None:
+                lowered_control.metadata["variadic_positional_parameter"] = str(variadic)
             lowered_control.metadata["parameter_member_formals"] = tuple(
                 {
                     "value_id": int(value_id),
@@ -69914,6 +69924,8 @@ def _run_source_lowering(lowering, *args: Any, **kwargs: Any):
             if isinstance(result, tuple) and len(result) == 3:
                 from .source_owned_record_transfer import integrate_owned_record_public_returns
                 integrate_owned_record_public_returns(module, result[1], result[2])
+                from .source_local_bytearray_return import publish as publish_local_bytearray_returns
+                publish_local_bytearray_returns(module, result[1], result[2])
             try:
                 from .identity_concordance import CorrelationTable
                 _bars.substage("build final concordance correlation table")

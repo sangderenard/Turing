@@ -1975,7 +1975,7 @@ def make_handler(sessions: Sessions):
             import binascii
             import re
             import sqlite3
-            from urllib.parse import parse_qs
+            from urllib.parse import parse_qs, unquote
 
             self._set_cookie = []
             self._classify()
@@ -2034,24 +2034,26 @@ def make_handler(sessions: Sessions):
                             self.send_header("Cache-Control", "no-store")
                             self.end_headers()
                             return
-                        if not match[2] and view in ("view=product", "view=development"):
+                        if not match[2] and view in ("view=product", "view=development", "view=files"):
                             if view == "view=product":
                                 data = authored_pages.release_product_shell(db, match[1], origin)
+                            elif view == "view=files":
+                                data = authored_pages.release_file_index(db, match[1], origin)
                             else:
                                 data = authored_pages.development_view(db, match[1], actor, caps, origin=origin)
                             self.send_response(HTTPStatus.OK)
                             self.send_header("Content-Type", "text/html; charset=utf-8")
-                            # Keep the site-nav response filter from rewriting this script-free document.
+                            # Keep the site-nav response filter from rewriting the product document.
                             self.send_header("Content-Disposition", "inline")
                             self.send_header("Content-Length", str(len(data)))
                             self.send_header("Cache-Control", "no-store")
                             self.send_header("Content-Security-Policy", ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
-                                                                        + (f"; frame-src {origin}" if origin else "")))
+                                                                        + (f"; frame-src {origin}; script-src 'sha256-{authored_pages.FRAME_HOST_HASH}'" if origin else "")))
                             self.send_header("Referrer-Policy", "no-referrer")
                             self.end_headers()
                             self.wfile.write(data)
                             return
-                        page_id, asset = match[1], match[2] or "index.html"
+                        page_id, asset = match[1], unquote(match[2] or "index.html")
                     else:
                         page_id, asset = authored_pages.bundle_asset_ref(db, path, site=site, actor=actor)
                     data, content_type, stage = authored_pages.read_asset(db, page_id, path=asset, site=site, actor=actor)
@@ -2065,6 +2067,10 @@ def make_handler(sessions: Sessions):
                         return
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", content_type)
+                    if stage == "release" and self.path.partition("?")[2] == "download=1":
+                        from urllib.parse import quote
+                        filename = quote(asset.rsplit("/", 1)[-1], safe="")
+                        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + filename)
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("X-Content-Type-Options", "nosniff")

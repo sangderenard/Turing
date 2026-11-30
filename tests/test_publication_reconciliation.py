@@ -158,6 +158,15 @@ def test_common_baseline_and_choices_converge_both_directions(tmp_path, native, 
 
         assert rejoin(0, 1) == [ids[0]]
         assert rejoin(1, 0) == [ids[1]]
+        matching_ref = records.source_ref(draft)
+        peer_info = {"writer": kids[1], "peer_source_ref": matching_ref, "linked": True}
+        assert sync.owner_versions(stores[0], 1, draft)["writers"] == [peer_info]
+        unlinked = sync.bind(stores[0], 1, draft, kids[1], matching_ref, False)
+        assert unlinked["writers"] == [{**peer_info, "linked": False}]
+        assert [row["id"] for row in unlinked["releases"]] == [ids[0]]
+        assert sync.release(stores[0], ids[1]) is not None
+        linked = sync.bind(stores[0], 1, draft, kids[1], matching_ref, True)
+        assert linked["writers"] == [peer_info]
         newest = sync.versions(stores[0], draft)["default"]
         assert newest == sync.versions(stores[1], draft)["default"]
         other = next(key for key in ids if key != newest)
@@ -221,6 +230,15 @@ def test_http_creator_control_and_immutable_public_urls(tmp_path, monkeypatch):
     try:
         state = json.loads(request("GET", "/api/pages/" + source + "/releases", actor=1)[2])
         assert state["default"] == released
+        assert state["writers"] == []
+        base = "/api/pages/" + source
+        binding = {"writer": "a" * 64, "peer_source_ref": state["source_ref"], "allow": True}
+        assert request("GET", base + "/releases", actor=2)[0] == 404
+        assert request("POST", base + "/writer", actor=2, body=binding)[0] == 404
+        linked = json.loads(request("POST", base + "/writer", actor=1, body=binding)[2])
+        assert linked["writers"] == [{"writer": "a" * 64, "peer_source_ref": state["source_ref"], "linked": True}]
+        removed = json.loads(request("POST", base + "/writer", actor=1, body={**binding, "allow": False})[2])
+        assert removed["writers"] == []
         choice = {"strategy": "selected", "release_id": released, "request_id": "http-choice"}
         url = "/api/pages/" + source + "/default"
         assert request("POST", url, actor=2, body=choice)[0] == 404
@@ -236,3 +254,129 @@ def test_http_creator_control_and_immutable_public_urls(tmp_path, monkeypatch):
         thread.join()
         httpd.server_close()
         sessions.accounts._conn.close()
+
+
+def test_continuous_projection_retries_until_the_pinned_receiver_acknowledges(tmp_path, native, monkeypatch):
+    from contextlib import ExitStack, closing
+    from meowdoku.publication_projection import Projection, RETRY_SECONDS
+    from meowdoku.state_paths import StatePaths
+
+    mesh, ids, keys = native
+    with ExitStack() as stack:
+        nodes, dirs, dbs = [], [], []
+        for i in range(2):
+            paths = StatePaths(tmp_path / f"region{i}")
+            paths.ensure(restrict=False)
+            send, receive = paths.root / "send", paths.root / "receive"
+            send.mkdir()
+            receive.mkdir()
+            dirs.append((send, receive))
+            dbs.append(stack.enter_context(closing(database(paths.accounts_db, "same-name"))))
+            nodes.append(stack.enter_context(closing(Projection(paths, paths.accounts_db, ids[1-i], send, receive, mesh))))
+
+        def step(i, linked, now, rejoined=False):
+            monkeypatch.setenv("NODUS_MESH_KEYS", str(keys[i]))
+            nodes[i].step(linked=linked, now=now, rejoined=rejoined)
+
+        arrivals = [0, 0]
+
+        def wire(i, drop=False):
+            # Native seal/sign exactly the U8 records that file_read takes. The test controls the transport cut.
+            monkeypatch.setenv("NODUS_MESH_KEYS", str(keys[i]))
+            for queued in sorted(dirs[i][0].glob("*.rec")):
+                envelope = mesh.row(2, mesh.row(1, queued.read_bytes()))
+                queued.unlink()
+                if not drop:
+                    arrivals[1-i] += 1
+                    (dirs[1-i][1] / f"{arrivals[1-i]}.arrival").write_bytes(envelope)
+
+        home_src, home = bake(dbs[0], "home", b"home offline")
+        _, peer = bake(dbs[1], "peer", b"peer offline")
+        sync.select(dbs[0], 1, home_src, "selected", home, "home-choice")
+        for i in range(2):
+            step(i, False, 0)
+            assert not list(dirs[i][0].glob("*.rec"))
+            step(i, True, 1, rejoined=True)
+        wire(0, drop=True)
+        wire(1)
+        step(0, True, 3)
+        wire(0, drop=True)  # receipt lost as well
+        step(1, False, 4)
+        step(1, True, 5, rejoined=True)
+        wire(1)
+        # Very brief disconnect missed by observer on node 0; retry still occurs without a CLI or restart.
+        step(0, True, 2 + RETRY_SECONDS)
+        wire(0)
+        step(1, True, 3 + RETRY_SECONDS)
+        wire(1)
+        step(0, True, 4 + RETRY_SECONDS)
+        for i, remote, contents in [(0, peer, b"peer offline"), (1, home, b"home offline")]:
+            assert pages.read(dbs[i], remote, site="release")[0] == contents
+            assert nodes[i].db.execute("SELECT count(*) FROM outbound WHERE received=0").fetchone()[0] == 0
+            step(i, True, 100 * RETRY_SECONDS)
+            assert not list(dirs[i][0].glob("*.rec"))
+
+
+def test_supervised_projection_observes_console_and_committed_changes(tmp_path, native, monkeypatch):
+    from contextlib import closing
+    import time
+    from meowdoku import nodus_service
+    from meowdoku.state_paths import StatePaths
+    from tests.test_meowdoku_nodus_service import FakeConsole, REPLIES, TOKEN
+
+    mesh, ids, keys = native
+    supmod = nodus_service._supervisor()
+    paths = StatePaths(tmp_path / "site")
+    paths.ensure(restrict=False)
+    control = StatePaths(tmp_path / "supervisor")
+    control.ensure(restrict=False)
+    source, arrivals = paths.root / "source", paths.root / "arrivals"
+    source.mkdir()
+    arrivals.mkdir()
+    sup = supmod.Supervisor(control.accounts_db, tmp_path / "instances.json", control)
+    console = FakeConsole()
+    monkeypatch.setitem(REPLIES, "META", {"links": [{"id": "mesh", "state": "waiting"}]})
+    try:
+        token = supmod.console_secret_path(control, "canvas")
+        token.parent.mkdir(exist_ok=True, parents=True)
+        token.write_text(TOKEN)
+        uid = supmod.ensure_service_user("projection", control.accounts_db)
+        with supmod.connect(control.accounts_db) as db:
+            db.execute("INSERT INTO service_instances(name,kind,state,console_port,account_user_id) VALUES(?,?,?,?,?)",
+                       ("canvas", "nodus", "running", console.port, uid))
+        with closing(database(paths.accounts_db, "home")) as db:
+            instance = supmod.Instance({
+                "name": "projection", "kind": "page-projection", "account": "projection", "state_dir": str(paths.root),
+                "env": {"NODUS_MESH_KEYS": str(keys[0])},
+                "args": ["--peer", ids[1], "--source-folder", str(source), "--arrivals", str(arrivals),
+                         "--headless-lib", os.environ["NODUS_HEADLESS_LIB"], "--nodus-instance", "canvas",
+                         "--link", "mesh"]}, sup)
+            assert instance.check() is None
+            instance.uid = uid
+            instance.launch()
+            try:
+                def until(predicate):
+                    deadline = time.monotonic() + 20
+                    while not predicate():
+                        assert instance.proc.poll() is None and time.monotonic() < deadline, instance.logfile.read_text()
+                        time.sleep(.1)
+                until(instance.ready)
+                _, first = bake(db, "created with worker running", b"first")
+                outbox = paths.products_dir / "public-page-outbox" / ids[1] / "delivery.db"
+
+                def collected():
+                    with closing(sqlite3.connect(outbox)) as ledger:
+                        return ledger.execute("SELECT 1 FROM exported WHERE release=?", (first,)).fetchone()
+
+                until(collected)
+                assert not list(source.glob("*.rec"))
+                monkeypatch.setitem(REPLIES, "META", {"links": [{"id": "mesh", "state": "linked"}]})
+                until(lambda: len(list(source.glob("*.rec"))) == 2)
+                _, second = bake(db, "later bake", b"second")
+                until(lambda: len(list(source.glob("*.rec"))) == 4)
+                assert second != first and "META" in console.verbs
+            finally:
+                instance.proc.terminate()
+                instance.proc.wait(10)
+    finally:
+        console.close()
