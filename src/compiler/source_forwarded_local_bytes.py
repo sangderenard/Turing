@@ -6,7 +6,7 @@ from .concordance_declarations import (
     ForwardedLocalBytesReturn, PublicOwnedSequenceReturn,
 )
 from .frame_identity_book import _argument_binding_ref, _frame_register_sequence
-from .identity_concordance import Derived, Mode
+from .identity_concordance import ConcordanceRefusal, Derived, Mode
 from .source_local_bytearray_return import _current_source, _sources as leaf_sources
 from .source_owned_record_projection import public_source_entry
 from .ssa_record_return_state import map_sequence_descriptor, ssa_value_identity_cell
@@ -79,10 +79,8 @@ def _candidate(module, name, data_id, *, prepare=False):
     if function is None or table is None:
         return None
     arguments = {value.id: value for value in function.args}
-    if data_id not in arguments:
-        resident = table.sequences.get(data_id)
-        if not prepare or resident is None or resident.heap_owner_value_id is None:
-            return None
+    if data_id not in arguments and not prepare:
+        return None
     entry = public_source_entry(module, name)
     if entry is None:
         return None
@@ -109,7 +107,21 @@ def _candidate(module, name, data_id, *, prepare=False):
     if len(record.result_bindings) != 1:
         return None
     child_id, result_id = record.result_bindings[0]
-    if call.res is None or call.res.id != result_id:
+    if call.res is None:
+        return None
+    frame_result = call.attributes.get("result_aliases_frame") and call.res.id == data_id
+    if frame_result:
+        from .ssa_record_return_state import frame_aliased_result_binding
+        try:
+            binding = frame_aliased_result_binding(
+                call, module.functions[child], book=book, record=record,
+            )
+        except ConcordanceRefusal:
+            return None
+        if (binding[0] != child_id or binding[2] is not call.res
+                or call.attributes.get("semantic_result_id") != result_id):
+            return None
+    elif call.res.id != result_id:
         return None
     source_call = book.latest_ref(SOURCE_CALL_RESULT_IDENTITY, (entry[1].source_definition_cell.row, site))
     if source_call is None or book.page(source_call.page).cell(source_call.row, source_call.column) != (
@@ -133,7 +145,11 @@ def _candidate(module, name, data_id, *, prepare=False):
         return None
     data = arguments.get(data_id)
     if data is None:
-        if (leaf is not None or call.res.id != data_id
+        resident = table.sequences.get(data_id)
+        if (not frame_result and (leaf is not None or resident is None
+                                 or resident.heap_owner_value_id is None)):
+            return None
+        if (call.res.id != data_id
                 or [i for i in instructions if i.res is not None and i.res.id == data_id] != [call]):
             return None
         data = call.res
