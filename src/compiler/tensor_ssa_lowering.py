@@ -4372,6 +4372,45 @@ def _shared_select_geometry(module, function, operands, *, pending=()):
     ))
 
 
+def _selected_local_geometry_for_call(module, caller, block, call, callee, contract, pairs, *, book):
+    from .source_sequence_child_lifetime import positional_child_tensor_geometry
+
+    proof = positional_child_tensor_geometry(module, caller, contract)
+    if proof is None or len(call.args) != len(callee.args):
+        return None
+    # Unlike transported producer-call metadata, this local view proof
+    # licenses just this comparison region's one live call occurrence.
+    callers = tuple(item for owner in module.functions.values()
+                    for source_block in owner.blocks.values() for item in source_block.instrs
+                    if item.op in {"Call", "call"} and item.attributes.get("callee") == callee.name)
+    if len(callers) != 1 or callers[0] is not call:
+        return None
+    (data, *extents), causes = proof
+    live = tuple((int(actual.id), int(formal.id))
+                 for actual, formal in zip(call.args, callee.args, strict=True))
+    matches = tuple(formal for actual, formal in zip(call.args, callee.args, strict=True)
+                    if int(actual.id) == data)
+    if len(matches) != 1:
+        return None
+    formal, = matches
+    if sum(int(arg.id) == int(formal.id) for arg in callee.args) != 1:
+        return None
+    formal_extents = tuple((formal.accounting or {}).get(f"tensor_{kind}_value_id")
+                           for kind in ("shape", "rank", "element_count"))
+    if any(type(value) is not int for value in formal_extents) or len(set(formal_extents)) != 3:
+        return None
+    expected = tuple(zip(extents, formal_extents, strict=True))
+    if any(live.count(pair) != 1 or pairs.count(pair) != 1 for pair in expected):
+        return None
+    index = next((index for index, item in enumerate(block.instrs) if item is call), None)
+    if index is None or any(
+        sum(item.res is not None and int(item.res.id) == value for item in block.instrs[:index]) != 1
+        for value in (data, *extents)
+    ):
+        return None
+    return int(formal.id), formal_extents, causes
+
+
 def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(), _ancestors=()):
     """Read exact local extents or the existing transported metadata binding.
 
@@ -4384,7 +4423,7 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         BindingKind, CONTROL_VALUE_BINDING, ControlBinding,
         TENSOR_ELEMENTWISE_EXTENT_BINDING,
         TENSOR_METADATA_CALL_BINDING, TENSOR_METADATA_RESULT_BINDING,
-        TENSOR_RUNTIME_BROADCAST_VALIDITY,
+        TENSOR_RUNTIME_BROADCAST_VALIDITY, TENSOR_SHAPE_CONCORDANCE,
     )
     from .ssa_record_return_state import (
         function_scope_of, metadata_result_caller_value,
@@ -4537,6 +4576,11 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         ))
         if any(pair not in live_pairs for pair in pairs):
             continue
+        selected = tuple(found for origin, _stage in book.edges_into(binding)
+                         if origin.page == TENSOR_SHAPE_CONCORDANCE
+                         and (found := _selected_local_geometry_for_call(
+                             module, caller, block, calls[0], function, origin, pairs, book=book,
+                         )) is not None and found[:2] == (value_id, ids))
         predecessors = tuple(cause for cause, _stage in book.edges_into(binding)
                              if cause.page == TENSOR_METADATA_RESULT_BINDING
                              and cause.row[0] == row[0])
@@ -4560,6 +4604,8 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
             ) == 1:
                 projected_producers.append((predecessor, projection[1]))
         if len(projected_producers) != 1:
+            if not projected_producers and len(selected) == 1:
+                proofs.extend((binding, *selected[0][2]))
             continue
         predecessor, projection_cells = projected_producers[0]
         projected = book.page(predecessor.page).cell(
@@ -7871,8 +7917,18 @@ def lower_tensor_calls_to_repository_ssa(
                             caller_scope, str(caller_name), str(block_name),
                             int(instruction.res.id), str(callee_name),
                         )
+                        pairs = tuple((int(actual.id), int(formal.id))
+                                      for actual, formal in zip(actuals, metadata_formals, strict=True))
+                        selected_sources = tuple(
+                            cell for shape_row in book.page(TENSOR_SHAPE_CONCORDANCE).scope_rows(caller_scope)
+                            if (cell := book.latest_ref(TENSOR_SHAPE_CONCORDANCE, shape_row)) is not None
+                            and _selected_local_geometry_for_call(
+                                module, caller, block, instruction, callee, cell, pairs, book=book,
+                            ) is not None
+                        )
                         sources = tuple(dict.fromkeys(
                             cell for cell in (
+                                *selected_sources,
                                 ssa_value_identity_cell(
                                     caller, int(instruction.res.id), book=book,
                                 ),
