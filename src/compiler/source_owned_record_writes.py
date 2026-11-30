@@ -199,16 +199,23 @@ def _clear_placement(book,function,label,block,zero_id,length_id,zero_refs,defin
 def owned_record_primitive_writes(module, function_name, source, element_proof):
     """Return exact writer evidence or None; no ownership move is authorized."""
     from .source_owned_record_elements import owned_record_primitive_element
+    name = str(function_name)
+    if element_proof is None or owned_record_primitive_element(module, name, source) != element_proof:
+        return None
+    return _primitive_writes(module, name, source.sequence_id, element_proof.semantic_class)
+
+
+def local_bytearray_writes(module, name, sequence_id):
+    """Census every use of the local bytearray's data, owner and counter cells."""
+    return _primitive_writes(module, name, sequence_id, "builtins.int", bytearray_birth=True)
+
+
+def _primitive_writes(module, name, sequence_id, element_class, *, bytearray_birth=False):
     from .source_sequence_selection import local_selection_lifetimes
-    from .source_sequence_lifetime import _same_origin, _ast_kind
+    from .source_sequence_lifetime import _same_origin, _ast_kind, _builtin_call
     from .source_bytes_concat_class import _class_matches_operand
     from .ssa_record_return_state import ssa_value_identity_cell
-    name = str(function_name)
-    if owned_record_primitive_element(module, name, source) != element_proof:
-        return None
-    if element_proof is None:
-        return None
-    lifetimes = local_selection_lifetimes(module, name, source.sequence_id)
+    lifetimes = local_selection_lifetimes(module, name, sequence_id)
     if lifetimes is None:
         return None
     function, table = module.functions[name], module.sequence_tables[name]
@@ -233,12 +240,18 @@ def owned_record_primitive_writes(module, function_name, source, element_proof):
         proof.update((node.descriptor_cell, contracts[0], sources[0]))
         if not node.arms:
             # Copy/comprehension births need their own complete writer proof.
-            if _ast_kind(book, sources[0]) != 'value:List':
-                return None
-            operands = book.latest_ref(PROCESS_GRAPH_OPERANDS, sources[0].row)
-            if operands is None or tuple(_fact(book, operands)):
-                return None
-            proof.add(operands)
+            if bytearray_birth:
+                birth = _builtin_call(book, sources[0], "builtins.bytearray")
+                if not birth or tuple(role for _, role in _fact(book, birth[1])) != ("callee",):
+                    return None
+                proof.update(birth)
+            else:
+                if _ast_kind(book, sources[0]) != 'value:List':
+                    return None
+                operands = book.latest_ref(PROCESS_GRAPH_OPERANDS, sources[0].row)
+                if operands is None or tuple(_fact(book, operands)):
+                    return None
+                proof.add(operands)
     scopes = {cell.row[0] for cell in identities.values()}
     mutations, clears = {}, {}
     for row in book.page(CONTROL_BLOCK).rows():
@@ -258,7 +271,7 @@ def owned_record_primitive_writes(module, function_name, source, element_proof):
             if not {target, effect, *arguments} <= {p for p, _ in book.edges_into(cell)}:
                 return None
             proof.update((cell, placed, target, effect, *arguments))
-            if operation == 'clear' and not arguments:
+            if operation == 'clear' and not arguments and not bytearray_birth:
                 key = (residents[0],int(effect.row[-1]))
                 if key in clears:
                     return None
@@ -271,7 +284,7 @@ def owned_record_primitive_writes(module, function_name, source, element_proof):
                 class_cell = book.latest_ref(SOURCE_VALUE_CLASS, class_row)
                 if _class_matches_operand(book, class_cell, arguments[0]):
                     classes.append(class_cell)
-            if not classes or any(_fact(book, c)[0] != element_proof.semantic_class for c in classes):
+            if not classes or any(_fact(book, c)[0] != element_class for c in classes):
                 return None
             proof.update(classes)
             key = (residents[0], int(effect.row[-1]))
@@ -336,7 +349,7 @@ def owned_record_primitive_writes(module, function_name, source, element_proof):
         if row[0] != name:
             continue
         cell = book.latest_ref(RECORD_OWNED_RETURN_PROJECTION, row)
-        if _fact(book, cell).source_sequence_id != source.sequence_id:
+        if _fact(book, cell).source_sequence_id != sequence_id:
             continue
         suffix = validated_record_owned_return_suffix(module, name, row[1])
         if suffix is None:
@@ -357,7 +370,7 @@ def owned_record_primitive_writes(module, function_name, source, element_proof):
                     continue
                 return None
             if op.op == 'Ret' and not op.attributes.get('fault_exit'):
-                if tuple(int(v.id) for v in op.args if int(v.id) in tracked) == (source.sequence_id,):
+                if tuple(int(v.id) for v in op.args if int(v.id) in tracked) == (sequence_id,):
                     continue
                 return None
             if op.op == 'GetElementPtr' and op.res is not None and int(op.res.id) in addresses:
@@ -409,6 +422,8 @@ def owned_record_primitive_writes(module, function_name, source, element_proof):
             attrs = op.attributes or {}
             key = (attrs.get('sequence_id'), attrs.get('source_effect_node_id'))
             if op.op != 'Call' or attrs.get('ssa_sequence_operation') != 'append' or key not in mutations or key in seen_calls:
+                return None
+            if bytearray_birth and attrs.get('extraction_identity') != 'builtins.bytearray.append':
                 return None
             descriptor = descriptors[key[0]]
             storage = (*descriptor.column_value_ids, descriptor.length_address_id,
