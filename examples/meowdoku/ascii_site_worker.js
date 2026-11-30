@@ -243,7 +243,7 @@ function train(rows){
 
 function work(id,deadline,paced=false){
   try{
-    deadline=Math.min(deadline,performance.timeOrigin+performance.now()+4);
+    deadline=Math.min(deadline,performance.timeOrigin+performance.now()+12);
     while(current?.id===id&&!completed&&performance.timeOrigin+performance.now()<deadline){
       while(!lists[groupCursor].left)groupCursor=(groupCursor+1)%lists.length;
       const group=groupCursor,queue=lists[group];

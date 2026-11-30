@@ -22,5 +22,5 @@ try{
     if(mode==='mono')assert.equal(await b.eval("(()=>{const ids=activePass.snapshot().ids;for(let i=0;i<ids.length;i+=3)if(ids[i]!==ids[i+1]||ids[i]!==ids[i+2])return false;return true})()"),true);
   }
   assert.equal(await b.eval("!!document.querySelector('#copy-text')"),false);
-  assert.equal(await b.eval("(()=>{el('train-budget').value='2';const q=new URL(settingsLink()).hash;return new URLSearchParams(q.slice(1)).get('train')==='1'&&new URLSearchParams(q.slice(1)).get('train-budget')==='2'})()"),true);
+  assert.equal(await b.eval("(()=>{el('train-budget').value='2';el('steady-share').value='8';el('burst-share').value='25';el('burst-after').value='1000';const q=new URL(settingsLink()).hash,p=new URLSearchParams(q.slice(1));return p.get('train')==='1'&&p.get('train-budget')==='2'&&p.get('steady-share')==='8'&&p.get('burst-share')==='25'&&p.get('burst-after')==='1000'})()"),true);
 }finally{b.close();}

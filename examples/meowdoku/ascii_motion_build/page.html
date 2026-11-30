@@ -23,6 +23,10 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 <div id="persistence-row" hidden><label for="persistence">Ghost persistence · <output id="persistence-value">55%</output></label><input id="persistence" type="range" min="0" max="95" value="55"></div>
 <div id="decay-row"><label for="decay">Plastic weight decay per update · <output id="decay-value">0.5%</output></label><input id="decay" type="range" min="0.1" max="100" step="0.1" value="0.5"></div>
 <div id="budget-row"><label for="train-budget">Learning time per frame · <output id="budget-value">4 ms</output></label><input id="train-budget" type="range" min="1" max="4" step="1" value="4"></div>
+<div id="impatience-row"><div class="label">Training impatience</div>
+<label for="steady-share">Every-frame reserve · <output id="steady-value">5%</output></label><input id="steady-share" type="range" min="0" max="12" step="1" value="5">
+<label for="burst-share">Catch-up allowance · <output id="burst-value">20%</output></label><input id="burst-share" type="range" min="0" max="30" step="1" value="20">
+<label for="burst-after">Catch up after no learning</label><select id="burst-after"><option value="500">0.5 seconds</option><option value="1000">1 second</option><option value="2000" selected>2 seconds</option><option value="4000">4 seconds</option><option value="8000">8 seconds</option></select></div>
 <button type="button" id="clear-weights">Reset learned weights</button>
 <button type="button" id="save-image" disabled>Save image</button>
 <button type="button" id="record-output" disabled>Record animation</button>
@@ -31,7 +35,7 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 <input id="share-url" hidden readonly aria-label="Configuration link">
 <button type="button" id="start-camera" hidden>Start this device’s camera</button>
 <button hidden type="button" id="stop-camera">Stop camera</button>
-<dl class="readout"><div><dt>Display pass</dt><dd id="display-pass">—</dd></div><div id="fallback-row" hidden><dt>Fast-only frames</dt><dd id="fallback-count">0</dd></div><div id="learning-row" hidden><dt>Trained channel sites</dt><dd id="site-count">0</dd></div><div id="tier-row" hidden><dt title="Direct learning steps in Fast, Refined, Plastic order">Fast / Refined / Plastic updates</dt><dd id="tier-counts">0 / 0 / 0</dd></div><div><dt>Glyph cell</dt><dd id="cell">—</dd></div><div><dt>Grid</dt><dd id="grid">—</dd></div><div><dt>Frames/s</dt><dd id="fps">—</dd></div></dl></aside></section>
+<dl class="readout"><div><dt>Display pass</dt><dd id="display-pass">—</dd></div><div id="fallback-row" hidden><dt>Fast-only frames</dt><dd id="fallback-count">0</dd></div><div id="learning-row" hidden><dt>Trained channel sites</dt><dd id="site-count">0</dd></div><div id="tier-row" hidden><dt title="Direct learning steps in Fast, Refined, Plastic order">Fast / Refined / Plastic updates</dt><dd id="tier-counts">0 / 0 / 0</dd></div><div id="burst-row" hidden><dt>Catch-up grants</dt><dd id="burst-count">0</dd></div><div><dt>Glyph cell</dt><dd id="cell">—</dd></div><div><dt>Grid</dt><dd id="grid">—</dd></div><div><dt>Frames/s</dt><dd id="fps">—</dd></div></dl></aside></section>
 <footer><button type="button" id="toggle" disabled>Pause</button><span id="status" role="status">Loading checkpoint…</span><time id="time"></time></footer></main>
 <script>
 'use strict';
@@ -56,7 +60,7 @@ let nextImageAt=0,imageLoops=0,imagePending=false,imageEnded=false,deferredFrame
 let fullFrame=true,raster,mode='clock',captureRecorder,shownIds;
 let playing=!matchMedia('(prefers-reduced-motion: reduce)').matches, elapsed=0,lastTick=0,lastFrame=0,frames=0,statsAt=0,lastVideo=-1,generation=0;
 let videoFrame=0,frameCallback;
-const sharedControls=['color-mode','detail','pace','ghost','persistence','decay','train-budget'];
+const sharedControls=['color-mode','detail','pace','ghost','persistence','decay','train-budget','steady-share','burst-share','burst-after'];
 let waitingForMedia=false;
 function settingsLink(){
   const params=new URLSearchParams({v:'1',source:picker.value,profile:model.profiles[Number(profilePicker.value)].name,playing:playing?'1':'0',train:el('train').checked?'1':'0'});
@@ -84,6 +88,8 @@ function restoreSettings(){
   waitingForMedia=['image','local','camera'].includes(picker.value);
   el('decay-value').textContent=el('decay').value+'%';
   el('budget-value').textContent=el('train-budget').value+' ms';
+  el('steady-value').textContent=el('steady-share').value+'%';
+  el('burst-value').textContent=el('burst-share').value+'%';
   el('persistence-value').textContent=el('persistence').value+'%';
   el('persistence-row').hidden=el('ghost').value==='off';
 }
@@ -102,6 +108,9 @@ function still(){return imageMode()&&imageSource?.count===1;}
 function pace(){
   el('pace-row').hidden=!(still()&&adaptive);
   pipeline?.setDelay(still()?Number(el('pace').value):0);
+}
+function setImpatience(){
+  pipeline?.setImpatience(Number(el('steady-share').value),Number(el('burst-share').value),Number(el('burst-after').value));
 }
 function downloadBlob(blob,name){
   const url=URL.createObjectURL(blob),link=document.createElement('a');
@@ -180,15 +189,16 @@ function resetPipeline(){
         pipeline=null;workerError=message;el('display-pass').textContent='Fast';
         statusLine.textContent='Fast pass active · '+message;
       },presentSitePass);
-      pipeline.setDecay(Number(el('decay').value));pipeline.setBudget(Number(el('train-budget').value));pace();
+      pipeline.setDecay(Number(el('decay').value));pipeline.setBudget(Number(el('train-budget').value));setImpatience();pace();
       if(src.width>1&&src.height>1){fullFrame=true;classify();}
     }).catch(e=>{if(token===pipelineToken){workerError=e.message;statusLine.textContent='Baked pass active · '+e.message;}});
   }
-  el('tier-row').hidden=el('learning-row').hidden=el('fallback-row').hidden=!adaptive;
+  el('tier-row').hidden=el('learning-row').hidden=el('fallback-row').hidden=el('burst-row').hidden=!adaptive;
   el('tier-counts').textContent='0 / 0 / 0';
   el('fallback-count').textContent='0';
   el('site-count').textContent='0';
-  el('decay-row').hidden=el('budget-row').hidden=el('clear-weights').hidden=!adaptive;
+  el('burst-count').textContent='0';
+  el('decay-row').hidden=el('budget-row').hidden=el('impatience-row').hidden=el('clear-weights').hidden=!adaptive;
   pace();
 }
 function configure(width,height) {
@@ -261,6 +271,7 @@ function presentSitePass(){
       el('display-pass').textContent=pipeline.display;
       el('site-count').textContent=String(pipeline.learned);
       el('tier-counts').textContent=pipeline.stats.visits.join(' / ');
+      el('burst-count').textContent=String(pipeline.stats.bursts);
       if(still())el('time').textContent='Step '+pipeline.step;
     }
   }
@@ -276,7 +287,10 @@ function tick(t){
     if(t-statsAt>=1000){el('fps').textContent=String(Math.round(frames*1000/(t-statsAt)));statsAt=t;frames=0}
   }
   presentSitePass();
-  if(pipeline&&!document.hidden&&(!still()||playing))pipeline.grant(playing&&!still()?lastFrame+1000/30:Infinity);
+  if(pipeline&&!document.hidden&&(!still()||playing)){
+    pipeline.grant(playing&&!still()?lastFrame+1000/30:Infinity);
+    el('burst-count').textContent=String(pipeline.stats.bursts);
+  }
   if(still()&&pipeline?.finished)el('time').textContent='Settled · step '+pipeline.step;
   requestAnimationFrame(tick);
 }
@@ -452,6 +466,9 @@ async function start(){
   el('pace').onchange=pace;
   el('decay').oninput=()=>{el('decay-value').textContent=el('decay').value+'%';pipeline?.setDecay(Number(el('decay').value));};
   el('train-budget').oninput=()=>{el('budget-value').textContent=el('train-budget').value+' ms';pipeline?.setBudget(Number(el('train-budget').value));};
+  el('steady-share').oninput=()=>{el('steady-value').textContent=el('steady-share').value+'%';setImpatience();};
+  el('burst-share').oninput=()=>{el('burst-value').textContent=el('burst-share').value+'%';setImpatience();};
+  el('burst-after').onchange=setImpatience;
   el('persistence').oninput=()=>{el('persistence-value').textContent=el('persistence').value+'%';};
   el('clear-weights').onclick=()=>{
     if(!adaptive)return;

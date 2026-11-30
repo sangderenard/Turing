@@ -1,4 +1,12 @@
 // Main-thread presentation for the progressive mode of the ASCII monitor.
+function trainingAllowance(now,nextFrame,paintCost,budgetMs,steadyPercent,burstPercent,starveMs,lastTrainingAt,lastBurstAt){
+  const frameMs=1000/30,idle=!Number.isFinite(nextFrame);
+  const slack=idle?budgetMs:Math.min(budgetMs,Math.max(0,nextFrame-paintCost-1-now));
+  const steady=idle?0:Math.min(budgetMs,frameMs*steadyPercent/100);
+  const burstDue=!idle&&burstPercent>0&&now-lastTrainingAt>=starveMs&&now-lastBurstAt>=starveMs;
+  const catchup=burstDue?Math.min(12,frameMs*burstPercent/100):0;
+  return {ms:Math.max(slack,steady,catchup),forced:burstDue&&catchup>Math.max(slack,steady)};
+}
 function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
   const workerText=[
     'const decodeAscii='+decodeAscii.toString()+';',
@@ -13,9 +21,10 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
   let ready=false,busy=false,latest=null,sent=-1,pending=null,advanced=null;
   const fast={head:fastKernels.head,weights:null,centers:null,project:fastKernels.project,accept:fastKernels.accept};
   let paintCost=2,stage='Fast',trained=0,lastShown=0,grantPending=false;
-  let delay=0,shownAt=0,step=0,budgetMs=4;
+  let delay=0,shownAt=0,step=0,budgetMs=4,steadyPercent=5,burstPercent=20,starveMs=2000;
+  let lastTrainingAt=performance.now(),lastBurstAt=0;
   const sequence=[];
-  const stats={frames:0,fastOnly:0,refined:0,plastic:0,stale:0,settled:0,submitted:0,visits:[0,0,0]};
+  const stats={frames:0,fastOnly:0,refined:0,plastic:0,stale:0,settled:0,submitted:0,bursts:0,visits:[0,0,0]};
   function dispatch(){
     if(!worker||!ready||busy||!latest||sent===latest.revision)return;
     const {revision,width,height,ids}=latest;
@@ -33,6 +42,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     if(data.type==='ready'){fast.centers=data.coarseCenters;ready=true;dispatch();return;}
     if(data.type==='budgetDone'){grantPending=false;return;}
     if(data.type==='weights'){
+      if(data.indices.length)lastTrainingAt=performance.now();
       if(!fast.weights)fast.weights=new Float64Array(data.sites*8);
       for(let i=0;i<data.indices.length;i++){
         fast.weights.set(data.weights.subarray(i*8,i*8+8),data.indices[i]*8);
@@ -53,6 +63,11 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     stats,close,fast,
     setDecay(percent){worker?.postMessage({type:'decayRate',percent});},
     setBudget(ms){budgetMs=Math.max(1,Math.min(4,ms));},
+    setImpatience(steady,burst,starvation){
+      steadyPercent=Math.max(0,Math.min(12,steady));
+      burstPercent=Math.max(0,Math.min(30,burst));
+      starveMs=Math.max(500,Math.min(8000,starvation));
+    },
     setDelay(ms){
       delay=ms;
       if(!ms&&sequence.length){pending=sequence.at(-1);sequence.length=0;}
@@ -60,10 +75,12 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     },
     grant(nextFrame){
       if(!worker||!ready||grantPending||!latest||stats.settled===latest.revision)return;
-      const now=performance.now(),deadline=Math.min(now+budgetMs,nextFrame-paintCost-1);
+      const now=performance.now();
+      const allowance=trainingAllowance(now,nextFrame,paintCost,budgetMs,steadyPercent,burstPercent,starveMs,lastTrainingAt,lastBurstAt);
       if(delay&&(busy||sequence.length||now-shownAt<delay))return;
-      if(deadline<=now)return;
-      grantPending=true;worker.postMessage({type:'budget',id:latest.revision,deadline:performance.timeOrigin+deadline,paced:delay>0});
+      if(allowance.ms<=0)return;
+      if(allowance.forced){lastBurstAt=now;stats.bursts++;}
+      grantPending=true;worker.postMessage({type:'budget',id:latest.revision,deadline:performance.timeOrigin+now+allowance.ms,paced:delay>0});
     },
     push(snapshot){
       if(latest?.revision===snapshot.revision)return false;
