@@ -1807,6 +1807,25 @@ LOCAL_BYTEARRAY_RETURN = declare_page(
 
 
 @dataclass(frozen=True)
+class ForwardedLocalBytesReturn:
+    """An authored caller returns its child's complete owned bytes frame."""
+    entry_cell: Ref
+    call_record: Ref
+    call_identity: Ref
+    return_slot: Ref
+    callee_evidence: tuple[Ref, ...]
+    frame_members: tuple[Ref, ...]
+    descriptor_cell: Ref
+    owner_cell: Ref
+
+
+FORWARDED_LOCAL_BYTES_RETURN = declare_page(
+    "forwarded_local_bytes_return", (RowField("function", K.NAME), RowField("sequence_id", K.VALUE_ID)),
+    ForwardedLocalBytesReturn,
+)
+
+
+@dataclass(frozen=True)
 class PublicOwnedSequenceReturn:
     """The owned source return's native descriptor and owner cell."""
 

@@ -18065,6 +18065,7 @@ class CorrelationTable:
 
         from .concordance_declarations import (
             PUBLIC_OWNED_SEQUENCE_RETURN, RECORD_OWNED_RETURN_PROJECTION, LOCAL_BYTEARRAY_RETURN, SEQUENCE_DESCRIPTOR,
+            FORWARDED_LOCAL_BYTES_RETURN,
             SOURCE_OWNED_SEQUENCE_RETURN, SSA_VALUE,
             PublicOwnedSequenceReturn, SourceOwnedSequenceReturn,
         )
@@ -18084,6 +18085,12 @@ class CorrelationTable:
             table = (getattr(module, "sequence_tables", {}) or {}).get(
                 str(row[0])
             )
+            if isinstance(fact, PublicOwnedSequenceReturn) and fact.source_cell.page == FORWARDED_LOCAL_BYTES_RETURN:
+                from .source_forwarded_local_bytes import validated_public_return
+                if validated_public_return(module, cell) is None:
+                    found.append(Finding('public-owned-sequence-return', str(row[0]), int(row[1]),
+                                         'forwarded bytes lack their exact owned child frame'))
+                continue
             if isinstance(fact, PublicOwnedSequenceReturn) and fact.source_cell.page == LOCAL_BYTEARRAY_RETURN:
                 from .source_local_bytearray_return import validated_public_return
                 if validated_public_return(module, cell) is None:
