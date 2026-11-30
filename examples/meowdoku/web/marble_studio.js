@@ -637,6 +637,20 @@ function sceneGeometry(channel='studio'){
     materialBase:FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE});
   sceneGeometryCache.clear();sceneGeometryCache.set(key,result);return result;
 }
+function frameImportedScene(){
+  if(!importedSceneAsset)return;
+  const {center,radius:sceneRadius}=sceneGeometry().frame;
+  const subject=studioSubjectTransform(false,'studio');
+  const subjectPosition=studioDisplayedSubjectCenter(subject,rollState?.position??null);
+  const radius=$('scene-placement').value==='place'?
+    Math.max(sceneRadius,Math.hypot(...center.map((x,i)=>x-subjectPosition[i]))+subject.subjectRadius):sceneRadius;
+  const framed={...subject,subjectRadius:radius,fovDegrees:photo.lensFov(subject.fovDegrees)};
+  const nextDistance=studioFrameDistance(framed,Math.min(1,canvas.clientWidth/canvas.clientHeight),photo.lensMinimumFocus());
+  freeCameraEye=null;$('studio-orbit-lock').checked=true;$('studio-camera-height').value='';
+  studioOrbitTarget=[...center];distance=nextDistance;
+  if(photographicCameraBinding.followUser)photo.focusLensAt(distance*subject.unitM);
+  liveRay?.cameraChanged();
+}
 function updateSceneMaterialRows(){
   if(!tables)return;
   const previous=updateSceneMaterialRows.count||0;
@@ -781,6 +795,7 @@ function setupObjSubjects(run) {
     const result=await uploadObjAsset({name:selected.name,obj:selected.obj,mtl:selected.mtl},$('scene-status'));
     const asset=await ensureObjAsset(result.digest);
     importedSceneAsset=asset;sceneGeometryCache.clear();updateSceneMaterialRows();importedSceneKey='';refreshSceneMesh();
+    frameImportedScene();
     photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;
     $('scene-clear').disabled=false;
     $('scene-status').textContent=`Opened ${selected.name}: ${asset.geometry.material_names.length} original materials, ${asset.geometry.material_ids.length} triangles.${asset.geometry.omitted_degenerate_triangles?` ${asset.geometry.omitted_degenerate_triangles.toLocaleString()} zero-area source triangles omitted from render geometry.`:''} Source saved privately.`;
@@ -788,7 +803,13 @@ function setupObjSubjects(run) {
   $('scene-clear').addEventListener('click',()=>run(()=>{
     assertIdle();importedSceneAsset=null;updateSceneMaterialRows();sceneGeometryCache.clear();refreshSceneMesh();photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;
     $('scene-clear').disabled=true;$('scene-status').textContent='Imported scene removed from this view.';
+    $('frame-marble').click();
   }));
+  for(const id of ['scene-placement','scene-width'])$(id).addEventListener('change',()=>{
+    if(!importedSceneAsset)return;
+    try{frameImportedScene();}
+    catch(error){$('scene-status').textContent=error.message||String(error);}
+  });
   run(refreshObjSubjects);
 }
 function repartitionExterior(force=false) {
@@ -1825,7 +1846,7 @@ function frame(now=0) {
     // including player/chase mode. Saved photo-camera controls stay unchanged.
     const roll=rollState?rotateQuaternion(rollState.orientation):identity();
     const subjectPosition=studioDisplayedSubjectCenter(subject,rollState?.position??null);
-    if(!simOn)studioOrbitTarget=[...subjectPosition];
+    if(!simOn)studioOrbitTarget=importedSceneAsset?[...sceneGeometry().frame.center]:[...subjectPosition];
     let object=multiply(translate3(...subjectPosition),multiply(roll,scale3(subject.subjectRadius)));
     const angle=previewMotionAngle($("preview-motion").value,+$("preview-hz").value,+$("preview-phase").value,+$("preview-arc").value,sceneNow/1000);
     const axis=$("preview-axis").value;
