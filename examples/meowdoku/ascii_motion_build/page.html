@@ -15,6 +15,7 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 <div><label for="color-mode">Color</label><select id="color-mode"><option value="rgb">RGB channels</option><option value="mono">Monochrome</option></select></div>
 <div><label for="profile">Glyph set</label><select id="profile"></select></div>
 <div><label><input id="train" type="checkbox"> Train this glyph set on this device</label></div>
+<div><label><input id="cold-start" type="checkbox"> Start with no preset weights</label></div>
 <div><label for="detail">Grid width</label><select id="detail"><option>24</option><option>32</option><option>48</option><option>64</option><option selected>96</option><option>128</option><option>160</option><option>192</option><option>256</option></select></div>
 <figure><figcaption>Source frame</figcaption><canvas id="input" aria-label="Source before glyph classification"></canvas></figure>
 <label class="file">Open image or video<input id="file" type="file" accept="image/*,video/*,.apng,.gif" aria-label="Open local image or video"></label>
@@ -63,7 +64,7 @@ let videoFrame=0,frameCallback;
 const sharedControls=['color-mode','detail','pace','ghost','persistence','decay','train-budget','steady-share','burst-share','burst-after'];
 let waitingForMedia=false;
 function settingsLink(){
-  const params=new URLSearchParams({v:'1',source:picker.value,profile:model.profiles[Number(profilePicker.value)].name,playing:playing?'1':'0',train:el('train').checked?'1':'0'});
+  const params=new URLSearchParams({v:'1',source:picker.value,profile:model.profiles[Number(profilePicker.value)].name,playing:playing?'1':'0',train:el('train').checked?'1':'0',cold:el('cold-start').checked?'1':'0'});
   for(const id of sharedControls)params.set(id,el(id).value);
   const url=new URL(location.href);url.search='';url.hash=params.toString();return url.href;
 }
@@ -81,6 +82,7 @@ function restoreSettings(){
   if(name==='adaptive'){profilePicker.value=String(model.profiles.findIndex(p=>p.glyphSet==='Reversible ink'&&p.colorMode==='rgb'));el('train').checked=true;}
   else if(index>=0&&model.profiles[index].colorMode==='rgb')profilePicker.value=String(index);
   if(['0','1'].includes(params.get('train')))el('train').checked=params.get('train')==='1';
+  if(params.get('cold')==='1'){el('cold-start').checked=true;el('train').checked=true;}
   if(['0','1'].includes(params.get('playing')))playing=params.get('playing')==='1';
   const source=params.get('source');
   if(source==='image'||source==='local')picker.add(new Option(source==='image'?'Local image':'Local video',source));
@@ -166,14 +168,16 @@ function fitDisplay(){
 new ResizeObserver(fitDisplay).observe(dst.parentElement);
 window.addEventListener('resize',fitDisplay);
 
-async function prepareFast(key,spec){
+async function prepareFast(key,spec,cold){
   if(!fastKernels.has(key))fastKernels.set(key,(async()=>{
-    const graph=spec.plastic;
-    const [kernel,projection,project,accept]=await Promise.all(['fast','fast_encoder','project','site_accept'].map(k=>bindSiteKernel(graph.kernels[k])));
+    const graph=spec.plastic,headKernels=cold?spec.cold.kernels:graph.kernels;
+    const [kernel,projection,project,accept]=await Promise.all([headKernels.fast,headKernels.fast_encoder,graph.kernels.project,graph.kernels.site_accept].map(bindSiteKernel));
     const head=bindSiteHead(kernel,projection,decodeWeights(graph.synthesis));
-    head.bind([decodeWeights(spec.fast.encoder),decodeWeights(spec.fast.decoder)],decodeWeights(spec.fast.bias));
+    const seed=cold?spec.cold:spec.fast;
+    const encoder=decodeWeights(seed.encoder),bias=decodeWeights(seed.bias);
+    head.bind([encoder,decodeWeights(seed.decoder)],bias);
     project.v[1].set(decodeWeights(graph.axes));for(let k=0;k<8;k++)accept.v[3][k*2+1]=1;
-    return {head,project,accept};
+    return {head,project,accept,bindColdDecoder(decoder){head.bind([encoder,decoder],bias);}};
   })());
   return fastKernels.get(key);
 }
@@ -181,14 +185,15 @@ function resetPipeline(){
   const token=++pipelineToken;
   pipeline?.close();pipeline=null;workerError=null;
   if(adaptive){
-    const key=selectedProfile.colorMode+':'+selectedProfile.glyphSet,spec=model.adaptive[key];
+    const key=selectedProfile.colorMode+':'+selectedProfile.glyphSet,spec=model.adaptive[key],cold=el('cold-start').checked;
     const trainingProfile={...selectedProfile,refiner:spec};
-    prepareFast(key,spec).then(kernels=>{
+    prepareFast(key+(cold?':cold':''),spec,cold).then(kernels=>{
       if(token!==pipelineToken||!adaptive)return;
+      if(cold)kernels.bindColdDecoder(decodeWeights(spec.cold.decoder));
       pipeline=createSitePipeline(trainingProfile,kernels,message=>{
         pipeline=null;workerError=message;el('display-pass').textContent='Fast';
         statusLine.textContent='Fast pass active · '+message;
-      },presentSitePass);
+      },presentSitePass,cold);
       pipeline.setDecay(Number(el('decay').value));pipeline.setBudget(Number(el('train-budget').value));setImpatience();pace();
       if(src.width>1&&src.height>1){fullFrame=true;classify();}
     }).catch(e=>{if(token===pipelineToken){workerError=e.message;statusLine.textContent='Baked pass active · '+e.message;}});
@@ -233,6 +238,8 @@ function paintRoll(){
 }
 function classify(){
   const w=src.width,h=src.height,rgba=ctx.getImageData(0,0,w,h);
+  const cold=adaptive&&el('cold-start').checked;
+  if(cold&&!pipeline){displayRaster(new ImageData(w,h));return;}
   if(profile.colorMode==='mono'){
     for(let i=0;i<rgba.data.length;i+=4){
       const gray=Math.round(.2126*rgba.data[i]+.7152*rgba.data[i+1]+.0722*rgba.data[i+2]);
@@ -242,7 +249,7 @@ function classify(){
   const fast=activePass.apply(rgba,fullFrame,pipeline?.fast);
   fullFrame=false;
   if(pipeline&&!pipeline.push(activePass.snapshot()))return;
-  displayRaster(fast);
+  displayRaster(cold&&!pipeline.stats.coldUpdates?new ImageData(w,h):fast);
   el('display-pass').textContent=adaptive?'Fast':profile.name;
   if(adaptive){el('site-count').textContent='0';el('fallback-count').textContent=String(pipeline?.stats.fastOnly??0);}
 
@@ -385,6 +392,7 @@ async function changeSource(keepPlayback=false){
 }
 function activateProfile(){
   adaptive=el('train').checked;
+  el('cold-start').disabled=!adaptive;
   const glyphSet=model.profiles[Number(profilePicker.value)].glyphSet,colorMode=el('color-mode').value;
   selectedProfile=model.profiles.find(p=>p.glyphSet===glyphSet&&p.colorMode===colorMode);
   profile=adaptive&&glyphSet==='Extended refiner'
@@ -431,7 +439,8 @@ async function start(){
     if(new URLSearchParams(location.hash.slice(1)).get('v')==='1')location.reload();
   });
   activateProfile();profilePicker.onchange=()=>{activateProfile();resize()};
-  el('train').onchange=()=>{activateProfile();resize()};
+  el('train').onchange=()=>{if(!el('train').checked)el('cold-start').checked=false;activateProfile();resize()};
+  el('cold-start').onchange=()=>{if(el('cold-start').checked)el('train').checked=true;activateProfile();resize()};
   picker.onchange=()=>{waitingForMedia=(picker.value==='image'&&!imageFile)||(picker.value==='local'&&!localUrl);changeSource();};
   for(const id of ['share','save-image','record-output'])el(id).disabled=false;
   el('share').onclick=shareSettings;

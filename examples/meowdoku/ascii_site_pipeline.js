@@ -7,7 +7,7 @@ function trainingAllowance(now,nextFrame,paintCost,budgetMs,steadyPercent,burstP
   const catchup=burstDue?Math.min(12,frameMs*burstPercent/100):0;
   return {ms:Math.max(slack,steady,catchup),forced:burstDue&&catchup>Math.max(slack,steady)};
 }
-function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
+function createSitePipeline(profile,fastKernels,onFailure,onAvailable,cold=false){
   const workerText=[
     'const decodeAscii='+decodeAscii.toString()+';',
     'const decodeWeights='+decodeWeights.toString()+';',
@@ -24,7 +24,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
   let delay=0,shownAt=0,step=0,budgetMs=4,steadyPercent=5,burstPercent=20,starveMs=2000;
   let lastTrainingAt=performance.now(),lastBurstAt=0;
   const sequence=[];
-  const stats={frames:0,fastOnly:0,refined:0,plastic:0,stale:0,settled:0,submitted:0,bursts:0,visits:[0,0,0]};
+  const stats={frames:0,fastOnly:0,refined:0,plastic:0,stale:0,settled:0,submitted:0,bursts:0,coldUpdates:0,coldMagnitude:0,visits:[0,0,0]};
   function dispatch(){
     if(!worker||!ready||busy||!latest||sent===latest.revision)return;
     const {revision,width,height,ids}=latest;
@@ -41,6 +41,11 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     if(data.type==='error'){fail(data.message);return;}
     if(data.type==='ready'){fast.centers=data.coarseCenters;ready=true;dispatch();return;}
     if(data.type==='budgetDone'){grantPending=false;return;}
+    if(data.type==='coldDecoder'){
+      fastKernels.bindColdDecoder(data.decoder);stats.coldUpdates++;
+      stats.coldMagnitude=data.decoder.reduce((largest,value)=>Math.max(largest,Math.abs(value)),0);
+      return;
+    }
     if(data.type==='weights'){
       if(data.indices.length)lastTrainingAt=performance.now();
       if(!fast.weights)fast.weights=new Float64Array(data.sites*8);
@@ -58,7 +63,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     if(delay)sequence.push(data);else pending=data;
     onAvailable();
   };
-  worker.postMessage({type:'init',groups:profile.ramp.length,spec:profile.refiner,normalized:profile.normalizedBytes});
+  worker.postMessage({type:'init',groups:profile.ramp.length,spec:profile.refiner,normalized:profile.normalizedBytes,cold});
   return {
     stats,close,fast,
     setDecay(percent){worker?.postMessage({type:'decayRate',percent});},
@@ -89,6 +94,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
       dispatch();return true;
     },
     present(now,nextFast){
+      if(cold&&!stats.coldUpdates)return false;
       const next=delay?sequence[0]:pending;
       if(!next||next.id!==latest?.revision||nextFast-now<paintCost+1||(delay&&now-shownAt<delay))return false;
       if(delay)sequence.shift();else pending=null;

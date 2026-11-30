@@ -4,13 +4,15 @@
 let refiner, spec, normalized, models, centers, banks, masks;
 let fastHead, state, current, lists, sweep, learned, groupCursor=0, lastRows;
 let remaining=0, completed=false,step=0,decayPercent=0.5;
+let cold=false,coldTeacher,coldEncoder,coldDecoder,coldBias;
 const tiers=['fast','refined','plastic'];
 
 async function initialize(message){
-  spec=message.spec;normalized=new Float32Array(decodeAscii(message.normalized).buffer);
-  models=Object.fromEntries(await Promise.all(Object.entries(spec.plastic.kernels).map(async ([key,k])=>[key,await bindSiteKernel(k)])));
+  spec=message.spec;cold=!!message.cold;normalized=new Float32Array(decodeAscii(message.normalized).buffer);
+  const kernels={...spec.plastic.kernels,...(cold?spec.cold.kernels:{})};
+  models=Object.fromEntries(await Promise.all(Object.entries(kernels).filter(([key])=>key!=='teacher').map(async ([key,k])=>[key,await bindSiteKernel(k)])));
   const synthesis=decodeWeights(spec.plastic.synthesis);
-  refiner=await bindAsciiRefiner(spec,spec.pixels,message.groups,bindSiteHead(models.refined,models.refined_encoder,synthesis));
+  if(!cold)refiner=await bindAsciiRefiner(spec,spec.pixels,message.groups,bindSiteHead(models.refined,models.refined_encoder,synthesis));
   const {project,mask_bias,site_accept}=models;
   project.v[1].set(decodeWeights(spec.plastic.axes));
   mask_bias.v[1].fill(-.5);
@@ -35,10 +37,16 @@ async function initialize(message){
     }
     return {ids,decoder,bias};
   });
-  const seed=spec.fast;
+  const seed=cold?spec.cold:spec.fast;
   const encoder=decodeWeights(seed.encoder),decoder=decodeWeights(seed.decoder);
   fastHead=bindSiteHead(models.fast,models.fast_encoder,synthesis);
   fastHead.bind([encoder,decoder],decodeWeights(seed.bias));
+  if(cold){
+    coldEncoder=encoder;coldDecoder=decoder;coldBias=decodeWeights(seed.bias);
+    const teacher=spec.cold.kernels.teacher;
+    coldTeacher=await bindAsciiClassifier(teacher.wasm,teacher.entry,teacher.reserved,8,[8*message.groups],message.groups);
+    coldTeacher.bind([decodeWeights(spec.cold.teacherWeights)],decodeWeights(spec.cold.teacherBias));
+  }
   models.tier_loss.v[2].fill(1);
   lastRows=new Int32Array(banks.length).fill(-1);
   const coarseCenters=new Float64Array(banks.length*8);
@@ -117,19 +125,31 @@ function plasticForward(rows,bank){
   for(let i=0;i<rows.length;i++)state.best[rows[i]]=keep[i]===1n?proposed[i]:incumbent[i];
 }
 
+function coldRefinedForward(rows,bank){
+  const select=models.plastic;
+  select.v[2].set(bank.decoder);select.v[3].set(bank.bias);
+  for(let start=0;start<rows.length;start+=64){
+    const batch=rows.slice(start,start+64);
+    glyphBatch(select.v[0],batch,r=>bank.ids[0]);
+    gather(select.v[1],state.weights[1],batch,8);select.run();
+    for(let i=0;i<batch.length;i++)state.refined[batch[i]]=bank.ids[Number(select.out[i])];
+  }
+}
+
 function rerender(rows){
   pixels(fastHead.patches,rows);
   fastHead.run(state.weights[0],rows,0,rows.length);
   const previous=rows.map(r=>state.refined[r]),routes=rows.map((r,i)=>Number(fastHead.winners[i]));
   const better=improved(rows,rows.map(r=>banks[current.groups[r]].ids[0]),routes.map(g=>banks[g].ids[0]));
-  const routed=new Map();refiner.reset();
+  const routed=new Map();if(!cold)refiner.reset();
   for(let i=0;i<rows.length;i++){
     const row=rows[i],group=better[i]===1n?routes[i]:current.groups[row];
-    current.groups[row]=group;refiner.queue(group,row);
+    current.groups[row]=group;if(!cold)refiner.queue(group,row);
     if(!routed.has(group))routed.set(group,[]);
     routed.get(group).push(row);
   }
-  refiner.apply(current.packed,normalized,state.refined,state.weights[1]);
+  if(cold){for(const [group,members] of routed)coldRefinedForward(members,banks[group]);}
+  else refiner.apply(current.packed,normalized,state.refined,state.weights[1]);
   const keep=improved(rows,previous,rows.map(r=>state.refined[r]));
   for(let i=0;i<rows.length;i++)if(keep[i]===0n)state.refined[rows[i]]=previous[i];
   for(const [group,members] of routed)plasticForward(members,banks[group]);
@@ -138,9 +158,9 @@ function rerender(rows){
 function begin(frame){
   if(!state||current.width!==frame.width||current.height!==frame.height)state=createState(frame.groups.length);
   current=frame;sweep=0;step=0;learned=0;completed=false;
-  const all=banks.map(()=>[]);refiner.reset();
+  const all=banks.map(()=>[]);if(!cold)refiner.reset();
   for(let row=0;row<frame.groups.length;row++){
-    const group=frame.groups[row];all[group].push(row);refiner.queue(group,row);
+    const group=frame.groups[row];all[group].push(row);if(!cold)refiner.queue(group,row);
     let changed=!state.bytes;
     for(let j=row*spec.pixels;!changed&&j<(row+1)*spec.pixels;j++)changed=frame.packed[j]!==state.bytes[j];
     if(changed){
@@ -149,7 +169,8 @@ function begin(frame){
     }else if(state.trained[row])learned++;
   }
   state.bytes=frame.packed;
-  refiner.apply(frame.packed,normalized,state.refined,state.weights[1]);
+  if(cold){for(let group=0;group<all.length;group++)if(all[group].length)coldRefinedForward(all[group],banks[group]);}
+  else refiner.apply(frame.packed,normalized,state.refined,state.weights[1]);
   sendImage('refined',state.refined);
   for(let row=0;row<frame.groups.length;row++)if(!state.targetValid[row])state.best[row]=state.refined[row];
   lists=all.map(rows=>rows.filter(row=>!state.settled[row]));
@@ -175,6 +196,19 @@ function train(rows){
     site_activity:activity,site_edge:edge}=models;
   const n=rows.length,glyphs=[r=>banks[current.groups[r]].ids[0],r=>state.refined[r],r=>state.best[r]];
   projectTargets(rows);
+  if(cold){
+    const fit=models.fit,n=rows.length,groups=banks.length;
+    fit.v[0].fill(0);gather(fit.v[0],state.target,rows,8);
+    fit.v[1].fill(0);
+    for(let i=0;i<n;i++)for(let k=0;k<8;k++)fit.v[1][k*64+i]=fit.v[0][i*8+k];
+    coldTeacher.patches.set(fit.v[0]);coldTeacher.run();
+    fit.v[2].set(coldDecoder);fit.v[3].fill(0);
+    for(let i=0;i<n;i++)fit.v[3][i*groups+Number(coldTeacher.winners[i])]=1;
+    fit.v[4][0]=0.4/64;fit.run();coldDecoder.set(fit.out);
+    fastHead.bind([coldEncoder,coldDecoder],coldBias);
+    const updated=coldDecoder.slice();
+    self.postMessage({type:'coldDecoder',decoder:updated},[updated.buffer]);
+  }
   const routes=new Map();
   for(const row of rows){
     const group=current.groups[row];

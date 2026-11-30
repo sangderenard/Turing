@@ -10,12 +10,13 @@ from kernel_archive import write_kernel_archive
 root = Path(__file__).resolve().parent
 turing = root.parents[2]
 sys.path.insert(0,str(turing))
-from src.rendering.ascii_diff.compiled_score import compile_kernel, compile_site_graph, compile_site_heads, fit_appearance, glyph_quadrants
+from src.rendering.ascii_diff.compiled_score import compile_kernel, compile_site_graph, compile_site_heads, compile_cold_decoder_update, fit_appearance, glyph_quadrants
 from src.rendering.ascii_diff.lanczos import compile_lanczos3
 
 compile_kernel=lru_cache(maxsize=None)(compile_kernel)
 compile_site_graph=lru_cache(maxsize=None)(compile_site_graph)
 compile_site_heads=lru_cache(maxsize=None)(compile_site_heads)
+compile_cold_decoder_update=lru_cache(maxsize=None)(compile_cold_decoder_update)
 
 
 def reversible_profile(original):
@@ -96,6 +97,16 @@ def extended_profile(coarse, expanded=True):
         synthesis=encode(np.linalg.pinv(axes).astype("<f8")),
         kernels={k:{**kernel_spec(v),"shapes":v.buffer_shapes,"dtype":v.buffer_dtypes[-1]} for k,v in cores.items()})
     refiner["fast"]=dict(encoder=encode(encoder.astype("<f8")),decoder=encode(decoder.astype("<f8")),bias=coarse["bias"])
+    cold_heads=compile_site_heads(groups,FANOUT,pixels,8,True)
+    cold_centers=(decode("atlas",np.uint8).reshape(groups,pixels)/255)@axes
+    cold_teacher=compile_kernel(8,groups,classify=True)
+    cold_fit=compile_cold_decoder_update(groups)
+    refiner["cold"]=dict(encoder=encode(axes.astype("<f8")),decoder=encode(np.zeros((8,groups))),
+        bias=encode(np.zeros(groups)),teacherWeights=encode((2*cold_centers.T).astype("<f8")),
+        teacherBias=encode((-np.sum(cold_centers**2,axis=1)).astype("<f8")),
+        kernels={**{k:{**kernel_spec(cold_heads[k]),"shapes":cold_heads[k].buffer_shapes,"dtype":cold_heads[k].buffer_dtypes[-1]} for k in ("fast","fast_encoder")},
+                 "teacher":{**kernel_spec(cold_teacher),"shapes":cold_teacher.buffer_shapes,"dtype":cold_teacher.buffer_dtypes[-1]},
+                 "fit":{**kernel_spec(cold_fit),"shapes":cold_fit.buffer_shapes,"dtype":cold_fit.buffer_dtypes[-1]}})
     if not expanded:
         return refiner
     return {**coarse,"name":"Extended refiner","refiner":refiner,
