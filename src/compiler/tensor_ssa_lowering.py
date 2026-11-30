@@ -4372,6 +4372,45 @@ def _shared_select_geometry(module, function, operands, *, pending=()):
     ))
 
 
+def _selected_local_geometry_for_call(module, caller, block, call, callee, contract, pairs, *, book):
+    from .source_sequence_child_lifetime import positional_child_tensor_geometry
+
+    proof = positional_child_tensor_geometry(module, caller, contract)
+    if proof is None or len(call.args) != len(callee.args):
+        return None
+    # Unlike transported producer-call metadata, this local view proof
+    # licenses just this comparison region's one live call occurrence.
+    callers = tuple(item for owner in module.functions.values()
+                    for source_block in owner.blocks.values() for item in source_block.instrs
+                    if item.op in {"Call", "call"} and item.attributes.get("callee") == callee.name)
+    if len(callers) != 1 or callers[0] is not call:
+        return None
+    (data, *extents), causes = proof
+    live = tuple((int(actual.id), int(formal.id))
+                 for actual, formal in zip(call.args, callee.args, strict=True))
+    matches = tuple(formal for actual, formal in zip(call.args, callee.args, strict=True)
+                    if int(actual.id) == data)
+    if len(matches) != 1:
+        return None
+    formal, = matches
+    if sum(int(arg.id) == int(formal.id) for arg in callee.args) != 1:
+        return None
+    formal_extents = tuple((formal.accounting or {}).get(f"tensor_{kind}_value_id")
+                           for kind in ("shape", "rank", "element_count"))
+    if any(type(value) is not int for value in formal_extents) or len(set(formal_extents)) != 3:
+        return None
+    expected = tuple(zip(extents, formal_extents, strict=True))
+    if any(live.count(pair) != 1 or pairs.count(pair) != 1 for pair in expected):
+        return None
+    index = next((index for index, item in enumerate(block.instrs) if item is call), None)
+    if index is None or any(
+        sum(item.res is not None and int(item.res.id) == value for item in block.instrs[:index]) != 1
+        for value in (data, *extents)
+    ):
+        return None
+    return int(formal.id), formal_extents, causes
+
+
 def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(), _ancestors=()):
     """Read exact local extents or the existing transported metadata binding.
 
@@ -4384,7 +4423,7 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         BindingKind, CONTROL_VALUE_BINDING, ControlBinding,
         TENSOR_ELEMENTWISE_EXTENT_BINDING,
         TENSOR_METADATA_CALL_BINDING, TENSOR_METADATA_RESULT_BINDING,
-        TENSOR_RUNTIME_BROADCAST_VALIDITY,
+        TENSOR_RUNTIME_BROADCAST_VALIDITY, TENSOR_SHAPE_CONCORDANCE,
     )
     from .ssa_record_return_state import (
         function_scope_of, metadata_result_caller_value,
@@ -4537,6 +4576,11 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         ))
         if any(pair not in live_pairs for pair in pairs):
             continue
+        selected = tuple(found for origin, _stage in book.edges_into(binding)
+                         if origin.page == TENSOR_SHAPE_CONCORDANCE
+                         and (found := _selected_local_geometry_for_call(
+                             module, caller, block, calls[0], function, origin, pairs, book=book,
+                         )) is not None and found[:2] == (value_id, ids))
         predecessors = tuple(cause for cause, _stage in book.edges_into(binding)
                              if cause.page == TENSOR_METADATA_RESULT_BINDING
                              and cause.row[0] == row[0])
@@ -4560,6 +4604,8 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
             ) == 1:
                 projected_producers.append((predecessor, projection[1]))
         if len(projected_producers) != 1:
+            if not projected_producers and len(selected) == 1:
+                proofs.extend((binding, *selected[0][2]))
             continue
         predecessor, projection_cells = projected_producers[0]
         projected = book.page(predecessor.page).cell(
@@ -7871,8 +7917,18 @@ def lower_tensor_calls_to_repository_ssa(
                             caller_scope, str(caller_name), str(block_name),
                             int(instruction.res.id), str(callee_name),
                         )
+                        pairs = tuple((int(actual.id), int(formal.id))
+                                      for actual, formal in zip(actuals, metadata_formals, strict=True))
+                        selected_sources = tuple(
+                            cell for shape_row in book.page(TENSOR_SHAPE_CONCORDANCE).scope_rows(caller_scope)
+                            if (cell := book.latest_ref(TENSOR_SHAPE_CONCORDANCE, shape_row)) is not None
+                            and _selected_local_geometry_for_call(
+                                module, caller, block, instruction, callee, cell, pairs, book=book,
+                            ) is not None
+                        )
                         sources = tuple(dict.fromkeys(
                             cell for cell in (
+                                *selected_sources,
                                 ssa_value_identity_cell(
                                     caller, int(instruction.res.id), book=book,
                                 ),
@@ -8117,11 +8173,12 @@ def lower_tensor_calls_to_repository_ssa(
             "broadcast_int64": frozenset({0, 1}),
             "create_arange_int64": frozenset({3}),
             "cast_double_to_int64_values": frozenset({1}),
+            "cast_bool_to_int64_values": frozenset({1}),
         }.get(callee, frozenset())
-        # broadcast_bool is the one kernel whose Boolean buffers are their
-        # own one-byte spans, not the double-backed 0.0/1.0 masks above.
+        # These formals have one-byte Boolean buffers.
         bool_buffer_positions = {
             "broadcast_bool": frozenset({0, 1}),
+            "cast_bool_to_int64_values": frozenset({0}),
         }.get(callee, frozenset())
         for position, value in enumerate((*arguments, result)):
             typed_kernel_physical = (
@@ -14394,6 +14451,7 @@ def lower_tensor_calls_to_repository_ssa(
                 # none), and each span is then conformed to the result's
                 # runtime geometry before the selection runs over it.
                 broadcast_pair = tuple(data_args)
+                checked_float_equal = False
                 if (operation == "where" and len(data_args) == 3
                         and select_geometry is None
                         and instruction.res is not None):
@@ -14782,14 +14840,20 @@ def lower_tensor_calls_to_repository_ssa(
                             (*axis_indices, *alignment_values,
                              *dimensions, *count_values),
                         ))
-                        if operation == "where" and len(broadcast_pair) == 2:
-                            # Each span arm is conformed to the selection's
-                            # runtime geometry by the typed broadcast kernel
-                            # of its own element (a Boolean mask stays one
-                            # byte per element: broadcast_bool); the rank-0
-                            # arm is read once. The selection then runs over
-                            # one shared geometry, as a declared Sum's
-                            # same-shape selection does.
+                        result_fact = posted_ssa_value_fact(function, int(result.id), book=book)
+                        checked_float_equal = (
+                            operation == "equal"
+                            and result_fact is not None
+                            and result_fact.dtype == result_fact.physical_dtype == "bool"
+                            and result_fact.storage == "span" and result_fact.rank == broadcast_rank
+                            and all(fact.dtype == fact.physical_dtype == "float64"
+                                    for fact in operand_facts)
+                            and private_dynamic_result(result)
+                        )
+                        if checked_float_equal or (operation == "where" and len(broadcast_pair) == 2):
+                            # Raw equality and selection both consume conformed
+                            # spans. Each operand retains its physical element
+                            # type while its data takes the checked output shape.
                             from .concordance_declarations import (
                                 TENSOR_ELEMENTWISE_EXTENT_BINDING as _CONFORM_EXTENT,
                                 TENSOR_SSA_LOWERING as _CONFORM_STAGE,
@@ -14801,10 +14865,10 @@ def lower_tensor_calls_to_repository_ssa(
                                 function_scope_of as _conform_scope,
                             )
                             pair_ids = {int(value.id) for value in broadcast_pair}
-                            conformed_select = []
+                            conformed_operands = []
                             for operand in data_args:
                                 if int(operand.id) not in pair_ids:
-                                    conformed_select.append(operand)
+                                    conformed_operands.append(operand)
                                     continue
                                 operand_fact = posted_ssa_value_fact(
                                     function, int(operand.id), book=book,
@@ -14874,35 +14938,34 @@ def lower_tensor_calls_to_repository_ssa(
                                     "shape": output_shape, "rank": rank,
                                     "element_count": count,
                                 }
-                                conformed_select.append(conformed)
-                            data_args = conformed_select
-                            instruction.args = list(conformed_select)
-                            select_cells = tuple(dict.fromkeys((
-                                *geometry_cells, *static_cells,
-                                *(ssa_value_identity_cell(
-                                    function, int(value.id), book=book,
-                                ) for value in (
-                                    *conformed_select, result,
-                                    output_shape, rank, count,
-                                )),
-                            )))
-                            if any(cell is None for cell in select_cells):
-                                raise ValueError(
-                                    "broadcast selection lost its exact SSA cells"
+                                conformed_operands.append(conformed)
+                            data_args = conformed_operands
+                            instruction.args = list(conformed_operands)
+                            if operation == "where":
+                                select_cells = tuple(dict.fromkeys((
+                                    *geometry_cells, *static_cells,
+                                    *(ssa_value_identity_cell(
+                                        function, int(value.id), book=book,
+                                    ) for value in (
+                                        *conformed_operands, result,
+                                        output_shape, rank, count,
+                                    )),
+                                )))
+                                if any(cell is None for cell in select_cells):
+                                    raise ValueError(
+                                        "broadcast selection lost its exact SSA cells"
+                                    )
+                                book.post(
+                                    _CONFORM_EXTENT,
+                                    (_conform_scope(function), function.name,
+                                     int(result.id)),
+                                    ("where", *(int(value.id) for value in conformed_operands),
+                                     int(output_shape.id), int(rank.id), int(count.id)),
+                                    stage=_CONFORM_STAGE,
+                                    provenance=_ConformDerived(select_cells),
+                                    mode=_ConformMode.CONCORD,
                                 )
-                            book.post(
-                                _CONFORM_EXTENT,
-                                (_conform_scope(function), function.name,
-                                 int(result.id)),
-                                ("where", *(int(value.id) for value in conformed_select),
-                                 int(output_shape.id), int(rank.id), int(count.id)),
-                                stage=_CONFORM_STAGE,
-                                provenance=_ConformDerived(select_cells),
-                                mode=_ConformMode.CONCORD,
-                            )
-                            select_geometry = (
-                                (output_shape, rank, count), select_cells,
-                            )
+                                select_geometry = ((output_shape, rank, count), select_cells)
                 from .ssa_record_return_state import posted_ssa_value_fact
                 result_physical = posted_ssa_value_fact(
                     function, int(result.id), book=book,
@@ -15170,9 +15233,21 @@ def lower_tensor_calls_to_repository_ssa(
                         rewritten.extend(prefix)
                         rewritten.append(instruction)
                         continue
+                    native_bool_cast = (
+                        operation == "to_dtype"
+                        and dtype_hint in {"int64", "long"}
+                        and copy_source_fact is not None
+                        and copy_source_fact.dtype == "bool"
+                        and copy_source_fact.physical_dtype == "bool"
+                        and copy_source_fact.storage == "span"
+                        and copy_source_fact.rank == 1
+                        and source_descriptor is not None
+                        and source_descriptor.metadata_state == "dynamic"
+                    )
                     if (
                         operation == "to_dtype"
                         and dtype_hint in {"int64", "long"}
+                        and not native_bool_cast
                         and (
                             (source_descriptor is not None
                              and (source_descriptor.metadata_state == "dynamic"
@@ -15215,8 +15290,11 @@ def lower_tensor_calls_to_repository_ssa(
                         and type(copy_source_fact.rank) is int
                         and copy_source_fact.rank > 0
                     )
-                    if genuine_integer_cast:
-                        callee = "cast_double_to_int64_values"
+                    if genuine_integer_cast or native_bool_cast:
+                        callee = (
+                            "cast_bool_to_int64_values" if native_bool_cast
+                            else "cast_double_to_int64_values"
+                        )
                         selected_cast = reference.module.functions.get(callee)
                         if (
                             selected_cast is None
@@ -15249,13 +15327,23 @@ def lower_tensor_calls_to_repository_ssa(
                         pointer_origins = tuple(imported_origins.get(
                             int(formal.id),
                         ) for formal in typed_formals)
+                        count_formal = selected_cast.args[2]
+                        count_origin = imported_origins.get(int(count_formal.id))
                         if (
-                            any(fact is None or cell is None for fact, cell
+                            (native_bool_cast and (
+                                count_formal.dtype != "int32"
+                                or count_origin is None
+                                or count_origin[1] != "argument"
+                                or not str(count_origin[2]).startswith("i32 ")
+                            ))
+                            or any(fact is None or cell is None for fact, cell
                                 in zip(typed_facts, typed_cells, strict=True))
                             or any(origin is None or origin[1] != "argument"
                                    or not str(origin[2]).startswith("ptr ")
                                    for origin in pointer_origins)
-                            or typed_facts[0].physical_dtype != "float64"
+                            or typed_facts[0].physical_dtype != (
+                                "bool" if native_bool_cast else "float64"
+                            )
                             or typed_facts[1].physical_dtype != "int64"
                         ):
                             raise ValueError(
@@ -15319,6 +15407,29 @@ def lower_tensor_calls_to_repository_ssa(
                         ))
                     else:
                         count = need_count(source, source_count)
+                        if native_bool_cast:
+                            geometry = _dynamic_tensor_geometry_evidence(
+                                module, function, int(source.id), pending=prefix,
+                            )
+                            if (
+                                count is None or geometry is None
+                                or str(count.dtype) != "int32"
+                                or tuple(int(value.id) for value in geometry[0]) != (
+                                    source_descriptor.shape_value_id,
+                                    source_descriptor.rank_value_id,
+                                    source_descriptor.element_count_value_id,
+                                )
+                                or int(count.id) != source_descriptor.element_count_value_id
+                                or tensor_table.by_id(int(result.id)) is None
+                                or not has_private_region_result(result)
+                            ):
+                                shortfalls.append(TensorSSALoweringShortfall(
+                                    function_name, block_name, operation,
+                                    "Boolean to int64 cast requires exact input geometry "
+                                    "and a private result lifetime",
+                                ))
+                                rewritten.append(instruction)
+                                continue
                         if count is not None:
                             # Program: dynamic arange -> to_dtype(float64) ->
                             # sum.  The cast kernel writes one output element
@@ -15461,7 +15572,7 @@ def lower_tensor_calls_to_repository_ssa(
                                            for origin in typed_origins)
                                     or input_fact.physical_dtype !=
                                     live_source_fact.physical_dtype
-                                    or (callee == "cast_double_to_int64_values"
+                                    or ((genuine_integer_cast or native_bool_cast)
                                         and output_physical != "int64")
                                 ):
                                     raise ValueError(
@@ -17887,7 +17998,8 @@ def lower_tensor_calls_to_repository_ssa(
                         function_scope_of, posted_ssa_value_fact,
                     )
                     kept_count = (
-                        unary_geometry[0][2] if unary_geometry is not None
+                        mixed_runtime_geometry[int(result.id)] if checked_float_equal
+                        else unary_geometry[0][2] if unary_geometry is not None
                         else scalar_geometry[2][0][2]
                         if scalar_geometry is not None
                         and book.latest_ref(

@@ -334,12 +334,12 @@ class _FunctionImporter:
             # when a memcpy consumes that address.
             element = re.search(
                 r"\bgetelementptr(?:\s+inbounds)?\s+"
-                r"(?P<type>i32|i64|double),\s+ptr\b",
+                r"(?P<type>i1|i32|i64|double),\s+ptr\b",
                 str(instruction),
             )
             if element is not None:
                 attributes["llvm_gep_element_type"] = {
-                    "i32": "int32", "i64": "int64", "double": "float64",
+                    "i1": "bool", "i32": "int32", "i64": "int64", "double": "float64",
                 }[element.group("type")]
         if handler is None:
             self.shortfalls.append(

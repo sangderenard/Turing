@@ -251,3 +251,70 @@ def root(start: int) -> int:
         assert construction in {cause for cause, _ in book.edges_into(receiver)}
     finally:
         end_identity_book(token)
+
+
+@pytest.mark.parametrize("case", ("projected", "local", "different"))
+def test_name_call_prefers_exact_return_class_declaration(case):
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+    from src.compiler.concordance_declarations import (
+        FUNCTION_RETURN_ANNOTATION, SOURCE_CALL_RESULT_IDENTITY,
+    )
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+
+    tree = ast.parse("""
+class SpillResult:
+    def __init__(self, cells_dropped: int):
+        self.cells_dropped: int = cells_dropped
+
+def spill_pages(value: int) -> SpillResult:
+    return SpillResult(value)
+
+def relay(value: int):
+    return spill_pages(value)
+
+def root(value: int) -> int:
+    result = relay(value)
+    return result.cells_dropped
+""")
+    cls, factory, _relay, root = tree.body
+    module = "projected_spill"
+    if case != "local":
+        cls._python_source_identity = (module, "SpillResult")
+        cls.body[0]._python_source_identity = (module, "SpillResult.__init__")
+        factory._python_source_identity = (module, "spill_pages")
+    if case == "different":
+        other = ast.parse("class OtherResult: pass").body[0]
+        tree.body.insert(1, other)
+        factory.body[0].value.func.id = "OtherResult"
+    root._source_pursuit_active = True
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        graph.build_from_ast(tree)
+        if case == "different":
+            with pytest.raises(ValueError, match="source call result identity concordance disagreement"):
+                reduce_abstract_tensor_topology(graph)
+            return
+        reduce_abstract_tensor_topology(graph)
+        page = book.page(SOURCE_CALL_RESULT_IDENTITY)
+        rows = tuple(row for row in page.rows() if row[0][1] == "relay")
+        assert rows
+        expected = f"{module}.SpillResult" if case == "projected" else "SpillResult"
+        address, = {page.latest(row)[0] for row in rows}
+        for row in rows:
+            assert page.latest(row) == (address, expected, 1)
+        if case == "projected":
+            declaration = book.latest_ref(CLASS_DECLARATION, (module, "SpillResult"))
+            annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, (module, "spill_pages"))
+            assert declaration is not None and annotation is not None
+            assert any(
+                {declaration, annotation} <= {
+                    cause for cause, _ in book.edges_into(
+                        book.latest_ref(SOURCE_CALL_RESULT_IDENTITY, row)
+                    )
+                }
+                for row in rows
+            )
+    finally:
+        end_identity_book(token)
