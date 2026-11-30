@@ -828,9 +828,20 @@ class ProjectCompilationProduct:
         if authored is None:
             raise ValueError("native verifier requires a property getter")
         signature = inspect.signature(authored)
+        variadic = (metadata.get("variadic_spans") or {}).get(entry_name)
+        variadic_name = variadic.get("parameter") if variadic else None
+        if variadic is not None:
+            arg = signature.parameters.get(variadic_name)
+            binding = bindings_by_id.get(variadic.get("sequence_id")) or {}
+            columns = binding.get("column_parameters") or ()
+            if (arg is None or arg.kind is not inspect.Parameter.VAR_POSITIONAL or len(columns) != 1
+                    or parameter_by_name[columns[0]].get("source_name") != variadic_name
+                    or parameter_by_name[columns[0]].get("ctypes") != "c_int64"
+                    or descriptors_by_id[variadic["sequence_id"]].get("column_dtypes") != ["int64"]):
+                raise ValueError("variadic argument does not match its declared native element span")
         authored_parameters = tuple(
             parameter.name for parameter in signature.parameters.values()
-            if parameter.kind in {
+            if parameter.name == variadic_name or parameter.kind in {
                 inspect.Parameter.POSITIONAL_ONLY,
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 inspect.Parameter.KEYWORD_ONLY,
@@ -1256,26 +1267,31 @@ class ProjectCompilationProduct:
                         source_items = list(source_sequence)
                     except TypeError:
                         return fallback()
-                    if len(source_items) > int(capacity):
+                    if (variadic is None or resident_id != variadic["sequence_id"]) and len(source_items) > int(capacity):
                         return fallback()
                 else:
                     source_items = []
+                variadic_input = variadic is not None and resident_id == variadic["sequence_id"]
+                resident_capacity = max(1, len(source_items)) if variadic_input else int(capacity)
                 columns = []
                 for column_index, column_name in enumerate(column_names):
                     column_type = native_types[str(column_name)]
                     is_heap = column_type is ctypes.c_void_p
                     if is_heap and source_items:
                         raise ValueError("owned heap cell cannot receive authored input elements")
-                    column = (column_type * (1 if is_heap else int(capacity)))()
+                    column = (column_type * (1 if is_heap else resident_capacity))()
+                    if variadic_input and any(
+                        type(item) is not int or column_type(item).value != item
+                        for item in source_items
+                    ):
+                        return fallback("variadic item is outside the native integer domain")
                     try:
                         for item_index, item in enumerate(source_items):
                             cell = (
                                 item[column_index]
                                 if len(column_names) > 1 else item
                             )
-                            column[item_index] = native_sequence_cell(
-                                cell, column_type,
-                            )
+                            column[item_index] = native_sequence_cell(cell, column_type)
                     except (IndexError, TypeError, ValueError, OverflowError):
                         return fallback(
                             "source sequence "
@@ -1289,7 +1305,7 @@ class ProjectCompilationProduct:
                     "columns": tuple(columns),
                     "length": native_types[length_name](len(source_items)),
                     "capacity": native_types[runtime["capacity_name"]](
-                        0 if any(native_types[col] is ctypes.c_void_p for col in column_names) else int(capacity)
+                        0 if any(native_types[col] is ctypes.c_void_p for col in column_names) else resident_capacity
                     ),
                     "status": (
                         native_types[str(status_name)](0)
