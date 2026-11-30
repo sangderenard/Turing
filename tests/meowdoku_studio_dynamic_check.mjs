@@ -74,6 +74,10 @@ for(const [i,point] of [[0,[-1,0,0]],[1,[1,0,0]],[2,[0,1,0]],[3,[0,0,1]]]) {
 }
 const graphFrame=studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60});
 assert.equal(graphFrame.poseSource,'compiled-spring-graph-sample');
+// The fourth word is packed RGBA bits, whose float view can legally be NaN.
+new Uint32Array(graphPoints.buffer)[3]=0xffffffff;
+assert.equal(studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60}).poseSource,
+  'compiled-spring-graph-sample');
 assert.equal(graphFrame.subject.model,null);
 assert.deepEqual(graphFrame.subject.ray.material_ids,[0]);
 near(graphFrame.subject.faces[0][0],[-1,0,0]);
@@ -83,7 +87,7 @@ graphPoints[5]=dieFrame.toNative([2,0,0])[0];
 assert.notEqual(graphFrame.subject.faces[0][1][0],2);
 assert.throws(()=>studioGraphDynamicGeometry(die,dieFrame,{...graph,sourceTriangleIds:['wrong']},graphPoints,{step:6,seconds:1/60}),/authored subject/);
 graphPoints[4]=0;
-assert.throws(()=>studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60}),/absent/);
+assert.throws(()=>studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60}),/invalid position or metadata/);
 assert.throws(()=>studioDynamicGeometry(capture(),frame,handoff,2,{maxTriangles:1}),/capacity/);
 assert.throws(()=>studioDynamicGeometry(capture(),frame,{...handoff,start:{...start,orientations_xyzw:[[0,0,0,1],[0,0,0,1]]}},2),/exactly one/);
 const displayCapture=capture(),displayStart=studioDisplayedStart(displayCapture,frame,2).start;

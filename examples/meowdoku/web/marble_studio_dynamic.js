@@ -133,8 +133,10 @@ export function studioGraphDynamicGeometry(capture,frame,graph,points,{step,seco
   const nodes=[];
   for(let i=0;i<graph.nodes;i++) {
     const row=points.subarray(i*5,i*5+5);
-    if(!Array.from(row).every(Number.isFinite)||row[4]<50)
-      throw new Error(`Compiled graph node ${i} is absent or nonfinite`);
+    // Word 3 carries packed RGBA bits, so its float interpretation may be NaN.
+    // Only world position and the numeric metadata word are scalar values.
+    if(![0,1,2,4].every(k=>Number.isFinite(row[k]))||row[4]<50)
+      throw new Error(`Compiled graph node ${i} has invalid position or metadata`);
     nodes.push(frame.toStudio([row[0],row[1],row[2]]));
   }
   const faces=[],vertices=[],normals=[],ids=[],origin=scene.frame.rayOriginM;
