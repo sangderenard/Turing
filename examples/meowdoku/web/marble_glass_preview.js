@@ -47,7 +47,10 @@ export function transparentTriangleOrder(centres, modelView, slabFaces, categori
   // farther away, especially for a wide glass tabletop. Their plane-side
   // relationship gives an exact order for those two disjoint objects.
   if(categories?.length===centres.length&&categories.includes('table')&&categories.includes('subject')) {
-    const eyeY=-(modelView[1]*modelView[12]+modelView[5]*modelView[13]+modelView[9]*modelView[14]);
+    // Column-major view matrix: the world-space eye is -R^T t.  The Y
+    // component uses column 1, not row 1; a pitched orbit otherwise flips
+    // the table/subject order as the camera distance changes.
+    const eyeY=-(modelView[4]*modelView[12]+modelView[5]*modelView[13]+modelView[6]*modelView[14]);
     const slots=[],table=[],subject=[];
     triangles.forEach((id,k)=>{
       if(categories[id]==='table'){slots.push(k);table.push(id);}

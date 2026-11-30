@@ -9207,6 +9207,71 @@ def lower_tensor_calls_to_repository_ssa(
                 )
             return minted
 
+        def rank_one_indexed_geometry(
+            source: SSAValue, selector: SSAValue, result: SSAValue,
+            prefix: list[Instr], rewritten: list[Instr],
+        ):
+            from .concordance_declarations import (
+                BindingKind, CONTROL_VALUE_BINDING, ControlBinding,
+                REGION_SIGNATURE, RegionSignature,
+            )
+            from .ssa_record_return_state import function_scope_of, ssa_value_identity_cell
+
+            def geometry():
+                return tuple(_dynamic_tensor_geometry_evidence(
+                    module, function, int(value.id), pending=(*rewritten, *prefix),
+                ) for value in (source, selector))
+
+            exact = geometry()
+            if all(item is not None for item in exact):
+                return exact
+
+            # The source and selector may query only a declared input's
+            # extents. Sectional region formals share the caller's SSA scope;
+            # the current planned Call must carry those very same inputs.
+            scope = function_scope_of(function)
+            calls = tuple(
+                (owner, call) for owner in module.functions.values()
+                for block in owner.blocks.values() for call in block.instrs
+                if call.op == "Call" and call.res is not None
+                and call.attributes.get("callee") == function.name
+            )
+            if len(calls) != 1:
+                return None
+            owner, caller = calls[0]
+            region_index = caller.attributes.get("region_index")
+            declared = {int(value_id) for _, value_id in owner.metadata.get("parameter_names", ())}
+            operands = {int(source.id), int(selector.id)}
+            if (function_scope_of(owner) != scope or type(region_index) is not int
+                    or not operands <= declared):
+                return None
+            signature = book.page(REGION_SIGNATURE).latest((scope, region_index))
+            formals = tuple(int(value.id) for value in function.args)
+            aligned = (
+                isinstance(signature, RegionSignature)
+                and tuple(signature.feeds) == formals
+                and tuple(caller.attributes.get("feed_ids", ())) == formals
+                and tuple(value.id for value in caller.args) == formals
+                and tuple(signature.outputs) == tuple(caller.attributes.get("output_ids", ()))
+                and int(result.id) in signature.outputs
+            )
+            for value_id in operands:
+                seed = book.page(CONTROL_VALUE_BINDING).latest((scope, value_id))
+                if (not aligned or formals.count(value_id) != 1
+                        or sum(int(formal.id) == value_id for formal in owner.args) != 1
+                        or not isinstance(seed, ControlBinding)
+                        or seed.kind is not BindingKind.PARAMETER_SEED
+                        or seed.ssa_value != ssa_value_identity_cell(owner, value_id, book=book)):
+                    raise ValueError("runtime rank-one Indexed lacks exact source or selector geometry")
+            for value in (source, selector):
+                descriptor = register_tensor(value, storage="input")
+                if descriptor.metadata_state == "unresolved":
+                    ensure_dynamic(prefix, value)
+            exact = geometry()
+            if any(item is None for item in exact):
+                raise ValueError("runtime rank-one Indexed lacks exact source or selector geometry")
+            return exact
+
         per_dim_extents: dict[tuple[int, int], SSAValue] = {}
 
         def dim_extent(
@@ -11193,7 +11258,6 @@ def lower_tensor_calls_to_repository_ssa(
                                 and source_fact is not None
                                 and source_fact.storage == "span"
                                 and source_fact.rank is not None
-                                and int(source_fact.rank) >= 2
                                 and source_fact.physical_dtype
                                 in {"int64", "float64"}
                                 and result_fact is not None
@@ -11202,13 +11266,22 @@ def lower_tensor_calls_to_repository_ssa(
                                 and result_fact.physical_dtype
                                 == source_fact.physical_dtype
                                 and tuple(result.shape) == ()
+                                and (
+                                    int(source_fact.rank) >= 2
+                                    or (int(source_fact.rank) == 1 and source_shape == ()
+                                        and source_fact.physical_dtype == "int64"
+                                        and (rank_one_geometry := rank_one_indexed_geometry(
+                                            source, selector, result, prefix, rewritten,
+                                        )) is not None)
+                                )
                             ):
                                 # Every trailing source dimension is copied
                                 # for each selected row. The output's first
                                 # extent is the selector's runtime count;
                                 # its remaining extents are the source's
-                                # booked axes. Huffman's membership table is
-                                # the rank-two instance of this same law.
+                                # booked axes. For a rank-one source there
+                                # are no trailing axes, but the kernel still
+                                # needs its runtime extent for bounds.
                                 source_descriptor = register_tensor(source, storage=(
                                     "input" if int(source.id)
                                     in function_argument_ids else "temporary"
@@ -11218,7 +11291,11 @@ def lower_tensor_calls_to_repository_ssa(
                                     in function_argument_ids else "temporary"
                                 ))
                                 source_rank = int(source_fact.rank)
-                                if (
+                                if source_rank == 1:
+                                    source_geometry, selector_geometry = rank_one_geometry
+                                    source_shape_value, source_rank_value, _source_count = source_geometry[0]
+                                    source_axes = []
+                                elif (
                                     source_descriptor.metadata_state == "static"
                                     and len(source_shape) == source_rank
                                 ):
@@ -11252,52 +11329,58 @@ def lower_tensor_calls_to_repository_ssa(
                                         dim_extent(prefix, source, axis)
                                         for axis in range(1, source_rank)
                                     ]
-                                index_extents = ensure_dynamic(prefix, selector)
-                                output_shape, output_shape_def = int_vector(
-                                    (0,) * source_rank, physical={
-                                        "physical_dtype": "int32",
-                                        "storage": "span", "rank": 1,
-                                    },
+                                index_extents = (
+                                    dict(zip(("shape", "rank", "element_count"), selector_geometry[0], strict=True))
+                                    if source_rank == 1 else ensure_dynamic(prefix, selector)
                                 )
-                                output_rank, output_rank_def = constant(
-                                    source_rank, "int32", physical={
-                                        "physical_dtype": "int32",
-                                        "storage": "scalar", "rank": 0,
-                                    },
-                                )
-                                prefix.extend((output_shape_def, output_rank_def))
-                                output_count = index_extents["element_count"]
-                                for axis, extent in enumerate((
-                                    index_extents["element_count"],
-                                    *source_axes,
-                                )):
-                                    axis_value, axis_def = constant(axis, "int64")
-                                    axis_address = fresh(dtype="ptr")
-                                    prefix.extend((
-                                        axis_def,
-                                        Instr(
-                                            Handler.GetElementPtr.value,
-                                            [output_shape, axis_value],
-                                            axis_address,
-                                        ),
-                                        Instr(
-                                            Handler.Store.value,
-                                            [extent, axis_address], None,
-                                        ),
-                                    ))
-                                    if axis:
-                                        multiplied = fresh(
-                                            dtype="int32", physical={
-                                                "physical_dtype": "int32",
-                                                "storage": "scalar",
-                                                "rank": 0,
-                                            },
-                                        )
-                                        prefix.append(Instr(
-                                            Handler.Mul.value,
-                                            [output_count, extent], multiplied,
+                                if source_rank == 1:
+                                    output_shape, output_rank, output_count = selector_geometry[0]
+                                else:
+                                    output_shape, output_shape_def = int_vector(
+                                        (0,) * source_rank, physical={
+                                            "physical_dtype": "int32",
+                                            "storage": "span", "rank": 1,
+                                        },
+                                    )
+                                    output_rank, output_rank_def = constant(
+                                        source_rank, "int32", physical={
+                                            "physical_dtype": "int32",
+                                            "storage": "scalar", "rank": 0,
+                                        },
+                                    )
+                                    prefix.extend((output_shape_def, output_rank_def))
+                                    output_count = index_extents["element_count"]
+                                    for axis, extent in enumerate((
+                                        index_extents["element_count"],
+                                        *source_axes,
+                                    )):
+                                        axis_value, axis_def = constant(axis, "int64")
+                                        axis_address = fresh(dtype="ptr")
+                                        prefix.extend((
+                                            axis_def,
+                                            Instr(
+                                                Handler.GetElementPtr.value,
+                                                [output_shape, axis_value],
+                                                axis_address,
+                                            ),
+                                            Instr(
+                                                Handler.Store.value,
+                                                [extent, axis_address], None,
+                                            ),
                                         ))
-                                        output_count = multiplied
+                                        if axis:
+                                            multiplied = fresh(
+                                                dtype="int32", physical={
+                                                    "physical_dtype": "int32",
+                                                    "storage": "scalar",
+                                                    "rank": 0,
+                                                },
+                                            )
+                                            prefix.append(Instr(
+                                                Handler.Mul.value,
+                                                [output_count, extent], multiplied,
+                                            ))
+                                            output_count = multiplied
                                 result.accounting = {
                                     **dict(result.accounting or {}),
                                     "tensor_metadata_state": "dynamic",
