@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {createPhongCapture,phongRecordingMime,phongCaptureFilename} from '../examples/meowdoku/web/marble_phong_capture.js';
+import {focusLensOnPoint,dofFocusAt} from '../examples/meowdoku/web/marble_studio_dof.js';
 
 const png=new Blob([new Uint8Array([137,80,78,71,13,10,26,10,1])],{type:'image/png'});
 class Recorder {
@@ -17,6 +18,27 @@ function fixture(options={}){
   const capture=createPhongCapture({canvas:source,makeCanvas,Recorder,now:()=>time,setTimer:(fn,ms)=>{timers.set(++id,{fn,ms});return id;},clearTimer:i=>timers.delete(i),
     onState:x=>events.push(x),onArtifact:x=>artifacts.push(x),...options});
   return {capture,source,events,artifacts,surfaces,timers,tick:ms=>time+=ms};
+}
+{
+ const view=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+ const camera={eye_m:[0,0,0],fov_degrees:90,lens_tilt:[.05,-.12],aperture_radius_m:.001};
+ const requested=[];
+ const f=fixture({lensForFrame:({frameIndex,point})=>{
+   requested.push(frameIndex);return focusLensOnPoint(camera,view,point,.001*(frameIndex+1));
+ }});
+ const recording=f.capture.start();
+ for(let i=0;i<3;i++){
+   const z=2+i,target=[.5,.2,-z],optics=f.capture.recordingCamera({camera,point:target});
+   const uv=[(.5/z+1)/2,(.2/z+1)/2];
+   assert(Math.abs(dofFocusAt(uv,{focus:optics.focus_distance_m},optics)-z)<1e-12);
+   assert.deepEqual(optics.focus_target_m,target);assert.equal(optics.aperture_radius_m,.001*(i+1));
+   f.capture.frame();
+   f.tick(5);f.capture.recordingCamera({camera,point:target});f.capture.frame();f.tick(35);
+ }
+ assert.equal(f.events.filter(x=>x==='frame').length,3);
+ assert.deepEqual(requested,[0,1,2]);
+ await f.capture.stop();await recording;
+ const missing=f.capture.start();f.capture.frame();await assert.rejects(missing,/without its lens/);
 }
 assert.equal(phongRecordingMime(Recorder),'video/webm;codecs=vp8');assert.equal(phongRecordingMime(null),null);
 assert.match(phongCaptureFilename('video/mp4',new Date('2026-01-01Z')),/\.mp4$/);assert.throws(()=>phongCaptureFilename('text/plain'));

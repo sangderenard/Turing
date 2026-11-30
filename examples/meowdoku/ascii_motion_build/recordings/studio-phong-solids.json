@@ -1,0 +1,10 @@
+{
+  "label": "Studio Phong · orbiting a D20",
+  "file": "studio-phong-solids.mp4",
+  "mime": "video/mp4",
+  "source": "Marble Studio Phong video capture. The camera tracks a surface point on the felt icosahedron during an orbit and dolly with a moving stage light.",
+  "material": "black_felt",
+  "shopDimmer": 0.0,
+  "stageDimmer": 1.0,
+  "apertureRadiusM": 0.0006
+}
