@@ -25272,9 +25272,13 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
 
     from .concordance_declarations import CALLSITE_RETURN_MEMBER
     from .identity_concordance import (
-        current_identity_book, record_shape_transformation, shape_scope_of,
+        committed_sequence_row_layout, current_identity_book,
+        record_shape_transformation, shape_scope_of,
     )
     from .loop_composer import exact_zip_projected_iterable_bindings
+    from .resident_sequence_materialization import (
+        commit_appended_pair_layout, committed_appended_pair_sequences,
+    )
 
     G = graph.G
     scope = shape_scope_of(graph)
@@ -25284,6 +25288,7 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     )
     book = current_identity_book()
     page = book.page(CALLSITE_RETURN_MEMBER)
+    pair_sequences = committed_appended_pair_sequences(graph, scope)
     posted = 0
 
     def parents(node_id: int, *roles: str) -> tuple[int, ...]:
@@ -25406,6 +25411,11 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
             continue
         for source_id, target_id, _induction, projection in bindings:
             if projection is None:
+                row_layout = committed_sequence_row_layout(scope, int(source_id))
+                if int(source_id) in pair_sequences or (
+                    row_layout is None and commit_appended_pair_layout(graph, int(source_id)) is not None
+                ):
+                    continue
                 source_descriptor = _tensor_descriptor(graph, int(source_id))
                 if not isinstance(source_descriptor, Mapping):
                     continue
@@ -28562,6 +28572,22 @@ def _tensor_descriptor(
             return None if held is None else dict(held)
         cuts_before = query.cut_counter[0]
 
+    data = graph.G.nodes[int(node_id)] if int(node_id) in graph.G else {}
+    if data.get("type") == "Input" and (
+        data.get("attributes") or {}
+    ).get("binding_kind") == "loop":
+        from .control_source import concordant_projected_iterable_binding
+        from .resident_sequence_materialization import committed_appended_pair_sequences
+
+        pair_sequences = committed_appended_pair_sequences(graph, graph.G.graph.get("shape_scope"))
+        if pair_sequences:
+            target = int(data.get("value_id", node_id))
+            projected = concordant_projected_iterable_binding(graph, target)
+            if projected is not None and projected[1] is None and int(projected[0]) in pair_sequences:
+                raise ValueError(
+                    f"loop target {target} selects the whole two-column row of sequence "
+                    f"{int(projected[0])}; whole-row transport is required"
+                )
     row = None
     page = None
     try:
