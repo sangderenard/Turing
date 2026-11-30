@@ -70,6 +70,13 @@ assert.match(phongCaptureFilename('video/mp4',new Date('2026-01-01Z')),/\.mp4$/)
  assert.equal(f.capture.lockstep,false);
 }
 {
+ const source={width:64,height:64},track={stop(){}},capture=createPhongCapture({canvas:source,Recorder,
+   makeCanvas:()=>({width:0,height:0,getContext:()=>({drawImage(){}}),
+     captureStream:()=>({getTracks:()=>[track],getVideoTracks:()=>[track]})})});
+ const pending=capture.start({lockstep:true});capture.frame();
+ await assert.rejects(pending,/manual canvas frame capture/);
+}
+{
  const f=fixture(),p=f.capture.start();await assert.rejects(f.capture.stop(),/before/);await assert.rejects(p,/before/);assert.equal(f.capture.state.videoState,'idle');assert.equal(f.timers.size,0);
 }
 {
