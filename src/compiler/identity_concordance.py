@@ -17653,20 +17653,24 @@ class CorrelationTable:
                         if (
                             later_origins != origins
                             or book.stamp_of(later_cell) <= book.stamp_of(cell)
+                            # Compare the class and its precision, not the
+                            # reason label: a base row learns the source
+                            # class from the parameter annotation while the
+                            # specialization learns it from the call argument.
                             or book.page(SOURCE_VALUE_CLASS).cell(
                                 later.destination_class_cell.row,
                                 later.destination_class_cell.column,
-                            ) != book.page(SOURCE_VALUE_CLASS).cell(
+                            )[:2] != book.page(SOURCE_VALUE_CLASS).cell(
                                 destination_class.row,
                                 destination_class.column,
-                            )
+                            )[:2]
                             or book.page(SOURCE_VALUE_CLASS).cell(
                                 later.source_class_cell.row,
                                 later.source_class_cell.column,
-                            ) != book.page(SOURCE_VALUE_CLASS).cell(
+                            )[:2] != book.page(SOURCE_VALUE_CLASS).cell(
                                 source_class.row,
                                 source_class.column,
-                            )
+                            )[:2]
                         ):
                             continue
                         inherited = any(

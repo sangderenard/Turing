@@ -21,7 +21,6 @@ from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
 from src.compiler.concordance_declarations import SOURCE_VALUE_CLASS
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
-from src.compiler.identity_concordance import ConcordanceRefusal
 
 CONTRACT = Path(__file__).resolve().parents[1] / "extraction_contracts" / "program_extraction.yaml"
 
@@ -94,18 +93,32 @@ def _run(module, export, parameters, outputs, lane, tmp_path, data):
     return int(execution.buffers[int(outputs[0].id)].reshape(-1)[0])
 
 
-def test_bytearray_copy_element_read_passes_the_class_gate():
-    # ``bytearray(data)`` is refused later, at the final concordance
-    # ("mutable constructor copy lacks its exact source operand or class
-    # lineage"), with or without an index read; that is its own issue.
-    # Here the element read must no longer be the refusal.
+@pytest.mark.parametrize("result", ("out[0] + 1", "len(out) + 1"))
+def test_bytearray_copy_of_parameter_lowers_and_runs(tmp_path, result):
+    # Issue ee6c16875f6445dcb0ba329fe1581bf7: ``bytearray(data)`` was refused
+    # at the final concordance ("mutable constructor copy lacks its exact
+    # source operand or class lineage") because the base row's source class
+    # came from the annotation and the live specialization's from the call
+    # argument.  Both are ``builtins.bytes``, so the live copy discharges it.
     source = (
         "def mk(data: bytes) -> int:\n"
         "    out = bytearray(data)\n"
-        "    return out[0] + 1\n"
+        f"    return {result}\n"
     ) + ROOT
-    with pytest.raises(ConcordanceRefusal, match="mutable constructor copy"):
-        _lowered(source, "bytes_element_copied")
+    module, export, parameters, outputs = _lowered(source, "bytes_element_copied")
+    assert len(outputs) == 1
+    namespace = {}
+    exec(source, namespace)
+    # The C lane of ``len(out)`` stops at a separate storage proof for the
+    # root formal (private-root-storage-unproven), issue
+    # 773b094fbc1547d7a41b941c14775d16; LLVM runs it.
+    lanes = ("c", "llvm") if result.startswith("out[") else ("llvm",)
+    for lane in lanes:
+        for index, data in enumerate((b"\x00", b"\x07\x01", b"\xff\x02\x03")):
+            assert _run(
+                module, export, parameters, outputs, lane,
+                tmp_path / f"{lane}{index}", data,
+            ) == namespace["root"](data), (lane, data)
 
 
 @pytest.mark.parametrize("variant", tuple(SOURCES))

@@ -130,3 +130,69 @@ def test_two_specialized_helpers_keep_each_live_snapshot_obligation():
         )
     finally:
         calls[0].attributes["source_sequence_snapshot_cell"] = removed
+
+
+def test_specialized_copy_of_annotated_parameter_discharges_base_snapshot():
+    # Issue ee6c16875f6445dcb0ba329fe1581bf7: the base row learns the source
+    # class from the annotation and the live specialization learns it from the
+    # call argument; the class and its precision agree, so the live copy
+    # discharges the base row.
+    from src.compiler.concordance_declarations import SOURCE_VALUE_CLASS
+
+    source = ("def mk(data: bytes) -> int:\n"
+              "    out = bytearray(data)\n"
+              "    return len(out) + 1\n\n"
+              "def root(data: bytes) -> int:\n"
+              "    return mk(data)\n")
+    contract = ExtractionContract(
+        Path(__file__).resolve().parents[1]
+        / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({
+        "values": [{"function": "root", "parameter": "data",
+                    "storage": "span", "dtype": "int64", "rank": 1,
+                    "python_type": "builtins.bytes"}],
+        "records": {}, "bindings": [],
+    })
+    module, _, _ = lower_ast_source_to_ssa(
+        source, "root", name="parameter_constructor_copy",
+        extraction_contract=contract,
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        progress=lambda _: None, progress_bars=False,
+    )
+    book = module.metadata["identity_book"]
+    page = book.page(SOURCE_SEQUENCE_CONSTRUCTOR_SNAPSHOT)
+    assert len(tuple(page.rows())) == 2  # The base fork and the live fork.
+    assert CorrelationTable._source_sequence_constructor_snapshot_findings(
+        module,
+    ) == []
+    calls = [
+        instruction
+        for function in module.functions.values()
+        for block in function.blocks.values()
+        for instruction in block.instrs
+        if instruction.attributes.get("source_sequence_snapshot_cell")
+        is not None
+    ]
+    assert len(calls) == 1
+    live = calls[0].attributes["source_sequence_snapshot_cell"]
+    fact = page.cell(live.row, live.column)
+    classes = book.page(SOURCE_VALUE_CLASS)
+    key = (fact.source_class_cell.row, fact.source_class_cell.column)
+    original = classes.cell(*key)
+    assert original[:2] == ("builtins.bytes", 1)
+    # A different source class on the live fork must not discharge the base.
+    # Packed pages are read-only, so the page's reader is overridden instead.
+    read = classes.cell
+    classes.cell = lambda row, column: (
+        ("builtins.list",) + tuple(original[1:])
+        if (row, column) == key else read(row, column)
+    )
+    try:
+        findings = CorrelationTable._source_sequence_constructor_snapshot_findings(
+            module,
+        )
+        assert any(finding.value_id == 3 and finding.function != str(live.row[0])
+                   for finding in findings)
+    finally:
+        del classes.cell
+    assert classes.cell(*key) == original
