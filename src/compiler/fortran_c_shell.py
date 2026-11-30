@@ -24000,6 +24000,21 @@ def _owned_concat_return_proof(graph_obj, value_id, is_concat, book):
     return result_cell, return_slots[0], *chain
 
 
+def _immutable_bytes_result_source(graph_obj, node_id):
+    """Return the sole resident operand of an authored bytes materialization."""
+    node = graph_obj.nodes[int(node_id)]
+    attrs = node.get("attributes") or {}
+    if (attrs.get("producer_kind") != "aggregate_materialization"
+            or attrs.get("aggregate_kind") != "bytes"):
+        return None
+    sources = [
+        int(graph_obj.nodes[parent].get("value_id", parent))
+        for parent, role in node.get("parents") or ()
+        if str(role).startswith("arg:") and parent in graph_obj
+    ]
+    return sources[0] if len(sources) == 1 else None
+
+
 def _settle_linked_dynamic_sequences(
     graphs: tuple[Any, ...], edges: tuple[tuple[Any, int, Any, int], ...],
     argument_sites: frozenset[tuple[int, int, int]] = frozenset(),
@@ -24135,6 +24150,18 @@ def _settle_linked_dynamic_sequences(
     def graph_storage_aliases(graph_obj):
         aliases = _loop_carried_storage_aliases(graph_obj)
         merged = {}
+        # A call binds the authored bytes(out) result. Return lowering
+        # publishes out's arena. Settle growth on that same operand before
+        # the caller constructs its append-slice helper.
+        for site_values in (graph_obj.graph.get("return_slot_values") or {}).values():
+            for result_id in site_values:
+                if result_id is None or result_id not in graph_obj:
+                    continue
+                attrs = graph_obj.nodes[result_id].get("attributes") or {}
+                if attrs.get("extraction_identity") == "builtins.bytes":
+                    resident = _immutable_bytes_result_source(graph_obj, result_id)
+                    if resident is not None:
+                        merged[int(result_id)] = resident
         for node_id, data in graph_obj.nodes(data=True):
             kind = str(data.get("op") or data.get("type") or "").casefold()
             if kind != "phi":
@@ -31621,32 +31648,18 @@ def _class_surface_ssa_program(
             # the dead local bytearray escapes, so a second copy is unnecessary.
             # Keep the conversion's authored root as authority while returning
             # the exact resident sequence that the loop populated.
-            if (
-                root_attributes.get("producer_kind")
-                == "aggregate_materialization"
-                and root_attributes.get("aggregate_kind") == "bytes"
-            ):
-                sources = tuple(
-                    int(parent)
-                    for parent, role in root_data.get("parents") or ()
-                    if str(role).startswith("arg:") and int(parent) in graph_obj
-                )
-                if len(sources) == 1:
-                    source_sequence_id = int(
-                        graph_obj.nodes[sources[0]].get(
-                            "value_id", sources[0]
-                        )
-                    )
-                    required_root_output_value_ids.append(source_sequence_id)
-                    root_sequence_materializations.append({
-                        "source_node_id": int(root_id),
-                        "source_sequence_id": source_sequence_id,
-                        "extraction_identity": root_attributes.get(
-                            "extraction_identity"
-                        ),
-                        "lowering": "immutable-local-sequence-view",
-                    })
-                    continue
+            source_sequence_id = _immutable_bytes_result_source(graph_obj, root_id)
+            if source_sequence_id is not None:
+                required_root_output_value_ids.append(source_sequence_id)
+                root_sequence_materializations.append({
+                    "source_node_id": int(root_id),
+                    "source_sequence_id": source_sequence_id,
+                    "extraction_identity": root_attributes.get(
+                        "extraction_identity"
+                    ),
+                    "lowering": "immutable-local-sequence-view",
+                })
+                continue
             # An authored aggregate root (``return ..., (hub, basis, angle,
             # plane), ...``) has no physical value: its exact leaf ledger IS
             # the return surface, which the structural-output recovery
@@ -57777,11 +57790,18 @@ def _class_surface_ssa_program(
                                     for instruction in block.instrs:
                                         if instruction is native_call:
                                             continue
-                                        if instruction.attributes.get(
-                                            "return_edge_source_sequence_id"
-                                        ) == int(caller_result_id):
-                                            # A divergent return copies the whole source arena.
-                                            # Follow its members through this exact result frame.
+                                        if (
+                                            instruction.attributes.get("return_edge_source_sequence_id")
+                                            == int(caller_result_id)
+                                            or (
+                                                instruction.attributes.get("ssa_sequence_operation") == "append_slice"
+                                                and instruction.attributes.get("source_sequence_id") == int(caller_result_id)
+                                                and caller_result_sequence is not None
+                                                and caller_result_sequence.heap_owner_value_id is not None
+                                            )
+                                        ):
+                                            # Return copies and slices read the whole source
+                                            # arena through this occurrence of the call.
                                             members = {}
                                             if not _bind_sequence_storage_members(
                                                 members, caller_result_sequence, callee_result_sequence

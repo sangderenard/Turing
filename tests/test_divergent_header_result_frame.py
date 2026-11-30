@@ -59,9 +59,24 @@ def root(data: bytes, dictionary: bytes) -> bytes:
         for role in (*roles, descriptor.status_address_id):
             assert (role, "caller_storage", actuals[role].id) in header.frame_bindings
     expected = frames.pop(site)
-    other, = frames.values()
+    (other_site, other), = frames.items()
     assert [v.id for v in expected] == [v.id for v in copy.args[-4:]]
     assert {v.id for v in expected}.isdisjoint(v.id for v in other)
+    sliced, = (
+        op for block in encode.blocks.values() for op in block.instrs
+        if op.attributes.get("ssa_sequence_operation") == "append_slice"
+        and op.attributes.get("source_sequence_id") == other_site
+    )
+    assert [v.id for v in sliced.args[-6:-2]] == [v.id for v in other]
+    helper = module.functions[sliced.attributes["callee"]]
+    assert all(
+        op.res.dtype != "unknown" for block in helper.blocks.values()
+        for op in block.instrs if op.op == "Load"
+    )
+    with monkeypatch.context() as damaged:
+        damaged.setattr(sliced, "args", [*sliced.args[:-3], expected[-1], *sliced.args[-2:]])
+        with pytest.raises(ValueError, match="conflicts with incumbent ownership"):
+            project_native_heap_call_contexts(module.functions)
     with monkeypatch.context() as damaged:
         damaged.setattr(copy, "args", [*copy.args[:-1], other[-1]])
         with pytest.raises(ValueError, match="conflicts with incumbent ownership"):
