@@ -5,8 +5,11 @@ The only request-derived parts are a repo dir name and a 40-hex commit; both are
 """
 from __future__ import annotations
 
+import gzip
 import json
 import re
+from functools import lru_cache
+from urllib.parse import urlencode
 from pathlib import Path
 
 REPO_DIR_RE = re.compile(r"^[A-Za-z0-9._-]+__[A-Za-z0-9._-]+$")
@@ -48,3 +51,83 @@ def map_path(paths, repo_dir: str, commit: str) -> Path:
     if not target.is_file():
         raise WorldMapError("no such map", 404)
     return target
+
+
+def _scan_path(paths, repo, commit):
+    directory = map_path(paths, repo, commit).parent
+    file = (directory / "world.json.gz").resolve()
+    if file.parent != directory or not file.is_file():
+        raise WorldMapError("no prepared scan for this commit", 404)
+    return file
+
+
+@lru_cache(maxsize=1)
+def _prepared_scan(file, commit, modified, size):
+    # Only writer-generated, commit-addressed archives beneath the map root enter this cache.
+    try:
+        with gzip.open(file, "rt", encoding="utf-8") as stream:
+            scan = json.load(stream)
+    except (OSError, EOFError, ValueError) as error:
+        raise WorldMapError("prepared scan is unreadable", 503) from error
+    if scan.get("commit") != commit:
+        raise WorldMapError("prepared scan commit differs from its address", 409)
+    return scan
+
+
+def served_unit(paths, repo, commit, address, *, contract=None, page=None):
+    from src.compiler.repo_world_unit_world import unit_graph
+    from src.compiler.repo_world_units import Treadmill, UnitIndex, project_view
+
+    file = _scan_path(paths, repo, commit)
+    stat = file.stat()
+    scan = _prepared_scan(file, commit, stat.st_mtime_ns, stat.st_size)
+    if contract is None:
+        model = UnitIndex(scan)
+        roots = [r["identity"] for r in scan["regions"] if r["parent"] is None]
+        if len(roots) != 1:
+            raise WorldMapError("prepared scan has no unique root courtyard", 409)
+        start = roots[0]
+        context = {"repo": repo, "commit": commit}
+    else:
+        model, start = project_view(contract, [scan])
+        context = {"page": page}
+    if not address:
+        first = model.door(start)
+        address = first.address(0) if isinstance(first, Treadmill) else first
+    def href(target):
+        return "/worldmap.html?" + urlencode({**context, "address": target})
+    try:
+        unit = model.unit(address)
+        graph = unit_graph(model, address, href=href)
+    except (KeyError, ValueError) as error:
+        raise WorldMapError("no such courtyard window", 404) from error
+    return {"repo": repo, "commit": commit, "address": address, "region": unit.region, "offset": unit.offset,
+            "length": unit.length, "capacity": model.capacity, "graph": graph}
+
+
+def project_unit(paths, db, page, actor, caps, address):
+    from meowdoku import authored_pages, dev_page_projects
+    from src.compiler.project_contract import parse_project_contract
+
+    # Reading the contract or revealing whether a prepared scan exists is a development-post read.
+    authored_pages.descriptor(db, page, site="dev", actor=actor, caps=caps)
+    dev_page_projects.ensure(db)
+    bound = db.execute("""SELECT d.contracts,d.project,a.owner_id FROM dev_page_projects d
+        JOIN authored_pages a ON a.id=d.page_id AND a.stage='dev' WHERE d.page_id=?""", (page,)).fetchone()
+    if not bound or not bound[0]:
+        raise WorldMapError("this post has no bound project commit", 404)
+    row = db.execute("SELECT head FROM projects WHERE identity=? AND user_id=?", (bound[1], bound[2])).fetchone()
+    if not row or not row[0]:
+        raise WorldMapError("this post has no bound project commit", 404)
+    head = row[0]
+    contract = parse_project_contract(json.loads(bound[0])[0]["files"][0]["text"])
+    for item in index(paths)["repos"]:
+        repo = item["dir"]
+        try:
+            _scan_path(paths, repo, head)
+        except WorldMapError as error:
+            if error.status != 404:
+                raise
+            continue
+        return served_unit(paths, repo, head, address, contract=contract, page=page)
+    raise WorldMapError("no prepared scan for the bound project commit", 404)

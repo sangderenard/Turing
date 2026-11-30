@@ -199,6 +199,49 @@ function startPage() {
     setStatus("Choose a repository region. Each map is a generated snapshot, not live Git status.");
   }
 
+  async function openCourtyard(params) {
+    const { status, body } = await getJson("/api/worldmap/unit?" + params);
+    if (status !== 200 || !body?.graph) return setStatus(body?.error || "Could not open this courtyard.", true);
+    const box = $("overview"), region = body.graph.regions[0];
+    box.replaceChildren(el("h2", region.name));
+    const walk = target => {
+      const query = new URLSearchParams(params);
+      query.set("address", target);
+      return "/worldmap.html?" + query;
+    };
+    function link(label, href) {
+      const anchor = el("a", label);
+      anchor.href = href;
+      return anchor;
+    }
+    if (body.offset !== null) {
+      const label = el("label", "Start at lot ");
+      const position = document.createElement("input");
+      position.type = "range"; position.min = "0"; position.max = String(body.length - 1);
+      position.value = String(body.offset);
+      const output = el("output", String(body.offset + 1));
+      position.addEventListener("input", () => { output.value = String(Number(position.value) + 1); });
+      position.addEventListener("change", () => location.assign(walk(body.region + "@" + position.value)));
+      label.append(position, output);
+      box.append(label);
+    }
+    for (const opening of region.openings || []) if (opening.href) box.append(link("Way out", opening.href));
+    const lots = el("ul");
+    for (const lot of region.buildings) {
+      const item = el("li", lot.name);
+      for (const opening of lot.openings || []) {
+        if (opening.href) item.append(" ", link(lot.source_kind === "folder" ? "Enter folder" : "Home folder", opening.href));
+      }
+      if (lot.source_kind === "file") {
+        const inspect = new URLSearchParams({ repo: body.repo, commit: body.commit, file: lot.module });
+        item.append(" ", link("Inspect file", "/worldmap.html?" + inspect));
+      }
+      lots.append(item);
+    }
+    box.append(lots);
+    setStatus(body.length ? `Showing lots ${(body.offset || 0) + 1}–${(body.offset || 0) + region.buildings.length} of ${body.length}.` : "This courtyard is empty.");
+  }
+
   async function loadIndex() {
     const { status, body } = await getJson("/api/worldmap/index");
     if (status !== 200 || !body) return setStatus(status === 403 ? "Developer access is required." : "Could not load the index (" + status + ").", true);
@@ -220,6 +263,14 @@ function startPage() {
     sel.addEventListener("change", () => loadMap(sel.value));
     $("all-repos").addEventListener("click", showOverview);
     showOverview();
+    const params = new URLSearchParams(location.search);
+    if (params.has("file") && params.has("repo") && params.has("commit")) {
+      await loadMap(params.get("repo") + "|" + params.get("commit"));
+      if (!S.map) return;
+      const index = S.map.rooms.findIndex((_, i) => roomPath(i) === params.get("file"));
+      if (index >= 0) jumpTo(index);
+      else setStatus("That file is absent from this commit.", true);
+    }
   }
 
   async function loadMap(value) {
@@ -231,6 +282,10 @@ function startPage() {
     if (request !== mapRequest) return;
     if (status !== 200 || !body || !body.regions) return setStatus(status === 404 ? "That map is missing." : "Could not load the map (" + status + ").", true);
     S.map = body; S.idx = buildIndex(body); S.adj = buildAdjacency(body);
+    if (!snapshot) {
+      $("open-courtyard").href = "/worldmap.html?" + new URLSearchParams({repo: dir, commit, address: ""});
+      $("open-courtyard").hidden = false;
+    }
     S.paths = null; S.matches = null; S.sel = -1; S.region = -1; S.hover = -1; S.view = 0;
     $("overview").hidden = true;
     for (const id of ["map-controls", "crumbs", "agent-section", "map-layout", "stats", "legend"]) $(id).hidden = false;
@@ -556,6 +611,11 @@ function startPage() {
     for (const item of [document.querySelector("nav"), $("repo"), $("all-repos"), document.querySelector(".agent-map-shelf")]) item.hidden = true;
     loadMap("").catch(error => setStatus("Could not read the published map: " + error.message, true));
   } else {
+    const params = new URLSearchParams(location.search);
+    if (params.has("address") || params.has("page")) {
+      openCourtyard(params).catch(error => setStatus(error.message, true));
+      return;
+    }
     loadIndex();
     setInterval(() => { if (!document.hidden && S.map) loadPresence(); }, 20000);
     setInterval(() => tickAgentCountdowns($("agent-locations")), 1000);

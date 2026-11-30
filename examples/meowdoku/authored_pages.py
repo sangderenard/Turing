@@ -555,7 +555,7 @@ def development_view(db, page_id, actor, caps, *, origin=None):
     contract = json.loads(row["page_contract"]) if row["page_contract"] else None
     detail = ("<h2>Page contract</h2><pre>" + html.escape(json.dumps(contract, indent=2)) + "</pre>"
               if contract else "<p>This post has no declared page contract.</p>")
-    detail += dev_page_projects.section(db, page_id)
+    detail += dev_page_projects.section(db, page_id, courtyard="dev_ui" in caps)
     selected = publication_reconciliation.versions(db, page_id)["default"] if origin else None
     product = ""
     if selected:

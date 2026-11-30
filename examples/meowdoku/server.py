@@ -2954,6 +2954,23 @@ def make_handler(sessions: Sessions):
                     # The scheduler may run under a different Windows account from this web service.
                     days = os.environ.get("SPEAKTOME_AGENT_DAYS") or None
                     return self._json(agent_presence_mod.snapshot(sessions.accounts_db, agent_days=days))
+                if path == "/api/worldmap/unit":
+                    values = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+                    if any(len(v) != 1 for v in values.values()) or set(values) - {"page", "address", "repo", "commit"}:
+                        return self._json({"error": "invalid unit query"}, 400)
+                    query = {k: v[0] for k, v in values.items()}
+                    if "page" in query:
+                        if "repo" in query or "commit" in query:
+                            return self._json({"error": "a project selects its own prepared commit"}, 400)
+                        from contextlib import closing
+                        try:
+                            with closing(authored_pages.connect(sessions.accounts_db)) as db:
+                                return self._json(worldmap_mod.project_unit(sessions.state, db, query["page"],
+                                                  self._principal().user_id, self._caps(), query.get("address")))
+                        except authored_pages.PageError as error:
+                            return self._json({"error": str(error)}, error.status)
+                    return self._json(worldmap_mod.served_unit(sessions.state, query.get("repo", ""),
+                                      query.get("commit", ""), query.get("address")))
                 if path != "/api/worldmap/map":
                     return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 query = {k: v[0] for k, v in parse_qs(self.path.partition("?")[2]).items()}

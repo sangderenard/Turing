@@ -91,6 +91,61 @@ def test_refused_without_dev_ui(server):
     assert _raw(server.port, "/api/worldmap/presence", headers={**h, **OUTSIDE})[0] == 403
 
 
+def test_prepared_courtyard_windows_and_project_ownership(server):
+    from urllib.parse import urlencode
+    from meowdoku import authored_pages, dev_page_projects, project_open
+    from src.compiler.project_contract import parse_project_contract
+    from src.compiler.repo_world_scan import scan_files
+
+    owner = _cookie(server, "gardener", "operator")
+    other = _cookie(server, "visitor", "operator")
+    paths = [f"garden/f{i:04}.py" for i in range(1027)] + ["other.txt"]
+    scan = scan_files(COMMIT, None, paths, lambda path: b"").to_data()
+    directory = wm.root(server.sessions.state) / DIR / COMMIT
+    (directory / "world.json.gz").write_bytes(gzip.compress(json.dumps(scan).encode()))
+    url = "/api/worldmap/unit?"
+    def get(params, headers=owner):
+        return _call(server.port, url + urlencode(params), headers=headers)
+
+    assert _raw(server.port, url + urlencode({"repo": DIR, "commit": COMMIT}), headers=OUTSIDE)[0] == 401
+    status, _, root = get({"repo": DIR, "commit": COMMIT})
+    assert status == 200
+    garden = next(b for b in root["graph"]["regions"][0]["buildings"] if b["name"] == "garden/")
+    assert garden["openings"][0]["treadmill"]["length"] == 1027
+    from urllib.parse import urlsplit, parse_qs
+    first = {k:v[0] for k,v in parse_qs(urlsplit(garden["openings"][0]["href"]).query).items()}
+    status, _, initial = get(first)
+    assert status == 200 and initial["offset"] == 0 and len(initial["graph"]["regions"][0]["buildings"]) == 1024
+    status, _, last = get({**first, "address": initial["region"] + "@1025"})
+    assert status == 200 and [b["name"] for b in last["graph"]["regions"][0]["buildings"]] == ["f1025.py", "f1026.py"]
+    assert get({**first, "address": initial["region"] + "@1027"})[0] == 404
+
+    doc = """schema: project-contract-v0
+identity: gardener/garden
+placement: {mode: branch, branch: {repository: turing, name: gardener/garden}}
+scope: {roots: [garden], include: {languages: [python]}, exclude: []}
+view: {name: sources}
+"""
+    contract = parse_project_contract(doc)
+    with authored_pages.connect(server.sessions.accounts_db) as db:
+        uid = db.execute("SELECT id FROM users WHERE username='gardener'").fetchone()[0]
+        page = authored_pages.upload(db, uid, title="Garden", description="", content=b"Garden", content_type="text/plain")["id"]
+        project_open.ensure(db)
+        dev_page_projects.ensure(db)
+        db.execute("INSERT INTO projects VALUES (?,?,?,?,?,?,?,?,?)",
+                   (contract.identity, uid, "gardener", "branch", "turing", "gardener/garden", "project.yaml", COMMIT, 0))
+        db.execute("INSERT INTO dev_page_projects VALUES (?,?,?,?,1)",
+                   (page, contract.identity, None, json.dumps([contract.page_contract()])))
+    status, _, project = get({"page": page, "address": "view:gardener/garden/sources@1026"})
+    assert status == 200 and project["length"] == 1027
+    lot, = project["graph"]["regions"][0]["buildings"]
+    assert lot["name"] == "f1026.py"
+    home = {k:v[0] for k,v in parse_qs(urlsplit(lot["openings"][0]["href"]).query).items()}
+    assert home["page"] == page and get(home)[2]["region"] == initial["region"]
+    assert get({"page": page, "commit": COMMIT})[0] == 400
+    assert get({"page": page}, other)[0] == 404
+
+
 def test_dev_gets_index_and_map(server):
     h = _cookie(server, "dev1", "operator")
     status, headers, body = _raw(server.port, "/api/worldmap/index", headers=h)
