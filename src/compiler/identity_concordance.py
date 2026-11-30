@@ -4262,18 +4262,18 @@ class CorrelationTable:
             receipt = book.latest_ref(SOURCE_EXCEPTION_NORMAL_BINDING, row)
             record = fact(receipt)
             causes = {source for source, _stage in book.edges_into(receipt)}
-            valid = isinstance(record, tuple) and len(record) == 12
+            valid = isinstance(record, tuple) and len(record) in (12, 15)
             if valid:
                 (name, binding, producer, authored_try, handler_exits,
                  barrier, terminal, conversion, wrapper_activity,
                  producer_activity, barrier_activity,
-                 terminal_activity) = record
+                 terminal_activity, *return_proof) = record
                 valid = isinstance(handler_exits, tuple) and bool(handler_exits)
             if valid:
                 members = (binding, producer, authored_try, *handler_exits,
                            barrier, terminal, conversion, wrapper_activity,
                            producer_activity, barrier_activity,
-                           terminal_activity)
+                           terminal_activity, *return_proof)
                 valid = (
                     isinstance(name, str)
                     and all(isinstance(member, Ref) and member in causes
@@ -4289,7 +4289,8 @@ class CorrelationTable:
                     and authored_try.page == SOURCE_SPAN
                     and getattr(fact(authored_try), "kind", None) == "Try"
                     and all(exit_cell.page == SOURCE_SPAN
-                            and getattr(fact(exit_cell), "kind", None) == "Raise"
+                            and getattr(fact(exit_cell), "kind", None) in (
+                                {"Return", "Raise"} if return_proof else {"Raise"})
                             for exit_cell in handler_exits)
                     and conversion.page == SOURCE_EXCEPTION_INGESTION
                     and {authored_try, *handler_exits} <= {
@@ -4326,6 +4327,18 @@ class CorrelationTable:
                             fact(producer_points[0])[1]
                         and (barrier_points[0].row[1], "body") in
                             fact(terminal_points[0])[1]
+                    )
+                if valid and return_proof:
+                    from .concordance_declarations import SOURCE_TERMINAL_RETURN, SOURCE_ACTIVITY_EDGE
+                    successor, returned, flow = return_proof
+                    valid = (
+                        successor.page == SOURCE_ACTIVITY_BINDING
+                        and returned.page == SOURCE_TERMINAL_RETURN
+                        and flow.page == SOURCE_ACTIVITY_EDGE
+                        and successor.row[0] == returned.row[0] == wrapper_activity.row[0]
+                        and flow.row == (successor.row[0], barrier_points[1], fact(successor)[0], "flow")
+                        and (fact(successor)[0].row[1], "body") in fact(returned)[2]
+                        and any(fact(exit_cell).kind == "Return" for exit_cell in handler_exits)
                     )
             if not valid:
                 found.append(Finding(
