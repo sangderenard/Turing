@@ -29,6 +29,15 @@ assert.deepEqual([...transparentTriangleOrder(crossingCentres,above,null,depthCa
 const below=[...identity];below[13]=2;below[14]=-2;
 assert.deepEqual([...transparentTriangleOrder(crossingCentres,below,null,depthCategories)],
   [3,4,5,0,1,2]);
+// Live pitched Studio view: the eye is above Y=-1, although row 1 dot t
+// incorrectly reports it below.  The tabletop must blend before the marble.
+const pitched=[0.87758255,-0.09524715,0.46986896,0,
+  0,0.9800666,0.19866933,0,
+  -0.47942555,-0.17434874,0.86008936,0,
+  0,0.94759059,-3.25791383,1];
+assert.ok(-(pitched[4]*pitched[12]+pitched[5]*pitched[13]+pitched[6]*pitched[14])>-1);
+assert.deepEqual([...transparentTriangleOrder(crossingCentres,pitched,null,depthCategories)],
+  [0,1,2,3,4,5]);
 // Keep both sides of the slab and blend its exits first, also when the
 // camera crosses the tabletop without rotating. Other meshes keep their slots.
 const slabNormals=new Map();
