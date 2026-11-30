@@ -5270,6 +5270,19 @@ def propagate_repository_ssa_call_metadata(
         # the same SSA identity.  Use its concordant dtype for this whole
         # enrichment pass so a later occurrence cannot revise a proven
         # float64 edge back to ``unknown``.
+        # A transported Python int carries no bit width. Preserve the
+        # target's exact signed scalar ABI when that width is already booked.
+        if source_dtype == "int" and source_physical_dtype is None and not source_shape:
+            from .ssa_record_return_state import posted_ssa_value_fact
+            from .structural_concordance import function_value_structure
+
+            book = identity_book(module)
+            target = posted_ssa_value_fact(function, value_id, book=book)
+            if target is not None and target.dtype in {"int8", "int16", "int32", "int64"}:
+                layout, _ = function_value_structure(function, value_id, book=book)
+                if (layout.declared_storage == "scalar" and layout.rank == 0
+                        and not layout.shape and layout.physical_dtype == target.dtype):
+                    source_dtype = target.dtype
         if source_dtype in {None, "unknown"}:
             sibling_dtypes = {
                 str(occurrence.dtype)

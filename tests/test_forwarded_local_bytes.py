@@ -23,7 +23,8 @@ def header_caller(n: int, groups: int, commands: bytes) -> bytes:
         tensor_ssa_reference=c_backend_repository_ssa_reference(), progress=lambda _: None, progress_bars=False,
     )
     name, = exports
-    call, = (op for block in module.functions[name].blocks.values() for op in block.instrs if op.op == "Call")
+    call, = (op for block in module.functions[name].blocks.values() for op in block.instrs
+             if op.op == "Call" and op.attributes.get("callee", "").endswith("___header"))
     child = module.functions[call.attributes["callee"]]
     assert "values" in dict(child.metadata["parameter_names"])
     ports, = public_owned_sequence_returns(module, name)
