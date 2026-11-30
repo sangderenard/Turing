@@ -46,6 +46,8 @@ class default, which is the bypass).
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from types import CodeType
 from typing import Any
 
 from .abstraction import AbstractTensor
@@ -706,10 +708,19 @@ def _static_seam(name: str, rule: str, original):
     return seam
 
 
-def _install_static_seams() -> tuple[str, ...]:
+@dataclass(frozen=True)
+class _StaticCatInstallation:
+    descriptor: staticmethod
+    original: Any
+    seam_code: CodeType
+    original_code: CodeType
+
+
+def _install_static_seams() -> tuple[tuple[str, ...], _StaticCatInstallation | None]:
     import inspect
 
     installed = []
+    cat = None
     for name, rule in SCALE_RULES.items():
         if rule not in {"preserve", "exponent", "align", "settle"}:
             continue
@@ -724,12 +735,15 @@ def _install_static_seams() -> tuple[str, ...]:
             continue
         seam = _static_seam(name, rule, original)
         seam._power_scale_seam = True
-        setattr(AbstractTensor, name, staticmethod(seam))
+        descriptor = staticmethod(seam)
+        setattr(AbstractTensor, name, descriptor)
         installed.append(name)
-    return tuple(installed)
+        if (name, rule) == ("cat", "align") and inspect.isfunction(original):
+            cat = _StaticCatInstallation(descriptor, original, seam.__code__, original.__code__)
+    return tuple(installed), cat
 
 
-STATIC_SEAMS = _install_static_seams()
+STATIC_SEAMS, _STATIC_CAT_INSTALLATION = _install_static_seams()
 
 
 def _audit_rules() -> None:
