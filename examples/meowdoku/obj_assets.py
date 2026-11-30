@@ -12,8 +12,6 @@ import tempfile
 import threading
 import numpy as np
 
-MAX_BYTES = 16 * 1024 * 1024
-MAX_TRIANGLES = 500000
 _DIGEST = re.compile(r'^[0-9a-f]{64}$')
 
 _BUNNY_OBJ = Path(__file__).with_name('web') / 'stanford-bunny.obj'
@@ -42,15 +40,7 @@ class Store:
         self.lock = threading.Lock()
         self._loader = None
 
-    def _parse(self, obj, mtl):
-        # Bound allocations before the existing importer triangulates polygons.
-        triangles = 0
-        for line in obj.splitlines():
-            fields = line.split()
-            if fields and fields[0].lower() == 'f':
-                triangles += max(0, len(fields) - 3)
-                if triangles > MAX_TRIANGLES:
-                    raise AssetError('OBJ exceeds the triangle limit', 413)
+    def _parse(self, obj, mtl, *, geometry=True):
         # Text inputs only: mtllib is never resolved against a server path.
         if self._loader is None:
             spec = importlib.util.spec_from_file_location('studio_obj_loader', self.spectral_root / 'camera_designer' / 'obj_loader.py')
@@ -61,12 +51,17 @@ class Store:
             vertices, ids, pbr, names = self._loader(obj, mtl)
         except (ValueError, IndexError, OverflowError) as exc:
             raise AssetError(str(exc)) from exc
-        if not 0 < len(vertices) <= MAX_TRIANGLES or not np.isfinite(vertices).all() or not np.isfinite(pbr).all():
-            raise AssetError('OBJ exceeds the triangle limit or contains nonfinite values')
-        tri = vertices.astype(np.float64)
-        cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        if np.any(np.linalg.norm(cross, axis=1) == 0):
-            raise AssetError('OBJ contains a degenerate triangle')
+        if not len(vertices) or not np.isfinite(vertices).all() or not np.isfinite(pbr).all():
+            raise AssetError('OBJ has no finite triangles or materials')
+        # Check in chunks so validation does not duplicate the entire mesh as
+        # float64 scratch arrays just when the source exceeds the former cap.
+        for start in range(0, len(vertices), 65536):
+            tri = vertices[start:start + 65536].astype(np.float64)
+            cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            if np.any(np.linalg.norm(cross, axis=1) == 0):
+                raise AssetError('OBJ contains a degenerate triangle')
+        if not geometry:
+            return None
         return {'vertices': vertices.reshape(-1).tolist(), 'material_ids': ids.tolist(),
                 'pbr': pbr.reshape(-1).tolist(), 'material_names': list(names)}
 
@@ -130,9 +125,7 @@ class Store:
             raise AssetError('Name must be 1..80 characters')
         if not isinstance(value['obj'], str) or not value['obj'] or ('mtl' in value and not isinstance(value['mtl'], str)):
             raise AssetError('OBJ and MTL must be text')
-        if len(value['obj'].encode('utf-8')) + len(value.get('mtl', '').encode('utf-8')) > MAX_BYTES:
-            raise AssetError('OBJ source is too large', 413)
-        self._parse(value['obj'], value.get('mtl'))
+        self._parse(value['obj'], value.get('mtl'), geometry=False)
         source = {'owner': account_id, 'name': value['name'].strip(), 'obj': value['obj'], 'mtl': value.get('mtl')}
         digest = self._digest(source)
         with self.lock:

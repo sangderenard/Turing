@@ -137,6 +137,7 @@ assert(source.includes('getPose:()=>validatePhotoFocus('),'Live camera-only upda
 // world-space sort includes both objects, and cached vertices rebuild on pose.
 const identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 context.sceneGlassKey=null;context.sceneGlass=null;context.tableTransparentFaces=table;context.standTransparentFaces=[];context.shopTransparentFaces=[];
+context.importedSceneAsset=null;context.importedSceneTransparentFaces=[];
 context.marbleTransparentFaces=geometry.glass;context.dispose=()=>{};
 context.transparentMesh=faces=>({faces});
 context.transformPoint=(m,[x,y,z])=>[m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14]];

@@ -14,6 +14,16 @@ assert.deepEqual([...transparentTriangleOrder(centres,identity)],[3,4,5,6,7,8,0,
 const reverse=[...identity];reverse[10]=-1;
 assert.deepEqual([...transparentTriangleOrder(centres,reverse)],[0,1,2,6,7,8,3,4,5]);
 assert.equal(transparentTriangleOrder([],identity).length,0);
+// A large glass tabletop can have a centroid closer to the eye than a marble
+// whose projection it covers. The two disjoint objects still have a known
+// order from which side of the tabletop the eye occupies.
+const crossingCentres=[[0,-1,1],[0,-.5,0]];
+const above=[...identity];above[13]=-1;above[14]=-2;
+assert.deepEqual([...transparentTriangleOrder(crossingCentres,above,null,['table','subject'])],
+  [0,1,2,3,4,5]);
+const below=[...identity];below[13]=2;below[14]=-2;
+assert.deepEqual([...transparentTriangleOrder(crossingCentres,below,null,['table','subject'])],
+  [3,4,5,0,1,2]);
 // Keep both sides of the slab and blend its exits first, also when the
 // camera crosses the tabletop without rotating. Other meshes keep their slots.
 const slabNormals=new Map();
