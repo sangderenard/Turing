@@ -6274,6 +6274,28 @@ def _concorded_value_type_descriptor(
     }
 
 
+def _hierarchy_value_descriptor(
+    graph: Any, value_id: int, descriptor: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Complete an unresolved tensor width from the same value's physical ABI."""
+    if descriptor is None:
+        # Bytes calls, for example, need only the exact booked ABI descriptor.
+        return _concorded_value_type_descriptor(graph, value_id)
+    if str(descriptor.get("dtype") or "").casefold() not in {"", "unknown"}:
+        return descriptor
+
+    # In the bounded LZ call chain the _prefix_hashes octets formal already
+    # has its dynamic vector geometry. Its singleton linked ABI records the
+    # element width chosen by the authored _tensor(...).to_dtype("int64").
+    physical = _concorded_value_type_descriptor(graph, value_id)
+    if (physical is not None
+            and descriptor.get("rank") == physical["rank"]
+            and descriptor.get("shape") == physical["shape"]
+            and descriptor.get("metadata_state", "static") == physical.get("metadata_state", "static")):
+        return {**descriptor, "dtype": physical["dtype"]}
+    return descriptor
+
+
 def _settle_region_value_obligation(
     graph: Any, value_id: int, dtype: str, producer_cells: tuple = (),
 ) -> None:
@@ -6415,14 +6437,7 @@ def _build_shell_hierarchy_plan(
         descriptor = _tensor_descriptor(
             graph, int(value_id), _DescriptorQuery(),
         )
-        if descriptor is not None:
-            return descriptor
-        # ``bytes(header)`` has no tensor operation descriptor, but its exact
-        # copied value already owns a singleton builtins.bytes physical ABI.
-        # Hierarchy freezing must read that authoritative row rather than
-        # drop the value from ``PlanClosure.value_shapes`` and ask SSA
-        # lowering to reconstruct a type from the Add that consumes it.
-        return _concorded_value_type_descriptor(graph, int(value_id))
+        return _hierarchy_value_descriptor(graph, int(value_id), descriptor)
 
     # An Indexed successor used to unpack a multi-result source call is a
     # call-boundary projection, not a numerical gather owned by a region.
@@ -29208,6 +29223,47 @@ def _pad_result_descriptor(graph: Any, data: Mapping, seen: Any) -> dict[str, An
     }
 
 
+def _linked_plain_tensor_result(entry, declaration, root):
+    """Read a signatureless linked tensor when the source and SSA agree on its identity.
+
+    In the named encoder, _powers read _arange's published int64 span as an
+    untyped result because the ordinary project worker supplies no composition
+    signature. A one-member tuple also exports one SSA value, so the authored
+    return sites must explicitly identify this one plain result.
+    """
+    metadata = entry.metadata
+    component = declaration.metadata.get("accepted_ssa_component") or {}
+    if (metadata.get("implementation_kind") != "linked-repository-ssa"
+            or not metadata.get("host_repository_ssa_complete")
+            or component.get("schema") != "turing.accepted-ssa-component.v1"
+            or component.get("linked_unit") != entry.qualified_name
+            or component.get("identity_book") is None
+            or not component.get("artifact_sha256")):
+        return None
+    outputs = (metadata.get("host_ssa_outputs") or {}).get(root, ())
+    if len(outputs) != 1 or entry.graph is None:
+        return None
+    value, = outputs
+    ids = (int(value.id),)
+    source = entry.graph.G.graph
+    kinds = source.get("return_container_kinds") or {}
+    slots = source.get("return_slot_values") or {}
+    if (not kinds or kinds.keys() != slots.keys()
+            or any(kind != "value" for kind in kinds.values())
+            or any(tuple(site or ()) != ids for site in slots.values())
+            or tuple(declaration.metadata.get("source_output_value_ids") or ()) != ids
+            or tuple(declaration.metadata.get("semantic_output_ids") or ()) != ids):
+        return None
+    physical = value.accounting or {}
+    if (physical.get("program_abi_storage") != "span"
+            or not physical.get("program_abi_rank")
+            or physical.get("native_exact_type") != "src.common.tensors.abstraction.AbstractTensor"
+            or physical.get("physical_dtype") != value.dtype
+            or value.dtype in {None, "", "unknown"}):
+        return None
+    return value, component["artifact_sha256"]
+
+
 def _tensor_descriptor_rule(
     graph: Any, node_id: int, _seen: set[int] | None = None,
 ) -> dict[str, Any] | None:
@@ -29293,6 +29349,13 @@ def _tensor_descriptor_rule(
         declaration = None if host is None else host.functions.get(str(root))
         contract = None if declaration is None else (declaration.metadata.get("native_interface")
                                                      or declaration.metadata.get("repository_ssa_signature"))
+        if contract is None and declaration is not None:
+            linked = _linked_plain_tensor_result(entry, declaration, root)
+            if linked is not None:
+                value, digest = linked
+                return {"shape": tuple(value.shape or ()), "dtype": str(value.dtype),
+                        "rank": int(value.accounting["program_abi_rank"]),
+                        "repository_ssa_source": (int(reference), int(value.id), digest)}
         if contract is not None:
             # _virtual_fact: ``found = self._resolved(...)``.  This rule
             # wrote the call's ``tensor_output_descriptors`` as the header's

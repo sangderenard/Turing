@@ -351,6 +351,45 @@ def test_unsqueeze_reads_exact_dtype_after_stale_shape_only_proof():
         end_identity_book(token)
 
 
+def test_linked_repository_tensor_uses_the_same_authored_and_physical_output():
+    from src.compiler.glsl_deployment_strategy import _linked_plain_tensor_result
+
+    source = ProcessGraph(materialize_memory=False)
+    site = (58, 11, 58, 73)
+    source.G.graph.update(return_container_kinds={site: "value"},
+                          return_slot_values={site: (8,)})
+    output = SSAValue(8, dtype="int64", shape=(), accounting={
+        "physical_dtype": "int64", "program_abi_rank": 1,
+        "program_abi_storage": "span",
+        "native_exact_type": "src.common.tensors.abstraction.AbstractTensor",
+    })
+    declaration = SimpleNamespace(metadata={
+        "source_output_value_ids": (8,), "semantic_output_ids": (8,),
+        "accepted_ssa_component": {
+            "schema": "turing.accepted-ssa-component.v1", "linked_unit": "_arange",
+            "artifact_sha256": "a" * 64, "identity_book": object(),
+        },
+    })
+    entry = SimpleNamespace(qualified_name="_arange", graph=source, metadata={
+        "implementation_kind": "linked-repository-ssa", "host_repository_ssa_complete": True,
+        "host_ssa_outputs": {"export": (output,)},
+    })
+    read = lambda: _linked_plain_tensor_result(entry, declaration, "export")
+    assert read() == (output, "a" * 64)
+    for record, key, invalid in (
+        (entry.metadata, "host_repository_ssa_complete", False),
+        (source.G.graph["return_container_kinds"], site, "tuple"),
+        (source.G.graph["return_slot_values"], site, (7,)),
+        (declaration.metadata, "semantic_output_ids", (7,)),
+        (declaration.metadata["accepted_ssa_component"], "linked_unit", "_zeros"),
+        (output.accounting, "physical_dtype", "int32"),
+    ):
+        previous = record[key]
+        record[key] = invalid
+        assert read() is None
+        record[key] = previous
+
+
 def test_referenced_call_header_accepts_exact_specialized_dtype():
     """A shape-only callee header cannot erase its exact call-edge dtype."""
 
@@ -1927,6 +1966,39 @@ def test_singleton_value_type_abi_supplies_dynamic_region_descriptor():
             "shape": (), "dtype": "int64", "rank": 1,
             "metadata_state": "dynamic",
         }
+    finally:
+        end_identity_book(token)
+
+
+def test_hierarchy_keeps_geometry_and_reads_only_an_exact_missing_width():
+    from src.compiler.glsl_deployment_strategy import _hierarchy_value_descriptor
+
+    graph = ProcessGraph(materialize_memory=False)
+    scope = ("prefix_hashes", 5)
+    graph.G.graph["lexical_read_scope"] = scope
+    physical_class = "src.common.tensors.abstraction.AbstractTensor"
+    partial = {"rank": 1, "shape": (), "metadata_state": "dynamic", "dtype": "unknown"}
+    book, token = begin_identity_book()
+    try:
+        for subject, dtypes in ((1, ("int64",)), (2, ("int64", "float64"))):
+            canonical = book.post(
+                CANONICAL_VALUE, (scope, subject), ("octets", subject),
+                stage=INGESTION, provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
+            )
+            arms = tuple(ValueTypeABIAlternative(
+                physical_class, "span", dtype, (), 1, (), (canonical,), metadata_state="dynamic",
+            ) for dtype in dtypes)
+            book.post(
+                VALUE_TYPE_ABI, canonical.row, ValueTypeABIFact((physical_class,), (), arms),
+                stage=INGESTION, provenance=Derived((canonical,)), mode=Mode.CONCORD,
+            )
+        assert _hierarchy_value_descriptor(graph, 1, partial) == {**partial, "dtype": "int64"}
+        assert _hierarchy_value_descriptor(graph, 2, partial) is partial
+        assert _hierarchy_value_descriptor(graph, 3, partial) is partial
+        for overrides in ({"rank": 2}, {"shape": (8,)}, {"metadata_state": "static"},
+                          {"dtype": "uint8"}):
+            local = {**partial, **overrides}
+            assert _hierarchy_value_descriptor(graph, 1, local) is local
     finally:
         end_identity_book(token)
 

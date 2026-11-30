@@ -3791,6 +3791,42 @@ def _list_rebound_on_one_branch(graph_obj: Any, node_id: int) -> bool:
     return len(initial_nodes) == 1
 
 
+def _unrolled_call_tuple_rows(graph_obj, attributes):
+    """Read fixed-width tuple rows from the exact calls an unroll materialized."""
+    from .concordance_declarations import CALLSITE_RETURN_MEMBER
+    from .identity_concordance import current_identity_book
+
+    if (attributes.get("materialization_kind") != "unrolled_loop"
+            or attributes.get("aggregate_kind") != "list"):
+        return {}
+    scope = graph_obj.graph.get("lexical_read_scope")
+    members = current_identity_book().page(CALLSITE_RETURN_MEMBER)
+    rows = {}
+    booked = {}
+    if scope is not None:
+        for _scope, call, slot, member in members.scope_rows(scope):
+            booked.setdefault(call, set()).add((slot, member))
+    for row_id in attributes.get("materialized_value_ids", ()):
+        row_id = int(row_id)
+        row = graph_obj.nodes.get(row_id, {})
+        row_attributes = row.get("attributes") or {}
+        if (row_attributes.get("aggregate_kind") != "tuple"
+                or not isinstance(row.get("expr_obj"), ast.Call)):
+            continue
+        leaves = tuple(map(int, row_attributes.get("aggregate_leaf_value_ids", ())))
+        if (not leaves or set(enumerate(leaves)) != booked.get(row_id) or any(
+            leaf not in graph_obj
+            or (row_id, "base") not in graph_obj.nodes[leaf].get("parents", ())
+            for leaf in leaves
+        )):
+            raise ValueError(f"unrolled call {row_id} lacks its ordered return-member receipts")
+        rows[row_id] = leaves
+    if rows and (len({len(row) for row in rows.values()}) != 1
+                 or any(int(value) not in rows for value in attributes["materialized_value_ids"])):
+        raise ValueError("unrolled call rows do not share one fixed tuple layout")
+    return rows
+
+
 def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tuple[Any, ...]:
     """Publish ordinary list rows at their exact authored construction site.
 
@@ -3992,6 +4028,7 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
                 and attributes.get("materialization_kind") == "unrolled_loop"
                 and attributes.get("aggregate_kind") in {"list", "set"}):
             is_set = attributes.get("aggregate_kind") == "set"
+            call_rows = _unrolled_call_tuple_rows(graph_obj, attributes)
             rows = []
             for ordinal, row_id in enumerate(
                 attributes.get("materialized_value_ids", ())
@@ -4003,6 +4040,14 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
                         "exact producer"
                     )
                 row = graph_obj.nodes[producers[0]]
+                if int(row_id) in call_rows:
+                    rows.append(ControlSequenceMutation(
+                        sequence_value_id=sequence_id, operator="append",
+                        argument_value_ids=call_rows[int(row_id)],
+                        effect_node_id=int(producers[0]), policy="duplicates",
+                        argument_kind="row", display_member=(int(node_id), ordinal),
+                    ))
+                    continue
                 if (row.get("attributes") or {}).get(
                     "aggregate_kind"
                 ) is not None:

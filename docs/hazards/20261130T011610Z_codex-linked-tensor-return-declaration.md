@@ -1,0 +1,5 @@
+2026-11-30 LINKED REPOSITORY TENSOR RESULT (Windows, base f6a20158)
+
+The bounded octet-lz-encode worker linked the completed _arange repository SSA, but _powers received no descriptor for its call at 4. The ordinary source worker did not supply a graph-composition or native interface signature. Its accepted component, authored plain return sites, published output, semantic output and typed span all identify the same value 8. The graph reader now carries that result and its source artifact hash onto the call.
+
+On the saved genuine input the descriptor changed from absent to int64 rank 1 with repository source (3, 8, 57a6293bac605bbcd6f237e0dbebdbb1a8e5a6cc7df177954a405f4f234d8269). Replacing the return kind with tuple or clearing the link-complete evidence made the descriptor absent again. The linked-output regression and existing header test passed (2 passed, 1.60 s). The regression includes competing output identities, wrong linked owner, and conflicting physical width. Bootstrap case 2a46fd54fe02411db4aa2f2d23ee2857 records the separate enclosing worker result.
