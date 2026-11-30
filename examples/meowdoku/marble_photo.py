@@ -1562,10 +1562,15 @@ class PhotoJobs:
                     if not active_live and self.active_digest != digest:
                         raise PhotoError("GPU is busy: finish or explicitly cancel the current photograph before starting another", 409)
                 from meowdoku import job_library
-                try:
-                    job_library.claim(self.directory, digest, owners)
-                except PermissionError as error:
-                    raise PhotoError(str(error), 403) from error
+                graphics_disabled = os.environ.get("SDL_VIDEODRIVER", "").strip().lower() == "dummy"
+                if graphics_disabled:
+                    if not job_library.allowed(self.directory, digest, owners):
+                        raise PhotoError("job belongs to another identity", 403)
+                else:
+                    try:
+                        job_library.claim(self.directory, digest, owners)
+                    except PermissionError as error:
+                        raise PhotoError(str(error), 403) from error
                 if self.active_digest == digest:
                     status = self._status_locked(digest)
                     if (status["state"] in ("preparing", "exposing", "encoding", "complete", "live") or
@@ -1573,6 +1578,14 @@ class PhotoJobs:
                         if config.get("client_intersections") and self.client_bridge is not None and self.process is not None and self.process.poll() is None:
                             status={**status,"client_join":self.client_bridge.join(digest,owners[0])}
                         return status
+                if graphics_disabled:
+                    if (self.job_directory(digest).is_dir()
+                            and job_library.allowed(self.directory, digest, owners, allow_legacy=False)):
+                        status = self._status_locked(digest)
+                        if status["state"] == "complete":
+                            return status
+                    raise PhotoError("This Studio worker uses SDL's dummy video driver. "
+                                     "A new exposure requires an OpenGL 4.3 context.", 503)
                 self._stop_locked()
                 self.active_digest = None
                 directory = self.job_directory(digest)

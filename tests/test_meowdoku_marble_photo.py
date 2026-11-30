@@ -388,6 +388,40 @@ def test_photo_routes_reuse_cancel_and_guard_image(tmp_path, photo_payload, monk
         httpd.shutdown()
         httpd.server_close()
 
+def test_explicit_dummy_video_preserves_owned_jobs_and_refuses_new_exposures(tmp_path, photo_payload, monkeypatch):
+    from meowdoku import job_library
+
+    store, object_digest, vertices, normals, ids = photo_payload
+    wire = _wire(object_digest, vertices, normals, ids, transport="fixed:3")
+    monkeypatch.setattr(photos.PhotoJobs, "_validate_geometry", lambda *args: {})
+    monkeypatch.setattr(photos.subprocess, "Popen", _FakeProcess)
+    jobs = photos.PhotoJobs(tmp_path / "jobs", tmp_path)
+    owner = ["account:1"]
+    try:
+        monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+        with pytest.raises(photos.PhotoError, match="OpenGL 4.3") as unavailable:
+            jobs.start(wire, store, owners=owner)
+        assert unavailable.value.status == 503 and jobs.process is None
+
+        monkeypatch.delenv("SDL_VIDEODRIVER")
+        accepted = jobs.start(wire, store, owners=owner)
+        digest = accepted["digest"]
+        process = jobs.process
+        monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+        assert jobs.start(wire, store, owners=owner)["state"] == accepted["state"]
+        assert jobs.process is process
+        process.returncode = 0
+        (jobs.job_directory(digest) / "status.json").write_text(json.dumps({**accepted, "state": "complete"}))
+        jobs.active_digest = None
+        assert jobs.start(wire, store, owners=owner)["state"] == "complete"
+        with pytest.raises(photos.PhotoError) as denied:
+            jobs.start(wire, store, owners=["account:2"])
+        assert denied.value.status == 403
+        assert job_library.owner_keys(jobs.directory, digest) == owner
+    finally:
+        jobs.close()
+
+
 def test_matching_live_marker_does_not_transfer_ownership(tmp_path,photo_payload,monkeypatch):
     store,digest,vertices,normals,ids=photo_payload
     monkeypatch.setattr(photos.subprocess,'Popen',_FakeProcess)
