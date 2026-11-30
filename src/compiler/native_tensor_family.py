@@ -162,11 +162,34 @@ def selected_family_source(reference, operation, slot, *, book):
                      provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD)
 
 
+def _authored_callable_source(target, owner, qualname):
+    import hashlib
+    from types import CodeType
+
+    filename = getattr(owner, "__file__", None)
+    if (not isinstance(filename, str) or not inspect.isfunction(target)
+            or target.__module__ != owner.__name__ or target.__qualname__ != qualname
+            or target.__code__.co_filename != filename
+            or getattr(target, "__wrapped__", None) is not None):
+        return None
+
+    def code_objects(code):
+        yield code
+        for value in code.co_consts:
+            if isinstance(value, CodeType):
+                yield from code_objects(value)
+
+    text = Path(filename).read_bytes()
+    authored = compile(text, filename, "exec", dont_inherit=True)
+    originals = tuple(code for code in code_objects(authored) if code.co_qualname == qualname)
+    if len(originals) != 1 or originals[0] != target.__code__:
+        return None
+    return hashlib.sha256(text).hexdigest(), textwrap.dedent(inspect.getsource(target))
+
+
 def selected_numpy_vector_index_source(declaration, fingerprint, *, book):
     """Read a declared source backend, independently of the native kernel target."""
-    import hashlib
     import sys
-    from types import CodeType
 
     from ..common.tensors.abstraction import AbstractTensor, BACKEND_REGISTRY
     from ..common.tensors.compression import octet_lz
@@ -177,26 +200,11 @@ def selected_numpy_vector_index_source(declaration, fingerprint, *, book):
             f"{declaration.function}: declared NumPy vector indexing has no exact source backend"
         )
 
-    def code_objects(code):
-        yield code
-        for value in code.co_consts:
-            if isinstance(value, CodeType):
-                yield from code_objects(value)
-
     def source_witness(target, owner, qualname):
-        filename = getattr(owner, "__file__", None)
-        if (not isinstance(filename, str) or not inspect.isfunction(target)
-                or target.__module__ != owner.__name__ or target.__qualname__ != qualname
-                or target.__code__.co_filename != filename
-                or getattr(target, "__wrapped__", None) is not None):
+        source = _authored_callable_source(target, owner, qualname)
+        if source is None:
             refuse()
-        path = Path(filename)
-        text = path.read_bytes()
-        authored = compile(text, filename, "exec", dont_inherit=True)
-        originals = tuple(code for code in code_objects(authored) if code.co_qualname == qualname)
-        if len(originals) != 1 or originals[0] != target.__code__:
-            refuse()
-        return hashlib.sha256(text).hexdigest(), textwrap.dedent(inspect.getsource(target))
+        return source
 
     abstraction = sys.modules[AbstractTensor.__module__]
     factory = octet_lz._tensor
@@ -732,6 +740,99 @@ def numpy_factory_call_lineage(book, caller, plan_call, child, declaration):
             actual, actual_class, formal, container, slot, returned, child_result, *lineage)
 
 
+def _numpy_seed_multiply_dispatch_sources(book):
+    """Verify the inherited NumPy multiply dispatch used by the arithmetic seed."""
+    import sys
+
+    import numpy as np
+
+    from ..common.tensors import abstraction, extended_precision, numpy_backend
+    from ..transmogrifier.graph.graph_express2 import ingest_callable_signature_by_reference
+    from .concordance_declarations import SOURCE_CALLABLE_SIGNATURE, STATIC_SYMBOL_DEFINITION
+
+    tensor = abstraction.AbstractTensor
+    backend = numpy_backend._AUTHORED_NUMPY_TENSOR_CLASS
+    precision = extended_precision.Precision
+    multiply = inspect.getattr_static(tensor, "__mul__", None)
+    apply = inspect.getattr_static(tensor, "_apply_operator", None)
+    unwrap = inspect.getattr_static(tensor, "_AbstractTensor__unwrap", None)
+    pre = inspect.getattr_static(tensor, "_pre_autograd", None)
+    width = inspect.getattr_static(precision, "width_of", None)
+    backend_apply = inspect.getattr_static(backend, "_apply_operator__", None)
+    reflected = getattr(abstraction, "_defers_to_reflected", None)
+    dtype = inspect.getattr_static(tensor, "get_dtype", None)
+    bool_dtype = inspect.getattr_static(tensor, "bool_dtype", None)
+    backend_bool_dtype = inspect.getattr_static(backend, "bool_dtype_", None)
+    ensure = inspect.getattr_static(tensor, "ensure_tensor", None)
+    from_list = inspect.getattr_static(tensor, "_tensor_from_list", None)
+    tensor_init = inspect.getattr_static(tensor, "__init__", None)
+    backend_init = inspect.getattr_static(backend, "__init__", None)
+    if (type(pre) is not staticmethod or type(width) is not staticmethod
+            or type(bool_dtype) is not property or type(backend_bool_dtype) is not property
+            or type(from_list) is not classmethod
+            or inspect.getattr_static(backend, "get_dtype", None) is not dtype
+            or inspect.getattr_static(backend, "bool_dtype", None) is not bool_dtype
+            or inspect.getattr_static(backend, "ensure_tensor", None) is not ensure
+            or inspect.getattr_static(backend, "_tensor_from_list", None) is not from_list
+            or from_list.__func__.__kwdefaults__ != {"like": None, "requires_grad": False}
+            or not inspect.isfunction(tensor_init) or tensor_init.__defaults__ != (False, False, None)
+            or not inspect.isfunction(backend_init) or backend_init.__defaults__ != (False, None, False)
+            or np.array is not numpy_backend._AUTHORED_NUMPY_SCALAR_ARRAY
+            or inspect.getattr_static(backend, "__mul__", None) is not multiply
+            or inspect.getattr_static(backend, "_apply_operator", None) is not apply
+            or inspect.getattr_static(backend, "_AbstractTensor__unwrap", None) is not unwrap
+            or type(backend) is not type or backend.__bases__ != (tensor,)
+            or type(precision) is not type or backend.__dict__.get("_is_scaled_class", False)
+            or inspect.getattr_static(backend, "__new__", None) is not object.__new__
+            or inspect.getattr_static(backend, "__setattr__", None) is not object.__setattr__
+            or inspect.getattr_static(backend, "data", None) is not None
+            or not inspect.isfunction(apply) or apply.__kwdefaults__ != {
+                "limbs": 1, "accumulator": None, "accumulate_output": False,
+            }
+            or not inspect.isfunction(unwrap) or unwrap.__defaults__ != (None,)
+            or pre.__func__.__defaults__ != (None,)
+            or numpy_backend.np is not np):
+        return ()
+    methods = (
+        (multiply, abstraction, "AbstractTensor.__mul__"),
+        (apply, abstraction, "AbstractTensor._apply_operator"),
+        (unwrap, abstraction, "AbstractTensor._AbstractTensor__unwrap"),
+        (pre.__func__, abstraction, "AbstractTensor._pre_autograd"),
+        (reflected, abstraction, "_defers_to_reflected"),
+        (width.__func__, extended_precision, "Precision.width_of"),
+        (backend_apply, numpy_backend, "NumPyTensorOperations._apply_operator__"),
+        (dtype, abstraction, "AbstractTensor.get_dtype"),
+        (bool_dtype.fget, abstraction, "AbstractTensor.bool_dtype"),
+        (inspect.getattr_static(backend, "get_dtype_", None), numpy_backend, "NumPyTensorOperations.get_dtype_"),
+        (backend_bool_dtype.fget, numpy_backend, "NumPyTensorOperations.bool_dtype_"),
+        (ensure, abstraction, "AbstractTensor.ensure_tensor"),
+        (from_list.__func__, abstraction, "AbstractTensor._tensor_from_list"),
+        (tensor_init, abstraction, "AbstractTensor.__init__"),
+        (backend_init, numpy_backend, "NumPyTensorOperations.__init__"),
+        (inspect.getattr_static(backend, "tensor_from_list_", None), numpy_backend, "NumPyTensorOperations.tensor_from_list_"),
+        (inspect.getattr_static(backend, "_torch_dtype_to_numpy", None), numpy_backend, "NumPyTensorOperations._torch_dtype_to_numpy"),
+    )
+    proof = []
+    for method, module, name in methods:
+        if (sys.modules.get(module.__name__) is not module
+                or _authored_callable_source(method, module, name) is None
+                or method.__globals__ is not vars(module)):
+            return ()
+        signature = ingest_callable_signature_by_reference(method)
+        if (signature is None or signature.page != SOURCE_CALLABLE_SIGNATURE
+                or book.latest_ref(signature.page, signature.row) != signature):
+            return ()
+        symbol, = signature.row
+        definition, chain, _ = book.page(signature.page).cell(signature.row, signature.column)
+        if (symbol.page != STATIC_SYMBOL_DEFINITION or symbol.row[:2] != (module.__name__, name)
+                or definition.row[:2] != (module.__name__, name) or len(chain) != 1
+                or book.latest_ref(symbol.page, symbol.row) != symbol
+                or book.latest_ref(definition.page, definition.row) != definition):
+            return ()
+        proof.extend((symbol, definition, signature))
+    return tuple(dict.fromkeys(proof))
+
+
 def _numpy_liked_argument_sources(book, caller, plan, child, name, actual):
     """Read an exact operand/formal from the selected call.
 
@@ -900,6 +1001,128 @@ def numpy_powers_like_sources(book, caller, plan, prefix_shell, root_calls, root
         proved.append((child, formal, tuple(dict.fromkeys((factory_class, *factory, *prefix_proof, *proof)))))
     if proved[0][1] == proved[1][1]:
         return ()
+    return tuple(proved)
+
+
+def numpy_powers_seed_multiply_sources(book, caller, plan, prefix_shell, root_calls, root_children):
+    """Read each exact arange receiver multiplied by authored int zero."""
+    from ..common.tensors.topological_reducer import _occurrence_cell
+    from ..transmogrifier.ssa_registry import Handler
+    from .concordance_declarations import (
+        CANONICAL_VALUE, LOOP_CARRIED_BINDING, PROCESS_GRAPH_OPERANDS,
+        SOURCE_LITERAL_VALUE, SOURCE_OPERATOR_KIND,
+    )
+    from .concorded_literals import literal_from_identity, operator_handler, origin_cell
+    from .hierarchical_plan import PlanCall
+    from .identity_concordance import _canonical_identity_base
+    from .loop_composer import selected_loop_return_sources
+
+    likes = numpy_powers_like_sources(book, caller, plan, prefix_shell, root_calls, root_children)
+    if not likes:
+        return ()
+    dispatch = _numpy_seed_multiply_dispatch_sources(book)
+    if not dispatch:
+        return ()
+
+    def binary(graph, value, syntax, handler):
+        scope = tuple(graph.G.graph["lexical_read_scope"])
+        if (value.page != CANONICAL_VALUE or value.row[0] != scope
+                or book.latest_ref(value.page, value.row) != value):
+            return (), ()
+        data = graph.G.nodes.get(value.row[1], {})
+        expression = data.get("expr_obj")
+        if not isinstance(expression, ast.BinOp) or type(expression.op) is not syntax:
+            return (), ()
+        try:
+            origin = origin_cell(book, value)
+        except ValueError:
+            return (), ()
+        operator = book.latest_ref(SOURCE_OPERATOR_KIND, (origin,))
+        inputs = book.latest_ref(PROCESS_GRAPH_OPERANDS, value.row)
+        if (origin != _occurrence_cell(graph, expression)
+                or book.latest_ref(origin.page, origin.row) != origin
+                or operator is None or inputs is None
+                or origin not in {ref for ref, _ in book.edges_into(operator)}
+                or operator_handler(book.page(operator.page).cell(operator.row, operator.column)) != handler):
+            return (), ()
+        events = book.page(inputs.page).cell(inputs.row, inputs.column)
+        parents = tuple(data.get("parents") or ())
+        if (tuple(role for _, role in events) != ("lhs", "rhs")
+                or len(parents) != 2 or set(parents) != {(ref.row[1], role) for ref, role in events}):
+            return (), ()
+        operands = tuple(ref for ref, _ in events)
+        if (any(ref.page != CANONICAL_VALUE or ref.row[0] != scope
+                or book.latest_ref(ref.page, ref.row) != ref for ref in operands)
+                or not {value, *operands} <= {ref for ref, _ in book.edges_into(inputs)}):
+            return (), ()
+        return operands, (value, origin, operator, inputs)
+
+    proved = []
+    for graph, like, ancestry in likes:
+        picks = tuple(
+            (item, child) for item in plan.callee.items if isinstance(item, PlanCall)
+            for child in (prefix_shell.callsite_function_shells.get(item.callsite_id),)
+            if child is not None and child.process_graph is graph
+        )
+        if len(picks) != 1:
+            return ()
+        (powers, powers_shell), = picks
+        if len(powers.result_bindings) != 1:
+            return ()
+        (returned_id, caller_result), = powers.result_bindings
+        if caller_result != powers.callsite_id:
+            return ()
+        returned = selected_loop_return_sources(book, graph, returned_id)
+        carries = tuple(ref for ref in returned if ref.page == LOOP_CARRIED_BINDING)
+        definitions = tuple(ref for ref in ancestry if ref.page == NATIVE_TENSOR_FAMILY_SOURCE)
+        if len(carries) != 1 or len(definitions) != 1:
+            return ()
+        carry, = carries
+        definition, = definitions
+        seed = book.latest_ref(CANONICAL_VALUE, (like.row[0], carry.row[3]))
+        if seed is None or seed not in returned:
+            return ()
+        seed_inputs, seed_path = binary(graph, seed, ast.Add, Handler.Add)
+        if not seed_path:
+            return ()
+        multiply = seed_inputs[0]
+        multiply_inputs, multiply_path = binary(graph, multiply, ast.Mult, Handler.Mul)
+        if not multiply_path:
+            return ()
+        receiver, scalar = multiply_inputs
+        literal, literal_sources = literal_from_identity(book, scalar)
+        constant = graph.G.nodes.get(scalar.row[1], {}).get("expr_obj")
+        scalar_base = _canonical_identity_base(book, scalar)
+        try:
+            scalar_origin = origin_cell(book, scalar)
+        except ValueError:
+            return ()
+        if (type(literal) is not int or literal != 0 or not isinstance(constant, ast.Constant)
+                or type(constant.value) is not int or constant.value != 0
+                or scalar_origin != _occurrence_cell(graph, constant)
+                or book.latest_ref(scalar_base.page, scalar_base.row) != scalar_base
+                or book.latest_ref(scalar_origin.page, scalar_origin.row) != scalar_origin
+                or not literal_sources or any(ref.page != SOURCE_LITERAL_VALUE
+                    or book.latest_ref(ref.page, ref.row) != ref
+                    or scalar_base not in {parent for parent, _ in book.edges_into(ref)}
+                    for ref in literal_sources)):
+            return ()
+        calls = tuple(
+            item for item in powers.callee.items if isinstance(item, PlanCall)
+            and item.callsite_id == receiver.row[1]
+        )
+        arange = powers_shell.callsite_function_shells.get(receiver.row[1])
+        if len(calls) != 1 or arange is None:
+            return ()
+        received = numpy_liked_arange_call_sources(
+            book, graph, calls[0], arange.process_graph, like, definition,
+        )
+        if not received or receiver not in received:
+            return ()
+        proved.append((multiply, tuple(dict.fromkeys((
+            *ancestry, *returned, *seed_path, *multiply_path, scalar, scalar_base, scalar_origin,
+            *literal_sources, *received, *dispatch,
+        )))))
     return tuple(proved)
 
 
