@@ -20,6 +20,7 @@ from .concordance_declarations import (
     SOURCE_INT_RANGE, SOURCE_PYTHON_IDENTITY,
     SOURCE_RESOURCE_ADMISSION_DEMAND, SOURCE_VALUE_CLASS, SSA_VALUE,
     VALUE_TYPE_ABI, SSAValueFact, ValueTypeABIFact,
+    SEQUENCE_STORAGE_LIFETIME, SequenceStorageLifetime,
     SourceAggregateLayout, SourceAggregateMember, SourceClosedAggregateLengths,
     SourceClosedClassAlternatives,
 )
@@ -165,7 +166,7 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
     resident extent accounting.
     """
 
-    if (fact.physical_dtype != "int64" or fact.storage != "span"
+    if (fact.physical_dtype not in ("int64", "ptr") or fact.storage != "span"
             or fact.rank != 1 or tuple(fact.shape) != (1,)):
         return ()
     revision_sources = _source_cells(book, subject)
@@ -178,7 +179,7 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
     minted = book.page(SSA_VALUE).cell(previous[0].row, previous[0].column)
     mint = book.mint_of(previous[0])
     if (not isinstance(minted, SSAValueFact)
-            or minted.physical_dtype != "int64" or tuple(minted.shape) != (1,)
+            or minted.physical_dtype != fact.physical_dtype or tuple(minted.shape) != (1,)
             or mint is None or mint[0] != DESCRIPTOR_CELL
             or len(mint[1]) != 1 or mint[1][0].page != CELL_SET):
         return ()
@@ -190,7 +191,25 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
             or sequence[0] not in causes
             or sequence[0].row[-1] != owner[0].row[-1]):
         return ()
-    return tuple(dict.fromkeys((previous[0], sequence[0], cell_set, *causes)))
+    proof = (previous[0], sequence[0], cell_set, *causes)
+    if fact.physical_dtype == "ptr":
+        # The append helper receives the heap owner by address. Its lifetime
+        # records the precise owner and data revisions of this descriptor.
+        lifetime = book.latest_ref(SEQUENCE_STORAGE_LIFETIME, (subject.row[0], sequence[0].row[-1]))
+        if lifetime is None:
+            return ()
+        role = book.page(lifetime.page).cell(lifetime.row, lifetime.column)
+        if (not isinstance(role, SequenceStorageLifetime) or role.owner_cell != subject
+                or role.contract_cell != sequence[0] or not role.column_cells):
+            return ()
+        data = role.column_cells[0]
+        data_revisions = tuple(source for source in revision_sources
+                               if source.page == SSA_VALUE and source.row == owner[0].row)
+        if (data_revisions != (data,)
+                or not {subject, sequence[0], data}.issubset(_source_cells(book, lifetime))):
+            return ()
+        proof += (lifetime, data)
+    return tuple(dict.fromkeys(proof))
 
 
 def _bound_formal_span_layout(book, subject, fact, seen, function_block):
