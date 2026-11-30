@@ -679,6 +679,11 @@ function refreshSceneMesh(){
 }
 function setupObjSubjects(run) {
   if(!$('obj-asset'))return;
+  const importRun=(status,working,action)=>run(async()=>{
+    status.textContent=working;
+    try { await action(); }
+    catch(error){status.textContent=error.message||String(error);throw error;}
+  });
   const uploadObjAsset=async readPayload=>{
     const identityResponse=await fetch('/api/whoami',{cache:'no-store'});
     if(!identityResponse.ok)throw new Error(`Cannot check Studio upload access (HTTP ${identityResponse.status})`);
@@ -701,7 +706,7 @@ function setupObjSubjects(run) {
     assertIdle();if(!digest)throw new Error('Select an OBJ from your library');
     if(objectAutosave.dirty) {
       if(objectAutosave.enabled)await objectAutosave.flush();
-      else if(!confirm('Replace the subject and discard unsaved edits? Save a version or file first to keep them.'))return;
+      else if(!confirm('Replace the subject and discard unsaved edits? Save a version or file first to keep them.'))return false;
     }
     const before=objectSnapshotKey(captureObjectSnapshot()),asset=await ensureObjAsset(digest);
     assertIdle();if(before!==objectSnapshotKey(captureObjectSnapshot()))throw new Error('Subject changed while loading. Current edits kept.');
@@ -713,17 +718,22 @@ function setupObjSubjects(run) {
     rebuild();syncMaterial();objectEdited();
     $('frame-marble').click();
     objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; optical closure is checked at exposure. Mechanics are unavailable.${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
+    return true;
   };
   $('obj-refresh').addEventListener('click',()=>run(refreshObjSubjects));
-  $('obj-use').addEventListener('click',()=>run(()=>useSubject($('obj-asset').value)));
-  $('obj-upload').addEventListener('click',()=>run(async()=>{
+  $('obj-use').addEventListener('click',()=>importRun($('obj-import-status'),'Opening selected subject…',async()=>{
+    $('obj-import-status').textContent=await useSubject($('obj-asset').value)?'Subject loaded in Studio.':'Subject selection cancelled.';
+  }));
+  $('obj-upload').addEventListener('click',()=>importRun($('obj-import-status'),'Reading and uploading OBJ…',async()=>{
     assertIdle();
     const file=$('obj-file').files[0],mtl=$('obj-mtl').files[0];
     if(!file)throw new Error('Choose an OBJ file');
     const result=await uploadObjAsset(async()=>({name:file.name,obj:await file.text(),...(mtl?{mtl:await mtl.text()}:{})}));
-    await refreshObjSubjects(result.digest);await useSubject(result.digest);
+    await refreshObjSubjects(result.digest);
+    $('obj-import-status').textContent=await useSubject(result.digest)?
+      'OBJ uploaded and loaded as the Studio subject.':'OBJ uploaded; subject selection cancelled.';
   }));
-  $('scene-zip').addEventListener('change',()=>run(async()=>{
+  $('scene-zip').addEventListener('change',()=>importRun($('scene-status'),'Reading scene ZIP…',async()=>{
     const file=$('scene-zip').files[0];if(!file)return;
     sceneArchive=await readObjSceneArchive(await file.arrayBuffer());
     const select=$('scene-variant');select.replaceChildren(...sceneArchive.map((item,index)=>new Option(item.name,String(index))));
@@ -731,7 +741,7 @@ function setupObjSubjects(run) {
     select.disabled=false;$('scene-open').disabled=false;
     $('scene-status').textContent=`${sceneArchive.length} complete OBJ scene${sceneArchive.length===1?'':'s'} found. Choose one archive edition.`;
   }));
-  $('scene-open').addEventListener('click',()=>run(async()=>{
+  $('scene-open').addEventListener('click',()=>importRun($('scene-status'),'Uploading and opening selected scene…',async()=>{
     assertIdle();const selected=sceneArchive?.[Number($('scene-variant').value)];
     if(!selected)throw new Error('Choose a scene from the ZIP');
     const result=await uploadObjAsset(async()=>({name:selected.name,obj:selected.obj,...(selected.mtl?{mtl:selected.mtl}:{})}));
