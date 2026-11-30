@@ -33167,6 +33167,82 @@ def _class_surface_ssa_program(
             late_class_page = late_book.page(
                 _LATE_SOURCE_VALUE_CLASS.name
             )
+            from .control_source import concordant_projected_iterable_binding
+            from .resident_sequence_materialization import (
+                complete_positional_tensor_row_producers,
+                positional_tensor_return_member_class_sources,
+                positional_tensor_row_layouts,
+            )
+            from ..common.tensors.topological_reducer import _concord_source_value_class
+
+            projected_bindings = tuple(
+                (int(source), int(target), int(ordinal))
+                for source, target, _, ordinal in control.projected_iterable_bindings
+                if type(ordinal) is int and ordinal in (0, 1)
+            )
+            if projected_bindings:
+                mutations = tuple(_control_sequence_mutations(control.root))
+                positional_layouts = positional_tensor_row_layouts(
+                    late_book, late_type_scope, mutations,
+                )
+                for source, target, ordinal in projected_bindings:
+                    layout = positional_layouts.get(source)
+                    relation = concordant_projected_iterable_binding(graph, target)
+                    if layout is None or relation is None or relation[:2] != (source, ordinal):
+                        continue
+                    dtype = layout[0][ordinal]
+                    if dtype != "int64" or target in native_value_type_abi:
+                        continue
+                    producers = complete_positional_tensor_row_producers(
+                        graph_obj, source, mutations,
+                    )
+                    proofs = tuple(
+                        positional_tensor_return_member_class_sources(
+                            late_book, graph, site, members[ordinal], ordinal,
+                            callsite_callee_graphs[site],
+                        )
+                        if site in callsite_callee_graphs
+                        and sum(int(call.callsite_id) == site for call in local_plan_calls) == 1
+                        else ()
+                        for site, members in producers
+                    )
+                    target_cell = _identity_cell(graph_obj, target)
+                    if target_cell is None or not proofs or not all(proofs):
+                        continue
+                    identity = "src.common.tensors.abstraction.AbstractTensor"
+                    sources = tuple(dict.fromkeys((
+                        target_cell, relation[2], *layout[1],
+                        *(cell for proof in proofs for cell in proof),
+                    )))
+                    _concord_source_value_class(
+                        late_numeric_scope, target, identity,
+                        source="positional iterable return-member class",
+                        provenance=_LateDerived(sources),
+                    )
+                    class_cell = late_book.latest_ref(
+                        _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, target),
+                    )
+                    contract = {
+                        "python_type": identity, "storage": "span", "dtype": dtype,
+                        "rank": 1, "shape": (), "metadata_state": "dynamic",
+                    }
+                    linked_value_type_source_cells_by_graph.setdefault(
+                        id(graph_obj), {},
+                    )[target] = (class_cell, *sources)
+                    arms = _physical_type_arms(graph_obj, target, contract)
+                    if (len(arms) != 1 or arms[0].identity != identity
+                            or arms[0].storage != "span" or arms[0].rank != 1
+                            or arms[0].dtype != dtype or arms[0].metadata_state != "dynamic"):
+                        continue
+                    fact = _LateValueTypeABIFact((identity,), (), arms)
+                    late_book.post(
+                        _LATE_VALUE_TYPE_ABI, (tuple(late_type_scope), target), fact,
+                        stage=SHELL_HANDOFF, provenance=_LateDerived((class_cell, *sources)),
+                        mode=Mode.CONCORD,
+                    )
+                    native_value_type_abi[target] = fact
+                    graph_obj.graph.setdefault("linked_value_abi", {})[target] = contract
+
             for sequence_id, _policy, _columns, _writable in (
                 sequence_declarations
             ):

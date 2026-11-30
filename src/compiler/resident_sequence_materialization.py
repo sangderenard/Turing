@@ -3883,6 +3883,141 @@ def positional_tensor_row_layouts(book, scope, mutations):
     return result
 
 
+def complete_positional_tensor_row_producers(graph, source, mutations):
+    """Match every installed append to the independently unrolled row inventory."""
+    data = graph.nodes.get(source, {})
+    attributes = data.get("attributes") or {}
+    rows = _unrolled_call_tuple_rows(graph, attributes)
+    if not rows:
+        return ()
+    expected = tuple(
+        (int(site), rows[int(site)])
+        for site in attributes.get("materialized_value_ids", ())
+    )
+    actual = tuple(
+        (write.effect_node_id, tuple(write.argument_value_ids))
+        for write in mutations if write.sequence_value_id == source
+        and write.operator == "append"
+    )
+    if actual != expected or len(set(site for site, _ in expected)) != len(expected):
+        return ()
+    return expected
+
+
+def positional_tensor_return_member_class_sources(
+    book, caller, call_id, member_id, ordinal, callee,
+):
+    """Prove the class of one exact returned tuple ordinal in one callsite copy."""
+    from .call_argument_binding import _callsite_parameter_name, _method_parameter_layout
+    from .concordance_declarations import (
+        CALL_BINDING, CALL_RESULT_PROJECTION, CANONICAL_VALUE, ContainerKind, CallResolution,
+        FUNCTION_ADDRESS, PLANNER_SPECIALIZATION_PAGE, PROCESS_GRAPH_OPERANDS,
+        RETURN_SITE_CONTAINER, RETURN_SITE_SLOT, SOURCE_AGGREGATE_LAYOUT,
+        SOURCE_VALUE_CLASS, SpecializationFact, SpecializationSource,
+    )
+    from .identity_concordance import Ref, _identity_bases_of, _canonical_identity_base
+    from .source_sequence_lifetime import _same_origin
+    from ..common.tensors.topological_reducer import _source_numeric_scope
+    from ..transmogrifier.function_table import function_address_identity
+
+    G = caller.G
+    scope = G.graph.get("lexical_read_scope")
+    callee_scope = callee.graph.get("lexical_read_scope")
+    table = getattr(caller, "function_table", None)
+    if scope is None or callee_scope is None or table is None:
+        return ()
+    scope, callee_scope = tuple(scope), tuple(callee_scope)
+
+    def current(page, row):
+        ref = book.latest_ref(page, row)
+        return (None, None) if ref is None else (ref, book.page(page).cell(row, ref.column))
+
+    def causes(ref):
+        return {parent for parent, _ in book.edges_into(ref)}
+
+    call, _ = current(CANONICAL_VALUE, (scope, call_id))
+    member, _ = current(CANONICAL_VALUE, (scope, member_id))
+    binding, choice = current(CALL_BINDING, (scope, call_id))
+    projection, path = current(CALL_RESULT_PROJECTION, (scope, call_id, member_id))
+    operands, actuals = current(PROCESS_GRAPH_OPERANDS, (scope, call_id))
+    if (None in (call, member, binding, projection, operands)
+            or path != (ordinal,) or not {call, member} <= causes(projection)
+            or getattr(choice, "resolution", None) != CallResolution.CALLSITE_SHELL
+            or choice.callee != callee.graph.get("function_ref")):
+        return ()
+    try:
+        entry = table.entry(choice.callee)
+    except (KeyError, TypeError, ValueError):
+        return ()
+    address, _ = current(FUNCTION_ADDRESS, (function_address_identity(entry),))
+    if address is None or not {call, address} <= causes(binding):
+        return ()
+
+    # The current call binding identifies a function, not a specialization.
+    # Require a literal born from an exact actual at this call occurrence.
+    if call not in causes(operands):
+        return ()
+    receiver, positional, _ = _method_parameter_layout(callee)
+    actual_cells = {}
+    for cell, role in actuals:
+        formal = _callsite_parameter_name(str(role), receiver, positional)
+        if formal is None:
+            continue
+        if formal in actual_cells or book.latest_ref(cell.page, cell.row) != cell:
+            return ()
+        actual_cells[formal] = cell
+    literals = []
+    for row in book.page(PLANNER_SPECIALIZATION_PAGE).scope_rows(callee_scope):
+        cell, fact = current(PLANNER_SPECIALIZATION_PAGE, row)
+        if not isinstance(fact, SpecializationFact) or fact.source != SpecializationSource.LITERAL:
+            continue
+        actual = actual_cells.get(row[1])
+        if actual is None or not {call, actual} <= causes(cell):
+            return ()
+        literals.append(cell)
+    if not literals:
+        return ()
+
+    authored_sites = callee.graph.get("return_site_spans") or {}
+    return_sites = tuple(book.page(RETURN_SITE_CONTAINER).scope_rows(callee_scope))
+    if not authored_sites or {row[1] for row in return_sites} != set(authored_sites):
+        return ()
+    slot_rows = set(book.page(RETURN_SITE_SLOT).scope_rows(callee_scope))
+    if slot_rows != {(*row, ordinal) for row in return_sites for ordinal in (0, 1)}:
+        return ()
+    proof = [call, member, binding, address, projection, operands, *literals]
+    for row in return_sites:
+        container, kind = current(RETURN_SITE_CONTAINER, row)
+        if kind != ContainerKind.TUPLE:
+            return ()
+        site = row[1]
+        slots = tuple(current(RETURN_SITE_SLOT, (*row, i)) for i in (0, 1))
+        if any(not isinstance(leaf, Ref) or book.latest_ref(leaf.page, leaf.row) != leaf
+               for _, leaf in slots):
+            return ()
+        layouts = []
+        for layout_row in book.page(SOURCE_AGGREGATE_LAYOUT).scope_rows(callee_scope):
+            layout_ref, layout = current(SOURCE_AGGREGATE_LAYOUT, layout_row)
+            if (getattr(layout, "aggregate_kind", None) != "tuple"
+                    or tuple(item.value_cell for item in layout.members)
+                    != tuple(leaf for _, leaf in slots)):
+                continue
+            tuple_cell, _ = current(CANONICAL_VALUE, layout_row)
+            if tuple_cell is not None and _same_origin(book, tuple_cell, site):
+                layouts.append((layout_ref, tuple_cell))
+        if len(layouts) != 1:
+            return ()
+        slot, leaf = slots[ordinal]
+        leaf_id = int(leaf.row[1])
+        source_class, fact = current(SOURCE_VALUE_CLASS, (_source_numeric_scope(callee), leaf_id))
+        if (not isinstance(fact, tuple) or fact[:2] != ("src.common.tensors.abstraction.AbstractTensor", 1)
+                or _identity_bases_of(book, source_class, leaf_id)
+                != {_canonical_identity_base(book, leaf)}):
+            return ()
+        proof.extend((container, *layouts[0], slot, leaf, source_class))
+    return tuple(dict.fromkeys(proof))
+
+
 def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tuple[Any, ...]:
     """Publish ordinary list rows at their exact authored construction site.
 
