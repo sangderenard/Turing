@@ -223,6 +223,26 @@ def test_fallthrough_handler_cannot_donate_the_protected_tuple():
     assert not book.page(SOURCE_EXCEPTION_NORMAL_BINDING).rows()
 
 
+def test_mixed_handlers_require_every_distinct_authored_exit():
+    source = COLUMNS_SOURCE.replace(
+        "    except ValueError:",
+        '    except TypeError:\n        raise ValueError("invalid")\n    except ValueError:',
+    )
+    _, book = _reduce(source)
+    page = book.page(SOURCE_EXCEPTION_NORMAL_BINDING)
+    row, = page.rows()
+    receipt = book.latest_ref(SOURCE_EXCEPTION_NORMAL_BINDING, row)
+    original = page.latest(row)
+    raised, returned = original[4]
+    assert [book.page(span.page).cell(span.row, span.column).kind
+            for span in (raised, returned)] == ["Raise", "Return"]
+    assert not any(f.kind == "exception-normal-binding" for f in _findings(book))
+    for exits in ((returned,), (raised,), (raised, returned, returned)):
+        damaged = list(original)
+        damaged[4] = exits
+        _assert_forged_binding_rejected(book, receipt, damaged)
+
+
 def test_missing_or_mismatched_return_barrier_evidence_is_reported():
     _, book = _reduce(COLUMNS_SOURCE)
     page = book.page(SOURCE_EXCEPTION_NORMAL_BINDING)

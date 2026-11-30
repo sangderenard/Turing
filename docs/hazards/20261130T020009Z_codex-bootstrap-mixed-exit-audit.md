@@ -1,0 +1,3 @@
+2026-11-30 MIXED EXCEPTION HANDLER EXIT AUDIT (Windows, base 1de93a34)
+
+The authored TypeError handler raises and the ValueError handler returns. On 7647f33d both exit spans were written, yet deleting the Raise or duplicating the Return in the stored normal-binding record passed the operator safety audit. The reader now checks that every distinct handler span from the original provenance is present exactly once. All ten exception normal sequence binding tests passed in 10.03 seconds, including intact mixed exits, deleted exits and duplicate exits. The public source entry accepted the intact mixed scalar fixture with the default project extraction contract on 7647f33d.

@@ -4288,6 +4288,11 @@ class CorrelationTable:
                     and barrier.row[1] == row[1]
                     and authored_try.page == SOURCE_SPAN
                     and getattr(fact(authored_try), "kind", None) == "Try"
+                    and len(set(handler_exits)) == len(handler_exits)
+                    and set(handler_exits) == {
+                        source for source in causes
+                        if source.page == SOURCE_SPAN and source != authored_try
+                    }
                     and all(exit_cell.page == SOURCE_SPAN
                             and getattr(fact(exit_cell), "kind", None) in (
                                 {"Return", "Raise"} if return_proof else {"Raise"})
