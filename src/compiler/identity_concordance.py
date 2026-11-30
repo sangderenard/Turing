@@ -18078,7 +18078,7 @@ class CorrelationTable:
         return found
 
     @staticmethod
-    def _public_owned_sequence_return_findings(module: Any) -> list[Finding]:
+    def _public_owned_sequence_return_findings(module: Any, *, rows=None) -> list[Finding]:
         """Check the source-owned return's native descriptor and owner."""
 
         from .concordance_declarations import (
@@ -18096,7 +18096,7 @@ class CorrelationTable:
             return []
         page = book.page(PUBLIC_OWNED_SEQUENCE_RETURN)
         found = []
-        for row in page.rows():
+        for row in page.rows() if rows is None else rows:
             cell = book.latest_ref(PUBLIC_OWNED_SEQUENCE_RETURN, row)
             fact = page.cell(cell.row, cell.column)
             function = module.functions.get(str(row[0]))

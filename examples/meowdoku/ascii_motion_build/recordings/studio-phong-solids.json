@@ -1,0 +1,17 @@
+{
+  "label": "Studio Phong · black felt D20 with recessed numerals",
+  "file": "studio-phong-solids.mp4",
+  "mime": "video/mp4",
+  "source": "Marble Studio Phong video capture of a black felt D20 on a clear glass table. The camera follows a surface point through an orbit and dolly with matched keys and kickers, overhead and lower fill, underlighting and a moving stage light.",
+  "material": "black_felt",
+  "shopDimmer": 0.0,
+  "stageDimmer": 1.0,
+  "tableMaterial": "marble_clear_glass",
+  "lightLevels": {
+    "key-left": 110, "key-right": 110,
+    "kicker-left": 90, "kicker-right": 90,
+    "fill-upper": 95, "fill-lower": 38, "underlight": 18
+  },
+  "exposureEV": -1.75,
+  "apertureRadiusM": 0.0006
+}

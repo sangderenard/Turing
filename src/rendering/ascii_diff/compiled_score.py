@@ -71,10 +71,8 @@ def site_edge(activity, excluded):
     return (activity + excluded).argmax(dim=1)
 
 
-def decay_site_weights(weights):
-    learning_rate = 0.5
-    weight_decay = 0.01
-    return (1.0 - learning_rate * weight_decay) * weights
+def decay_site_weights(weights, percent):
+    return (1.0 - percent * 0.01) * weights
 
 
 def site_weights(weights, connections):
@@ -147,7 +145,7 @@ def compile_site_graph():
     programs = (
         (site_activity, (rows, rows, rows), rows),
         (site_edge, (rows, rows), (64,)),
-        (decay_site_weights, (rows,), rows),
+        (decay_site_weights, (rows, rows), rows),
         (site_weights, (rows, rows), rows),
         (site_predict, (rows, rows, rows, rows), rows),
         (site_accept, (rows, rows, rows, (8, 2)), (64,)),

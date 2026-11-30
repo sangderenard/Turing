@@ -2,11 +2,14 @@
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
+
 from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import c_backend_repository_ssa_reference
 from src.compiler.concordance_declarations import ARGUMENT_BINDING, SOURCE_OWNED_SEQUENCE_RETURN
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import CorrelationTable
+from src.compiler.ssa_c_backend import emit_ssa_module_to_c
 from src.compiler.ssa_storage_requirements import public_owned_sequence_returns
 from src.compiler.work_contract import active_contract, scoped_work_contract, with_expansion_policy
 from src.transmogrifier.ssa import SSASequenceCapacityPolicy
@@ -40,7 +43,7 @@ def root(data: bytes, dictionary: bytes) -> bytes:
     return module, root
 
 
-def test_linked_owned_concat_binds_the_entire_dynamic_arena():
+def test_linked_owned_concat_binds_the_entire_dynamic_arena(monkeypatch, tmp_path):
     module, root = lower_wrapper("dictionary + data")
     caller = module.functions[root]
     record, = (record for record in module.call_table[root] if record.resolution == "native_call")
@@ -70,6 +73,21 @@ def test_linked_owned_concat_binds_the_entire_dynamic_arena():
         row = (child, root, formal, record.callsite_id)
         assert book.page(ARGUMENT_BINDING).latest(row) == ("caller_storage", actual)
 
+    child_port, = public_owned_sequence_returns(module, child)
+    public_port, = public_owned_sequence_returns(module, root)
+    assert child_port.data_id == child_id
+    assert (public_port.data_id, public_port.length_id, public_port.capacity_id, public_port.owner_id) == (
+        caller_id, result.length_address_id, result.capacity_value_id, result.heap_owner_value_id,
+    )
+    with monkeypatch.context() as damaged:
+        damaged.setitem(call.attributes, "callee_input_ids", call.attributes["callee_input_ids"][:-1])
+        assert not public_owned_sequence_returns(module, root)
+    capacity_init, = (op for block in caller.blocks.values() for op in block.instrs
+                      if op.attributes.get("binding") == "ssa_call_result_sequence_capacity")
+    with monkeypatch.context() as damaged:
+        damaged.setattr(capacity_init, "args", [capacity_init.args[0], call.res])
+        assert not public_owned_sequence_returns(module, root)
+
     # Dropping an operand's class evidence invalidates the bytes ownership claim.
     page = book.page(SOURCE_OWNED_SEQUENCE_RETURN)
     cell, = (book.latest_ref(SOURCE_OWNED_SEQUENCE_RETURN, row) for row in page.rows())
@@ -78,8 +96,22 @@ def test_linked_owned_concat_binds_the_entire_dynamic_arena():
     try:
         page._stamp(cell.row, cell.column, replace(proof, class_cells=proof.class_cells[:-1]))
         assert CorrelationTable._source_owned_sequence_return_findings(module)
+        assert not public_owned_sequence_returns(module, root)
     finally:
         page._stamp(cell.row, cell.column, proof)
+
+    artifact = emit_ssa_module_to_c(module, root)
+    assert artifact.complete, artifact.shortfalls
+    artifact.compile(tmp_path / "forwarded_concat")
+    parameters = dict(caller.metadata["parameter_names"])
+    for data, dictionary in ((b"", b""), (b"\x00\xff", b"ctx"), (bytes(range(256)), b"H")):
+        execution = artifact.prepare_execution({
+            parameters["data"]: np.frombuffer(data, dtype=np.uint8),
+            parameters["dictionary"]: np.frombuffer(dictionary, dtype=np.uint8),
+        })
+        for _ in range(2):
+            execution.run()
+            assert bytes(execution.buffers[public_port.data_id].tolist()) == dictionary + data
 
 
 def test_forwarded_borrowed_bytes_keep_their_fixed_storage():

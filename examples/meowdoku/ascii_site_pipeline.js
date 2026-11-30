@@ -32,7 +32,10 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     if(data.type==='error'){fail(data.message);return;}
     if(data.type==='ready'){fast.centers=data.coarseCenters;ready=true;dispatch();return;}
     if(data.type==='budgetDone'){grantPending=false;return;}
-    if(data.type==='decay'){if(fast.weights)decayBank(fastKernels.decay,fast.weights);return;}
+    if(data.type==='decay'){
+      if(fast.weights){fastKernels.decay.v[1].fill(data.percent);decayBank(fastKernels.decay,fast.weights);}
+      return;
+    }
     if(data.type==='weights'){
       if(!fast.weights)fast.weights=new Float64Array(data.sites*8);
       for(let i=0;i<data.indices.length;i++){
@@ -54,6 +57,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     fast:{encoder,decoder,bias}});
   return {
     stats,close,fast,
+    setDecay(percent){worker?.postMessage({type:'decayRate',percent});},
     setDelay(ms){
       delay=ms;
       if(!ms&&sequence.length){pending=sequence.at(-1);sequence.length=0;}

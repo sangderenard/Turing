@@ -3,7 +3,7 @@
 'use strict';
 let refiner, spec, normalized, models, centers, banks, masks;
 let fastHead, state, current, lists, sweep, learned, groupCursor=0, lastRows;
-let remaining=0, completed=false,step=0;
+let remaining=0, completed=false,step=0,decayPercent=0.5;
 const tiers=['fast','refined','plastic'];
 
 async function initialize(message){
@@ -87,8 +87,9 @@ function pixels(view,rows){
 }
 
 function decay(){
+  models.decay_site_weights.v[1].fill(decayPercent);
   for(const bank of state.weights)decayBank(models.decay_site_weights,bank);
-  self.postMessage({type:'decay'});
+  self.postMessage({type:'decay',percent:decayPercent});
 }
 
 function projectTargets(rows){
@@ -286,6 +287,7 @@ function work(id,deadline,paced=false){
 self.onmessage=async ({data})=>{
   try{
     if(data.type==='init')await initialize(data);
+    else if(data.type==='decayRate')decayPercent=data.percent;
     else if(data.type==='frame')begin(data);
     else if(data.type==='budget')work(data.id,data.deadline,data.paced);
   }catch(error){self.postMessage({type:'error',message:error.message});}

@@ -2,8 +2,9 @@
 function asciiGridShape(profile, columns, width, height) {
   if (!Number.isInteger(columns) || columns < 1 || columns > 256 ||
       !(width > 0 && height > 0)) throw new RangeError('Invalid ASCII grid or source size');
-  const rows = Math.min(2 * columns, Math.max(1,
-    Math.round(columns * profile.w * height / (width * profile.h))));
+  const idealRows=columns*profile.w*height/(width*profile.h);
+  const rows=Math.min(2*columns,Math.max(1,Math.round(idealRows)));
+  if(idealRows>rows+.5)columns=Math.max(1,Math.round(rows*profile.h*width/(height*profile.w)));
   return {width: columns * profile.w, height: rows * profile.h, rows};
 }
 
