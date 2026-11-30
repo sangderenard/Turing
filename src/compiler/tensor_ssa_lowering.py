@@ -88,6 +88,14 @@ class TensorSSALoweringShortfall:
 
 
 @dataclass(frozen=True)
+class PendingWeightedScanInput:
+    signature: Any
+    function: str
+    multiply_result_id: int
+    pending_feed_id: int
+
+
+@dataclass(frozen=True)
 class PendingSourceScanGeometry:
     caller: str
     consumer: str
@@ -96,6 +104,77 @@ class PendingSourceScanGeometry:
     source_id: int
     callee_result_id: int
     call_binding: Any
+    weighted: PendingWeightedScanInput | None = None
+
+
+def _pending_weighted_scan_input(module, scope, source_id, binding, calls, *, book):
+    from .concordance_declarations import (
+        BindingKind, CONTROL_VALUE_BINDING, ControlBinding, REGION_SIGNATURE, RegionSignature,
+    )
+    from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
+
+    signatures = tuple(cell for cell, _stage in book.edges_into(binding)
+                       if cell.page == REGION_SIGNATURE)
+    if len(signatures) != 1:
+        return None
+    signature, = signatures
+    if signature != book.latest_ref(REGION_SIGNATURE, signature.row) or signature.row[0] != scope:
+        return None
+    fact = book.page(REGION_SIGNATURE).cell(signature.row, signature.column)
+    if (not isinstance(fact, RegionSignature) or fact.outputs != (source_id,)
+            or len(fact.feeds) != 2 or len(set(fact.feeds)) != 2):
+        return None
+    producing = tuple(
+        (owner, index, ins)
+        for owner, index, ins in calls
+        if ins.attributes.get("region_index") == signature.row[1]
+        and ins.attributes.get("result_convention") == "ssa.aggregate"
+        and ins.attributes.get("feed_ids") == fact.feeds
+        and tuple(arg.id for arg in ins.args) == fact.feeds
+        and ins.attributes.get("output_ids") == fact.outputs
+        and ins.res is not None
+    )
+    if len(producing) != 1:
+        return None
+    owner, index, producer = producing[0]
+    region_name = producer.attributes.get("callee")
+    region = module.functions.get(region_name)
+    if region is None or function_scope_of(region) != scope or len(region.blocks) != 1:
+        return None
+    instructions = next(iter(region.blocks.values())).instrs
+    returns = tuple(ins for ins in instructions if ins.op == "Ret")
+    modulo = tuple(ins for ins in instructions if ins.res is not None and ins.res.id == source_id)
+    if (len(returns) != 1 or tuple(arg.id for arg in returns[0].args) != fact.outputs
+            or len(modulo) != 1 or modulo[0].op != "Mod" or len(modulo[0].args) != 2):
+        return None
+    modulo, = modulo
+    multiply = tuple(ins for ins in instructions if ins.res is not None
+                     and ins.res.id == modulo.args[0].id)
+    if (len(multiply) != 1 or multiply[0].op != "Mul"
+            or tuple(arg.id for arg in multiply[0].args) != fact.feeds
+            or not instructions.index(multiply[0]) < instructions.index(modulo) < instructions.index(returns[0])):
+        return None
+    multiply, = multiply
+    for argument in (*multiply.args, multiply.res, modulo.res):
+        physical = posted_ssa_value_fact(region, argument.id, book=book)
+        if physical is None or (physical.physical_dtype, physical.storage, physical.rank) != ("int64", "span", 1):
+            return None
+    scalar = posted_ssa_value_fact(region, modulo.args[1].id, book=book)
+    if scalar is None or (scalar.physical_dtype, scalar.storage, scalar.rank) != ("int64", "scalar", 0):
+        return None
+    feed_bindings = tuple(book.page(CONTROL_VALUE_BINDING).latest((scope, item))
+                          for item in fact.feeds)
+    if any(not isinstance(item, ControlBinding) or item.ssa_value.row != (scope, identity)
+           for identity, item in zip(fact.feeds, feed_bindings, strict=True)):
+        return None
+    pending = tuple(identity for identity, item in zip(fact.feeds, feed_bindings, strict=True)
+                    if item.kind is BindingKind.CALL_RESULT)
+    if len(pending) != 1 or not any(
+        item.kind in {BindingKind.PARAMETER_SEED, BindingKind.FIELD_INCUMBENT}
+        for item in feed_bindings
+    ):
+        return None
+    return PendingWeightedScanInput(signature, region_name, multiply.res.id, pending[0]), (owner, index)
 
 
 def pending_source_scan_geometry(
@@ -132,19 +211,34 @@ def pending_source_scan_geometry(
     if (source_fact is None or source_fact.storage != "span" or source_fact.rank != 1
             or source_fact.physical_dtype not in {"int64", "float64"}):
         return None
+    binding_cell = book.latest_ref(CONTROL_VALUE_BINDING, (scope, source_id))
     source = book.page(CONTROL_VALUE_BINDING).latest((scope, source_id))
     table = module.tensor_tables.get(consumer_name)
     descriptor = None if table is None else table.by_id(source_id)
-    if (not isinstance(source, ControlBinding) or source.kind is not BindingKind.CALL_RESULT
+    if (not isinstance(source, ControlBinding)
+            or source.kind not in {BindingKind.CALL_RESULT, BindingKind.REGION_RESULT}
             or source.ssa_value.row != (scope, source_id)
             or descriptor is None or descriptor.metadata_state != "unresolved"
             or any(getattr(descriptor, name) is not None for name in (
                 "shape_value_id", "rank_value_id", "element_count_value_id",
             ))):
         return None
-    planned = tuple(call for call in planned_calls if call.result_value_ids == (source_id,)
+    calls = tuple(
+        (owner, index, ins)
+        for owner in caller.blocks.values()
+        for index, ins in enumerate(owner.instrs)
+        if ins.op == "Call"
+    )
+    weighted, intermediate = None, None
+    if source.kind is BindingKind.REGION_RESULT:
+        proof = _pending_weighted_scan_input(module, scope, source_id, binding_cell, calls, book=book)
+        if proof is None:
+            return None
+        weighted, intermediate = proof
+    feed = source_id if weighted is None else weighted.pending_feed_id
+    planned = tuple(call for call in planned_calls if call.result_value_ids == (feed,)
                     and len(call.result_bindings) == 1
-                    and call.result_bindings[0][1] == source_id)
+                    and call.result_bindings[0][1] == feed)
     if len(planned) != 1:
         return None
     planned, = planned
@@ -156,39 +250,34 @@ def pending_source_scan_geometry(
     if (not isinstance(binding_fact, CallBinding)
             or binding_fact.resolution is not CallResolution.CALLSITE_SHELL):
         return None
-    calls = tuple(
-        (owner, index, ins)
-        for owner in caller.blocks.values()
-        for index, ins in enumerate(owner.instrs)
-        if ins.op == "Call"
-    )
     live = tuple((owner, index) for owner, index, ins in calls
-                 if ins.res is not None and ins.res.id == source_id
+                 if ins.res is not None and ins.res.id == feed
                  and ins.attributes.get("plan_callsite_id") == callsite
                  and ins.attributes.get("callee") == f"__plan_callsite_{callsite}__"
-                 and ins.attributes.get("output_ids") == (source_id,))
+                 and ins.attributes.get("output_ids") == (feed,))
     uses = tuple((owner, index) for owner, index, ins in calls
                  if ins.attributes.get("callee") == consumer_name
                  and tuple(arg.id for arg in ins.args).count(source_id) == 1)
     if len(live) != 1 or len(uses) != 1:
         return None
-    (source_block, source_index), = live
-    (use_block, use_index), = uses
-    if source_block is use_block:
-        if source_index >= use_index:
+    route = (*live, *(() if intermediate is None else (intermediate,)), *uses)
+    for (source_block, source_index), (use_block, use_index) in zip(route, route[1:]):
+        if source_block is use_block:
+            if source_index >= use_index:
+                return None
+        elif source_block.name not in CorrelationTable._dominators(caller).get(use_block.name, ()):
             return None
-    elif source_block.name not in CorrelationTable._dominators(caller).get(use_block.name, ()):
-        return None
     return PendingSourceScanGeometry(
         caller_name, consumer_name, scope, result_id, source_id,
-        planned.result_bindings[0][0], binding,
+        planned.result_bindings[0][0], binding, weighted,
     )
 
 
 def linked_source_scan_geometry_fulfilled(module, pending, *, book):
     """Require this exact source link and the existing audited native scan receipt."""
     from .concordance_declarations import (
-        CALL_BINDING, CALL_RECORD, TENSOR_METADATA_RESULT_BINDING,
+        CALL_BINDING, CALL_RECORD, REGION_SIGNATURE, TENSOR_ELEMENTWISE_EXTENT_BINDING,
+        TENSOR_METADATA_RESULT_BINDING, TENSOR_RUNTIME_BROADCAST_VALIDITY,
         TENSOR_RUNTIME_SCAN_GEOMETRY,
     )
     from .ssa_record_return_state import metadata_result_caller_value
@@ -198,6 +287,8 @@ def linked_source_scan_geometry_fulfilled(module, pending, *, book):
         return False
     caller = module.functions[pending.caller]
     callsite = pending.call_binding.row[1]
+    weighted = pending.weighted
+    feed = pending.source_id if weighted is None else weighted.pending_feed_id
     if book.latest_ref(CALL_BINDING, pending.call_binding.row) != pending.call_binding:
         return False
     record_cell = book.latest_ref(CALL_RECORD, (module.call_table.owner, pending.caller))
@@ -206,7 +297,7 @@ def linked_source_scan_geometry_fulfilled(module, pending, *, book):
     records = tuple(record for record in book.page(CALL_RECORD).cell(
         record_cell.row, record_cell.column,
     ) if record.callsite_id == callsite
-        and tuple(record.result_bindings) == ((pending.callee_result_id, pending.source_id),))
+        and tuple(record.result_bindings) == ((pending.callee_result_id, feed),))
     if len(records) != 1:
         return False
     record, = records
@@ -232,8 +323,51 @@ def linked_source_scan_geometry_fulfilled(module, pending, *, book):
         pending.scope, call.res.id, record.callee_symbol, pending.callee_result_id,
     ))
     projected = metadata_result_caller_value(module, caller, call, geometry, book=book)
-    if projected is None or projected[0] != pending.source_id:
+    if projected is None or projected[0] != feed:
         return False
+    if weighted is not None:
+        if book.latest_ref(REGION_SIGNATURE, weighted.signature.row) != weighted.signature:
+            return False
+        region = module.functions.get(weighted.function)
+        if region is None:
+            return False
+        regional_calls = tuple(
+            ins for block in caller.blocks.values() for ins in block.instrs
+            if ins.op == "Call" and ins.res is not None
+            and ins.attributes.get("callee") == weighted.function
+            and ins.attributes.get("region_index") == weighted.signature.row[1]
+        )
+        if len(regional_calls) != 1:
+            return False
+        regional, = regional_calls
+        regional_geometry = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, (
+            pending.scope, regional.res.id, weighted.function, pending.source_id,
+        ))
+        regional_projection = metadata_result_caller_value(
+            module, caller, regional, regional_geometry, book=book,
+        )
+        if regional_projection is None or regional_projection[0] != pending.source_id:
+            return False
+        inherited = book.latest_ref(TENSOR_ELEMENTWISE_EXTENT_BINDING, (
+            pending.scope, weighted.function, pending.source_id,
+        ))
+        broadcast = book.latest_ref(TENSOR_RUNTIME_BROADCAST_VALIDITY, (
+            pending.scope, weighted.function, weighted.multiply_result_id,
+        ))
+        if inherited is None or broadcast is None:
+            return False
+        inherited_fact = book.page(inherited.page).cell(inherited.row, inherited.column)
+        broadcast_fact = book.page(broadcast.page).cell(broadcast.row, broadcast.column)
+        signature = book.page(REGION_SIGNATURE).cell(weighted.signature.row, weighted.signature.column)
+        if (tuple(inherited_fact[:2]) != ("mod", weighted.multiply_result_id)
+                or tuple(broadcast_fact[:3]) != ("mul", *signature.feeds)):
+            return False
+        evidence = _dynamic_tensor_geometry_evidence(module, region, pending.source_id)
+        regional_fact = book.page(regional_geometry.page).cell(regional_geometry.row, regional_geometry.column)
+        if (evidence is None or not {inherited, broadcast} <= set(evidence[1])
+                or tuple(value.id for value in evidence[0]) != tuple(regional_fact[1])):
+            return False
+        geometry = regional_geometry
     scan = book.page(TENSOR_RUNTIME_SCAN_GEOMETRY).latest((
         pending.scope, pending.consumer, pending.result_id,
     ))
