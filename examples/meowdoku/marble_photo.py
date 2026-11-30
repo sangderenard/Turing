@@ -36,10 +36,10 @@ from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN
 
 from .marble_camera_back import apply_camera_back
 
-MAX_UPLOAD_BYTES = 48 * 1024 * 1024
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_WITH_FIXTURES = 8 * 1024 * 1024
-MAX_TRIANGLES = 500_000
+MAX_TRIANGLES = 1_000_000
+MAX_UPLOAD_BYTES = 16 + MAX_CONFIG_WITH_FIXTURES + 76 * MAX_TRIANGLES
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _IMAGE = re.compile(r"^preview-[0-9]{6}\.png$")
 _MARKER = re.compile(r"^marker-[0-9]{6}\.png$")
@@ -1029,7 +1029,7 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
     # Fixture triangles follow the explicit scene budget rather than a hidden
     # 5000-triangle cap. Keep the independent 2 MiB serialized-config bound:
     # this bounds JSON parsing/allocation before the geometry policy is read.
-    # Whole upload stays within 48 MiB, including saved geometry; the final
+    # Whole upload covers the UI's million-triangle budget; the final
     # combined marble + fixture count is checked by preflight_triangle_budget.
     if reserved or not 2 <= config_size <= MAX_CONFIG_WITH_FIXTURES or not 1 <= count <= MAX_TRIANGLES:
         raise PhotoError("invalid MRP1 header")

@@ -356,7 +356,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
   </div></section>
   <h2>Thin-lens photograph</h2><div class="grid" id="photo-controls">
     <strong class="wide">Exposure geometry · photos and live rays</strong>
-    <label>Triangle budget<input id="photo-triangle-budget" type="number" min="1000" max="1000000" step="1" value="250000" required aria-describedby="photo-geometry-help"></label>
+    <label>Triangle budget<input id="photo-triangle-budget" type="number" min="1000" max="1000000" step="1" value="1000000" required aria-describedby="photo-geometry-help"></label>
     <label>Sphere coverage<select id="photo-sphere-coverage" aria-describedby="photo-geometry-help"><option value="mesh">Saved triangle mesh</option><option id="photo-sphere-exact" value="exact" selected>Exact analytic spheres</option></select></label>
     <p class="wide" id="photo-geometry-help">The budget is a hard limit on actual scene triangles, including interiors and fixtures. An over-budget scene is rejected, never silently simplified. Exact analytic spheres uses continuous boundaries for saved, uniform, nonemissive spherical marbles and their declared bubbles. Save older designs again to record exact sphere metadata. Coatings, painted bands and non-spherical shapes are unsupported: choose Saved triangle mesh explicitly for these designs. There is no automatic fallback. Changes apply to the next photo or restart live rays; an active photograph is unchanged.</p>
     <p class="wide" id="photo-geometry-diagnostic" role="status" aria-live="polite">Geometry counts will be reported by the next photo or live scene.</p>
