@@ -24001,18 +24001,48 @@ def _owned_concat_return_proof(graph_obj, value_id, is_concat, book):
 
 
 def _immutable_bytes_result_source(graph_obj, node_id):
-    """Return the sole resident operand of an authored bytes materialization."""
+    """Use a resident arena only when the return itself evaluates bytes()."""
+    from .concordance_declarations import CANONICAL_VALUE, RETURN_SITE_SLOT
+    from .concorded_literals import origin_cell
+    from .identity_concordance import ConcordanceRefusal, current_identity_book
+    from .ssa_record_return_state import return_site_cells
+
     node = graph_obj.nodes[int(node_id)]
     attrs = node.get("attributes") or {}
     if (attrs.get("producer_kind") != "aggregate_materialization"
-            or attrs.get("aggregate_kind") != "bytes"):
+            or attrs.get("aggregate_kind") != "bytes"
+            or attrs.get("extraction_identity") != "builtins.bytes"):
         return None
     sources = [
-        int(graph_obj.nodes[parent].get("value_id", parent))
+        int(graph_obj.nodes[int(parent)].get("value_id", parent))
         for parent, role in node.get("parents") or ()
-        if str(role).startswith("arg:") and parent in graph_obj
+        if str(role).startswith("arg:") and int(parent) in graph_obj
     ]
-    return sources[0] if len(sources) == 1 else None
+    if len(sources) != 1:
+        return None
+    value_id = int(node.get("value_id", node_id))
+    scope = graph_obj.graph.get("lexical_read_scope")
+    book = current_identity_book()
+    value = book.latest_ref(CANONICAL_VALUE, (scope, value_id))
+    sites = return_site_cells(graph_obj.graph)
+    slots = [
+        (sites.get(span), index)
+        for span, values in (graph_obj.graph.get("return_slot_values") or {}).items()
+        for index, returned in enumerate(values)
+        if returned is not None and int(graph_obj.nodes.get(returned, {}).get("value_id", returned)) == value_id
+    ]
+    if not slots:
+        return None
+    source = None if value is None else origin_cell(book, value)
+    page = book.page(RETURN_SITE_SLOT)
+    for site, index in slots:
+        operand = page.latest((scope, site, index)) if site is not None else None
+        if (site is None or site != source or getattr(operand, "page", None) != CANONICAL_VALUE
+                or origin_cell(book, operand) != source):
+            raise ConcordanceRefusal(
+                "bytes snapshot before its authored return requires independent storage"
+            )
+    return sources[0]
 
 
 def _settle_linked_dynamic_sequences(
@@ -24161,7 +24191,7 @@ def _settle_linked_dynamic_sequences(
                 if attrs.get("extraction_identity") == "builtins.bytes":
                     resident = _immutable_bytes_result_source(graph_obj, result_id)
                     if resident is not None:
-                        merged[int(result_id)] = resident
+                        merged[int(graph_obj.nodes[result_id].get("value_id", result_id))] = resident
         for node_id, data in graph_obj.nodes(data=True):
             kind = str(data.get("op") or data.get("type") or "").casefold()
             if kind != "phi":
@@ -53120,7 +53150,21 @@ def _class_surface_ssa_program(
                         # too; deferring those to the post-hoc loop anchor
                         # placed calls after the body's terminal edge.
                         block.instrs[index:index + 1] = sequence
+                        callee_sequences = all_sequence_tables.get(record.callee_symbol)
+                        # The marker has the semantic result ID, but an owned
+                        # sequence physically returns this occurrence's frame
+                        # column. Its provisional marker owner can be retired.
+                        owns_frame_result = any(
+                            spliced.attributes.get("result_aliases_frame")
+                            and callee_sequences is not None
+                            and (descriptor := callee_sequences.by_id(
+                                spliced.attributes["ssa_output_formal_id"]
+                            )) is not None
+                            and descriptor.heap_owner_value_id is not None
+                            for spliced in sequence
+                        )
                         if (marker_result is not None and not aggregate_sequence
+                            and not owns_frame_result
                             and not any(spliced.attributes.get("forwarded_output_bindings")
                                         for spliced in sequence)):
                             rebound = False
