@@ -11194,12 +11194,19 @@ def _normalize_lexical_values(
         )
         if signature is not None and signature.row[0] != definition:
             signature = None
+        factory_sources = ()
+        if path == "_tensor":
+            from ...compiler.native_tensor_family import numpy_factory_definition_sources
+            factory_sources = numpy_factory_definition_sources(
+                target, book=current_identity_book(),
+            )
         cells = tuple(dict.fromkeys(
             cell for cell in (
                 use_cell,
                 definition,
                 _posted_node_identity_cell(graph, int(node_id)),
                 signature,
+                *factory_sources,
             )
             if cell is not None
         ))
@@ -11402,7 +11409,7 @@ def _normalize_lexical_values(
             defaults[str(name)] = receipt
 
     def first_class_function_node(
-        name: str, reference: Any, *, occurrence: Any = None,
+        name: str, reference: Any, *, occurrence: Any = None, target: Any = None,
     ) -> int:
         """Represent a source function used as data by its table address.
 
@@ -11414,7 +11421,7 @@ def _normalize_lexical_values(
         address = int(reference.address)
         existing = first_class_function_nodes.get(address)
         if existing is not None:
-            return post_static_reference_use(occurrence, existing, name)
+            return post_static_reference_use(occurrence, existing, name, target)
         definition_cell = function_address_cell(address)
         node_id = new_node(
             "StaticReference",
@@ -11432,7 +11439,7 @@ def _normalize_lexical_values(
         # ``function_address`` row and the node's own cell (plan 60, 3.8).
         post_callable_identity(int(node_id), address)
         first_class_function_nodes[address] = node_id
-        return post_static_reference_use(occurrence, node_id, name)
+        return post_static_reference_use(occurrence, node_id, name, target)
 
     def post_callable_identity(
         node_id: int,
@@ -12907,10 +12914,15 @@ def _normalize_lexical_values(
                     and function_reference is not None
                 ):
                     _remove_node(graph, node_id)
+                    static_target = None
+                    if expression.id == "_tensor" and inspect.isfunction(static_value):
+                        source_identity = static_value.__module__, static_value.__qualname__
+                        lexical_target = function_table.reference_by_source_identity(source_identity)
+                        if lexical_target == function_reference:
+                            static_target = static_value
                     return first_class_function_node(
-                        expression.id,
-                        function_reference,
-                        occurrence=expression,
+                        expression.id, function_reference,
+                        occurrence=expression, target=static_target,
                     )
                 if (
                     producer_id is None

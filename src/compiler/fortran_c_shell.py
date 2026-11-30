@@ -33175,6 +33175,12 @@ def _class_surface_ssa_program(
             )
             from ..common.tensors.topological_reducer import _concord_source_value_class
 
+            from .native_tensor_family import require_numpy_factory_calls
+            require_numpy_factory_calls(
+                late_book, graph, local_plan_calls, callsite_callee_graphs,
+                programme_dispatch=program_abi.get("tensor_index_dispatch") or (),
+            )
+
             projected_bindings = tuple(
                 (int(source), int(target), int(ordinal))
                 for source, target, _, ordinal in control.projected_iterable_bindings
@@ -68472,6 +68478,7 @@ def _lower_ast_source_to_ssa_impl(
         or inferred_record_schemas
         or inferred_sequence_record_views
         or has_authored_tensor_parameters
+        or index_dispatch
     ):
         # Type the physical Python/native boundary before topology reduction.
         # This is declarative ABI information only: it does not instantiate a
