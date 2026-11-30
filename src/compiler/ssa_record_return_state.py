@@ -30,6 +30,69 @@ def function_scope_of(function):
     return str(metadata.get("tensor_shape_concordance_scope") or function.name)
 
 
+
+def exact_source_owned_result_members(book, record_ref, call, record):
+    """Ordered logical pairs and source cells for one eligible owned-return call."""
+    from .concordance_declarations import (
+        CALL_BINDING, CALL_RECORD, CALL_RESULT_PROJECTION, CALLSITE_RETURN_MEMBER,
+    )
+
+    pairs = tuple((int(source), int(caller)) for source, caller in record.result_bindings)
+    if len(pairs) == 1:
+        return ((*pairs[0], ()),)
+    if len(pairs) != 2 or any(len(set(values)) != 2 for values in zip(*pairs)):
+        return ()
+    if (book.latest_ref(CALL_RECORD, record_ref.row) != record_ref
+            or record not in book.page(CALL_RECORD).cell(record_ref.row, record_ref.column)
+            or call.attributes.get("plan_callsite_id") != record.callsite_id):
+        return ()
+    pending, seen, owners = [record_ref], set(), set()
+    while pending:
+        cell = pending.pop()
+        if cell in seen:
+            continue
+        seen.add(cell)
+        for parent, _stage in book.edges_into(cell):
+            if parent.page == CALL_RECORD:
+                pending.append(parent)
+            elif parent.page == CALL_BINDING and parent.row[1] == record.callsite_id:
+                owners.add(parent)
+    if len(owners) != 1:
+        return ()
+    owner, = owners
+    if book.latest_ref(CALL_BINDING, owner.row) != owner:
+        return ()
+    scope, callsite = owner.row
+    result = []
+    for ordinal, (source, caller) in enumerate(pairs):
+        member = book.latest_ref(CALLSITE_RETURN_MEMBER, (scope, callsite, ordinal, caller))
+        projection = book.latest_ref(CALL_RESULT_PROJECTION, (scope, callsite, caller))
+        if (member is None or projection is None
+                or book.page(CALL_RESULT_PROJECTION).cell(
+                    projection.row, projection.column,
+                ) != (ordinal,)):
+            return ()
+        layout = book.page(CALLSITE_RETURN_MEMBER).cell(member.row, member.column)
+        if not isinstance(layout, tuple) or layout[2:4] != (1, "dynamic") or not layout[1]:
+            return ()
+        result.append((source, caller, (owner, member, projection)))
+    return tuple(result)
+
+
+def source_owned_result_position(call, source_id, caller_id):
+    """Read one physical aggregate position from exact live Call ports."""
+    source_outputs = tuple(call.attributes.get("callee_output_ids", ()))
+    caller_outputs = tuple(call.attributes.get("output_ids", ()))
+    positions = tuple(call.attributes.get("output_positions", ()))
+    if len(source_outputs) != len(caller_outputs) or len(positions) != len(caller_outputs):
+        return None
+    found = tuple(
+        position for callee, caller, position in zip(source_outputs, caller_outputs, positions)
+        if (callee, caller) == (source_id, caller_id)
+    )
+    return found[0] if len(found) == 1 and type(found[0]) is int and found[0] >= 0 else None
+
+
 def metadata_result_caller_value(module, caller, call, result_ref, *, book=None):
     """Project one booked result's callee data identity to this Call's caller.
 

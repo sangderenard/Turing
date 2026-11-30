@@ -3846,10 +3846,13 @@ def emit_ssa_module_to_c(
                             from .concordance_declarations import (
                                 TENSOR_SOURCE_OWNED_RETURN,
                             )
-                            from .ssa_record_return_state import function_scope_of
+                            from .ssa_record_return_state import function_scope_of, source_owned_result_position
 
                             source_owned = owned_carrier
                             caller_owned = inherited_callers[0]
+                            authored_position = source_owned_result_position(
+                                record.call, source_owned.tensor_id, caller_owned.tensor_id,
+                            )
                             semantic_projections = tuple(
                                 projection for projection in projections
                                 if int(projection.value.id) == caller_owned.tensor_id
@@ -3885,7 +3888,7 @@ def emit_ssa_module_to_c(
                                     and len(semantic_projections)
                                         == len(carrier_projections) == 1
                                     and semantic_projections[0].position
-                                        == carrier_projections[0].position == 0
+                                        == carrier_projections[0].position == authored_position
                                     and semantic_projections[0].address
                                         is carrier_projections[0].address
                                 ):
