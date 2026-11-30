@@ -162,12 +162,12 @@ def compile_site_graph():
                                          list(shapes), out) for fn, shapes, out in programs}
 
 
-def compile_site_heads(groups, slots):
+def compile_site_heads(groups, slots, pixels=40, fast_features=2):
     heads = {}
-    for tier, width, count in (("fast", 2, groups), ("refined", 4, slots)):
-        shapes = [(64, 40), (64, 8), (8, width), (40, width), (width, count), (64, count)]
+    for tier, width, count in (("fast", fast_features, groups), ("refined", 4, slots)):
+        shapes = [(64, pixels), (64, 8), (8, width), (pixels, width), (width, count), (64, count)]
         heads[tier+"_encoder"] = _compile_shaped(site_encoder, ("synthesis", "encoder"),
-                                                 [(8, 40), (40, width)], (8, width))
+                                                 [(8, pixels), (pixels, width)], (8, width))
         heads[tier] = _compile_shaped(site_classifier, tuple(inspect.signature(site_classifier).parameters),
                                       shapes, (64,))
     heads["plastic"] = _compile_shaped(plastic_classifier, tuple(inspect.signature(plastic_classifier).parameters),

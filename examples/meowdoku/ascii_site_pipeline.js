@@ -13,14 +13,14 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
   let ready=false,busy=false,latest=null,sent=-1,pending=null,advanced=null;
   const fast={head:fastKernels.head,weights:null,centers:null,project:fastKernels.project,accept:fastKernels.accept};
   let paintCost=2,stage='Fast',trained=0,lastShown=0,grantPending=false;
-  let delay=0,shownAt=0,step=0;
+  let delay=0,shownAt=0,step=0,budgetMs=4;
   const sequence=[];
   const stats={frames:0,fastOnly:0,refined:0,plastic:0,stale:0,settled:0,submitted:0,visits:[0,0,0]};
   function dispatch(){
     if(!worker||!ready||busy||!latest||sent===latest.revision)return;
     const {revision,width,height,ids}=latest;
     // The fast pass reuses its buffers. Transfer only the newest requested snapshot.
-    const packed=latest.packed.slice(0,ids.length*40),groups=ids.slice();
+    const packed=latest.packed.slice(0,ids.length*profile.refiner.pixels),groups=ids.slice();
     sent=revision;busy=true;stats.submitted++;
     worker.postMessage({type:'frame',id:revision,width,height,packed,groups,paced:delay>0},[packed.buffer,groups.buffer]);
   }
@@ -52,12 +52,11 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     if(delay)sequence.push(data);else pending=data;
     onAvailable();
   };
-  const {encoder,decoder,bias}=profile;
-  worker.postMessage({type:'init',groups:profile.ramp.length,spec:profile.refiner,normalized:profile.normalizedBytes,
-    fast:{encoder,decoder,bias}});
+  worker.postMessage({type:'init',groups:profile.ramp.length,spec:profile.refiner,normalized:profile.normalizedBytes});
   return {
     stats,close,fast,
     setDecay(percent){worker?.postMessage({type:'decayRate',percent});},
+    setBudget(ms){budgetMs=Math.max(1,Math.min(4,ms));},
     setDelay(ms){
       delay=ms;
       if(!ms&&sequence.length){pending=sequence.at(-1);sequence.length=0;}
@@ -65,7 +64,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable){
     },
     grant(nextFrame){
       if(!worker||!ready||grantPending||!latest||stats.settled===latest.revision)return;
-      const now=performance.now(),deadline=Math.min(now+16,nextFrame-paintCost-1);
+      const now=performance.now(),deadline=Math.min(now+budgetMs,nextFrame-paintCost-1);
       if(delay&&(busy||sequence.length||now-shownAt<delay))return;
       if(deadline<=now)return;
       grantPending=true;worker.postMessage({type:'budget',id:latest.revision,deadline:performance.timeOrigin+deadline,paced:delay>0});

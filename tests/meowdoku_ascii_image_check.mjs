@@ -14,17 +14,19 @@ const wait=async expression=>{
 try{
   await b.goto(page);
   await wait("document.querySelector('#toggle')?.disabled===false");
+  await b.eval("el('train').checked=true;el('train').dispatchEvent(new Event('change'))");
+  await wait('pipeline!==null');
   await b.eval(`window.openFixture=(blob,name)=>{const dt=new DataTransfer();dt.items.add(new File([blob],name,{type:blob.type}));file.files=dt.files;file.dispatchEvent(new Event('change'));};
     detail.value='24';resize();
     window.seen=[];const originalDisplay=displayRaster;
-    displayRaster=img=>{originalDisplay(img);if(still())seen.push([pipeline.step,performance.now()]);};
+    displayRaster=img=>{originalDisplay(img);if(still())seen.push([pipeline?.step??0,performance.now()]);};
     (async()=>{const c=document.createElement('canvas');c.width=71;c.height=53;const v=c.getContext('2d');
       for(let i=0;i<71;i++){v.fillStyle='rgb('+i*3+',100,'+(255-i*2)+')';v.fillRect(i,0,1,53);}
       openFixture(await new Promise(ok=>c.toBlob(ok)),'gradient.png');})()`);
   await wait("still()&&pipeline?.step>=4");
   assert.equal(await b.eval("el('pace').value"),'250');
-  const events=await b.eval('seen.slice(0,6)');
-  assert.deepEqual(events.map(e=>e[0]),[0,0,1,2,3,4]);
+  const events=await b.eval('seen.filter(e=>e[0]>0).slice(0,4)');
+  assert.deepEqual(events.map(e=>e[0]),[1,2,3,4]);
   assert(events.slice(1).every((e,i)=>e[1]-events[i][1]>=245));
   await b.eval('pause.click()');
   const held=await b.eval('pipeline.step');
@@ -36,12 +38,12 @@ try{
   const cleared=await b.eval(`(()=>{
     pause.click();
     el('decay').value='7.5';el('decay').dispatchEvent(new Event('input'));
-    const source=imageFrame,old=pipeline;
+    const source=imageFrame;window.previousPipeline=pipeline;
     el('clear-weights').click();
-    return [pipeline!==old,source===imageFrame,pipeline.fast.weights,pipeline.stats.visits,
-      pipeline.step,playing,el('decay-value').textContent,statusLine.textContent];
+    return [pipeline===null,source===imageFrame,playing,el('decay-value').textContent,statusLine.textContent];
   })()`);
-  assert.deepEqual(cleared,[true,true,null,[0,0,0],0,false,'7.5%','gradient.png']);
+  assert.deepEqual(cleared,[true,true,false,'7.5%','gradient.png']);
+  await wait('pipeline!==null&&pipeline!==previousPipeline');
   await new Promise(ok=>setTimeout(ok,350));
   assert(await b.eval('pipeline.fast.weights===null&&pipeline.step===0'));
   await b.eval('pause.click()');

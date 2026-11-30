@@ -31,26 +31,27 @@ def extended_atlas():
     return np.stack(unique), labels, by_bytes, len(characters)
 
 
-def area_encoder():
+def area_encoder(width=WIDTH, height=HEIGHT):
     """Two equal-width columns and four equal-height bands in the real glyph cell."""
-    half = np.clip(WIDTH / 2 - np.arange(WIDTH), 0, 1)
-    horizontal = np.stack((half, 1 - half)) / (WIDTH / 2)
-    vertical = np.repeat(np.eye(4), 2, axis=1) / 2
-    return np.einsum("ih,jw->hwij", vertical, horizontal).reshape(WIDTH * HEIGHT, 8)
+    half = np.clip(width / 2 - np.arange(width), 0, 1)
+    horizontal = np.stack((half, 1 - half)) / (width / 2)
+    edges = np.arange(5) * height / 4
+    vertical = np.stack([np.clip(np.minimum(np.arange(height)+1,edges[i+1])-np.maximum(np.arange(height),edges[i]),0,1)/(height/4) for i in range(4)])
+    return np.einsum("ih,jw->hwij", vertical, horizontal).reshape(width * height, 8)
 
 
 def nearest(values, centers):
     return (2 * values @ centers.T - (centers**2).sum(1)).argmax(1)
 
 
-def calibration(rng, atlas):
+def calibration(rng, atlas, width=WIDTH, height=HEIGHT):
     """Isolated glyphs, mixtures, and randomly oriented intensity edges."""
     n = 2048
     glyph = atlas[rng.integers(len(atlas), size=n)] / 255
     mix = rng.random((n, 1))
     pair = atlas[rng.integers(len(atlas), size=n)] / 255
     blended = mix * glyph + (1 - mix) * pair
-    y, x = np.mgrid[-1:1:8j, -1:1:5j]
+    y, x = np.mgrid[-1:1:complex(height), -1:1:complex(width)]
     angle = rng.uniform(0, 2 * np.pi, (n, 1))
     ramp = x.ravel() * np.cos(angle) + y.ravel() * np.sin(angle)
     offset = rng.uniform(-1.5, 1.5, (n, 1))
@@ -73,19 +74,20 @@ def local_weights(areas, centers, projection):
     return areas @ projection, 2 * coords.T, -(coords**2).sum(1)
 
 
-def train_shortlists(atlas, areas, fast, coarse_ids):
+def train_shortlists(atlas, areas, fast, coarse_ids, width=WIDTH, height=HEIGHT):
     """Count full-atlas winners by coarse decision on a fixed calibration distribution."""
     centers = atlas / 255 @ areas
     counts = np.zeros((len(coarse_ids), len(atlas)), dtype=np.int64)
     rng = np.random.default_rng(431)
     encoder, decoder, bias = fast
     for _ in range(12):
-        patches = calibration(rng, atlas)
+        patches = calibration(rng, atlas, width, height)
         gate = ((patches @ encoder) @ decoder + bias).argmax(1)
         np.add.at(counts, (gate, nearest(patches @ areas, centers)), 1)
     bins = []
     for coarse, row in zip(coarse_ids, counts):
         # Keep the incumbent as one candidate even for a rarely sampled route.
         ranked = np.argsort(-row, kind="stable")
-        bins.append(np.r_[coarse, ranked[ranked != coarse][:FANOUT - 1]])
+        chosen=np.r_[coarse, ranked[ranked != coarse][:FANOUT - 1]]
+        bins.append(np.pad(chosen,(0,FANOUT-len(chosen)),constant_values=coarse))
     return counts, np.array(bins)

@@ -12,8 +12,9 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 .readout [hidden]{display:none}</style></head><body><main><header><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><h1>ASCII motion monitor</h1><span class="brand">Turing</span></header>
 <section aria-label="Animation monitor"><div class="stage"><canvas id="output" aria-label="Live ASCII animation"></canvas></div>
 <aside><div><label for="source">Source</label><select id="source"><option value="clock">Analog clock</option><option value="roll">Teal robot roll</option><option value="still-robot">Teal robot still</option><option value="film">Tensor field recording</option><option value="camera">Live webcam</option></select></div>
-<div><label for="color-mode">Color</label><select id="color-mode"><option value="rgb">RGB channels</option><option value="mono">Monochrome text</option></select></div>
-<div><label for="profile">Render mode</label><select id="profile"></select></div>
+<div><label for="color-mode">Color</label><select id="color-mode"><option value="rgb">RGB channels</option><option value="mono">Monochrome</option></select></div>
+<div><label for="profile">Glyph set</label><select id="profile"></select></div>
+<div><label><input id="train" type="checkbox"> Train this glyph set on this device</label></div>
 <div><label for="detail">Grid width</label><select id="detail"><option>24</option><option>32</option><option>48</option><option>64</option><option selected>96</option><option>128</option><option>160</option><option>192</option><option>256</option></select></div>
 <figure><figcaption>Source frame</figcaption><canvas id="input" aria-label="Source before glyph classification"></canvas></figure>
 <label class="file">Open image or video<input id="file" type="file" accept="image/*,video/*,.apng,.gif" aria-label="Open local image or video"></label>
@@ -21,8 +22,8 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 <div><label for="ghost">Frame ghosting</label><select id="ghost"><option value="off">Off</option><option value="blend">Blend frames</option><option value="lighten">Lighten trails</option></select></div>
 <div id="persistence-row" hidden><label for="persistence">Ghost persistence · <output id="persistence-value">55%</output></label><input id="persistence" type="range" min="0" max="95" value="55"></div>
 <div id="decay-row"><label for="decay">Weight decay per update · <output id="decay-value">0.5%</output></label><input id="decay" type="range" min="0" max="100" step="0.1" value="0.5"></div>
-<button type="button" id="clear-weights">Clear weights</button>
-<button type="button" id="copy-text" disabled>Copy text channels</button>
+<div id="budget-row"><label for="train-budget">Learning time per frame · <output id="budget-value">4 ms</output></label><input id="train-budget" type="range" min="1" max="4" step="1" value="4"></div>
+<button type="button" id="clear-weights">Reset learned weights</button>
 <button type="button" id="save-image" disabled>Save image</button>
 <button type="button" id="record-output" disabled>Record animation</button>
 <button type="button" id="share" disabled>Share settings</button>
@@ -46,7 +47,7 @@ const src=el('input'), dst=el('output'), ctx=src.getContext('2d',{willReadFreque
 const picker=el('source'), detail=el('detail'), pause=el('toggle'), file=el('file'), statusLine=el('status');
 const video=document.createElement('video');video.muted=true;video.loop=true;video.playsInline=true;video.preload='auto';
 const profilePicker=el('profile'),stopButton=el('stop-camera');
-let profile,engines,cameraStream;
+let profile,selectedProfile,engines,cameraStream,pipelineToken=0;
 let adaptive=false,pipeline=null,workerError=null;
 let activePass, handVector, rollDisplacement,fastKernels;
 let plate,robot,clip,localUrl,localVideoName,imageFile,imageSource,imageFrame,imageIndex=0;
@@ -55,10 +56,10 @@ let nextImageAt=0,imageLoops=0,imagePending=false,imageEnded=false,deferredFrame
 let fullFrame=true,raster,mode='clock',captureRecorder,shownIds;
 let playing=!matchMedia('(prefers-reduced-motion: reduce)').matches, elapsed=0,lastTick=0,lastFrame=0,frames=0,statsAt=0,lastVideo=-1,generation=0;
 let videoFrame=0,frameCallback;
-const sharedControls=['color-mode','detail','pace','ghost','persistence','decay'];
+const sharedControls=['color-mode','detail','pace','ghost','persistence','decay','train-budget'];
 let waitingForMedia=false;
 function settingsLink(){
-  const params=new URLSearchParams({v:'1',source:picker.value,profile:profilePicker.value==='adaptive'?'adaptive':model.profiles[Number(profilePicker.value)].name,playing:playing?'1':'0'});
+  const params=new URLSearchParams({v:'1',source:picker.value,profile:model.profiles[Number(profilePicker.value)].name,playing:playing?'1':'0',train:el('train').checked?'1':'0'});
   for(const id of sharedControls)params.set(id,el(id).value);
   const url=new URL(location.href);url.search='';url.hash=params.toString();return url.href;
 }
@@ -73,13 +74,16 @@ function restoreSettings(){
     }else if(Number.isFinite(Number(value))&&+value>=+input.min&&+value<=+input.max)input.value=value;
   }
   const name=params.get('profile'),index=model.profiles.findIndex(p=>p.name===name);
-  if(name==='adaptive'||index>=0)profilePicker.value=name==='adaptive'?'adaptive':String(index);
+  if(name==='adaptive'){profilePicker.value=String(model.profiles.findIndex(p=>p.glyphSet==='Reversible ink'&&p.colorMode==='rgb'));el('train').checked=true;}
+  else if(index>=0&&model.profiles[index].colorMode==='rgb')profilePicker.value=String(index);
+  if(['0','1'].includes(params.get('train')))el('train').checked=params.get('train')==='1';
   if(['0','1'].includes(params.get('playing')))playing=params.get('playing')==='1';
   const source=params.get('source');
   if(source==='image'||source==='local')picker.add(new Option(source==='image'?'Local image':'Local video',source));
   if([...picker.options].some(o=>o.value===source))picker.value=source;
   waitingForMedia=['image','local','camera'].includes(picker.value);
   el('decay-value').textContent=el('decay').value+'%';
+  el('budget-value').textContent=el('train-budget').value+' ms';
   el('persistence-value').textContent=el('persistence').value+'%';
   el('persistence-row').hidden=el('ghost').value==='off';
 }
@@ -99,14 +103,6 @@ function pace(){
   el('pace-row').hidden=!(still()&&adaptive);
   pipeline?.setDelay(still()?Number(el('pace').value):0);
 }
-function textChannels(){
-  const state=activePass.snapshot(),columns=state.width/profile.w,rows=state.height/profile.h;
-  const channelSize=columns*rows,ramp=Array.from(profile.ramp);
-  const channels=Array.from({length:3},(_,channel)=>Array.from({length:rows},(_,y)=>
-    Array.from({length:columns},(_,x)=>ramp[(shownIds??state.ids)[channel*channelSize+y*columns+x]]??' ').join('')).join('\n'));
-  return {columns,rows,channels};
-}
-function monochromeText(){return textChannels().channels[0];}
 function downloadBlob(blob,name){
   const url=URL.createObjectURL(blob),link=document.createElement('a');
   link.href=url;link.download=name;link.click();
@@ -129,13 +125,6 @@ function recordOutput(){
     el('record-output').textContent='Record animation';
   };
   recorder.start();el('record-output').textContent='Stop recording';
-}
-async function copyText(){
-  const {channels}=textChannels();
-  const text=el('color-mode').value==='mono'?monochromeText():
-    ['RED','GREEN','BLUE'].map((name,i)=>name+'\n'+channels[i]).join('\n\n');
-  try{await navigator.clipboard.writeText(text);statusLine.textContent='Text copied.';}
-  catch{statusLine.textContent='Clipboard access was declined.';}
 }
 function displayRaster(frame,ids){
   raster=frame;
@@ -168,20 +157,38 @@ function fitDisplay(){
 new ResizeObserver(fitDisplay).observe(dst.parentElement);
 window.addEventListener('resize',fitDisplay);
 
+async function prepareFast(key,spec){
+  if(!fastKernels.has(key))fastKernels.set(key,(async()=>{
+    const graph=spec.plastic;
+    const [kernel,projection,decay,project,accept]=await Promise.all(['fast','fast_encoder','decay_site_weights','project','site_accept'].map(k=>bindSiteKernel(graph.kernels[k])));
+    const head=bindSiteHead(kernel,projection,decodeWeights(graph.synthesis));
+    head.bind([decodeWeights(spec.fast.encoder),decodeWeights(spec.fast.decoder)],decodeWeights(spec.fast.bias));
+    project.v[1].set(decodeWeights(graph.axes));for(let k=0;k<8;k++)accept.v[3][k*2+1]=1;
+    return {head,decay,project,accept};
+  })());
+  return fastKernels.get(key);
+}
 function resetPipeline(){
+  const token=++pipelineToken;
   pipeline?.close();pipeline=null;workerError=null;
   if(adaptive){
-    try{pipeline=createSitePipeline(model.profiles.find(p=>p.refiner),fastKernels,message=>{
-      pipeline=null;workerError=message;el('display-pass').textContent='Fast';
-      statusLine.textContent='Fast pass active · '+message;
-    },presentSitePass);}catch(e){workerError=e.message;statusLine.textContent='Fast pass active · '+e.message;}
+    const key=selectedProfile.colorMode+':'+selectedProfile.glyphSet,spec=model.adaptive[key];
+    const trainingProfile={...selectedProfile,refiner:spec};
+    prepareFast(key,spec).then(kernels=>{
+      if(token!==pipelineToken||!adaptive)return;
+      pipeline=createSitePipeline(trainingProfile,kernels,message=>{
+        pipeline=null;workerError=message;el('display-pass').textContent='Fast';
+        statusLine.textContent='Fast pass active · '+message;
+      },presentSitePass);
+      pipeline.setDecay(Number(el('decay').value));pipeline.setBudget(Number(el('train-budget').value));pace();
+      if(src.width>1&&src.height>1){fullFrame=true;classify();}
+    }).catch(e=>{if(token===pipelineToken){workerError=e.message;statusLine.textContent='Baked pass active · '+e.message;}});
   }
   el('tier-row').hidden=el('learning-row').hidden=el('fallback-row').hidden=!adaptive;
   el('tier-counts').textContent='0 / 0 / 0';
   el('fallback-count').textContent='0';
   el('site-count').textContent='0';
-  el('decay-row').hidden=el('clear-weights').hidden=!adaptive;
-  pipeline?.setDecay(Number(el('decay').value));
+  el('decay-row').hidden=el('budget-row').hidden=el('clear-weights').hidden=!adaptive;
   pace();
 }
 function configure(width,height) {
@@ -216,7 +223,7 @@ function paintRoll(){
 }
 function classify(){
   const w=src.width,h=src.height,rgba=ctx.getImageData(0,0,w,h);
-  if(profile.name==='Monochrome'){
+  if(profile.colorMode==='mono'){
     for(let i=0;i<rgba.data.length;i+=4){
       const gray=Math.round(.2126*rgba.data[i]+.7152*rgba.data[i+1]+.0722*rgba.data[i+2]);
       rgba.data[i]=rgba.data[i+1]=rgba.data[i+2]=gray;
@@ -363,9 +370,12 @@ async function changeSource(keepPlayback=false){
   }
 }
 function activateProfile(){
-  adaptive=profilePicker.value==='adaptive'&&el('color-mode').value==='rgb';
-  const index=el('color-mode').value==='mono'?model.profiles.findIndex(p=>p.name==='Monochrome'):adaptive?model.profiles.findIndex(p=>p.name==='Reversible ink'):Number(profilePicker.value);
-  profile=model.profiles[index];
+  adaptive=el('train').checked;
+  const glyphSet=model.profiles[Number(profilePicker.value)].glyphSet,colorMode=el('color-mode').value;
+  selectedProfile=model.profiles.find(p=>p.glyphSet===glyphSet&&p.colorMode===colorMode);
+  profile=adaptive&&glyphSet==='Extended refiner'
+    ?model.profiles.find(p=>p.glyphSet==='Reversible ink'&&p.colorMode===colorMode):selectedProfile;
+  const index=model.profiles.indexOf(profile);
   activePass=engines[index];
   el('cell').textContent=profile.w+' × '+profile.h+' px';
 }
@@ -384,26 +394,21 @@ async function motionLaw(spec, outputs){
 async function start(){
   [handVector,rollDisplacement]=await Promise.all([motionLaw(model.motion.hand_vector,2),motionLaw(model.motion.roll_displacement,1)]);
   [engines,plate,robot]=await Promise.all([Promise.all(model.profiles.map(instantiateAsciiPass)),image(model.clock),image(model.robot)]);
-  const seed=model.profiles.find(p=>p.refiner),graph=seed.refiner.plastic;
-  const [kernel,projection,decay,project,accept]=await Promise.all(['fast','fast_encoder','decay_site_weights','project','site_accept'].map(k=>bindSiteKernel(graph.kernels[k])));
-  const head=bindSiteHead(kernel,projection,decodeWeights(graph.synthesis));
-  head.bind([decodeWeights(seed.encoder),decodeWeights(seed.decoder)],decodeWeights(seed.bias));
-  project.v[1].set(decodeWeights(graph.axes));for(let k=0;k<8;k++)accept.v[3][k*2+1]=1;
-  fastKernels={head,decay,project,accept};
+  fastKernels=new Map();
   clip=URL.createObjectURL(new Blob([bytes(model.clip)],{type:'video/mp4'}));
   for(const {id,label,mime,data} of model.recordings){
     recordings.set(id,{label,url:URL.createObjectURL(new Blob([bytes(data)],{type:mime}))});
     picker.add(new Option(label,id),picker.querySelector('[value=camera]'));
   }
-  model.profiles.forEach((p,i)=>{if(p.name!=='Monochrome')profilePicker.add(new Option(p.name+' · '+(p.glyphCount??Array.from(p.ramp).length)+' glyphs',String(i)));});
-  profilePicker.add(new Option('Adaptive · fast, refined, plastic','adaptive'));
-  profilePicker.value='adaptive';
+  model.profiles.forEach((p,i)=>{if(p.colorMode==='rgb')profilePicker.add(new Option(p.name+' · '+(p.glyphCount??Array.from(p.ramp).length)+' glyphs',String(i)));});
+  profilePicker.value=String(model.profiles.findIndex(p=>p.glyphSet==='Reversible ink'&&p.colorMode==='rgb'));
   detail.value='64';
   const demo=new URLSearchParams(location.search).get('demo');
   if(demo==='robot'||demo==='robot-refined'||demo==='robot-plastic'){
     picker.value='roll';detail.value='64';playing=false;
     const name=demo==='robot'?'Reversible ink':'Extended refiner';
-    profilePicker.value=demo==='robot-plastic'?'adaptive':String(model.profiles.findIndex(p=>p.name===name));
+    profilePicker.value=String(model.profiles.findIndex(p=>p.name===name));
+    el('train').checked=demo==='robot-plastic';
   }
   if(demo==='still'){picker.value='still-robot';playing=true;}
   if(recordings.has(demo)){picker.value=demo;playing=true;}
@@ -412,10 +417,10 @@ async function start(){
     if(new URLSearchParams(location.hash.slice(1)).get('v')==='1')location.reload();
   });
   activateProfile();profilePicker.onchange=()=>{activateProfile();resize()};
+  el('train').onchange=()=>{activateProfile();resize()};
   picker.onchange=()=>{waitingForMedia=(picker.value==='image'&&!imageFile)||(picker.value==='local'&&!localUrl);changeSource();};
-  for(const id of ['share','copy-text','save-image','record-output'])el(id).disabled=false;
+  for(const id of ['share','save-image','record-output'])el(id).disabled=false;
   el('share').onclick=shareSettings;
-  el('copy-text').onclick=copyText;
   el('save-image').onclick=saveImage;
   el('record-output').onclick=recordOutput;
   el('color-mode').onchange=()=>{
@@ -437,7 +442,7 @@ async function start(){
     if(!picker.querySelector('[value='+key+']'))picker.add(new Option(isImage?'Local image':'Local video',key));
     if(isImage){
       imageFile=item;
-      if(!waitingForMedia){profilePicker.value='adaptive';activateProfile();playing=true;}
+      if(!waitingForMedia)playing=true;
     }else{
       if(localUrl)URL.revokeObjectURL(localUrl);
       localUrl=URL.createObjectURL(item);localVideoName=item.name;
@@ -446,6 +451,7 @@ async function start(){
   };
   el('pace').onchange=pace;
   el('decay').oninput=()=>{el('decay-value').textContent=el('decay').value+'%';pipeline?.setDecay(Number(el('decay').value));};
+  el('train-budget').oninput=()=>{el('budget-value').textContent=el('train-budget').value+' ms';pipeline?.setBudget(Number(el('train-budget').value));};
   el('persistence').oninput=()=>{el('persistence-value').textContent=el('persistence').value+'%';};
   el('clear-weights').onclick=()=>{
     if(!adaptive)return;

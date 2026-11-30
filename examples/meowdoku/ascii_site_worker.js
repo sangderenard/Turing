@@ -10,18 +10,18 @@ async function initialize(message){
   spec=message.spec;normalized=new Float32Array(decodeAscii(message.normalized).buffer);
   models=Object.fromEntries(await Promise.all(Object.entries(spec.plastic.kernels).map(async ([key,k])=>[key,await bindSiteKernel(k)])));
   const synthesis=decodeWeights(spec.plastic.synthesis);
-  refiner=await bindAsciiRefiner(spec,40,message.groups,bindSiteHead(models.refined,models.refined_encoder,synthesis));
+  refiner=await bindAsciiRefiner(spec,spec.pixels,message.groups,bindSiteHead(models.refined,models.refined_encoder,synthesis));
   const {project,mask_bias,site_accept}=models;
   project.v[1].set(decodeWeights(spec.plastic.axes));
   mask_bias.v[1].fill(-.5);
   // A positive current-frame squared-error reduction votes for the challenger.
   for(let k=0;k<8;k++)site_accept.v[3][k*2+1]=1;
   masks=decodeAscii(spec.atlas);
-  const count=masks.length/40, intercept=new Float64Array(count);
+  const count=masks.length/spec.pixels, intercept=new Float64Array(count);
   centers=new Float64Array(count*8);
   for(let start=0;start<count;start+=64){
     const n=Math.min(64,count-start);
-    for(let i=0;i<n*40;i++)project.v[0][i]=normalized[masks[start*40+i]];
+    for(let i=0;i<n*spec.pixels;i++)project.v[0][i]=normalized[masks[start*spec.pixels+i]];
     project.run();mask_bias.v[0].set(project.out);mask_bias.run();
     centers.set(project.out.subarray(0,n*8),start*8);
     intercept.set(mask_bias.out.subarray(0,n),start);
@@ -35,7 +35,7 @@ async function initialize(message){
     }
     return {ids,decoder,bias};
   });
-  const seed=message.fast;
+  const seed=spec.fast;
   const encoder=decodeWeights(seed.encoder),decoder=decodeWeights(seed.decoder);
   fastHead=bindSiteHead(models.fast,models.fast_encoder,synthesis);
   fastHead.bind([encoder,decoder],decodeWeights(seed.bias));
@@ -82,8 +82,8 @@ function glyphBatch(view,rows,id){
 }
 
 function pixels(view,rows){
-  for(let i=0;i<rows.length;i++)for(let j=0;j<40;j++)
-    view[i*40+j]=normalized[current.packed[rows[i]*40+j]];
+  for(let i=0;i<rows.length;i++)for(let j=0;j<spec.pixels;j++)
+    view[i*spec.pixels+j]=normalized[current.packed[rows[i]*spec.pixels+j]];
 }
 
 function decay(){
@@ -149,7 +149,7 @@ function begin(frame){
   for(let row=0;row<frame.groups.length;row++){
     const group=frame.groups[row];all[group].push(row);refiner.queue(group,row);
     let changed=!state.bytes;
-    for(let j=row*40;!changed&&j<(row+1)*40;j++)changed=frame.packed[j]!==state.bytes[j];
+    for(let j=row*spec.pixels;!changed&&j<(row+1)*spec.pixels;j++)changed=frame.packed[j]!==state.bytes[j];
     if(changed){
       state.trained[row]=state.settled[row]=state.targetValid[row]=0;
       state.stalls.fill(0,row*3,row*3+3);
