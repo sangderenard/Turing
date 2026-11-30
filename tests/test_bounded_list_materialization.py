@@ -87,3 +87,55 @@ def test_bounded_list_materialization_requires_every_display_member(monkeypatch)
 
     monkeypatch.setattr(page_type, "cell", corrupt_member)
     assert CorrelationTable._bound_display_row_findings(module)
+
+
+def test_bounded_list_materialization_needs_all_reaching_calls(monkeypatch):
+    import ast
+    import pytest
+
+    source = (
+        "def make(values):\n"
+        "    return AbstractTensor.tensor(list(values)).to_dtype('int64')\n"
+        "def root(data: bytes):\n"
+        "    n = len(data)\n"
+        "    other = [n + 1]\n"
+        "    return make([n]).sum().item() + make(other).sum().item()\n"
+    )
+    original = posts.post_bound_display_rows
+
+    class CheckedBothCalls(Exception):
+        pass
+
+    def exercise(edges, wrappers, book):
+        targets = {}
+        for caller, actual, callee, formal in edges:
+            if callee.graph.get("function_name") == "make":
+                targets.setdefault((id(callee), formal), []).append((caller, actual, callee, formal))
+        for group in targets.values():
+            if len(group) != 2:
+                continue
+            ordered = []
+            for edge in group:
+                caller, actual, callee, formal = edge
+                (call, _role), = caller.nodes[actual]["children"]
+                argument, = caller.nodes[call]["expr_obj"].args
+                ordered.append((isinstance(argument, ast.List), edge))
+            assert {eligible for eligible, _ in ordered} == {False, True}
+            eligible, ineligible = [edge for _, edge in sorted(ordered, key=lambda item: not item[0])]
+            target = (callee.graph["lexical_read_scope"], formal)
+            page = book.page(SEQUENCE_ROW_DTYPE)
+            original([eligible, ineligible], wrappers, book)
+            assert page.latest(target) is None
+            original([eligible], wrappers, book)
+            assert page.latest(target) == (("int64",), "fresh scalar display call arguments")
+            raise CheckedBothCalls
+        original(edges, wrappers, book)
+
+    monkeypatch.setattr(posts, "post_bound_display_rows", exercise)
+    with scoped_work_contract(with_expansion_policy(active_contract(), BOOTSTRAP_EXPANSION_POLICY)):
+        with pytest.raises(CheckedBothCalls):
+            lower_ast_source_to_ssa(
+                source, "root", name="bounded_list_all_callers",
+                python_bindings={"AbstractTensor": AbstractTensor},
+                extraction_contract=DEFAULT_PROJECT_EXTRACTION_CONTRACT,
+            )
