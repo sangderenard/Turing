@@ -212,6 +212,24 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
     return tuple(dict.fromkeys(proof))
 
 
+def _sequence_mutation_span_source(book, value, block):
+    """Read a generated helper's exact control and physical registration."""
+    from .concordance_declarations import (
+        CONTROL_BLOCK, CONTROL_SSA_CONDITIONAL, ControlBlockKind, SSABlockKind,
+    )
+
+    if block is None or book.page(block.page).cell(block.row, block.column) != SSABlockKind.SEQUENCE_HELPER:
+        return None
+    edges = book.edges_into(value)
+    if len(edges) != 2 or any(stage != CONTROL_SSA_CONDITIONAL for _, stage in edges):
+        return None
+    parents = {ref.page: ref for ref, _ in edges}
+    control, source = parents.get(CONTROL_BLOCK), parents.get(SSA_VALUE)
+    if control is None or control.row[1] != ControlBlockKind.SEQUENCE_MUTATION or source is None:
+        return None
+    return control, source
+
+
 def _bound_formal_span_layout(book, subject, fact, seen, function_block):
     """Follow exact call occurrences for a registered borrowed helper formal."""
     from .concordance_declarations import FORMAL_ACTUAL_OCCURRENCE, SSA_BLOCK, SSABlockKind
@@ -258,10 +276,16 @@ def _bound_formal_span_layout(book, subject, fact, seen, function_block):
         occurrence = book.latest_ref(FORMAL_ACTUAL_OCCURRENCE, row)
         actual_id = page.latest(row)
         actual = book.latest_ref(SSA_VALUE, (row[6], actual_id))
-        if (actual is None or actual not in copied
-                or actual not in _source_cells(book, occurrence)):
+        if actual is None or actual not in _source_cells(book, occurrence):
             return None
         caller_block = book.latest_ref(SSA_BLOCK, (row[6], row[2], row[3]))
+        registration = None
+        if actual not in copied:
+            # Reserve and append can both register the original descriptor
+            # directly, while the live call still passes append's own formal.
+            registration = _sequence_mutation_span_source(book, subject, function_block)
+            if registration is None or registration != _sequence_mutation_span_source(book, actual, caller_block):
+                return None
         layout = require_physical_layout(row[6], actual_id, book=book, function_block=caller_block, _seen=seen)
         if not isinstance(layout, PhysicalLayoutEvidence):
             return None
@@ -270,6 +294,11 @@ def _bound_formal_span_layout(book, subject, fact, seen, function_block):
                 fact.physical_dtype, fact.storage, fact.rank, tuple(fact.shape),
                 fact.arena, fact.device):
             return None
+        if registration is not None:
+            control, source = registration
+            if source not in layout.proof_cells:
+                return None
+            proof.extend((caller_block, control, source))
         proof.extend((occurrence, actual, *layout.proof_cells))
     return PhysicalLayoutEvidence(
         subject.row[0], int(subject.row[1]), fact.physical_dtype, fact.storage,
