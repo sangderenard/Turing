@@ -67,6 +67,7 @@ function rasterDevice() {
     return p;
   }
   const pack=program(asciiShaders.pack), paint=program(asciiShaders.atlas);
+  const ghost=program(asciiShaders.ghost);
   const resize=gl.getExtension('EXT_color_buffer_float')?program(asciiShaders.resize):null;
   gl.deleteShader(vertex);
   gl.disable(gl.DITHER);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
@@ -80,6 +81,7 @@ function rasterDevice() {
   }
   const input=texture(), target=texture(), glyphs=texture(), atlas=texture();
   const intermediate=texture(),axisPlans=[texture(),texture()];
+  const trails=[texture(),texture()];
   function upload(tex,unit,w,h,internal,format,data) {
     gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,tex.id);
     if(tex.width!==w || tex.height!==h) {
@@ -100,6 +102,9 @@ function rasterDevice() {
   gl.useProgram(pack);gl.uniform1i(uniform(pack,'sourceImage'),0);
   gl.useProgram(paint);gl.uniform1i(uniform(paint,'glyphIndices'),1);gl.uniform1i(uniform(paint,'atlas'),2);
   const limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  gl.useProgram(ghost);gl.uniform1i(uniform(ghost,'currentFrame'),0);gl.uniform1i(uniform(ghost,'historyFrame'),1);
+  const retention=uniform(ghost,'persistence'),lighten=uniform(ghost,'lighten');
+  let trailResult,trailIndex=0,hasTrail=false;
   const axis=resize&&uniform(resize,'horizontal');
   if(resize){
     gl.useProgram(resize);gl.uniform1i(uniform(resize,'sourceImage'),0);gl.uniform1i(uniform(resize,'tapTable'),1);
@@ -110,6 +115,23 @@ function rasterDevice() {
   }
   sharedRaster = {
     gl,limit,
+    resetGhost(){hasTrail=false;},
+    ghostFrame(frame,mode,persistence){
+      const {width:w,height:h}=frame;
+      if(!hasTrail||trails[trailIndex].width!==w||trails[trailIndex].height!==h){
+        upload(trails[trailIndex],1,w,h,gl.RGBA8,gl.RGBA,frame.data);
+        hasTrail=true;return frame;
+      }
+      gl.useProgram(ghost);gl.uniform1f(retention,persistence);gl.uniform1i(lighten,mode==='lighten');
+      upload(input,0,w,h,gl.RGBA8,gl.RGBA,frame.data);bindTexture(trails[trailIndex],1);
+      trailIndex=1-trailIndex;
+      const dest=trails[trailIndex];upload(dest,3,w,h,gl.RGBA8,gl.RGBA,null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,dest.id,0);
+      gl.viewport(0,0,w,h);gl.drawArrays(gl.TRIANGLES,0,3);
+      if(trailResult?.width!==w||trailResult.height!==h)trailResult=new ImageData(w,h);
+      gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,trailResult.data);
+      return trailResult;
+    },
     scale(source,ctx,buildTable){
       const [sw,sh]=sourceDimensions(source),{width:w,height:h}=ctx.canvas;
       const stride=(n,m)=>2+(n===m?1:Math.min(n,Math.ceil(6*Math.max(1,n/m))+1));
@@ -175,11 +197,17 @@ async function bindSiteKernel(kernel){
   return {v:views,out:views.at(-1),run:()=>instance.exports[kernel.entry](...ptr)};
 }
 
-function bindSiteHead(kernel,synthesis){
-  kernel.v[2].set(synthesis);
+function bindSiteHead(kernel,projection,synthesis){
+  const encoded=new WeakMap();
+  projection.v[0].set(synthesis);
   return {
     patches:kernel.v[0],winners:kernel.out,
     bind(matrices,bias){
+      const encoder=matrices[0];
+      if(!encoded.has(encoder)){
+        projection.v[1].set(encoder);projection.run();encoded.set(encoder,projection.out.slice());
+      }
+      kernel.v[2].set(encoded.get(encoder));
       kernel.v[3].set(matrices[0]);kernel.v[4].set(matrices[1]);
       for(let row=0;row<64;row++)kernel.v[5].set(bias,row*bias.length);
     },
@@ -267,6 +295,7 @@ async function instantiateAsciiPass(profile) {
     if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<=0||height<=0||
         width%profile.w||height%profile.h||data?.BYTES_PER_ELEMENT!==1||data.length!==4*width*height)
       throw new RangeError('Expected top-down glyph-aligned RGBA8');
+    const warm=liveFast?.weights&&output?.width===width&&output.height===height;
     const device=rasterDevice(),samples=3*width*height;
     const pw=Math.min(Math.ceil(samples/4),device.limit,Math.max(width,1024));
     const ph=Math.ceil(samples/(4*pw));
@@ -292,7 +321,18 @@ async function instantiateAsciiPass(profile) {
       changed=true;
       for(let j=0;j<length;j++)patches[j]=normalized[packed[at+j]];
       head.run(liveFast?.weights,null,at/area,length/area);
+      if(warm){
+        const {project,accept,centers}=liveFast;
+        project.v[0].set(patches);project.run();accept.v[0].set(project.out);
+        for(let j=0;j<length/area;j++){
+          const prev=ids[at/area+j]*8,next=Number(winners[j])*8;
+          accept.v[1].set(centers.subarray(prev,prev+8),j*8);
+          accept.v[2].set(centers.subarray(next,next+8),j*8);
+        }
+        accept.run();
+      }
       for(let j=0;j<length/area;j++){
+        if(warm&&liveFast.accept.out[j]===0n)continue;
         const row=at/area+j, winner=Number(winners[j]);
         if(refiner)refiner.queue(winner,row);
         else ids[row]=winner;
