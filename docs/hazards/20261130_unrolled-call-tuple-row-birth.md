@@ -1,0 +1,7 @@
+# Unrolled call results in the octet hash table
+
+The combined encoder run at 0934b9d6 completed its specialized _header and _varints sections. The later _longest_matches section refused comprehension 116, row 126. The row is one invocation of _prefix_hashes. Its exact return-member slots hold two dynamic rank-one int64 tensors, published as 127 and 128. A tuple returned by this call has no source display layout. The two returned projections are its columns.
+
+The earlier loop-copy repair keeps each iteration's member identities distinct. The resident writer now reads the ordered per-call member receipts in the graph copy's own scope and checks the actual projection edges. A uniform table of these calls gets its physical column count and its lexical row appends from the same members. Wrong-call, swapped or missing members refuse. Untyped aggregate rows retain the existing refusal.
+
+The reduced source retaining the real _prefix_hashes calls reproduced the original refusal at sequence 22, first row 30. Replaying its captured graph and identity book through the repaired resident writer gave clear(22), append(31,32) from call 30, append(35,36) from call 34, and a writable two-column declaration. Each column retained the source's dynamic rank-one descriptor. All three member revocations refused. The native full encoder remains independently gated by downstream source and backend acceptance. Ticket 4b493d7a033e41b4844f1798a1af2c63, bootstrap case 2a46fd54fe02411db4aa2f2d23ee2857.

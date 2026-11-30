@@ -169,6 +169,7 @@ from .resident_sequence_materialization import (
     _joined_byte_sequence_ids as _joined_byte_sequence_ids,
     _joined_list_literal_mutations as _joined_list_literal_mutations,
     _list_literal_mutations as _list_literal_mutations,
+    _unrolled_call_tuple_rows,
     list_row_displays as list_row_displays,
     dict_row_displays as dict_row_displays,
     list_row_reads as list_row_reads,
@@ -12361,6 +12362,7 @@ def _field_slot_ops(
             # parameters such as ``section_id`` into rank-1 arrays.
             continue
         attributes = {**attributes, **constructor_mapping_contracts.get(sequence_id, {})}
+        call_rows = _unrolled_call_tuple_rows(graph_obj, attributes)
         sequence_declarations.append((
             sequence_id,
             "unique" if aggregate_kind in {"set", "frozenset", "dict"}
@@ -12372,6 +12374,7 @@ def _field_slot_ops(
                 ) if aggregate_kind == "dict"
                 else max(
                     int(attributes.get("sequence_column_count", 1)),
+                    len(next(iter(call_rows.values()), ())),
                     annotated_row_widths.get(sequence_id, 1),
                 )
             ),
