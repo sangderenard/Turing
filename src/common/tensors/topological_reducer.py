@@ -27691,6 +27691,11 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
         for function_node_id, reference in function_nodes.items()
         if method_owners.get(function_node_id) is not None
     }
+    returned_class_identities = {
+        tuple(record["class_node_id"][:2]): record["class_identity"]
+        for record in (graph.G.graph.get("map_ir") or {}).get("objects", ())
+        if record["class_node_id"] is not None
+    }
     returned_class_by_reference: dict[int, str] = {}
 
     def authored_return_class_identities(annotation: ast.AST | None) -> tuple[str, ...]:
@@ -27949,6 +27954,35 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 None if callee_reference is None
                 else returned_class_by_reference.get(int(callee_reference))
             )
+            # The spill_pages Name call cached the bare return spelling
+            # SpillResult. Its constructor records the retained class's Map
+            # IR identity. The exact return declaration selects the same
+            # class in both views and supplies the missing causal edge.
+            if (
+                returned_class is not None
+                and isinstance(expression.func, ast.Name)
+                and callee_entry is not None
+            ):
+                from ...compiler.intrinsic_result_layouts import declared_return_class
+
+                identity = callee_entry.metadata.get("source_identity")
+                if callee_entry.graph is not None:
+                    identity = callee_entry.graph.G.graph.get(
+                        "authored_function_identity"
+                    ) or identity
+                if identity:
+                    book = current_identity_book()
+                    _, sources = declared_return_class(book, tuple(identity))
+                    if sources:
+                        annotation, declaration = sources
+                        exact_class = returned_class_identities.get(declaration.row)
+                        if exact_class is not None and book.latest_ref(
+                            declaration.page, declaration.row,
+                        ) == declaration:
+                            returned_class = exact_class
+                            return_sources = sources
+                            return_declaration_cell = annotation
+                            annotation_source = "authored function return annotation"
             if returned_class is None:
                 from ...compiler.intrinsic_result_layouts import intrinsic_return_class
                 returned_class, return_sources = intrinsic_return_class(
