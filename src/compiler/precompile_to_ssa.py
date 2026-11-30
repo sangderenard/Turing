@@ -3730,6 +3730,24 @@ class _ControlSSABuilder(TiledObject):
                     and not tuple(getattr(key_meta, "shape", ()) or ())
                 ):
                     column_dtypes[0] = str(key_meta.dtype)
+            # A linked bytes result used in a concatenation already has its
+            # physical element dtype on VALUE_TYPE_ABI. Its read-only input
+            # descriptor has no local row writer to supply that dtype.
+            dtype_sources = ()
+            if len(column_dtypes) == 1 and column_dtypes[0] in {None, "unknown"}:
+                abi = self.native_value_type_abi.get(int(sequence_id))
+                arms = abi.physical_alternatives if abi is not None else ()
+                if (
+                    len(arms) == 1 and arms[0].identity == "builtins.bytes"
+                    and arms[0].storage == "sequence" and arms[0].rank == 1
+                    and arms[0].dtype not in {None, "", "unknown"}
+                ):
+                    abi_cell = self._book().latest_ref(
+                        VALUE_TYPE_ABI, (self.lexical_read_scope, int(sequence_id)),
+                    )
+                    if abi_cell is not None:
+                        column_dtypes[0] = arms[0].dtype
+                        dtype_sources = (abi_cell,)
             self._sequence_descriptor(
                 int(sequence_id),
                 policy=committed.policy,
@@ -3748,6 +3766,7 @@ class _ControlSSABuilder(TiledObject):
                 ),
                 column_dtypes=tuple(column_dtypes),
                 column_shapes=tuple(column_shapes),
+                dtype_sources=dtype_sources,
             )
         # Sequence arms were correlated when their semantic parameter was
         # declared, but their authoritative descriptor rows only exist after
@@ -13713,6 +13732,7 @@ class _ControlSSABuilder(TiledObject):
                 self._sequence_contract_cell(value_id),
                 self.ssa_value_objects.get(value_id),
                 self._canonical_cell(value_id),
+                *dtype_sources,
             ) or (self._function_root(),),
             stage=self._stage(),
         )
