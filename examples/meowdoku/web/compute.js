@@ -653,6 +653,7 @@ export class ComputeRuntime {
     this.emojiTumble = new EmojiTumble(); this.emojiTumbleOn = false;
     this.kicked = false; this.channel = null; this.lastDone = 0; this.diagAt = 0; this.resimming = false;
     this.stepsDone = 0; this.stepsPerSec = 0;
+    this.lockstep = false;
     this.lawInputs = {}; this.gravity = null; this.vibration = null; this.nudge = null; this.capBytes = (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0 ? 64 : 192) * 1048576;
   }
 
@@ -1245,7 +1246,7 @@ export class ComputeRuntime {
 
   #canSubmit() {
     const p = this.product, settle = this.settleMode;
-    if (!this.ready || !p || !this.running || !this.spec || this.resimming || this.preparing || this.retiring || this.play.mode !== "live") return false;
+    if (!this.ready || !p || !this.running || this.lockstep || !this.spec || this.resimming || this.preparing || this.retiring || this.play.mode !== "live") return false;
     if (!p.canBatch() || this.inflight >= (settle ? 1 : MAX_IN_FLIGHT)) return false;      // settle reads each sample before going on, so it is exact
     if (settle && this.steps >= this.#stop()) return false;
     if (!this.turbo && this.lead >= LEAD_FRAMES) return false;
@@ -1348,6 +1349,7 @@ export class ComputeRuntime {
   // --- per displayed frame: move the cursor through the recording ---
   frame(now) {
     if (!this.ready || !this.spec || !this.tape) return;
+    if (this.lockstep) { this.last = now; return; }
     if (this.handoffPaused) { this.last = now; return; }
     const elapsed = Math.min(0.1, Math.max(0, now - this.last));
     this.last = now;
@@ -1359,6 +1361,59 @@ export class ComputeRuntime {
     const speed = this.spec.speed ?? 1, dt = this.manifest.law.dt;
     this.shown = this.play.advance(this.turbo ? 0 : elapsed * speed / (this.snap * dt), this.tape, { turbo: this.turbo, maxLead: 4 * LEAD_FRAMES });
     if (this.play.mode === "live") this.#kick();      // the display used up some of the buffer
+  }
+
+  // One compiled snapshot, read back and published before Studio draws it.
+  // The normal pump is stopped while a recording owns this frame boundary.
+  async beginLockstep() {
+    if (!this.ready || !this.product || !this.tape || this.play.mode !== "live")
+      throw new Error("A live compiled particle product is required for frame recording.");
+    const token = this.token, product = this.product;
+    this.running = false;
+    while (this.inflight > 0) await new Promise(resolve => setTimeout(resolve, 2));
+    await product.idle();
+    if (token !== this.token || product !== this.product || !this.ready)
+      throw new Error("Particle product changed before frame recording began.");
+    if (this.tape.hi !== this.steps / this.snap)
+      throw new Error("Particle readback did not reach the recording boundary.");
+    this.lockstep = true;
+    this.shown = this.tape.hi;
+    this.play.jump(this.shown);
+  }
+
+  async stepLockstep() {
+    if (!this.lockstep || !this.ready || !this.product || this.inflight || this.tape.hi !== this.steps / this.snap)
+      throw new Error("Particle recording lost its exact frame boundary.");
+    const first = this.tape.hi + 1, started = performance.now(), token = this.token;
+    this.#applyInputs(false);
+    this.inflight++;
+    try {
+      const result = await this.product.batch({frames: 1, snapEvery: this.snap,
+        diagAt: [0], keyAt: [], emojiSpin: this.emojiTumbleOn});
+      this.inflight--;
+      if (token !== this.token) {
+        this.#release({frames:result.frames,keys:result.keys.filter(Boolean).map(key=>({snap:key.payload}))});
+        throw new Error("Particle product changed during frame recording.");
+      }
+      this.steps += this.snap;
+      this.#land(token, first, 1, result, started);
+      if (this.tape.hi !== first) throw new Error("Particle frame readback was not published.");
+      this.shown = first;
+      this.play.jump(first);
+      return {frame: first, step: this.steps, modelSeconds: this.steps * this.manifest.law.dt};
+    } catch (error) {
+      if (this.inflight) this.inflight--;
+      this.running = false;
+      throw error;
+    }
+  }
+
+  endLockstep() {
+    if (!this.lockstep) return;
+    this.lockstep = false;
+    this.last = performance.now() / 1000;
+    this.running = !!this.ready && !!this.spec && this.play.mode === "live";
+    this.#kick();
   }
 
   // the packed points to draw now (the cursor's frame of the recording)

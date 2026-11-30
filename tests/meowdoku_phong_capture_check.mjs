@@ -56,6 +56,20 @@ assert.match(phongCaptureFilename('video/mp4',new Date('2026-01-01Z')),/\.mp4$/)
  const again=f.capture.start();f.capture.frame();f.tick(34);f.capture.frame();await f.capture.stop();await again;assert.equal(f.artifacts.length,2);f.capture.dispose();
 }
 {
+ const f=fixture(),p=f.capture.start({fps:30,lockstep:true});
+ assert.equal(f.capture.lockstep,true);
+ f.capture.frame({step:6,modelSeconds:.02});
+ f.capture.frame({step:12,modelSeconds:.04});
+ f.capture.frame({step:18,modelSeconds:.06});
+ assert.equal(f.events.filter(x=>x==='frame').length,3);
+ const stopped=f.capture.stop(),artifact=await stopped;await p;
+ assert.equal(artifact.frames,3);
+ assert.equal(artifact.seconds,3/30);
+ assert.equal(artifact.lockstep,true);
+ assert.deepEqual(artifact.frameLog.map(frame=>frame.step),[6,12,18]);
+ assert.equal(f.capture.lockstep,false);
+}
+{
  const f=fixture(),p=f.capture.start();await assert.rejects(f.capture.stop(),/before/);await assert.rejects(p,/before/);assert.equal(f.capture.state.videoState,'idle');assert.equal(f.timers.size,0);
 }
 {

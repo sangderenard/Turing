@@ -125,6 +125,49 @@ try {
     return {runtime, expected};
   }
 
+  await check("recording waits for one compiled snapshot before publishing the Phong frame", async () => {
+    const {runtime} = fixture();
+    let release,submitted=false;
+    runtime.product.batch=async ({frames,snapEvery,diagAt,keyAt})=>{
+      assert.deepEqual([frames,snapEvery,diagAt.length,keyAt.length],[1,snap,1,0]);
+      submitted=true;
+      await new Promise(resolve=>{release=resolve;});
+      runtime.product.step(snapEvery);
+      return {frames:[new Float32Array(10)],spins:[null],diags:[null],keys:[null],emojiSpins:[null]};
+    };
+    await runtime.beginLockstep();
+    assert.equal(runtime.running,false);
+    const pending=runtime.stepLockstep();
+    assert.equal(submitted,true);
+    assert.equal(runtime.shown,5);
+    assert.equal(runtime.tape.hi,5);
+    release();
+    const published=await pending;
+    assert.deepEqual(published,{frame:6,step:12,modelSeconds:12*dt});
+    assert.equal(runtime.shown,6);
+    assert.equal(runtime.tape.hi,6);
+    assert.equal(runtime.points(),runtime.tape.get(6));
+    runtime.frame(1000);
+    assert.equal(runtime.shown,6);
+    runtime.endLockstep();
+    assert.equal(runtime.running,true);
+  });
+
+  await check("recording waits for prior batches and rejects a replaced product", async () => {
+    const {runtime}=fixture();
+    runtime.inflight=1;
+    const pending=runtime.beginLockstep();
+    await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal(runtime.lockstep,false);
+    runtime.inflight=0;
+    await pending;
+    assert.equal(runtime.lockstep,true);
+    runtime.endLockstep();
+    const replaced=runtime.beginLockstep();
+    runtime.token++;
+    await assert.rejects(replaced,/changed before frame recording/);
+  });
+
   await check("handoff reconstructs shown frame using existing input log, not queued future", async () => {
     const {runtime, expected} = fixture();
     const result = await runtime.pauseAtDisplayedState();

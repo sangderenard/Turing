@@ -131,7 +131,8 @@ const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserve
 const studioDof=gl?createStudioDof(gl):null;
 const phongCapture=mountPhongCapture({doc:document,canvas,gl,
   lensForFrame:({camera,view,subjectCenterM})=>focusLensOnPoint(camera,view,subjectCenterM)});
-export function startStudioPhongRecording(options){return phongCapture.start(options);}
+export function startStudioPhongRecording(options){return phongCapture.start({lockstep:true,...options});}
+let phongRecordingClock=null;
 let lastDofOptics=null;
 function dofStatus(text){const out=$("studio-dof-status");if(out&&out.textContent!==text)out.textContent=text;}
 if (!gl) message.textContent = "WebGL 2 is required for this studio";
@@ -1717,12 +1718,36 @@ function controls() {
   for(const eventName of ["input","change"]) $("view").closest("main").querySelector("aside")
     .addEventListener(eventName,designChanged,true);
 }
-function frame(now=0) {
-  const dt=exposureClock.active?exposureClock.dt:(lastFrame?Math.min(0.025,(now-lastFrame)/1000):0);
+async function frame(now=0) {
+  const simOn=$("preview-engine").value==="particle";
+  const recording=phongCapture.lockstep;
+  const recordingRuntime=recording&&simOn&&sim.runtime?.ready?sim.runtime:null;
+  if(phongRecordingClock?.runtime && (!recording||phongRecordingClock.runtime!==recordingRuntime))
+    phongRecordingClock.runtime.endLockstep();
+  if(!recording)phongRecordingClock=null;
+  else if(!phongRecordingClock)phongRecordingClock={modelNow:now/1000,runtime:null};
+  let recordingSample=null;
+  if(recording)try {
+    if(recordingRuntime){
+      if(!recordingRuntime.lockstep)await recordingRuntime.beginLockstep();
+      phongRecordingClock.runtime=recordingRuntime;
+      const sample=await recordingRuntime.stepLockstep();
+      phongRecordingClock.modelNow=sample.modelSeconds;
+      recordingSample={...sample,sourceDigest:recordingRuntime.rec?.source_digest??null};
+    }else {
+      phongRecordingClock.modelNow+=1/phongCapture.state.fps;
+      recordingSample={modelSeconds:phongRecordingClock.modelNow};
+    }
+  }catch(error){
+    phongRecordingClock?.runtime?.endLockstep();phongRecordingClock=null;
+    phongCapture.fail(error);sim.status=`Frame recording stopped: ${error.message||error}`;simStatus();
+  }
+  const dt=exposureClock.active?exposureClock.dt:phongRecordingClock?
+    (recordingRuntime?recordingRuntime.snap*recordingRuntime.manifest.law.dt:1/phongCapture.state.fps):
+    (lastFrame?Math.min(0.025,(now-lastFrame)/1000):0);
   lastFrame=now;
   if(exposureClock.active)exposureClock.modelNow+=dt;
-  const sceneNow=exposureClock.active?exposureClock.modelNow*1000:now;
-  const simOn=$("preview-engine").value==="particle";
+  const sceneNow=exposureClock.active?exposureClock.modelNow*1000:phongRecordingClock?phongRecordingClock.modelNow*1000:now;
   if(simOn&&sim.runtime?.ready) {
     if(drive.active&&drive.yaw!==driveViewYaw())driveGravity();
     sim.runtime.frame(sceneNow/1000);
@@ -2047,7 +2072,7 @@ function frame(now=0) {
     if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);
   }
     // Copies the finished primary/secondary/DOF output, never the ray overlay.
-    if(P&&interior)phongCapture.frame();
+    if(P&&interior)phongCapture.frame(recordingSample);
     if(message.textContent.startsWith('Studio preview unavailable: '))message.textContent='';
   } catch(error) {
     autofocus.cancel(`Autofocus stopped: ${error.message}`);
