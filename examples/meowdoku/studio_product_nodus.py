@@ -96,6 +96,13 @@ class StudioProductDispatcher:
         self.authorize, self.build_scene = authorize, build_scene
         self._retained = {}
 
+    def receive_request(self, loan, handle, raw, *, digest):
+        """Deliver bytes from the authenticated engine for the host's current OFFER."""
+        key = _values(loan.values(), 7)
+        if type(handle) is not int or handle != key[3]:
+            raise ValueError("Studio request handle differs from the current loan")
+        self.requests.receive(handle, _request_identity(self.prefix, key), raw, digest=digest)
+
     def dispatch(self, loan):
         identity = _result_identity(self.prefix, loan.values())
         key = tuple(loan.values())
@@ -133,12 +140,13 @@ class StudioProductProducer:
     A terminal decision is cached, so repeated ROUTEs cannot create another job.
     """
 
-    def __init__(self, contract, *, prefix, results, commit):
+    def __init__(self, contract, *, prefix, results, commit, await_delivery=False):
         self.contract = _values(contract, 4)
         _request_identity(prefix, self.contract)
         if not callable(commit):
             raise TypeError("An authorized producer commit callback is required")
         self.prefix, self.results, self.commit = prefix, results, commit
+        self.await_delivery = await_delivery
         self.admitted_seen = False
         self.result_handle = None
         self.uncertain = False
@@ -153,6 +161,16 @@ class StudioProductProducer:
         if identifier == self.contract[0]:
             self.admitted_seen = True
 
+    def receive_result(self, peer, handle, raw, *, digest):
+        """Resume the authenticated host's exact pending result on the peer's polling thread."""
+        result = peer.held_result
+        if (not self.await_delivery or peer.closed or peer.error is not None or self.uncertain
+                or result is None or result[:4] != self.contract
+                or type(handle) is not int or handle != result[7]):
+            return False
+        self.results.receive(handle, _result_identity(self.prefix, result[:7]), raw, digest=digest)
+        return peer.reconsider(result)
+
     def route(self, result):
         result = _values(result, 8)
         if result[:4] != self.contract or (self._result is not None and result != self._result):
@@ -161,7 +179,12 @@ class StudioProductProducer:
             return self._decision
         if self.uncertain:
             return 0
-        product = self.results.read(result[7], _result_identity(self.prefix, result[:7]))
+        try:
+            product = self.results.read(result[7], _result_identity(self.prefix, result[:7]))
+        except FileNotFoundError:
+            if self.await_delivery:
+                return 0
+            raise
         self._result, self.result_handle = result, result[7]
         try:
             decision = self.commit(product)
