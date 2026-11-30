@@ -162,6 +162,129 @@ def selected_family_source(reference, operation, slot, *, book):
                      provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD)
 
 
+def selected_numpy_vector_index_source(declaration, fingerprint, *, book):
+    """Read a declared source backend, independently of the native kernel target."""
+    import hashlib
+    import sys
+    from types import CodeType
+
+    from ..common.tensors.abstraction import AbstractTensor, BACKEND_REGISTRY
+    from ..common.tensors.compression import octet_lz
+    from .extraction_contract import ExtractionContractError
+
+    def refuse():
+        raise ExtractionContractError(
+            f"{declaration.function}: declared NumPy vector indexing has no exact source backend"
+        )
+
+    def code_objects(code):
+        yield code
+        for value in code.co_consts:
+            if isinstance(value, CodeType):
+                yield from code_objects(value)
+
+    def source_witness(target, owner, qualname):
+        filename = getattr(owner, "__file__", None)
+        if (not isinstance(filename, str) or not inspect.isfunction(target)
+                or target.__module__ != owner.__name__ or target.__qualname__ != qualname
+                or target.__code__.co_filename != filename
+                or getattr(target, "__wrapped__", None) is not None):
+            refuse()
+        path = Path(filename)
+        text = path.read_bytes()
+        authored = compile(text, filename, "exec", dont_inherit=True)
+        originals = tuple(code for code in code_objects(authored) if code.co_qualname == qualname)
+        if len(originals) != 1 or originals[0] != target.__code__:
+            refuse()
+        return hashlib.sha256(text).hexdigest(), textwrap.dedent(inspect.getsource(target))
+
+    abstraction = sys.modules[AbstractTensor.__module__]
+    factory = octet_lz._tensor
+    getitem = inspect.getattr_static(AbstractTensor, "__getitem__")
+    registry = inspect.getattr_static(AbstractTensor, "check_or_build_registry")
+    construct = inspect.getattr_static(AbstractTensor, "tensor")
+    if type(registry) is not staticmethod or type(construct) is not classmethod:
+        refuse()
+    factory_witness = source_witness(factory, octet_lz, "_tensor")
+    registry_witness = source_witness(registry.__func__, abstraction, "AbstractTensor.check_or_build_registry")
+    construction_witness = source_witness(construct.__func__, abstraction, "AbstractTensor.tensor")
+    getitem_witness = source_witness(getitem, abstraction, "AbstractTensor.__getitem__")
+    backend = registry.__func__()
+    module, _, name = declaration.backend.rpartition(".")
+    backend_module = sys.modules.get(module)
+    if (backend_module is None or backend is not getattr(backend_module, name, None)
+            or backend is not getattr(backend_module, "_AUTHORED_NUMPY_TENSOR_CLASS", None)
+            or backend is not BACKEND_REGISTRY.get("numpy")
+            or backend.__module__ != module or backend.__qualname__ != name
+            or inspect.getattr_static(backend, "__getitem__") is not getitem
+            or inspect.getattr_static(backend, "get_item_", None) is not None
+            or inspect.getattr_static(backend, "__getattribute__") is not object.__getattribute__
+            or inspect.getattr_static(backend, "__getattr__", None) is not None):
+        refuse()
+    import numpy as np
+    raw_type = inspect.getattr_static(backend, "tensor_type")
+    if (inspect.getattr_static(backend, "tensor_type_") is not np.ndarray
+            or type(raw_type) is not property
+            or raw_type is not inspect.getattr_static(AbstractTensor, "tensor_type")):
+        refuse()
+    raw_type_witness = source_witness(raw_type.fget, abstraction, "AbstractTensor.tensor_type")
+    raw_type_body = ast.parse(raw_type_witness[1]).body[0].body
+    if (len(raw_type_body) != 1
+            or ast.dump(raw_type_body[0]) != ast.dump(ast.parse("return self.tensor_type_").body[0])):
+        refuse()
+    cast = source_witness(
+        inspect.getattr_static(AbstractTensor, "to_dtype"), abstraction, "AbstractTensor.to_dtype",
+    )
+    backend_cast = source_witness(
+        inspect.getattr_static(backend, "to_dtype_"), backend_module, f"{name}.to_dtype_",
+    )
+
+    # A same-name hook is not a tensor-return proof. Verify the exact direct
+    # ndarray fallback and wrapper arm in the inspected public method.
+    factory_body = ast.parse(factory_witness[1]).body[0].body
+    expected_factory = ast.parse(
+        'return AbstractTensor.tensor(list(values)).to_dtype("int64")'
+    ).body[0]
+    if (len(factory_body) != 1 or ast.dump(factory_body[0]) != ast.dump(expected_factory)
+            or factory.__globals__.get("AbstractTensor") is not AbstractTensor):
+        refuse()
+    public = ast.parse(getitem_witness[1]).body[0]
+    expected_dispatch = ast.parse(
+        'if hasattr(self, "get_item_"):\n'
+        '    result = self.get_item_(data, index)\n'
+        'else:\n'
+        '    result = data[index]\n'
+    ).body[0]
+    dispatches = [node for node in public.body if ast.dump(node) == ast.dump(expected_dispatch)]
+    if len(dispatches) != 1:
+        refuse()
+    index = public.body.index(dispatches[0])
+    wrapper = public.body[index + 1]
+    expected_test = ast.parse("isinstance(result, self.tensor_type)", mode="eval").body
+    if (not isinstance(wrapper, ast.If)
+            or ast.dump(wrapper.test) != ast.dump(expected_test)
+            or len(wrapper.body) != 3
+            or ast.dump(wrapper.body[1]) != ast.dump(ast.parse("wrapped.data = result").body[0])
+            or ast.dump(wrapper.body[2]) != ast.dump(ast.parse("return finalize(wrapped)").body[0])):
+        refuse()
+    create = wrapper.body[0]
+    if (not isinstance(create, ast.Assign) or not isinstance(create.value, ast.Call)
+            or ast.dump(create.value.func) != ast.dump(ast.parse("type(self)", mode="eval").body)
+            or len(create.targets) != 1 or not isinstance(create.targets[0], ast.Name)
+            or create.targets[0].id != "wrapped"):
+        refuse()
+    fact = (
+        tuple(declaration.receipt().items()), factory_witness, registry_witness,
+        construction_witness, getitem_witness, raw_type_witness, cast, backend_cast,
+        (np.__version__, np.ndarray.__module__, np.ndarray.__qualname__, "__getitem__"),
+    )
+    row = (f"{fingerprint}:{declaration.function}", "__getitem__", 0)
+    return book.post(
+        NATIVE_TENSOR_FAMILY_SOURCE, row, fact, stage=INGESTION,
+        provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
+    )
+
+
 def post_result_family(reference, operation, function, kernel, receiver,
                        layout, member, slot, *, book):
     declaration = selected_family_source(reference, operation, slot, book=book)
