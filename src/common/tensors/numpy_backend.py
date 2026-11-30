@@ -1056,4 +1056,5 @@ _AUTHORED_NUMPY_TENSOR_CLASS = NumPyTensorOperations
 _AUTHORED_NUMPY_ARANGE = (
     NumPyTensorOperations.arange_, NumPyTensorOperations.arange_.__code__, np.arange,
 )
+_AUTHORED_NUMPY_SCALAR_ARRAY = np.array
 register_backend("numpy", NumPyTensorOperations)

@@ -82,6 +82,7 @@ def test_explicit_vector_source_rejects_changed_backend_at_compiler_entry(monkey
 
 
 def test_prefix_forks_bind_powers_like_to_current_root_factory(monkeypatch):
+    import ast
     import sys
 
     from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
@@ -201,6 +202,26 @@ def root(octets_data: bytes, positions_data: bytes, safe_data: bytes, source_dat
             with monkeypatch.context() as scoped:
                 scoped.setattr(type(book), "edges_into", crossed_nested_call)
                 assert not read(book, caller, plan, child, calls, children)
+
+            read_multiply = family.numpy_powers_seed_multiply_sources
+            multiplies = read_multiply(book, caller, plan, child, calls, children)
+            assert {cell.row[0] for cell, _ in multiplies} == {formal.row[0] for _, formal, _ in proof}
+            assert len(multiplies) == 2
+            for method, substitute in (
+                ("_apply_operator__", lambda self, operation, left, right: left),
+                ("get_dtype", lambda self: bool),
+                ("ensure_tensor", lambda self, value: self),
+            ):
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(NumPyTensorOperations, method, substitute)
+                    assert not read_multiply(book, caller, plan, child, calls, children)
+            for graph, formal, _ in proof:
+                multiply, = (ref for ref, _ in multiplies if ref.row[0] == formal.row[0])
+                operands = book.page(PROCESS_GRAPH_OPERANDS).latest(multiply.row)
+                scalar, = (ref for ref, role in operands if role == "rhs")
+                with monkeypatch.context() as scoped:
+                    scoped.setitem(graph.G.nodes[scalar.row[1]], "expr_obj", ast.Constant(value=False))
+                    assert not read_multiply(book, caller, plan, child, calls, children)
         assert len(set(formals)) == 4
         raise ProofObserved
 
