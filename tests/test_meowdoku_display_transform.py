@@ -25,6 +25,8 @@ from meowdoku import marble_photo as photos
     {"firefly_filter": 1}, {"firefly_filter": "false"},
     {"firefly_threshold": 1.9}, {"firefly_threshold": 65},
     {"firefly_strength": -.1}, {"firefly_strength": float("nan")},
+    {"edge_smoothing": 1}, {"edge_smoothing": "yes"},
+    {"edge_smoothing_strength": -.1}, {"edge_smoothing_strength": 1.1},
     {"normalization_percentile": 0}, {"normalization_percentile": 100.1},
     {"normalization_percentile": True}, {"normalization_percentile": float("nan")},
 ])
@@ -62,6 +64,36 @@ def test_firefly_toggle_reprocesses_saved_hdr_without_altering_measurements(tmp_
         disabled = np.asarray(Image.open(directory / status["retouched_image"]))
         np.testing.assert_array_equal(disabled, photos._retonemap_linear(rgb, {}, colorimetric=True))
         assert disabled[4, 4, 0] > enabled[4, 4, 0]
+        assert hdr.read_bytes() == original
+    finally:
+        jobs.close()
+
+
+def test_completed_hdr_edge_smoothing_reduces_grain_without_crossing_strong_edge(tmp_path):
+    digest = "d" * 64
+    directory = tmp_path / digest
+    directory.mkdir()
+    rng = np.random.default_rng(7)
+    rgb = np.full((15, 15, 3), .2, np.float64)
+    rgb += rng.normal(0, .018, (15, 15, 1))
+    rgb[:, 8:] += 1.8
+    hdr = directory / "exposure-000001.npz"
+    np.savez_compressed(hdr, linear_srgb_exposure=rgb,
+                        color_profile_json=np.asarray('{"id":"reference-test"}'))
+    original = hdr.read_bytes()
+    (directory / "status.json").write_text(json.dumps({
+        "digest": digest, "state": "complete", "hdr": hdr.name}))
+    jobs = photos.PhotoJobs(tmp_path, tmp_path)
+    try:
+        jobs.retouch(digest, {"edge_smoothing": False})
+        status = json.loads((directory / "status.json").read_text())
+        raw = np.asarray(Image.open(directory / status["retouched_image"]))
+        jobs.retouch(digest, {"edge_smoothing": True, "edge_smoothing_strength": 1})
+        status = json.loads((directory / "status.json").read_text())
+        smooth = np.asarray(Image.open(directory / status["retouched_image"]))
+        assert smooth[2:13, 2:6, 0].var() < raw[2:13, 2:6, 0].var()
+        assert smooth[7, 7, 0] < smooth[7, 8, 0]
+        assert status["retouch_display_transform"]["edge_smoothing"] is True
         assert hdr.read_bytes() == original
     finally:
         jobs.close()
@@ -114,7 +146,7 @@ def test_saved_retouch_preserves_hdr_and_records_applied_display_transform(tmp_p
     try:
         result = jobs.retouch(digest, params)
         status = json.loads((directory / "status.json").read_text())
-        assert status["retouch_params"] == photos._display_params(params)
+        assert status["retouch_params"] == {**photos._display_params(params), "spectral_look": "compressed"}
         assert hdr.read_bytes() == original
         pixels = np.array(Image.open(directory / status["retouched_image"]))
         if profiled:
