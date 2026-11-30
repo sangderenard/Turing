@@ -288,7 +288,7 @@ async function changeSource(keepPlayback=false){
     }catch(e){if(rev===generation){closeImage();playing=false;transport();statusLine.textContent='Could not open this image. '+e.message;}}
   }else if(isVideo()){
     statusLine.textContent=mode==='camera'?'Waiting for camera permission…':'Opening video…';
-    video.onloadeddata=()=>{if(rev!==generation)return;configure(video.videoWidth,video.videoHeight);paint(true);statusLine.textContent=mode==='camera'?'Camera on · processed on this device':mode==='film'?'Turing · tensor field AVI':recordings.get(mode)?.label??localVideoName;transport();
+    video.onloadeddata=()=>{if(rev!==generation)return;configure(video.videoWidth,video.videoHeight);paint(true);statusLine.textContent=mode==='camera'?'Camera on · processed on this device':mode==='film'?'Turing · tensor field recording':recordings.get(mode)?.label??localVideoName;transport();
       if(video.requestVideoFrameCallback){
         const presented=()=>{if(rev!==generation)return;videoFrame++;frameCallback=video.requestVideoFrameCallback(presented)};
         frameCallback=video.requestVideoFrameCallback(presented);
@@ -307,7 +307,7 @@ async function changeSource(keepPlayback=false){
       }catch(error){
         if(rev===generation)leaveCamera(error.name==='NotAllowedError'?'Camera permission was declined.':error.name==='NotFoundError'?'No camera found.':'Camera unavailable. Check your device and try again.');
       }
-    }else{video.src=mode==='film'?clip:recordings.get(mode)?.url??localUrl;video.load()}
+    }else{video.src=mode==='film'?clip:recordings.get(mode)?.url??localUrl;video.load();transport()}
   }else{
     video.onloadeddata=video.onerror=null;video.removeAttribute('src');video.load();configure(1,1);paint(true);transport();
     statusLine.textContent=mode==='clock'?'Turing · analog clock':'Turing · sinusoidal image roll';
@@ -341,7 +341,7 @@ async function start(){
   head.bind([decodeWeights(seed.encoder),decodeWeights(seed.decoder)],decodeWeights(seed.bias));
   project.v[1].set(decodeWeights(graph.axes));for(let k=0;k<8;k++)accept.v[3][k*2+1]=1;
   fastKernels={head,decay,project,accept};
-  clip=URL.createObjectURL(new Blob([bytes(model.clip)],{type:'video/webm'}));
+  clip=URL.createObjectURL(new Blob([bytes(model.clip)],{type:'video/mp4'}));
   for(const {id,label,mime,data} of model.recordings){
     recordings.set(id,{label,url:URL.createObjectURL(new Blob([bytes(data)],{type:mime}))});
     picker.add(new Option(label,id),picker.querySelector('[value=camera]'));
@@ -399,6 +399,11 @@ async function start(){
     if(imageEnded){playing=true;changeSource();return;}
     playing=!playing;transport();
   };
+  video.addEventListener('pause',()=>{
+    if(isVideo()&&playing&&!document.hidden&&video.paused&&!video.ended&&video.readyState>=2){
+      playing=false;transport();statusLine.textContent='Press Play to resume this video.';
+    }
+  });
   document.addEventListener('visibilitychange',transport);
   pause.disabled=false;changeSource();requestAnimationFrame(tick);
 }

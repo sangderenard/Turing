@@ -114,7 +114,7 @@ if __name__ == "__main__":
         classifier = compile_kernel(w*h,count,classify=True,appearance="encoder" in profile)
         profile.update(classifierWasm=base64.b64encode(classifier.binary).decode(),
                        classifierEntry=classifier.name,classifierReserved=classifier.reserved_bytes)
-    model["clip"] = base64.b64encode((root/"turing-motion.webm").read_bytes()).decode()
+    model["clip"] = base64.b64encode((root/"turing-motion.mp4").read_bytes()).decode()
     model["recordings"] = []
     for manifest in sorted((root/"recordings").glob("*.json")):
         recording = json.loads(manifest.read_text(encoding="utf-8"))
