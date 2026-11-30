@@ -1,0 +1,76 @@
+# Oracle isolated service profile
+
+Run as the private service user. Use an existing service-owned mode-0700 staging directory with a complete, writable copy of the intended Meowdoku web release at `web/`. The worker refreshes the manual there. The game processes share this web root for sequential acceptance and have separate SQL and condition directories. Keep the working directory, web assets and writable children on the private staging filesystem. The normal game entry can compile missing products during startup. Use the supervisor's dry run to inspect the profile before scheduling any builds.
+
+On the measured Oracle A1 release, the full installed web plus matching home-published law, pilot, predictor, shell and weights produced a 445-file root. Home's law Wasm SHA-256 was `1008a0b1582cd92d1e7492d62da79d1a2d068c438373111c1b1fc339184da8cd`, and the accompanying ABI was `75060b446e18f6c925f106aa443cda53fddfb0ba0ef296f07aab0e569f966942`. Use the binary and ABI from the same release. The current service preparation functions verify source digests against the running checkout. The canonical `engine_toy` path supplies `symbolic_parts` for the graph and predictor paths.
+
+After preparing the staged web directory, use the source tree containing this profile:
+
+```sh
+umask 077
+# STAGE is the private directory containing web/. PROFILE is the checked-out isolated_profile.py.
+printf 'CANVAS V4\n1 1 56\nOFFSET 0 0\n\n' > "$STAGE/blank.canvas"
+PYTHON=/srv/powershell/srv/service-venv/bin/python
+"$PYTHON" "$PROFILE" "$STAGE" \
+  --turing /srv/powershell/turing --speaktome /srv/powershell/speaktome \
+  --engine-toy /srv/powershell/engine_toy --python "$PYTHON" \
+  --nodus /srv/svc/nodus-ports --native /srv/svc/nodus-ports/build-ports \
+  > "$STAGE/acceptance-instances.json"
+"$PYTHON" /srv/svc/turing/examples/meowdoku/deploy/apache_supervisor.py \
+  --instances "$STAGE/acceptance-instances.json" --once --dry-run
+```
+
+Change the paths to select another checkout or retained native directory. Use `--first-port` to select four available consecutive TCP ports. The default is 38660. Stop each owner-selected test process when its acceptance finishes. This profile does not register itself with Apache. All roles start stopped. The blank Nodus host uses its private authenticated loopback console, and the mirror reads that console through the prebuilt ARM64 canvas library. The task worker uses an empty private queue with no cron port or hosted accounts. For independent interactive tests, use separate staging roots, port ranges and web copies.
+
+### Studio module and geometry admission
+
+The `--spectral PATH` profile option sets the web roles' existing `SPECTRAL_ANALYZER_ROOT`. Point it to a complete private Spectral source release containing the matching Python extension beside `camera_designer/`. The A1 receipt used CPython 3.12.3, Spectral native sources `19c847eecb05a436a36794304366b2fdcf3880f3`, GCC, the selected service interpreter's pybind11, system Eigen at `/usr/include/eigen3`, and system OpenGL linkage for symbols shared by the CPU extension. The native WGL context factory is unavailable on Linux. The isolated build used:
+
+```sh
+cmake -S "$SPECTRAL/csrc" -B "$SPECTRAL/build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF -DEIGEN_INCLUDE_DIR=/usr/include/eigen3 \
+  -DPython3_EXECUTABLE="$PYTHON"
+cmake --build "$SPECTRAL/build" --config Release --target _spectral_kernels --parallel 1
+```
+
+The verified ARM64 module `_spectral_kernels.cpython-312-aarch64-linux-gnu.so` had SHA-256 `10d08c9bc68474e37437e565fad14484d080031d35a6bd8ec39e68b7045346ef`. The installed A1 Sessions instance passed that selected path to its PhotoJobs instance. PhotoJobs admitted all 45,091 triangles of the saved MRP1. The native CPU ray returned 23 columns through Nodus; the separate CPU virtual-film reference produced a 16×16 PNG, with 65 nonblack display pixels. The ordinary PhotoJobs exposure worker still calls its desktop OpenGL context, shutter/sensor estimator and HDR texture readback. Neither the module selection nor this admission changes that worker. Keep the private stage separate from installed application trees until the owner promotes a complete release.
+
+To include the idle mail role, supply `--mail-turing PATH` to the generator, pointing to the checkout containing `examples/meowdoku/deploy/mail_service.py`. Under the stage create `mail/config.json` containing:
+
+```json
+{"domain":"isolated.invalid","listen_host":"127.0.0.1","provider_host":null,"credential_file":null}
+```
+
+The generated command has `--no-receiver` and no mail-table port. It creates a private database and queue. The installed A1 application checkout used on 2026-11-29 lacked this entry point. The isolated acceptance used the home Meowdoku Python package from Turing `24be64dfb75ee1fe8eb7c87ab0a64a2a90d90eb9`.
+
+## Router, relay and training dependencies
+
+The two router roles use Nodus' standalone C++17 `udp_router` target in `tools/udp_router/CMakeLists.txt`. Relay and link broker both connect to its local TCP control socket. Isolated acceptance requires a private router bound to `127.0.0.1`, unused control and UDP ports, and a fresh local database and broker state. Set `--router /path/to/udp_router` for both loopback router processes plus their consumers. Select `--routed` for the relay and broker when an isolated control listener already exists (including an SSH forward). Default profile output omits these roles. Relative to the base port, +4 and +5 are router/radio TCP control, +6 is broker UDP, and +7 through +9 are relay UDP. Select a disjoint block for concurrent profiles.
+
+Create `$STAGE/relay/config.json` under the private root. For the default port block its contents are `{"host":"127.0.0.1","router":"127.0.0.1:38664","first_port":38667,"last_port":38669}`. Adjust these values together when choosing another base. Use the normal key creator once for the isolated broker:
+
+```sh
+umask 077
+PYTHONPATH="$TURING/examples" "$PYTHON" -c 'from pathlib import Path; import sys; from meowdoku import link_tickets; link_tickets.create_key(Path(sys.argv[1]) / "broker/secrets")' "$STAGE"
+```
+
+Set `NODUS_UDP_ROUTER` to the verified executable for the existing relay regression suite or use its default Nodus build path. The real A1 consumers can be exercised using a loopback reverse SSH forward of router TCP control: the retained home router owns the UDP sockets and the A1 services own the private account database and broker key. This arrangement passed a relay round trip with exact bytes and authenticated peer introductions verified by both home clients. The subsequent all-Oracle proof used the ARM64 product described below.
+
+At Nodus `2e14f0972453a683227fda882cdd65e92dd9b45e`, upstream had no release or Actions artifacts. There was no installed ARM64 router on the inspected A1 paths. The standalone project implements POSIX sockets but links `ws2_32` unconditionally. Nodus `c40921977457884762419bf1a6499c1257eb3adf` guards that library by platform. The following normal commands built the A1 release in one CPU slot:
+
+```sh
+cmake -S tools/udp_router -B build-router -DCMAKE_BUILD_TYPE=Release
+cmake --build build-router --config Release --target udp_router
+```
+
+For a single-config Linux generator, package `build-router/udp_router` as an AArch64 Linux executable. The standalone project provides no install or package rule. The A1 Release product had SHA-256 `1bd2dc50f9475756bba32d7846dd33b7bf285494af22b6ee9bfc4a85a27e941e` and linked libstdc++, libgcc_s, libc and libm. In a loopback-only A1 namespace, this ARM64 socket owner served an exact relay round trip and two authenticated broker introductions. The two focused suites passed all nine tests on A1.
+
+The training driver calls `compile_row_product_graph` and needs the intended history and training canvas. The actual messenger additionally needs its messaging canvas and matching rows. The isolated blank-console proof covers the mirror infrastructure. The training roles were stopped in the home supervisor inventory on 2026-11-29.
+
+## Saved service canvases
+
+For the four actual home messenger contracts, stage only the static 1,476-byte `turing/build/meowdoku/canvas/messenger.canvas` at `$STAGE/canvas-products/messenger.canvas`. Its SHA-256 is `a91fa0da1b6289b3e4cbdc4b1afe983c25d7dd90a9c38cc5895bcbca6ade7b8f`. Add `--messenger-host /srv/svc/nodus-native/66dcbb5a/frontend_shell` to the profile command. For this selection run the profile with a supervisor that supports `nodus.native` (verified from Turing `24be64df`). In its dry run the console command must start with the frontend executable and contain `--offscreen`. Both installed A1 supervisors examined before promotion incorrectly prefixed this ELF with Python and omitted `--offscreen`.
+
+Use a new Linux network namespace with only the loopback interface up for acceptance, because the saved file retains its original four ports. The actual native A1 frontend acquired `gui.proof` (47611), `studio.product` (47613), `cron` (47615) and `userlist` (47617) from these exact bytes. Each port accepted a connection; its authenticated local mirror returned HTTP 200 with a 13,110-byte PNG. The home process likewise listened on these four ports; its instance declaration additionally names mail, which is absent from this saved graph. The profile attaches no compile host, cron performers, service accounts, live credentials, or exec-row declarations.
+
+The 489-byte home `training.canvas` (SHA-256 `c8306b5ede0b0f4796f75135ee454302cc4851d654e70e6bbe86b53e63ae2837`) names `imported.tensor_network_row.c` with five inputs and one prediction output. A1's native graph definition failed on that plugin row. Home retains a Windows C backend `product-c/backend/tensor_network_row.dll` and the registered tool wrapper `module-library/bin/imported_tensor_network_row_c.dll`. No matching ARM64 backend/wrapper was found. The normal training entry also binds the product to its dataset hash and requires its saved canvas and weight checkpoint together on resume. The private-console acceptance distributes none of the history, weights, account databases or credentials and starts no training job.
