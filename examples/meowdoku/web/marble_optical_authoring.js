@@ -15,14 +15,16 @@ export function regionMediaFromGeometry(mesh, shell, mode) {
       throw new RangeError('Invalid generated volume membership.');
     for(let i=r.start;i<r.start+r.count;i++) {
       if(owners[i]++)throw new RangeError('Duplicate generated volume membership.');
-      if(faces[i][3] !== (r.mode==='air_bubble'?shell:r.material))throw new RangeError('Generated volume material disagrees with faces.');
+      const faceMaterial=faces[i][3];
+      const dieMark=r.mode==='host'&&mesh.contactModel==='polyhedron'&&faceMaterial===mesh.parameters.markMaterial;
+      if(!dieMark&&faceMaterial!==(r.mode==='air_bubble'?shell:r.material))throw new RangeError('Generated volume material disagrees with faces.');
     }
   }
   if(owners.some(n=>n!==1))throw new RangeError('Every generated face needs explicit volume ownership.');
   // Geometric closure, intersections and optical regime are separately checked
   // by server admission. This bridge does not certify arbitrary geometry.
   const result={version:1,regions};
-  const o=mesh.parameters;
+  const o=mesh.inclusionParameters??mesh.parameters;
   if(mode==='glass_rod' && o?.ribbonLayout==='axial' && mesh.ribbons?.length>1) {
     if(o.kind!=='cat_eye' || mesh.tubes?.length || (mesh.confetti?.length && o.confettiEnabled!==true))
       throw new RangeError('Axial glass rod bundles require cat-eye ribbons with optional additive confetti.');
@@ -55,6 +57,8 @@ export function authoredOpticalMedia(records, regions) {
 export const OPTICAL_PROVENANCE = 'ILLUSTRATIVE UNCALIBRATED';
 export const OPTICAL_WAVELENGTHS = [450,550,650];
 export function opticalMaterialIds(mesh) {
+  if(mesh.contactModel==='polyhedron')
+    return [...new Set([mesh.parameters.shellMaterial,...mesh.interior.map(face=>face[3])])].sort((a,b)=>a-b);
   return [...new Set([...mesh.interior,...mesh.glass].map(face=>face[3]))].sort((a,b)=>a-b);
 }
 export function illustrativeOpticalRecord(material,pbr,{neutralHost=false}={}) {
@@ -130,6 +134,12 @@ export function verifyOpticalSnapshot(snapshot,mesh,shell) {
   const expected=structuredClone(snapshot);
   restoreOpticalSurfaceRows(expected);
   prepareOpticalSnapshot(expected,mesh,shell);
+  // Older polyhedral saves carried no divider for same-material rods. They
+  // have no internal IOR transition to resolve, and keep their saved digest.
+  const regions=expected.design.region_media;
+  if(mesh.contactModel==='polyhedron'&&regions?.axial_bundle&&!snapshot.design.region_media?.axial_bundle&&
+     new Set(regions.axial_bundle.regions.map(i=>regions.regions[i].material)).size===1)
+    delete regions.axial_bundle;
   for(const key of ['region_media','optical_media'])
     if(JSON.stringify(expected.design[key])!==JSON.stringify(snapshot.design[key]))
       throw new Error(`saved ${key} no longer matches its optical authoring recipe`);
