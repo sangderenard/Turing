@@ -469,6 +469,75 @@ def _canonical_source_class_identity(class_identity: Any) -> str:
     return canonical_python_type_identity(class_identity)
 
 
+def _field_element_class_declaration(book, field_cell, element_name):
+    """Resolve a sequence field's element in the declaration's own module."""
+    import sys
+    from ...transmogrifier.graph.graph_express2 import _resolve_ast_parent_reference
+
+    if (field_cell is None or field_cell.page != _CLASS_FIELD_DECLARATION
+            or str(element_name).startswith("builtins.")
+            or book.latest_ref(field_cell.page, field_cell.row) != field_cell):
+        return None
+    module_name, owner_name, _ = field_cell.row
+    module = sys.modules.get(module_name)
+    if module is None:
+        return None
+    fact = book.page(field_cell.page).cell(field_cell.row, field_cell.column)
+    if not isinstance(fact.annotation, str) or not fact.annotation:
+        return None
+    try:
+        annotation = ast.parse(fact.annotation, mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+    if not isinstance(annotation, ast.Subscript):
+        return None
+    element = annotation.slice
+    if isinstance(element, ast.Tuple) and len(element.elts) == 2 and (
+        isinstance(element.elts[1], ast.Constant) and element.elts[1].value is Ellipsis
+    ):
+        element = element.elts[0]
+    if not isinstance(element, (ast.Name, ast.Attribute)):
+        return None
+    root = element
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if not isinstance(root, ast.Name):
+        return None
+    # A method-local or closure binding is not the module binding. The field
+    # row names the exact source statements that declared it, including those
+    # in __init__ when the containing class was discovered by source pursuit.
+    scopes = {source.row[:2] for source, _stage in book.edges_into(field_cell)
+              if source.page == _SOURCE_SPAN}
+    if not scopes:
+        return None
+    for source_module, scope in scopes:
+        if source_module != module_name:
+            return None
+        try:
+            expression = ast.parse(scope, mode="eval").body
+        except SyntaxError:
+            return None
+        declared_in = _resolve_ast_parent_reference(expression, vars(module))
+        if inspect.ismethod(declared_in):
+            declared_in = declared_in.__func__
+        if inspect.isfunction(declared_in):
+            code = declared_in.__code__
+            if root.id in (*code.co_varnames, *code.co_cellvars, *code.co_freevars):
+                return None
+        elif inspect.isclass(declared_in) and scope == owner_name:
+            if root.id in vars(declared_in):
+                return None
+        else:
+            return None
+    target = _resolve_ast_parent_reference(element, vars(module))
+    if not inspect.isclass(target):
+        return None
+    spelling = element.id if isinstance(element, ast.Name) else element.attr
+    if element_name not in (spelling, f"{target.__module__}.{target.__qualname__}"):
+        return None
+    return book.latest_ref(_CLASS_DECLARATION, (target.__module__, target.__qualname__))
+
+
 def _concord_source_value_class(
     scope: str,
     value_id: int,
@@ -11412,9 +11481,16 @@ def _normalize_lexical_values(
         target_attributes = graph.G.nodes[int(target_value)].setdefault(
             "attributes", {}
         )
+        # CompressedTable._pack iterates its annotated _tiles field. Its
+        # local CompressedTile name and decode's receiver have one declaration.
+        declaration = _field_element_class_declaration(
+            field_state_book, annotation_cell, class_identity,
+        )
+        if declaration is not None:
+            class_identity = ".".join(declaration.row)
         target_attributes["result_class_ref"] = str(class_identity)
         sources = tuple(dict.fromkeys(filter(None, (
-            annotation_cell,
+            annotation_cell, declaration,
             node_identity_cell(graph, int(iterator_value)),
             node_identity_cell(graph, int(target_value)),
         ))))

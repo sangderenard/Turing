@@ -19,6 +19,62 @@ from src.transmogrifier.graph.graph_express2 import (
 )
 
 
+def test_sequence_field_class_uses_its_declaring_module(monkeypatch):
+    import sys
+    from types import ModuleType
+    from src.common.tensors.topological_reducer import (
+        _concord_source_value_class, _field_element_class_declaration,
+    )
+    from src.compiler.identity_concordance import Derived
+    from src.compiler.compressed_tiles import CompressedTable, CompressedTile
+
+    book, token = begin_identity_book()
+    try:
+        for target in (CompressedTable, CompressedTile):
+            definition = ast.parse(inspect.getsource(target)).body[0]
+            _stamp_reference_class_identity(target, definition)
+            _class_schema_from_ast(definition)
+        module = ModuleType("other_sequence_fields")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        module.ImportedTile = CompressedTile
+        source = (
+            "class CompressedTile: pass\n"
+            "class Owner:\n"
+            "    def __init__(self, shadow):\n"
+            "        self.rows: list[CompressedTile] = []\n"
+            "        self.imported: list[ImportedTile] = []\n"
+            "        self.local: list[shadow] = []\n"
+        )
+        exec(source, vars(module))
+        module.shadow = CompressedTile
+        for definition in ast.parse(source).body:
+            _stamp_reference_class_identity(vars(module)[definition.name], definition)
+            _class_schema_from_ast(definition)
+
+        def resolve(owner, field, spelling):
+            cell = book.latest_ref(
+                CLASS_FIELD_DECLARATION, (owner.__module__, owner.__qualname__, field),
+            )
+            return _field_element_class_declaration(book, cell, spelling)
+
+        real = book.latest_ref(CLASS_DECLARATION, (CompressedTile.__module__, "CompressedTile"))
+        other = book.latest_ref(CLASS_DECLARATION, (module.__name__, "CompressedTile"))
+        assert real is not None and other is not None and real != other
+        assert resolve(CompressedTable, "_tiles", "CompressedTile") == real
+        assert resolve(module.Owner, "rows", "CompressedTile") == other
+        assert resolve(module.Owner, "imported", "ImportedTile") == real
+        assert resolve(module.Owner, "local", "shadow") is None
+
+        scope = (module.__name__, "consume")
+        _concord_source_value_class(scope, 7, ".".join(real.row),
+                                   source="actual", provenance=Derived((real,)))
+        with pytest.raises(ValueError, match="source value class concordance disagreement"):
+            _concord_source_value_class(scope, 7, ".".join(other.row),
+                                       source="receiver", provenance=Derived((other,)))
+    finally:
+        end_identity_book(token)
+
+
 def test_projected_packet_schema_keeps_authored_field_cells():
     book, token = begin_identity_book()
     try:
