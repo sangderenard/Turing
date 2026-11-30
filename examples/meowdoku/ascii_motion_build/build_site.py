@@ -125,7 +125,7 @@ if __name__ == "__main__":
         classifier = compile_kernel(w*h,count,classify=True,appearance="encoder" in profile)
         profile.update(classifierWasm=base64.b64encode(classifier.binary).decode(),
                        classifierEntry=classifier.name,classifierReserved=classifier.reserved_bytes)
-    monochrome=monochrome_profile(next(p for p in model["profiles"] if p["name"]=="Printable ASCII"))
+    monochrome=monochrome_profile(next(p for p in model["profiles"] if p["name"]=="Original"))
     monochrome["normalizedBytes"]=model["profiles"][0]["normalizedBytes"]
     scorer=compile_kernel(monochrome["w"]*monochrome["h"],len(monochrome["ramp"]))
     classifier=compile_kernel(monochrome["w"]*monochrome["h"],len(monochrome["ramp"]),classify=True,appearance=True)
