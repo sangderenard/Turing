@@ -69,6 +69,24 @@ def declared_return_class(book, function_identity):
     return identity, (annotation, declaration)
 
 
+def mapped_declared_return_class(book, entry, class_identities):
+    """Read a selected callee's exact return declaration using its Map IR identity."""
+
+    identity = entry.metadata.get("source_identity")
+    if entry.graph is not None:
+        identity = entry.graph.G.graph.get("authored_function_identity") or identity
+    if not identity:
+        return None, ()
+    _, sources = declared_return_class(book, tuple(identity))
+    if not sources:
+        return None, ()
+    declaration = sources[1]
+    if book.latest_ref(declaration.page, declaration.row) != declaration:
+        return None, ()
+    class_identity = class_identities.get(declaration.row)
+    return (class_identity, sources) if class_identity is not None else (None, ())
+
+
 def intrinsic_result_fields(graph, node_id: int):
     """Return ``(ordered (name, field Ref)s, proof Refs)`` for one intrinsic.
 

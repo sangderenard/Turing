@@ -15277,6 +15277,32 @@ def _normalize_lexical_values(
                 result_class = call_attributes.get(
                     "result_class_ref", call_attributes.get("class_ref")
                 )
+                result_book = current_identity_book()
+                selected_callee = None
+                return_sources = ()
+                if result_class is not None and callee_reference is not None:
+                    try:
+                        selected_callee = function_table.entry(int(callee_reference))
+                    except KeyError:
+                        pass
+                if selected_callee is not None and isinstance(expression.func, ast.Attribute):
+                    callable_row = (value_class_scope, int(node_id))
+                    callable_cell = result_book.latest_ref(_CALLABLE_IDENTITY, callable_row)
+                    if (
+                        callable_cell is not None
+                        and result_book.page(_CALLABLE_IDENTITY).cell(
+                            callable_cell.row, callable_cell.column,
+                        ) == callee_reference
+                    ):
+                        from ...compiler.intrinsic_result_layouts import mapped_declared_return_class
+
+                        mapped_class, sources = mapped_declared_return_class(
+                            result_book, selected_callee, source_class_identities,
+                        )
+                        if mapped_class is not None:
+                            result_class = mapped_class
+                            return_sources = (callable_cell, *sources)
+                            call_attributes["result_class_ref"] = mapped_class
                 if result_class is not None:
                     # A width is recorded only where the source states it;
                     # a Precision-bearing result whose width is computed is
@@ -15316,13 +15342,9 @@ def _normalize_lexical_values(
                     # but no predecessor edge; a compilation-unit cut then
                     # quite correctly exposes the broken chain.
                     result_cell = None
-                    if callee_reference is not None:
-                        callee_entry = next((
-                            entry for entry in function_table
-                            if int(entry.reference.address)
-                            == int(callee_reference)
-                        ), None)
-                        if callee_entry is not None and callee_entry.graph is not None:
+                    if selected_callee is not None:
+                        callee_entry = selected_callee
+                        if callee_entry.graph is not None:
                             callee_identity = tuple(
                                 callee_entry.graph.G.graph.get(
                                     "authored_function_identity"
@@ -15352,6 +15374,7 @@ def _normalize_lexical_values(
                                         _FUNCTION_ADDRESS,
                                         (function_address_identity(canonical_entry),),
                                     ),
+                                    *return_sources,
                                 )
                                 if cell is not None
                             ))
@@ -27926,6 +27949,8 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
     ) -> None:
         target_class_table = graph.G.graph.get("class_table", {})
         calls = tuple(target_graph.nodes(data=True))
+        result_book = current_identity_book()
+        caller_scope = _source_numeric_scope(target_graph)
         for _node_id, call_data in calls:
             expression = call_data.get("expr_obj")
             if not isinstance(expression, ast.Call):
@@ -27954,35 +27979,34 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 None if callee_reference is None
                 else returned_class_by_reference.get(int(callee_reference))
             )
-            # The spill_pages Name call cached the bare return spelling
-            # SpillResult. Its constructor records the retained class's Map
-            # IR identity. The exact return declaration selects the same
-            # class in both views and supplies the missing causal edge.
+            result_row = (caller_scope, int(_node_id))
+            method_call = isinstance(expression.func, ast.Attribute)
+            callable_cell = (
+                result_book.latest_ref(_CALLABLE_IDENTITY, result_row)
+                if method_call else None
+            )
+            method_bound = callable_cell is not None and (
+                result_book.page(_CALLABLE_IDENTITY).cell(
+                    callable_cell.row, callable_cell.column,
+                ) == callee_reference
+            )
+            # Direct and lexically selected method calls read the authored
+            # declaration before the spelling cache becomes a result fact.
             if (
                 returned_class is not None
-                and isinstance(expression.func, ast.Name)
                 and callee_entry is not None
+                and (isinstance(expression.func, ast.Name) or method_bound)
             ):
-                from ...compiler.intrinsic_result_layouts import declared_return_class
+                from ...compiler.intrinsic_result_layouts import mapped_declared_return_class
 
-                identity = callee_entry.metadata.get("source_identity")
-                if callee_entry.graph is not None:
-                    identity = callee_entry.graph.G.graph.get(
-                        "authored_function_identity"
-                    ) or identity
-                if identity:
-                    book = current_identity_book()
-                    _, sources = declared_return_class(book, tuple(identity))
-                    if sources:
-                        annotation, declaration = sources
-                        exact_class = returned_class_identities.get(declaration.row)
-                        if exact_class is not None and book.latest_ref(
-                            declaration.page, declaration.row,
-                        ) == declaration:
-                            returned_class = exact_class
-                            return_sources = sources
-                            return_declaration_cell = annotation
-                            annotation_source = "authored function return annotation"
+                mapped_class, sources = mapped_declared_return_class(
+                    result_book, callee_entry, returned_class_identities,
+                )
+                if mapped_class is not None:
+                    returned_class = mapped_class
+                    return_sources = sources
+                    return_declaration_cell = sources[0]
+                    annotation_source = "authored function return annotation"
             if returned_class is None:
                 from ...compiler.intrinsic_result_layouts import intrinsic_return_class
                 returned_class, return_sources = intrinsic_return_class(
@@ -28081,26 +28105,12 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         str(returned_class).rsplit(".", 1)[-1]
                     ) or ()
                 )
-                caller_scope = _source_numeric_scope(target_graph)
-                result_row = (caller_scope, int(_node_id))
-                result_book = current_identity_book()
-                awaiting_method_binding = (
-                    before_lexical_binding and isinstance(expression.func, ast.Attribute)
-                )
-                callable_cell = (
-                    result_book.latest_ref(_CALLABLE_IDENTITY, result_row)
-                    if awaiting_method_binding else None
-                )
+                awaiting_method_binding = before_lexical_binding and method_call
                 # The derive_current cut initially carries the imported
                 # IdentityBook.page reference. The lexical receiver binds
                 # the authored method. Keep the early class view, but only
                 # publish a method address when its exact call binding owns it.
-                address_proven = not awaiting_method_binding or (
-                    callable_cell is not None
-                    and result_book.page(_CALLABLE_IDENTITY).cell(
-                        callable_cell.row, callable_cell.column,
-                    ) == callee_reference
-                )
+                address_proven = not awaiting_method_binding or method_bound
                 if (
                     not carries_width
                     and address_proven
@@ -28127,7 +28137,7 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                     result_sources = tuple(dict.fromkeys(
                         cell for cell in (
                             node_identity_cell(target_graph, int(_node_id)),
-                            callable_cell,
+                            callable_cell if method_bound else None,
                             result_book.latest_ref(
                                 _FUNCTION_ADDRESS,
                                 (function_address_identity(canonical_entry),),
