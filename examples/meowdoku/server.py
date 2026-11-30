@@ -4794,16 +4794,30 @@ def make_handler(sessions: Sessions):
                         if length > obj_assets_mod.upload_capacity(sessions.obj_assets.directory):
                             self.close_connection = True
                             raise obj_assets_mod.AssetError("OBJ exceeds current server memory or disk headroom", 413)
-                        with tempfile.TemporaryFile() as body:
-                            left = length
-                            while left:
-                                chunk = self.rfile.read(min(left, 1024 * 1024))
-                                if not chunk:
-                                    raise obj_assets_mod.AssetError("Truncated OBJ upload")
-                                body.write(chunk)
-                                left -= len(chunk)
-                            body.seek(0)
-                            result = sessions.obj_assets.put(json.load(io.TextIOWrapper(body, encoding="utf-8")), account["id"])
+                        deadline = time.monotonic() + obj_assets_mod.UPLOAD_GRACE_SECONDS + length / obj_assets_mod.UPLOAD_MIN_RATE
+                        previous_timeout = self.connection.gettimeout()
+                        self.connection.settimeout(obj_assets_mod.UPLOAD_RECV_TIMEOUT)
+                        try:
+                            with tempfile.TemporaryFile() as body:
+                                left = length
+                                while left:
+                                    try:
+                                        chunk = self.rfile.read1(min(left, 1024 * 1024))
+                                    except TimeoutError:
+                                        self.close_connection = True
+                                        raise obj_assets_mod.AssetError("OBJ upload stalled", 408) from None
+                                    if not chunk:
+                                        raise obj_assets_mod.AssetError("Truncated OBJ upload")
+                                    body.write(chunk)
+                                    left -= len(chunk)
+                                    if left and time.monotonic() > deadline:
+                                        self.close_connection = True
+                                        raise obj_assets_mod.AssetError("OBJ upload is too slow", 408)
+                                self.connection.settimeout(previous_timeout)
+                                body.seek(0)
+                                result = sessions.obj_assets.put(json.load(io.TextIOWrapper(body, encoding="utf-8")), account["id"])
+                        finally:
+                            self.connection.settimeout(previous_timeout)
                     finally:
                         obj_assets_mod.UPLOAD_LOCK.release()
                     return self._json(result, HTTPStatus.CREATED)

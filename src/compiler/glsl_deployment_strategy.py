@@ -41531,17 +41531,15 @@ class ProcessGraphGLSLDeployment(TiledObject):
                         f"recorded={incumbent_reference!r}, "
                         f"resolved={activation_fact!r}"
                     )
+                # The activation is shared by the authored caller. The call
+                # binding belongs to the current lexical fork and must cite
+                # that fork's own canonical call node.
+                binding_cell = _post_call_binding(
+                    owner.process_graph, int(node_id), reference,
+                    "constructor" if attributes.get("constructor_ref")
+                    is not None else "callsite_shell",
+                )
                 if incumbent_reference is None:
-                    # The call's ``call_binding`` row (caller scope, call
-                    # node) DERIVED from the call node's cell and the
-                    # callee's ``function_address`` cell; the activation
-                    # record DERIVED from that binding (plan 80, A2.8).  The
-                    # recursion unit stays in the fact tuple (R6).
-                    binding_cell = _post_call_binding(
-                        owner.process_graph, int(node_id), reference,
-                        "constructor" if attributes.get("constructor_ref")
-                        is not None else "callsite_shell",
-                    )
                     # A call with no binding row stands on the call node's
                     # own identity cell.
                     if binding_cell is None:

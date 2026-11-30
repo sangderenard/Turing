@@ -15,6 +15,13 @@ import numpy as np
 
 _DIGEST = re.compile(r'^[0-9a-f]{64}$')
 UPLOAD_LOCK = threading.Lock()
+# UPLOAD_LOCK is held while the body is read, so one client sending slowly
+# must not keep every other import on 503. Each receive may wait at most
+# UPLOAD_RECV_TIMEOUT seconds, and the whole body must arrive within
+# UPLOAD_GRACE_SECONDS plus length / UPLOAD_MIN_RATE seconds.
+UPLOAD_RECV_TIMEOUT = 15.0
+UPLOAD_GRACE_SECONDS = 30.0
+UPLOAD_MIN_RATE = 64 * 1024
 
 
 def upload_capacity(directory):

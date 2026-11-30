@@ -144,6 +144,33 @@ def test_http_library_isolation_and_resource_admission(tmp_path, monkeypatch):
         assert request('GET', '/api/obj_assets/' + digest + '/source') == (200, OBJ.encode())
         assert json.loads(request('GET', '/api/obj_assets/' + digest)[1])['geometry']['vertices']
         assert request('POST', '/api/obj_assets', body={'name':'Guest', 'obj':OBJ})[0] == 403
+        # A body that stalls, or trickles below the minimum rate, gets 408 and
+        # releases UPLOAD_LOCK, so the next ordinary import still succeeds.
+        import socket, time
+        def partial(parts, pause):
+            raw = socket.create_connection(('127.0.0.1', httpd.server_port), timeout=10)
+            head = ('POST /api/obj_assets HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n'
+                    'Content-Length: 100000\r\nCookie: ' + server.ACCOUNT_COOKIE + '=' + tokens[alice] + '\r\n\r\n')
+            raw.sendall(head.encode())
+            started = time.monotonic()
+            try:
+                for part in parts:
+                    raw.sendall(part); time.sleep(pause)
+            except OSError:
+                pass
+            answer = raw.recv(65536).decode('latin-1')
+            raw.close()
+            return answer.split(' ', 2)[1], time.monotonic() - started
+        monkeypatch.setattr(obj_assets, 'UPLOAD_RECV_TIMEOUT', 0.5)
+        status, elapsed = partial([b'{"name"'], 0)
+        assert status == '408' and elapsed < 5
+        monkeypatch.setattr(obj_assets, 'UPLOAD_RECV_TIMEOUT', 5.0)
+        monkeypatch.setattr(obj_assets, 'UPLOAD_GRACE_SECONDS', 0.3)
+        monkeypatch.setattr(obj_assets, 'UPLOAD_MIN_RATE', 10**12)
+        status, elapsed = partial([b'{'] * 8, 0.2)
+        assert status == '408' and elapsed < 5
+        status, raw = request('POST', '/api/obj_assets', alice, {'name':'T2','obj':OBJ})
+        assert status == 201, raw
         monkeypatch.setattr(obj_assets, 'upload_capacity', lambda _directory: 1)
         assert request('POST', '/api/obj_assets', alice, {'name':'T','obj':OBJ})[0] == 413
     finally:
