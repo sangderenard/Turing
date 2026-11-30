@@ -177,8 +177,8 @@ def test_pursued_class_keeps_lexical_qualification(module, qualname):
     finally:
         end_identity_book(token)
 
-@pytest.mark.parametrize("shadow", (False, True))
-def test_projected_constructor_class_matches_authored_method_receiver(shadow):
+@pytest.mark.parametrize("binding", ("unique", "local", "imported"))
+def test_projected_constructor_class_matches_authored_method_receiver(binding):
     from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
     from src.compiler.concordance_declarations import (
         SOURCE_CALL_ACTUAL_FORMAL, SOURCE_FUNCTION_REACHABILITY, SOURCE_VALUE_CLASS,
@@ -202,11 +202,19 @@ def root(start: int) -> int:
     root._source_pursuit_active = True
     module = "test_projected_counter"
     class_def._python_source_identity = (module, "Counter")
-    if shadow:
-        root._python_source_identity = (module, "root")
+    if binding != "unique":
+        other_module = "other_projected_counter"
         other = ast.parse("class Counter: pass").body[0]
-        other._python_source_identity = ("other_projected_counter", "Counter")
+        other._python_source_identity = (other_module, "Counter")
         tree.body.append(other)
+        root._python_source_identity = (
+            other_module if binding == "imported" else module, "root",
+        )
+        if binding == "imported":
+            namespace = {"__name__": module}
+            exec(compile(ast.Module(body=[class_def], type_ignores=[]),
+                         "<authored-counter>", "exec"), namespace)
+            root._python_bindings = {"Counter": namespace["Counter"]}
     for method in class_def.body:
         method._python_source_identity = (module, f"Counter.{method.name}")
 
