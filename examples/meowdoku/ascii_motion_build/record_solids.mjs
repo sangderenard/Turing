@@ -9,25 +9,39 @@ import {fileURLToPath} from 'node:url';
 const scene=JSON.parse(readFileSync(new URL('recordings/studio-phong-solids.json',import.meta.url),'utf8'));
 async function record(scene){
   const el=id=>document.getElementById(id),sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-  for(let i=0;el('phong-capture-start')?.disabled&&i<240;i++)await sleep(100);
-  if(el('phong-capture-start').disabled)throw Error(el('phong-capture-status').textContent);
+  for(let i=0;i<240&&el('phong-capture-start')?.disabled!==false;i++)await sleep(100);
+  if(el('phong-capture-start')?.disabled!==false)throw Error(el('phong-capture-status')?.textContent||'Studio recording controls unavailable at '+location.href);
   const set=(id,value,event='change')=>{
     const node=el(id);node.value=value;node.dispatchEvent(new Event(event,{bubbles:true}));
   };
   set('bubble-count',0);set('kind','clear');set('dice-detail',18);set('base-shape','d20');
   const materials=[...document.querySelectorAll('select')].filter(x=>[...x.options].some(o=>o.value===scene.material)).map(x=>x.id);
-  for(const id of materials)if(el(id).value!==scene.material)set(id,scene.material);
+  const materialFor=id=>id==='studio-table-material'?scene.tableMaterial:scene.material;
+  for(const id of materials)if(el(id).value!==materialFor(id))set(id,materialFor(id));
   set('marking-mode','recessed');
   set('lighting-rack-shop-dimmer',scene.shopDimmer,'input');
   set('lighting-rack-house-dimmer',scene.stageDimmer,'input');
+  for(const [role,level] of Object.entries(scene.lightLevels))set(role+'-studio-strength',level,'input');
+  set('phong-exposure',scene.exposureEV,'input');
   if(Number(el('lighting-rack-shop-dimmer-out').value)!==scene.shopDimmer||
      Number(el('lighting-rack-house-dimmer-out').value)!==scene.stageDimmer||
-     materials.some(id=>el(id)&&el(id).value!==scene.material)||el('message').textContent.includes('retained'))
+     el('studio-table-material').value!==scene.tableMaterial||Number(el('phong-exposure').value)!==scene.exposureEV||
+     Object.entries(scene.lightLevels).some(([role,level])=>Number(el(role+'-studio-strength').value)!==level)||
+     materials.some(id=>el(id)&&el(id).value!==materialFor(id))||el('message').textContent.includes('retained'))
     throw Error('Studio rejected the scene settings: '+el('message').textContent);
   set('table-left-arc',-30,'input');set('table-left-elevation',50,'input');
   set('table-right-arc',40,'input');set('table-right-elevation',25,'input');
   el('frame-marble').click();await sleep(500);
-  const {startStudioPhongRecording}=await import('./marble_studio.js');
+  const {startStudioPhongRecording,captureCurrentStudioScene}=await import('./marble_studio.js');
+  const {STUDIO_LIGHTS}=await import('./marble_light_strengths.js');
+  const lighting=captureCurrentStudioScene().state.authoring.lighting;
+  if(!lighting.table.enabled||lighting.table.material!==scene.tableMaterial||
+     lighting.shopLights.fixtures.some(f=>f.dimmer!==scene.shopDimmer))
+    throw Error('Displayed table or shop rig differs from the recording recipe.');
+  for(const {id,strengthId} of STUDIO_LIGHTS){
+    if(id in scene.lightLevels&&Number(lighting.controls[strengthId])/10!==scene.lightLevels[id]*scene.stageDimmer)
+      throw Error('Displayed light differs from the recording recipe: '+id);
+  }
   const {focusLensOnPoint}=await import('./marble_studio_dof.js');
   const samples=new Map();
   let surfacePoint=null;
