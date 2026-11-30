@@ -36,7 +36,7 @@ aside{padding:clamp(16px,2.4vw,28px);border-left:1px solid var(--line);display:f
 <input id="share-url" hidden readonly aria-label="Configuration link">
 <button type="button" id="start-camera" hidden>Start this device’s camera</button>
 <button hidden type="button" id="stop-camera">Stop camera</button>
-<dl class="readout"><div><dt>Display pass</dt><dd id="display-pass">—</dd></div><div id="fallback-row" hidden><dt>Fast-only frames</dt><dd id="fallback-count">0</dd></div><div id="learning-row" hidden><dt>Trained channel sites</dt><dd id="site-count">0</dd></div><div id="tier-row" hidden><dt title="Direct learning steps in Fast, Refined, Plastic order">Fast / Refined / Plastic updates</dt><dd id="tier-counts">0 / 0 / 0</dd></div><div id="burst-row" hidden><dt>Catch-up grants</dt><dd id="burst-count">0</dd></div><div><dt>Glyph cell</dt><dd id="cell">—</dd></div><div><dt>Grid</dt><dd id="grid">—</dd></div><div><dt>Frames/s</dt><dd id="fps">—</dd></div></dl></aside></section>
+<dl class="readout"><div><dt>Display pass</dt><dd id="display-pass">—</dd></div><div id="fallback-row" hidden><dt>Fast-only frames</dt><dd id="fallback-count">0</dd></div><div id="learning-row" hidden><dt>Trained channel sites</dt><dd id="site-count">0</dd></div><div id="tier-row" hidden><dt title="Direct learning steps in Fast, Refined, Plastic order">Fast / Refined / Plastic updates</dt><dd id="tier-counts">0 / 0 / 0</dd></div><div id="burst-row" hidden><dt title="Catch-up grants that completed learning / catch-up requests sent">Catch-up trained / requested</dt><dd id="burst-count">0 / 0</dd></div><div><dt>Glyph cell</dt><dd id="cell">—</dd></div><div><dt>Grid</dt><dd id="grid">—</dd></div><div><dt>Frames/s</dt><dd id="fps">—</dd></div></dl></aside></section>
 <footer><button type="button" id="toggle" disabled>Pause</button><span id="status" role="status">Loading checkpoint…</span><time id="time"></time></footer></main>
 <script>
 'use strict';
@@ -202,7 +202,7 @@ function resetPipeline(){
   el('tier-counts').textContent='0 / 0 / 0';
   el('fallback-count').textContent='0';
   el('site-count').textContent='0';
-  el('burst-count').textContent='0';
+  el('burst-count').textContent='0 / 0';
   el('decay-row').hidden=el('budget-row').hidden=el('impatience-row').hidden=el('clear-weights').hidden=!adaptive;
   pace();
 }
@@ -278,7 +278,7 @@ function presentSitePass(){
       el('display-pass').textContent=pipeline.display;
       el('site-count').textContent=String(pipeline.learned);
       el('tier-counts').textContent=pipeline.stats.visits.join(' / ');
-      el('burst-count').textContent=String(pipeline.stats.bursts);
+      el('burst-count').textContent=pipeline.stats.bursts+' / '+pipeline.stats.burstAttempts;
       if(still())el('time').textContent='Step '+pipeline.step;
     }
   }
@@ -296,7 +296,7 @@ function tick(t){
   presentSitePass();
   if(pipeline&&!document.hidden&&(!still()||playing)){
     pipeline.grant(playing&&!still()?lastFrame+1000/30:Infinity);
-    el('burst-count').textContent=String(pipeline.stats.bursts);
+    el('burst-count').textContent=pipeline.stats.bursts+' / '+pipeline.stats.burstAttempts;
   }
   if(still()&&pipeline?.finished)el('time').textContent='Settled · step '+pipeline.step;
   requestAnimationFrame(tick);

@@ -275,10 +275,12 @@ function train(rows){
   return selected;
 }
 
-function work(id,deadline,paced=false){
+function work(id,allowanceMs,paced=false,catchup=false){
+  const started=performance.now();let batches=0,updates=0;
   try{
-    deadline=Math.min(deadline,performance.timeOrigin+performance.now()+12);
-    while(current?.id===id&&!completed&&performance.timeOrigin+performance.now()<deadline){
+    const deadline=started+Math.max(0,Math.min(12,allowanceMs));
+    while(current?.id===id&&!completed&&performance.now()<deadline){
+      batches++;
       while(!lists[groupCursor].left)groupCursor=(groupCursor+1)%lists.length;
       const group=groupCursor,queue=lists[group];
       groupCursor=(groupCursor+1)%lists.length;
@@ -286,6 +288,7 @@ function work(id,deadline,paced=false){
       const rows=queue.slice(queue.next,queue.next+n);
       const selected=train(rows);
       if(selected){
+        updates++;
         step++;
         const trained=rows.filter((_,i)=>selected[i]>=0);
         const before=rows.map(row=>[current.groups[row],state.refined[row],state.best[row]]);
@@ -312,7 +315,7 @@ function work(id,deadline,paced=false){
         sendImage('plastic',state.best);break;
       }
     }
-  }finally{self.postMessage({type:'budgetDone'});}
+  }finally{self.postMessage({type:'budgetDone',id,currentId:current?.id,completed,catchup,batches,updates,elapsedMs:performance.now()-started});}
 }
 
 self.onmessage=async ({data})=>{
@@ -320,6 +323,6 @@ self.onmessage=async ({data})=>{
     if(data.type==='init')await initialize(data);
     else if(data.type==='decayRate')decayPercent=Math.max(0.1,Math.min(100,data.percent));
     else if(data.type==='frame')begin(data);
-    else if(data.type==='budget')work(data.id,data.deadline,data.paced);
+    else if(data.type==='budget')work(data.id,data.allowanceMs,data.paced,data.catchup);
   }catch(error){self.postMessage({type:'error',message:error.message});}
 };

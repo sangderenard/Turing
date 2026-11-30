@@ -24,9 +24,9 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable,cold=false
   let delay=0,shownAt=0,step=0,budgetMs=4,steadyPercent=5,burstPercent=20,starveMs=2000;
   let lastTrainingAt=performance.now(),lastBurstAt=0;
   const sequence=[];
-  const stats={frames:0,fastOnly:0,refined:0,plastic:0,stale:0,settled:0,submitted:0,bursts:0,coldUpdates:0,coldMagnitude:0,visits:[0,0,0]};
+  const stats={frames:0,fastOnly:0,refined:0,plastic:0,stale:0,settled:0,submitted:0,bursts:0,burstAttempts:0,emptyBursts:0,trainingUpdates:0,coldUpdates:0,coldMagnitude:0,visits:[0,0,0]};
   function dispatch(){
-    if(!worker||!ready||busy||!latest||sent===latest.revision)return;
+    if(!worker||!ready||busy||grantPending||!latest||sent===latest.revision)return;
     const {revision,width,height,ids}=latest;
     // The fast pass reuses its buffers. Transfer only the newest requested snapshot.
     const packed=latest.packed.slice(0,ids.length*profile.refiner.pixels),groups=ids.slice();
@@ -35,12 +35,29 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable,cold=false
   }
   function close(){worker?.terminate();worker=null;latest=null;pending=null;advanced=null;}
   function fail(message){if(worker){close();onFailure(message);}}
+  function catchupBeforeDispatch(id){
+    const now=performance.now();
+    if(burstPercent<=0||delay||now-lastTrainingAt<starveMs||now-lastBurstAt<starveMs)return false;
+    const allowanceMs=Math.min(12,(1000/30)*burstPercent/100);
+    if(allowanceMs<=0)return false;
+    lastBurstAt=now;grantPending=true;
+    worker.postMessage({type:'budget',id,allowanceMs,paced:false,catchup:true});
+    return true;
+  }
   worker.onerror=e=>fail(e.message||'Site worker stopped');
   worker.onmessage=({data})=>{
     if(!worker)return;
     if(data.type==='error'){fail(data.message);return;}
     if(data.type==='ready'){fast.centers=data.coarseCenters;ready=true;dispatch();return;}
-    if(data.type==='budgetDone'){grantPending=false;return;}
+    if(data.type==='budgetDone'){
+      grantPending=false;stats.trainingUpdates+=data.updates;stats.lastBudget=data;
+      if(data.catchup){
+        stats.burstAttempts++;
+        if(data.updates)stats.bursts++;
+        else stats.emptyBursts++;
+      }
+      dispatch();return;
+    }
     if(data.type==='coldDecoder'){
       fastKernels.bindColdDecoder(data.decoder);stats.coldUpdates++;
       stats.coldMagnitude=data.decoder.reduce((largest,value)=>Math.max(largest,Math.abs(value)),0);
@@ -55,7 +72,7 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable,cold=false
       }
       return;
     }
-    if(data.type==='refined'){busy=false;dispatch();}
+    if(data.type==='refined'){busy=false;if(!catchupBeforeDispatch(data.id))dispatch();}
     if(data.id!==latest?.revision){stats.stale++;return;}
     if(data.visits)stats.visits=data.visits;
     if(data.type==='settled'){stats.settled=data.id;return;}
@@ -79,13 +96,13 @@ function createSitePipeline(profile,fastKernels,onFailure,onAvailable,cold=false
       else if(ms&&pending){sequence.push(pending);pending=null;}
     },
     grant(nextFrame){
-      if(!worker||!ready||grantPending||!latest||stats.settled===latest.revision)return;
+      if(!worker||!ready||busy||sent!==latest?.revision||grantPending||!latest||stats.settled===latest.revision)return;
       const now=performance.now();
       const allowance=trainingAllowance(now,nextFrame,paintCost,budgetMs,steadyPercent,burstPercent,starveMs,lastTrainingAt,lastBurstAt);
       if(delay&&(busy||sequence.length||now-shownAt<delay))return;
       if(allowance.ms<=0)return;
-      if(allowance.forced){lastBurstAt=now;stats.bursts++;}
-      grantPending=true;worker.postMessage({type:'budget',id:latest.revision,deadline:performance.timeOrigin+now+allowance.ms,paced:delay>0});
+      if(allowance.forced)lastBurstAt=now;
+      grantPending=true;worker.postMessage({type:'budget',id:latest.revision,allowanceMs:allowance.ms,paced:delay>0,catchup:allowance.forced});
     },
     push(snapshot){
       if(latest?.revision===snapshot.revision)return false;
