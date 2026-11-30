@@ -1,0 +1,7 @@
+# 2026-11-30 — Directly returned linked bytes concat
+
+On cd86f3de, the reduced wrapper's child had a verified owned bytes return. Root sequence 2 had no public data formal, although the defining Call's actual data slot, result and Ret all named 2. Its other four descriptor members were already root formals. The public C emitter refused an unverified ownership escape. The existing linked frame ledger names the exact caller and child SSA cells for each of the five members, and the source-call relay names the authored root call and the child's returned expression.
+
+On bfa91763 the forwarding writer admits the root data formal only after matching the validated child, sole normal return, exact live call, all five descriptor cells and their concrete uses. The parent descriptor and child frame agree; corrupting a binding, capacity write or source class invalidates the public result. The existing local-bytearray forwarding path keeps its leased storage evidence.
+
+Windows, service Python 3.11.18. Fresh tests/test_linked_owned_bytes_concat_capacity.py and tests/test_forwarded_local_bytes.py passed all 3 tests in 28.14 s. The C output compiled and matched dictionary + data twice each for empty, binary including 0x00 and 0xff, and 256-octet data, with output lengths 0, 5 and 257. The borrowed fixed result and existing real header/Fortran controls passed. The same six native executions passed on the independently reloaded repository SSA checkpoint bb4c9e5d9d231e76f07594f7765cd1364e5750854686afc3eebac25359d7b758. This receipt covers the reduced linked wrapper.
