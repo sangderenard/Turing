@@ -10,8 +10,10 @@ import pytest
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT));sys.path.insert(0,str(ROOT/"examples"))
 from meowdoku.studio_mesh_bake import StudioMeshBake
-from meowdoku.studio_cuboid_union import build_cuboid_union
+from meowdoku.studio_cuboid_union import build_cuboid_union,native_feature_capacity
 from meowdoku.studio_mesh_manifold import NativeMeshBoundary
+from meowdoku.studio_mesh_environment import StudioMeshEnvironment,CONTACT_MODEL
+from meowdoku.studio_environment import SCHEMA
 from src.common.tensors import AbstractTensor as T
 
 
@@ -69,6 +71,41 @@ def test_touching_cuboids_become_one_exact_outer_boundary_with_internal_provenan
     assert diag["nearest_distance"]<-.7  # no false internal plane at x=1
 
 
+def test_actual_stage_programmer_union_admits_its_complete_native_boundary():
+    if not shutil.which("node"):pytest.skip("Node required")
+    script="""
+      import {stageProgrammerFaces} from './examples/meowdoku/web/marble_stage_programmer.js';
+      const parts=[];
+      stageProgrammerFaces({leftX:-6,rightX:6,backZ:-6,frontZ:6,floorY:-5,ceilingY:6},
+        {enabled:true,width:8,length:4},
+        {metal_steel:0,black_matte_paint:1,metal_aluminum:2},part=>parts.push(part));
+      console.log(JSON.stringify(parts));
+    """
+    authored=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+                                     check=True,capture_output=True,text=True).stdout)
+    faces=[];ids=[];parts=[]
+    for part in authored:
+        start=len(faces)
+        for i,face in enumerate(part["faces"]):
+            faces.append([*[tuple(v*.3048+(1.8288 if k==1 else 0) for k,v in enumerate(point))
+                            for point in face[:3]],face[3]])
+            ids.append(f'{part["id"]}:{i}')
+        parts.append({"id":part["id"],"body_id":part["bodyId"],"closed":True,
+                      "source_indices":tuple(range(start,len(faces)))})
+    mesh=StudioMeshBake.from_faces(faces,source_ids=ids,frame_id="stage-programmer-native")
+    union=build_cuboid_union(mesh,parts)
+    edges={tuple(sorted((a,b))) for tri in union.triangles for a,b in zip(tri,tri[1:]+tri[:1])}
+    assert len(union.vertices)+len(edges)+len(union.triangles)>4096
+    record={"id":"stage-programmer","bodyId":"stage-programmer","closed":True,"convex":False,
+            "vertices":union.vertices,"triangles":union.triangles,"materialIds":union.material_ids,
+            "sourceTriangleIds":union.triangle_ids,"embeddedBoundaryEvidence":union.embedded_boundary_evidence,
+            "sourceProvenance":union.to_data()}
+    assert native_feature_capacity(record)==8192
+    scene={"schema":SCHEMA,"contact_model":CONTACT_MODEL,
+           "room":{"low":[-100,-100,-100],"high":[100,100,100]},"parts":[record]}
+    assert StudioMeshEnvironment(scene).parts[0].id=="stage-programmer"
+
+
 def test_overlapping_same_body_boxes_use_exact_interval_union_not_double_volume():
     mesh,parts=source([box((-1,-1,-1),(1,1,1)),box((0,-1,-1),(2,1,1))])
     union=build_cuboid_union(mesh,parts)
@@ -112,7 +149,7 @@ def test_edge_touching_components_do_not_receive_false_embedding_certificate():
 def test_actual_shared_table_slab_legs_become_one_native_outer_union():
     from meowdoku.studio_scene_prepare import StudioSourcePart
     module=(ROOT/"examples/meowdoku/web/marble_studio_table.js").as_uri()
-    script=f"import {{studioTableFaces,defaultStudioTable}} from {json.dumps(module)};console.log(JSON.stringify(studioTableFaces(defaultStudioTable(),{{marble_clear_glass:3}})));"
+    script=f"import {{studioTableFaces,defaultStudioTable}} from {json.dumps(module)};const table={{...defaultStudioTable(),material:'marble_clear_glass',width:5.2,length:3,height:3.02,skirt:{{enabled:false,material:'black_felt'}}}};console.log(JSON.stringify(studioTableFaces(table,{{marble_clear_glass:3}})));"
     faces=json.loads(subprocess.run(["node","--input-type=module","-e",script],check=True,capture_output=True,text=True,timeout=10).stdout)
     assert len(faces)==60
     mesh,parts=source([faces[i:i+12] for i in range(0,60,12)])
