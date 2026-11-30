@@ -46,7 +46,7 @@ import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
-import { isOpaquePreviewMaterial, triangleCentres, transparentTriangleOrder } from "./marble_glass_preview.js";
+import { isOpaquePreviewMaterial, triangleCentres, transparentTriangleOrder, transparentDepthCategories } from "./marble_glass_preview.js";
 import { STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RUNTIME_MATERIAL_ROWS, STUDIO_SCENE_MATERIAL_BASE, studioMaterialExtras, studioMaterialBase, savedMaterialRows } from "./marble_materials.js";
 import {validateSceneMaterialEdits} from "./marble_scene_materials.js";
 import {createOpticalMaterialControls} from "./marble_studio_optical.js";
@@ -243,6 +243,7 @@ function transparentMesh(faces) {
   const result=mesh(faces),buffer=gl.createBuffer();
   result.buffers.push(buffer);result.indexBuffer=buffer;
   result.centres=triangleCentres(faces);result.sortAxis=null;
+  result.depthCategories=transparentDepthCategories(faces);
   result.slabFaces=new Map();
   faces.forEach((face,i)=>{if(face.tabletop)result.slabFaces.set(i,face[4][0]);});
   gl.bindVertexArray(result.vao);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);
@@ -255,7 +256,7 @@ function drawTransparent(result,modelView,setCategory=null) {
   const sortView=result.slabFaces?.size?modelView:[modelView[2],modelView[6],modelView[10]];
   if(!result.sortAxis||sortView.some((v,k)=>v!==result.sortAxis[k])) {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,result.indexBuffer);
-    const order=transparentTriangleOrder(result.centres,modelView,result.slabFaces,result.categories,TABLE_TOP_Y);
+    const order=transparentTriangleOrder(result.centres,modelView,result.slabFaces,result.depthCategories,TABLE_TOP_Y);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,order,gl.DYNAMIC_DRAW);
     result.sortedCategoryRuns=fieldCategoryRuns(result.categories,order);
     result.sortAxis=Array.from(sortView);
@@ -1112,6 +1113,7 @@ function rebuildTable() {
   tableFaces("studio",part=>{
     for(const face of withSceneCategory(part.faces,STUDIO_SCENE_PART_GROUP.table)) {
       face.tabletop=part.id==="slab";
+      if(face.tabletop)face.previewDepthCategory='table';
       table.push(face);
     }
   });

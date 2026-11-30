@@ -4599,6 +4599,105 @@ def _used_value_ids(module: IRModule) -> set[int]:
     }
 
 
+def _fold_literal_tuple_iterable_extent(function, block, instruction, book):
+    """Read an authored immutable tuple's extent before tensor registration."""
+    from ..transmogrifier.dtype_layout import python_int_literal_dtype
+    from .concordance_declarations import (
+        SOURCE_LITERAL_VALUE, SSA_CONSTANT_MATERIALIZATION, TENSOR_SSA_LOWERING,
+    )
+    from .identity_concordance import CorrelationTable, Derived, Mode
+    from .ssa_record_return_state import (
+        function_scope_of, revise_ssa_value, ssa_block_identity_cell,
+        ssa_value_identity_cell,
+    )
+
+    attrs = instruction.attributes
+    if (instruction.op != "Call" or instruction.res is None
+            or len(instruction.args) != 1
+            or attrs.get("binding") != "iterable_extent"
+            or attrs.get("tensor_operation") != "extent"
+            or attrs.get("extent_kind") != "dim"
+            or attrs.get("axis") != 0):
+        return None
+    source, = instruction.args
+    source_id = int(source.id)
+    if (attrs.get("source_value_id") != source_id
+            or any(arg.id == source_id for arg in function.args)):
+        return None
+    definitions = tuple(
+        (owner, index, definition)
+        for owner in function.blocks.values()
+        for index, definition in enumerate(owner.instrs)
+        if definition.res is not None and definition.res.id == source_id
+    )
+    if len(definitions) != 1:
+        return None
+    owner, definition_index, definition = definitions[0]
+    # This is the authored Const form emitted by _materialize_control_constants.
+    # The general constant reader normalizes numerical vectors to tuples.
+    attrs = definition.attributes
+    payload = attrs.get("value")
+    if (definition.op != Handler.Const.value or type(payload) is not tuple
+            or any(key in attrs for key in ("values", "constant", "data"))
+            or not (definition.res.accounting or {}).get("authored_constant")):
+        return None
+    if owner is block:
+        if definition_index >= next(i for i, item in enumerate(block.instrs)
+                                    if item is instruction):
+            return None
+    elif owner.name not in CorrelationTable._dominators(function).get(block.name, ()):
+        return None
+
+    materialization = book.latest_ref(SSA_CONSTANT_MATERIALIZATION, (
+        function_scope_of(function), function.name, owner.name, source_id,
+    ))
+    if materialization is None or book.page(materialization.page).cell(
+            materialization.row, materialization.column
+    ) != ("Const", str(definition.res.dtype), repr(payload)):
+        return None
+    authored = tuple(
+        cell for cell, _stage in book.edges_into(materialization)
+        if cell.page == SOURCE_LITERAL_VALUE
+        and book.latest_ref(cell.page, cell.row) == cell
+    )
+    if len(authored) != 1:
+        return None
+    literal = book.page(SOURCE_LITERAL_VALUE).cell(authored[0].row, authored[0].column)
+    if type(literal) is not tuple or repr(literal) != repr(payload):
+        return None
+    source_cell = ssa_value_identity_cell(function, source_id, book=book)
+    result = instruction.res
+    result_cell = ssa_value_identity_cell(function, result.id, book=book)
+    owner_cell = ssa_block_identity_cell(function, owner.name, book=book)
+    target_cell = ssa_block_identity_cell(function, block.name, book=book)
+    if any(cell is None for cell in (source_cell, result_cell, owner_cell, target_cell)):
+        return None
+
+    length = len(literal)
+    dtype = python_int_literal_dtype(length)
+    causes = tuple(dict.fromkeys((
+        source_cell, owner_cell, target_cell, materialization, *authored,
+    )))
+    result_cell = revise_ssa_value(
+        function, result.id, dtype=dtype, shape=(), stage=TENSOR_SSA_LOWERING,
+        sources=causes, book=book,
+        physical={"physical_dtype": dtype, "storage": "scalar", "rank": 0},
+    )
+    book.post(
+        SSA_CONSTANT_MATERIALIZATION,
+        (function_scope_of(function), function.name, block.name, int(result.id)),
+        ("Const", dtype, repr(length)), stage=TENSOR_SSA_LOWERING,
+        provenance=Derived((result_cell, *causes)), mode=Mode.CONCORD,
+    )
+    result.dtype, result.shape = dtype, ()
+    result.accounting = {
+        **(result.accounting or {}), "physical_dtype": dtype,
+        "program_abi_storage": "scalar", "program_abi_rank": 0,
+    }
+    return Instr("Const", [], result, attributes={"value": length},
+                 source_span=instruction.source_span)
+
+
 def _constant_payload(instruction: Instr) -> Any:
     if instruction.op != Handler.Const.value:
         return None
@@ -8822,6 +8921,11 @@ def lower_tensor_calls_to_repository_ssa(
             rewritten: list[Instr] = []
             for original in block.instrs:
                 lowering_at[:] = [function, original]
+                if original.attributes.get("binding") == "iterable_extent":
+                    folded = _fold_literal_tuple_iterable_extent(function, block, original, book)
+                    if folded is not None:
+                        rewritten.append(folded)
+                        continue
                 instruction = dataclasses.replace(
                     original, args=[resolve(argument) for argument in original.args]
                 )

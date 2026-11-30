@@ -9,6 +9,13 @@ export function triangleCentres(faces) {
   return faces.map(([a,b,c])=>a.map((x,k)=>(x+b[k]+c[k])/3));
 }
 
+export function transparentDepthCategories(faces) {
+  // Light-field ownership calls the tabletop "stage". Depth ordering needs
+  // the physical surface identity, without changing that receiver contract.
+  return faces.map(face=>face.previewDepthCategory??
+    (face.sceneCategory==='subject'?'subject':null));
+}
+
 export function transparentTriangleOrder(centres, modelView, slabFaces, categories, tableTopY = -1) {
   // OpenGL view space looks down -Z: more negative is farther away.
   // A centroid sort improves crossing shells, but is not order-independent

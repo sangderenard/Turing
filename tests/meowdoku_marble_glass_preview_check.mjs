@@ -1,6 +1,6 @@
 import {defaultStudioTable,studioTableFaces} from '../examples/meowdoku/web/marble_studio_table.js';
 import assert from "node:assert/strict";
-import {isOpaquePreviewMaterial,triangleCentres,transparentTriangleOrder} from "../examples/meowdoku/web/marble_glass_preview.js";
+import {isOpaquePreviewMaterial,triangleCentres,transparentTriangleOrder,transparentDepthCategories} from "../examples/meowdoku/web/marble_glass_preview.js";
 assert(isOpaquePreviewMaterial(0,1),"opaque materials retain opaque pass");
 assert(!isOpaquePreviewMaterial(1,0),"dielectric glass uses transparent pass");
 assert(!isOpaquePreviewMaterial(0,.5),"ordinary alpha material retains transparency");
@@ -18,11 +18,16 @@ assert.equal(transparentTriangleOrder([],identity).length,0);
 // whose projection it covers. The two disjoint objects still have a known
 // order from which side of the tabletop the eye occupies.
 const crossingCentres=[[0,-1,1],[0,-.5,0]];
+const depthCategories=transparentDepthCategories([
+  Object.assign([], {sceneCategory:'stage',previewDepthCategory:'table'}),
+  Object.assign([], {sceneCategory:'subject'}),
+]);
+assert.deepEqual(depthCategories,['table','subject']);
 const above=[...identity];above[13]=-1;above[14]=-2;
-assert.deepEqual([...transparentTriangleOrder(crossingCentres,above,null,['table','subject'])],
+assert.deepEqual([...transparentTriangleOrder(crossingCentres,above,null,depthCategories)],
   [0,1,2,3,4,5]);
 const below=[...identity];below[13]=2;below[14]=-2;
-assert.deepEqual([...transparentTriangleOrder(crossingCentres,below,null,['table','subject'])],
+assert.deepEqual([...transparentTriangleOrder(crossingCentres,below,null,depthCategories)],
   [3,4,5,0,1,2]);
 // Keep both sides of the slab and blend its exits first, also when the
 // camera crosses the tabletop without rotating. Other meshes keep their slots.
