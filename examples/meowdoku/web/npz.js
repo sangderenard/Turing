@@ -47,6 +47,60 @@ async function inflateRaw(bytes) {
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
+async function inflateRawBounded(bytes,expected){
+  const reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+  const chunks=[];let length=0;
+  try{
+    for(;;){
+      const {value,done}=await reader.read();if(done)break;
+      length+=value.length;
+      if(length>expected)throw new Error("ZIP member exceeds its declared length");
+      chunks.push(value);
+    }
+  }catch(error){await reader.cancel().catch(()=>{});throw error;}
+  if(length!==expected)throw new Error("ZIP member length mismatch");
+  const out=new Uint8Array(length);let offset=0;
+  for(const chunk of chunks){out.set(chunk,offset);offset+=chunk.length;}
+  return out;
+}
+
+// Read selected text members of an ordinary ZIP through the same central
+// directory and raw-DEFLATE path used by saved HDR .npz exposures. No paths
+// are extracted; each member is checked against its declared length while inflating.
+export async function readZipTextMembers(buffer, predicate) {
+  if(typeof predicate!=="function")throw new TypeError("ZIP selection is required");
+  const bytes=new Uint8Array(buffer),view=new DataView(buffer);
+  const eocd=findEndOfCentralDirectory(view,bytes),count=view.getUint16(eocd+10,true);
+  let offset=view.getUint32(eocd+16,true);
+  const entries=[];
+  for(let i=0;i<count;i++){
+    if(offset+46>bytes.length||view.getUint32(offset,true)!==0x02014b50)
+      throw new Error("malformed ZIP central directory");
+    const flags=view.getUint16(offset+8,true),method=view.getUint16(offset+10,true);
+    const packed=view.getUint32(offset+20,true),size=view.getUint32(offset+24,true);
+    const nameLength=view.getUint16(offset+28,true),extra=view.getUint16(offset+30,true),comment=view.getUint16(offset+32,true);
+    const local=view.getUint32(offset+42,true),end=offset+46+nameLength+extra+comment;
+    if(end>bytes.length)throw new Error("truncated ZIP central directory");
+    const name=textDecoder.decode(bytes.subarray(offset+46,offset+46+nameLength));offset=end;
+    if(!predicate(name))continue;
+    if(flags&1||![0,8].includes(method)||size===0xffffffff||packed===0xffffffff)
+      throw new Error(`unsupported ZIP entry ${name}`);
+    if(local+30>bytes.length||view.getUint32(local,true)!==0x04034b50)
+      throw new Error("malformed ZIP member header");
+    const start=local+30+view.getUint16(local+26,true)+view.getUint16(local+28,true);
+    if(start+packed>bytes.length)throw new Error("truncated ZIP member");
+    entries.push({name,method,packed,size,start});
+  }
+  const out=new Map();
+  for(const entry of entries){
+    const compressed=bytes.subarray(entry.start,entry.start+entry.packed);
+    const raw=entry.method===0?compressed:await inflateRawBounded(compressed,entry.size);
+    if(raw.length!==entry.size)throw new Error(`ZIP member length mismatch: ${entry.name}`);
+    if(out.has(entry.name))throw new Error(`duplicate ZIP member: ${entry.name}`);
+    out.set(entry.name,textDecoder.decode(raw));
+  }
+  return out;
+}
 
 // Returns a Map of array name -> { data, shape, dtype }.
 export async function parseNpz(buffer, arrayNames = null) {
