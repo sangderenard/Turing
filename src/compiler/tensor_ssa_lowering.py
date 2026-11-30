@@ -8173,11 +8173,12 @@ def lower_tensor_calls_to_repository_ssa(
             "broadcast_int64": frozenset({0, 1}),
             "create_arange_int64": frozenset({3}),
             "cast_double_to_int64_values": frozenset({1}),
+            "cast_bool_to_int64_values": frozenset({1}),
         }.get(callee, frozenset())
-        # broadcast_bool is the one kernel whose Boolean buffers are their
-        # own one-byte spans, not the double-backed 0.0/1.0 masks above.
+        # These formals have one-byte Boolean buffers.
         bool_buffer_positions = {
             "broadcast_bool": frozenset({0, 1}),
+            "cast_bool_to_int64_values": frozenset({0}),
         }.get(callee, frozenset())
         for position, value in enumerate((*arguments, result)):
             typed_kernel_physical = (
@@ -15226,9 +15227,21 @@ def lower_tensor_calls_to_repository_ssa(
                         rewritten.extend(prefix)
                         rewritten.append(instruction)
                         continue
+                    native_bool_cast = (
+                        operation == "to_dtype"
+                        and dtype_hint in {"int64", "long"}
+                        and copy_source_fact is not None
+                        and copy_source_fact.dtype == "bool"
+                        and copy_source_fact.physical_dtype == "bool"
+                        and copy_source_fact.storage == "span"
+                        and copy_source_fact.rank == 1
+                        and source_descriptor is not None
+                        and source_descriptor.metadata_state == "dynamic"
+                    )
                     if (
                         operation == "to_dtype"
                         and dtype_hint in {"int64", "long"}
+                        and not native_bool_cast
                         and (
                             (source_descriptor is not None
                              and (source_descriptor.metadata_state == "dynamic"
@@ -15271,8 +15284,11 @@ def lower_tensor_calls_to_repository_ssa(
                         and type(copy_source_fact.rank) is int
                         and copy_source_fact.rank > 0
                     )
-                    if genuine_integer_cast:
-                        callee = "cast_double_to_int64_values"
+                    if genuine_integer_cast or native_bool_cast:
+                        callee = (
+                            "cast_bool_to_int64_values" if native_bool_cast
+                            else "cast_double_to_int64_values"
+                        )
                         selected_cast = reference.module.functions.get(callee)
                         if (
                             selected_cast is None
@@ -15305,13 +15321,23 @@ def lower_tensor_calls_to_repository_ssa(
                         pointer_origins = tuple(imported_origins.get(
                             int(formal.id),
                         ) for formal in typed_formals)
+                        count_formal = selected_cast.args[2]
+                        count_origin = imported_origins.get(int(count_formal.id))
                         if (
-                            any(fact is None or cell is None for fact, cell
+                            (native_bool_cast and (
+                                count_formal.dtype != "int32"
+                                or count_origin is None
+                                or count_origin[1] != "argument"
+                                or not str(count_origin[2]).startswith("i32 ")
+                            ))
+                            or any(fact is None or cell is None for fact, cell
                                 in zip(typed_facts, typed_cells, strict=True))
                             or any(origin is None or origin[1] != "argument"
                                    or not str(origin[2]).startswith("ptr ")
                                    for origin in pointer_origins)
-                            or typed_facts[0].physical_dtype != "float64"
+                            or typed_facts[0].physical_dtype != (
+                                "bool" if native_bool_cast else "float64"
+                            )
                             or typed_facts[1].physical_dtype != "int64"
                         ):
                             raise ValueError(
@@ -15375,6 +15401,29 @@ def lower_tensor_calls_to_repository_ssa(
                         ))
                     else:
                         count = need_count(source, source_count)
+                        if native_bool_cast:
+                            geometry = _dynamic_tensor_geometry_evidence(
+                                module, function, int(source.id), pending=prefix,
+                            )
+                            if (
+                                count is None or geometry is None
+                                or str(count.dtype) != "int32"
+                                or tuple(int(value.id) for value in geometry[0]) != (
+                                    source_descriptor.shape_value_id,
+                                    source_descriptor.rank_value_id,
+                                    source_descriptor.element_count_value_id,
+                                )
+                                or int(count.id) != source_descriptor.element_count_value_id
+                                or tensor_table.by_id(int(result.id)) is None
+                                or not has_private_region_result(result)
+                            ):
+                                shortfalls.append(TensorSSALoweringShortfall(
+                                    function_name, block_name, operation,
+                                    "Boolean to int64 cast requires exact input geometry "
+                                    "and a private result lifetime",
+                                ))
+                                rewritten.append(instruction)
+                                continue
                         if count is not None:
                             # Program: dynamic arange -> to_dtype(float64) ->
                             # sum.  The cast kernel writes one output element
@@ -15517,7 +15566,7 @@ def lower_tensor_calls_to_repository_ssa(
                                            for origin in typed_origins)
                                     or input_fact.physical_dtype !=
                                     live_source_fact.physical_dtype
-                                    or (callee == "cast_double_to_int64_values"
+                                    or ((genuine_integer_cast or native_bool_cast)
                                         and output_physical != "int64")
                                 ):
                                     raise ValueError(

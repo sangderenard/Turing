@@ -1045,6 +1045,12 @@
         for (int i = 0; i < n; ++i) out[i] = (double)((long long)a[i]);
     }
 
+    void cast_bool_to_int64_values(const uint8_t* a, int64_t* out, int n) {
+        for (int i = 0; i < n; ++i) {
+            out[i] = a[i] != 0;
+        }
+    }
+
     /* NumPy's float64 -> int64 astype truncates finite in-range values and
        writes INT64_MIN for NaN, infinity, or an out-of-range value. Guard
        before the C conversion so those inputs never invoke undefined behavior.

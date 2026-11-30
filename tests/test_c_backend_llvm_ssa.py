@@ -78,6 +78,7 @@ _REAL_TRANSLATED_SYMBOLS = {
     # out rather than derived from TRANSLATIONS.
     "cast_double_to_int_values",
     "cast_double_to_int64_values",
+    "cast_bool_to_int64_values",
     "cast_double_to_float_values",
     "cast_double_to_bool_values",
     "cast_double_to_double_values",
@@ -904,6 +905,27 @@ def test_counted_float64_to_int64_cast_matches_numpy_and_llvm(llvm_engine):
         expected,
     )
     np.testing.assert_array_equal(np.asarray(llvm_output, dtype=np.int64), expected)
+
+
+@pytest.mark.parametrize("values", [[], [0], [1], [1, 0, 1], [0, 0x02, 0xff, 1]])
+def test_counted_bool_to_int64_cast_matches_numpy_and_llvm(llvm_engine, values):
+    count = len(values)
+    capacity = count + 1
+    expected = np.asarray(values, dtype=np.uint8).view(np.bool_).astype(np.int64)
+    c_input = ffi.new("unsigned char[]", [*values, 1])
+    c_output = ffi.new("long long[]", [-1] * capacity)
+    C.cast_bool_to_int64_values(c_input, c_output, count)
+    llvm_input = (ctypes.c_uint8 * capacity)(*values, 1)
+    llvm_output = (ctypes.c_int64 * capacity)(*([-1] * capacity))
+    _llvm_function(
+        llvm_engine, "cast_bool_to_int64_values",
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_int32,
+    )(llvm_input, llvm_output, count)
+    np.testing.assert_array_equal(list(c_output)[:count], expected)
+    np.testing.assert_array_equal(list(llvm_output)[:count], expected)
+    assert c_output[count] == llvm_output[count] == -1
+    assert list(c_input) == list(llvm_input) == [*values, 1]
 
 
 def test_handwritten_sum_and_arange_ssa_match_real_c_kernels(llvm_engine):

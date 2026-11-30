@@ -98,6 +98,7 @@ C_SSA_OUTPUT_ARGUMENTS = {
     "increment_mask_double": 0,
     "cast_double_to_int_values": 1,
     "cast_double_to_int64_values": 1,
+    "cast_bool_to_int64_values": 1,
     "cast_double_to_float_values": 1,
     "cast_double_to_double_values": 1,
     "cast_int64_to_double_values": 1,
@@ -148,6 +149,7 @@ C_SSA_I64_POINTER_ARGUMENTS = {
     "broadcast_int64": (0, 1),
     "cast_int64_to_double_values": (0,),
     "cast_double_to_int64_values": (1,),
+    "cast_bool_to_int64_values": (1,),
     "index_select_int64_indices_int64": (0, 1, 5),
     "index_select_double_indices_int64": (5,),
     "create_arange_int64": (3,),
@@ -172,6 +174,7 @@ C_SSA_POINTER_ARRAY_ARGUMENTS = {
 # memory in LLVM).  An opaque ``ptr`` loses that, as it loses int64 above.
 C_SSA_BOOL_POINTER_ARGUMENTS = {
     "broadcast_bool": (0, 1),
+    "cast_bool_to_int64_values": (0,),
 }
 
 
@@ -299,6 +302,7 @@ _C_FUNCTION_ROLES = {
     "increment_mask_double": "tensor_kernel",
     "cast_double_to_int_values": "tensor_kernel",
     "cast_double_to_int64_values": "tensor_kernel",
+    "cast_bool_to_int64_values": "tensor_kernel",
     "cast_double_to_float_values": "tensor_kernel",
     "cast_double_to_double_values": "tensor_kernel",
     "cast_int64_to_double_values": "tensor_kernel",
@@ -2513,6 +2517,30 @@ exit:
   ret void
 }
 
+define internal void @cast_bool_to_int64_values(ptr %a, ptr %out, i32 %n) {
+entry:
+  br label %loop.header
+
+loop.header:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop.body ]
+  %continue = icmp slt i32 %i, %n
+  br i1 %continue, label %loop.body, label %exit
+
+loop.body:
+  %i64 = sext i32 %i to i64
+  %a.ptr = getelementptr inbounds i1, ptr %a, i64 %i64
+  %out.ptr = getelementptr inbounds i64, ptr %out, i64 %i64
+  %byte = load i8, ptr %a.ptr, align 1
+  %value = icmp ne i8 %byte, 0
+  %integer = zext i1 %value to i64
+  store i64 %integer, ptr %out.ptr, align 8
+  %i.next = add i32 %i, 1
+  br label %loop.header
+
+exit:
+  ret void
+}
+
 define internal void @cast_double_to_int64_values(ptr %a, ptr %out, i32 %n) {
 entry:
   br label %loop.header
@@ -4132,6 +4160,12 @@ TRANSLATIONS = (
         "cast_double_to_int64_values",
         ("int", "long", "long_cast", "to_dtype"),
         "float64-storage to signed-int64 storage cast",
+    ),
+    CBackendLLVMSSA(
+        "cast_bool_to_int64_values",
+        "cast_bool_to_int64_values",
+        ("to_dtype",),
+        "Boolean-storage to signed-int64 storage cast",
     ),
     CBackendLLVMSSA(
         "cast_double_to_float_values",
