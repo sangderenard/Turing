@@ -20222,12 +20222,10 @@ def _normalize_lexical_values(
             ))
             if normal_bindings:
                 # The exception ingester selected only direct protected-body
-                # assignments whose handlers all end in authored Raise, with
-                # no else/finally.  The generated exception_raise barrier is
-                # the last edge before a normal successor.  Keep its exact
-                # producer/handler/operation cells on one concordance row;
-                # a lexical read may resume that producer only after this
-                # barrier has been reduced and proved terminal on error.
+                # assignments whose handlers end in Raise or Return, with
+                # no else/finally. _compress_one's handler returns an error
+                # result. Its protected columns value is visible only after
+                # both the exception and pending-return barriers have closed.
                 from ...compiler.concorded_literals import origin_cell
                 from ...compiler.concordance_declarations import (
                     SOURCE_ACTIVITY_NODE, SOURCE_EXCEPTION_INGESTION,
@@ -20239,13 +20237,14 @@ def _normalize_lexical_values(
                 )
 
                 book = current_identity_book()
-                barrier_id = int(id(body_statement))
+                raise_barrier = getattr(body_statement, "_turing_exception_raise_barrier", body_statement)
+                barrier_id = int(id(raise_barrier))
                 barrier_cell = node_identity_cell(graph, barrier_id)
                 ingestion = getattr(
                     body_statement, "_turing_ingestion_conversion_cell", None,
                 )
                 terminal_operations = []
-                for member in body_statement.body:
+                for member in raise_barrier.body:
                     for call in ast.walk(member):
                         if not isinstance(call, ast.Call) or id(call) not in graph.G:
                             continue
@@ -20301,6 +20300,28 @@ def _normalize_lexical_values(
                     if (wrapper_span == barrier_span
                             or (barrier_span, "body") not in terminal_owners):
                         return id(body_statement)
+                    return_proof = ()
+                    if raise_barrier is not body_statement:
+                        from ...compiler.concordance_declarations import SOURCE_ACTIVITY_EDGE, SOURCE_TERMINAL_RETURN
+                        if (len(body_statement.body) != 1
+                                or not isinstance(body_statement.body[0], ast.Return)
+                                or body_statement.orelse):
+                            return id(body_statement)
+                        guarded_return = body_statement.body[0]
+                        successor, successor_binding = activity_binding(
+                            graph, id(body_statement), book=book, scope=activity_scope,
+                        )
+                        from ...transmogrifier.graph.graph_express2 import post_source_span
+                        occurrence = post_source_span(None, guarded_return)
+                        terminal_return = book.latest_ref(SOURCE_TERMINAL_RETURN, (activity_scope, occurrence))
+                        flow = (book.latest_ref(SOURCE_ACTIVITY_EDGE, (
+                            activity_scope, barrier_points[1], successor[0], "flow",
+                        )) if successor else None)
+                        if (successor_binding is None or terminal_return is None or flow is None
+                                or (successor[0].row[1], "body") not in book.page(SOURCE_TERMINAL_RETURN).cell(
+                                    terminal_return.row, terminal_return.column)[2]):
+                            return id(body_statement)
+                        return_proof = (successor_binding, terminal_return, flow)
                     ingestion_causes = {
                         source for source, _stage in book.edges_into(ingestion)
                     }
@@ -20313,7 +20334,7 @@ def _normalize_lexical_values(
                                        or exit_cell.page != SOURCE_SPAN
                                        or book.page(SOURCE_SPAN).cell(
                                            exit_cell.row, exit_cell.column,
-                                       ).kind != "Raise"
+                                       ).kind not in ({"Raise", "Return"} if return_proof else {"Raise"})
                                        for exit_cell in exits)):
                             continue
                         producer_cell = node_identity_cell(graph, producer_id)
@@ -20343,13 +20364,13 @@ def _normalize_lexical_values(
                             (name, binding_cell, producer_cell, try_cell,
                              tuple(exits), barrier_cell, terminal, ingestion,
                              wrapper_activity, producer_activity,
-                             barrier_activity, terminal_activity),
+                             barrier_activity, terminal_activity, *return_proof),
                             stage=_REDUCTION,
                             provenance=_Derived(tuple(dict.fromkeys((
                                 binding_cell, producer_cell, try_cell,
                                 *exits, barrier_cell, terminal, ingestion,
                                 wrapper_activity, producer_activity,
-                                barrier_activity, terminal_activity,
+                                barrier_activity, terminal_activity, *return_proof,
                             )))),
                             mode=_Mode.CONCORD,
                         )

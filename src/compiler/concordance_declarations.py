@@ -714,7 +714,8 @@ SOURCE_EXCEPTION_NORMAL_BINDING = declare_page(
         RowField("producer", K.VALUE_ID),
     ), tuple,
 )  # (name, NAME_BINDING, producer, Try, terminating handlers, barrier,
-   #  exception_raise, ingestion, wrapper/producer/barrier/terminal activity)
+   #  exception_raise, ingestion, wrapper/producer/barrier/terminal activity,
+   #  optional returning-handler guard activity, terminal return and flow)
 SOURCE_EXCEPTION_NODE = declare_page("source_exception_node", (
     RowField("source", K.PAGE_REF),
 ), object)  # exact generated ingestion node -> exception conversion
