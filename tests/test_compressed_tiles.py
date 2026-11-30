@@ -1,11 +1,89 @@
 from __future__ import annotations
 
+import gc
+import multiprocessing
 import os
+from pathlib import Path
+import subprocess
 import sys
 
 import pytest
 
 from src.compiler.compressed_tiles import CompressedTable, DiskTile, DiskTileStore, DiskPackedIndex, DiskTileDirectory
+
+
+def test_disk_tile_store_recovers_crash_and_preserves_live_readers(tmp_path):
+    legacy = tmp_path / "identity_tiles_abcdefgh"
+    legacy.mkdir()
+    product = legacy / "0000000000000000.tile"
+    product.write_bytes(b"legacy")
+    program = """
+from src.compiler.compressed_tiles import DiskTileStore
+import sys
+store = DiskTileStore(sys.argv[1])
+tile = store.write(b'child', 1, compress=False)
+print(store.path, flush=True)
+input()
+print(tile.decode().decode(), flush=True)
+input()
+"""
+    with subprocess.Popen([sys.executable, "-c", program, str(tmp_path)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            child_store = Path(child.stdout.readline().strip())
+            assert child_store.parent == tmp_path
+            owner = DiskTileStore(tmp_path)
+            survivor = owner.write(b"survivor", 1, compress=False)
+            owner_path = Path(owner.path)
+            del owner
+            child.stdin.write("\n")
+            child.stdin.flush()
+            assert child.stdout.readline().strip() == "child"
+        finally:
+            child.kill()
+            child.wait(timeout=15)
+    assert child_store.exists()
+    next_owner = DiskTileStore(tmp_path)
+    assert not child_store.exists()
+    assert survivor.decode() == b"survivor"
+    assert product.read_bytes() == b"legacy"
+    del survivor, next_owner
+    gc.collect()
+    assert not owner_path.exists()
+    assert list(tmp_path.iterdir()) == [legacy]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires a fork-inherited store")
+def test_inherited_tile_stays_readable_after_parent_release(tmp_path):
+    def read_in_child(tile, pipe):
+        pipe.recv()
+        pipe.send(tile.decode())
+
+    store = DiskTileStore(tmp_path)
+    path = Path(store.path)
+    tile = store.write(b"inherited", 1, compress=False)
+    context = multiprocessing.get_context("fork")
+    parent, child = context.Pipe()
+    process = context.Process(target=read_in_child, args=(tile, child))
+    process.start()
+    try:
+        child.close()
+        del tile, store
+        gc.collect()
+        concurrent = DiskTileStore(tmp_path)
+        assert path.exists()
+        parent.send(True)
+        assert parent.poll(15)
+        assert parent.recv() == b"inherited"
+        process.join(15)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+        parent.close()
+    next_owner = DiskTileStore(tmp_path)
+    assert not path.exists()
 
 
 def test_disk_directory_has_fixed_residency_and_exact_mutable_headers(tmp_path):
