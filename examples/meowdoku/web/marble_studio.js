@@ -679,6 +679,20 @@ function refreshSceneMesh(){
 }
 function setupObjSubjects(run) {
   if(!$('obj-asset'))return;
+  const uploadObjAsset=async readPayload=>{
+    const identityResponse=await fetch('/api/whoami',{cache:'no-store'});
+    if(!identityResponse.ok)throw new Error(`Cannot check Studio upload access (HTTP ${identityResponse.status})`);
+    const identity=await identityResponse.json();
+    if(!identity.capabilities?.includes('studio_write'))
+      throw new Error('Sign in with Studio write access to upload an OBJ or scene ZIP. Public library subjects remain available.');
+    const response=await fetch('/api/obj_assets',{method:'POST',headers:{'Content-Type':'application/json','X-Meowdoku-Marble':'1'},
+      body:JSON.stringify(await readPayload())});
+    if(!response.headers.get('content-type')?.toLowerCase().includes('application/json'))
+      throw new Error(`OBJ upload HTTP ${response.status}: the server or proxy returned a non-JSON response`);
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
+    return result;
+  };
   const assertIdle=()=>{
     if(!$('photo-cancel').disabled||$('live-rays')?.checked||$('preview-engine').value==='particle')
       throw new Error('Finish the exposure and select the visual preview with live rays off before replacing the subject.');
@@ -697,6 +711,7 @@ function setupObjSubjects(run) {
     $('coverage').value='0';$('band-count').value='0';$('object-name').value=asset.name;
     opticalControls?.restore({});
     rebuild();syncMaterial();objectEdited();
+    $('frame-marble').click();
     objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; optical closure is checked at exposure. Mechanics are unavailable.${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
   };
   $('obj-refresh').addEventListener('click',()=>run(refreshObjSubjects));
@@ -705,9 +720,7 @@ function setupObjSubjects(run) {
     assertIdle();
     const file=$('obj-file').files[0],mtl=$('obj-mtl').files[0];
     if(!file)throw new Error('Choose an OBJ file');
-    const response=await fetch('/api/obj_assets',{method:'POST',headers:{'Content-Type':'application/json','X-Meowdoku-Marble':'1'},
-      body:JSON.stringify({name:file.name,obj:await file.text(),...(mtl?{mtl:await mtl.text()}:{})})});
-    const result=await response.json();if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
+    const result=await uploadObjAsset(async()=>({name:file.name,obj:await file.text(),...(mtl?{mtl:await mtl.text()}:{})}));
     await refreshObjSubjects(result.digest);await useSubject(result.digest);
   }));
   $('scene-zip').addEventListener('change',()=>run(async()=>{
@@ -721,10 +734,7 @@ function setupObjSubjects(run) {
   $('scene-open').addEventListener('click',()=>run(async()=>{
     assertIdle();const selected=sceneArchive?.[Number($('scene-variant').value)];
     if(!selected)throw new Error('Choose a scene from the ZIP');
-    const response=await fetch('/api/obj_assets',{method:'POST',
-      headers:{'Content-Type':'application/json','X-Meowdoku-Marble':'1'},
-      body:JSON.stringify({name:selected.name,obj:selected.obj,...(selected.mtl?{mtl:selected.mtl}:{})})});
-    const result=await response.json();if(!response.ok)throw new Error(result.error||`Scene upload HTTP ${response.status}`);
+    const result=await uploadObjAsset(async()=>({name:selected.name,obj:selected.obj,...(selected.mtl?{mtl:selected.mtl}:{})}));
     const asset=await ensureObjAsset(result.digest);
     importedSceneAsset=asset;sceneGeometryCache.clear();updateSceneMaterialRows();importedSceneKey='';refreshSceneMesh();
     photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;
