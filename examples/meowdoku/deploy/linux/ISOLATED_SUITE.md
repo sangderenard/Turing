@@ -22,6 +22,19 @@ PYTHON=/srv/powershell/srv/service-venv/bin/python
 
 Change the paths to select another checkout or retained native directory. Use `--first-port` to select four available consecutive TCP ports. The default is 38660. Stop each owner-selected test process when its acceptance finishes. This profile does not register itself with Apache. All roles start stopped. The blank Nodus host uses its private authenticated loopback console, and the mirror reads that console through the prebuilt ARM64 canvas library. The task worker uses an empty private queue with no cron port or hosted accounts. For independent interactive tests, use separate staging roots, port ranges and web copies.
 
+### Studio module and geometry admission
+
+The `--spectral PATH` profile option sets the web roles' existing `SPECTRAL_ANALYZER_ROOT`. Point it to a complete private Spectral source release containing the matching Python extension beside `camera_designer/`. The A1 receipt used CPython 3.12.3, Spectral native sources `19c847eecb05a436a36794304366b2fdcf3880f3`, GCC, the selected service interpreter's pybind11, system Eigen at `/usr/include/eigen3`, and system OpenGL linkage for symbols shared by the CPU extension. The native WGL context factory is unavailable on Linux. The isolated build used:
+
+```sh
+cmake -S "$SPECTRAL/csrc" -B "$SPECTRAL/build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF -DEIGEN_INCLUDE_DIR=/usr/include/eigen3 \
+  -DPython3_EXECUTABLE="$PYTHON"
+cmake --build "$SPECTRAL/build" --config Release --target _spectral_kernels --parallel 1
+```
+
+The verified ARM64 module `_spectral_kernels.cpython-312-aarch64-linux-gnu.so` had SHA-256 `10d08c9bc68474e37437e565fad14484d080031d35a6bd8ec39e68b7045346ef`. The installed A1 Sessions instance passed that selected path to its PhotoJobs instance. PhotoJobs admitted all 45,091 triangles of the saved MRP1. The native CPU ray returned 23 columns through Nodus; the separate CPU virtual-film reference produced a 16×16 PNG, with 65 nonblack display pixels. The ordinary PhotoJobs exposure worker still calls its desktop OpenGL context, shutter/sensor estimator and HDR texture readback. Neither the module selection nor this admission changes that worker. Keep the private stage separate from installed application trees until the owner promotes a complete release.
+
 To include the idle mail role, supply `--mail-turing PATH` to the generator, pointing to the checkout containing `examples/meowdoku/deploy/mail_service.py`. Under the stage create `mail/config.json` containing:
 
 ```json

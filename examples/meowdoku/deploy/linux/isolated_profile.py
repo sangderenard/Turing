@@ -17,6 +17,7 @@ def main():
     parser.add_argument("root", type=Path)
     for name in ("turing", "speaktome", "engine-toy", "python", "nodus", "native"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--spectral", type=Path, help="staged Spectral tree containing the service Python native module")
     parser.add_argument("--mail-turing", type=Path, help="Python source tree containing the mail service")
     parser.add_argument("--first-port", default=38660, type=int,
                         help="four consecutive private loopback ports for the two sites, console and mirror")
@@ -61,6 +62,12 @@ def main():
                               python=py, code_root=turing, bind="127.0.0.1", port=args.first_port + index,
                               state_dir=str(state), accounts_db=str(state / "sql/accounts.db"),
                               args=["--condition-dir", str(state / "condition"), "--no-wasm", "--web-dir", str(web)]))
+    if args.spectral:
+        spectral = args.spectral.resolve(strict=True)
+        if not (spectral / "camera_designer/studio_photo_geometry.py").is_file():
+            parser.error("Spectral staging tree must contain the Studio geometry validator")
+        for instance in instances:
+            instance["env"] = {"SPECTRAL_ANALYZER_ROOT": str(spectral)}
     worker = root / "worker"
     instances.append(dict(name="acceptance-worker", kind="command", code_root=turing, state_dir=str(worker),
                           args=[py, "examples/meowdoku/deploy/task_worker.py", "--state-dir", str(worker),
