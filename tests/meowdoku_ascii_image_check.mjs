@@ -95,9 +95,12 @@ try{
   }
   await b.eval("picker.value='roll';changeSource()");
   assert(await b.eval("!imageSource&&!imageFrame&&el('pace-row').hidden"));
-  await b.eval("picker.value='studio-phong-solids';changeSource()");
-  await wait("mode==='studio-phong-solids'&&video.currentTime>.15&&pipeline?.stats.frames>1");
-  assert(await b.eval("statusLine.textContent===recordings.get(mode).label&&video.videoWidth===480"));
+  for(const [id,material] of [['studio-phong-solids','black felt'],['studio-jade-ruby-d20','jade']]){
+    assert(await b.eval(`[...picker.options].some(o=>o.value===${JSON.stringify(id)}&&o.text.includes(${JSON.stringify(material)}))`));
+    await b.eval(`picker.value=${JSON.stringify(id)};picker.dispatchEvent(new Event('change'))`);
+    await wait(`mode===${JSON.stringify(id)}&&video.currentSrc===recordings.get(mode).url&&video.currentTime>.15&&pipeline?.stats.frames>1`);
+    assert(await b.eval("statusLine.textContent===recordings.get(mode).label&&video.videoWidth===480"));
+  }
   assert.deepEqual(b.logs.filter(v=>v.startsWith('EXCEPTION')),[]);
   console.log(JSON.stringify({still,steps:events.map(e=>e[0]),ghost,animations:['GIF','APNG']}));
 }finally{b.close();}

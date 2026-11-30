@@ -1,0 +1,27 @@
+{
+  "label": "Studio Phong · jade D20 with raised ruby numerals",
+  "file": "studio-jade-ruby-d20.mp4",
+  "mime": "video/mp4",
+  "source": "Marble Studio recording. Polished translucent jade body, raised ruby-tinted milk-glass numerals, clear glass tabletop and black felt surroundings. Focus follows a surface point through the orbit and dolly.",
+  "material": "black_felt",
+  "tableMaterial": "marble_clear_glass",
+  "body": {
+    "material": "stone_jade",
+    "finish": {"albedo": "#0b4f23", "inner": "#187a40", "roughness": 13, "specular": 78, "shininess": 128, "transmission": 25, "opacity": 91}
+  },
+  "numerals": {
+    "material": "marble_milk_glass",
+    "style": "raised", "scale": 84, "depth": 40,
+    "finish": {"albedo": "#36020a", "inner": "#640310", "roughness": 18, "specular": 48, "shininess": 150, "transmission": 9, "opacity": 99}
+  },
+  "diceDetail": 48,
+  "shopDimmer": 0,
+  "stageDimmer": 1,
+  "lightLevels": {
+    "key-left": 110, "key-right": 110,
+    "kicker-left": 90, "kicker-right": 90,
+    "fill-upper": 95, "fill-lower": 38, "underlight": 18
+  },
+  "exposureEV": -2.75,
+  "apertureRadiusM": 0.00010
+}
