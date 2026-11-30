@@ -24,10 +24,10 @@ def topology(environment):
              "materialIds": part.materials} for part in environment.parts]
 
 
-def digest(environment, pad, active, dt=F.DT):
+def digest(environment, pad, active, dt=F.DT, spring_slots=0):
     source = "\0".join((B._sources(), inspect.getsource(studio_contacts),
                          inspect.getsource(studio_environment), inspect.getsource(sys.modules[__name__]),
-                         json.dumps(topology(environment), sort_keys=True), str(pad), str(active), repr(dt)))
+                         json.dumps(topology(environment), sort_keys=True), str(pad), str(active), repr(dt), str(spring_slots)))
     if hasattr(environment, "geometry_contract"):
         from meowdoku import studio_mesh_environment, studio_mesh_manifold
         source += "\0" + "\0".join((inspect.getsource(studio_mesh_environment), inspect.getsource(studio_mesh_manifold),
@@ -45,25 +45,27 @@ def environment_for(packet):
     return StudioMeshEnvironment(packet)
 
 
-def trace(environment, pad=2, active=1, contract=B.WGSL_CONTRACT, *, dt=F.DT):
+def trace(environment, pad=2, active=1, contract=B.WGSL_CONTRACT, *, dt=F.DT, spring_slots=0):
     from src.common.tensors.accelerator_backends.ssa_backend import SSATensorOperations, SSATensorProgram
     from src.compiler.work_contract import PRESETS, scoped_work_contract
     if type(pad) is not int or type(active) is not int or not 1 <= active <= pad:
         raise ValueError("Studio product requires 1 <= active <= pad")
+    names = environment.arguments_with_springs(spring_slots)
+    spring_columns = set(F.spring_graph_arguments(spring_slots)) - {"spring_intergrain"} if spring_slots else set()
     with scoped_work_contract(PRESETS[contract]):
         program = SSATensorProgram("fountain_step")
-        bindings = {name: SSATensorOperations.input(program, (pad,) if name in F.STATE + F.CONSTANTS else ())
-                    for name in environment.arguments}
+        bindings = {name: SSATensorOperations.input(program, (pad,) if name in F.STATE + F.CONSTANTS or name in spring_columns else ())
+                    for name in names}
         with program.activate():
-            produced = environment.law(pad, active, dt=dt)(*(bindings[name] for name in environment.arguments))
+            produced = environment.law(pad, active, dt=dt, spring_slots=spring_slots)(*(bindings[name] for name in names))
         outputs = [item.data.value for item in produced]
     return program, outputs, bindings
 
 
-def passes(environment, pad=2, active=1, *, dt=F.DT):
+def passes(environment, pad=2, active=1, *, dt=F.DT, spring_slots=0):
     from src.compiler import ssa_webgpu_backend as webgpu
     from src.compiler.work_contract import PRESETS, scoped_work_contract
-    program, outputs, bindings = trace(environment, pad, active, dt=dt)
+    program, outputs, bindings = trace(environment, pad, active, dt=dt, spring_slots=spring_slots)
     ids = {name: int(binding.data.value.id) for name, binding in bindings.items()}
     with scoped_work_contract(PRESETS[B.WGSL_CONTRACT]):
         product = webgpu.emit_tensor_program_passes(

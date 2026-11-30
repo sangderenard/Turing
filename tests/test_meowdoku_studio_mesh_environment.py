@@ -90,6 +90,17 @@ def test_full_feature_particle_product_uses_existing_translator(tmp_path):
     assert "studio_p0_v0_y" in rec["wgsl_abi"]["uniform_index"]
 
 
+def test_studio_law_traces_the_fountain_spring_graph_with_scene_contacts():
+    source=packet();env=StudioMeshEnvironment(source)
+    program,outputs,bindings=B.trace(env,pad=2,active=2,spring_slots=1)
+    names=env.arguments_with_springs(1)
+    assert tuple(bindings)==names
+    assert len(outputs)==len(F.OUTPUTS)
+    for name in ("spring_group","spring_j0","spring_rest0","spring_k0","spring_damp0","spring_on0"):
+        assert bindings[name].shape==(2,)
+    assert bindings["spring_intergrain"].shape==()
+
+
 def test_same_body_disjoint_open_boundaries_are_proved_not_relabelled():
     source=packet();second=copy.deepcopy(source["parts"][0]);second["id"]="emitter"
     second["vertices"]=[[x,y+.1,z] for x,y,z in second["vertices"]]
