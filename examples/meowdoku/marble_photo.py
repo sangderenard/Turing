@@ -1188,11 +1188,16 @@ def _display_params(params: dict) -> dict:
     if type(enabled) is not bool:
         raise PhotoError("retouch.firefly_filter must be a boolean", 400)
     result["firefly_filter"] = enabled
+    smoothing = params.get("edge_smoothing", False)
+    if type(smoothing) is not bool:
+        raise PhotoError("retouch.edge_smoothing must be a boolean", 400)
+    result["edge_smoothing"] = smoothing
     for name, low, high, default in (("saturation", 0., 2., 1.),
                                      ("vibrance", -1., 1., 0.),
                                      ("black_point", 0., .5, 0.),
                                      ("firefly_threshold", 2., 64., 8.),
                                      ("firefly_strength", 0., 1., 1.),
+                                     ("edge_smoothing_strength", 0., 1., .5),
                                      ("normalization_percentile", 1., 100.,
                                       95. if normalization == "specular" else 99.)):
         value = params.get(name, default)
@@ -1231,6 +1236,8 @@ def _display_metadata(linear: np.ndarray, params: dict) -> dict:
         creative_controls="Artistic linear-sRGB adjustments; not calibration or perceptually uniform saturation",
         firefly_method="if interior luminance exceeds threshold times the maximum of 8 neighbors, blend toward that maximum by strength; RGB ratios preserved; after gains, before tone",
         firefly_warning="May reduce genuine isolated glints or sharp highlight peaks. Brightest-neighbor comparison protects connected detail; borders, raw HDR and white reference stay unchanged.",
+        edge_smoothing_method="optional 3x3 bilateral average of profiled linear RGB after gains and firefly cleanup; colour-distance weights preserve strong edges; completed HDR retouch only",
+        edge_smoothing_warning="Can soften fine glass detail. Original HDR and white reference are unchanged.",
         effective_percentile=(None if controls["normalization"] == "manual" else
                               99. if controls["normalization"] == "auto99" else controls["normalization_percentile"]),
         specular_clip_mode=controls["normalization"] == "specular",
@@ -1266,6 +1273,30 @@ def _suppress_fireflies(rgb, controls, luma_weights):
     filtered = rgb.copy()
     filtered[1:-1, 1:-1] *= scale[..., None]
     return filtered
+
+
+def _edge_aware_smooth(rgb, white, strength):
+    """Small bilateral display filter; the saved radiance remains untouched."""
+    if strength == 0 or min(rgb.shape[:2]) < 2:
+        return rgb
+    center = np.asarray(rgb, np.float64)
+    padded = np.pad(center, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    weighted = center.copy()
+    total = np.ones(center.shape[:2], np.float64)
+    sigma = np.maximum(.025 * white, .12 * np.max(np.maximum(center, 0), axis=2))
+    height, width = center.shape[:2]
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            sample = padded[1 + dy:1 + dy + height, 1 + dx:1 + dx + width]
+            distance = np.max(np.abs(sample - center), axis=2) / sigma
+            spatial = .5 if dx == 0 or dy == 0 else .25
+            weight = spatial * np.exp(-.5 * distance * distance)
+            weighted += sample * weight[..., None]
+            total += weight
+    smooth = weighted / total[..., None]
+    return center * (1.0 - strength) + smooth * strength
 
 
 def color_priority_map(rgb, controls, white, luma_weights):
@@ -1337,6 +1368,8 @@ def _retonemap_linear(linear: np.ndarray, params: dict, *, colorimetric: bool = 
         # sensor channels. Do not apply the sensor color matrix again.
         rgb = np.asarray(linear, np.float64) * gain
         rgb = _suppress_fireflies(rgb, controls, luma_weights)
+        if controls["edge_smoothing"]:
+            rgb = _edge_aware_smooth(rgb, base_white, controls["edge_smoothing_strength"])
         luminance = np.maximum(rgb @ luma_weights, 0.0)
         target_y = (-np.expm1(-luminance * k) if controls["tone_curve"] == "exponential"
                     else np.clip(luminance / base_white, 0.0, 1.0))
@@ -1929,12 +1962,14 @@ class PhotoJobs:
             if status.get("tiled"):
                 raise PhotoError("Tiled HDR retouch is not available in the interactive editor; download the HDR or set gamma before exposing", 409)
             directory = self.job_directory(digest)
-            temp = directory / "retouch.json.tmp"
-            temp.write_text(json.dumps(clean), encoding="utf-8")
-            os.replace(temp, directory / "retouch.json")
             running = (status.get("state") not in ("complete", "error", "canceled")
                        and self.active_digest == digest and self.process is not None
                        and self.process.poll() is None)
+            if clean["edge_smoothing"] and running:
+                raise PhotoError("edge smoothing is available after the HDR exposure finishes", 409)
+            temp = directory / "retouch.json.tmp"
+            temp.write_text(json.dumps(clean), encoding="utf-8")
+            os.replace(temp, directory / "retouch.json")
             if not running and status.get("hdr"):
                 hdr_path = directory / status["hdr"]
                 try:
