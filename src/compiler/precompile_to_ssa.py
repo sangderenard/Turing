@@ -8011,6 +8011,8 @@ class _ControlSSABuilder(TiledObject):
         *,
         child_key: tuple[str, int, int],
         attributes: dict[str, Any],
+        positional_pool: SSAChildTablePoolDescriptor | None = None,
+        read_phase_sources: tuple = (),
     ) -> SSAValue:
         """Bind one caller-owned child row selected by an integer handle.
 
@@ -8048,8 +8050,18 @@ class _ControlSSABuilder(TiledObject):
                 handle,
                 attributes=handle_attributes,
             )
-        child = self._nested_child_storage(child_key, target_id)
-        child_data, child_lengths, sequence_stride, row_stride = child
+        if positional_pool is None:
+            child_data, child_lengths, sequence_stride, row_stride = (
+                self._nested_child_storage(child_key, target_id)
+            )
+            row_dtype = child_data.dtype
+        else:
+            if selected_sequence or not read_phase_sources:
+                raise ValueError("positional child row lacks exact closed read phase")
+            child_data = self.ssa_value_objects[positional_pool.column_value_ids[0]]
+            child_lengths = self.ssa_value_objects[positional_pool.length_value_id]
+            row_stride = self.ssa_value_objects[positional_pool.row_stride_value_id]
+            row_dtype = positional_pool.column_dtypes[0]
         self.nested_row_selections[int(target_id)] = (
             child_lengths, handle,
         )
@@ -8080,12 +8092,12 @@ class _ControlSSABuilder(TiledObject):
                 },
             )
         offset = self.fresh_value(
-            dtype="int", transform=CONTROL_EXPRESSION,
+            dtype="int64" if positional_pool is not None else "int", transform=CONTROL_EXPRESSION,
             operands=(row_index if selected_sequence else handle, row_stride),
         )
         row_base = self.fresh_value(
-            dtype=str(child_data.dtype or "unknown"),
-            transform=ROW_COLUMN_PROJECTION, operands=(child_data, offset),
+            dtype=str(row_dtype or "unknown"),
+            transform=ROW_COLUMN_PROJECTION, operands=(child_data, offset, *read_phase_sources),
         )
         row_base.accounting.update({
             "source_value_id": int(target_id),
@@ -18246,10 +18258,15 @@ class _ControlSSABuilder(TiledObject):
             for ordinal, (argument, member) in enumerate(zip(arguments, members, strict=True)):
                 dtype = destination.positional_child_pools[ordinal].column_dtypes[0]
                 count = self.fresh_value(dtype="int32", transform=CONTROL_EXPRESSION,
-                                         operands=(*control_sources, member))
-                formals.append((SSAValue(int(argument.id), dtype=dtype, accounting={
-                    "sequence_arena": True,
-                }), count))
+                                         operands=(*control_sources, member),
+                                         physical={"physical_dtype": "int32", "storage": "scalar", "rank": 0})
+                data = self.fresh_value(
+                    dtype=dtype, transform=CONTROL_EXPRESSION,
+                    operands=(*control_sources, member, argument),
+                    physical={"physical_dtype": dtype, "storage": "span", "rank": 1},
+                )
+                data.accounting.update(self._posted_physical_accounting(data))
+                formals.append((data, count))
             lowering = lower_positional_sequence_append_with_child_copy(
                 destination, tuple(formals), function_name=self._sequence_helper_name(
                     int(destination.sequence_id), "append_positional_child_copy",
@@ -22884,6 +22901,38 @@ class _ControlSSABuilder(TiledObject):
                         })
                         self.arguments.append(source)
                     self.projected_row_columns[column_key] = source
+                resident = self.sequence_descriptors.get(int(iterable_id))
+                if resident is not None and resident.positional_child_pools:
+                    from .source_owned_child_read_phase import owned_child_read_phase_sources
+
+                    projected = tuple(
+                        (int(column), int(value))
+                        for sequence, value, name, column in self.program.projected_iterable_bindings
+                        if sequence == iterable_id and name == induction_name and type(column) is int
+                    )
+                    ordinal = int(column_projection)
+                    pools = tuple(pool for pool in resident.positional_child_pools
+                                  if pool.handle_column == ordinal)
+                    if (type(projection) is not int or len(projected) != 2
+                            or tuple(column for column, _ in projected) != (0, 1)
+                            or (ordinal, int(target_id)) not in projected or len(pools) != 1
+                            or resident.heap_owner_value_id is None
+                            or int(source.id) != resident.column_value_ids[ordinal]):
+                        raise ValueError("positional tensor projection lacks exact ordinal storage")
+                    read_phase = owned_child_read_phase_sources(
+                        self._book(), self.lexical_read_scope, int(iterable_id),
+                        loop_cell, int(target_id),
+                        positional_target_ids=tuple(value for _, value in projected),
+                    )
+                    if not read_phase:
+                        raise ValueError("positional tensor projection lacks exact closed read phase")
+                    self.bind_nested_row(
+                        source, projection_index, int(target_id),
+                        child_key=("projected", int(iterable_id), ordinal),
+                        attributes={"induction": loop.induction, "projection": projection},
+                        positional_pool=pools[0], read_phase_sources=read_phase,
+                    )
+                    continue
                 if int(target_id) in self.variant_projected_target_ids:
                     scalar_source = source
                     handle_source = self.variant_handle_columns.get(column_key)
@@ -25968,7 +26017,7 @@ class _ControlSSABuilder(TiledObject):
         def register_sequence(table, descriptor):
             # A descriptor stands on the cells of the values it names.
             from .concordance_declarations import SOURCE_PRIVATE_DYNAMIC_SEQUENCE
-            from .ir_sequence_tables import _child_pool_identity_ids
+            from ..transmogrifier.ssa import sequence_member_roles
             private_dynamic = (
                 None if self.lexical_read_scope is None else
                 self._book().latest_ref(
@@ -25989,17 +26038,7 @@ class _ControlSSABuilder(TiledObject):
                 private_dynamic,
                 *(
                     self.ssa_value_objects.get(int(value_id))
-                    for value_id in (
-                        descriptor.sequence_id,
-                        *descriptor.column_value_ids,
-                        descriptor.length_address_id,
-                        descriptor.capacity_value_id,
-                        descriptor.status_address_id,
-                        descriptor.live_flags_value_id,
-                        descriptor.heap_owner_value_id,
-                        *_child_pool_identity_ids(descriptor.child_table_pool),
-                    )
-                    if value_id is not None
+                    for value_id in sequence_member_roles(descriptor)
                 ),
             )
             return table.register(
