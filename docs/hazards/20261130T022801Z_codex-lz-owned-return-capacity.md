@@ -1,0 +1,7 @@
+2026-11-30 LINKED RETURNED BYTES CAPACITY (Windows, base 1de93a34; integrated span reader e5fe6a06)
+
+The real lz_full wrapper at 54ffa9a8 refused specialized lz_encode result 240 and root result 2. Result 240 had a dynamic int64 column and heap owner, while the caller had an unknown fixed column. The returned concat now seeds the existing linked-sequence capacity settlement when its exact bytes operand tree and authored return slot agree. The two-function reproducer reached public SSA with one dynamic int64 column and a non-null heap owner on both sides. Every member matched the caller-storage frame, physical call argument and caller-qualified argument binding. Returning a borrowed parameter kept its fixed storage.
+
+Five tests passed in 44.58 seconds across test_linked_owned_bytes_concat_capacity.py, test_owned_concat_source_operands.py and test_forwarded_local_bytes.py. Direct compiled C cases matched Python twice each for empty input, two bytes and all 256 byte values. The real named variadic header also completed Fortran emission.
+
+The full source wrapper on the initial capacity change completed all 78 local lowerings, crossed return linking and refused physical-call-formal-unproven for the append_decimal_integer_glyphs sequence 0 append helper (2305843010213697933). This formal is its heap-owner pointer. Full native LZ verification remains open. The 9,605,056-byte failure receipt is lz_full.20261129T202156.failed.log.xz in E:/SpeakToMe/temp/lz-capacity-1130/full/artifacts/identity_logs.
