@@ -394,19 +394,20 @@ function vehicleControlValue(control, gamepad) {
   const tokens = String(control).trim().split(/\s+/);
   const terms = tokens.length === 1 && !/^[+-]/.test(tokens[0])
     ? [[1, tokens[0]]] : tokens.map(token => [token[0] === "-" ? -1 : 1, token.slice(1)]);
-  const direction = {up: Math.max(0, -mobileControlState.move[1]),
-    down: Math.max(0, mobileControlState.move[1]),
-    right: Math.max(0, mobileControlState.move[0]),
-    left: Math.max(0, -mobileControlState.move[0])};
-  const joystick = Object.values(model.input_contract.widgets)
-    .find(widget => widget.kind === "on-screen-joystick");
-  const mobile = {};
-  Object.entries(joystick?.drives || {}).forEach(([way, action]) => { mobile[action] = direction[way]; });
-  return terms.reduce((sum, [sign, action]) =>
-    sum + sign * Math.max(viewportInputValue(action, gamepad), mobile[action] || 0), 0);
+  return terms.reduce((sum, [sign, action]) => sum + sign * viewportInputValue(action, gamepad), 0);
 }
 
-function viewportInputValue(action, gamepad) {
+function viewportInputValue(action, gamepad, addJoystick = false) {
+  let touch = 0;
+  const [x, y] = mobileControlState.move;
+  if (x || y) {
+    const joystick = Object.values(model.input_contract.widgets)
+      .find(widget => widget.kind === "on-screen-joystick");
+    const axes = {up: -y, down: y, left: -x, right: x};
+    for (const [way, drivenAction] of Object.entries(joystick?.drives || {})) {
+      if (drivenAction === action) touch = Math.max(touch, axes[way]);
+    }
+  }
   let value = 0;
   viewportControls.policy.bindings
     .filter(binding => binding.action === action)
@@ -422,7 +423,8 @@ function viewportInputValue(action, gamepad) {
       const button=/^gamepad:button-(\d+)$/.exec(input);
       if(button)value=Math.max(value,Number(gamepad.buttons[Number(button[1])]?.value||0));
     });
-  return value < 0.12 ? 0 : value;
+  const device = value < 0.12 ? 0 : value;
+  return addJoystick ? device + touch : Math.max(device, touch);
 }
 
 function registerPlayerPhysicsBody() {
@@ -653,10 +655,10 @@ function updateViewportControls(dt) {
   if(vehicleRuntime.active&&starter!==viewportControls.starterDown)controlVehicleAuxiliary({starterEngaged:starter});
   viewportControls.headlightsDown=headlights;viewportControls.hornDown=horn;
   viewportControls.ignitionDown=ignition;viewportControls.starterDown=starter;
-  const forward = mobileClamp(viewportInputValue("move-forward", gamepad) -
-    viewportInputValue("move-backward", gamepad) - mobileControlState.move[1]);
-  const strafe = mobileClamp(viewportInputValue("strafe-right", gamepad) -
-    viewportInputValue("strafe-left", gamepad) + mobileControlState.move[0]);
+  const forward = mobileClamp(viewportInputValue("move-forward", gamepad, true) -
+    viewportInputValue("move-backward", gamepad, true));
+  const strafe = mobileClamp(viewportInputValue("strafe-right", gamepad, true) -
+    viewportInputValue("strafe-left", gamepad, true));
   if (Math.abs(forward) + Math.abs(strafe) > 0.05) {
     cancelEntityNavigation(viewportControls.policy.actor);
   }
