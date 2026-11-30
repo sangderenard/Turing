@@ -40693,8 +40693,10 @@ def _callsite_literal_shell_type(
             else:
                 # The cells of THIS callsite's argument prove the copy's
                 # literal (design 7.1) and the authored formal's literal.
-                specialization_cells[parameter] = _argument_identity_cells(
-                    caller, int(parent),
+                from ..common.tensors.topological_reducer import node_identity_cell
+                specialization_cells[parameter] = (
+                    node_identity_cell(caller, int(node_id)),
+                    *_argument_identity_cells(caller, int(parent)),
                 )
                 declared_dtype = _source_declared_scalar_dtype(
                     caller, int(parent),
