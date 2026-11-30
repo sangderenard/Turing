@@ -312,7 +312,7 @@ def test_highlighted_viewport_captures_keyboard_mouse_and_first_gamepad():
     assert 'shaderViewer.canvas?.requestPointerLock?.()' in projection.script
     assert 'document.addEventListener("keydown", viewportKeyboardInput);' in projection.script
     assert 'navigator.getGamepads' in projection.script
-    assert 'viewportInputValue("move-forward", gamepad)' in projection.script
+    assert 'viewportInputValue("move-forward", gamepad, true)' in projection.script
     assert 'viewportInputValue("run", gamepad)' in projection.script
     assert 'viewportInputValue("jump", gamepad)' in projection.script
     assert "function requestViewportJump" in projection.script

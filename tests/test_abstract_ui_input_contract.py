@@ -90,6 +90,13 @@ def test_refusals(tmp_path, layer, refusal):
         load_input_contract("layer.yaml", directory=_folder(tmp_path, layer))
 
 
+def test_layer_can_redirect_multiple_joystick_directions_to_one_held_action(tmp_path):
+    directory = _folder(tmp_path, "widgets:\n  joystick:\n    kind: on-screen-joystick\n"
+                                 "    drives: {up: strafe-right, left: strafe-right, down: jump}\n")
+    drives = load_input_contract("layer.yaml", directory=directory).to_data()["widgets"]["joystick"]["drives"]
+    assert drives == {"up": "strafe-right", "left": "strafe-right", "down": "jump"}
+
+
 def test_extends_cycle_is_refused(tmp_path):
     (tmp_path / "a.yaml").write_text("schema: input-binding-contract-v0\nidentity: a\nextends: b.yaml\n")
     (tmp_path / "b.yaml").write_text("schema: input-binding-contract-v0\nidentity: b\nextends: a.yaml\n")
