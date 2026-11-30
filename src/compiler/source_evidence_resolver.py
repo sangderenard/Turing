@@ -203,7 +203,9 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
                 or role.contract_cell != sequence[0] or not role.column_cells):
             return ()
         data = role.column_cells[0]
-        if (data.page != SSA_VALUE or data.row != owner[0].row or data not in revision_sources
+        data_revisions = tuple(source for source in revision_sources
+                               if source.page == SSA_VALUE and source.row == owner[0].row)
+        if (data_revisions != (data,)
                 or not {subject, sequence[0], data}.issubset(_source_cells(book, lifetime))):
             return ()
         proof += (lifetime, data)
