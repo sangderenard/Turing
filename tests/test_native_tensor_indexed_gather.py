@@ -1,5 +1,7 @@
 """A tensor index span selects every requested element or row in native C."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -11,6 +13,7 @@ from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import CorrelationTable
 from src.compiler.ssa_c_backend import emit_ssa_module_to_c
+from src.compiler import tensor_ssa_lowering
 
 
 @pytest.mark.parametrize(
@@ -104,15 +107,16 @@ def test_native_tensor_indexed_gather_rejects_out_of_range_indices(tmp_path):
     ("data_shape", "declared_data_shape", "cases"),
     (
         ((4,), True, (((1, 3), 6), ((3,), 4), ((), 0))),
+        ((4,), False, (((2, 0, 2), 4), ((-1, -4), 3), ((), 0))),
         ((4, 3), False, (((3, 1), 42), ((3,), 30), ((), 0))),
     ),
-    ids=("rank1-fixed-data", "rank2-runtime-data"),
+    ids=("rank1-fixed-data", "rank1-runtime-data", "rank2-runtime-data"),
 )
 def test_private_tensor_indexed_gather_uses_runtime_index_count(
     tmp_path, data_shape, declared_data_shape, cases,
 ):
     data_array = np.arange(1, 5, dtype=np.int64) if declared_data_shape else (
-        np.arange(12, dtype=np.int64).reshape(data_shape)
+        np.arange(np.prod(data_shape), dtype=np.int64).reshape(data_shape)
     )
     data_abi = {
         "function": "root", "parameter": "data", "storage": "span",
@@ -163,6 +167,23 @@ def test_private_tensor_indexed_gather_uses_runtime_index_count(
         actual = np.asarray(execution.buffers[output_ids[0]])
         assert actual.dtype == np.dtype(np.int64)
         assert actual.item() == expected
+    if len(data_shape) == 1 and not declared_data_shape:
+        runtime_cases = (
+            ((), ()), ((19,), ()), ((19,), (0,)), ((0, 2**53 + 1, 0), (1, 1)),
+        )
+        for values, picks in runtime_cases:
+            data = np.asarray(values, dtype=np.int64)
+            indices = np.asarray(picks, dtype=np.int64)
+            result = artifact.prepare_execution({
+                int(names["data"]): data, int(names["indices"]): indices,
+            }).run()
+            assert np.asarray(result.buffers[output_ids[0]]).item() == data[indices].sum().item()
+        for values, picks in (((19,), (1,)), ((19,), (-2,)), ((), (0,))):
+            with pytest.raises(IndexError):
+                artifact.prepare_execution({
+                    int(names["data"]): np.asarray(values, dtype=np.int64),
+                    int(names["indices"]): np.asarray(picks, dtype=np.int64),
+                }).run()
     if declared_data_shape:
         int64_max = np.iinfo(np.int64).max
         exact_cases = (
@@ -179,3 +200,80 @@ def test_private_tensor_indexed_gather_uses_runtime_index_count(
             actual = np.asarray(execution.buffers[output_ids[0]])
             assert actual.dtype == np.dtype(np.int64)
             assert actual.item() == expected
+
+
+@pytest.mark.parametrize("damage", ["missing_shape", "crossed_shape", "missing_seed", "crossed_feeds"])
+def test_runtime_rank_one_indexed_rejects_damaged_geometry(damage, monkeypatch):
+    from src.compiler.concordance_declarations import CONTROL_VALUE_BINDING
+    from src.compiler.identity_concordance import identity_book
+    from src.compiler.ssa_record_return_state import function_scope_of
+
+    contract = ExtractionContract("extraction_contracts/program_extraction.yaml").with_program_abi({
+        "values": [{
+            "function": "root", "parameter": name, "storage": "span", "dtype": "int64",
+            "rank": 1, "python_type": "src.common.tensors.abstraction.AbstractTensor",
+        } for name in ("data", "indices")],
+        "records": {}, "bindings": [],
+    })
+    original = tensor_ssa_lowering._dynamic_tensor_geometry_evidence
+    lower = tensor_ssa_lowering.lower_tensor_calls_to_repository_ssa
+    observed = []
+
+    def damaged_geometry(module, function, value_id, *, pending=(), **options):
+        if (damage in {"missing_shape", "crossed_shape"}
+                and function.name.endswith("__planned_region_0")
+                and len(function.args) == 2 and value_id == function.args[0].id):
+            shape_reads = tuple(instruction for instruction in pending
+                                if instruction.op == "extent" and instruction.args[0].id == value_id
+                                and instruction.attributes["extent_kind"] == "shape")
+            if not shape_reads:
+                return original(module, function, value_id, pending=pending, **options)
+            assert len(shape_reads) == 1
+            read, = shape_reads
+            observed.append(read.res.id)
+            pending = tuple(
+                replace(instruction, args=[function.args[1]]) if instruction is read else instruction
+                for instruction in pending if instruction is not read or damage == "crossed_shape"
+            )
+        return original(module, function, value_id, pending=pending, **options)
+
+    def damaged_input_edge(module, reference, **options):
+        if damage not in {"missing_seed", "crossed_feeds"}:
+            return lower(module, reference, **options)
+        root, = (function for function in module.functions.values()
+                 if function.name == "rank_one_gather_damage__root")
+        region, = (instruction for block in root.blocks.values() for instruction in block.instrs
+                   if instruction.op == "Call" and instruction.attributes.get("region_index") == 0)
+        with monkeypatch.context() as broken:
+            if damage == "missing_seed":
+                book = identity_book(module)
+                page = book.page(CONTROL_VALUE_BINDING)
+                latest = type(page).latest
+                seed = (function_scope_of(root), root.args[0].id)
+                assert page.latest(seed) is not None
+
+                def without_seed(self, row):
+                    if self is page and row == seed:
+                        observed.append(seed)
+                        return None
+                    return latest(self, row)
+
+                broken.setattr(type(page), "latest", without_seed)
+            else:
+                feed_ids = region.attributes["feed_ids"]
+                observed.append(feed_ids)
+                broken.setitem(region.attributes, "feed_ids", feed_ids[::-1])
+            return lower(module, reference, **options)
+
+    monkeypatch.setattr(tensor_ssa_lowering, "_dynamic_tensor_geometry_evidence", damaged_geometry)
+    monkeypatch.setattr(tensor_ssa_lowering, "lower_tensor_calls_to_repository_ssa", damaged_input_edge)
+    with pytest.raises(ValueError, match="rank-one Indexed lacks exact source or selector geometry"):
+        lower_ast_source_to_ssa(
+            "def root(data: AbstractTensor, indices: AbstractTensor) -> int:\n"
+            "    leaves = data[indices]\n"
+            "    return leaves.sum().item()\n",
+            "root", name="rank_one_gather_damage", python_bindings={"AbstractTensor": AbstractTensor},
+            extraction_contract=contract, tensor_ssa_reference=c_backend_repository_ssa_reference(),
+            progress=lambda _: None, progress_bars=False,
+        )
+    assert observed
