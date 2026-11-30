@@ -98,7 +98,7 @@ export function savedMaterialRows(materials, index, extra, tables) {
     // Old Studio allocated 32+9 rows, overlapping extras with three fixtures.
     // Accept the bytes as saved, but only restore named rows and extras 32..34.
     // Newer saved catalogues may still contain the former nine-row light rig.
-    if ((count !== savedBase + STUDIO_SCENE_MATERIAL_BASE + 32 && count !== savedBase + STUDIO_RUNTIME_MATERIAL_ROWS && count !== savedBase + STUDIO_RELIEF_MATERIAL_BASE && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS + 16 && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS + 8 && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS && count !== savedBase + 9 && !(legacy && count === 41)) ||
+    if ((count !== savedBase + STUDIO_SCENE_MATERIAL_BASE && count !== savedBase + STUDIO_RUNTIME_MATERIAL_ROWS && count !== savedBase + STUDIO_RELIEF_MATERIAL_BASE && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS + 16 && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS + 8 && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS && count !== savedBase + 9 && !(legacy && count === 41)) ||
         (savedCount !== undefined && savedCount !== count))
       throw new Error("saved material layout differs from this catalogue");
     savedCount = count;

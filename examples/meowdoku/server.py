@@ -4787,19 +4787,25 @@ def make_handler(sessions: Sessions):
                         raise obj_assets_mod.AssetError("OBJ upload size is invalid", 413)
                     if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
                         raise obj_assets_mod.AssetError("Expected application/json")
-                    # Large source meshes are streamed into a temporary body
-                    # before JSON decoding; the parser's actual memory/device
-                    # capacity decides admission, not an unrelated HTTP cap.
-                    with tempfile.TemporaryFile() as body:
-                        left = length
-                        while left:
-                            chunk = self.rfile.read(min(left, 1024 * 1024))
-                            if not chunk:
-                                raise obj_assets_mod.AssetError("Truncated OBJ upload")
-                            body.write(chunk)
-                            left -= len(chunk)
-                        body.seek(0)
-                        result = sessions.obj_assets.put(json.load(io.TextIOWrapper(body, encoding="utf-8")), account["id"])
+                    if not obj_assets_mod.UPLOAD_LOCK.acquire(blocking=False):
+                        self.close_connection = True
+                        raise obj_assets_mod.AssetError("Another OBJ import is running", 503)
+                    try:
+                        if length > obj_assets_mod.upload_capacity(sessions.obj_assets.directory):
+                            self.close_connection = True
+                            raise obj_assets_mod.AssetError("OBJ exceeds current server memory or disk headroom", 413)
+                        with tempfile.TemporaryFile() as body:
+                            left = length
+                            while left:
+                                chunk = self.rfile.read(min(left, 1024 * 1024))
+                                if not chunk:
+                                    raise obj_assets_mod.AssetError("Truncated OBJ upload")
+                                body.write(chunk)
+                                left -= len(chunk)
+                            body.seek(0)
+                            result = sessions.obj_assets.put(json.load(io.TextIOWrapper(body, encoding="utf-8")), account["id"])
+                    finally:
+                        obj_assets_mod.UPLOAD_LOCK.release()
                     return self._json(result, HTTPStatus.CREATED)
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))

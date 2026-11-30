@@ -6,6 +6,7 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import re
 import tempfile
@@ -13,6 +14,42 @@ import threading
 import numpy as np
 
 _DIGEST = re.compile(r'^[0-9a-f]{64}$')
+UPLOAD_LOCK = threading.Lock()
+
+
+def upload_capacity(directory):
+    """Admit against current machine headroom, without a fixed OBJ size cap.
+
+    The incumbent importer materializes Python faces, NumPy triangles and
+    JSON. Reserve 64 source-body bytes of RAM per uploaded byte and retain
+    two GiB for the shared server. A single upload holds UPLOAD_LOCK so two
+    concurrent imports cannot each spend the same headroom.
+    """
+    if os.name == 'nt':
+        import ctypes
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong),
+                        ('total_phys', ctypes.c_ulonglong), ('available_phys', ctypes.c_ulonglong),
+                        ('total_page', ctypes.c_ulonglong), ('available_page', ctypes.c_ulonglong),
+                        ('total_virtual', ctypes.c_ulonglong), ('available_virtual', ctypes.c_ulonglong),
+                        ('available_extended', ctypes.c_ulonglong)]
+        memory = MemoryStatus()
+        memory.length = ctypes.sizeof(memory)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
+            raise AssetError('Cannot measure available memory for OBJ import', 503)
+        available = memory.available_phys
+    else:
+        try:
+            line = next(line for line in Path('/proc/meminfo').read_text().splitlines()
+                        if line.startswith('MemAvailable:'))
+            available = int(line.split()[1]) * 1024
+        except (OSError, StopIteration, ValueError) as exc:
+            raise AssetError('Cannot measure available memory for OBJ import', 503) from exc
+    temporary = shutil.disk_usage(tempfile.gettempdir()).free
+    stored = shutil.disk_usage(Path(directory).parent).free
+    memory_budget = max(0, (available - 2 * 1024**3) // 64)
+    disk_budget = min(temporary, stored) // 4
+    return min(memory_budget, disk_budget)
 
 _BUNNY_OBJ = Path(__file__).with_name('web') / 'stanford-bunny.obj'
 _BUNNY_DIGEST = '17da289976dbf54a2992a6bb170a9429c704ec8e565b91e5aaaf22f26b67b6c6'

@@ -4,7 +4,7 @@ import {prepareObjectSnapshot} from '../examples/meowdoku/web/marble_object_snap
 import fs from 'node:fs';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
-import {STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RELIEF_MATERIAL_BASE, STUDIO_RUNTIME_MATERIAL_ROWS, studioMaterialExtras, studioMaterialBase, savedMaterialRows} from '../examples/meowdoku/web/marble_materials.js';
+import {STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RELIEF_MATERIAL_BASE, STUDIO_SCENE_MATERIAL_BASE, STUDIO_RUNTIME_MATERIAL_ROWS, studioMaterialExtras, studioMaterialBase, savedMaterialRows} from '../examples/meowdoku/web/marble_materials.js';
 import {STUDIO_LIGHTS} from '../examples/meowdoku/web/marble_light_strengths.js';
 import {initializeStudioFixtureRows} from '../examples/meowdoku/web/studio_scene_builder.js';
 import {DESIGN_FIELDS, PHYSICAL_FIELDS, applyDesign, applyPhysical, readDesign,
@@ -113,6 +113,12 @@ for (const mutate of invalid) {
 }
 // A same-catalogue save restores authored edits, not stale lighting rows.
 const currentMaterials = {index:{...index},extra:{...extra},tables:savedTables(38+STUDIO_RUNTIME_MATERIAL_ROWS)};
+const sceneFreeSnapshot = {index:{...index},extra:{...extra},tables:savedTables(38+284)};
+assert.doesNotThrow(()=>savedMaterialRows(sceneFreeSnapshot,index,extra,boot.tables));
+const capturedTables=Object.fromEntries(Object.entries(boot.tables).map(([name,table])=>[name,
+  {stride:table.table.floats_per_record,
+   data:Array.from(table.data.subarray(0,(boot.FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE)*table.table.floats_per_record))}]));
+assert.doesNotThrow(()=>savedMaterialRows({index:{...index},extra:{...extra},tables:capturedTables},index,extra,boot.tables));
 const previousRigMaterials = {...currentMaterials,tables:savedTables(47)};
 assert.equal(savedMaterialRows(previousRigMaterials,index,extra,boot.tables).pbr.length,38);
 assert.equal(savedMaterialRows({...currentMaterials,tables:savedTables(50)},index,extra,boot.tables).pbr.length,38);
