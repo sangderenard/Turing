@@ -56,6 +56,36 @@ def test_real_room_table_capture_preserves_every_triangle_and_native_ray_frame(c
     assert bake.mesh.triangles[0][0][0]!=1
 
 
+def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
+    script="""
+      import fs from 'node:fs';
+      import {diceSolid} from './examples/meowdoku/web/dice_mesh.js';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      const die=diceSolid('d20',{shellMaterial:0,markMaterial:0,subdivisions:12,bevelRadius:.04});
+      s.authoring.object.design['base-shape']='d20';
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts:s.parts,
+        subject:{...s.subject,faces:die.glass},pbr:{stride:16,data:s.ray.pbr},
+        camera:s.camera,authoring:s.authoring})}));
+    """
+    die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+                                  input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    bake=StudioVisibleBake.from_capture(die)
+    assert bake.subject_kind=="d20"
+    assert len(bake.mesh.triangles)==len(capture["state"]["ray"]["material_ids"])
+    assert len(bake.subject_mesh.triangles)==len(die["state"]["subject"]["faces"])
+    assert len(bake.subject_mesh.triangles)>1000
+    source=die["state"]["subject"]["faces"][0]
+    assert bake.subject_mesh.triangles[0][0]==tuple(v*bake.radius_m for v in source[0])
+    assert bake.subject_mesh.material_ids[0]==source[3]
+    scene=bake.scene_feature_packet()
+    assert scene["sourceCaptureDigest"]==bake.capture_digest
+    assert {part["bodyId"] for part in scene["parts"]}=={"table"}
+    with pytest.raises(ValueError,match="spherical law"):
+        bake.feature_packet()
+
+
 def test_compound_refusal_returns_source_parts_not_partial_geometry(capture):
     bake=StudioVisibleBake.from_capture(capture)
     with pytest.raises(StudioSceneAdmissionError) as raised:

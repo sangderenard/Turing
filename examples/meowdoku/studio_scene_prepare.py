@@ -51,11 +51,13 @@ class StudioVisibleBake:
     room: tuple
     radius_m: float
     subject_center_m: tuple
+    subject_kind: str
+    subject_mesh: StudioMeshBake
     parts: tuple
     mesh: StudioMeshBake
 
     @classmethod
-    def from_capture(cls, capture, *, max_triangles=100000):
+    def from_capture(cls, capture, *, max_triangles=None):
         # Canonical detached ownership. Later caller edits cannot mutate a bake.
         raw = json.dumps(capture, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         value = json.loads(raw)
@@ -80,8 +82,9 @@ class StudioVisibleBake:
         radius = subject.get("radius")
         if type(radius) not in (int, float) or not .0001 <= radius*unit <= .2:
             raise ValueError("displayed physical marble radius must be 0.1..200 mm")
-        if state.get("authoring", {}).get("object", {}).get("design", {}).get("base-shape") != "marble":
-            raise ValueError("the native spherical law requires an authored marble")
+        subject_kind = state.get("authoring", {}).get("object", {}).get("design", {}).get("base-shape")
+        if not isinstance(subject_kind, str) or not subject_kind:
+            raise ValueError("the displayed subject needs an authored shape identity")
         center = native(_vector(subject.get("position"), 3, "displayed subject position"))
         model = _vector(subject.get("model"), 16, "displayed subject model")
         if tuple(model[12:15]) != tuple(subject["position"]):
@@ -111,7 +114,7 @@ class StudioVisibleBake:
             if not part.get("faces"):
                 raise ValueError(f"{ident}: empty source component")
             for ti, face in enumerate(part["faces"]):
-                if len(faces) >= max_triangles:
+                if max_triangles is not None and len(faces) >= max_triangles:
                     raise ValueError("complete scene exceeds declared triangle capacity")
                 if len(face) < 5 or type(face[3]) is not int or not 0 <= face[3] < len(pbr)//16:
                     raise ValueError(f"{ident}: missing triangle material or normal identity")
@@ -130,14 +133,16 @@ class StudioVisibleBake:
         if ray.get("vertices") != expected_vertices or ray.get("normals") != expected_normals or ray.get("material_ids") != expected_ids or state.get("triangleSources") != expected_sources:
             raise ValueError("ray geometry/material/source identities differ from the captured Studio faces")
         subject_faces=subject.get("faces")
-        if not isinstance(subject_faces,list) or not subject_faces or len(subject_faces)+len(faces)>max_triangles:
+        if not isinstance(subject_faces,list) or not subject_faces or (max_triangles is not None and len(subject_faces)+len(faces)>max_triangles):
             raise ValueError("complete subject geometry is missing or exceeds scene capacity")
-        subject_vertices,subject_ids=[],[]
+        subject_vertices,subject_ids,subject_local_faces=[],[],[]
         for face in subject_faces:
             if len(face)<5 or type(face[3]) is not int or not 0<=face[3]<len(pbr)//16 or len(face[4])!=3:
                 raise ValueError("complete subject triangle material/normal identity is required")
+            local_points=[]
             for point in face[:3]:
                 x,y,z=_vector(point,3,"subject vertex")
+                local_points.append((x*radius*unit,y*radius*unit,z*radius*unit))
                 world=(model[0]*x+model[4]*y+model[8]*z+model[12],
                        model[1]*x+model[5]*y+model[9]*z+model[13],
                        model[2]*x+model[6]*y+model[10]*z+model[14])
@@ -145,13 +150,17 @@ class StudioVisibleBake:
             for normal in face[4]:
                 _vector(normal,3,"subject normal")
             subject_ids.append(face[3])
+            subject_local_faces.append([*local_points,face[3]])
         if subject.get("ray",{}).get("vertices")!=subject_vertices or subject.get("ray",{}).get("material_ids")!=subject_ids:
             raise ValueError("subject ray geometry differs from the displayed source mesh and model")
         frame_data = {"unitM":unit,"originM":origin}
         frame_id = "studio-native:" + hashlib.sha256(json.dumps(frame_data,sort_keys=True).encode()).hexdigest()
-        mesh = StudioMeshBake.from_faces(faces,source_ids=sources,frame_id=frame_id,max_triangles=max_triangles)
+        mesh = StudioMeshBake.from_faces(faces,source_ids=sources,frame_id=frame_id,max_triangles=len(faces))
+        subject_mesh = StudioMeshBake.from_faces(subject_local_faces,
+            source_ids=[f"subject:{i}" for i in range(len(subject_local_faces))],
+            frame_id=frame_id+":subject-local",max_triangles=len(subject_local_faces))
         return cls(revision,raw,hashlib.sha256(raw).hexdigest(),unit,origin,ray_origin,
-                   (native(low),native(high)),radius*unit,center,tuple(parts),mesh)
+                   (native(low),native(high)),radius*unit,center,subject_kind,subject_mesh,tuple(parts),mesh)
 
     def convex_packet(self):
         """Real existing native product input; refuses any omitted component.
@@ -159,6 +168,8 @@ class StudioVisibleBake:
         Feature-manifold and authored compound-union admission can extend this
         boundary later. A BVH bake alone never implies physics is ready.
         """
+        if self.subject_kind != "marble":
+            raise ValueError("the native spherical law requires an authored marble")
         admissions, blockers, bodies = [], [], {}
         room_parts = []
         for part in self.parts:
@@ -187,6 +198,12 @@ class StudioVisibleBake:
         return packet
 
     def feature_packet(self):
+        """Spherical-law packet; never pass a die through the marble product."""
+        if self.subject_kind != "marble":
+            raise ValueError("the native spherical law requires an authored marble")
+        return self.scene_feature_packet()
+
+    def scene_feature_packet(self):
         """Admit complete current-source bodies through native local features.
 
         Verified axis-aligned furniture uses its exact exterior union. Other
