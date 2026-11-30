@@ -185,7 +185,8 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     names = environment.arguments_with_springs(spring_slots)
     uniform_names = F.UNIFORMS + (("spring_intergrain",) if spring_slots else ()) + environment.input_names
     output_ids = [int(v.id) for v in outputs]
-    graph_digest=hashlib.sha256(json.dumps((initial_named_f32,initial_state_f32),sort_keys=True).encode()).hexdigest() if spring_slots else ""
+    graph_digest=hashlib.sha256(json.dumps((initial_named_f32,initial_state_f32,
+        spring_surface.triangles,spring_surface.source_ids),sort_keys=True).encode()).hexdigest() if spring_slots else ""
     fingerprint = digest(environment, pad, active, resolution["dt"],spring_slots,pair_contacts,graph_digest)
     prefix = f"studio_physics_{fingerprint}"
     record = {
@@ -245,6 +246,7 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     if spring_slots:
         manifest["spring_graph"]={"digest":graph_digest,"nodes":active,"edges":len(spring_surface.edges),
             "sourceTriangleIds":list(spring_surface.source_ids),
+            "triangles":[list(triangle) for triangle in spring_surface.triangles],
             "maxIdentificationOffset":spring_surface.max_identification_offset,
             "intergrain":False,"material":{"nodeRadiusM":radius,"density":float(spring_density),
                                            "stiffness":float(spring_stiffness),"damping":float(spring_damping)}}

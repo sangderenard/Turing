@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {packStudioScene} from '../examples/meowdoku/web/marble_studio_scene.js';
 import {studioPhysicsFrame,studioCapturedPhysicsFrame,studioNativeStart} from '../examples/meowdoku/web/marble_studio_physics.js';
-import {studioDisplayedPose,studioDisplayedStart,studioDynamicGeometry,studioDisplayedDynamicGeometry} from '../examples/meowdoku/web/marble_studio_dynamic.js';
+import {studioDisplayedPose,studioDisplayedStart,studioDynamicGeometry,studioDisplayedDynamicGeometry,studioGraphDynamicGeometry} from '../examples/meowdoku/web/marble_studio_dynamic.js';
 import {rotationMatrix} from '../examples/meowdoku/web/marble_roll.js';
 import {decodeStateStart} from '../examples/meowdoku/web/compute_state.js';
 const names=['x','y','z','vx','vy','vz','wx','wy','wz','age','rs'];
@@ -58,7 +58,27 @@ for(const mutation of [s=>s.model[0]*=-1,s=>s.model[1]+=.1,s=>s.model[3]=1,s=>s.
 const missing=capture();delete missing.state.subject.motion;assert.throws(()=>studioDisplayedStart(missing,frame),/complete/);
 const exposure=capture();exposure.state.channel='exposure';assert.throws(()=>studioDisplayedStart(exposure,frame),/current Studio/);
 assert.throws(()=>studioCapturedPhysicsFrame(exposure),/displayed Studio/);
-const die=capture();die.state.authoring.object.design['base-shape']='d6';assert.throws(()=>studioCapturedPhysicsFrame(die),/authored marble/);
+const die=capture();die.state.authoring.object.design['base-shape']='d6';
+const dieFrame=studioCapturedPhysicsFrame(die);
+assert.deepEqual(dieFrame.room,frame.room);
+assert.throws(()=>studioDisplayedStart(die,dieFrame,2),/authored marble/);
+const graph={nodes:4,triangles:[[0,1,2]],sourceTriangleIds:['subject:0']};
+const graphPoints=new Float32Array(20);
+for(const [i,point] of [[0,[-1,0,0]],[1,[1,0,0]],[2,[0,1,0]],[3,[0,0,1]]]) {
+  graphPoints.set(dieFrame.toNative(point),i*5);graphPoints[i*5+4]=210;
+}
+const graphFrame=studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60});
+assert.equal(graphFrame.poseSource,'compiled-spring-graph-sample');
+assert.equal(graphFrame.subject.model,null);
+assert.deepEqual(graphFrame.subject.ray.material_ids,[0]);
+near(graphFrame.subject.faces[0][0],[-1,0,0]);
+near(graphFrame.subject.ray.vertices.slice(0,3),[-.01,0,.18]);
+assert.deepEqual(graphFrame.staticRay,die.state.ray);
+graphPoints[5]=dieFrame.toNative([2,0,0])[0];
+assert.notEqual(graphFrame.subject.faces[0][1][0],2);
+assert.throws(()=>studioGraphDynamicGeometry(die,dieFrame,{...graph,sourceTriangleIds:['wrong']},graphPoints,{step:6,seconds:1/60}),/authored subject/);
+graphPoints[4]=0;
+assert.throws(()=>studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60}),/absent/);
 assert.throws(()=>studioDynamicGeometry(capture(),frame,handoff,2,{maxTriangles:1}),/capacity/);
 assert.throws(()=>studioDynamicGeometry(capture(),frame,{...handoff,start:{...start,orientations_xyzw:[[0,0,0,1],[0,0,0,1]]}},2),/exactly one/);
 const displayCapture=capture(),displayStart=studioDisplayedStart(displayCapture,frame,2).start;

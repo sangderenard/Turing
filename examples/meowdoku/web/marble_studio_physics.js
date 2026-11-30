@@ -26,8 +26,6 @@ export function studioCapturedPhysicsFrame(capture) {
   if(state?.schema!=="turing.studio-visible-scene.v1"||state.channel!=="studio"||!state.room||
       !Number.isFinite(unitM)||unitM<=0||!Number.isFinite(radius)||radius<=0)
     throw new Error("A displayed Studio room and subject scale are required");
-  if(state.authoring?.object?.design?.["base-shape"]!=="marble")
-    throw new Error("The native spherical particle law requires an authored marble");
   const center=vector(state.subject.position,3,"Displayed subject position");
   return nativeFrame({unitM,radiusM:radius*unitM,subjectRadius:radius,subjectCenter:center},state.room);
 }

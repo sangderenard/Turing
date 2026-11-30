@@ -66,6 +66,8 @@ export function studioDisplayedPose(subject) {
 
 export function studioDisplayedStart(capture,frame,pad=2) {
   const scene=visible(capture,frame),pose=studioDisplayedPose(scene.subject),motion=scene.subject.motion;
+  if(scene.authoring?.object?.design?.["base-shape"]!=="marble")
+    throw new Error("The native spherical particle law requires an authored marble");
   if(Math.abs(pose.radius*frame.unitM-frame.radiusM)>32*2**-23*frame.radiusM)
     throw new Error("Displayed and native physical radii differ");
   if(!motion||motion.mode!=="off"||!motion.velocityM||!motion.angularVelocity)
@@ -114,6 +116,49 @@ export function studioDisplayedDynamicGeometry(capture,frame,runtime,{maxTriangl
   const pose={position:frame.toStudio(Array.from(points.subarray(0,3))),quaternion,
     radiusM:Math.fround(frame.radiusM),angularVelocity:finiteVector(rotation.omega,3,"Displayed spin"),frame:f,step};
   return geometryForPose(capture,frame,pose,{step,seconds:step*manifest.law.dt},maxTriangles,"display-recording-sample");
+}
+
+// Read the compiled spring graph's displayed node positions in its exact
+// triangle order. Each returned face is shared by the Phong and ray readers;
+// no rigid-body pose is fitted over a deforming mesh.
+export function studioGraphDynamicGeometry(capture,frame,graph,points,{step,seconds},{maxTriangles=100000}={}) {
+  const scene=visible(capture,frame),source=scene.subject.faces;
+  if(!graph||!Number.isSafeInteger(graph.nodes)||graph.nodes<4||
+      !Array.isArray(graph.triangles)||graph.triangles.length!==source?.length||
+      !Array.isArray(graph.sourceTriangleIds)||graph.sourceTriangleIds.length!==source.length||
+      !(points instanceof Float32Array)||points.length!==graph.nodes*5||
+      !Number.isSafeInteger(step)||step<1||!Number.isFinite(seconds)||seconds<0||
+      !Number.isSafeInteger(maxTriangles)||maxTriangles<1||source.length+scene.ray.material_ids.length>maxTriangles)
+    throw new Error("Displayed graph needs its complete compiled topology, node sample and bounded scene");
+  const nodes=[];
+  for(let i=0;i<graph.nodes;i++) {
+    const row=points.subarray(i*5,i*5+5);
+    if(!Array.from(row).every(Number.isFinite)||row[4]<50)
+      throw new Error(`Compiled graph node ${i} is absent or nonfinite`);
+    nodes.push(frame.toStudio([row[0],row[1],row[2]]));
+  }
+  const faces=[],vertices=[],normals=[],ids=[],origin=scene.frame.rayOriginM;
+  for(let i=0;i<source.length;i++) {
+    const triangle=graph.triangles[i],original=source[i];
+    if(graph.sourceTriangleIds[i]!==`subject:${i}`||!Array.isArray(triangle)||triangle.length!==3||
+        new Set(triangle).size!==3||triangle.some(v=>!Number.isSafeInteger(v)||v<0||v>=nodes.length)||
+        !Number.isInteger(original[3])||original[3]<0||original[3]>=scene.ray.pbr.length/16)
+      throw new Error(`Compiled graph triangle ${i} differs from the authored subject`);
+    const [a,b,c]=triangle.map(v=>nodes[v]),u=b.map((v,k)=>v-a[k]),v=c.map((x,k)=>x-a[k]);
+    const raw=cross(u,v),length=Math.hypot(...raw);
+    if(!(length>0)||!Number.isFinite(length))throw new Error(`Compiled graph triangle ${i} collapsed`);
+    const normal=raw.map(x=>x/length),face=[a,b,c,original[3],[normal,normal,normal],...structuredClone(original.slice(5))];
+    faces.push(face);ids.push(original[3]);
+    for(const point of [a,b,c]) {
+      vertices.push(...point.map((x,k)=>x*frame.unitM+origin[k]));
+      normals.push(...normal);
+    }
+  }
+  return immutable({schema:"turing.studio-dynamic-geometry.v1",revision:capture.revision,step,seconds,
+    poseSource:"compiled-spring-graph-sample",nativeFrame:{unitM:frame.unitM,originM:[...frame.originM]},
+    rayOriginM:[...origin],subject:{id:scene.subject.id,pose:null,model:null,faces,
+      ray:{vertices,normals,material_ids:ids}},staticRay:structuredClone(scene.ray),
+    triangleSources:structuredClone(scene.triangleSources),camera:structuredClone(scene.camera)});
 }
 
 function geometryForPose(capture,frame,pose,handoff,maxTriangles,poseSource) {

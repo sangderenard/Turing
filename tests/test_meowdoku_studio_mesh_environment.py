@@ -121,6 +121,7 @@ def test_native_product_carries_exact_surface_spring_feeds(tmp_path):
     assert manifest["law"]["spring_slots"]==3
     assert manifest["spring_graph"]["nodes"]==4
     assert manifest["spring_graph"]["sourceTriangleIds"]==[f"die:{i}" for i in range(4)]
+    assert manifest["spring_graph"]["triangles"]==[list(triangle) for triangle in surface.triangles]
     assert set(manifest["law"]["static_feeds"])==set(manifest["initial_named_f32"])
     assert set(manifest["initial_state_f32"])==set(F.STATE)
     assert set(manifest["law"]["static_feeds"])<=set(rec["wgsl_abi"]["feed_slots"])
