@@ -84,6 +84,165 @@ class TensorSSALoweringShortfall:
     block: str
     operation: str
     reason: str
+    pending_scan_result: int | None = dataclasses.field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class PendingSourceScanGeometry:
+    caller: str
+    consumer: str
+    scope: str
+    result_id: int
+    source_id: int
+    callee_result_id: int
+    call_binding: Any
+
+
+def pending_source_scan_geometry(
+    module, caller_name, graph, planned_calls, shortfall, *, book,
+):
+    """Identify a local scan whose input can only be resolved after source linking."""
+    from .concordance_declarations import (
+        BindingKind, CALL_BINDING, CallBinding, CallResolution,
+        CONTROL_VALUE_BINDING, ControlBinding,
+    )
+    from .identity_concordance import CorrelationTable
+    from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
+
+    if (shortfall.domain != "tensor-ssa-reference" or shortfall.name != "cumsum"
+            or shortfall.pending_scan_result is None):
+        return None
+    consumer_name, _, block_name = shortfall.location.rpartition(":")
+    caller = module.functions.get(caller_name)
+    consumer = module.functions.get(consumer_name)
+    block = None if consumer is None else consumer.blocks.get(block_name)
+    if caller is None or block is None:
+        return None
+    scans = tuple(ins for ins in block.instrs
+                  if ins.op == "cumsum" and ins.res is not None
+                  and ins.res.id == shortfall.pending_scan_result and len(ins.args) == 2)
+    if len(scans) != 1:
+        return None
+    scan, = scans
+    scope = function_scope_of(caller)
+    if function_scope_of(consumer) != scope:
+        return None
+    source_id, result_id = int(scan.args[0].id), int(scan.res.id)
+    source_fact = posted_ssa_value_fact(consumer, source_id, book=book)
+    if (source_fact is None or source_fact.storage != "span" or source_fact.rank != 1
+            or source_fact.physical_dtype not in {"int64", "float64"}):
+        return None
+    source = book.page(CONTROL_VALUE_BINDING).latest((scope, source_id))
+    table = module.tensor_tables.get(consumer_name)
+    descriptor = None if table is None else table.by_id(source_id)
+    if (not isinstance(source, ControlBinding) or source.kind is not BindingKind.CALL_RESULT
+            or source.ssa_value.row != (scope, source_id)
+            or descriptor is None or descriptor.metadata_state != "unresolved"
+            or any(getattr(descriptor, name) is not None for name in (
+                "shape_value_id", "rank_value_id", "element_count_value_id",
+            ))):
+        return None
+    planned = tuple(call for call in planned_calls if call.result_value_ids == (source_id,)
+                    and len(call.result_bindings) == 1
+                    and call.result_bindings[0][1] == source_id)
+    if len(planned) != 1:
+        return None
+    planned, = planned
+    callsite = planned.callsite_id
+    binding = book.latest_ref(CALL_BINDING, (graph.graph.get("lexical_read_scope"), callsite))
+    binding_fact = None if binding is None else book.page(CALL_BINDING).cell(
+        binding.row, binding.column,
+    )
+    if (not isinstance(binding_fact, CallBinding)
+            or binding_fact.resolution is not CallResolution.CALLSITE_SHELL):
+        return None
+    calls = tuple(
+        (owner, index, ins)
+        for owner in caller.blocks.values()
+        for index, ins in enumerate(owner.instrs)
+        if ins.op == "Call"
+    )
+    live = tuple((owner, index) for owner, index, ins in calls
+                 if ins.res is not None and ins.res.id == source_id
+                 and ins.attributes.get("plan_callsite_id") == callsite
+                 and ins.attributes.get("callee") == f"__plan_callsite_{callsite}__"
+                 and ins.attributes.get("output_ids") == (source_id,))
+    uses = tuple((owner, index) for owner, index, ins in calls
+                 if ins.attributes.get("callee") == consumer_name
+                 and tuple(arg.id for arg in ins.args).count(source_id) == 1)
+    if len(live) != 1 or len(uses) != 1:
+        return None
+    (source_block, source_index), = live
+    (use_block, use_index), = uses
+    if source_block is use_block:
+        if source_index >= use_index:
+            return None
+    elif source_block.name not in CorrelationTable._dominators(caller).get(use_block.name, ()):
+        return None
+    return PendingSourceScanGeometry(
+        caller_name, consumer_name, scope, result_id, source_id,
+        planned.result_bindings[0][0], binding,
+    )
+
+
+def linked_source_scan_geometry_fulfilled(module, pending, *, book):
+    """Require this exact source link and the existing audited native scan receipt."""
+    from .concordance_declarations import (
+        CALL_BINDING, CALL_RECORD, TENSOR_METADATA_RESULT_BINDING,
+        TENSOR_RUNTIME_SCAN_GEOMETRY,
+    )
+    from .ssa_record_return_state import metadata_result_caller_value
+
+    if (module.call_table is None or pending.caller not in module.functions
+            or pending.consumer not in module.functions):
+        return False
+    caller = module.functions[pending.caller]
+    callsite = pending.call_binding.row[1]
+    if book.latest_ref(CALL_BINDING, pending.call_binding.row) != pending.call_binding:
+        return False
+    record_cell = book.latest_ref(CALL_RECORD, (module.call_table.owner, pending.caller))
+    if record_cell is None:
+        return False
+    records = tuple(record for record in book.page(CALL_RECORD).cell(
+        record_cell.row, record_cell.column,
+    ) if record.callsite_id == callsite
+        and tuple(record.result_bindings) == ((pending.callee_result_id, pending.source_id),))
+    if len(records) != 1:
+        return False
+    record, = records
+    remaining, seen = [record_cell], set()
+    while remaining:
+        cell = remaining.pop()
+        if cell in seen:
+            continue
+        seen.add(cell)
+        remaining.extend(parent for parent, _stage in book.edges_into(cell)
+                         if parent.page in {CALL_RECORD, CALL_BINDING})
+    if pending.call_binding not in seen:
+        return False
+    calls = tuple(ins for block in caller.blocks.values() for ins in block.instrs
+                  if ins.op == "Call" and ins.res is not None
+                  and ins.attributes.get("source_linked")
+                  and ins.attributes.get("plan_callsite_id") == callsite
+                  and ins.attributes.get("callee") == record.callee_symbol)
+    if len(calls) != 1:
+        return False
+    call, = calls
+    geometry = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, (
+        pending.scope, call.res.id, record.callee_symbol, pending.callee_result_id,
+    ))
+    projected = metadata_result_caller_value(module, caller, call, geometry, book=book)
+    if projected is None or projected[0] != pending.source_id:
+        return False
+    scan = book.page(TENSOR_RUNTIME_SCAN_GEOMETRY).latest((
+        pending.scope, pending.consumer, pending.result_id,
+    ))
+    if scan is None or scan[:2] != ("cumsum", pending.source_id):
+        return False
+    source_geometry = book.page(TENSOR_METADATA_RESULT_BINDING).cell(
+        geometry.row, geometry.column,
+    )
+    return tuple(scan[4:7]) == tuple(source_geometry[2])
 
 
 def _shared_geometry_formal(
@@ -15968,7 +16127,7 @@ def lower_tensor_calls_to_repository_ssa(
                         }
                         and binding.ssa_value.row == (scope, int(source.id))
                     )
-                    if (
+                    scan_admitted = not (
                         source_fact is None or result_fact is None
                         or source_fact.physical_dtype not in {
                             "float64", "int64",
@@ -15989,18 +16148,19 @@ def lower_tensor_calls_to_repository_ssa(
                         or normalized_axis is None
                         or not 0 <= normalized_axis < source_rank
                         or not private_dynamic_result(result)
-                        or (not can_mint_input and not (
-                            source_descriptor is not None
-                            and source_descriptor.metadata_state == "dynamic"
-                            and len(booked_ids) == 3
-                            and all(type(identity) is int
-                                    for identity in booked_ids)
-                        ))
-                    ):
+                    )
+                    has_input_geometry = can_mint_input or (
+                        source_descriptor is not None
+                        and source_descriptor.metadata_state == "dynamic"
+                        and len(booked_ids) == 3
+                        and all(type(identity) is int for identity in booked_ids)
+                    )
+                    if not scan_admitted or not has_input_geometry:
                         shortfalls.append(TensorSSALoweringShortfall(
                             function_name, block_name, operation,
                             "runtime cumsum lacks exact physical span, axis, "
                             "input geometry or private output proof",
+                            pending_scan_result=int(result.id) if scan_admitted else None,
                         ))
                         rewritten.append(instruction)
                         continue
