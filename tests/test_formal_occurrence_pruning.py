@@ -110,4 +110,6 @@ def test_omitting_trailing_removed_formal_and_prune_receipt_refuses():
     book.edges_into=lambda ref: tuple((p,stage) for p,stage in original_edges(ref)
                                       if ref!=cell or p in kept)
     try:assert occurrence_retirement_sources(book,cell,functions) is None
-    finally:book.edges_into=original_edges
+    finally:
+        book.edges_into=original_edges
+        page._stamp(row,cell.column,prior)
