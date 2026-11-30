@@ -12,7 +12,7 @@ from src.compiler.identity_concordance import Derived, Mode, Novel, begin_identi
 from src.compiler.source_evidence_resolver import PhysicalLayoutEvidence, UnresolvedSourceDemand, require_physical_layout
 
 
-@pytest.mark.parametrize("damage", [None, "missing", "wrong_owner", "wrong_data", "missing_edge", "wrong_contract"])
+@pytest.mark.parametrize("damage", [None, "missing", "wrong_owner", "wrong_data", "ambiguous_data", "missing_edge", "wrong_contract"])
 def test_pointer_span_requires_exact_published_heap_owner(damage):
     book, token = begin_identity_book()
     try:
@@ -30,13 +30,16 @@ def test_pointer_span_requires_exact_published_heap_owner(damage):
         minted = post(SSA_VALUE, (scope, 11), ptr, Novel(DESCRIPTOR_CELL, (bundle,)))
         data = post(SSA_VALUE, data_birth.row, replace(data_fact, storage="span", rank=1, shape=(1,)),
                     Derived((data_birth, contract)), Mode.REVISE)
+        revision_inputs = (minted, data, contract)
+        if damage == "ambiguous_data":
+            revision_inputs += (data_birth,)
         owner = post(SSA_VALUE, minted.row, replace(ptr, storage="span", rank=1),
-                     Derived((minted, data, contract)), Mode.REVISE)
+                     Derived(revision_inputs), Mode.REVISE)
         length = post(SSA_VALUE, (scope, 12), data_fact, Derived((contract,)))
         capacity = post(SSA_VALUE, (scope, 13), data_fact, Derived((contract,)))
         if damage != "missing":
             declared_owner = minted if damage == "wrong_owner" else owner
-            column = data_birth if damage == "wrong_data" else data
+            column = data_birth if damage in ("wrong_data", "ambiguous_data") else data
             declared_contract = (post(SEQUENCE_CONTRACT_CONCORDANCE, ("other", 0), ("dynamic",), Derived((source,)))
                                  if damage == "wrong_contract" else contract)
             role = SequenceStorageLifetime(SequenceLifetimeKind.BORROWED, source, declared_contract,
