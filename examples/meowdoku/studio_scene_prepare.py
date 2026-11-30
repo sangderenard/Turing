@@ -189,9 +189,25 @@ class StudioVisibleBake:
         age=motion.get("age")
         if type(age) not in (int,float) or not math.isfinite(age) or age<0:
             raise ValueError("displayed graph age is missing")
-        graph=self.subject_mesh.indexed_surface(identity_scale=self.radius_m)
         if self.subject_kind == "d20":
-            graph=graph.with_diametral_struts()
+            # The displayed D20's last Phong partition is its closed exterior.
+            # Raised marks and dye inclusions precede it and have open edges;
+            # they are render geometry, not contact nodes. Keep their original
+            # faces in the capture and let the display adapter carry them with
+            # the graph's measured body motion.
+            layout=subject.get("phong", {})
+            start,outer=layout.get("interiorCount"),layout.get("glassCount")
+            if (type(start) is not int or type(outer) is not int or start<0 or outer<1
+                    or start+outer!=len(self.subject_mesh.triangles)):
+                raise ValueError("D20 exterior partition differs from the displayed subject")
+            shell=StudioMeshBake.from_faces(
+                [[*triangle, material] for triangle,material in zip(
+                    self.subject_mesh.triangles[start:],self.subject_mesh.material_ids[start:])],
+                source_ids=self.subject_mesh.source_ids[start:],
+                frame_id=self.subject_mesh.frame_id+":exterior",max_triangles=outer)
+            graph=shell.indexed_surface(identity_scale=self.radius_m).with_diametral_struts()
+        else:
+            graph=self.subject_mesh.indexed_surface(identity_scale=self.radius_m)
         count=len(graph.vertices)
         columns={name:np.zeros(count,dtype=np.float32) for name in F.STATE}
         for i,local in enumerate(graph.vertices):
@@ -434,7 +450,8 @@ def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
         spring_args={"spring_surface":graph,"initial_state":state,
                      "spring_stiffness":spring_material["stiffness"],
                      "spring_damping":spring_material["damping"],
-                     "spring_density":spring_material["density"]}
+                     "spring_density":spring_material["density"],
+                     "spring_exterior_start":len(snapshot.subject_mesh.triangles)-len(graph.triangles)}
     # Complete scene admission precedes the expensive compiler and any output.
     material_digest=("-"+hashlib.sha256(json.dumps(spring_material,sort_keys=True,allow_nan=False).encode()).hexdigest()[:20]
                      if spring_args else "")

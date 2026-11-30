@@ -29,7 +29,8 @@ const manifest={scene_schema:rigid.schema,source_frame:rigid.frame,source_topolo
   sizes:{studio:{n:4,pad:4,display_stride:1,wgsl:'graph.wgsl',wgsl_sha256:null,uniforms}},
   law:{state:STUDIO_NATIVE_STATE,dt:1/360,spring_slots:3,pair_contacts:false},
   initial_state_f32:start.state_f32,
-  spring_graph:{digest:'b'.repeat(64),nodes:4,edges:6,triangles:[[0,1,2]],
+  spring_graph:{digest:'b'.repeat(64),nodes:4,edges:6,exteriorStart:0,
+    restVertices:[[0,0,0],[.01,0,0],[0,.01,0],[0,0,.01]],triangles:[[0,1,2]],
     sourceTriangleIds:['subject:0'],intergrain:false,
     material:{nodeRadiusM:.001,density:1200,stiffness:1,damping:0}}};
 const hash=async text=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)))]

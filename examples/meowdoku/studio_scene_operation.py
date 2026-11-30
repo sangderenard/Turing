@@ -5,25 +5,71 @@ the result; the browser still has to execute and stage the product before use.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
+import zlib
 
 
 SCHEMA = "turing.studio-scene-physics-request.v1"
 PRODUCT_SCHEMA = "turing.studio-scene-physics-product.v1"
 MAX_RESULT_BYTES = 48 * 1024 * 1024
+MAX_CAPTURE_BYTES = 256 * 1024 * 1024
+MAX_COMPRESSED_BYTES = 24 * 1024 * 1024
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def decode_capture(request):
+    """Recover the exact browser capture after the bounded Nodus request hop."""
+    if "capture" in request:
+        if not isinstance(request["capture"], dict):
+            raise ValueError("Studio capture must be an object")
+        return request["capture"]
+    encoded, claimed = request.get("capture_gzip_b64"), request.get("capture_sha256")
+    if (not isinstance(encoded, str) or len(encoded) > (MAX_COMPRESSED_BYTES + 2) * 4 // 3 + 4
+            or not isinstance(claimed, str) or not SHA256.fullmatch(claimed)):
+        raise ValueError("bounded compressed Studio capture and SHA-256 are required")
+    try:
+        compressed = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError("Studio capture is not valid base64") from error
+    if len(compressed) > MAX_COMPRESSED_BYTES:
+        raise ValueError("compressed Studio capture exceeds its transport budget")
+    inflater = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+    try:
+        raw = inflater.decompress(compressed, MAX_CAPTURE_BYTES + 1)
+        if len(raw) <= MAX_CAPTURE_BYTES:
+            raw += inflater.flush(MAX_CAPTURE_BYTES + 1 - len(raw))
+    except zlib.error as error:
+        raise ValueError("Studio capture gzip is invalid") from error
+    if (len(raw) > MAX_CAPTURE_BYTES or not inflater.eof or inflater.unconsumed_tail
+            or inflater.unused_data):
+        raise ValueError("Studio capture gzip is incomplete or exceeds its expanded budget")
+    if hashlib.sha256(raw).hexdigest() != claimed:
+        raise ValueError("Studio capture SHA-256 differs from the browser bytes")
+    try:
+        capture = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Studio capture is not valid UTF-8 JSON") from error
+    if not isinstance(capture, dict):
+        raise ValueError("Studio capture must be an object")
+    return capture
 
 
 def build_scene_request(request):
-    if (not isinstance(request, dict) or set(request) != {"schema", "capture", "spring_material"}
-            or request["schema"] != SCHEMA or not isinstance(request["capture"], dict)):
+    if (not isinstance(request, dict) or request.get("schema") != SCHEMA or
+            set(request) not in ({"schema", "capture", "spring_material"},
+                                 {"schema", "capture_gzip_b64", "capture_sha256", "spring_material"})):
         raise ValueError("an exact displayed Studio capture and spring material are required")
     from meowdoku.studio_scene_prepare import build_visible_scene
 
+    capture = decode_capture(request)
     with TemporaryDirectory(prefix="studio-scene-physics-") as scratch:
-        built = build_visible_scene(request["capture"], scratch,
+        built = build_visible_scene(capture, scratch,
                                     spring_material=request["spring_material"])
         receipt = built["receipt"]
         files = {name: (Path(built["directory"]) / name).read_bytes().decode("utf-8")

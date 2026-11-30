@@ -68,7 +68,7 @@ def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
       s.authoring.object.design['base-shape']='d20';
       console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
         unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts:s.parts,
-        subject:{...s.subject,faces:die.glass},pbr:{stride:16,data:s.ray.pbr},
+        subject:{...s.subject,faces:die.glass,phong:{interiorCount:0,glassCount:die.glass.length,bubbles:[]}},pbr:{stride:16,data:s.ray.pbr},
         camera:s.camera,authoring:s.authoring})}));
     """
     die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
@@ -128,7 +128,7 @@ def test_displayed_d20_compiles_full_scene_spring_product(capture, tmp_path):
       s.authoring.object.design['base-shape']='d20';
       console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
         unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts:s.parts,
-        subject:{...s.subject,faces:die.glass},pbr:{stride:16,data:s.ray.pbr},
+        subject:{...s.subject,faces:die.glass,phong:{interiorCount:0,glassCount:die.glass.length,bubbles:[]}},pbr:{stride:16,data:s.ray.pbr},
         camera:s.camera,authoring:s.authoring})}));
     """
     die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
@@ -140,6 +140,32 @@ def test_displayed_d20_compiles_full_scene_spring_product(capture, tmp_path):
     assert manifest["spring_graph"]["intergrain"] is False
     assert manifest["geometry_contract"]["boundaries"]
     assert result["receipt"]["stage"]=="compiled-not-executed"
+
+
+def test_d20_open_interior_stays_rendered_while_closed_exterior_owns_contacts(capture):
+    script="""
+      import fs from 'node:fs';
+      import {diceSolid} from './examples/meowdoku/web/dice_mesh.js';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      const die=diceSolid('d20',{shellMaterial:0,markMaterial:0,subdivisions:12,bevelRadius:.04});
+      const n=[0,0,1],inside=[[[0,0,0],[.1,0,0],[0,.1,0],0,[n,n,n]]];
+      s.authoring.object.design['base-shape']='d20';
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts:s.parts,
+        subject:{...s.subject,faces:[...inside,...die.glass],
+          phong:{interiorCount:1,glassCount:die.glass.length,bubbles:[]}},
+        pbr:{stride:16,data:s.ray.pbr},camera:s.camera,authoring:s.authoring})}));
+    """
+    die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+        input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    bake=StudioVisibleBake.from_capture(die)
+    with pytest.raises(ValueError,match="paired outward"):
+        bake.subject_mesh.indexed_surface(identity_scale=bake.radius_m)
+    graph,_=bake.spring_graph_state(min(.001,bake.radius_m/4))
+    assert len(graph.triangles)==len(die["state"]["subject"]["faces"])-1
+    assert graph.source_ids[0]=="subject:1"
+    assert len(graph.interior_edges)==len(graph.vertices)//2
 
 
 def test_compound_refusal_returns_source_parts_not_partial_geometry(capture):

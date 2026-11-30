@@ -83,6 +83,19 @@ assert.deepEqual(graphFrame.subject.ray.material_ids,[0]);
 near(graphFrame.subject.faces[0][0],[-1,0,0]);
 near(graphFrame.subject.ray.vertices.slice(0,3),[-.01,0,.18]);
 assert.deepEqual(graphFrame.staticRay,die.state.ray);
+const decorated=structuredClone(die);
+decorated.state.subject.faces.unshift([[0,0,0],[.1,0,0],[0,.1,0],0,
+  [[0,0,1],[0,0,1],[0,0,1]]]);
+const shellRest=[[-1,0,0],[1,0,0],[0,1,0],[0,0,1]];
+const shellGraph={nodes:4,exteriorStart:1,restVertices:shellRest.map(p=>p.map(x=>x*dieFrame.radiusM)),
+  triangles:[[0,1,2]],sourceTriangleIds:['subject:1']};
+const moving=new Float32Array(20),turn=p=>[1-p[1],2+p[0],3+p[2]];
+for(let i=0;i<4;i++) {moving.set(dieFrame.toNative(turn(shellRest[i])),i*5);moving[i*5+4]=210;}
+const attached=studioGraphDynamicGeometry(decorated,dieFrame,shellGraph,moving,{step:6,seconds:1/60});
+near(attached.subject.faces[0][0],turn([0,0,0]),1e-4);
+near(attached.subject.faces[0][1],turn([.1,0,0]),1e-4);
+near(attached.subject.faces[1][0],turn([-1,0,0]),1e-4);
+assert.deepEqual(attached.subject.ray.material_ids,[0,0]);
 graphPoints[5]=dieFrame.toNative([2,0,0])[0];
 assert.notEqual(graphFrame.subject.faces[0][1][0],2);
 assert.throws(()=>studioGraphDynamicGeometry(die,dieFrame,{...graph,sourceTriangleIds:['wrong']},graphPoints,{step:6,seconds:1/60}),/authored subject/);

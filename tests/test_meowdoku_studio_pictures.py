@@ -6,6 +6,8 @@ library, and carries a request through the real scene builder (Node) and the rea
 there: no GPU is used.
 """
 import json
+import base64
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -135,6 +137,24 @@ def test_compiled_studio_files_keep_their_receipt_and_account_gate(service):
     tampered = {**product, "files": {**files, "studio.wgsl": "changed"}}
     with pytest.raises(ValueError, match="differs"):
         studio_scene_operation.validate_compiled_bundle(tampered)
+
+
+def test_large_studio_capture_crosses_the_bounded_nodus_queue_without_changing_its_bytes(service, monkeypatch):
+    capture = {"revision": 7, "state": {"mesh": "a" * (33 * 1024 * 1024)}}
+    raw = json.dumps(capture, separators=(",", ":")).encode()
+    compressed = base64.b64encode(gzip.compress(raw)).decode("ascii")
+    arguments = {"capture_gzip_b64": compressed, "capture_sha256": hashlib.sha256(raw).hexdigest(),
+                 "spring_material": {"node_radius_m": .0005, "density": 1200., "stiffness": 1., "damping": .0002}}
+    receipt = service.submit_compute(7, ["account:7"], lambda: True, {
+        "request_id": "large-studio", "operation": "studio.scene-physics", "arguments": arguments})
+    request = service.entries[receipt["compute_id"]].request
+    assert len(json.dumps(request).encode()) < 1024 * 1024
+    assert studio_scene_operation.decode_capture(request) == capture
+    with pytest.raises(ValueError, match="SHA-256"):
+        studio_scene_operation.decode_capture({**request, "capture_sha256": "0" * 64})
+    monkeypatch.setattr(studio_scene_operation, "MAX_CAPTURE_BYTES", 1024)
+    with pytest.raises(ValueError, match="expanded budget"):
+        studio_scene_operation.decode_capture(request)
 
 
 def test_the_real_nodus_round_trip_when_the_library_is_named(tmp_path):

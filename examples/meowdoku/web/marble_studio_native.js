@@ -12,6 +12,24 @@ const abort=signal=>{if(signal?.aborted)throw new Error("Hidden Studio preparati
 const sha=async bytes=>[...new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))]
   .map(x=>x.toString(16).padStart(2,"0")).join("");
 const filename=value=>typeof value==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value)&&!value.includes("..");
+const COMPUTE_BODY_LIMIT=32*1024*1024-4096,MAX_CAPTURE_BYTES=256*1024*1024;
+
+export async function packStudioCaptureForRequest(capture) {
+  const bytes=encoder.encode(JSON.stringify(capture));
+  if(bytes.length>MAX_CAPTURE_BYTES)throw new Error("The Studio capture exceeds the scene transport budget");
+  // The ordinary JSON request also carries a request id and spring contract.
+  // Compress before Nodus admission when the capture approaches its 32 MiB
+  // PayloadStore ceiling; the worker verifies the original bytes by SHA-256.
+  if(bytes.length<COMPUTE_BODY_LIMIT-8192)return {capture};
+  if(typeof CompressionStream!=="function")throw new Error("This browser cannot compress the displayed Studio scene");
+  const zipped=new Uint8Array(await new Response(
+    new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+  if(zipped.length>24*1024*1024)throw new Error("The compressed Studio scene exceeds the Nodus request budget");
+  let encoded="";
+  for(let at=0;at<zipped.length;at+=32766)
+    encoded+=btoa(String.fromCharCode(...zipped.subarray(at,at+32766)));
+  return {capture_gzip_b64:encoded,capture_sha256:await sha(bytes)};
+}
 
 export async function requestStudioCompiledProduct(capture,springMaterial,{signal,fetcher=fetch,pollMs=250,timeoutMs=240000}={}) {
   if(!Number.isSafeInteger(pollMs)||pollMs<1||!Number.isSafeInteger(timeoutMs)||timeoutMs<1)
@@ -25,9 +43,12 @@ export async function requestStudioCompiledProduct(capture,springMaterial,{signa
     abort(signal);
     return value;
   };
-  const submitted=await call("/api/compute/requests",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({request_id:requestId,operation:"studio.scene-physics",
-      arguments:{capture,spring_material:springMaterial}})});
+  const arguments_=await packStudioCaptureForRequest(capture);
+  const body=JSON.stringify({request_id:requestId,operation:"studio.scene-physics",
+    arguments:{...arguments_,spring_material:springMaterial}});
+  if(encoder.encode(body).length>COMPUTE_BODY_LIMIT)
+    throw new Error("The Studio scene request exceeds the Nodus transport budget");
+  const submitted=await call("/api/compute/requests",{method:"POST",headers:{"Content-Type":"application/json"},body});
   const id=submitted.compute_id;
   if(typeof id!=="string"||!/^[0-9a-f]{32}$/.test(id)||submitted.operation!=="studio.scene-physics")
     throw new Error("Studio compiler did not return its owned request identity");
@@ -89,11 +110,18 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
     throw new Error("Compiled native frame differs from the displayed Studio room");
   const graph=receipt.subjectMotionModel==="spring-graph-v1"?manifest.spring_graph:null;
   const graphProduct=!!graph;
+  const exteriorStart=graph?.exteriorStart;
+  const subjectFaces=saved.state.subject.faces;
   if(!Number.isSafeInteger(rec?.n)||!Number.isSafeInteger(rec?.pad)||rec.n<1||rec.pad<rec.n||
       (graphProduct?(rec.n!==rec.pad||rec.n!==graph.nodes||rec.n>100000||
         graph.intergrain!==false||manifest.law?.pair_contacts!==false||
-        !Array.isArray(graph.triangles)||graph.triangles.length!==saved.state.subject.faces.length||
-        !Array.isArray(graph.sourceTriangleIds)||graph.sourceTriangleIds.some((id,i)=>id!==`subject:${i}`)):
+        !Number.isSafeInteger(exteriorStart)||exteriorStart<0||exteriorStart>=subjectFaces.length||
+        (exteriorStart>0&&(saved.state.authoring?.object?.design?.["base-shape"]!=="d20"||
+          exteriorStart!==saved.state.subject.phong?.interiorCount))||
+        !Array.isArray(graph.restVertices)||graph.restVertices.length!==rec.n||
+        graph.restVertices.some(v=>!Array.isArray(v)||v.length!==3||!v.every(Number.isFinite))||
+        !Array.isArray(graph.triangles)||graph.triangles.length!==subjectFaces.length-exteriorStart||
+        !Array.isArray(graph.sourceTriangleIds)||graph.sourceTriangleIds.some((id,i)=>id!==`subject:${exteriorStart+i}`)):
         (receipt.subjectMotionModel!=="single-marble-v1"||rec.n!==1||rec.pad>16))||rec.display_stride!==1||
       !same(manifest.law?.state,STUDIO_NATIVE_STATE)||!Number.isFinite(manifest.law.dt)||manifest.law.dt<=0||
       !filename(rec.wgsl)||!digestPattern.test(rec.wgsl_sha256)||receipt.files[rec.wgsl]?.sha256!==rec.wgsl_sha256||

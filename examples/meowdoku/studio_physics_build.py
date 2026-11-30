@@ -124,7 +124,7 @@ def spring_step(resolution, radius, stiffness, damping, max_degree, density=None
 
 def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
           spring_surface=None, spring_stiffness=None, spring_damping=None,
-          spring_density=None, initial_state=None):
+          spring_density=None, initial_state=None, spring_exterior_start=0):
     """Write a genuine ComputeRuntime-compatible product for a validated scene.
 
     This is an explicit potentially expensive build, never a request-time
@@ -168,7 +168,9 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     if pair_contacts and active > F.K_RUN_MAX:
         raise ValueError("Studio active count exceeds the exact native neighbor-walk bound")
     uniforms = F.uniforms(n=active, gravity=(0, -9.81, 0))
-    uniforms.update(environment.grid_uniforms(radius, active))
+    # The compiled spring path has no pair-contact search or neighbor walk.
+    # Its node count must not be treated as a population of grid neighbors.
+    uniforms.update(environment.grid_uniforms(radius, active if pair_contacts else 1))
     uniforms.update(environment.uniforms())
     if spring_surface is not None:uniforms["spring_intergrain"]=F._f32(0)
     if spring_surface is not None:
@@ -247,8 +249,12 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
         "contact_resolution": resolution,
     }
     if spring_slots:
+        if type(spring_exterior_start) is not int or spring_exterior_start<0:
+            raise ValueError("spring exterior start must name a source triangle boundary")
         manifest["spring_graph"]={"digest":graph_digest,"nodes":active,"edges":len(spring_surface.edges),
             "interiorEdges":len(spring_surface.interior_edges),
+            "exteriorStart":spring_exterior_start,
+            "restVertices":[list(point) for point in spring_surface.vertices],
             "sourceTriangleIds":list(spring_surface.source_ids),
             "triangles":[list(triangle) for triangle in spring_surface.triangles],
             "maxIdentificationOffset":spring_surface.max_identification_offset,
