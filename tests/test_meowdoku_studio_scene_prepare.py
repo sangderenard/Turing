@@ -116,6 +116,31 @@ def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
         bake.feature_packet()
 
 
+def test_displayed_d20_compiles_full_scene_spring_product(capture, tmp_path):
+    from meowdoku.studio_scene_prepare import build_visible_scene
+    script="""
+      import fs from 'node:fs';
+      import {diceSolid} from './examples/meowdoku/web/dice_mesh.js';
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      const c=JSON.parse(fs.readFileSync(0,'utf8')),s=c.state;
+      const die=diceSolid('d20',{shellMaterial:0,markMaterial:0,subdivisions:12,bevelRadius:.04});
+      s.authoring.object.design['base-shape']='d20';
+      console.log(JSON.stringify({revision:c.revision,state:packStudioScene({channel:'studio',
+        unitM:s.frame.unitM,rayOriginM:s.frame.rayOriginM,room:s.room,parts:s.parts,
+        subject:{...s.subject,faces:die.glass},pbr:{stride:16,data:s.ray.pbr},
+        camera:s.camera,authoring:s.authoring})}));
+    """
+    die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
+        input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
+    material={"node_radius_m":.001,"density":1.,"stiffness":1e-5,"damping":0.}
+    result=build_visible_scene(die,tmp_path,spring_material=material)
+    manifest=result["manifest"]
+    assert manifest["spring_graph"]["nodes"]>20
+    assert manifest["spring_graph"]["intergrain"] is False
+    assert manifest["geometry_contract"]["boundaries"]
+    assert result["receipt"]["stage"]=="compiled-not-executed"
+
+
 def test_compound_refusal_returns_source_parts_not_partial_geometry(capture):
     bake=StudioVisibleBake.from_capture(capture)
     with pytest.raises(StudioSceneAdmissionError) as raised:
