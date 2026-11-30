@@ -1,0 +1,7 @@
+2026-11-30 REGIONLESS LOOP AFTER A REGION-OWNING SIBLING (Windows, candidate base 1de93a34)
+
+The public source entry on the exact _compress_one function body got past the protected columns store but refused to place the raw-byte sum's generator under the if-held else arm. Region 3 held only node 208, the synthetic dictionary key/value tuple. The planner tried to use the tuple as an authored statement before the nested conditional owning regions 2 and 3 had consumed its markers. Embedding the already-declared owners first lets the loop use its actual statement siblings. Anchored guards still see their original markers. Exact comprehension execution sites still consume their authored edges first.
+
+The structural regression refused before the change and passed afterward. All 17 structural overlay checks passed. An independent two-handler control (return and fallthrough with a preexisting columns value) produced zero protected normal-binding rows. Re-running the exact function through the public entry reached value 9, a key input without a settled dtype. This function-only probe omits the module globals. The project partition retains the SPILLABLE_ATTRS import and the TABLES assignment. The probe has no completed SSA or native product.
+
+Both existing selected-arm LLVM tests stopped before native emission with copy_value_shape REVISE without a changed source, on candidate and canonical checkouts for the same function scopes and value 2. Ticket 651fd6064af6444a87482d55588c7b9e. Compiler case 2a46fd54fe02411db4aa2f2d23ee2857.
