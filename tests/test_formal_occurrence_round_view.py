@@ -87,12 +87,14 @@ def test_closure_without_its_round_or_prior_statement_refuses():
     book = current_identity_book(); page = book.page(OCC)
     row = stated[0]; cell = book.latest_ref(OCC, row)
     key = (cell.row, cell.column); prior = page.cells[key]
-    page.cells[key] = replace(prior, read=tuple(
-        r for r in prior.read if r.page != PHYSICAL_CALL_INPUT_ADAPTATION_ROUND))
-    assert occurrence_retirement_sources(book, cell, module.functions) is None
-    with pytest.raises(ValueError, match="invalid positional"):
-        live_occurrence_rows(book, [row], module.functions)
-    assert CorrelationTable._formal_actual_occurrence_findings(module)
-    page.cells[key] = prior
+    page._stamp(*key, replace(prior, read=tuple(
+        r for r in prior.read if r.page != PHYSICAL_CALL_INPUT_ADAPTATION_ROUND)))
+    try:
+        assert occurrence_retirement_sources(book, cell, module.functions) is None
+        with pytest.raises(ValueError, match="invalid positional"):
+            live_occurrence_rows(book, [row], module.functions)
+        assert CorrelationTable._formal_actual_occurrence_findings(module)
+    finally:
+        page._stamp(*key, prior)
     with pytest.raises(Exception, match="round ledger"):
         close_round_occurrences(book, stated, book.latest_ref(SSA_VALUE, ("caller", 11)))
