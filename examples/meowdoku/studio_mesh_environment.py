@@ -15,6 +15,7 @@ import copy
 
 CONTACT_MODEL="native-local-features-v1"
 SOUP_CONTACT_MODEL="nearest-source-triangle-v1"
+INDEXED_CONTACT_FEEDS=("scene_contact_distance","scene_contact_nx","scene_contact_ny","scene_contact_nz")
 BODY_BOUNDARY_PAIR_BUDGET=50000
 
 
@@ -139,7 +140,7 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
     volume or resolve a particle already started inside a solid; the incumbent
     fountain wall force remains the only integrator/contact law.
     """
-    def __init__(self,packet):
+    def __init__(self,packet,*,indexed_contact=False):
         import numpy as np
         from meowdoku.studio_environment import Part
 
@@ -176,12 +177,15 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
         if not parts or len({p.id for p in parts})!=len(parts):
             raise ValueError("source-triangle scene needs distinct nonempty parts")
         self.parts=tuple(parts)
-        self.input_names=(ROOM_NAMES if self.bounds is not None else ())+tuple(self.vertex_name(i,j,k) for i,p in enumerate(parts)
-            for j in range(len(p.vertices)) for k in range(3))
+        self.indexed_contact=bool(indexed_contact)
+        self.dynamic_input_names=INDEXED_CONTACT_FEEDS if self.indexed_contact else ()
+        self.input_names=(ROOM_NAMES if self.bounds is not None else ())+(INDEXED_CONTACT_FEEDS if self.indexed_contact else
+            tuple(self.vertex_name(i,j,k) for i,p in enumerate(parts) for j in range(len(p.vertices)) for k in range(3)))
         self.geometry_contract={"contact_model":SOUP_CONTACT_MODEL,"snapshot_vertices":"immutable-native-f32",
             "surface_rule":"nearest-two-sided-source-triangle","enclosed_volume_sign":False,
             "room_contacts":self.bounds is not None,
             "boundaries":provenance}
+        if self.indexed_contact:self.geometry_contract["indexed_contact"]=True
 
     def contacts(self,p,radius,live,a,wall):
         from src.common.tensors import AbstractTensor as T
@@ -189,6 +193,11 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             low,high=tuple(a[k] for k in ROOM_NAMES[:3]),tuple(a[k] for k in ROOM_NAMES[3:])
             for distance,normal in room_planes(p,low,high):
                 wall(F._cap(radius-distance,6.0*radius),live,normal)
+        if self.indexed_contact:
+            distance=a["scene_contact_distance"]
+            normal=tuple(a[f"scene_contact_n{axis}"] for axis in "xyz")
+            wall(F._cap(radius-distance,6.0*radius),live*F.as_float(distance<1.0e29),normal)
+            return
         zero=p[0]*0.0;distance=zero+1.0e30;valid=zero;normal=(zero,zero,zero)
         for i,part in enumerate(self.parts):
             for triangle in self._triangles(i,a):
@@ -203,9 +212,10 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
         values={}
         if self.bounds is not None:
             values.update(zip(ROOM_NAMES,(v for side in self.bounds for v in side)))
-        values.update({self.vertex_name(i,j,k): vertex[k]
-                       for i,part in enumerate(self.parts)
-                       for j,vertex in enumerate(part.vertices) for k in range(3)})
+        if not self.indexed_contact:
+            values.update({self.vertex_name(i,j,k): vertex[k]
+                           for i,part in enumerate(self.parts)
+                           for j,vertex in enumerate(part.vertices) for k in range(3)})
         return {name:F._f32(value) for name,value in values.items()}
 
     def contains(self,p,radius,a):

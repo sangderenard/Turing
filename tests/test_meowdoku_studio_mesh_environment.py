@@ -38,6 +38,31 @@ def test_general_source_surface_uses_one_nearest_contact_across_overlapping_part
     assert contacts[-1][2]==pytest.approx((0,1,0),abs=2e-7)
 
 
+def test_indexed_source_contact_feeds_the_same_fountain_wall_force():
+    from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL,INDEXED_CONTACT_FEEDS
+
+    source={'schema':SCHEMA,'contact_model':SOUP_CONTACT_MODEL,
+        'room':{'low':[-1,.001,-1],'high':[1,1,1]},'parts':[
+        {'id':'floor','bodyId':'terrain','vertices':[[0,.2,0],[1,.2,0],[0,.2,1]],
+         'triangles':[[0,1,2]],'materialIds':[1],'sourceTriangleIds':['floor:0']}]}
+    exact=StudioTriangleSoupEnvironment(source)
+    indexed=StudioTriangleSoupEnvironment(source,indexed_contact=True)
+    assert indexed.dynamic_input_names==INDEXED_CONTACT_FEEDS
+    assert all(name in indexed.input_names for name in INDEXED_CONTACT_FEEDS)
+    assert not any(name.startswith('part_') for name in indexed.input_names)
+    base=columns(exact,(.2,.205,.2))
+    near=columns(indexed,(.2,.205,.2))
+    near.update(scene_contact_distance=np.asarray([.005,1e30],np.float32),
+                scene_contact_nx=np.zeros(2,np.float32),
+                scene_contact_ny=np.asarray([1,0],np.float32),
+                scene_contact_nz=np.zeros(2,np.float32))
+    a=step(exact,base);b=step(indexed,near)
+    for name in F.OUTPUTS:
+        np.testing.assert_allclose(a[name],b[name],rtol=2e-5,atol=1e-7,err_msg=name)
+    product,_,_,ids=B.passes(indexed,pad=2,active=1)
+    assert product.complete and ids['scene_contact_distance'] in product.feed_slots
+
+
 def packet(corner=False):
     vertices=[[0,.2,-.2],[0,.2,.2],[.2,.2,.2],[.2,.2,-.2]]
     triangles=[[0,1,2],[0,2,3]]

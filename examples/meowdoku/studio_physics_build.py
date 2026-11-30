@@ -61,7 +61,8 @@ def trace(environment, pad=2, active=1, contract=B.WGSL_CONTRACT, *, dt=F.DT, sp
     spring_columns = set(F.spring_graph_arguments(spring_slots)) - {"spring_intergrain"} if spring_slots else set()
     with scoped_work_contract(PRESETS[contract]):
         program = SSATensorProgram("fountain_step")
-        bindings = {name: SSATensorOperations.input(program, (pad,) if name in F.STATE + F.CONSTANTS or name in spring_columns else ())
+        dynamic=set(getattr(environment,"dynamic_input_names",()))
+        bindings = {name: SSATensorOperations.input(program, (pad,) if name in F.STATE + F.CONSTANTS or name in spring_columns or name in dynamic else ())
                     for name in names}
         with program.activate():
             produced = environment.law(pad, active, dt=dt, spring_slots=spring_slots,
@@ -188,7 +189,8 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False,
     payoff = webgpu_compute_payoff(program.module, "fountain_step", outputs=outputs,
                                   model=model, dispatches=product.dispatches)
     names = environment.arguments_with_springs(spring_slots)
-    uniform_names = F.UNIFORMS + (("spring_intergrain",) if spring_slots else ()) + environment.input_names
+    uniform_names = (F.UNIFORMS + (("spring_intergrain",) if spring_slots else ()) +
+                     tuple(name for name in environment.input_names if name not in getattr(environment,"dynamic_input_names",())))
     output_ids = [int(v.id) for v in outputs]
     graph_digest=hashlib.sha256(json.dumps((initial_named_f32,initial_state_f32,
         spring_surface.triangles,spring_surface.source_ids),sort_keys=True).encode()).hexdigest() if spring_slots else ""
