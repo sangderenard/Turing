@@ -16,10 +16,13 @@ def single_result(module, name, outputs):
                if record.get("source_sequence_id") == data_id
                and str(record.get("lowering", "")).startswith("immutable")
                and record.get("extraction_identity") == "builtins.bytes"]
-    if len(matches) != 1:
-        return None
+    from .concordance_declarations import FORWARDED_LOCAL_BYTES_RETURN
     ports = public_owned_sequence_returns(module, name)
-    return ports[0] if len(ports) == 1 and ports[0].data_id == data_id else None
+    if len(ports) != 1 or ports[0].data_id != data_id:
+        return None
+    if len(matches) == 1 or (not matches and ports[0].source_cell.page == FORWARDED_LOCAL_BYTES_RETURN):
+        return ports[0]
+    return None
 
 
 def publish_release(entry, ports, procedure):

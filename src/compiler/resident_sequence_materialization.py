@@ -2813,6 +2813,10 @@ def _static_sequence_capacity_survey(
                 and not any(isinstance(element, ast.Starred)
                             for element in expression.elts)):
             bounds.setdefault(int(node_id), len(expression.elts))
+        elif (data.get("attributes") or {}).get("variadic_positional_parameter"):
+            attrs = data["attributes"]
+            if attrs.get("source_aggregate_layout_row"):
+                bounds.setdefault(int(node_id), len(attrs["aggregate_leaf_value_ids"]))
     # Program: ``a = [1, 2]; t = a if n > 2 else [3, 4]`` then ``len(a)``
     # (corpus c271).  Wrong record: the merge (an ``aggregate_phi``) was
     # bounded, but each folded literal arm is a resident arena of its own

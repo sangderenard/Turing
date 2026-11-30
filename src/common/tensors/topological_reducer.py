@@ -8043,6 +8043,7 @@ def _normalize_lexical_values(
         str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]
     ] | None = None,
     closure_environment_cells: dict | None = None,
+    resolved_definitions: Mapping[int, ast.AST] | None = None,
 ) -> dict[int, tuple[str, ...]]:
     """Resolve unique lexical occurrences into a monotonic value DAG.
 
@@ -10000,6 +10001,45 @@ def _normalize_lexical_values(
         ] = row
         return cell
 
+    def collect_variadic_input(call, call_id, definition, inputs):
+        from ...compiler.call_argument_binding import positional_variadic_tail
+        formal = definition.args.vararg
+        tail = positional_variadic_tail(call, definition.args, inputs)
+        if not tail:
+            return  # The agreed omitted-argument default is the empty tuple.
+        leaves, roles = zip(*tail)
+        original_slots = tuple(aggregate_position_cell(call_id, role, 0) for role in roles)
+        if any(slot is None for slot in original_slots):
+            raise ValueError("variadic input lacks an authored call operand position")
+        call_attrs = graph.G.nodes[call_id].setdefault("attributes", {})
+        prior = call_attrs.get("variadic_positional_value")
+        packed_inputs = tuple((v, r) for v, r in inputs if r not in roles)
+        if prior is not None:
+            old_attrs = graph.G.nodes[prior]["attributes"]
+            if old_attrs["aggregate_leaf_value_ids"] != leaves or old_attrs["variadic_positional_parameter"] != formal.arg:
+                raise ValueError("variadic call operand identities changed after collection")
+            _replace_inputs(graph, call_id, packed_inputs + ((prior, f"variadic:{formal.arg}"),))
+            return
+        packed = new_node("Tuple", "positional variadic tuple",
+                          parents=tuple((value, "elts") for value in leaves), source=call,
+                          source_cell=(*original_slots, _post_source_span(formal)),
+                          attributes={"producer_kind": "aggregate", "aggregate_kind": "tuple",
+                                      "aggregate_leaf_value_ids": leaves, "sequence_column_count": 1,
+                                      "sequence_writable": False, "variadic_positional_parameter": formal.arg})
+        members = []
+        for index, (member, original) in enumerate(zip(leaves, original_slots)):
+            cell = node_identity_cell(graph, member)
+            position = aggregate_position_cell(packed, "elts", index)
+            if cell is None or position is None:
+                raise ValueError("variadic input lacks its tuple member identity")
+            members.append(_SourceAggregateMember(int(member), cell, (original, position)))
+        layout = post_source_aggregate_layout(packed, "tuple", tuple(members))
+        _concord_source_value_class(value_class_scope, packed, "builtins.tuple",
+                                   source="authored variadic positional binding",
+                                   provenance=_Derived((layout,)))
+        call_attrs["variadic_positional_value"] = packed
+        _replace_inputs(graph, call_id, packed_inputs + ((packed, f"variadic:{formal.arg}"),))
+
     def source_aggregate_layout(value_id: int):
         row = (value_class_scope, int(value_id))
         cell = current_identity_book().latest_ref(
@@ -10255,7 +10295,13 @@ def _normalize_lexical_values(
                 annotation_cell.row, annotation_cell.column,
             )
         )
-        if numeric_descriptor is None and annotation_fact is not None:
+        is_positional_tail = statement.args.vararg is not None and statement.args.vararg.arg == name
+        if is_positional_tail:
+            # The arg annotation is the element's class; the formal is the
+            # collected tuple even when called with just one integer.
+            class_identity = "builtins.tuple"
+            numeric_descriptor = None
+        elif numeric_descriptor is None and annotation_fact is not None:
             numeric_descriptor = numeric_feature_descriptor(annotation_fact)
         if class_identity is None and numeric_descriptor is not None:
             class_identity = str(numeric_descriptor.type_name)
@@ -14708,6 +14754,14 @@ def _normalize_lexical_values(
                     graph, node_id, tuple(resolved_inputs),
                     fork_from=receiver_fork or None,
                 )
+                # The lexical call's argument slots now have their exact source
+                # bindings. A known positional variadic formal collects those
+                # ordered values into one immutable tuple for the callee.
+                if callee_reference is not None and isinstance(expression.func, ast.Name):
+                    target = function_table.entry(int(callee_reference))
+                    definition = (resolved_definitions or {}).get(target.metadata.get("source_node"))
+                    if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)) and definition.args.vararg:
+                        collect_variadic_input(expression, node_id, definition, resolved_inputs)
                 if isinstance(callee, _StaticPythonReference):
                     post_intrinsic_parameter_defaults(expression, node_id, callee)
                 if (
@@ -30459,6 +30513,7 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
             static_parameter_bindings=static_parameter_bindings,
             authored_definitions_by_name=authored_definitions_by_name,
             closure_environment_cells=closure_environment_cells,
+            resolved_definitions=function_definitions,
         )
         if parameter_contracts and contract_scope is not None:
             from ...compiler.concordance_declarations import (

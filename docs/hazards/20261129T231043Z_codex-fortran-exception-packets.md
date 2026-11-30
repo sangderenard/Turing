@@ -1,0 +1,7 @@
+2026-11-29 Prepared native calls consumed the numeric code before reading the authored exception.
+
+The retained lz_encode / _compression_effort SSA product emits a C and an LLVM exception packet containing code 100, builtins.ValueError and the authored range message. The legacy numeric broadcast failure also uses 100. The Python C and LLVM prepared execution paths used the numeric take entry and diagnosed every such source raise as "incompatible broadcast shapes".
+
+Replayed a retained LLVM DLL from test_llvm_source_exceptions (SHA-256 05815b4dc63d6c37b5124b66646943e19525f3add7d07eda54602b0790b68c84) twice through LLVMExecution.run. Before the change both invocations misreported a broadcast error. After the change both report the original "authored failure" with builtins.ValueError and leave zero pending. The C prepared host was exercised against the already-built native validation runtime with a test entry providing named UTF-8, empty, absent, unnamed shape, and success cases. A library lacking the packet symbol exercised legacy success and numeric failure. Six existing broadcast/reshape numeric controls passed.
+
+No source lowering or native compilation was used for these replays. The extended source-to-LLVM regression is queued for the bootstrap allocation. Fortran still refuses ExceptionNone, ExceptionMake and ExceptionRaise on the retained guard. This change exposes existing C/LLVM results to their Python hosts.
