@@ -3130,6 +3130,43 @@ def test_link_product_loads_the_selected_repository_ssa_unit(tmp_path):
     )
 
 
+def test_variadic_bytes_probes_keep_argument_order_and_fixed_defaults(monkeypatch):
+    from src.compiler import project_compilation_product as projects
+
+    def packet(prefix: bytes, /, flag=7, *values: int, suffix=b"!"):
+        return prefix + bytes((flag, *values)) + suffix
+
+    def check(product, cases, *, _verified_callables):
+        specification = cases["packet"]
+        probes = specification["probes"]
+        assert probes[0] == (b"", 7)
+        assert [p[2:] for p in probes] == [(), (1,), (0, 127, 128, 5)]
+        assert all(p[1] == 7 for p in probes)
+        assert specification["expected_probe_results"] == [packet(*p) for p in probes]
+        _verified_callables["packet"] = packet
+        return ({"verified": True, "replay_status": "available"},)
+
+    monkeypatch.setattr(projects, "verify_project_product_cases", check)
+    deployed = projects._verify_bytes_product_automatically(
+        None, "packet", packet, variadic_span={"parameter": "values", "sequence_id": 1},
+    )
+    assert deployed is packet
+    with pytest.raises(ValueError, match="no matching authored positional collector"):
+        projects._verify_bytes_product_automatically(
+            None, "packet", packet, variadic_span={"parameter": "flag", "sequence_id": 1},
+        )
+
+
+def test_undeclared_variadic_input_never_activates_automatic_bytes_probes():
+    from src.compiler import project_compilation_product as projects
+
+    def packet(*values):
+        pytest.fail("missing native span must refuse before evaluating probes")
+
+    with pytest.raises(ValueError, match="published positional span"):
+        projects._verify_bytes_product_automatically(None, "packet", packet)
+
+
 def test_automatic_bytes_surface_uses_replayable_sequence_cases(tmp_path, monkeypatch):
     from src.compiler import project_compilation_product as projects
 

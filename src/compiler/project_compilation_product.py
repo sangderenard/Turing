@@ -2431,28 +2431,59 @@ def _resolve_product_callable(
 
 def _verify_bytes_product_automatically(
     product: ProjectCompilationProduct, name: str, authored: Callable[..., Any],
+    *, variadic_span: Mapping[str, Any] | None = None,
 ) -> Callable[..., Any]:
     """Exercise declared octet inputs and keep exact, replayable native results."""
     import inspect
 
     source = getattr(authored, "__turing_authored_source_callable__", authored)
     signature = inspect.signature(source)
-    probes = [{}, {}, {}]
+    variadic = None
+    if variadic_span is not None:
+        variadic = signature.parameters.get(variadic_span.get("parameter"))
+        if variadic is None or variadic.kind is not inspect.Parameter.VAR_POSITIONAL:
+            raise ValueError("published variadic span has no matching authored positional collector")
+
+    samples_by_name = [{}, {}, {}]
     for index, parameter in enumerate(signature.parameters.values()):
-        if parameter.kind not in {
-            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
-        }:
+        if parameter is variadic:
+            # Small nonnegative integers exercise empty, single and ordered
+            # multi-element spans without requiring a size-dependent allocation.
+            samples = ((), (1,), (0, 127, 128, 5))
+        elif variadic is not None and parameter.kind is inspect.Parameter.KEYWORD_ONLY:
+            if parameter.default is inspect.Parameter.empty:
+                raise ValueError("automatic variadic probes require defaults for keyword-only inputs")
+            continue
+        elif parameter.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
+            raise ValueError("automatic bytes probes require a published positional span for variadic inputs")
+        elif variadic is None and parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
             raise ValueError("automatic bytes probes require named parameters")
-        if parameter.annotation in (bytes, "bytes", "builtins.bytes"):
+        elif parameter.annotation in (bytes, "bytes", "builtins.bytes"):
             marker = bytes((index % 256,))
             samples = (b"", bytes((0, 128, 255)) + marker, (b"ABCD" + marker) * 3)
-            for probe, sample in zip(probes, samples):
-                probe[parameter.name] = sample
         elif parameter.default is inspect.Parameter.empty:
             raise ValueError(f"no automatic bytes probe domain for {parameter.name!r}")
-    if not probes[0]:
+        else:
+            continue
+        for probe, sample in zip(samples_by_name, samples):
+            probe[parameter.name] = sample
+    if not samples_by_name[0]:
         raise ValueError("automatic bytes probes require a declared bytes input")
-    expected = [source(**probe) for probe in probes]
+
+    if variadic is None:
+        probes = samples_by_name
+        expected = [source(**probe) for probe in probes]
+    else:
+        # Include every fixed positional slot before expanding the collector.
+        fixed = [
+            p for p in signature.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        probes = [
+            tuple(values.get(p.name, p.default) for p in fixed) + values[variadic.name]
+            for values in samples_by_name
+        ]
+        expected = [source(*probe) for probe in probes]
     if any(type(value) is not bytes for value in expected):
         raise ValueError("authored result does not match the emitted bytes surface")
     callables = {}
@@ -2499,7 +2530,8 @@ def verify_project_unit_automatically(
         raise ValueError("native entrypoint is absent from its API")
     surfaces = (descriptor.get("metadata", {}).get("sequence_output_surfaces") or {}).get(entry_name, ())
     if len(surfaces) == 1 and surfaces[0].get("materialization_identity") == "builtins.bytes":
-        return _verify_bytes_product_automatically(product, name, authored)
+        variadic = (descriptor.get("metadata", {}).get("variadic_spans") or {}).get(entry_name)
+        return _verify_bytes_product_automatically(product, name, authored, variadic_span=variadic)
     parameters = tuple(entry.get("parameters") or ())
     inputs = tuple(
         parameter for parameter in parameters
