@@ -17121,6 +17121,33 @@ def lower_tensor_calls_to_repository_ssa(
                             data_args = list(stacked)
                             source = data_args[0]
                     operand_shape = tuple(source.shape or ())
+                    # Program: ``rows = [f(v1, v2) for v1, v2 in active_edges]``
+                    # then ``AbstractTensor.mean(AbstractTensor.stack(rows),
+                    # dim=0)``.  The one operand is the comprehension's
+                    # resident arena (its ``sequence_id`` is its own value id;
+                    # rows (3,) float64; dynamic; live length in the region's
+                    # ``sequence_length_for`` formal).  Wrong
+                    # record: it was read below as ONE member of shape (3,),
+                    # so the result was one row and the mean returned row 0
+                    # for every length (silent; LLVM).  Rule: a resident
+                    # arena operand is the whole member list.  Until this law
+                    # reads the live length, refuses the empty list and
+                    # copies the dense rows, the stack is refused by name.
+                    arena_accounting = dict(source.accounting or {})
+                    resident_rows = bool(
+                        len(data_args) == 1
+                        and arena_accounting.get("sequence_id") is not None
+                        and int(arena_accounting["sequence_id"]) == int(source.id)
+                        and str(
+                            arena_accounting.get("tensor_metadata_state") or ""
+                        ) == "dynamic"
+                    )
+                    if resident_rows:
+                        shortfalls.append(TensorSSALoweringShortfall(
+                            function_name, block_name, operation,
+                            "stack over a resident sequence has no physical "
+                            "law: its live length and dense rows are not read",
+                        ))
                     statically_known = (
                         bool(operand_shape)
                         or all(
@@ -17128,7 +17155,7 @@ def lower_tensor_calls_to_repository_ssa(
                             for operand in data_args
                         )
                     )
-                    if statically_known and all(
+                    if not resident_rows and statically_known and all(
                         tuple(operand.shape or ()) == operand_shape
                         for operand in data_args
                     ):
