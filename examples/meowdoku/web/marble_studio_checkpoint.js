@@ -101,8 +101,20 @@ export function validateStudioRigidBinding({handoff,manifest,rigidScene,rayOrigi
         throw new Error("Checkpoint room differs from the recorded native inputs");
   }
   if(!Array.isArray(rigidScene.parts))throw new Error("Missing authored rigid parts");
+  const triangleLanes=manifest.rigid_body!==undefined;
+  const rec=triangleLanes?manifest.sizes.studio:null;
+  const feeds=triangleLanes?decodeStateStart({state_f32:manifest.initial_named_f32},rec.pad,
+    Array.from({length:9},(_,i)=>`scene_triangle_${Math.floor(i/3)}${i%3}`)):null;
+  let lane=0;
   const topology=rigidScene.parts.map((part,i)=>{
-    for(const [j,point] of part.vertices.entries())for(const [axis,name] of [..."xyz"].entries())
+    if(triangleLanes) {
+      for(const triangle of part.triangles) {
+        for(let v=0;v<3;v++)for(let k=0;k<3;k++)
+          if(feeds[`scene_triangle_${v}${k}`][lane]!==Math.fround(vector(part.vertices[triangle[v]],"native vertex")[k]))
+            throw new Error("Checkpoint triangles differ from the compiled static feeds");
+        lane++;
+      }
+    } else for(const [j,point] of part.vertices.entries())for(const [axis,name] of [..."xyz"].entries())
       if(Math.fround(vector(point,"native vertex")[axis])!==handoff.uniforms[`studio_p${i}_v${j}_${name}`])
         throw new Error("Checkpoint vertices differ from the recorded native inputs");
     return {id:part.id,bodyId:part.bodyId??part.id,closed:part.closed,vertices:part.vertices.length,

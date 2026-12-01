@@ -67,6 +67,24 @@ def test_contact_group_and_body_owner_follow_exact_scene_triangles(capture):
     assert len(record['sourceTriangleIds'])==len(table['faces'])
 
 
+def test_rigid_scene_index_includes_authored_room_and_nearby_surfaces(capture):
+    import numpy as np
+    from meowdoku.studio_contact_index import ContactTriangleIndex
+    bake=StudioVisibleBake.from_capture(capture)
+    packet=bake.scene_triangle_packet(include_room=True)
+    index=ContactTriangleIndex.from_packet(packet)
+    assert index.source_ids==bake.mesh.source_ids
+    np.testing.assert_array_equal(index.triangles,np.asarray(bake.mesh.triangles,dtype=np.float32))
+    assert len(index.triangles)==len(capture['state']['ray']['material_ids'])
+    for source in (p for p in bake.parts if p.construction=='inward-room-plane'):
+        triangle_id=source.source_indices[0]
+        point=np.mean(index.triangles[triangle_id],axis=0)
+        selected=index.candidates(point,0)
+        assert triangle_id in selected
+        assert len(selected)<len(index.triangles)
+        assert index.owners[triangle_id]==source.body_id
+
+
 def test_rigid_properties_reuse_studio_mass_and_transport_offset_center(capture):
     import numpy as np
     source=copy.deepcopy(capture)
@@ -137,9 +155,102 @@ def test_displayed_d20_refuses_vertex_particle_product(capture, tmp_path):
     """
     die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
         input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
-    with pytest.raises(ValueError,match="requires a rigid hull solver"):
+    with pytest.raises(ValueError,match="no positive calculated mass"):
         build_visible_scene(die,tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("whole_studio",[False,True],ids=["finite-triangle","studio-room-table"])
+def test_studio_request_builds_rigid_die_product_in_existing_pipeline(tmp_path,whole_studio):
+    from meowdoku.studio_scene_prepare import build_visible_scene
+    script="""
+      import {packStudioScene} from './examples/meowdoku/web/marble_studio_scene.js';
+      import {diceSolid} from './examples/meowdoku/web/dice_mesh.js';
+      import {marbleMass} from './examples/meowdoku/web/marble_mass.js';
+      const die=diceSolid('d6',{shellMaterial:0,subdivisions:12});
+      const mass=marbleMass(die,{radiusM:.01,densityByRole:{shell:2500}});
+      const n=[[0,1,0],[0,1,0],[0,1,0]];
+      const floor=[[-4,0,-4],[0,0,4],[4,0,-4],0,n];
+      const whole=process.argv[1]==='true';
+      const {studioRoomFaces,studioRoomBounds}=await import('./examples/meowdoku/web/marble_room.js');
+      const {studioTableFaces,defaultStudioTable}=await import('./examples/meowdoku/web/marble_studio_table.js');
+      const room=whole?studioRoomBounds(3,3):null;
+      const parts=[];
+      if(whole) {
+        studioRoomFaces({scale:3,floorDrop:3,material:()=>0,onSurface:p=>parts.push({...p,id:'room/'+p.id})});
+        studioTableFaces(defaultStudioTable(),{marble_milk_glass:0,black_felt:0},room.floorY,
+          p=>parts.push({...p,id:'table/'+p.id}));
+      } else parts.push({id:'floor',bodyId:'environment',closed:false,convex:true,faces:[floor]});
+      console.log(JSON.stringify({revision:8,state:packStudioScene({channel:'studio',unitM:.01,rayOriginM:[0,0,.18],room,parts,
+        subject:{id:'subject',faces:die.glass,radius:1,
+          model:[1,0,0,0,0,1,0,0,0,0,1,0,0,2,0,1],
+          phong:{interiorCount:0,glassCount:die.glass.length},
+          motion:{mode:'off',velocityM:[.01,-.1,0],angularVelocity:[0,0,1],age:0},
+          mechanics:{mass,contact:{friction:.6,restitution:.1,frequency:150,rollingResistance:0}}},
+        pbr:{stride:16,data:Array(16).fill(0)},camera:{fovDegrees:45},
+        authoring:{object:{design:{'base-shape':'d6'}}}})}));
+    """
+    source=json.loads(subprocess.run(["node","--input-type=module","-e",script,str(whole_studio).lower()],cwd=ROOT,
+        check=True,text=True,capture_output=True).stdout)
+    product=build_visible_scene(source,tmp_path)
+    manifest=product["manifest"]
+    assert product["receipt"]["subjectMotionModel"]=="single-rigid-body-v1"
+    assert manifest["sizes"]["studio"]["n"]==1 and manifest["sizes"]["studio"]["pad"]==max(2,len(source["state"]["ray"]["material_ids"]))
+    assert manifest["law"]["state"]==["x","y","z","qx","qy","qz","qw","vx","vy","vz","wx","wy","wz"]
+    assert manifest["law"]["pair_contacts"] is False
+    assert manifest['sizes']['studio']['memory']['display_ids']==1
+    assert len(manifest["rigid_body"]["hull"]["vertices"])==8
+    assert manifest["rigid_body"]["massKg"]==source["state"]["subject"]["mechanics"]["mass"]["massKg"]
+    expected=[f"{part['id']}:{i}" for part in source['state']['parts'] for i in range(len(part['faces']))]
+    assert [ident for part in product['rigid_scene']['parts'] for ident in part['sourceTriangleIds']]==expected
+    (tmp_path/"bundle.json").write_text(json.dumps({"schema":"turing.studio-scene-physics-product.v1",
+        "receipt":product["receipt"],"manifestUrl":"https://example.test/"+product["receipt"]["manifest"],
+        "files":{name:(product["directory"]/name).read_text() for name in product["receipt"]["files"]}}))
+    script="""
+      import fs from 'node:fs';
+      import {admitStudioCompiledCandidate} from './examples/meowdoku/web/marble_studio_native.js';
+      const b=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));
+      const capture=JSON.parse(b.files[b.receipt.capture]);
+      capture.state.subject.motion.velocityM[2]=-0; // JSON transports this as 0.
+      const admitted=await admitStudioCompiledCandidate(capture,b);
+      if(!admitted.spec.start.state_f32.qw)throw new Error('Missing compiled orientation seed');
+    """
+    subprocess.run(["node","--input-type=module","-e",script,str(tmp_path/"bundle.json")],cwd=ROOT,
+        check=True,text=True,capture_output=True)
+    # Execute the exact page artifact and its uniform ABI, rather than a
+    # separately compiled contact fixture. This is the same artifact admitted
+    # by Studio above, with authoritative quaternion feedback every step.
+    import numpy as np
+    from types import SimpleNamespace
+    from tests.webgpu_execution import execute_tensor_product
+    record=manifest["sizes"]["studio"]
+    gpu=SimpleNamespace(**record["wgsl_abi"],source=(product["directory"]/record["wgsl"]).read_text())
+    state={name:np.zeros(record["pad"],dtype=np.float32) for name in manifest["law"]["state"]}
+    for k,name in enumerate(('x','y','z')):state[name][0]=manifest['rigid_body']['positionM'][k]
+    state['qz'][0]=np.sin(.3);state['qw'][0]=np.cos(.3);state['vy'][0]=-.1;state['wz'][0]=1
+    names=list(state);outputs=[name+'_next' for name in names]
+    import base64
+    static={name:np.frombuffer(base64.b64decode(encoded),dtype='<f4')
+            for name,encoded in manifest['initial_named_f32'].items()}
+    result=execute_tensor_product(gpu,names+list(static),outputs,list(state.values())+list(static.values()),steps=240,
+        feedback=tuple(zip(outputs,names)),uniforms=record['uniforms'])
+    observed=dict(zip(names,result))
+    top=max(v[1] for p in product['rigid_scene']['parts'] if p['bodyId']==('table' if whole_studio else 'environment') for v in p['vertices'])
+    assert top+.005<observed['y'][0]<top+.012
+    assert abs(observed['qw'][0]-np.cos(.3))>.001
+    assert abs(np.linalg.norm([observed[name][0] for name in ('qx','qy','qz','qw')])-1)<1e-5
+    assert all(np.all(column[1:]==0) for column in result)
+    print({"triangles":len(expected),"shader_bytes":len(gpu.source),"dispatches":len(gpu.entries),"final_y":float(observed["y"][0])})
+    if whole_studio:
+        # The rendered room is an admitted inward boundary. Crossing its
+        # floor must not flip the contact normal or make the wall disappear.
+        for column in state.values():column.fill(0)
+        floor=product['rigid_scene']['room']['low'][1]
+        state['y'][0]=floor-.012;state['qw'][0]=1;state['vy'][0]=-6
+        recovered=execute_tensor_product(gpu,names+list(static),outputs,list(state.values())+list(static.values()),steps=240,
+            feedback=tuple(zip(outputs,names)),uniforms=record['uniforms'])
+        assert floor+.004<float(recovered[1][0])<floor+.02
+        assert all(np.isfinite(column).all() for column in recovered)
 
 
 def test_d20_open_interior_stays_rendered_while_closed_exterior_owns_contacts(capture):

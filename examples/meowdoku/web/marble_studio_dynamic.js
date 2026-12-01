@@ -2,7 +2,8 @@
 // This is a coordinate/ownership adapter, not a simulator or a ray scheduler.
 // It never changes the room, camera, materials, renderer, or active runtime.
 import {rotationMatrix} from "./marble_roll.js";
-import {studioCapturedPhysicsFrame,studioNativeStart,studioPoseFromHandoff} from "./marble_studio_physics.js";
+import {studioCapturedPhysicsFrame,studioNativeStart,studioPoseFromHandoff,
+  studioRigidStart,studioRigidState,studioRigidOrigin,STUDIO_NATIVE_STATE} from "./marble_studio_physics.js";
 
 const finiteVector=(value,n,name)=>{
   if(!(Array.isArray(value)||ArrayBuffer.isView(value))||value.length!==n||!Array.from(value).every(Number.isFinite))
@@ -19,7 +20,14 @@ const matrixFor=(position,q,scale)=>{
     r[0][2]*scale,r[1][2]*scale,r[2][2]*scale,0,...position,1];
 };
 function immutable(value) {
-  if(value&&typeof value==="object") {for(const child of Object.values(value))immutable(child);Object.freeze(value);}
+  // Studio camera matrices are Float32Array views. A nonempty typed array
+  // cannot be frozen; copy its exact numeric values into the same immutable
+  // number-array representation used by the geometry snapshot.
+  if(ArrayBuffer.isView(value)&&!(value instanceof DataView))value=Array.from(value);
+  if(value&&typeof value==="object") {
+    for(const key of Object.keys(value))value[key]=immutable(value[key]);
+    Object.freeze(value);
+  }
   return value;
 }
 function visible(capture,frame) {
@@ -31,8 +39,13 @@ function visible(capture,frame) {
   finiteVector(frame.originM,3,"Native origin");
   const expected=studioCapturedPhysicsFrame(capture);
   if(frame.radiusM!==expected.radiusM||frame.originM.some((v,i)=>v!==expected.originM[i])||
-      ["low","high"].some(side=>!Array.isArray(frame.room?.[side])||frame.room[side].some((v,i)=>v!==expected.room[side][i])))
+      (expected.room===null?frame.room!==null:
+       ["low","high"].some(side=>!Array.isArray(frame.room?.[side])||frame.room[side].some((v,i)=>v!==expected.room[side][i]))))
     throw new Error("Native frame differs from the captured Studio origin, room or physical radius");
+  if((expected.centerM!==undefined||frame.centerM!==undefined)&&
+      (!Array.isArray(frame.centerM)||frame.centerM.length!==3||
+       !Array.isArray(expected.centerM)||frame.centerM.some((v,i)=>v!==expected.centerM[i])))
+    throw new Error("Native centre of mass differs from the captured Studio subject");
   return scene;
 }
 
@@ -64,9 +77,13 @@ export function studioDisplayedPose(subject) {
   return {position,quaternion:q,radius,reconstructionError:error};
 }
 
-export function studioDisplayedStart(capture,frame,pad=2) {
+export function studioDisplayedStart(capture,frame,pad=2,stateNames=STUDIO_NATIVE_STATE) {
   const scene=visible(capture,frame),pose=studioDisplayedPose(scene.subject),motion=scene.subject.motion;
-  if(scene.authoring?.object?.design?.["base-shape"]!=="marble")
+  const rigid=studioRigidState(stateNames);
+  if(!rigid&&!(Array.isArray(stateNames)&&stateNames.length===STUDIO_NATIVE_STATE.length&&
+      stateNames.every((name,i)=>name===STUDIO_NATIVE_STATE[i])))
+    throw new Error("Displayed start needs the compiled Studio state ABI");
+  if(!rigid&&scene.authoring?.object?.design?.["base-shape"]!=="marble")
     throw new Error("The native spherical particle law requires an authored marble");
   if(Math.abs(pose.radius*frame.unitM-frame.radiusM)>32*2**-23*frame.radiusM)
     throw new Error("Displayed and native physical radii differ");
@@ -74,7 +91,7 @@ export function studioDisplayedStart(capture,frame,pad=2) {
     throw new Error("Displayed motion needs an explicit complete velocity/spin seed");
   const velocityM=finiteVector(motion.velocityM,3,"Displayed velocity"),angularVelocity=finiteVector(motion.angularVelocity,3,"Displayed spin");
   if(!Number.isFinite(motion.age)||motion.age<0)throw new Error("Displayed native age is missing");
-  return {start:studioNativeStart(frame,{...pose,velocityM,angularVelocity,age:motion.age},pad),pose};
+  return {start:(rigid?studioRigidStart:studioNativeStart)(frame,{...pose,velocityM,angularVelocity,age:motion.age},pad),pose};
 }
 
 // Build a fresh immutable snapshot from an exact recorded native checkpoint.
@@ -82,9 +99,10 @@ export function studioDisplayedStart(capture,frame,pad=2) {
 // array retained by a previously submitted ray packet is ever modified here.
 // Runtime/scene admission and packet-boundary reader ownership remain caller
 // responsibilities; this deliberately returns no ready/commit certificate.
-export function studioDynamicGeometry(capture,frame,handoff,pad,{maxTriangles=100000}={}) {
+export function studioDynamicGeometry(capture,frame,handoff,pad,{maxTriangles}={}) {
   visible(capture,frame);
-  if(handoff.start?.orientations_xyzw?.length!==1)
+  if(handoff.start?.orientations_xyzw?.length!==1&&
+      !(Object.hasOwn(handoff.start?.state_f32??{},"qx")&&pad===1))
     throw new Error("This displayed-subject adapter requires exactly one recorded body");
   return geometryForPose(capture,frame,studioPoseFromHandoff(frame,handoff,pad),handoff,maxTriangles,"full-state-checkpoint");
 }
@@ -93,7 +111,7 @@ export function studioDynamicGeometry(capture,frame,handoff,pad,{maxTriangles=10
 // pause, native advance, key replay, or full-state GPU readback. Its quaternion
 // must belong to that exact sample. This is rendering data, NOT a checkpoint:
 // velocity/age that are absent from packed display points are never invented.
-export function studioDisplayedDynamicGeometry(capture,frame,runtime,{maxTriangles=100000}={}) {
+export function studioDisplayedRuntimePose(capture,frame,runtime) {
   visible(capture,frame);
   const manifest=runtime?.manifest,spec=runtime?.spec,rec=manifest?.sizes?.[spec?.size],f=runtime?.shown;
   const origin=manifest?.source_frame;
@@ -109,21 +127,28 @@ export function studioDisplayedDynamicGeometry(capture,frame,runtime,{maxTriangl
   const quaternion=finiteVector(rotation.quaternion,4,"Displayed orientation");
   if(Math.abs(Math.hypot(...quaternion)-1)>1e-6)throw new Error("Displayed orientation must be a unit quaternion");
   const uniforms={...rec.uniforms,...runtime.uniforms};
-  for(let i=0;i<4;i++)if(uniforms[`r${i}`]!==Math.fround(frame.radiusM)||uniforms[`swell${i}`]!==0)
+  const rigid=studioRigidState(manifest.law.state);
+  for(let i=0;!rigid&&i<4;i++)if(uniforms[`r${i}`]!==Math.fround(frame.radiusM)||uniforms[`swell${i}`]!==0)
     throw new Error("Display-only geometry requires the admitted constant physical radius");
   if(runtime.caseAngleAt?.(step)!==0||(runtime.caseDisplacementAt?.(step)?.displacement??[]).some(v=>v!==0))
     throw new Error("A moving container requires its matching scene transform");
-  const pose={position:frame.toStudio(Array.from(points.subarray(0,3))),quaternion,
-    radiusM:Math.fround(frame.radiusM),angularVelocity:finiteVector(rotation.omega,3,"Displayed spin"),frame:f,step};
-  return geometryForPose(capture,frame,pose,{step,seconds:step*manifest.law.dt},maxTriangles,"display-recording-sample");
+  const point=Array.from(points.subarray(0,3));
+  const pose={position:rigid?studioRigidOrigin(frame,point,quaternion):frame.toStudio(point),quaternion,
+    radiusM:rigid?frame.radiusM:Math.fround(frame.radiusM),angularVelocity:finiteVector(rotation.omega,3,"Displayed spin"),frame:f,step};
+  return {pose,step,seconds:step*manifest.law.dt,model:matrixFor(pose.position,pose.quaternion,pose.radiusM/frame.unitM)};
+}
+
+export function studioDisplayedDynamicGeometry(capture,frame,runtime,{maxTriangles}={}) {
+  const sample=studioDisplayedRuntimePose(capture,frame,runtime);
+  return geometryForPose(capture,frame,sample.pose,sample,maxTriangles,"display-recording-sample");
 }
 
 function geometryForPose(capture,frame,pose,handoff,maxTriangles,poseSource) {
   const scene=visible(capture,frame);
   if(!Number.isSafeInteger(handoff?.step)||handoff.step<0||!Number.isFinite(handoff.seconds)||handoff.seconds<0||
-      !Number.isSafeInteger(maxTriangles)||maxTriangles<1)
+      (maxTriangles!==undefined&&(!Number.isSafeInteger(maxTriangles)||maxTriangles<1)))
     throw new Error("Dynamic geometry needs an exact recorded step and bounded capacity");
-  if(!Array.isArray(scene.subject.faces)||scene.subject.faces.length+scene.ray.material_ids.length>maxTriangles)
+  if(!Array.isArray(scene.subject.faces)||(maxTriangles!==undefined&&scene.subject.faces.length+scene.ray.material_ids.length>maxTriangles))
     throw new Error("Complete dynamic scene exceeds its triangle capacity");
   const radius=pose.radiusM/frame.unitM;
   if(!(radius>0))throw new Error("Recorded body has no physical radius");

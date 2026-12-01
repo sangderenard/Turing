@@ -58,6 +58,35 @@ def test_offset_contact_transfers_normal_impulse_into_rotation():
     assert omega[2] > .1
 
 
+def test_studio_contact_frequency_and_rolling_resistance_affect_the_law():
+    p=tuple(map(_tensor,(0,.5,0)));q=tuple(map(_tensor,(0,0,0,1)))
+    v=tuple(map(_tensor,(0,0,0)));w=tuple(map(_tensor,(0,2,0)))
+    inertia=tuple(tuple(_tensor(float(i==j)) for j in range(3)) for i in range(3))
+    contacts=((tuple(map(_tensor,(0,0,0))),tuple(map(_tensor,(0,1,0))),_tensor(.001),_tensor(1)),)
+    def step(frequency,rolling):
+        return rigid_contact_step(p,q,v,w,_tensor(1),inertia,contacts,dt=.001,gravity=(0,-9.81,0),
+            friction=_tensor(0),restitution=_tensor(.1),contact_frequency=_tensor(frequency),
+            rolling_resistance=_tensor(rolling),contact_radius=_tensor(.5))
+    soft,stiff=step(50,0),step(500,0)
+    assert stiff[2][1].data.item()>soft[2][1].data.item()
+    resisted=step(500,.5)
+    assert 0<resisted[3][1].data.item()<stiff[3][1].data.item()
+
+
+def test_unequal_inertia_carries_world_angular_momentum_through_rotation():
+    from meowdoku.studio_rigid_dynamics import _rotation
+    p=tuple(map(_tensor,(0,0,0)));q=tuple(map(_tensor,(0,0,0,1)))
+    v=p;w=tuple(map(_tensor,(1,2,3)))
+    body=np.diag([2.,3.,4.])
+    inv=tuple(tuple(_tensor(value) for value in row) for row in np.linalg.inv(body))
+    contacts=((p,p,_tensor(0),_tensor(0)),)
+    _,qn,_,wn=rigid_contact_step(p,q,v,w,_tensor(1),inv,contacts,dt=.001,gravity=(0,0,0),
+        friction=_tensor(0),restitution=_tensor(0),body_inertia=body.tolist())
+    rotation=np.array([[c.data.item() for c in row] for row in _rotation(qn)])
+    observed=rotation@body@rotation.T@np.array([c.data.item() for c in wn])
+    np.testing.assert_allclose(observed,body@np.array([1.,2.,3.]),rtol=2e-6,atol=1e-6)
+
+
 def test_cube_tumbles_and_settles_on_its_face_without_deforming():
     vertices = tuple(tuple(map(_tensor, p)) for p in
                      [(x, y, z) for x in (-.01, .01) for y in (-.01, .01) for z in (-.01, .01)])

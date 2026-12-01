@@ -2,10 +2,11 @@
 
 No startup hook, default rebuild, endpoint, or publication is added. Callers
 must supply a validated scene and an isolated output directory. Topology is
-compile-time; the exact authored coordinates remain runtime uniforms.
+compile-time; rigid scene triangles occupy immutable native data columns.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import inspect
 import json
@@ -43,6 +44,10 @@ def digest(environment, pad, active, dt=F.DT):
                          inspect.getsource(studio_environment), inspect.getsource(sys.modules[__name__]),
                          json.dumps(topology(environment), sort_keys=True), str(pad), str(active), repr(dt)))
     source += "\0" + json.dumps(law_contract(environment), sort_keys=True)
+    if getattr(environment,"rigid_body",None) is not None:
+        from meowdoku import studio_rigid_dynamics,studio_rigid_collision
+        source += "\0" + json.dumps(environment.rigid_body,sort_keys=True)
+        source += "\0" + inspect.getsource(studio_rigid_dynamics) + inspect.getsource(studio_rigid_collision)
     if hasattr(environment, "geometry_contract"):
         from meowdoku import studio_mesh_environment, studio_mesh_manifold
         source += "\0" + "\0".join((inspect.getsource(studio_mesh_environment), inspect.getsource(studio_mesh_manifold),
@@ -90,7 +95,9 @@ def passes(environment, pad=2, active=1, *, dt=F.DT):
         product = webgpu.emit_tensor_program_passes(
             program.module, "fountain_step", outputs, count=pad,
             name="studio_fountain", iota_args=[ids[name] for name in law_contract(environment)["iota_names"]],
-            binding_bytes=F.BINDING_SPLIT_BYTES)
+            binding_bytes=F.BINDING_SPLIT_BYTES,
+            max_dispatch_instructions=1024 if getattr(environment,"rigid_body",None) is not None else None,
+            emit_entry_modules=getattr(environment,"rigid_body",None) is not None)
     if not product.complete:
         raise RuntimeError("incomplete Studio native product: " + "; ".join(s.format() for s in product.shortfalls))
     return product, program, outputs, ids
@@ -123,12 +130,13 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
     from src.compiler import ssa_webgpu_backend as webgpu
     from src.compiler.deployment_classification import WebGPUComputeCostModel, webgpu_compute_payoff
     environment = environment_for(packet)
+    rigid=getattr(environment,"rigid_body",None) is not None
     contract_names = law_contract(environment)
     resolution = physical_step(radius)
     if active > F.K_RUN_MAX:
         raise ValueError("Studio active count exceeds the exact native neighbor-walk bound")
     uniforms = F.uniforms(n=active, gravity=(0, -9.81, 0))
-    uniforms.update(environment.grid_uniforms(radius, active))
+    if not rigid:uniforms.update(environment.grid_uniforms(radius, active))
     uniforms.update(environment.uniforms())
     # The single physical radius must reach the species, emitter and swelling
     # paths as well as rs. Never pass it through the toy slider's 5..20mm clamp.
@@ -168,11 +176,22 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
             "backend_identities": [d.as_record() for d in product.backend_identity_decisions],
         },
         "memory": {"arena_bytes": product.arena_elements * 4, "bytes_per_id": product.arena_elements * 4 / pad,
-                   "display_ids": pad, "display_bytes": 3 * 20 * pad},
+                   # Triangle lanes are geometry, not additional bodies.
+                   # Preserve the complete native state for checkpoints, but
+                   # pack/read back only the displayed body's point record.
+                   "display_ids": active if rigid else pad, "display_bytes": 3 * 20 * (active if rigid else pad)},
     }
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     (destination / record["wgsl"]).write_text(product.source, encoding="utf-8", newline="\n")
+    if rigid:
+        # Publish the compiler's exact per-entry modules, avoiding repeated
+        # driver optimization of every unrelated entry in the full module.
+        modules=json.dumps([{"entry":entry,"source":source} for entry,source in
+            zip(product.entries,product.entry_sources,strict=True)],separators=(",",":"))
+        record["wgsl_modules"]=prefix+".wgsl-modules.json"
+        record["wgsl_modules_sha256"]=hashlib.sha256(modules.encode("utf-8")).hexdigest()
+        (destination/record["wgsl_modules"]).write_text(modules,encoding="utf-8",newline="\n")
     if wasm:
         from meowdoku import graph_wasm
         dynamic=set(getattr(environment,"dynamic_input_names",()))
@@ -188,9 +207,9 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
         "initial_state_f32":{},
         "law": {"arguments": list(names), "state": list(contract_names["state_names"]), "constants": list(contract_names["constant_names"]),
                 "uniforms": list(uniform_names), "outputs": list(contract_names["output_names"]), "diagnostics": list(contract_names["diagnostic_names"]),
-                "dt": resolution["dt"], "runtime_inputs": list(contract_names["runtime_input_names"] + environment.input_names),
+                "dt": resolution["dt"], "runtime_inputs": list(contract_names["runtime_input_names"] + (() if rigid else environment.input_names)),
                 "gravity": 9.81, "k_run_max": F.K_RUN_MAX, "depth_max": F.DEPTH_MAX,
-                "static_feeds":[],"pair_contacts":True},
+                "static_feeds":list(environment.dynamic_input_names) if rigid else [],"pair_contacts":not rigid},
         "points": {"x": "x", "y": "y", "z": "z", "vx": "vx", "vy": "vy", "vz": "vz",
                    "rgb": ["cr", "cg", "cb"], "live": "shown", "radius": "rad", "rest_speed": .15, "bytes": 20},
         "settle": {**F.SETTLE, "sample": F.SETTLE["sample"] * resolution["substeps"]},
@@ -202,6 +221,10 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
     }
     if hasattr(environment, "geometry_contract"):
         manifest["geometry_contract"] = environment.geometry_contract
+    if rigid:
+        manifest["rigid_body"]=environment.rigid_body
+        manifest["initial_named_f32"]={name:base64.b64encode(column.astype("<f4").tobytes()).decode("ascii")
+            for name,column in environment.static_feeds(pad).items()}
     if "sourceCaptureDigest" in packet:
         manifest["source_capture"] = {"capture_digest":packet["sourceCaptureDigest"],
             "mesh_digest":packet.get("sourceMeshDigest"),"revision":packet.get("sourceRevision")}

@@ -1,5 +1,6 @@
 // Capture only the incumbent Studio's completed canvas. No shader, renderer,
 // scene reconstruction, ray job, microphone or screen-capture permission.
+import {createStudioFrameEncoder} from './marble_frame_encoder.js';
 export const PHONG_CAPTURE_LIMITS = Object.freeze({seconds:120,bytes:128*1024*1024,pixels:16777216});
 export function phongRecordingMime(Recorder=globalThis.MediaRecorder) {
   if(typeof Recorder!=='function'||typeof Recorder.isTypeSupported!=='function')return null;
@@ -13,11 +14,12 @@ export function phongCaptureFilename(type,date=new Date()) {
 
 export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=>document.createElement('canvas'),
   Recorder=globalThis.MediaRecorder,now=()=>performance.now(),setTimer=setTimeout,clearTimer=clearTimeout,
-  onState=()=>{},onArtifact=()=>{},limits=PHONG_CAPTURE_LIMITS,lensForFrame=null}={}) {
+  onState=()=>{},onArtifact=()=>{},limits=PHONG_CAPTURE_LIMITS,lensForFrame=null,
+  frameEncoder=typeof globalThis.VideoEncoder==='function'?createStudioFrameEncoder:null}={}) {
   if(!canvas)throw Error('The displayed Studio canvas is required.');
   let photo=null,video=null,disposed=false,ready=false;
   const mime=phongRecordingMime(Recorder);
-  function emit(text){if(!disposed)onState({text,photoPending:!!photo,videoState:video?.state??'idle',ready,videoSupported:!!mime});}
+  function emit(text){if(!disposed)onState({text,photoPending:!!photo,videoState:video?.state??'idle',ready,videoSupported:!!mime||!!frameEncoder});}
   function dimensions(){
     const {width,height}=frameSource();
     if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<1||height<1||width*height>limits.pixels)
@@ -33,7 +35,7 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
     if(video!==v)return;
     video=null;release(v);
     if(error||v.discard||disposed){const reason=error??new Error('Recording canceled.');v.reject(reason);emit(reason.message);return;}
-    const blob=new Blob(v.chunks,{type:v.recorder?.mimeType||mime});
+    const blob=v.encoded?.blob??new Blob(v.chunks,{type:v.recorder?.mimeType||mime});
     if(!blob.size){const reason=new Error([v.reason,'The browser produced no video frames.'].filter(Boolean).join(' '));v.reject(reason);emit(reason.message);return;}
     const firstModel=v.frameLog[0]?.modelSeconds,lastModel=v.frameLog[v.frameLog.length-1]?.modelSeconds;
     const artifact={blob,filename:phongCaptureFilename(blob.type),width:v.width,height:v.height,fps:v.fps,
@@ -41,7 +43,9 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
       modelSeconds:Number.isFinite(firstModel)&&Number.isFinite(lastModel)?lastModel-firstModel:undefined,
       nominalPlaybackSeconds:v.lockstep?v.frames/v.fps:undefined,
       wallSeconds:Math.max(0,(now()-v.started)/1000),lockstep:v.lockstep,
-      frameLog:v.lockstep?v.frameLog:undefined,reason:v.reason,kind:'video'};
+      frameLog:v.lockstep?v.frameLog:undefined,reason:v.reason,kind:'video',
+      captureMode:v.encoded?.captureMode??'manual-canvas-frame',
+      encodedFrames:v.encoded?.encodedFrames,encodedFrameCountVerified:v.encoded?.encodedFrameCountVerified??false};
     v.resolve(artifact);onArtifact(artifact);emit(`${v.reason||'Recording finished.'} ${v.width} × ${v.height} video ready to download.`);
   }
   function stop(reason='Recording finished.'){
@@ -50,6 +54,11 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
     v.reason=reason;
     if(v.state==='pending'){finish(v,new Error('Recording canceled before a completed frame.'));return v.done;}
     v.state='stopping';clearTimer(v.timer);emit('Finishing Phong video…');
+    if(v.native){
+      Promise.resolve(v.pendingFrame).then(async()=>{v.encoded=await v.encoder.finish();finish(v);})
+        .catch(error=>{v.encoder?.cancel().catch(()=>{});finish(v,error);});
+      return v.done;
+    }
     v.watchdog=setTimer(()=>finish(v,new Error('The browser did not finish recording. Please try again.')),10000);
     try{v.recorder.stop();}catch(error){finish(v,error);}return v.done;
   }
@@ -68,12 +77,12 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
   }
   function start({fps=30,lockstep=false,lensForFrame:shotLens=lensForFrame}={}){
     if(disposed)throw Error('Capture is closed.');if(video)throw Error('A Phong recording is already active.');
-    if(!mime)throw Error('Video recording is unavailable in this browser. PNG photos remain available.');
+    if(!mime&&!frameEncoder)throw Error('Video recording is unavailable in this browser. PNG photos remain available.');
     if(![24,30,60].includes(fps))throw Error('Choose 24, 30 or 60 frames per second.');
     dimensions();
     if((lensForFrame!==null||shotLens!==null)&&typeof shotLens!=='function')throw Error('A recording lens callback is required.');
     const v={state:'pending',fps,lockstep:!!lockstep,chunks:[],bytes:0,lastFrame:-Infinity,frames:0,
-      frameLog:[],shotLens,prepared:false};
+      frameLog:[],shotLens,prepared:false,native:!!lockstep&&!!frameEncoder};
     v.done=new Promise((resolve,reject)=>{v.resolve=resolve;v.reject=reject;});
     // The UI receives errors through onState; a caller may also await done.
     v.done.catch(()=>{});video=v;
@@ -120,6 +129,25 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
       if(v.skipFrame){v.skipFrame=false;return;}
       if(v.shotLens&&!v.prepared)throw Error('Recording frame reached capture without its lens.');
       v.prepared=false;
+      if(v.native){
+        // The Studio draw loop awaits this promise before advancing native time.
+        v.pendingFrame=(async()=>{
+          if(v.state==='pending'){
+            clearTimer(v.timer);Object.assign(v,surface());v.state='recording';v.started=now();
+            v.encoder=await frameEncoder({canvas:v.target,fps:v.fps,bytes:limits.bytes});
+            if(video!==v){await v.encoder.cancel();return;}
+            emit(`Recording every completed Phong frame at ${v.fps} playback fps. Stop to save.`);
+          }
+          if(frameSource().width!==v.width||frameSource().height!==v.height){
+            queueMicrotask(()=>stop('Recording stopped because the preview size changed.'));return;
+          }
+          v.context.drawImage(frameSource(),0,0);
+          await v.encoder.add(v.frames);
+          v.frameLog.push({index:v.frames,...(sample??{}),...(v.lens?{lens:v.lens}:{})});v.frames++;
+          if(v.frames>=limits.seconds*v.fps)queueMicrotask(()=>stop('Recording stopped at the model-frame limit.'));
+        })().catch(error=>{v.error=error;v.encoder?.cancel().catch(()=>{});finish(v,error);throw error;});
+        return v.pendingFrame;
+      }
       if(v.state==='pending'){
         clearTimer(v.timer);Object.assign(v,surface());
         if(typeof v.target.captureStream!=='function')throw Error('Canvas video capture is unavailable in this browser.');
@@ -153,12 +181,12 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
   }
   function dispose(){if(disposed)return;disposed=true;
     if(photo){clearTimer(photo.timer);photo.reject(new Error('Capture closed.'));photo=null;}
-    if(video){const v=video;v.discard=true;try{if(v.recorder?.state!=='inactive')v.recorder?.stop();}finally{finish(v,new Error('Capture closed.'));}}
+    if(video){const v=video;v.discard=true;try{v.encoder?.cancel().catch(()=>{});if(v.recorder?.state!=='inactive')v.recorder?.stop();}finally{finish(v,new Error('Capture closed.'));}}
   }
   return {frame,fail,takePhoto,start,stop,dispose,recordingCamera,
     get trackingLens(){return !!video?.shotLens&&video.state!=='stopping';},
     get lockstep(){return !!video?.lockstep&&video.state!=='stopping';},
-    get state(){return {ready,photoPending:!!photo,videoState:video?.state??'idle',videoSupported:!!mime,
+    get state(){return {ready,photoPending:!!photo,videoState:video?.state??'idle',videoSupported:!!mime||!!frameEncoder,
       lockstep:!!video?.lockstep,fps:video?.fps??null};}};
 }
 
@@ -201,7 +229,8 @@ export function mountPhongCapture({doc=document,canvas,gl,urls=URL,...options}) 
         frames:artifact.frameLog,width:artifact.width,height:artifact.height,
         modelSeconds:artifact.modelSeconds,nominalPlaybackSeconds:artifact.nominalPlaybackSeconds,
         wallSeconds:artifact.wallSeconds,
-        captureMode:'manual-canvas-frame',encodedFrameCountVerified:false};
+        captureMode:artifact.captureMode,encodedFrames:artifact.encodedFrames,
+        encodedFrameCountVerified:artifact.encodedFrameCountVerified};
       const url=urls.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
       links.set(receipt,url);receipt.href=url;
       receipt.download=artifact.filename.replace(/\.[^.]+$/,'.frames.json');
@@ -230,7 +259,7 @@ export function mountPhongCapture({doc=document,canvas,gl,urls=URL,...options}) 
       }catch(error){pass=null;image.hidden=true;picker.value='';status.textContent=error.message;
         capture.fail(error);return;}
     }
-    completedFrame(sample);
+    return completedFrame(sample);
   };
   return capture;
 

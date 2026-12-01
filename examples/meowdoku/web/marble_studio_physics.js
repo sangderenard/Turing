@@ -3,10 +3,17 @@
 // visually similar SDFs or proxy colliders. Whole-scene wiring is gated on its
 // topology/manifold certificate; room/table/photo drawing stays unchanged.
 import {studioScaleTransform} from "./marble_studio_scale.js";
-import {encodeStateStart, decodeStateStart} from "./compute_state.js";
+import {encodeStateStart, decodeStateStart, decodeStateOrientations} from "./compute_state.js";
+import {rotationMatrix} from "./marble_roll.js";
 
 export const STUDIO_SCENE_SCHEMA = "turing.studio-rigid-scene.v1";
 export const STUDIO_NATIVE_STATE = ["x","y","z","vx","vy","vz","wx","wy","wz","age","rs"];
+export const STUDIO_RIGID_STATE = ["x","y","z","qx","qy","qz","qw","vx","vy","vz","wx","wy","wz"];
+
+export function studioRigidState(names) {
+  return Array.isArray(names)&&names.length===STUDIO_RIGID_STATE.length&&
+    names.every((name,i)=>name===STUDIO_RIGID_STATE[i]);
+}
 
 function vector(value, length, name) {
   if (!Array.isArray(value) || value.length !== length || !value.every(Number.isFinite))
@@ -27,7 +34,33 @@ export function studioCapturedPhysicsFrame(capture) {
       !Number.isFinite(unitM)||unitM<=0||!Number.isFinite(radius)||radius<=0)
     throw new Error("A displayed Studio room and subject scale are required");
   const center=vector(state.subject.position,3,"Displayed subject position");
-  return nativeFrame({unitM,radiusM:radius*unitM,subjectRadius:radius,subjectCenter:center},state.room);
+  const centerM=state.subject.mechanics?.mass?.centerM;
+  return nativeFrame({unitM,radiusM:radius*unitM,subjectRadius:radius,subjectCenter:center,
+    ...(centerM===undefined?{}:{centerM:vector(centerM,3,"Studio centre of mass")})},state.room);
+}
+
+function centerOffset(frame,quaternion) {
+  const center=vector(frame.centerM,3,"Studio centre of mass"),q=vector(quaternion,4,"Orientation");
+  if(Math.abs(Math.hypot(...q)-1)>1e-6)throw new RangeError("Orientation must be a unit quaternion");
+  return rotationMatrix([q[3],q[0],q[1],q[2]]).map(row=>row.reduce((sum,value,i)=>sum+value*center[i],0));
+}
+
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+
+// Native rigid state locates the centre of mass. The authored model locates
+// its own origin. This affine change of coordinates does not advance a body.
+export function studioRigidOrigin(frame,point,quaternion) {
+  const offset=centerOffset(frame,quaternion);
+  return frame.toStudio(vector(point,3,"Native centre of mass").map((v,i)=>v-offset[i]));
+}
+
+export function studioRigidStart(frame,{position=frame.subjectCenter,quaternion=[0,0,0,1],
+  velocityM=[0,0,0],angularVelocity=[0,0,0]}={},pad=1) {
+  const offset=centerOffset(frame,quaternion),p=frame.toNative(position).map((v,i)=>v+offset[i]);
+  const w=vector(angularVelocity,3,"Angular velocity in radians per second"),shift=cross(w,offset);
+  const v=vector(velocityM,3,"Velocity in metres per second").map((value,i)=>value+shift[i]);
+  const values=[...p,...quaternion,...v,...w];
+  return encodeStateStart(Object.fromEntries(STUDIO_RIGID_STATE.map((name,i)=>[name,[values[i]]])),pad,STUDIO_RIGID_STATE);
 }
 
 function nativeFrame(transform,room) {
@@ -80,11 +113,19 @@ export function studioNativeStart(frame, {position=frame.subjectCenter,
 // resetting the marble or deriving orientation from position. Camera state is
 // intentionally absent: entering/leaving physics never reframes it here.
 export function studioPoseFromHandoff(frame, handoff, pad, id=0) {
-  const columns=decodeStateStart(handoff.start,pad,STUDIO_NATIVE_STATE);
+  const rigid=Object.hasOwn(handoff.start?.state_f32??{},"qx");
+  const columns=decodeStateStart(handoff.start,pad,rigid?STUDIO_RIGID_STATE:STUDIO_NATIVE_STATE);
   if (!Number.isInteger(id) || id < 0 || id >= pad) throw new RangeError("Invalid particle ID");
-  const quaternion=vector(handoff.start.orientations_xyzw?.[id],4,"Recorded orientation");
+  const quaternion=rigid?decodeStateOrientations(handoff.start,id+1,columns)[id].quaternion:
+    vector(handoff.start.orientations_xyzw?.[id],4,"Recorded orientation");
   if (Math.abs(Math.hypot(...quaternion)-1)>1e-6) throw new RangeError("Recorded orientation is not unit length");
   const point=[columns.x[id],columns.y[id],columns.z[id]];
+  if(rigid) {
+    const angularVelocity=[columns.wx[id],columns.wy[id],columns.wz[id]],shift=cross(angularVelocity,centerOffset(frame,quaternion));
+    return {position:studioRigidOrigin(frame,point,quaternion),quaternion,
+      velocityM:[columns.vx[id],columns.vy[id],columns.vz[id]].map((value,i)=>value-shift[i]),
+      angularVelocity,radiusM:frame.radiusM,frame:handoff.frame,step:handoff.step};
+  }
   if (point.every(v=>v===0)) throw new Error("A parked particle has no displayed Studio pose");
   return {position:frame.toStudio(point), quaternion,
     velocityM:[columns.vx[id],columns.vy[id],columns.vz[id]],

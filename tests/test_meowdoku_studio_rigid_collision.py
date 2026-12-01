@@ -42,6 +42,31 @@ def test_crossing_edges_generate_finite_contact_footprint():
     assert max(p[0] for p,d in contacts)-min(p[0] for p,d in contacts)>1.9
     assert not _contacts(((2,.9,2),(3,.9,2),(2,.9,3)))
 
+
+def test_slightly_tilted_die_keeps_all_corners_across_table_seam():
+    # Reproduces the actual Studio tabletop contact after a live native step.
+    # One triangle's SAT edge axis is almost vertical. Face clipping must use
+    # the actual table plane, not that different edge-support plane.
+    from meowdoku.studio_rigid_dynamics import _rotation
+    tensor=lambda x:T.get_tensor(np.array([x],np.float32))
+    q=tuple(map(tensor,(-.00010461208876,-.00069068768062,.00003138771717,.99999970197678)))
+    rotation=np.array([[v.data[0] for v in row] for row in _rotation(q)])
+    points=np.array(VERTICES,np.float32)*np.float32(.01/np.sqrt(3))@rotation.T
+    vertices=tuple(tuple(tensor(x) for x in point) for point in points)
+    a=(-1.2192316055,-.005574941635,-.60969150066)
+    b=(-1.2192316055,-.005574941635,.60950851440)
+    c=(1.21916842460,-.005574941635,.60950851440)
+    d=(1.21916842460,-.005574941635,-.60969150066)
+    observed=[]
+    for triangle in ((a,b,c),(a,c,d)):
+        rows=convex_triangle_contacts(vertices,FACES,EDGES,tuple(tuple(tensor(x) for x in p) for p in triangle))
+        for point,normal,depth,active in rows:
+            if active.data[0]:
+                np.testing.assert_array_equal([x.data[0] for x in normal],[0,1,0])
+                observed.append(np.array([x.data[0] for x in point]))
+    for corner in points[[0,1,4,5]]:
+        assert min(np.linalg.norm(corner-p) for p in observed)<1e-7
+
 def test_batched_triangle_extent_and_plane_penetration():
     # Lane 0 intersects top .1m of cube; lane 1 is coplanar but off its edge;
     # lane 2 is above the cube; lane 3 requires an edge-cross axis (all face
@@ -56,6 +81,25 @@ def test_batched_triangle_extent_and_plane_penetration():
     np.testing.assert_array_equal(hit.data,[True,False,False,False])
     np.testing.assert_allclose(depth.data[0],.1,atol=1e-6)
     np.testing.assert_allclose([c.data[0] for c in normal],[0,-1,0],atol=1e-6)
+
+
+def test_inward_room_contact_keeps_its_side_after_crossing_and_finite_extent():
+    # A 11.54 mm cube can cross a thin floor within one discrete contact
+    # interval. The actual room floor owns an inward side even then.
+    centers=np.array([[0,.004,0],[0,-.004,0],[0,-.012,0],[10,-.012,0]],np.float32)
+    vertices=tuple(tuple(T.get_tensor(centers[:,k]+p[k]*.00577) for k in range(3)) for p in VERTICES)
+    triangle=tuple(tuple(T.get_tensor(np.full(4,x,np.float32)) for x in p)
+                   for p in ((-4,0,-4),(0,0,4),(4,0,-4)))
+    inward=T.get_tensor(np.ones(4,dtype=np.bool_))
+    ordinary=convex_triangle_contacts(vertices,FACES,EDGES,triangle)
+    np.testing.assert_array_equal(ordinary[0][1][1].data[:2],[1,-1])
+    assert ordinary[0][3].data[2]==0
+    contacts=convex_triangle_contacts(vertices,FACES,EDGES,triangle,inward=inward)
+    for _,normal,_,active in contacts:
+        np.testing.assert_array_equal(normal[1].data[:3],1)
+        np.testing.assert_array_equal(active.data[:3],1)
+        assert active.data[3]==0, 'finite room triangle must not invent lateral contact'
+    np.testing.assert_allclose(contacts[0][2].data[:3],[.00177,.00977,.01777],atol=1e-7)
 
 def _compile_manifold():
     from src.common.tensors.accelerator_backends.ssa_backend import SSATensorOperations, SSATensorProgram

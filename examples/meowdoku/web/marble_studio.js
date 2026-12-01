@@ -55,7 +55,7 @@ import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
 import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
-import {studioDisplayedDynamicGeometry} from "./marble_studio_dynamic.js";
+import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
 import {createStudioDof,dofCameraFromView,focusLensOnPoint} from "./marble_studio_dof.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
@@ -356,7 +356,10 @@ const driveViewYaw=()=>isMarbleChase()?chaseCamera.yaw:yaw;
 function driveGravity() {
   const [dx,up]=drive.direction==="neutral"?drive.keyboard:DRIVE[drive.direction];
   const viewYaw=driveViewYaw();
-  if(sim.runtime?.ready)sim.runtime.setGravity(...cameraNudgeGravity(dx,up,viewYaw));
+  const gravity=cameraNudgeGravity(dx,up,viewYaw);
+  if(scenePhysics.active?.runtime.ready)
+    scenePhysics.active.runtime.setGravity(gravity[0],gravity[2],-gravity[1]);
+  else if(sim.runtime?.ready)sim.runtime.setGravity(...gravity);
   drive.yaw=viewYaw;
   drive.active=!!(dx||up);
   const direction=[up>0?"up":up<0?"down":"",dx>0?"right":dx<0?"left":""].filter(Boolean).join("/");
@@ -424,7 +427,7 @@ async function startScenePhysics() {
     const capture=captureCurrentStudioScene();
     scenePhysics.status="Compiling the exact displayed Studio scene through Nodus…";simStatus();
     const product=await requestStudioCompiledProduct(capture,{signal:controller.signal});
-    scenePhysics.status="Starting the compiled native D20 and checking its first frame…";simStatus();
+    scenePhysics.status="Starting the compiled Studio rigid body and checking its first frame…";simStatus();
     prepared=await prepareStudioNativeCandidate({capture,compiled:product,signal:controller.signal,maxNativeSteps:256,
       createRuntime:()=>new ComputeRuntime({onStatus:simStatus,onSamples:()=>{},onSupport:()=>{}})});
     scenePhysics.status="Checking the native frame in Studio Phong buffers…";simStatus();
@@ -432,8 +435,8 @@ async function startScenePhysics() {
     if(serial!==scenePhysics.serial||$("preview-engine").value!=="scene-physics"||
         capture.revision!==studioSceneRevision||!staged.ready)
       throw new Error("The displayed Studio scene changed before physics handoff");
-    scenePhysics.active={...prepared,capture,phong:staged,shown:prepared.checkpoint.frame};
-    prepared.runtime.control("continue");
+    scenePhysics.active={...prepared,capture,phong:staged,model:prepared.dynamic.subject.model,shown:prepared.checkpoint.frame};
+    prepared.runtime.control("continue");driveGravity();
     scenePhysics.status=`Compiled full-scene motion · frame ${prepared.checkpoint.frame} · step ${prepared.checkpoint.step}`;
     simStatus();
   } catch(error) {
@@ -1585,7 +1588,7 @@ function controls() {
     chaseCamera.clear();
     $("chase-recenter").disabled=!isMarbleChase();
     $("preview-camera").disabled=$("preview-engine").value!=="particle";
-    $("drive-pad").hidden=$("preview-engine").value!=="particle";
+    $("drive-pad").hidden=!["particle","scene-physics"].includes($("preview-engine").value);
     if($("preview-engine").value==="scene-physics") {
       startScenePhysics();
     } else if($("preview-engine").value==="particle") {
@@ -1606,7 +1609,7 @@ function controls() {
     }
   });
   drive.input=bindMarbleDriveInput(canvas,{
-    enabled:()=>$("preview-engine").value==="particle",
+    enabled:()=>["particle","scene-physics"].includes($("preview-engine").value),
     onChange:axes=>{
       drive.keyboard=axes;
       if(axes.some(Boolean)&&$("preview-motion").value!=="off") {
@@ -1860,22 +1863,26 @@ async function frame(now=0) {
   }
   if($("preview-engine").value==="scene-physics"&&scenePhysics.active)try {
     const active=scenePhysics.active,runtime=active.runtime;
+    if(drive.active&&drive.yaw!==driveViewYaw())driveGravity();
     if(active.capture.revision!==studioSceneRevision)throw new Error("Studio geometry or lighting changed during the compiled run");
     if(!runtime.ready||runtime.error)throw new Error(runtime.error||"Compiled physics stopped");
     runtime.frame(sceneNow/1000);
     if(runtime.shown!==active.shown){
-      const step=runtime.shown*runtime.snap,seconds=step*active.manifest.law.dt;
-      const dynamic=studioDisplayedDynamicGeometry(active.capture,active.frame,runtime);
-      const staged=await stageCurrentStudioPhong(active.capture,dynamic);
-      if(scenePhysics.active!==active||$("preview-engine").value!=="scene-physics")staged.release();
-      else {active.phong.release();active.phong=staged;active.shown=runtime.shown;
-        scenePhysics.status=`Compiled full-scene motion · frame ${runtime.shown} · step ${step}`;simStatus();}
+      const step=runtime.shown*runtime.snap;
+      const sample=studioDisplayedRuntimePose(active.capture,active.frame,runtime);
+      // The same Studio mesh buffers stay resident. Only its authored model
+      // transform changes to the compiled, recorded pose. Full transformed
+      // triangles are made on demand for ray/checkpoint export, not uploaded
+      // and read back on every displayed physics frame.
+      active.model=sample.model;active.shown=runtime.shown;
+      scenePhysics.status=`Compiled full-scene motion · frame ${runtime.shown} · step ${step}`;simStatus();
     }
   }catch(error){
     scenePhysics.status=`Full-scene physics stopped: ${error.message||error}`;
+    sim.status=scenePhysics.status;
     $("preview-engine").value="visual";await stopScenePhysics();simStatus();
   }
-  if(!simOn&&dt>0 && rollState && rollProps?.validForRoll && !$("inertia-lock").checked) {
+  if(!simOn&&$("preview-engine").value!=="scene-physics"&&dt>0 && rollState && rollProps?.validForRoll && !$("inertia-lock").checked) {
     try {rollState=rollingStep(rollState,rollProps,[+$("roll-force-x").value/1000,0,+$("roll-force-z").value/1000],
       dt,+$("radius-mm").value/1000);
       $("roll-status").textContent=`Rolling · angular speed ${Math.hypot(...rollState.angularVelocity).toFixed(2)} rad/s · contact force ${Math.hypot(...rollState.contactForce).toFixed(3)} N`;
@@ -1939,6 +1946,7 @@ async function frame(now=0) {
       epoch:sim.epoch,steering:drive.active,autoHeading:$("preview-camera").value==="marble"}):null;
     if(chase)cameraDistance=chase.distance;
     const view=chase?chaseViewMatrix(chase):simOn?baseView:chaseViewMatrix(controlledStudioPose());
+    if($("preview-engine").value==="scene-physics"&&scenePhysics.active)object=scenePhysics.active.model;
     const mv=multiply(view,simOn?object:multiply(object,preview));
     gl.useProgram(P);
     let dofCamera=dofCameraFromView(view,{unitM:subject.unitM,targetDistance:cameraDistance,
@@ -1949,7 +1957,7 @@ async function frame(now=0) {
     catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
     if(recordingLens){
       if(opticsError)throw Error(opticsError);
-      const center=particleWorld??subjectPosition;
+      const center=particleWorld??(scenePhysics.active?.model.slice(12,15)??subjectPosition);
       const model=simOn?particleObjects[0]:multiply(object,preview);
       dofCamera=phongCapture.recordingCamera({camera:dofCamera,view,subjectCenterM:center.map(x=>x*subject.unitM),
         subjectPointM:local=>transformPoint(model,local).map(x=>x*subject.unitM),
@@ -1998,7 +2006,12 @@ async function frame(now=0) {
     // move with the camera. Positions/colours shared with studioLightRig()
     // via computeFixtureRoles()/ROOM_FIXTURES so the ray-traced photo
     // bridge renders the identical rig, not an independently-guessed one.
-    const {fixtureRoles, roleColor, roleStrength}=computeFixtureRoles(simOn&&particleWorld?particleWorld:[object[12],object[13],object[14]]);
+    // Rigid physics moves the subject inside the captured static Studio.
+    // Re-aiming the fixtures at its moving COM also rebuilds their housings
+    // and stands, silently changing the rendered collision environment.
+    const lightTarget=scenePhysics.active?.capture.state.subject.position??
+      (simOn&&particleWorld?particleWorld:[object[12],object[13],object[14]]);
+    const {fixtureRoles, roleColor, roleStrength}=computeFixtureRoles(lightTarget);
     const manualFlash=triggerGrid?.levels(performance.now());
     if(manualFlash)for(let i=0;i<roleStrength.length;i++)if(manualFlash.active.has(`studio:${i}`))
       roleStrength[i]*=manualFlash.gains[`studio:${i}`]??0;
@@ -2135,14 +2148,7 @@ async function frame(now=0) {
     if(!replacingScene&&shopOpaque?.count)drawOpaqueMesh(shopOpaque,view,true);
     integer(P,"uEnableEmissionDirect",0);
     setTransform(mv);
-    if($("preview-engine").value==="scene-physics"&&scenePhysics.active?.phong.ready){
-      const bundle=scenePhysics.active.phong.bundle;
-      gl.disable(gl.BLEND);gl.depthMask(true);
-      drawOpaqueMesh(bundle.insideOpaque,view,false,"subject");
-      drawOpaqueMesh(bundle.outsideOpaque,view,false,"subject");
-      gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
-      drawGlassMesh(bundle.transparent,view,true,"subject");
-    } else if(haveParticle) for(const model of simOn?particleObjects:[object]) {
+    if(haveParticle) for(const model of simOn?particleObjects:[object]) {
       const modelView=simOn?multiply(view,model):mv;
       setTransform(modelView);
       gl.disable(gl.BLEND);gl.depthMask(true);
@@ -2214,7 +2220,7 @@ async function frame(now=0) {
     if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);
   }
     // Copies the finished primary/secondary/DOF output, never the ray overlay.
-    if(P&&interior)phongCapture.frame(recordingSample);
+    if(P&&interior)await phongCapture.frame(recordingSample);
     if(message.textContent.startsWith('Studio preview unavailable: '))message.textContent='';
   } catch(error) {
     autofocus.cancel(`Autofocus stopped: ${error.message}`);

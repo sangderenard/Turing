@@ -66,7 +66,22 @@ def _cross(a, b):
 
 
 def _matvec(m, v):
-    return tuple(_dot(row, v) for row in m)
+    return (_dot(m[0], v), _dot(m[1], v), _dot(m[2], v))
+
+
+def _transpose3(m):
+    return ((m[0][0], m[1][0], m[2][0]),
+            (m[0][1], m[1][1], m[2][1]),
+            (m[0][2], m[1][2], m[2][2]))
+
+
+def _matmul3(a, b):
+    # Fixed tensor components retain literal row/column identities in the
+    # source ABI; all entries are still live AbstractTensor operands.
+    columns = _transpose3(b)
+    return ((_dot(a[0], columns[0]), _dot(a[0], columns[1]), _dot(a[0], columns[2])),
+            (_dot(a[1], columns[0]), _dot(a[1], columns[1]), _dot(a[1], columns[2])),
+            (_dot(a[2], columns[0]), _dot(a[2], columns[1]), _dot(a[2], columns[2])))
 
 
 def _rotation(q):
@@ -79,10 +94,7 @@ def _rotation(q):
 
 def _world_inverse_inertia(q, inverse_body):
     rotation = _rotation(q)
-    intermediate = tuple(tuple(sum(rotation[i][k] * inverse_body[k][j]
-                                    for k in range(3)) for j in range(3)) for i in range(3))
-    return tuple(tuple(sum(intermediate[i][k] * rotation[j][k]
-                           for k in range(3)) for j in range(3)) for i in range(3))
+    return _matmul3(_matmul3(rotation, inverse_body), _transpose3(rotation))
 
 
 def hull_plane_contacts(position, orientation, vertices, normal, offset, *, margin=0.00001):
@@ -130,13 +142,17 @@ def hull_plane_contacts(position, orientation, vertices, normal, offset, *, marg
 
 def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
                        inverse_body_inertia, contacts, *, dt, gravity, friction,
-                       restitution, iterations=4):
+                       restitution, iterations=4, contact_frequency=None,
+                       rolling_resistance=0.0, contact_radius=None, body_inertia=None,
+                       contact_points_relative=False):
     """Sequential impulses for one rigid body against a fixed contact manifold.
 
     Each contact is ``(point, normal, penetration, active)``, with scalar
     AbstractTensor coordinates and a normal pointing into the moving body.
     Contact generation may be batched separately; this small ordered manifold
     solves without a cross-lane reduction or one particle per hull vertex.
+    ``contact_points_relative`` accepts world-oriented COM-relative points,
+    avoiding cancellation when millimetre contacts sit metres from the origin.
     """
     if not 0 < dt <= 1.0 or not 1 <= iterations <= 32 or not 1 <= len(contacts) <= 8:
         raise ValueError("rigid step needs a bounded timestep and contact manifold")
@@ -144,23 +160,34 @@ def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
     velocity = tuple(velocity[i] + gravity[i] * dt for i in range(3))
     prepared = []
     for point, normal, penetration, active in contacts:
-        arm = tuple(point[i] - position[i] for i in range(3))
+        arm = point if contact_points_relative else tuple(point[i] - position[i] for i in range(3))
         normal_arm = _cross(arm, normal)
         normal_mass = (inverse_mass + _dot(normal, _cross(
             _matvec(inverse_inertia, normal_arm), arm))).clamp(1.0e-15, 1.0e30)
         zero = penetration * 0.0
         bias = (penetration.clamp(0.0, 0.02) * (0.15 / dt)).clamp(0.0, 2.0)
+        compliance=zero
+        if contact_frequency is not None:
+            # Implicit spring/dashpot contact. Studio's omega is in rad/s;
+            # K is inverse effective mass at this particular lever arm.
+            log_e=restitution.clamp(1e-6,1.0).log()
+            damping=-log_e/(log_e*log_e+9.869604401089358).sqrt()
+            frequency=contact_frequency.clamp(1e-6,1e12)
+            denominator=frequency*(2.0*damping+dt*frequency)
+            compliance=normal_mass/(dt*denominator)
+            bias=(penetration.clamp(0.0,0.02)*frequency*frequency/denominator).clamp(0.0,2.0)
         contact_velocity = tuple(velocity[i] + _cross(omega, arm)[i] for i in range(3))
         initial_closing = _dot(contact_velocity, normal)
         bounce = AbstractTensor.where(initial_closing < -0.2, -restitution * initial_closing, zero)
-        prepared.append((arm, normal, active, normal_mass, bias + bounce, zero))
+        if contact_frequency is not None:bounce=zero
+        prepared.append((arm, normal, active, normal_mass+compliance, bias + bounce, zero,compliance))
     normal_impulses = [row[5] for row in prepared]
     tangent_impulses = [(row[5], row[5], row[5]) for row in prepared]
     for _ in range(iterations):
-        for slot, (arm, normal, active, normal_mass, target, zero) in enumerate(prepared):
+        for slot, (arm, normal, active, normal_mass, target, zero,compliance) in enumerate(prepared):
             contact_velocity = tuple(velocity[i] + _cross(omega, arm)[i] for i in range(3))
             closing = _dot(contact_velocity, normal)
-            proposed = (target - closing) / normal_mass
+            proposed = (target - closing - compliance*normal_impulses[slot]) / normal_mass
             new_normal = (normal_impulses[slot] + proposed * active).clamp(0.0, 1.0e30)
             delta_normal = new_normal - normal_impulses[slot]
             normal_impulses[slot] = new_normal
@@ -178,17 +205,34 @@ def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
             tangent_mass = (inverse_mass + _dot(tangent, _cross(
                 _matvec(inverse_inertia, tangent_arm), arm))).clamp(1.0e-15, 1.0e30)
             trial = speed / tangent_mass
-            candidate = tuple(tangent_impulses[slot][i] + trial * tangent[i] for i in range(3))
+            # A manifold slot is a resident tuple row in the source compiler.
+            # Its three vector columns are fixed; only the contact slot is a
+            # dynamic index. Keep those column identities explicit.
+            previous = tangent_impulses[slot]
+            candidate = (previous[0] + trial * tangent[0],
+                         previous[1] + trial * tangent[1],
+                         previous[2] + trial * tangent[2])
             candidate_length = (_dot(candidate, candidate) + 1.0e-30).sqrt()
             limit = friction * new_normal
             scale = (limit / candidate_length).clamp(0.0, 1.0)
             accepted = tuple(candidate[i] * scale * active for i in range(3))
-            tangent_impulse = tuple(accepted[i] - tangent_impulses[slot][i] for i in range(3))
+            tangent_impulse = (accepted[0] - previous[0],
+                               accepted[1] - previous[1],
+                               accepted[2] - previous[2])
             tangent_impulses[slot] = accepted
             velocity = tuple(velocity[i] + tangent_impulse[i] * inverse_mass for i in range(3))
             angular = _matvec(inverse_inertia, _cross(arm, tangent_impulse))
             omega = tuple(omega[i] + angular[i] for i in range(3))
 
+    if contact_radius is not None:
+        speed=(_dot(omega,omega)+1e-30).sqrt()
+        axis=tuple(component/speed for component in omega)
+        inverse_response=_dot(axis,_matvec(inverse_inertia,axis)).clamp(1e-15,1e30)
+        stop=speed/inverse_response
+        limit=rolling_resistance*contact_radius*sum(normal_impulses)
+        amount=AbstractTensor.where(limit<stop,limit,stop)
+        angular=_matvec(inverse_inertia,tuple(-amount*component for component in axis))
+        omega=tuple(omega[i]+angular[i] for i in range(3))
     position = tuple(position[i] + velocity[i] * dt for i in range(3))
     qx, qy, qz, qw = orientation
     wx, wy, wz = omega
@@ -199,4 +243,11 @@ def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
     orientation = tuple(orientation[i] + 0.5 * dt * derivative[i] for i in range(4))
     length = (sum(component * component for component in orientation) + 1.0e-30).sqrt()
     orientation = tuple(component / length for component in orientation)
+    if body_inertia is not None:
+        # Contacts changed world angular momentum using the old orientation.
+        # Retain that momentum as the body frame rotates, rather than holding
+        # world omega fixed for a subject with unequal principal moments.
+        world_inertia=_world_inverse_inertia((qx,qy,qz,qw),body_inertia)
+        momentum=_matvec(world_inertia,omega)
+        omega=_matvec(_world_inverse_inertia(orientation,inverse_body_inertia),momentum)
     return position, orientation, velocity, omega

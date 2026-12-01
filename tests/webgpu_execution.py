@@ -1,15 +1,16 @@
 import numpy as np
 import pytest
 
-def execute_tensor_product(product,feeds,outputs,values,*,steps=1,feedback=()):
+def execute_tensor_product(product,feeds,outputs,values,*,steps=1,feedback=(),uniforms=None,separate_modules=False):
     wgpu=pytest.importorskip('wgpu')
     adapter=wgpu.gpu.request_adapter_sync(power_preference='high-performance')
     device=adapter.request_device_sync()
-    module=device.create_shader_module(code=product.source)
+    module=None if separate_modules else device.create_shader_module(code=product.source)
     layout=device.create_bind_group_layout(entries=[{'binding':i,'visibility':wgpu.ShaderStage.COMPUTE,
         'buffer':{'type':'storage'}} for i in range(product.bindings+1)])
     pipelines=[device.create_compute_pipeline(layout=device.create_pipeline_layout(bind_group_layouts=[layout]),
-        compute={'module':module,'entry_point':entry}) for entry in product.entries]
+        compute={'module':device.create_shader_module(code=product.entry_sources[i]) if separate_modules else module,
+                 'entry_point':entry}) for i,entry in enumerate(product.entries)]
     usage=wgpu.BufferUsage.STORAGE|wgpu.BufferUsage.COPY_SRC|wgpu.BufferUsage.COPY_DST
     arrays=[np.zeros(min(product.slots_per_binding,product.slots-b*product.slots_per_binding)*product.count,np.float32)
             for b in range(product.bindings)]
@@ -18,7 +19,10 @@ def execute_tensor_product(product,feeds,outputs,values,*,steps=1,feedback=()):
         b,at=divmod(slot,product.slots_per_binding)
         arrays[b][at*product.count:at*product.count+product.count]=values_
     buffers=[device.create_buffer_with_data(data=a,usage=usage) for a in arrays]
-    buffers.append(device.create_buffer_with_data(data=np.zeros(4,np.float32),usage=usage))
+    head=np.zeros(max(4,len(getattr(product,'uniform_index',{}))),np.float32)
+    for name,value in (uniforms or {}).items():
+        if name in product.uniform_index:head[product.uniform_index[name]]=value
+    buffers.append(device.create_buffer_with_data(data=head,usage=usage))
     group=device.create_bind_group(layout=layout,entries=[
         {'binding':i,'resource':{'buffer':b,'offset':0,'size':b.size}} for i,b in enumerate(buffers)])
     feedback=tuple(feedback)

@@ -1,7 +1,7 @@
 // Connect the existing compiled-scene receipt to the existing hidden runtime.
 // No scheduler, renderer, active-scene mutation, fetch endpoint or UI lives here.
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
-import {studioCapturedPhysicsFrame,STUDIO_NATIVE_STATE} from "./marble_studio_physics.js";
+import {studioCapturedPhysicsFrame,STUDIO_RIGID_STATE} from "./marble_studio_physics.js";
 import {studioDisplayedStart,studioDynamicGeometry} from "./marble_studio_dynamic.js";
 import {validateStudioRigidBinding} from "./marble_studio_checkpoint.js";
 
@@ -97,7 +97,12 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
       throw new Error(`${key} artifact bytes differ from the compiled scene`);
     abort(signal);parsed[key]=JSON.parse(text);
   }
-  if(receipt.files[receipt.capture].sha256!==receipt.captureDigest||!same(saved,parsed.capture))
+  // This comparison is at the JSON transport boundary: JSON spells -0 as
+  // 0 (including the real fixture normals). Compare the exact transmitted
+  // representation. Keep saved untouched for the in-memory scene/revision
+  // checks; those still preserve signed zero and typed-array bytes.
+  const wireCapture=JSON.parse(JSON.stringify(saved));
+  if(receipt.files[receipt.capture].sha256!==receipt.captureDigest||!same(wireCapture,parsed.capture))
     throw new Error("Compiled product is not for this exact displayed Studio capture");
   const frame=studioCapturedPhysicsFrame(saved),manifest=parsed.manifest,rigidScene=parsed.rigidScene,mesh=parsed.wholeMesh;
   const source=manifest.source_capture,rec=manifest.sizes?.studio;
@@ -108,11 +113,18 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
   if(!same(rigidScene.frame,{unitM:frame.unitM,originM:frame.originM})||!same(rigidScene.room,frame.room))
     throw new Error("Compiled native frame differs from the displayed Studio room");
   if(!Number.isSafeInteger(rec?.n)||!Number.isSafeInteger(rec?.pad)||rec.n<1||rec.pad<rec.n||
-      receipt.subjectMotionModel!=="single-marble-v1"||rec.n!==1||rec.pad>16||rec.display_stride!==1||
-      !same(manifest.law?.state,STUDIO_NATIVE_STATE)||!Number.isFinite(manifest.law.dt)||manifest.law.dt<=0||
+      receipt.subjectMotionModel!=="single-rigid-body-v1"||rec.n!==1||rec.pad!==Math.max(2,rigidScene.parts.reduce((n,p)=>n+p.triangles.length,0))||rec.display_stride!==1||
+      !same(manifest.law?.state,STUDIO_RIGID_STATE)||!Number.isFinite(manifest.law.dt)||manifest.law.dt<=0||
       !filename(rec.wgsl)||!digestPattern.test(rec.wgsl_sha256)||receipt.files[rec.wgsl]?.sha256!==rec.wgsl_sha256||
       !Number.isSafeInteger(receipt.files[rec.wgsl]?.bytes)||receipt.files[rec.wgsl].bytes<1)
     throw new Error("Compiled product does not contain this exact Studio native ABI");
+  if(rec.wgsl_modules&&(!filename(rec.wgsl_modules)||!digestPattern.test(rec.wgsl_modules_sha256)||
+    receipt.files[rec.wgsl_modules]?.sha256!==rec.wgsl_modules_sha256))
+    throw new Error("Compiled entry modules differ from their Studio receipt");
+  if(!same(manifest.rigid_body,rigidScene.rigid_body)||
+      !same(manifest.rigid_body?.centerM,saved.state.subject.mechanics?.mass?.centerM)||
+      manifest.rigid_body?.massKg!==saved.state.subject.mechanics?.mass?.massKg||manifest.law.pair_contacts!==false)
+    throw new Error("Compiled rigid body differs from Studio's captured mechanics");
   // The current isolated builder emits WGSL only. A future WASM lane needs
   // equivalent binary/ABI receipt checking before it can join this boundary.
   if(rec.wasm||rec.wasm_abi)throw new Error("Hidden Studio WASM byte admission is not implemented");
@@ -128,7 +140,7 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
   if(!["http:","https:"].includes(url.protocol)||url.username||url.password||url.search||url.hash||
       url.pathname.split("/").at(-1)!==receipt.manifest)
     throw new Error("Native product needs its explicit immutable manifest URL");
-  const seed=studioDisplayedStart(saved,frame,rec.pad).start;
+  const seed=studioDisplayedStart(saved,frame,rec.pad,manifest.law.state).start;
   const spec={manifest:url.href,size:"studio",epoch:saved.revision,studio_count:rec.n,
     relativeProductAssets:true,uniforms:structuredClone(uniforms),start:seed};
   // ComputeRuntime invokes this before capability/device work and again after

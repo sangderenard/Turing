@@ -258,12 +258,14 @@ class StudioVisibleBake:
             raise ValueError("the native spherical law requires an authored marble")
         return self.scene_feature_packet()
 
-    def scene_triangle_packet(self):
+    def scene_triangle_packet(self, *, include_room=False):
         """Retain every displayed source triangle for two-sided nearest contact.
 
         This mode does not demand a conforming union from overlapping fixtures
         or an imported mesh. Its unsigned nearest-surface force is exact for a
         particle outside a union, while inside-solid recovery is not asserted.
+        The rigid hull traversal includes the authored room triangles too;
+        the older sphere law instead owns its analytic room contacts.
         """
         import numpy as np
         from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL
@@ -275,7 +277,7 @@ class StudioVisibleBake:
             raise ValueError("room faces require displayed room bounds")
         records=[]
         for part in self.parts:
-            if part.construction=="inward-room-plane":continue
+            if part.construction=="inward-room-plane" and not include_room:continue
             vertices=[];lookup={};triangles=[];rounding=0.0
             for index in part.source_indices:
                 tri=[]
@@ -426,11 +428,40 @@ def build_visible_scene(capture,root,*,wasm=False):
     not overwritten, retried, or mistaken for a successful build.
     """
     from meowdoku.studio_physics_build import build
+    import numpy as np
+    from scipy.spatial import ConvexHull
     snapshot=StudioVisibleBake.from_capture(capture)
-    if snapshot.subject_kind!="marble":
-        raise ValueError("non-spherical Studio physics requires a rigid hull solver")
-    packet=snapshot.scene_triangle_packet()
-    radius,pad,active=snapshot.radius_m,2,1
+    body=snapshot.rigid_body_properties()
+    subject=json.loads(snapshot.capture_json)["state"]["subject"]
+    phong=subject.get("phong",{})
+    first,count=phong.get("interiorCount",0),phong.get("glassCount",len(snapshot.subject_mesh.triangles))
+    if type(first) is not int or type(count) is not int or first<0 or count<1 or first+count>len(snapshot.subject_mesh.triangles):
+        raise ValueError("Studio exterior mesh range is invalid")
+    exterior=StudioMeshBake.from_faces(
+        [[*snapshot.subject_mesh.triangles[i],snapshot.subject_mesh.material_ids[i]] for i in range(first,first+count)],
+        source_ids=snapshot.subject_mesh.source_ids[first:first+count],frame_id=snapshot.subject_mesh.frame_id,
+        max_triangles=count)
+    hull=exterior.indexed_surface(identity_scale=snapshot.radius_m)
+    # Collision uses the convex envelope of the authored exterior. Qhull
+    # removes redundant coplanar tessellation without moving source vertices;
+    # the renderer continues to use every original face and material.
+    points=np.asarray(hull.vertices,dtype=np.float64)
+    envelope=ConvexHull(points)
+    source_vertices=sorted(map(int,envelope.vertices))
+    remap={source:i for i,source in enumerate(source_vertices)}
+    facets=[]
+    for triangle,equation in zip(envelope.simplices,envelope.equations,strict=True):
+        a,b,c=map(int,triangle)
+        if np.dot(np.cross(points[b]-points[a],points[c]-points[a]),equation[:3])<0:b,c=c,b
+        facets.append([remap[a],remap[b],remap[c]])
+    edges=sorted({tuple(sorted((a,b))) for tri in facets for a,b in zip(tri,tri[1:]+tri[:1])})
+    body["radiusM"]=snapshot.radius_m
+    body["hull"]={"vertices":[[hull.vertices[i][k]-body["centerM"][k] for k in range(3)] for i in source_vertices],
+        "triangles":facets,"edges":[list(e) for e in edges],"contactSurface":"convex-envelope",
+        "sourceVertexIds":source_vertices,"sourceSurfaceTriangleIds":list(hull.source_ids),"meshDigest":exterior.digest}
+    packet=snapshot.scene_triangle_packet(include_room=True)
+    packet["rigid_body"]=body
+    radius,pad,active=snapshot.radius_m,max(2,sum(len(p["triangles"]) for p in packet["parts"])),1
     # Complete scene admission precedes the expensive compiler and any output.
     directory=Path(root)/snapshot.capture_digest
     directory.mkdir(parents=True,exist_ok=False)
@@ -442,7 +473,7 @@ def build_visible_scene(capture,root,*,wasm=False):
         record=manifest["sizes"]["studio"]
         receipt={"schema":"turing.studio-compiled-candidate.v1","stage":"compiled-not-executed",
             "sourceRevision":snapshot.revision,"captureDigest":snapshot.capture_digest,"meshDigest":snapshot.mesh.digest,
-            "subjectMotionModel":"single-marble-v1",
+            "subjectMotionModel":"single-rigid-body-v1",
             "manifest":f"studio_physics_{record['source_digest']}.manifest.json",
             "rigidScene":"scene.rigid.json","capture":"scene.capture.json","wholeMesh":"scene.mesh.json",
             "nativeStepRequired":True,"rendererStagingRequired":True,"revisionCheckRequired":True}
@@ -450,6 +481,7 @@ def build_visible_scene(capture,root,*,wasm=False):
         # in the browser. A stale HTTP response or mutated local artifact must
         # not pair one capture with another product during hidden preparation.
         names=[receipt[key] for key in ("manifest","rigidScene","capture","wholeMesh")]+[record["wgsl"]]
+        if record.get("wgsl_modules"):names.append(record["wgsl_modules"])
         if wasm:names.extend([record["wasm"],record["wasm_abi"]])
         receipt["files"]={name:{"sha256":hashlib.sha256((directory/name).read_bytes()).hexdigest(),
                                 "bytes":(directory/name).stat().st_size} for name in names}
