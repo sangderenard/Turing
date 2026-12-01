@@ -18,6 +18,34 @@ SOUP_CONTACT_MODEL="nearest-source-triangle-v1"
 BODY_BOUNDARY_PAIR_BUDGET=50000
 
 
+def coplanar_internal_edges(parts):
+    """Mark only paired, exactly coplanar native edges of the same body.
+
+    This changes contact feature ownership, never vertices or the collision
+    surface. Open edges, folds, different bodies and ambiguous multi-face
+    edges retain their ordinary finite-edge contacts.
+    """
+    import numpy as np
+    rows={};count=0
+    for part in parts:
+        for triangle in part.triangles:
+            p=tuple(tuple(float(np.float32(x)) for x in part.vertices[i]) for i in triangle)
+            for edge in range(3):
+                a,b=p[edge],p[(edge+1)%3]
+                rows.setdefault((part.body_id,tuple(sorted((a,b)))),[]).append((count,edge,p))
+            count+=1
+    flags=np.zeros(count,np.float32)
+    for neighbors in rows.values():
+        if len(neighbors)!=2:continue
+        (left,le,a),(right,re,b)=neighbors
+        if a[le]!=b[(re+1)%3] or a[(le+1)%3]!=b[re]:continue
+        a,b=np.asarray(a,np.float64),np.asarray(b,np.float64)
+        n=np.cross(a[1]-a[0],a[2]-a[0]);other=np.cross(b[1]-b[0],b[2]-b[0])
+        if np.dot(n,other)>0 and np.all(np.cross(n,other)==0) and np.all((b-a[0])@n==0):
+            flags[left]+=1<<le;flags[right]+=1<<re
+    return flags
+
+
 def disjoint_body_boundaries(parts,boundaries):
     """Prove separate boundaries of one static body cannot double a surface.
 
@@ -187,11 +215,13 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
         if self.rigid_body is not None:
             from meowdoku.studio_rigid_dynamics import RigidContactProgram
             self.triangle_count=sum(len(p.triangles) for p in self.parts)
-            self.dynamic_input_names=tuple(f"scene_triangle_{v}{k}" for v in range(3) for k in range(3))
+            self.internal_edge_flags=coplanar_internal_edges(self.parts)
+            self.dynamic_input_names=tuple(f"scene_triangle_{v}{k}" for v in range(3) for k in range(3))+("scene_triangle_seams",)
             self.input_names=(ROOM_NAMES if self.bounds is not None else ())+self.dynamic_input_names
             self.geometry_contract.update(surface_rule="finite-convex-triangle-manifold",
                 triangle_lanes=self.triangle_count,manifold_slots=8,room_contact_side="authored-inward",
                 contact_coordinates="world-oriented-com-relative")
+            self.geometry_contract["internal_edge_rule"]="paired-exact-coplanar-native-body"
             self.room_triangle_ranges=[]
             offset=0
             for part,source in zip(self.parts,provenance,strict=True):
@@ -220,7 +250,7 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
         if pad!=max(2,self.triangle_count) or active!=1:
             raise ValueError("the displayed Studio subject owns exactly one rigid state")
         from src.common.tensors import AbstractTensor as T
-        from meowdoku.studio_rigid_collision import convex_triangle_contacts
+        from meowdoku.studio_rigid_collision import convex_triangle_contacts,contact_triangle_covers
         from meowdoku.studio_rigid_dynamics import _dot,_rotation,_matvec,_world_inverse_inertia,rigid_contact_step
         hull=self.rigid_body["hull"]
         def step(*values):
@@ -245,7 +275,9 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             inward=zero>1
             for first,last in self.room_triangle_ranges:
                 inward=inward|((a["pid"]>=first)&(a["pid"]<last))
-            pool=convex_triangle_contacts(vertices,hull["triangles"],hull["edges"],triangle,inward=inward)
+            seams=a["scene_triangle_seams"]
+            internal=tuple(((seams/(2**k)).floor()-2*(seams/(2**(k+1))).floor())>0.5 for k in range(3))
+            pool=convex_triangle_contacts(vertices,hull["triangles"],hull["edges"],triangle,inward=inward,internal_edges=internal)
             available=[(row[3]>0.5)&(a["pid"]<self.triangle_count) for row in pool]
             distances=[zero for row in pool]
             contacts=[]
@@ -275,6 +307,13 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
                     d=_dot(delta,delta)+a["body_radius"]**2*_dot(normals,normals)
                     available[j]=available[j]&(d>1e-14)
                     distances[j]=d if slot==0 else T.where(d<distances[j],d,distances[j])
+                    # Once extreme contacts span a face footprint, its mesh
+                    # seams/interior points add no independent support. Do not
+                    # change stiffness merely by triangulating the table.
+                    for first in range(slot):
+                        for second in range(first+1,slot):
+                            covered=contact_triangle_covers(row[0],row[1],contacts[first],contacts[second],contacts[-1])
+                            available[j]=available[j]&(covered==False)
             result=rigid_contact_step(p,q,tuple(a[k] for k in ("vx","vy","vz")),
                 tuple(a[k] for k in ("wx","wy","wz")),a["inverse_mass"],
                 tuple(tuple(a[f"inverse_inertia_{i}{j}"] for j in range(3)) for i in range(3)),contacts,
@@ -337,7 +376,10 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
         triangles=np.zeros((pad,3,3),dtype=np.float32)
         triangles[:self.triangle_count]=[tuple(part.vertices[i] for i in tri)
             for part in self.parts for tri in part.triangles]
-        return {f"scene_triangle_{v}{k}":triangles[:,v,k].copy() for v in range(3) for k in range(3)}
+        feeds={f"scene_triangle_{v}{k}":triangles[:,v,k].copy() for v in range(3) for k in range(3)}
+        feeds["scene_triangle_seams"]=np.zeros(pad,np.float32)
+        feeds["scene_triangle_seams"][:self.triangle_count]=self.internal_edge_flags
+        return feeds
 
     def contains(self,p,radius,a):
         if self.bounds is None:

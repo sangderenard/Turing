@@ -104,7 +104,9 @@ export function validateStudioRigidBinding({handoff,manifest,rigidScene,rayOrigi
   const triangleLanes=manifest.rigid_body!==undefined;
   const rec=triangleLanes?manifest.sizes.studio:null;
   const feeds=triangleLanes?decodeStateStart({state_f32:manifest.initial_named_f32},rec.pad,
-    Array.from({length:9},(_,i)=>`scene_triangle_${Math.floor(i/3)}${i%3}`)):null;
+    manifest.law.static_feeds??Array.from({length:9},(_,i)=>`scene_triangle_${Math.floor(i/3)}${i%3}`)):null;
+  if(feeds?.scene_triangle_seams?.some(x=>!Number.isInteger(x)||x<0||x>7))
+    throw new Error("Checkpoint triangle edge features are invalid");
   let lane=0;
   const topology=rigidScene.parts.map((part,i)=>{
     if(triangleLanes) {

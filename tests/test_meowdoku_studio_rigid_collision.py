@@ -67,6 +67,53 @@ def test_slightly_tilted_die_keeps_all_corners_across_table_seam():
     for corner in points[[0,1,4,5]]:
         assert min(np.linalg.norm(corner-p) for p in observed)<1e-7
 
+
+def test_only_real_coplanar_shared_edges_lose_ridge_contacts():
+    from types import SimpleNamespace
+    from meowdoku.studio_mesh_environment import coplanar_internal_edges
+    points=[(-1,0,-1),(-1,0,1),(1,0,1),(1,0,-1)]
+    def part(body,triangles,vertices=points):
+        return SimpleNamespace(body_id=body,vertices=vertices,triangles=triangles)
+    np.testing.assert_array_equal(coplanar_internal_edges([part('table',[(0,1,2),(0,2,3)])]),[4,1])
+    np.testing.assert_array_equal(coplanar_internal_edges([part('table',[(0,1,2)]),part('table',[(0,2,3)])]),[4,1])
+    for parts in ([part('a',[(0,1,2)]),part('b',[(0,2,3)])],
+                  [part('table',[(0,1,2),(0,2,3)],points[:3]+[(1,1,-1)])],
+                  [part('table',[(0,1,2),(0,1,2)])],
+                  [part('table',[(0,1,2),(0,2,3),(0,1,2)])]):
+        assert not np.any(coplanar_internal_edges(parts))
+
+
+def test_internal_diagonal_retains_face_contacts_during_a_larger_tilt():
+    from meowdoku.studio_rigid_dynamics import _rotation
+    tensor=lambda x:T.get_tensor(np.array([x],np.float32))
+    rotation=np.array([[v.data[0] for v in row] for row in _rotation(tuple(map(tensor,(.01,0,0,np.sqrt(1-.01**2)))))])
+    points=np.array(VERTICES,np.float32)*.01@rotation.T
+    vertices=tuple(tuple(tensor(x) for x in point) for point in points)
+    a,b,c,d=((-1,-.009,-.5),(-1,-.009,.5),(1,-.009,.5),(1,-.009,-.5))
+    observed=[]
+    for triangle,seams in (((a,b,c),(False,False,True)),((a,c,d),(True,False,False))):
+        rows=convex_triangle_contacts(vertices,FACES,EDGES,tuple(tuple(tensor(x) for x in p) for p in triangle),
+            internal_edges=tuple(T.get_tensor(np.array([v],np.bool_)) for v in seams))
+        for point,normal,depth,active in rows:
+            if active.data[0]:
+                np.testing.assert_array_equal([x.data[0] for x in normal],[0,1,0])
+                observed.append(np.array([x.data[0] for x in point]))
+    for corner in points[[0,1,4,5]]:
+        assert min(np.linalg.norm(corner-p) for p in observed)<1e-7
+
+
+def test_contact_patch_discards_interiors_but_keeps_outer_corners_and_other_planes():
+    from meowdoku.studio_rigid_collision import contact_triangle_covers
+    tensor=lambda x:T.get_tensor(np.array([x],np.float32))
+    vector=lambda p:tuple(map(tensor,p))
+    normal=vector((0,1,0))
+    rows=[(vector(p),normal,tensor(.001),tensor(1)) for p in ((0,0,0),(1,0,0),(0,0,1))]
+    for p,expected in (((.2,.1,.2),True),((.5,0,.5),True),((1,0,1),False),((-.1,0,0),False)):
+        assert bool(contact_triangle_covers(vector(p),normal,*rows).data[0]) is expected
+    assert not contact_triangle_covers(vector((.2,0,.2)),vector((0,0,1)),*rows).data[0]
+    rows[2]=(vector((.5,0,0)),normal,tensor(.001),tensor(1))
+    assert not contact_triangle_covers(vector((.2,0,0)),normal,*rows).data[0]
+
 def test_batched_triangle_extent_and_plane_penetration():
     # Lane 0 intersects top .1m of cube; lane 1 is coplanar but off its edge;
     # lane 2 is above the cube; lane 3 requires an edge-cross axis (all face

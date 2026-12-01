@@ -138,6 +138,10 @@ export function studioDisplayedRuntimePose(capture,frame,runtime) {
   return {pose,step,seconds:step*manifest.law.dt,model:matrixFor(pose.position,pose.quaternion,pose.radiusM/frame.unitM)};
 }
 
+// The owner explicitly removed the old 100,000-triangle subject ceiling.
+// Full export callers may supply their own capacity; omission intentionally
+// preserves the complete resident scene. Live Studio uses the pose-only
+// function above, so this full geometry allocation is not repeated per frame.
 export function studioDisplayedDynamicGeometry(capture,frame,runtime,{maxTriangles}={}) {
   const sample=studioDisplayedRuntimePose(capture,frame,runtime);
   return geometryForPose(capture,frame,sample.pose,sample,maxTriangles,"display-recording-sample");

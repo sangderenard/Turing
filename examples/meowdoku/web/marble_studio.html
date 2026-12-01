@@ -510,8 +510,8 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <label>Rolling resistance<input id="sim-roll" type="number" min="0" max="0.3" step="0.01" value="0"></label>
     <label>Radius irregularity<input id="sim-irr" type="number" min="0" max="0.3" step="0.01" value="0"></label>
     <label>Effective contact stiffness<select id="sim-contact-preset"><option value="150">Glass-like</option><option value="180">Metal-like</option><option value="195">Hard ceramic-like</option><option value="custom">Custom</option></select></label>
-    <label>Contact frequency (solver units)<input id="sim-omega" type="number" min="40" max="200" step="5" value="150"></label>
-    <p class="wide">Studio rigid-body contacts use this frequency for compliant normal impulses, with restitution controlling damping. Friction and rolling resistance act through the subject's mass and inertia. These are effective contact settings, not measured Young moduli. Changing them prepares a new compiled Studio run.</p>
+    <label>Contact frequency (rad/s)<input id="sim-omega" type="number" min="1" step="any" value="150"></label>
+    <p class="wide">Studio rigid-body contacts use this frequency for compliant normal impulses, with restitution controlling damping. Higher frequency reduces contact compression. Friction and rolling resistance act through the subject's mass and inertia. These are effective contact settings, not measured Young moduli. Editing captured settings stops the active run; select Studio rigid-body physics again to prepare the changed scene.</p>
     <output id="mass-report" class="wide"></output>
     <label class="wide"><input id="inertia-lock" type="checkbox" checked> Lock inertia preview</label>
     <label>Roll force X (mN)<input id="roll-force-x" type="range" min="-10" max="10" step="0.1" value="0.1"></label>

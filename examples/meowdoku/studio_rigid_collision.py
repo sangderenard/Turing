@@ -17,6 +17,28 @@ def _safe(value):
     return T.where(value != 0.0, value, value*0.0+1.0)
 
 
+def contact_triangle_covers(point, normal, a, b, c, *, tolerance=1e-7):
+    """Whether three selected contacts already cover this face footprint.
+
+    Internal tessellation points must not add extra springs beneath a rigid
+    face. Test in the contact plane; retain corners, other normals and genuine
+    outside points. The tolerance is the same contact-coordinate tolerance
+    used for clipping and duplicate removal, not a mesh modification.
+    """
+    same=(a[3]>0.5)&(b[3]>0.5)&(c[3]>0.5)
+    for row in (a,b,c):
+        delta=_sub(row[1],normal)
+        same=same&(_dot(delta,delta)<1e-12)
+    ab,bc,ca=_sub(b[0],a[0]),_sub(c[0],b[0]),_sub(a[0],c[0])
+    area=_dot(_cross(ab,_sub(c[0],a[0])),normal)
+    sign=T.where(area>=0,area*0+1,area*0-1)
+    edge_lengths=tuple(_dot(edge,edge).sqrt() for edge in (ab,bc,ca))
+    inside=same&(area.abs()>tolerance*sum(edge_lengths))
+    for edge,origin,length in zip((ab,bc,ca),(a[0],b[0],c[0]),edge_lengths):
+        inside=inside&(sign*_dot(_cross(edge,_sub(point,origin)),normal)>=-tolerance*length)
+    return inside
+
+
 def _segment_pair(p, q, r, s):
     """Closest points on two nondegenerate finite source edges."""
     u,v,w=_sub(q,p),_sub(s,r),_sub(p,r)
@@ -30,7 +52,7 @@ def _segment_pair(p, q, r, s):
     return tuple(p[k]+along*u[k] for k in range(3)),tuple(r[k]+other*v[k] for k in range(3))
 
 
-def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7, margin=1e-5, inward=None):
+def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7, margin=1e-5, inward=None, internal_edges=None):
     """Clip finite support features and reduce to four body contact points.
 
     Candidates come from hull vertices, triangle vertices and edge crossings.
@@ -41,7 +63,8 @@ def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7
     """
     if tolerance<=0 or margin<0:
         raise ValueError("positive geometric tolerance and nonnegative contact margin required")
-    hit,normal,depth=convex_triangle_sat(vertices,faces,edges,triangle)
+    hit,normal,depth,internal_axis=convex_triangle_sat(vertices,faces,edges,triangle,
+        internal_edges=internal_edges,return_internal_axis=True)
     zero=depth*0
     tri_normal=_cross(_sub(triangle[1],triangle[0]),_sub(triangle[2],triangle[0]))
     tri_length=_dot(tri_normal,tri_normal).sqrt()
@@ -59,17 +82,23 @@ def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7
         hit=T.where(inward,(signed_depth>=0)&(tri_length>0),hit)
         normal=tuple(T.where(inward,u,n) for u,n in zip(unit,normal))
         depth=T.where(inward,signed_depth,depth)
-    face_contact=_dot(normal,unit).abs()>1.0-1e-6
+    face_contact=(_dot(normal,unit).abs()>1.0-1e-6)|internal_axis
     # A face manifold clips against the triangle's actual plane. A nearly
     # parallel SAT edge axis defines a different supporting plane; using it
     # here drops incident corners at a coplanar tessellation seam. Keep the
     # chosen side, but use the face normal/depth for the face clipping path.
     facing=T.where(_dot(normal,unit)<0,zero-1,zero+1)
-    normal=tuple(T.where(face_contact,facing*u,n) for u,n in zip(unit,normal))
-    face_depth=_dot(triangle[0],normal)-_dot(vertices[0],normal)
+    plane=_dot(triangle[0],unit)
+    low=high=_dot(vertices[0],unit)
     for vertex in vertices[1:]:
-        candidate=_dot(triangle[0],normal)-_dot(vertex,normal)
-        face_depth=T.where(candidate>face_depth,candidate,face_depth)
+        projection=_dot(vertex,unit)
+        low=T.where(projection<low,projection,low);high=T.where(projection>high,projection,high)
+    # An internal edge's SAT side can be lateral. Its owning plane supplies
+    # the two-sided exit; an authored inward room remains explicitly inward.
+    facing=T.where(internal_axis,T.where(plane-low<=high-plane,zero+1,zero-1),facing)
+    if inward is not None:facing=T.where(inward,zero+1,facing)
+    normal=tuple(T.where(face_contact,facing*u,n) for u,n in zip(unit,normal))
+    face_depth=T.where(facing>0,plane-low,high-plane)
     depth=T.where(face_contact,face_depth,depth)
     shifted=tuple(tuple(v[k]+normal[k]*depth for k in range(3)) for v in vertices)
     support=_dot(triangle[0],normal)
@@ -169,7 +198,7 @@ def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7
     return tuple(contacts)
 
 
-def convex_triangle_sat(vertices, faces, edges, triangle):
+def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None, return_internal_axis=False):
     """Return (intersects, outward translation normal, penetration).
 
     ``faces`` and ``edges`` index the immutable convex body hull. Separating
@@ -187,9 +216,11 @@ def convex_triangle_sat(vertices, faces, edges, triangle):
     axes = [triangle_normal]
     axes.extend(_cross(_sub(vertices[b], vertices[a]), _sub(vertices[c], vertices[a])) for a,b,c in faces)
     axes.extend(_cross(_sub(vertices[b], vertices[a]), edge) for a,b in edges for edge in triangle_edges)
+    internal_axis=zero>1
+    edge_start=1+len(faces)
     best_depth = zero + 1.0e30
     best_normal = (zero, zero, zero)
-    for axis in axes:
+    for axis_index,axis in enumerate(axes):
         length2 = _dot(axis, axis)
         valid = length2 > 0.0
         length = T.where(valid, length2, zero + 1.0).sqrt()
@@ -208,6 +239,9 @@ def convex_triangle_sat(vertices, faces, edges, triangle):
         depth = T.where(forward, positive, negative)
         intersects = intersects & ((depth >= 0.0) | (length2 == 0.0))
         take = valid & (depth < best_depth)
+        feature=internal_edges[(axis_index-edge_start)%3] if internal_edges is not None and axis_index>=edge_start else zero>1
+        internal_axis=T.where(take,feature,internal_axis)
         best_depth = T.where(take, depth, best_depth)
         best_normal = tuple(T.where(take, T.where(forward, u, -u), old) for u,old in zip(unit,best_normal))
-    return intersects, best_normal, best_depth
+    result=(intersects,best_normal,best_depth)
+    return result+(internal_axis,) if return_internal_axis else result
