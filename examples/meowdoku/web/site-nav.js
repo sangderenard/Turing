@@ -785,6 +785,9 @@ async function main() {
       el("a", { class: "chip" + (who.shader ? " quiet" : ""), href: signInHref(), text: "Sign in" }),
       el("button", { class: "chip quiet", type: "button", disabled: "", text: "Register", title: "General registration is not open" }),
       el("a", { class: "chip quiet", href: "/register.html#alpha-form", text: "Alpha user request" }));
+    // The page's own "Sign in" links (issues, research, reviews, rooms...) return here too.  A link marked
+    // data-signin-plain (register, invited: their forms are for people without an account) stays plain.
+    for (const a of document.querySelectorAll('a[href="/login.html"]:not([data-signin-plain])')) a.setAttribute("href", signInHref());
     reserveSpace();
     return;
   }
