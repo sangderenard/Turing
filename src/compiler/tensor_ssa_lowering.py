@@ -17166,6 +17166,42 @@ def lower_tensor_calls_to_repository_ssa(
                             data_args = list(stacked)
                             source = data_args[0]
                     operand_shape = tuple(source.shape or ())
+                    # Program: ``rows = [f(v1, v2) for v1, v2 in active_edges]``
+                    # then ``AbstractTensor.mean(AbstractTensor.stack(rows),
+                    # dim=0)``.  The one operand is the comprehension's
+                    # resident arena (its ``sequence_id`` is its own value id;
+                    # rows (3,) float64; dynamic; live length in the region's
+                    # ``sequence_length_for`` formal).  Wrong
+                    # record: it was read below as ONE member of shape (3,),
+                    # so the result was one row and the mean returned row 0
+                    # for every length (silent; LLVM).  Rule: a resident
+                    # arena operand is the whole member list.  Until this law
+                    # reads the live length, refuses the empty list and
+                    # copies the dense rows, the stack is refused by name.
+                    #
+                    # Program: ``values = [x[i, 0] * 2.0 for i in range(n)]``
+                    # then ``AbstractTensor.stack(values, dim=0)``.  The rows
+                    # are 0-d, so the stated ``dim`` (a trailing 0-d integer)
+                    # is not stripped above and two operands arrive.  Wrong
+                    # record: the rule asked for exactly one operand, so the
+                    # arena and the axis were stacked as two scalar members
+                    # (``stack_double`` count 2, result (2,); issue
+                    # 2a9058c4).  Rule: the first operand being a resident
+                    # arena decides, whatever trails it.
+                    arena_accounting = dict(source.accounting or {})
+                    resident_rows = bool(
+                        arena_accounting.get("sequence_id") is not None
+                        and int(arena_accounting["sequence_id"]) == int(source.id)
+                        and str(
+                            arena_accounting.get("tensor_metadata_state") or ""
+                        ) == "dynamic"
+                    )
+                    if resident_rows:
+                        shortfalls.append(TensorSSALoweringShortfall(
+                            function_name, block_name, operation,
+                            "stack over a resident sequence has no physical "
+                            "law: its live length and dense rows are not read",
+                        ))
                     statically_known = (
                         bool(operand_shape)
                         or all(
@@ -17173,7 +17209,7 @@ def lower_tensor_calls_to_repository_ssa(
                             for operand in data_args
                         )
                     )
-                    if statically_known and all(
+                    if not resident_rows and statically_known and all(
                         tuple(operand.shape or ()) == operand_shape
                         for operand in data_args
                     ):

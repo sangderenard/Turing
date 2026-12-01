@@ -332,6 +332,45 @@ def aggregate_member_iterable(
     return leaves
 
 
+def _effect_runs_every_iteration(
+    graph: Any, loop: LoopDescriptor, effect: LoopStateEffect,
+) -> bool:
+    """Whether the book proves ``effect`` runs once in every iteration.
+
+    The proof is the ingested activity graph (``control_activity.binding``):
+    every activity point of the effect's call carries exactly the guards of
+    the loop's own entry followed by the loop's ``body`` guard.  A point that
+    also carries a conditional's arm (``if c: xs.append(v)``) is guarded by
+    that conditional; an effect or loop with no readable activity binding has
+    no proof.  Both answer False.
+    """
+
+    from .concordance_declarations import SOURCE_ACTIVITY_NODE
+    from .control_activity import binding
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    try:
+        loop_points, _loop_cell = binding(graph, int(loop.node_id), book=book)
+        effect_points, _effect_cell = binding(
+            graph, int(effect.effect_node_id), book=book,
+        )
+    except ValueError:
+        return False
+    if not loop_points or not effect_points:
+        return False
+    page = book.page(SOURCE_ACTIVITY_NODE)
+    enter = loop_points[0]
+    entry = page.cell(enter.row, enter.column)
+    if entry[0] != "For":
+        return False
+    required = (*tuple(entry[1]), (enter.row[1], "body"))
+    return all(
+        tuple(page.cell(point.row, point.column)[1]) == required
+        for point in effect_points
+    )
+
+
 def local_append_publication(
     graph: Any, loop: LoopDescriptor, effect: LoopStateEffect,
 ) -> tuple[int, tuple[tuple[int, int], ...]] | None:
@@ -372,6 +411,19 @@ def local_append_publication(
         or attributes.get("producer_kind") != "aggregate"
         or tuple(attributes.get("aggregate_leaf_value_ids") or ())
     ):
+        return None
+    # Program: ``rows = []`` then, in ``for idx in range(4)``, ``if idx < n:
+    # rows.append(vertex_offsets[idx] * 2.0)``, then
+    # ``AbstractTensor.mean(AbstractTensor.stack(rows), dim=0)``.  Wrong
+    # record: the append's activity points are guarded by the loop's body AND
+    # the ``if``'s body, yet this rule answered "iteration k defines member
+    # k"; the stack became the display of all four iteration values, ``n``
+    # was no formal of the lowered root, and the LLVM lane returned the
+    # four-row mean for every ``n`` (silent; Python gives the mean of the
+    # first ``n`` rows).  Rule: "unconditional" is read from the activity
+    # graph -- an append some conditional guards has no member per
+    # iteration, the loop stays retained and sequence lowering owns it.
+    if not _effect_runs_every_iteration(graph, loop, effect):
         return None
     reads = []
     for child, _role in graph.G.nodes[list_id].get("children") or ():
@@ -4897,9 +4949,13 @@ class LoopComposer:
                     # A return from an unconditional loop whose value is the
                     # callable's sole public root is a terminal loop exit. It
                     # may branch to the function epilogue without executing a
-                    # distinct post-loop authored path.
+                    # distinct post-loop authored path.  A return that already
+                    # has its return control (``slot_values``) leaves through
+                    # function_exit on that control; a loop exit beside it
+                    # would make while_exit reachable with no return value.
                     if (
                         condition_is_true
+                        and slot_values is None
                         and id(statement) in terminal_return_ids
                         and return_value_id is not None
                         and tuple(map(int, graph.roots)) == (int(return_value_id),)

@@ -30784,6 +30784,87 @@ def _tensor_descriptor_rule(
                 # descriptor stack consumes.  Reading initializer leaves
                 # alone made the subsequent reshape and gather untyped.
                 leaves = mutation_leaves
+            if not leaves and sequence_id is not None and operation == "stack":
+                # Program: ``rows = [vertex_offsets[i] * 2.0 for i in
+                # range(n)]`` then ``AbstractTensor.mean(AbstractTensor.stack(
+                # rows), dim=0)`` (YoungMan's midpoint plane origin).  Wrong
+                # record: a comprehension's list has no display leaves and no
+                # append record -- its rows are written by the comprehension's
+                # own iteration output -- so this law stated nothing and
+                # region lowering refused the stack ("has no settled dtype"),
+                # while the operand's collection descriptor already stated
+                # dynamic rank 2 float64 with row shape (3,).  Rule: stacking
+                # a collection's rows along axis 0 is that collection's own
+                # geometry, read from its descriptor.  A stated axis other
+                # than the literal 0 is not this rule's.
+                sequence = graph.G.nodes[sequence_id]
+                collection_port = bool(
+                    isinstance(sequence.get("expr_obj"), ast.ListComp)
+                    or (
+                        str(
+                            sequence.get("type") or sequence.get("op") or ""
+                        ).casefold() == "loopresult"
+                        and str(
+                            (sequence.get("attributes") or {}).get("result_kind")
+                        ) == "collection"
+                    )
+                )
+                stack_attributes = data.get("attributes") or {}
+                stated_axes = [
+                    stack_attributes[key] for key in ("dim", "axis")
+                    if stack_attributes.get(key) is not None
+                ]
+                for parent, role in data.get("parents") or ():
+                    if (
+                        str(role).casefold() in {"arg:1", "kw:dim", "kw:axis"}
+                        and int(parent) in graph.G
+                    ):
+                        axis_node = graph.G.nodes[int(parent)]
+                        literal = axis_node.get("constant")
+                        if literal is None:
+                            literal = (
+                                axis_node.get("attributes") or {}
+                            ).get("value")
+                        stated_axes.append(literal)
+                collection = (
+                    _tensor_descriptor(graph, sequence_id, seen)
+                    if collection_port and all(
+                        type(axis) is int and axis == 0 for axis in stated_axes
+                    ) else None
+                )
+                if collection is not None:
+                    collection_shape = tuple(
+                        map(int, collection.get("shape") or ())
+                    )
+                    collection_rank = int(
+                        collection.get("rank", len(collection_shape)) or 0
+                    )
+                    collection_dtype = str(collection.get("dtype") or "unknown")
+                    row_shape = collection.get("sequence_row_shape")
+                    if collection_rank >= 1 and collection_dtype not in {
+                        "", "None", "unknown",
+                    }:
+                        if descriptor_states_a_shape(collection):
+                            return {
+                                "shape": collection_shape,
+                                "dtype": collection_dtype,
+                                "rank": collection_rank,
+                            }
+                        if (
+                            row_shape is not None
+                            and str(collection.get("metadata_state") or "")
+                            == "dynamic"
+                            and collection_rank == 1 + len(tuple(row_shape))
+                        ):
+                            return {
+                                "shape": (),
+                                "dtype": collection_dtype,
+                                "rank": collection_rank,
+                                "metadata_state": "dynamic",
+                                "sequence_row_shape": tuple(
+                                    map(int, row_shape)
+                                ),
+                            }
             members = tuple(
                 _tensor_descriptor(graph, int(leaf), seen)
                 for leaf in leaves

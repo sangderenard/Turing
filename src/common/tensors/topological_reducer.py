@@ -8715,6 +8715,19 @@ def _normalize_lexical_values(
     #: carried binding ``name.field`` (initial, body-exit value), exactly as
     #: a rebound name is carried.
     loop_field_entry_values: list[dict[tuple[int, str], tuple[str, int]]] = []
+    #: Per loop being reduced, innermost last: ``name -> pre-loop tuple value
+    #: id`` for the names the loop carries by member
+    #: (``loop_carried_tuple_names``).  At the loop exit each member the body
+    #: changed becomes a carried binding ``name[k]`` (initial member,
+    #: body-exit member), exactly as a record field is carried ``name.field``.
+    loop_tuple_entry_values: list[dict[str, int]] = []
+    #: ``(name, tuple value id)`` while a loop that carries ``name`` by member
+    #: is being reduced and ``name`` still holds its entry tuple: a read
+    #: ``name[k]`` there is the read of binding ``name[k]``.
+    loop_carried_tuple_entries: set[tuple[str, int]] = set()
+    #: Exit tuple value id -> the carried name it continues.  Its member
+    #: ``k`` is the loop's exit value of binding ``name[k]``.
+    loop_exit_tuple_bindings: dict[int, str] = {}
 
     def loop_may_change_field(name: Any, attr: str, receiver: int) -> bool:
         """Whether an open loop may rebind ``name.attr`` on a later iteration.
@@ -15748,6 +15761,10 @@ def _normalize_lexical_values(
                 continue
             resolve_expression(child)
         node_id = id(expression)
+        if isinstance(expression, ast.Subscript):
+            carried_member = carried_tuple_member_read(expression)
+            if carried_member is not None:
+                return carried_member
         if (
             isinstance(expression, ast.Call)
             and isinstance(expression.func, ast.Attribute)
@@ -19266,6 +19283,185 @@ def _normalize_lexical_values(
             })
         return id(dispatch)
 
+    def literal_tuple_position(index: ast.AST, arity: int) -> int | None:
+        """``k`` of an authored ``name[k]`` whose ``k`` is a plain integer
+        literal inside the tuple."""
+
+        if not (
+            isinstance(index, ast.Constant)
+            and type(index.value) is int
+            and 0 <= index.value < int(arity)
+        ):
+            return None
+        return int(index.value)
+
+    def loop_carried_tuple_names(
+        body_statement: ast.stmt, before_loop: Mapping[str, Any],
+    ) -> dict[str, int]:
+        """The names this loop carries by member: ``name -> entry tuple id``.
+
+        Program: ``best = (zero, zero, zero)`` then ``for index in range(8):
+        best = (T.where(take, x, best[0]), T.where(take, y, best[1]),
+        T.where(take, z, best[2]))`` (Studio ``convex_triangle_sat``,
+        ``best_normal``).  Wrong record: the loop carried the pair of the two
+        tuple displays.  A tuple display is no instruction, so the carried
+        update had no producer in the body, and each ``best[k]`` stayed a
+        projection of the pre-loop display that nothing defines.  Rule: a
+        tuple is its members.  When the body rebinds the name only by direct
+        tuple displays of the entry tuple's length and reads it only as
+        ``name[literal]``, the loop carries one binding ``name[k]`` per
+        member, as it carries a record field ``name.field``
+        (``capture_loop_field_entries``).  Any other use of the name inside
+        the loop -- a whole read, another store, a nested member aggregate, a
+        ``break``/``continue``/``else`` -- leaves the name carried as before.
+        """
+
+        if body_statement.orelse:
+            return {}
+        members = tuple(
+            member
+            for nested in body_statement.body
+            for member in source_walk(nested)
+        )
+        if any(
+            isinstance(member, (ast.Break, ast.Continue)) for member in members
+        ):
+            return {}
+        rebinds: dict[str, list[int]] = {}
+        for nested in body_statement.body:
+            if (
+                isinstance(nested, ast.Assign)
+                and len(nested.targets) == 1
+                and isinstance(nested.targets[0], ast.Name)
+                and isinstance(nested.value, ast.Tuple)
+                and nested.value.elts
+                and not any(
+                    isinstance(element, (
+                        ast.Starred, ast.Tuple, ast.List, ast.Set, ast.Dict,
+                    ))
+                    for element in nested.value.elts
+                )
+            ):
+                rebinds.setdefault(str(nested.targets[0].id), []).append(
+                    len(nested.value.elts)
+                )
+        if not rebinds:
+            return {}
+        test_members = (
+            source_walk(body_statement.test)
+            if isinstance(body_statement, ast.While) else ()
+        )
+        target_names = (
+            set(loop_target_names(body_statement.target))
+            if isinstance(body_statement, ast.For) else set()
+        )
+        carried: dict[str, int] = {}
+        for name, arities in rebinds.items():
+            entry = before_loop.get(name)
+            if not isinstance(entry, int) or isinstance(entry, bool):
+                continue
+            layout, _layout_cell = source_aggregate_layout(int(entry))
+            if not (
+                isinstance(layout, _SourceAggregateLayout)
+                and str(layout.aggregate_kind) == "tuple"
+                and set(arities) == {len(layout.members)}
+                and name not in target_names
+                and all(
+                    source_aggregate_layout(int(member.value_id))[0] is None
+                    for member in layout.members
+                )
+            ):
+                continue
+            arity = len(layout.members)
+            member_reads = {
+                id(member.value)
+                for member in members
+                if isinstance(member, ast.Subscript)
+                and isinstance(member.value, ast.Name)
+                and literal_tuple_position(member.slice, arity) is not None
+            }
+            stores = 0
+            other_use = False
+            for member in (*members, *test_members):
+                if isinstance(member, ast.Name):
+                    if member.id != name:
+                        continue
+                    if isinstance(member.ctx, ast.Load):
+                        other_use = other_use or id(member) not in member_reads
+                    else:
+                        stores += 1
+                elif isinstance(member, (
+                    ast.arg, ast.alias, ast.ExceptHandler, ast.FunctionDef,
+                    ast.AsyncFunctionDef, ast.ClassDef, ast.MatchAs,
+                    ast.MatchStar, ast.MatchMapping, ast.Global,
+                    ast.Nonlocal,
+                )) and name in (
+                    getattr(member, "name", None),
+                    getattr(member, "asname", None),
+                    getattr(member, "arg", None),
+                    getattr(member, "rest", None),
+                    *(
+                        member.names
+                        if isinstance(member, (ast.Global, ast.Nonlocal))
+                        else ()
+                    ),
+                ):
+                    # Another binder of the same name inside the loop: a
+                    # parameter of a nested definition, an ``except ... as``,
+                    # an import, a definition, a match capture, a scope
+                    # declaration.
+                    other_use = True
+            if stores == len(arities) and not other_use:
+                carried[name] = int(entry)
+        return carried
+
+    def carried_tuple_member_read(expression: ast.Subscript) -> int | None:
+        """The member a read ``name[k]`` of a loop-carried tuple names.
+
+        Inside the loop, while ``name`` still holds its entry tuple, the read
+        is the entry member and the header chooses its value per read; after
+        the loop the exit tuple's member is the loop's exit value.  Both are
+        reads of binding ``name[k]``, committed on the consumer edges before
+        the projection dissolves into a plain value edge, as a ``Name`` read
+        and a carried field read (``concord_carried_field_read``) are.
+        """
+
+        if not isinstance(expression.value, ast.Name):
+            return None
+        name = str(expression.value.id)
+        tuple_id = environment.get(name)
+        if not isinstance(tuple_id, int) or isinstance(tuple_id, bool):
+            return None
+        if (name, int(tuple_id)) in loop_carried_tuple_entries:
+            binding = name
+        else:
+            binding = loop_exit_tuple_bindings.get(int(tuple_id))
+            if binding is None:
+                return None
+        layout, _layout_cell = source_aggregate_layout(int(tuple_id))
+        if not isinstance(layout, _SourceAggregateLayout):
+            return None
+        position = literal_tuple_position(
+            expression.slice, len(layout.members),
+        )
+        if position is None:
+            return None
+        member_id = int(layout.members[position].value_id)
+        node_id = id(expression)
+        if node_id in graph.G:
+            index_id = id(expression.slice)
+            _concord_lexical_reads(
+                graph, ingestion_read_scope, node_id,
+                f"{binding}[{position}]",
+                binding_cell=current_name_binding_cell(name, int(tuple_id)),
+            )
+            _redirect_value(graph, node_id, member_id)
+            if index_id in graph.G and not tuple(
+                graph.G.successors(index_id)
+            ):
+                _remove_node(graph, index_id)
+        return member_id
+
     def capture_loop_field_entries(body_statement: ast.stmt) -> None:
         """Push the pre-loop value of every constructed-record field the
         loop body writes (``loop_field_entry_values``).  A ``while``
@@ -21250,6 +21446,12 @@ def _normalize_lexical_values(
             before_loop_field_cells = dict(field_state_cursor)
             if not isinstance(body_statement, ast.While):
                 capture_loop_field_entries(body_statement)
+            loop_tuple_entry_values.append(
+                loop_carried_tuple_names(body_statement, before_loop)
+            )
+            loop_carried_tuple_entries.update(
+                loop_tuple_entry_values[-1].items()
+            )
             loop_body_field_writes.append(frozenset(
                 (str(target.value.id), str(target.attr))
                 for nested in body_statement.body
@@ -21283,6 +21485,10 @@ def _normalize_lexical_values(
                 loop_body_field_writes.pop()
                 loop_body_storing_receivers.pop()
                 carried_field_entries = loop_field_entry_values.pop()
+                carried_tuple_entries = loop_tuple_entry_values.pop()
+                loop_carried_tuple_entries.difference_update(
+                    carried_tuple_entries.items()
+                )
             for nested in body_statement.orelse:
                 reduce_statement(nested)
             loop_id = id(body_statement)
@@ -21604,11 +21810,67 @@ def _normalize_lexical_values(
                     )
                     return True
 
+                # A tuple the loop carries by member (``loop_carried_tuple_
+                # names``): one carried binding ``name[k]`` per member the
+                # body changed, under the name's own liveness rule below.
+                carried_tuple_members: dict[str, tuple[int, int]] = {}
+                carried_tuple_exits: dict[str, tuple] = {}
+                for name, entry_tuple in carried_tuple_entries.items():
+                    exit_tuple = environment.get(name)
+                    entry_layout, _entry_cell = source_aggregate_layout(
+                        int(entry_tuple)
+                    )
+                    exit_layout, exit_layout_cell = (
+                        source_aggregate_layout(int(exit_tuple))
+                        if isinstance(exit_tuple, int) else (None, None)
+                    )
+                    if not (
+                        isinstance(entry_layout, _SourceAggregateLayout)
+                        and isinstance(exit_layout, _SourceAggregateLayout)
+                        and str(exit_layout.aggregate_kind) == "tuple"
+                        and len(exit_layout.members)
+                        == len(entry_layout.members)
+                        and all(
+                            source_aggregate_layout(
+                                int(member.value_id)
+                            )[0] is None
+                            for member in exit_layout.members
+                        )
+                    ):
+                        raise ValueError(
+                            f"tuple {name!r} is carried through its loop by "
+                            "member, but the value the body leaves it bound "
+                            "to has no flat member layout of the entry "
+                            f"tuple's length: entry={int(entry_tuple)} "
+                            f"exit={exit_tuple!r}"
+                        )
+                    if (
+                        name in overwritten_before_read
+                        and name not in live_after_loop
+                    ):
+                        continue
+                    carried_positions = []
+                    for position, (entry_member, exit_member) in enumerate(
+                        zip(entry_layout.members, exit_layout.members)
+                    ):
+                        if int(entry_member.value_id) != int(
+                            exit_member.value_id
+                        ):
+                            carried_tuple_members[f"{name}[{position}]"] = (
+                                int(entry_member.value_id),
+                                int(exit_member.value_id),
+                            )
+                            carried_positions.append(position)
+                    carried_tuple_exits[name] = (
+                        exit_layout, exit_layout_cell,
+                        tuple(carried_positions),
+                    )
                 loop_carried_bindings = {
                     name: (before_loop[name], environment[name])
                     for name in before_loop.keys() & environment.keys()
                     if (
                         before_loop[name] != environment[name]
+                        and name not in carried_tuple_entries
                         and not same_loop_storage_version(
                             before_loop[name], environment[name],
                         )
@@ -21701,6 +21963,8 @@ def _normalize_lexical_values(
                             int(initial), next(iter(continuation_values)),
                         )
                 for binding, pair in carried_fields.items():
+                    loop_carried_bindings.setdefault(binding, pair)
+                for binding, pair in carried_tuple_members.items():
                     loop_carried_bindings.setdefault(binding, pair)
                 loop_attributes["loop_carried_bindings"] = (
                     loop_carried_bindings
@@ -21901,6 +22165,122 @@ def _normalize_lexical_values(
                         span_positions=(None,) * 4, context_sha256="",
                         cells=(),
                     )
+                # After the loop the name holds the loop's exit values, not
+                # the body's display: on zero trips they are the entry
+                # members.  The exit tuple is that value.  It stands after
+                # the loop (no lexical span, so it is no body node), each of
+                # its member positions is a read of binding ``name[k]``, and
+                # the loop's result ports continue those reads.
+                for name, (
+                    exit_layout, exit_layout_cell, carried_positions,
+                ) in carried_tuple_exits.items():
+                    exit_member_ids = tuple(
+                        int(member.value_id) for member in exit_layout.members
+                    )
+                    carried_exit_ids = tuple(
+                        exit_member_ids[position]
+                        for position in carried_positions
+                    )
+                    if len(set(carried_exit_ids)) != len(carried_exit_ids):
+                        # Two members rebound to one value would share one
+                        # entry of the exit tuple's leaf ledger, which a
+                        # result port retargets by value: on zero trips the
+                        # second member would read the first one's entry
+                        # value.  Refuse by name instead.
+                        raise ValueError(
+                            f"tuple {name!r} is carried through its loop by "
+                            "member, but the body rebinds two members to one "
+                            f"value: members={exit_member_ids!r}"
+                        )
+                    # The form the reducer gives every tuple that control
+                    # merges and no display spells: a ``Phi`` whose
+                    # ``aggregate_phi`` ledger and layout are its members
+                    # (``post_conditional_aggregate_layout``, the return
+                    # output).  Here the control is the loop's exit.
+                    exit_id = new_node(
+                        "Phi", f"{name} after loop",
+                        parents=tuple(
+                            (member_id, "elts") for member_id in exit_member_ids
+                        ),
+                        source_cell=tuple(dict.fromkeys(filter(None, (
+                            loop_cell, exit_layout_cell,
+                            *(member.value_cell for member in exit_layout.members),
+                        )))),
+                        attributes={
+                            "binding_name": str(name),
+                            "producer_kind": "aggregate_phi",
+                            "aggregate_kind": "tuple",
+                            "aggregate_leaf_value_ids": exit_member_ids,
+                        },
+                        cause=_AGGREGATE_MEMBER,
+                    )
+                    # Its evaluation point is the loop statement's own (the
+                    # exit, where the result ports are), bound without the
+                    # statement's lexical span.
+                    from ...compiler.source_control_ingestion import (
+                        bind_activity,
+                    )
+                    loop_occurrence_cell = _post_source_span(body_statement)
+                    if loop_occurrence_cell is not None:
+                        bind_activity(
+                            node_identity_cell(graph, int(exit_id)),
+                            value_class_scope, loop_occurrence_cell,
+                        )
+                    exit_members = []
+                    for position, member in enumerate(exit_layout.members):
+                        position_cell = aggregate_position_cell(
+                            exit_id, "elts", position,
+                        )
+                        if position_cell is None:
+                            raise ValueError(
+                                f"loop exit tuple of {name!r} lacks its "
+                                f"member position {position}"
+                            )
+                        member_binding = f"{name}[{position}]"
+                        binding_cell = (
+                            current_name_binding_cell(
+                                member_binding, int(member.value_id),
+                            )
+                            if member_binding in loop_carried_bindings
+                            else None
+                        )
+                        if binding_cell is not None:
+                            current_identity_book().post(
+                                _LEXICAL_READ_BINDING,
+                                (
+                                    ingestion_read_scope, int(exit_id),
+                                    "elts", int(position),
+                                ),
+                                member_binding,
+                                stage=_REDUCTION,
+                                provenance=_Derived(_source_cells((
+                                    binding_cell, position_cell,
+                                    node_identity_cell(graph, int(exit_id)),
+                                ))),
+                                mode=_Mode.CONCORD,
+                            )
+                        exit_members.append(_SourceAggregateMember(
+                            int(member.value_id), member.value_cell,
+                            tuple(filter(None, (
+                                position_cell, exit_layout_cell, loop_cell,
+                            ))),
+                        ))
+                    exit_cell = post_source_aggregate_layout(
+                        exit_id, "tuple", tuple(exit_members),
+                    )
+                    _concord_source_value_class(
+                        value_class_scope, exit_id, "builtins.tuple",
+                        source="loop exit of a tuple carried by its members",
+                        provenance=_Derived((exit_cell,)),
+                    )
+                    environment[name] = exit_id
+                    identity_bindings.setdefault(name, []).append(exit_id)
+                    post_name_binding(
+                        name, int(exit_id), authored=False,
+                        span_positions=(None,) * 4, context_sha256="",
+                        cells=(exit_cell,),
+                    )
+                    loop_exit_tuple_bindings[int(exit_id)] = name
                 # A discarded bound-method call is retained here only as a
                 # source effect fact.  Its Python return value is not the
                 # mutated state, and no synthetic state transition belongs in
