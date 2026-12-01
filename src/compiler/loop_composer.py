@@ -1221,6 +1221,41 @@ def _source_loop_control_work(graph: Any, loop: LoopDescriptor):
         mode=Mode.CONCORD if previous is None else Mode.REVISE)
 
 
+def exact_enumerate_row_binding(
+    graph: Any, loop_node_id: int, iterable_node_id: int,
+    target_bindings: Iterable[tuple[str, int]], induction: str,
+) -> tuple[tuple[int, int, str, int | str | None], ...]:
+    """The authored counter and whole-row identities of enumerate(source).
+
+    Shared by early type publication and retained control composition. Nested
+    destructuring keeps the composer's existing separate column treatment.
+    """
+    G = getattr(graph, "G", graph)
+    expression = G.nodes.get(int(loop_node_id), {}).get("expr_obj")
+    data = G.nodes.get(int(iterable_node_id), {})
+    attributes = data.get("attributes") or {}
+    identity = attributes.get("extraction_identity") or attributes.get("static_python_reference")
+    if (identity not in {"enumerate", "builtins.enumerate"}
+            or not isinstance(expression, ast.For)
+            or not isinstance(expression.target, (ast.Tuple, ast.List))
+            or len(expression.target.elts) != 2
+            or not all(isinstance(member, ast.Name) for member in expression.target.elts)):
+        return ()
+    targets = tuple(target_bindings)
+    names = tuple(member.id for member in expression.target.elts)
+    if len(set(names)) != 2 or len(targets) != 2 or set(dict(targets)) != set(names):
+        return ()
+    sources = tuple(int(parent) for parent, role in data.get("parents", ())
+                    if str(role) in {"arg", "args", "arg:0", "arg0"})
+    if len(sources) != 1 or sources[0] not in G:
+        return ()
+    ids = dict(targets)
+    if len(set(ids.values())) != 2:
+        return ()
+    return ((sources[0], int(ids[names[0]]), str(induction), "induction"),
+            (sources[0], int(ids[names[1]]), str(induction), None))
+
+
 def exact_zip_projected_iterable_bindings(
     graph: Any,
     loop_node_id: int,
@@ -6809,6 +6844,12 @@ def analyze_shader_loop_reductions(
                             ),
                         )
                         iterable_extent_ids = tuple(map(int, zip_sources))
+                    exact_row = exact_enumerate_row_binding(
+                        graph, int(loop.node_id), iterable_id,
+                        loop.target_bindings, induction_name,
+                    )
+                    if exact_row:
+                        projected_iterable_bindings = exact_row
             else:
                 projected_iterable_bindings = tuple(
                     (

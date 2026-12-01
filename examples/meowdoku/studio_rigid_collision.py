@@ -246,14 +246,22 @@ def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None
                       _sub(triangle[0],triangle[2]))
     triangle_normal = _cross(triangle_edges[0], _sub(triangle[2], triangle[0]))
     intersects = _dot(triangle_normal, triangle_normal) > 0.0
-    axes = [triangle_normal]
-    axes.extend(_cross(_sub(vertices[b], vertices[a]), _sub(vertices[c], vertices[a])) for a,b,c in faces)
-    axes.extend(_cross(_sub(vertices[b], vertices[a]), edge) for a,b in edges for edge in triangle_edges)
     internal_axis=zero>1
     edge_start=1+len(faces)
     best_depth = zero + 1.0e30
     best_normal = (zero, zero, zero)
-    for axis_index,axis in enumerate(axes):
+    # Traverse the same ordered axis set directly from resident topology.
+    # Keep only the current axis instead of allocating every face/ridge cross.
+    for axis_index in range(edge_start+3*len(edges)):
+        if axis_index==0:
+            axis_x,axis_y,axis_z=triangle_normal
+        elif axis_index<edge_start:
+            a,b,c=faces[axis_index-1]
+            axis_x,axis_y,axis_z=_cross(_sub(vertices[b],vertices[a]),_sub(vertices[c],vertices[a]))
+        else:
+            a,b=edges[(axis_index-edge_start)//3]
+            axis_x,axis_y,axis_z=_cross(_sub(vertices[b],vertices[a]),triangle_edges[(axis_index-edge_start)%3])
+        axis=(axis_x,axis_y,axis_z)
         length2 = _dot(axis, axis)
         valid = length2 > 0.0
         length = T.where(valid, length2, zero + 1.0).sqrt()

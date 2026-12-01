@@ -6962,6 +6962,11 @@ class _ControlSSABuilder(TiledObject):
             int,
             (source.accounting or {}).get("sequence_row_shape") or (),
         ))
+        if not row_shape and len(tuple(source.shape or ())) > 1 and len(indices) == 1:
+            # A declared tensor matrix has the same contiguous row-view
+            # semantics as a shaped sequence column. Loading one scalar here
+            # left the remaining row components uninitialized in loop targets.
+            row_shape = tuple(map(int, source.shape[1:]))
         if row_shape and len(indices) == 1:
             # A shaped sequence column is one flat arena. Selecting row i is
             # an address view at i * elements_per_row; it neither loads one

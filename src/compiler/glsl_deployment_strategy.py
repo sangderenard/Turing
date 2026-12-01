@@ -25288,7 +25288,7 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
         current_identity_book, invalidate_sequence_row_layout,
         record_shape_transformation, shape_scope_of,
     )
-    from .loop_composer import exact_zip_projected_iterable_bindings
+    from .loop_composer import exact_zip_projected_iterable_bindings, exact_enumerate_row_binding
     from .resident_sequence_materialization import (
         appended_pair_comprehension_targets, appended_pair_member_reads, commit_appended_pair_layout,
         committed_appended_pair_sequences, tensor_row_iteration_targets,
@@ -25448,6 +25448,11 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
             graph, int(loop_id), iterable_nodes[0], target_bindings,
             f"iteration_{int(loop_id)}",
         )
+        if not bindings:
+            bindings = exact_enumerate_row_binding(
+                graph, int(loop_id), iterable_nodes[0], target_bindings,
+                f"iteration_{int(loop_id)}",
+            )
         iterable_attributes = G.nodes[iterable_nodes[0]].get("attributes") or {}
         loop_target = loop_data["expr_obj"].target
         if (

@@ -163,3 +163,35 @@ def test_native_loop_tuple_capture_uses_current_matrix_row(tmp_path, nested):
         rows=axes*factor
         execution=prepare_artifact_execution(native,{ids["axes"]:rows,ids["points"]:points}).run()
         assert np.asarray(execution.buffers[output]).item()==(rows@points[0]).sum()
+
+
+@pytest.mark.parametrize("start", [0, 3])
+def test_native_enumerated_matrix_rows_reach_nested_closure(tmp_path, start):
+    import numpy as np
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import c_backend_repository_ssa_reference
+    from src.compiler.ssa_llvm_backend import emit_ssa_function_to_llvm,compile_artifact,prepare_artifact_execution
+    source=f"""def root(axes, points):
+    total = 0.0
+    for index,axis in enumerate(axes, start={start}):
+        unit = (axis[0]/2.0,axis[1]/2.0,axis[2]/2.0)
+        def interval(points):
+            return points[0,0]*unit[0]+points[0,1]*unit[1]+points[0,2]*unit[2]
+        total = total + interval(points) + index
+    return total
+"""
+    contract=ExtractionContract(Path(__file__).resolve().parents[1]/"extraction_contracts/program_extraction.yaml").with_program_abi({
+        "records":{},"bindings":[],"values":[
+            {"function":"root","parameter":name,"storage":"span","dtype":"float32","rank":2,
+             "shape":[count,3],"python_type":"src.common.tensors.abstraction.AbstractTensor"}
+            for name,count in (("axes",4),("points",2))]})
+    module,_,exports=lower_ast_source_to_ssa(source,"root",name="native_enumerated_rows",extraction_contract=contract,
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),progress=lambda _:None,progress_bars=False)
+    artifact=emit_ssa_function_to_llvm(module,exports[0])
+    assert artifact.complete,[str(s) for s in artifact.shortfalls]
+    native=compile_artifact(artifact,directory=tmp_path)
+    ids=dict(module.functions[exports[0]].metadata["parameter_names"])
+    axes=np.asarray([[1,2,3],[-4,5,-6],[7,-8,9],[10,11,12]],np.float32)*.125
+    points=np.asarray([[2,-3,4],[8,6,-9]],np.float32)
+    output,=(v.id for b in module.functions[exports[0]].blocks.values() for i in b.instrs if str(i.op)=="Ret" for v in i.args)
+    execution=prepare_artifact_execution(native,{ids["axes"]:axes,ids["points"]:points}).run()
+    assert np.asarray(execution.buffers[output]).item()==(axes@points[0]).sum()/2+sum(range(start,start+4))
