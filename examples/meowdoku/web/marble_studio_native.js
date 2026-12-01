@@ -2,9 +2,8 @@
 // No scheduler, renderer, active-scene mutation, fetch endpoint or UI lives here.
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {studioCapturedPhysicsFrame,STUDIO_NATIVE_STATE} from "./marble_studio_physics.js";
-import {studioDisplayedStart,studioDynamicGeometry,studioGraphDynamicGeometry} from "./marble_studio_dynamic.js";
+import {studioDisplayedStart,studioDynamicGeometry} from "./marble_studio_dynamic.js";
 import {validateStudioRigidBinding} from "./marble_studio_checkpoint.js";
-import {decodeStateStart} from "./compute_state.js";
 
 const encoder=new TextEncoder(),digestPattern=/^[0-9a-f]{64}$/;
 const same=(a,b)=>sameStudioTransitionState(a,b);
@@ -31,7 +30,7 @@ export async function packStudioCaptureForRequest(capture) {
   return {capture_gzip_b64:encoded,capture_sha256:await sha(bytes)};
 }
 
-export async function requestStudioCompiledProduct(capture,springMaterial,{signal,fetcher=fetch,pollMs=250,timeoutMs=240000}={}) {
+export async function requestStudioCompiledProduct(capture,{signal,fetcher=fetch,pollMs=250,timeoutMs=240000}={}) {
   if(!Number.isSafeInteger(pollMs)||pollMs<1||!Number.isSafeInteger(timeoutMs)||timeoutMs<1)
     throw new RangeError("Invalid Studio compile polling interval");
   const requestId=crypto.randomUUID().replaceAll("-","");
@@ -45,7 +44,7 @@ export async function requestStudioCompiledProduct(capture,springMaterial,{signa
   };
   const arguments_=await packStudioCaptureForRequest(capture);
   const body=JSON.stringify({request_id:requestId,operation:"studio.scene-physics",
-    arguments:{...arguments_,spring_material:springMaterial}});
+    arguments:arguments_});
   if(encoder.encode(body).length>COMPUTE_BODY_LIMIT)
     throw new Error("The Studio scene request exceeds the Nodus transport budget");
   const submitted=await call("/api/compute/requests",{method:"POST",headers:{"Content-Type":"application/json"},body});
@@ -108,21 +107,8 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
     throw new Error("Capture, whole mesh and native product identities differ");
   if(!same(rigidScene.frame,{unitM:frame.unitM,originM:frame.originM})||!same(rigidScene.room,frame.room))
     throw new Error("Compiled native frame differs from the displayed Studio room");
-  const graph=receipt.subjectMotionModel==="spring-graph-v1"?manifest.spring_graph:null;
-  const graphProduct=!!graph;
-  const exteriorStart=graph?.exteriorStart;
-  const subjectFaces=saved.state.subject.faces;
   if(!Number.isSafeInteger(rec?.n)||!Number.isSafeInteger(rec?.pad)||rec.n<1||rec.pad<rec.n||
-      (graphProduct?(rec.n!==rec.pad||rec.n!==graph.nodes||rec.n>100000||
-        graph.intergrain!==false||manifest.law?.pair_contacts!==false||
-        !Number.isSafeInteger(exteriorStart)||exteriorStart<0||exteriorStart>=subjectFaces.length||
-        (exteriorStart>0&&(saved.state.authoring?.object?.design?.["base-shape"]!=="d20"||
-          exteriorStart!==saved.state.subject.phong?.interiorCount))||
-        !Array.isArray(graph.restVertices)||graph.restVertices.length!==rec.n||
-        graph.restVertices.some(v=>!Array.isArray(v)||v.length!==3||!v.every(Number.isFinite))||
-        !Array.isArray(graph.triangles)||graph.triangles.length!==subjectFaces.length-exteriorStart||
-        !Array.isArray(graph.sourceTriangleIds)||graph.sourceTriangleIds.some((id,i)=>id!==`subject:${exteriorStart+i}`)):
-        (receipt.subjectMotionModel!=="single-marble-v1"||rec.n!==1||rec.pad>16))||rec.display_stride!==1||
+      receipt.subjectMotionModel!=="single-marble-v1"||rec.n!==1||rec.pad>16||rec.display_stride!==1||
       !same(manifest.law?.state,STUDIO_NATIVE_STATE)||!Number.isFinite(manifest.law.dt)||manifest.law.dt<=0||
       !filename(rec.wgsl)||!digestPattern.test(rec.wgsl_sha256)||receipt.files[rec.wgsl]?.sha256!==rec.wgsl_sha256||
       !Number.isSafeInteger(receipt.files[rec.wgsl]?.bytes)||receipt.files[rec.wgsl].bytes<1)
@@ -130,28 +116,8 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
   // The current isolated builder emits WGSL only. A future WASM lane needs
   // equivalent binary/ABI receipt checking before it can join this boundary.
   if(rec.wasm||rec.wasm_abi)throw new Error("Hidden Studio WASM byte admission is not implemented");
-  if(graphProduct) {
-    if(!digestPattern.test(graph.digest)||!Number.isSafeInteger(manifest.law.spring_slots)||manifest.law.spring_slots<1||
-        graph.triangles.some(triangle=>!Array.isArray(triangle)||triangle.length!==3||
-          new Set(triangle).size!==3||triangle.some(i=>!Number.isSafeInteger(i)||i<0||i>=rec.n))||
-        !Number.isFinite(graph.material?.density)||graph.material.density<=0||
-        !Number.isFinite(graph.material?.stiffness)||graph.material.stiffness<=0||
-        !Number.isFinite(graph.material?.damping)||graph.material.damping<0||
-        rec.uniforms?.spring_intergrain!==0)
-      throw new Error("Compiled graph topology or material is invalid");
-    decodeStateStart({state_f32:manifest.initial_state_f32},rec.pad,STUDIO_NATIVE_STATE);
-    const contact=manifest.indexed_contact;
-    if(!contact||!filename(contact.wgsl)||!digestPattern.test(contact.wgsl_sha256)||
-       receipt.files?.[contact.wgsl]?.sha256!==contact.wgsl_sha256||
-       !Number.isSafeInteger(contact.rounds)||contact.rounds<1||
-       !Number.isSafeInteger(contact.pad)||contact.pad<rec.pad||
-       contact.radius!==Math.fround(graph.material.nodeRadiusM)||
-       !["scene_contact_distance","scene_contact_nx","scene_contact_ny","scene_contact_nz"]
-         .every(name=>rec.wgsl_abi.feed_slots[name]!==undefined))
-      throw new Error("Compiled spring graph lacks its exact indexed scene contact product");
-  }
   const uniforms=rec.uniforms;
-  const contactRadius=graphProduct?graph.material?.nodeRadiusM:frame.radiusM;
+  const contactRadius=frame.radiusM;
   if(!Number.isFinite(contactRadius)||contactRadius<=0||contactRadius>frame.radiusM)
     throw new Error("Native subject contact radius is invalid");
   for(let i=0;i<4;i++)if(uniforms?.[`r${i}`]!==Math.fround(contactRadius)||uniforms?.[`swell${i}`]!==0)
@@ -162,8 +128,7 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
   if(!["http:","https:"].includes(url.protocol)||url.username||url.password||url.search||url.hash||
       url.pathname.split("/").at(-1)!==receipt.manifest)
     throw new Error("Native product needs its explicit immutable manifest URL");
-  const seed=graphProduct?{state_f32:structuredClone(manifest.initial_state_f32)}:
-    studioDisplayedStart(saved,frame,rec.pad).start;
+  const seed=studioDisplayedStart(saved,frame,rec.pad).start;
   const spec={manifest:url.href,size:"studio",epoch:saved.revision,studio_count:rec.n,
     relativeProductAssets:true,uniforms:structuredClone(uniforms),start:seed};
   // ComputeRuntime invokes this before capability/device work and again after
@@ -193,9 +158,7 @@ export async function prepareStudioNativeCandidate({capture,compiled,createRunti
       throw new Error("Native candidate is not paused at its actual displayed first frame");
     validateStudioRigidBinding({handoff:checkpoint,manifest:admitted.manifest,rigidScene:admitted.rigidScene,
       rayOriginM:admitted.capture.state.frame.rayOriginM});
-    const graph=admitted.manifest.spring_graph;
-    const dynamic=graph?studioGraphDynamicGeometry(admitted.capture,admitted.frame,graph,runtime.points(),checkpoint):
-      studioDynamicGeometry(admitted.capture,admitted.frame,checkpoint,admitted.manifest.sizes.studio.pad);
+    const dynamic=studioDynamicGeometry(admitted.capture,admitted.frame,checkpoint,admitted.manifest.sizes.studio.pad);
     return {runtime,checkpoint,dynamic,frame:admitted.frame,manifest:admitted.manifest,
       rigidScene:admitted.rigidScene,receipt:admitted.receipt};
   } catch(error) {

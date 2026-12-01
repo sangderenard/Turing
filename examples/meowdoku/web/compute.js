@@ -60,7 +60,6 @@ import { mobroadInputs, mobroadTarget, mobroadPather } from "./mobroad.js";     
 import { caseFlipAt, caseFlipSteps, lawAxis, rotateLawVector } from "./case_motion.js";
 import { integrateAngular } from "./marble_rotation.js";
 import { EmojiTumble, EMOJI_TUMBLE_LIMIT } from "./emoji_tumble.js";
-import { StudioIndexedContactGpu } from "./studio_indexed_contact_gpu.js";
 const NO_TINT = new Float32Array(4);     // the colour source "simulation": no override
 
 async function json(url) {
@@ -226,8 +225,15 @@ ${commit}
     this.diagRegion = Math.ceil(this.maxFrames * this.diagNames.length * 4 / 256) * 256;
     this.angularSlots = ["wx", "wy", "wz"].every((name) => A.feed_slots[name] !== undefined)
       ? ["wx", "wy", "wz"].map((name) => A.feed_slots[name]) : null;
+    this.nativeOrientation = ["qx", "qy", "qz", "qw"].every(name => this.state.includes(name));
+    if (this.nativeOrientation) {
+      if (!this.angularSlots || ["qx", "qy", "qz", "qw"].some(name => A.feed_slots[name] === undefined))
+        throw new Error("Compiled rigid orientation needs complete pose and spin state");
+      this.angularSlots.push(...["qx", "qy", "qz", "qw"].map(name => A.feed_slots[name]));
+    }
+    this.angularBytes = this.nativeOrientation ? 28 : 12;
     this.angularCount = this.angularSlots ? Math.min(rec.n, angularCount) : 0;
-    this.angularRegion = this.angularSlots ? Math.ceil(this.maxFrames * this.angularCount * 12 / 256) * 256 : 0;
+    this.angularRegion = this.angularSlots ? Math.ceil(this.maxFrames * this.angularCount * this.angularBytes / 256) * 256 : 0;
     this.emojiAngularCount = this.angularSlots ? Math.min(ndisp, EMOJI_TUMBLE_LIMIT) : 0;
     this.emojiRegion = Math.ceil(this.maxFrames * this.emojiAngularCount * 12 / 256) * 256;
     this.emojiOffset = this.diagRegion + this.angularRegion;
@@ -254,7 +260,6 @@ ${commit}
     this.group = this.device.createBindGroup({ layout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.head } }] });
     this.packGroup = this.device.createBindGroup({ layout: packLayout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.pts } }] });
     if (this.emojiBuffer) this.emojiGroup = this.device.createBindGroup({ layout: packLayout, entries: [...this.lanes.map((buffer, binding) => ({ binding, resource: { buffer } })), { binding: B, resource: { buffer: this.emojiBuffer } }] });
-    if(rec.indexed_contact){this.contact=new StudioIndexedContactGpu();await this.contact.init(this.device,rec.indexed_contact,this,fetchComputeText);}
     this.stepMs = 0;
   }
 
@@ -284,7 +289,6 @@ ${commit}
   #encodeSteps(encoder, count) {
     const g = this.abi.groups;
     for (let k = 0; k < count; k++) {
-      this.contact?.encode(encoder);
       const pass = encoder.beginComputePass();
       pass.setBindGroup(0, this.group);
       for (const pipeline of this.pipelines) { pass.setPipeline(pipeline); pass.dispatchWorkgroups(g[0], g[1], 1); }
@@ -332,7 +336,7 @@ ${commit}
       encoder.copyBufferToBuffer(this.pts, 0, stage.buffer, this.frameOffset + j * this.frameBytes, this.frameBytes);
       if (this.angularSlots) for (let id = 0; id < this.angularCount; id++) this.angularSlots.forEach((slot, k) =>
         encoder.copyBufferToBuffer(this.lanes[this.laneOf(slot)], this.byteAt(slot) + id * 4, stage.buffer,
-          this.diagRegion + (j * this.angularCount + id) * 12 + k * 4, 4));
+          this.diagRegion + (j * this.angularCount + id) * this.angularBytes + k * 4, 4));
       if (emojiSpin && this.emojiPack) {
         const pass = encoder.beginComputePass();
         pass.setPipeline(this.emojiPack); pass.setBindGroup(0, this.emojiGroup);
@@ -353,13 +357,15 @@ ${commit}
     const used = this.frameOffset + frames * this.frameBytes;
     return stage.buffer.mapAsync(GPUMapMode.READ, 0, used).then(() => {
       const range = stage.buffer.getMappedRange(0, used), words = this.frameBytes / 4;
-      const out = { frames: [], diags: [], keys, spins: [], emojiSpins: [] };
+      const out = { frames: [], diags: [], keys, spins: [], quaternions: [], emojiSpins: [] };
       for (let j = 0; j < frames; j++) {
         const dst = this.pool.pop() || new Float32Array(words);
         dst.set(new Float32Array(range, this.frameOffset + j * this.frameBytes, words));
         out.frames.push(dst);
         out.spins.push(this.angularSlots ? Array.from({ length: this.angularCount }, (_, id) =>
-          Array.from(new Float32Array(range, this.diagRegion + (j * this.angularCount + id) * 12, 3))) : null);
+          Array.from(new Float32Array(range, this.diagRegion + (j * this.angularCount + id) * this.angularBytes, 3))) : null);
+        out.quaternions.push(this.nativeOrientation ? Array.from({length:this.angularCount}, (_,id) =>
+          Array.from(new Float32Array(range, this.diagRegion + (j*this.angularCount+id)*this.angularBytes+12, 4))) : null);
         out.emojiSpins.push(emojiSpin && this.emojiPack
           ? new Float32Array(new Float32Array(range, this.emojiOffset + j * this.emojiAngularCount * 12, this.emojiAngularCount * 3)) : null);
         out.diags.push(diagAt.includes(j) ? Object.fromEntries(this.diagNames.map((name, k) => [name, new Float32Array(range, (j * nd + k) * 4, 1)[0]])) : null);
@@ -432,7 +438,7 @@ ${commit}
     await this.device.queue.onSubmittedWorkDone();
     await Promise.all([...this.errorScopes]);
   }
-  destroy() { this.contact?.destroy(); for (const b of [...(this.lanes || []), this.head, this.pts, this.emojiBuffer]) b?.destroy(); for (const s of this.stages || []) s.buffer.destroy(); this.device.destroy(); }
+  destroy() { for (const b of [...(this.lanes || []), this.head, this.pts, this.emojiBuffer]) b?.destroy(); for (const s of this.stages || []) s.buffer.destroy(); this.device.destroy(); }
 }
 
 // ---------------------------------------------------------------- wasm route
@@ -472,12 +478,14 @@ class WasmProduct {
 
   // the same batch as the GPU's, run now on this thread (see GpuProduct.batch)
   batch({ frames, snapEvery, diagAt = [], keyAt = [], emojiSpin = false }) {
-    const out = { frames: [], diags: [], keys: [], spins: [], emojiSpins: [] };
+    const out = { frames: [], diags: [], keys: [], spins: [], quaternions: [], emojiSpins: [] };
     for (let j = 0; j < frames; j++) {
       this.step(snapEvery);
       out.frames.push(this.#pack(this.pool.pop() || new Float32Array(this.pad * PT_WORDS)));
       out.spins.push(["wx", "wy", "wz"].every((name) => this.inputs[name])
         ? Array.from({ length: this.angularCount }, (_, id) => [this.inputs.wx[id], this.inputs.wy[id], this.inputs.wz[id]]) : null);
+      out.quaternions.push(["qx","qy","qz","qw"].every(name => this.state.includes(name))
+        ? Array.from({length:this.angularCount}, (_,id) => ["qx","qy","qz","qw"].map(name => this.inputs[name][id])) : null);
       if (emojiSpin && ["wx", "wy", "wz"].every((name) => this.inputs[name])) {
         const count = Math.min(this.ndisp, EMOJI_TUMBLE_LIMIT), spin = new Float32Array(count * 3), stride = this.rec.display_stride;
         for (let id = 0; id < count; id++) {
@@ -751,8 +759,6 @@ export class ComputeRuntime {
     if (spec.relativeProductAssets) {
       for (const name of ["wgsl", "wasm", "wasm_abi"])
         if (rec[name]) rec[name] = new URL(rec[name], spec.manifest).href;
-      if(this.manifest.indexed_contact)rec.indexed_contact={...this.manifest.indexed_contact,
-        wgsl:new URL(this.manifest.indexed_contact.wgsl,spec.manifest).href};
     }
     // The compiler decides (rec.route, from its verdict); the browser can only veto.
     const v = rec.verdict, model = this.manifest.cost_model;
@@ -1337,7 +1343,12 @@ export class ComputeRuntime {
             if (!omega.every(Number.isFinite)) return null;
             const previous = prior?.[id];
             const mean = previous ? omega.map((v, i) => (v + previous.omega[i]) / 2) : omega;
-            const quaternion = integrateAngular(previous?.quaternion || [0, 0, 0, 1], mean, snap * this.manifest.law.dt);
+            const native = ["qx","qy","qz","qw"].every(name => this.manifest.law.state.includes(name));
+            const quaternion = native ? r.quaternions?.[j]?.[id]
+              : integrateAngular(previous?.quaternion || [0, 0, 0, 1], mean, snap * this.manifest.law.dt);
+            if (!quaternion || quaternion.length !== 4 || !quaternion.every(Number.isFinite) ||
+                Math.abs(Math.hypot(...quaternion)-1)>1e-4)
+              throw new Error("Recorded rigid orientation is missing or invalid");
             return { frame: k, quaternion, omega };
           }));
         }

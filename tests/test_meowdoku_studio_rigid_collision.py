@@ -1,0 +1,94 @@
+"""Finite scene triangles do not become phantom infinite floors."""
+from pathlib import Path
+import sys
+import numpy as np
+ROOT=Path(__file__).resolve().parents[1]
+sys.path[:0]=[str(ROOT),str(ROOT/'examples')]
+from src.common.tensors import AbstractTensor as T
+from src.common.tensors import numpy_backend  # noqa
+from meowdoku.studio_rigid_collision import convex_triangle_sat, convex_triangle_contacts
+
+VERTICES=((-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1))
+FACES=((0,1,2),(4,7,6),(0,4,5),(3,2,6),(0,3,7),(1,5,6))
+EDGES=((0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7))
+
+
+def _contacts(triangle):
+    tensor=lambda p:tuple(T.get_tensor(np.asarray([v],dtype=np.float32)) for v in p)
+    result=convex_triangle_contacts(tuple(map(tensor,VERTICES)),FACES,EDGES,tuple(map(tensor,triangle)),tolerance=1e-5)
+    return [(tuple(float(v.data[0]) for v in point),float(depth.data[0]))
+            for point,normal,depth,active in result if active.data[0]]
+
+
+def test_face_manifold_preserves_square_support_and_no_duplicate_impulses():
+    contacts=_contacts(((-4,.9,-4),(4,.9,-4),(0,.9,4)))
+    assert len(contacts)==4
+    assert {tuple(round(c,5) for c in p) for p,d in contacts}=={(x,1,z) for x in (-1,1) for z in (-1,1)}
+    np.testing.assert_allclose([d for p,d in contacts],.1,atol=1e-6)
+
+
+def test_small_surface_inside_face_generates_contacts_without_hull_vertices():
+    contacts=_contacts(((-.2,.9,-.2),(.2,.9,-.2),(0,.9,.2)))
+    assert len(contacts)==3
+    np.testing.assert_allclose(sorted(p for p,d in contacts),[(-.2,1,-.2),(0,1,.2),(.2,1,-.2)],atol=1e-6)
+
+
+def test_crossing_edges_generate_finite_contact_footprint():
+    # All triangle vertices are outside the cube, all cube top vertices outside
+    # the thin triangle. The overlap polygon therefore needs edge crossings.
+    contacts=_contacts(((-2,.9,-.1),(2,.9,-.1),(0,.9,.1)))
+    assert len(contacts)==4
+    assert all(abs(p[0])<=1.00001 and abs(p[2])<=.10001 for p,d in contacts)
+    assert max(p[0] for p,d in contacts)-min(p[0] for p,d in contacts)>1.9
+    assert not _contacts(((2,.9,2),(3,.9,2),(2,.9,3)))
+
+def test_batched_triangle_extent_and_plane_penetration():
+    # Lane 0 intersects top .1m of cube; lane 1 is coplanar but off its edge;
+    # lane 2 is above the cube; lane 3 requires an edge-cross axis (all face
+    # axis intervals overlap, but its x+y>=2.2 misses the cube's x+y<=2).
+    triangles=np.asarray([[[-3,.9,-3],[3,.9,-3],[0,.9,3]],
+                          [[2,.9,2],[3,.9,2],[2,.9,3]],
+                          [[-3,1.1,-3],[3,1.1,-3],[0,1.1,3]],
+                          [[2.2,0,0],[0,2.2,0],[2.2,2.2,0]]],dtype=np.float32)
+    vertices=tuple(tuple(T.get_tensor(np.full(4,c,dtype=np.float32)) for c in p) for p in VERTICES)
+    tri=tuple(tuple(T.get_tensor(triangles[:,i,k]) for k in range(3)) for i in range(3))
+    hit,normal,depth=convex_triangle_sat(vertices,FACES,EDGES,tri)
+    np.testing.assert_array_equal(hit.data,[True,False,False,False])
+    np.testing.assert_allclose(depth.data[0],.1,atol=1e-6)
+    np.testing.assert_allclose([c.data[0] for c in normal],[0,-1,0],atol=1e-6)
+
+def _compile_manifold():
+    from src.common.tensors.accelerator_backends.ssa_backend import SSATensorOperations, SSATensorProgram
+    from src.compiler import ssa_webgpu_backend as webgpu
+    from src.compiler.work_contract import PRESETS, scoped_work_contract
+    from meowdoku.fountain3d_build import WGSL_CONTRACT
+    with scoped_work_contract(PRESETS[WGSL_CONTRACT]):
+        p=SSATensorProgram('rigid_triangle')
+        vertices=tuple(tuple(SSATensorOperations.input(p,(2,)) for _ in range(3)) for _ in VERTICES)
+        triangle=tuple(tuple(SSATensorOperations.input(p,(2,)) for _ in range(3)) for _ in range(3))
+        with p.activate():
+            contacts=convex_triangle_contacts(vertices,FACES,EDGES,triangle)
+        outputs=[c.data.value for point,normal,depth,enabled in contacts for c in (*point,*normal,depth,enabled)]
+        product=webgpu.emit_tensor_program_passes(p.module,'rigid_triangle',outputs,count=2)
+    assert product.complete, [s.format() for s in product.shortfalls]
+    return product,[c.data.value.id for p in (*vertices,*triangle) for c in p],[c.id for c in outputs]
+
+
+def test_triangle_narrow_phase_lowers_through_turing():
+    _compile_manifold()
+
+
+def test_native_webgpu_manifold_matches_finite_face_contact():
+    from tests.webgpu_execution import execute_tensor_product
+    product,feeds,outputs=_compile_manifold()
+    triangles=np.asarray([[[-4,.9,-4],[4,.9,-4],[0,.9,4]],
+                          [[2,.9,2],[3,.9,2],[2,.9,3]]],np.float32)
+    values=[[float(c)]*2 for p in VERTICES for c in p]
+    values.extend(triangles[:,i,k] for i in range(3) for k in range(3))
+    result=execute_tensor_product(product,feeds,outputs,values)
+    contacts=np.asarray(result).reshape((4,8,2))
+    np.testing.assert_array_equal(contacts[:,7,0],1)
+    np.testing.assert_array_equal(contacts[:,7,1],0)
+    np.testing.assert_allclose(contacts[:,6,0],.1,atol=1e-6)
+    observed={tuple(np.round(row[:3,0],5)) for row in contacts}
+    assert observed=={(x,1,z) for x in (-1,1) for z in (-1,1)}

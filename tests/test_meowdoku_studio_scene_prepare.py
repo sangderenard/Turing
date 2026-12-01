@@ -6,13 +6,11 @@ import shutil
 import subprocess
 import sys
 
-import numpy as np
 import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/"examples")]
 from meowdoku.studio_scene_prepare import StudioVisibleBake,StudioSceneAdmissionError
-from meowdoku import fountain3d as F
 
 
 @pytest.fixture(scope="module")
@@ -69,6 +67,26 @@ def test_contact_group_and_body_owner_follow_exact_scene_triangles(capture):
     assert len(record['sourceTriangleIds'])==len(table['faces'])
 
 
+def test_rigid_properties_reuse_studio_mass_and_transport_offset_center(capture):
+    import numpy as np
+    source=copy.deepcopy(capture)
+    subject=source['state']['subject']
+    subject['mechanics']={'mass':{'massKg':.02,'centerM':[.001,0,0],
+        'inertiaKgM2':[[2e-6,1e-7,0],[1e-7,3e-6,0],[0,0,4e-6]],
+        'massExact':True,'validForRoll':False},
+        'contact':{'friction':.35,'restitution':.2,'frequency':150,'rollingResistance':0}}
+    subject['motion']['angularVelocity']=[0,0,2]
+    bake=StudioVisibleBake.from_capture(source)
+    body=bake.rigid_body_properties()
+    assert body['massKg']==.02 and body['inverseMass']==50
+    np.testing.assert_allclose(body['velocityM'],[0,.002,0])
+    np.testing.assert_allclose(body['positionM'],np.asarray(bake.subject_center_m)+[.001,0,0])
+    np.testing.assert_allclose(np.asarray(body['inverseInertia'])@body['inertiaKgM2'],np.eye(3),atol=1e-14)
+    source['state']['subject']['mechanics']['mass']['inertiaKgM2'][0][0]=-1
+    with pytest.raises(ValueError,match='positive definite'):
+        StudioVisibleBake.from_capture(source).rigid_body_properties()
+
+
 def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
     script="""
       import fs from 'node:fs';
@@ -93,34 +111,9 @@ def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
     assert bake.subject_mesh.triangles[0][0]==tuple(v*bake.radius_m for v in source[0])
     assert bake.subject_mesh.material_ids[0]==source[3]
     graph=bake.subject_mesh.indexed_surface(identity_scale=bake.radius_m)
-    seeded,state=bake.spring_graph_state(min(.001,bake.radius_m/4))
-    assert seeded==graph.with_diametral_struts()
-    assert len(seeded.interior_edges)==len(seeded.vertices)//2
-    model=die['state']['subject']['model'];local=graph.vertices[0]
-    expected=[bake.subject_center_m[k]+sum(model[4*j+k]/die['state']['subject']['radius']*local[j]
-                                           for j in range(3)) for k in range(3)]
-    np.testing.assert_allclose([state[k][0] for k in 'xyz'],expected,rtol=0,atol=2e-7)
-    assert all(len(state[name])==len(graph.vertices) for name in F.STATE)
-    spinning=copy.deepcopy(die)
-    spinning['state']['subject']['motion'].update(velocityM=[.1,.2,.3],angularVelocity=[0,0,2])
-    rotated=StudioVisibleBake.from_capture(spinning)
-    _,moving=rotated.spring_graph_state(min(.001,bake.radius_m/4))
-    offset=np.asarray(expected)-np.asarray(bake.subject_center_m)
-    np.testing.assert_allclose([moving[k][0] for k in ('vx','vy','vz')],
-                               [.1-2*offset[1],.2+2*offset[0],.3],rtol=0,atol=2e-7)
     assert len(graph.triangles)==len(bake.subject_mesh.triangles)
     assert len(graph.edges)>len(graph.vertices)
-    assert max(map(len,graph.neighbors))<=10
     assert graph.max_identification_offset<=bake.radius_m*1e-12
-    slots,springs=graph.fountain_spring_columns(stiffness=1200,damping=0.5)
-    assert slots==max(map(len,graph.neighbors))
-    assert springs["spring_intergrain"]==0
-    for i,row in enumerate(graph.neighbors):
-        for slot,j in enumerate(row):
-            assert springs[f"spring_j{slot}"][i]==j
-            assert springs[f"spring_on{slot}"][i]==1
-            reciprocal=graph.neighbors[j].index(i)
-            assert springs[f"spring_rest{slot}"][i]==pytest.approx(springs[f"spring_rest{reciprocal}"][j])
     scene=bake.scene_feature_packet()
     assert scene["sourceCaptureDigest"]==bake.capture_digest
     assert {part["bodyId"] for part in scene["parts"]}=={"table"}
@@ -128,7 +121,7 @@ def test_displayed_bevelled_d20_keeps_exact_subject_and_full_scene(capture):
         bake.feature_packet()
 
 
-def test_displayed_d20_compiles_full_scene_spring_product(capture, tmp_path):
+def test_displayed_d20_refuses_vertex_particle_product(capture, tmp_path):
     from meowdoku.studio_scene_prepare import build_visible_scene
     script="""
       import fs from 'node:fs';
@@ -144,13 +137,9 @@ def test_displayed_d20_compiles_full_scene_spring_product(capture, tmp_path):
     """
     die=json.loads(subprocess.run(["node","--input-type=module","-e",script],cwd=ROOT,
         input=json.dumps(capture),check=True,text=True,capture_output=True).stdout)
-    material={"node_radius_m":.001,"density":1.,"stiffness":1e-5,"damping":0.}
-    result=build_visible_scene(die,tmp_path,spring_material=material)
-    manifest=result["manifest"]
-    assert manifest["spring_graph"]["nodes"]>20
-    assert manifest["spring_graph"]["intergrain"] is False
-    assert manifest["geometry_contract"]["boundaries"]
-    assert result["receipt"]["stage"]=="compiled-not-executed"
+    with pytest.raises(ValueError,match="requires a rigid hull solver"):
+        build_visible_scene(die,tmp_path)
+    assert not list(tmp_path.iterdir())
 
 
 def test_d20_open_interior_stays_rendered_while_closed_exterior_owns_contacts(capture):
@@ -173,10 +162,6 @@ def test_d20_open_interior_stays_rendered_while_closed_exterior_owns_contacts(ca
     bake=StudioVisibleBake.from_capture(die)
     with pytest.raises(ValueError,match="paired outward"):
         bake.subject_mesh.indexed_surface(identity_scale=bake.radius_m)
-    graph,_=bake.spring_graph_state(min(.001,bake.radius_m/4))
-    assert len(graph.triangles)==len(die["state"]["subject"]["faces"])-1
-    assert graph.source_ids[0]=="subject:1"
-    assert len(graph.interior_edges)==len(graph.vertices)//2
 
 
 def test_compound_refusal_returns_source_parts_not_partial_geometry(capture):

@@ -62,15 +62,14 @@ def decode_capture(request):
 
 def build_scene_request(request):
     if (not isinstance(request, dict) or request.get("schema") != SCHEMA or
-            set(request) not in ({"schema", "capture", "spring_material"},
-                                 {"schema", "capture_gzip_b64", "capture_sha256", "spring_material"})):
-        raise ValueError("an exact displayed Studio capture and spring material are required")
+            set(request) not in ({"schema", "capture"},
+                                 {"schema", "capture_gzip_b64", "capture_sha256"})):
+        raise ValueError("an exact displayed Studio capture is required")
     from meowdoku.studio_scene_prepare import build_visible_scene
 
     capture = decode_capture(request)
     with TemporaryDirectory(prefix="studio-scene-physics-") as scratch:
-        built = build_visible_scene(capture, scratch,
-                                    spring_material=request["spring_material"])
+        built = build_visible_scene(capture, scratch)
         receipt = built["receipt"]
         files = {name: (Path(built["directory"]) / name).read_bytes().decode("utf-8")
                  for name in receipt["files"]}
