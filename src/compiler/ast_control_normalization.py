@@ -631,6 +631,132 @@ def _filter_gradient_tracking_marks(
     return tuple(receipts)
 
 
+_COMPILED_REGION_MODULE = "src.compiled_regions"
+
+
+def _read_compiled_region_markers(
+    tree: ast.Module,
+) -> tuple[dict[str, Any], ...]:
+    """The compiled-region marker is a declaration, not code.
+
+    ``@compiled_region(name, semantic, ...)`` (``src.compiled_regions``)
+    returns the function it marks unchanged; ``compiled_module(__name__, ...)``
+    declares a whole module.  Lowered as authored, the decorator is a module
+    level call and its import pulls the marker module into the program (a
+    two-function probe lowered 7 pursued definitions).  Rule: each marker is
+    recorded on SOURCE_COMPILED_REGION, keyed by the marked definition's span
+    (the statement's span for a module), DERIVED from that span and the
+    marker's, and removed from what is lowered, with the import of the marker
+    names.  Only names an import of ``src.compiled_regions`` binds,
+    and the tree never rebinds, are the marker: a module's own
+    ``compiled_region`` is left as code.
+    """
+
+    from src.compiled_regions import (
+        MARKER, MODULE_MARKER, _literal_arguments,
+    )
+
+    marker_names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == _COMPILED_REGION_MODULE:
+            for alias in node.names:
+                if alias.name in (MARKER, MODULE_MARKER):
+                    marker_names[alias.asname or alias.name] = alias.name
+    # A pursued definition arrives without its module's imports; source
+    # pursuit stamps on it the names its defining module binds to the
+    # marker's own function objects (``_turing_marker_names``).
+    for statement in tree.body:
+        marker_names.update(getattr(statement, "_turing_marker_names", None) or {})
+    if not marker_names:
+        return ()
+    for node in ast.walk(tree):
+        rebound = (
+            node.id if isinstance(node, ast.Name)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            else node.arg if isinstance(node, ast.arg)
+            else node.name if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            else None
+        )
+        if rebound in marker_names:
+            return ()
+
+    def marker_of(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            return marker_names.get(node.func.id)
+        return None
+
+    from ..transmogrifier.graph.graph_express2 import (
+        _annotate_visual_source_owners, _source_module_identity,
+        post_source_span,
+    )
+    from .concordance_declarations import INGESTION, SOURCE_COMPILED_REGION
+    from .identity_concordance import Derived, Mode, current_identity_book
+
+    module_name = _source_module_identity(tree, None)
+    tree._turing_source_module = module_name
+    _annotate_visual_source_owners(tree, module_name=module_name)
+    book = current_identity_book()
+    receipts: list[dict[str, Any]] = []
+    fields = ("name", "semantic", "kind", "consumes", "produces", "disposition")
+    defaults = {"kind": "compiled-region", "consumes": "", "produces": "",
+                "disposition": "available"}
+
+    def record(definition_cell, marker_cell, call, positional, qualname):
+        values = {**defaults, **_literal_arguments(call, positional)}
+        fact = tuple(values[field] for field in fields)
+        book.post(SOURCE_COMPILED_REGION, (definition_cell,), fact,
+                  stage=INGESTION, provenance=Derived((definition_cell, marker_cell)),
+                  mode=Mode.CONCORD)
+        receipts.append({"qualname": qualname, "region": dict(zip(fields, fact)),
+                         "definition_cell": definition_cell})
+
+    def visit(body: list, prefix: tuple[str, ...]) -> list:
+        kept = []
+        for statement in body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qualname = ".".join((*prefix, statement.name))
+                markers = [d for d in statement.decorator_list if marker_of(d) == MARKER]
+                if markers:
+                    definition_cell = post_source_span(statement, statement)
+                    for decorator in markers:
+                        marker_cell = post_source_span(statement, decorator)
+                        if definition_cell is None or marker_cell is None:
+                            raise ValueError(
+                                f"compiled region {qualname!r}: the marker has no source span")
+                        record(definition_cell, marker_cell, decorator,
+                               ("name", "semantic"), qualname)
+                    statement.decorator_list = [
+                        d for d in statement.decorator_list if marker_of(d) != MARKER]
+                statement.body = visit(statement.body, (*prefix, statement.name, "<locals>"))
+            elif isinstance(statement, ast.ClassDef):
+                statement.body = visit(statement.body, (*prefix, statement.name))
+            elif (not prefix and isinstance(statement, ast.Expr)
+                  and marker_of(statement.value) == MODULE_MARKER):
+                cell = post_source_span(None, statement)
+                if cell is None:
+                    raise ValueError("compiled module marker has no source span")
+                call = statement.value
+                record(cell, cell, ast.Call(func=call.func, args=call.args[1:],
+                                            keywords=call.keywords),
+                       ("name", "semantic"), "<whole-module>")
+                continue
+            elif (isinstance(statement, ast.ImportFrom)
+                  and statement.module == _COMPILED_REGION_MODULE):
+                statement.names = [alias for alias in statement.names
+                                   if (alias.asname or alias.name) not in marker_names]
+                if not statement.names:
+                    continue
+            kept.append(statement)
+        return kept or [ast.Pass()]
+
+    tree.body = visit(tree.body, ())
+    if tree.body == [] or (len(tree.body) == 1 and isinstance(tree.body[0], ast.Pass)):
+        tree.body = []
+    ast.fix_missing_locations(tree)
+    return tuple(receipts)
+
+
 _ABSTRACT_TENSOR_MODULES = frozenset({
     "src.common.tensors", "src.common.tensors.abstraction",
 })
@@ -952,7 +1078,9 @@ def _pure_operand(node: ast.AST) -> bool:
 # evaluation, right after the first returned, gives the same value and
 # raises nothing new.  (A user ``__int__``/``__len__`` with an effect would
 # break this; the native lanes do not dispatch to one, lanes plan A7.)
-_PURE_CONVERSION_BUILTINS = frozenset({"int", "float", "len", "abs", "ord"})
+_PURE_CONVERSION_BUILTINS = frozenset({
+    "int", "float", "len", "abs", "ord", "min", "max",
+})
 
 
 def _rebound_names(tree: ast.AST) -> frozenset[str]:
@@ -1033,41 +1161,110 @@ def _normalize_chained_comparisons(
     ``and`` still short-circuits it, and the second runs only after the
     first returned.  It is never hoisted out of the expression.  Any other
     call keeps the refusal.
+
+    Program: ``0 <= max(lows) <= min(highs)``
+    (``identity_concordance.py`` 5983, ``CorrelationTable`` interval
+    findings; corpus c972).  Wrong record: ``max`` was not in the measure
+    set, so the bootstrap stopped at source normalisation 5 s in.  Rule:
+    ``min``/``max`` of one pure operand is the same measure of a sequence
+    as ``len``, under the same single-argument and not-rebound conditions.
+
+    Program: ``f(d) == origin_cell(book, row[0]) == admission.row[0]``
+    (``identity_concordance.py`` 14757, inside ``try/except ValueError``;
+    corpus c973).  Wrong record: a user-call middle was refused, so the
+    bootstrap stopped at source normalisation 9 s in.  Rule: Python's own
+    equivalence, ``x < y <= z`` is ``x < y and y <= z`` with ``y``
+    evaluated once.  Such a middle is bound once where Python evaluates
+    it, inside the comparison that consumes it first,
+    ``a < (t := m) and t < b``, and the next comparison reads ``t``.  ``t``
+    is a fresh module-unique name.  Order, the single evaluation, the
+    short-circuit (``b`` never runs after a false first comparison), the
+    raise point and any guarding ``and`` are all Python's.  The walrus
+    hoister leaves a ``NamedExpr`` inside ``and`` where it is.  A chain in
+    a comprehension or a class body keeps the refusal: there a walrus binds
+    in another scope or is not allowed.
     """
 
     receipts: list[dict[str, Any]] = []
     rebound = _rebound_names(tree)
+    spelled = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    spelled |= rebound
+    counter = [0]
+
+    def fresh_name() -> str:
+        while True:
+            counter[0] += 1
+            name = f"_chain_middle_{counter[0]}"
+            if name not in spelled:
+                spelled.add(name)
+                return name
+
+    comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
     class Rewriter(ast.NodeTransformer):
+        # Enclosing scope kinds, innermost last: a walrus may bind only when
+        # the innermost one is a function, a lambda or the module.
+        def __init__(self):
+            super().__init__()
+            self.scopes: list[type] = [ast.Module]
+
+        def _scoped(self, node):
+            self.scopes.append(type(node))
+            try:
+                return self.generic_visit(node)
+            finally:
+                self.scopes.pop()
+
+        visit_FunctionDef = visit_AsyncFunctionDef = _scoped  # noqa: N815
+        visit_Lambda = visit_ClassDef = _scoped  # noqa: N815
+        visit_ListComp = visit_SetComp = _scoped  # noqa: N815
+        visit_DictComp = visit_GeneratorExp = _scoped  # noqa: N815
+
         def visit_Compare(self, node):  # noqa: N802
             node = self.generic_visit(node)
             if len(node.ops) <= 1:
                 return node
             middles = node.comparators[:-1]
-            impure = next((
-                middle for middle in middles
-                if not _reevaluable_operand(middle, rebound)
-            ), None)
-            if impure is not None:
+            bound = [not _reevaluable_operand(middle, rebound) for middle in middles]
+            if any(bound) and (
+                self.scopes[-1] is ast.ClassDef
+                or self.scopes[-1] in comprehensions
+            ):
+                impure = middles[bound.index(True)]
                 raise ValueError(
                     "chained comparison at line "
                     f"{getattr(node, 'lineno', '?')} has a middle operand "
-                    f"with effects ({ast.unparse(impure)!r}); the chain "
-                    "evaluates it once, which this lowering cannot spell"
+                    f"with effects ({ast.unparse(impure)!r}) inside a "
+                    "comprehension or class body, where binding it once "
+                    "would bind in another scope"
                 )
             operands = [node.left, *node.comparators]
+            # Operand i+1 is middle i. A bound middle is spelled as the
+            # walrus at its first (right-hand) occurrence and as a load of
+            # its name at its second (left-hand) occurrence.
+            names = {index + 1: fresh_name() for index, flag in enumerate(bound) if flag}
             comparisons = []
             for index, operator in enumerate(node.ops):
                 # A middle operand is the right side of one comparison and
                 # the left side of the next: two occurrences, two AST
                 # objects (graph nodes are keyed by occurrence).
-                left = (
-                    copy.deepcopy(operands[index]) if index > 0
-                    else operands[index]
-                )
+                if index in names:
+                    left = ast.copy_location(
+                        ast.Name(id=names[index], ctx=ast.Load()), operands[index])
+                elif index > 0:
+                    left = copy.deepcopy(operands[index])
+                else:
+                    left = operands[index]
+                right = operands[index + 1]
+                if index + 1 in names:
+                    right = ast.copy_location(ast.NamedExpr(
+                        target=ast.copy_location(
+                            ast.Name(id=names[index + 1], ctx=ast.Store()), right),
+                        value=right,
+                    ), right)
                 comparison = ast.Compare(
                     left=left, ops=[operator],
-                    comparators=[operands[index + 1]],
+                    comparators=[right],
                 )
                 ast.copy_location(comparison, operands[index])
                 comparison.end_lineno = operands[index + 1].end_lineno
@@ -1078,8 +1275,13 @@ def _normalize_chained_comparisons(
                 "column": int(getattr(node, "col_offset", -1)),
                 "comparisons": len(comparisons),
                 "reevaluated_conversions": [
-                    ast.unparse(middle) for middle in middles
-                    if not _pure_operand(middle)
+                    ast.unparse(middle) for middle, flag in zip(middles, bound)
+                    if not flag and not _pure_operand(middle)
+                ],
+                "bound_middles": [
+                    {"name": names[index + 1], "middle": ast.unparse(middle)}
+                    for index, (middle, flag) in enumerate(zip(middles, bound))
+                    if flag
                 ],
             })
             conjunction = ast.BoolOp(op=ast.And(), values=comparisons)

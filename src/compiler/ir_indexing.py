@@ -1,9 +1,9 @@
 """Backend-neutral lowering of subscript ops to SSA address primitives.
 
 ``d[i]`` and ``d[i] = v`` arrive as the ops ``Indexed(base, index...) -> res``
-and ``IndexedStore(base, index..., value) -> res``. Once every selector is a
-scalar, both are an *address* into ``base`` followed by a load or a store. This
-module rewrites that proven scalar case to ``GetElementPtr`` plus ``Load`` /
+and ``IndexedStore(base, index..., value) -> res``. When scalar selectors
+consume every tensor axis, both are an *address* into ``base`` followed by a
+load or a store. This module rewrites that proven scalar case to ``GetElementPtr`` plus ``Load`` /
 ``Store`` -- the same address vocabulary the repository SSA and every backend
 already speak. Slice-bearing operations remain semantic until tensor/layout
 settlement can choose a view, gather, or scatter with authoritative extents.
@@ -26,7 +26,7 @@ _SCATTER = ("IndexedStore", "index_set")
 def lower_indexing_to_ssa_addressing(functions) -> None:
     """Rewrite scalar ``Indexed``/``IndexedStore`` ops to address primitives.
 
-    Slice-bearing operations remain intact for tensor/layout settlement.
+    Operations retaining tensor axes remain intact for tensor/layout settlement.
 
     ``functions`` is a mapping of name -> repository SSA ``Function``.
     """
@@ -91,6 +91,54 @@ def lower_indexing_to_ssa_addressing(functions) -> None:
                 for selector in selectors
             )
 
+        # Program: ``AbstractTensor.atomic_add(layer, (q.z, q.y, q.x), v)``,
+        # whose body reads ``self[index]``.  Wrong record: the fixed tuple
+        # formal arrives as its scalar members re-packed by one ``Tuple``,
+        # and the address was ``GetElementPtr(self, <tuple>)`` -- one opaque
+        # index -- so the element read became a span and the Tuple had no
+        # emission.  Rule: ``x[t]`` with ``t`` a fixed tuple is
+        # ``x[t[0], ..., t[n-1]]``; the Tuple's own operands are those
+        # members, so they are the address's indices.
+        tuple_members = {
+            int(instruction.res.id): tuple(instruction.args)
+            for block in function.blocks.values()
+            for instruction in block.instrs
+            if instruction.op == "Tuple" and instruction.res is not None
+            and instruction.args
+            and all(
+                not tuple(argument.shape or ())
+                and not isinstance(constants.get(int(argument.id)), slice)
+                and constants.get(int(argument.id)) is not Ellipsis
+                for argument in instruction.args
+            )
+        }
+        expanded_tuples: set[int] = set()
+
+        def address_indices(indices):
+            if len(indices) == 1 and int(indices[0].id) in tuple_members:
+                expanded_tuples.add(int(indices[0].id))
+                return list(tuple_members[int(indices[0].id)])
+            return list(indices)
+
+        def retains_tensor_axes(instruction: Instr) -> bool:
+            # matrix[i] has scalar selectors but still denotes a row. Its
+            # implicit trailing slices need the same layout lowering as [:].
+            # A scalar GEP+Load here read only the first element of that row.
+            operation = str(instruction.attributes.get("tensor_operation")
+                            or instruction.attributes.get("tensor") or instruction.op)
+            if operation not in (*_GATHER, *_SCATTER) or not instruction.args:
+                return False
+            axes = instruction.attributes.get("basic_index_axes")
+            if axes is not None and any(not drop for _, drop in axes):
+                return True
+            selectors = instruction.args[1:] if operation in _GATHER else instruction.args[1:-1]
+            selectors = (tuple_members[int(selectors[0].id)]
+                         if len(selectors) == 1 and int(selectors[0].id) in tuple_members else selectors)
+            fact = posted_ssa_value_fact(function, int(instruction.args[0].id),
+                                         book=current_identity_book())
+            return (fact is not None and fact.storage == "span" and fact.rank is not None
+                    and int(fact.rank) > len(selectors))
+
         # base value each store's result aliases, so later uses read the same
         # storage the store mutated in place.
         aliases: dict[int, SSAValue] = {}
@@ -103,7 +151,8 @@ def lower_indexing_to_ssa_addressing(functions) -> None:
                     or instruction.op
                 )
                 if (carries_slice_selector(instruction)
-                        or carries_span_selector(instruction)):
+                        or carries_span_selector(instruction)
+                        or retains_tensor_axes(instruction)):
                     # A Python slice (or ``...``) is not an address operand. Keep the
                     # semantic indexing operation until tensor/layout
                     # settlement can normalize its retained axes into a
@@ -112,6 +161,7 @@ def lower_indexing_to_ssa_addressing(functions) -> None:
                     rewritten.append(instruction)
                 elif canonical_op in _GATHER and len(instruction.args) >= 2:
                     base, *indices = instruction.args
+                    indices = address_indices(indices)
                     # The energy audit's four raw GEP ids had no mint edge.
                     # This address is made from the exact indexing operands,
                     # not an unrelated global-counter identity.
@@ -139,7 +189,7 @@ def lower_indexing_to_ssa_addressing(functions) -> None:
                 elif canonical_op in _SCATTER and len(instruction.args) >= 3:
                     base = instruction.args[0]
                     value = instruction.args[-1]
-                    indices = instruction.args[1:-1]
+                    indices = address_indices(instruction.args[1:-1])
                     address = SSAValue(mint_ssa_value(
                         function, ADDRESS, (base, *indices, instruction.res),
                         dtype="ptr", stage=CONTROL_SSA_FINISH,
@@ -173,6 +223,24 @@ def lower_indexing_to_ssa_addressing(functions) -> None:
                 else:
                     rewritten.append(instruction)
             block.instrs = rewritten
+
+        # A Tuple whose only readers were the addresses it now spells is
+        # spent: nothing reads the aggregate itself.
+        still_read = {
+            int(argument.id)
+            for block in function.blocks.values()
+            for instruction in block.instrs
+            for argument in instruction.args
+        }
+        spent = expanded_tuples - still_read
+        if spent:
+            for block in function.blocks.values():
+                block.instrs = [
+                    instruction for instruction in block.instrs
+                    if not (instruction.op == "Tuple"
+                            and instruction.res is not None
+                            and int(instruction.res.id) in spent)
+                ]
 
         if not aliases:
             continue
@@ -218,6 +286,154 @@ _DECLARED_LITERAL_DTYPES = frozenset({
     "int", "int8", "int16", "int32", "int64", "i32", "i64",
     "float", "float16", "float32", "float64", "double", "f32", "f64",
 }) | _CANONICAL_INTEGER_DTYPES
+
+
+def _selected_metadata_load_widths(book, scope, owner, instructions):
+    """Find declared int32 loads of a resident positional pool's rank and count."""
+    from .concordance_declarations import (
+        ADDRESS, CANONICAL_VALUE, CELL_SET, CONTROL_BLOCK, CONTROL_EXPRESSION,
+        CONTROL_PROGRAM, LOAD, SCALAR_DTYPE_SETTLEMENT, SEQUENCE_DESCRIPTOR,
+        SSA_VALUE, TENSOR_SHAPE_CONCORDANCE, ControlBlockKind,
+    )
+    from .source_sequence_lifetime import _fact
+
+    page = book.page(TENSOR_SHAPE_CONCORDANCE)
+    contracts = tuple(
+        (book.latest_ref(TENSOR_SHAPE_CONCORDANCE, row), fact)
+        for row in page.scope_rows(scope)
+        if isinstance(fact := page.latest(row), dict)
+        and fact.get("source") == "control-positional-tensor-lookup"
+    )
+    if not contracts:
+        return {}
+    definitions = {}
+    for instruction in instructions:
+        if instruction.res is not None:
+            definitions.setdefault(int(instruction.res.id), []).append(instruction)
+
+    def witness(identifier, opcode, arity, transform, *, settled_handle=False):
+        matches = definitions.get(identifier, ())
+        if len(matches) != 1:
+            return None
+        instruction, = matches
+        if instruction.op != opcode or len(instruction.args) != arity:
+            return None
+        cell = book.latest_ref(SSA_VALUE, (scope, identifier))
+        mint = None if cell is None else book.mint_of(cell)
+        if mint is None and cell is not None and settled_handle:
+            origins = tuple(
+                parent for parent, stage in book.edges_into(cell)
+                if stage == SCALAR_DTYPE_SETTLEMENT
+                and parent.page == SSA_VALUE and parent.row == cell.row
+            )
+            if len(origins) == 1:
+                mint = book.mint_of(origins[0])
+        if mint is None or mint[0] != transform or len(mint[1]) != 1:
+            return None
+        bundle, = mint[1]
+        operands = tuple(int(value.id) for value in instruction.args)
+        if arity == 1:
+            return (cell, operands, bundle) if (
+                bundle.page == SSA_VALUE and bundle.row == (scope, operands[0])
+            ) else None
+        if bundle.page != CELL_SET:
+            return None
+        parents = {parent.key: parent for parent, _ in book.edges_into(bundle)}
+        keys = tuple(_fact(book, bundle))
+        if len(keys) != arity or set(keys) != set(parents):
+            return None
+        if tuple((parents[key].page, parents[key].row) for key in keys) != tuple(
+            (SSA_VALUE, (scope, operand)) for operand in operands
+        ):
+            return None
+        return cell, operands, bundle
+
+    proven = {}
+    ambiguous = set()
+    descriptors = tuple(
+        book.latest_ref(SEQUENCE_DESCRIPTOR, row)
+        for row in book.page(SEQUENCE_DESCRIPTOR).rows()
+        if isinstance(row[0], tuple) and row[0][0] == owner
+    )
+    for contract, fact in contracts:
+        if (
+            fact.get("program_abi_storage"), fact.get("program_abi_rank"),
+            fact.get("tensor_metadata_state"),
+        ) != ("span", 1, "dynamic"):
+            continue
+        shape, rank, count = (fact.get(f"tensor_{kind}_value_id")
+                              for kind in ("shape", "rank", "element_count"))
+        if any(type(identifier) is not int for identifier in (shape, rank, count)):
+            continue
+        shape_gep = witness(shape, "GetElementPtr", 2, ADDRESS)
+        rank_load = witness(rank, "Load", 1, LOAD)
+        count_load = witness(count, "Load", 1, LOAD)
+        if None in (shape_gep, rank_load, count_load) or count_load[1] != (shape,):
+            continue
+        causes = {parent for parent, _ in book.edges_into(contract)}
+        if not {shape_gep[0], rank_load[0], count_load[0]} <= causes:
+            continue
+        rank_gep = witness(rank_load[1][0], "GetElementPtr", 2, ADDRESS)
+        shape_offset = witness(shape_gep[1][1], "Mul", 2, CONTROL_EXPRESSION)
+        if (rank_gep is None or shape_offset is None
+                or rank_gep[1][1] != shape_offset[1][0]):
+            continue
+        handle = witness(rank_gep[1][1], "Load", 1, LOAD, settled_handle=True)
+        handle_gep = None if handle is None else witness(handle[1][0], "GetElementPtr", 2, ADDRESS)
+        if handle_gep is None:
+            continue
+        roles = (shape_gep[1][0], rank_gep[1][0], shape_offset[1][1])
+        pools = tuple(
+            (descriptor, table.sequence_id, pool.handle_column)
+            for descriptor in descriptors if (table := _fact(book, descriptor)) is not None
+            for pool in table.positional_child_pools
+            if (pool.shape_value_id, pool.rank_value_id, pool.shape_stride_value_id) == roles
+            and table.column_value_ids[pool.handle_column] == handle_gep[1][0]
+        )
+        if len(pools) != 1 or any(
+            book.latest_ref(SSA_VALUE, (scope, identifier)) not in causes for identifier in roles
+        ):
+            continue
+        if any(
+            (item.dtype, item.physical_dtype, item.storage, item.rank)
+            != ("int32", "int32", "scalar", 0)
+            for item in (_fact(book, rank_load[0]), _fact(book, count_load[0]))
+        ):
+            continue
+        descriptor, sequence, ordinal = pools[0]
+        programs = tuple(cell for cell in causes if cell.page == CONTROL_PROGRAM
+                         and book.latest_ref(cell.page, cell.row) == cell)
+        if len(programs) != 1:
+            continue
+        program, = programs
+        target = book.latest_ref(CANONICAL_VALUE, (program.row[0], contract.row[1]))
+        if target is None or target not in causes:
+            continue
+        projections = _fact(book, program).projected_iterable_bindings
+        loops = []
+        for loop in causes:
+            if (loop.page != CONTROL_BLOCK or loop.row[1] is not ControlBlockKind.LOOP
+                    or loop.row[0] != program.row[0]
+                    or book.latest_ref(loop.page, loop.row) != loop):
+                continue
+            induction = _fact(book, loop).extra[0]
+            projected = tuple(
+                (value, position) for source, value, loop_index, position in projections
+                if source.row[-1] == sequence and loop_index == induction
+            )
+            if tuple(position for _, position in projected) == (0, 1) and (target, ordinal) in projected:
+                loops.append(loop)
+        if len(loops) != 1:
+            continue
+        proof = (
+            contract, descriptor, program, target, loops[0], shape_gep[2],
+            rank_gep[2], shape_offset[2], handle[2], handle_gep[2],
+        )
+        for value_id, load in ((rank, rank_load), (count, count_load)):
+            if value_id in proven:
+                ambiguous.add(value_id)
+            proven[value_id] = (*proof, load[2])
+    return {value_id: proof for value_id, proof in proven.items() if value_id not in ambiguous}
 
 
 def _propagate_scalar_dtypes(functions) -> None:
@@ -489,6 +705,11 @@ def _propagate_scalar_dtypes(functions) -> None:
                 TENSOR_METADATA_RESULT_BINDING
             ).latest(row)[2]
         }
+        # The selected pool's metadata loads read explicit int32 storage even
+        # though the general heap-load lane must settle provisional dtypes.
+        selected_metadata_loads = _selected_metadata_load_widths(
+            book, scope, function.name, instructions,
+        )
         declared_load_ids = {
             int(instruction.res.id) for instruction in instructions
             if instruction.op == "Load" and instruction.res is not None
@@ -509,7 +730,7 @@ def _propagate_scalar_dtypes(functions) -> None:
             and dtype_of.get(int(instruction.res.id), "") in _DECLARED_LITERAL_DTYPES
             and (not instruction.args or address_base.get(int(instruction.args[0].id))
                  not in heap_element_of)
-        }
+        } | selected_metadata_loads.keys()
 
         def declared_float(instruction) -> str | None:
             """The widest float width the non-literal operands declare.
@@ -527,6 +748,15 @@ def _propagate_scalar_dtypes(functions) -> None:
                 if int(value.id) not in weak_literal_ids
                 for spelling in (dtype_of.get(int(value.id)),)
             ))
+
+        # Latch conversions the SSA builder declared to follow their loop
+        # header (``_carried_integer_narrowing``): result id -> header id.
+        header_following = {
+            int(instruction.res.id): int(instruction.attributes["carried_header_id"])
+            for instruction in instructions
+            if instruction.op == "Cast" and instruction.res is not None
+            and instruction.attributes.get("carried_header_id") is not None
+        }
 
         for _ in range(max(1, len(instructions))):
             changed = False
@@ -566,6 +796,31 @@ def _propagate_scalar_dtypes(functions) -> None:
                         inferred = None
                 elif instruction.op == "Cast":
                     inferred = instruction.attributes.get("target_dtype")
+                    # A latch conversion declared by the SSA builder
+                    # (``carried_header_id``) targets its header's width,
+                    # not a width of its own: it follows the settled header.
+                    header_id = instruction.attributes.get("carried_header_id")
+                    header_dtype = (
+                        None if header_id is None
+                        else dtype_of.get(int(header_id))
+                    )
+                    if header_dtype in integers and header_dtype != inferred:
+                        from .ssa_call_input_adapters import (
+                            _numeric_conversion_attributes,
+                        )
+
+                        instruction.attributes.update(
+                            target_dtype=header_dtype,
+                            **_numeric_conversion_attributes(
+                                dtype_of.get(
+                                    int(instruction.args[0].id),
+                                    instruction.args[0].dtype,
+                                ),
+                                header_dtype,
+                            ),
+                        )
+                        width_decisions.pop(result_id, None)
+                        inferred = header_dtype
                 elif instruction.op in {"Phi", "phi"}:
                     # A merge is storage selection, not numeric promotion.
                     # Metrics.hard_failure's incoming bool slots settle after
@@ -576,7 +831,17 @@ def _propagate_scalar_dtypes(functions) -> None:
                     incoming = instruction.attributes.get("incoming")
                     incoming_values = (tuple(value for _, value in incoming)
                                        if incoming else tuple(instruction.args))
-                    incoming_types = {dtype_of.get(int(value.id)) for value in incoming_values}
+                    # A latch Cast that follows this header carries the
+                    # header's own width back; the header is decided by
+                    # its other incomings (its seed), as it was minted.
+                    seeded = tuple(
+                        value for value in incoming_values
+                        if header_following.get(int(value.id)) != result_id
+                    )
+                    incoming_types = {
+                        dtype_of.get(int(value.id))
+                        for value in (seeded or incoming_values)
+                    }
                     if len(incoming_types) == 1 and None not in incoming_types:
                         inferred = next(iter(incoming_types))
                 elif instruction.op == "Load" and instruction.args:
@@ -747,7 +1012,7 @@ def _propagate_scalar_dtypes(functions) -> None:
                     "ssa_value cell on the book"
                 )
             if decision is IntegerWidthDecision.KEPT_DECLARED:
-                provenance = Derived((source_cell,))
+                provenance = Derived((source_cell, *selected_metadata_loads.get(result_id, ())))
             else:
                 provenance = Novel(INFERRED_INTEGER_WIDEN, (source_cell,))
             book.post(

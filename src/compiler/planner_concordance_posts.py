@@ -36,6 +36,104 @@ def _class_proves_value(book: Any, class_cell: Any, value_cell: Any) -> bool:
     return False
 
 
+def post_bound_display_rows(edges: Any, wrappers: Any, book: Any) -> None:
+    """Publish element layout when every incoming edge passes a fresh scalar display."""
+    from collections import defaultdict
+
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import (
+        LINKED_VALUE_ABI_SETTLEMENT, PROCESS_GRAPH_OPERANDS, VALUE_TYPE_ABI,
+    )
+    from .identity_concordance import concord_sequence_row_dtypes
+    from .process_graph_facts import operands
+
+    incoming = defaultdict(list)
+    for caller, actual, callee, formal in edges:
+        data = callee.nodes.get(int(formal)) or {}
+        if (data.get("attributes") or {}).get("binding_kind") != "parameter":
+            continue
+        consumers = tuple(data.get("children") or ())
+        if len(consumers) != 1:
+            continue
+        consumer, role = consumers[0]
+        attrs = callee.nodes[int(consumer)].get("attributes") or {}
+        if (role == "arg:0" and attrs.get("producer_kind") == "aggregate_materialization"
+                and tuple(attrs.get("materialized_source_value_ids") or ()) == (int(formal),)):
+            incoming[(id(callee), int(formal))].append((caller, int(actual)))
+
+    def arm(graph, value_id):
+        scope = graph.graph.get("lexical_read_scope")
+        ref = book.latest_ref(VALUE_TYPE_ABI, (scope, value_id)) if scope else None
+        if ref is not None:
+            fact = book.page(VALUE_TYPE_ABI).cell(ref.row, ref.column)
+            arms = tuple(getattr(fact, "physical_alternatives", ()))
+            if len(arms) == 1:
+                return ref, arms[0]
+        return None, None
+
+    def display_evidence(graph, value_id, formal_arm):
+        data = graph.nodes.get(value_id) or {}
+        expr = data.get("expr_obj")
+        uses = tuple(data.get("children") or ())
+        if not isinstance(expr, ast.List) or not expr.elts or len(uses) != 1:
+            return ()
+        call_id, role = uses[0]
+        call = graph.nodes[int(call_id)].get("expr_obj")
+        # The display is made at this argument. An aliased or mutated list
+        # cannot borrow the types of the elements that initialized it.
+        if not isinstance(call, ast.Call) or not str(role).startswith("arg:"):
+            return ()
+        if not any(ast.dump(expr, include_attributes=True) ==
+                   ast.dump(argument, include_attributes=True) for argument in call.args):
+            return ()
+        wrapper = wrappers[id(graph)]
+        source = node_identity_cell(wrapper, value_id, book=book)
+        display_abi, display_arm = arm(graph, value_id)
+        if (source not in formal_arm.source_cells or display_arm is None
+                or display_arm.identity != "builtins.list" or display_arm.storage != "span"
+                or display_arm.rank != 1 or display_arm.dtype != formal_arm.dtype):
+            return ()
+        members, operand = operands(wrapper, value_id)
+        if (operand.page != PROCESS_GRAPH_OPERANDS or len(members) != len(expr.elts)
+                or any(role != "elts" for _, role in members)):
+            return ()
+        call_edges, call_operand = operands(wrapper, int(call_id))
+        if (call_operand.page != PROCESS_GRAPH_OPERANDS
+                or (source, str(role)) not in call_edges):
+            return ()
+        proof = [source, display_abi, operand, call_operand]
+        scalar_class = {"int64": "builtins.int", "float64": "builtins.float",
+                        "bool": "builtins.bool"}[formal_arm.dtype]
+        for leaf, _ in members:
+            leaf_id = int(leaf.row[1])
+            leaf_abi, leaf_arm = arm(graph, leaf_id)
+            if (leaf != node_identity_cell(wrapper, leaf_id, book=book)
+                    or leaf_arm is None or leaf_arm.identity != scalar_class
+                    or leaf_arm.storage != "scalar" or leaf_arm.rank != 0
+                    or leaf_arm.dtype != formal_arm.dtype or leaf_arm.shape != ()
+                    or leaf not in {cell for cell, _ in book.edges_into(leaf_abi)}):
+                return ()
+            proof.extend((leaf, leaf_abi, *leaf_arm.source_cells))
+        return tuple(proof)
+
+    for (graph_key, formal), sources in incoming.items():
+        wrapper = wrappers[graph_key]
+        formal_abi, formal_arm = arm(wrapper.G, formal)
+        if (formal_arm is None or formal_arm.identity != "builtins.list"
+                or formal_arm.storage != "span" or formal_arm.rank != 1
+                or formal_arm.dtype not in {"int64", "float64", "bool"}):
+            continue
+        receipts = [display_evidence(caller, actual, formal_arm) for caller, actual in sources]
+        if all(receipts):
+            causes = (node_identity_cell(wrapper, formal, book=book), formal_abi,
+                      *(cell for receipt in receipts for cell in receipt))
+            concord_sequence_row_dtypes(
+                wrapper.G.graph["lexical_read_scope"], {formal: (formal_arm.dtype,)},
+                source="fresh scalar display call arguments",
+                sources=tuple(dict.fromkeys(causes)), stage=LINKED_VALUE_ABI_SETTLEMENT,
+            )
+
+
 def materialized_sequence_row_dtype(
     graph: Any, node_id: int,
 ) -> tuple[str | None, tuple[Any, ...]]:
@@ -131,6 +229,27 @@ def materialized_sequence_row_dtype(
     attrs = graph.G.nodes[node_id].get("attributes") or {}
     source_data = graph.G.nodes[source_id]
     source_attrs = source_data.get("attributes") or {}
+    attrs = graph.G.nodes[node_id].get("attributes") or {}
+    bound_row = book.latest_ref(SEQUENCE_ROW_DTYPE, (tuple(lexical_scope), source_id))
+    if bound_row is not None and source_attrs.get("binding_kind") == "parameter":
+        incoming_fact = book.page(SEQUENCE_ROW_DTYPE).cell(bound_row.row, bound_row.column)
+        if (isinstance(incoming_fact, tuple) and len(incoming_fact) == 2
+                and incoming_fact[1] == "fresh scalar display call arguments"
+                and incoming_fact[0] in (("int64",), ("float64",), ("bool",))
+                and attrs.get("producer_kind") == "aggregate_materialization"
+                and attrs.get("sequence_column_count") == 1
+                and not attrs.get("sequence_key_columns")
+                and tuple(attrs.get("materialized_source_value_ids") or ()) == (source_id,)
+                and arguments[0] in {cell for cell, _ in book.edges_into(bound_row)}):
+            causes = tuple(dict.fromkeys((materializer, identity, operand, arguments[0], bound_row)))
+            row = concord_sequence_row_dtypes(
+                tuple(lexical_scope), {node_id: incoming_fact[0]},
+                source="bound scalar display materialization", sources=causes,
+                stage=PLANNER_HIERARCHY,
+            )
+            ref = book.latest_ref(SEQUENCE_ROW_DTYPE, (tuple(lexical_scope), node_id))
+            if row == incoming_fact[0] and ref is not None:
+                return row[0], (ref, *causes)
     binding_page = book.page(NAME_BINDING)
     specialization_page = book.page(PLANNER_SPECIALIZATION_PAGE)
     formal_bindings = tuple(
@@ -1112,6 +1231,7 @@ def _post_identity_table_mutation(
 def _post_copy_planner_specializations(
     specialized: Any, specializations: Mapping[str, Any],
     specialization_cells: Mapping[str, tuple],
+    specialization_dtypes: Mapping[str, str] | None = None,
 ) -> None:
     """The rows of one callee COPY: a literal argument of its callsite
     (``SpecializationFact(value, LITERAL)`` from the argument cells the
@@ -1139,9 +1259,16 @@ def _post_copy_planner_specializations(
                         cell.row, cell.column,
                     ).value
                     break
+        # A declared argument's dtype is part of its literal (see
+        # ``SpecializationFact.dtype``); a default has no callsite
+        # declaration, so it carries none.
+        dtype = (
+            dict(specialization_dtypes or {}).get(str(parameter))
+            if source is SpecializationSource.LITERAL else None
+        )
         _post_planner_specialization(
-            specialized, str(parameter), SpecializationFact(value, source),
-            cells,
+            specialized, str(parameter),
+            SpecializationFact(value, source, dtype), cells,
         )
     _materialize_planner_specializations(specialized)
 
@@ -1169,6 +1296,137 @@ def _materialize_planner_specializations(graph: Any) -> None:
         if isinstance(fact, SpecializationFact):
             view[str(row[1])] = fact.value
     graph.G.graph["planner_specializations"] = view
+
+
+def carry_function_shell_specializations(source: Any, shell: Any) -> None:
+    """A function's own shell restates its function-table graph's
+    ``planner_specialization`` facts as rows of its own scope.
+
+    Program: GLSL ``atomicAdd(uwords[0], 1u)`` at expansion depth 0.  Main
+    passes ``__glsl_literal_0: 'int32' = 0`` and ``__glsl_literal_1:
+    'uint32' = 1``; ``_propagate_callsite_planner_specializations`` posted
+    ``index = 0 (int32)`` and ``value = 1 (uint32)`` under the table graph's
+    scope.  ``extract_clean_process_subgraph`` cut the function shell with a
+    fresh read-scope fork and a copy of the graph's
+    ``planner_specializations`` dict, but this page does not read through a
+    fork (``READ_THROUGH_EXCLUDED_PAGES``: a copy states its own).  Wrong
+    record: the shell's dict folded both formals while its page held no row,
+    so the declared widths were lost and the literals materialized int64
+    ("exact integer domain='uint32'").  Rule: the shell IS that function's
+    body, not a callsite variant, so each latest fact of the source scope is
+    posted under the shell's scope, DERIVED from the source cell, and the
+    dict is rebuilt as the page's view.
+    """
+
+    from .concordance_declarations import PLANNER_SPECIALIZATION_PAGE
+    from .identity_concordance import current_identity_book
+
+    origin = source.G.graph.get("lexical_read_scope")
+    scope = shell.G.graph.get("lexical_read_scope")
+    if origin is None or scope is None or tuple(origin) == tuple(scope):
+        return
+    book = current_identity_book()
+    page = book.pages.get(PLANNER_SPECIALIZATION_PAGE.name)
+    if page is None:
+        return
+    for row in page.scope_rows(tuple(origin)):
+        fact = page.latest(row)
+        cell = book.latest_ref(PLANNER_SPECIALIZATION_PAGE, row)
+        if fact is None or cell is None:
+            continue
+        _post_planner_specialization(shell, str(row[1]), fact, (cell,))
+    _materialize_planner_specializations(shell)
+
+
+def planner_specialization_dtypes(metadata: Mapping[str, Any]) -> dict[str, str]:
+    """The declared dtype of each formal of this copy that a DECLARED
+    literal argument specialized (``SpecializationFact.dtype``), read from
+    the copy's ``planner_specialization`` rows.  A formal whose latest fact
+    declares no dtype has no entry."""
+
+    from .concordance_declarations import (
+        PLANNER_SPECIALIZATION_PAGE, SpecializationFact,
+    )
+    from .identity_concordance import current_identity_book
+
+    scope = metadata.get("lexical_read_scope")
+    page = current_identity_book().pages.get(PLANNER_SPECIALIZATION_PAGE.name)
+    if scope is None or page is None:
+        return {}
+    dtypes: dict[str, str] = {}
+    for row in page.scope_rows(tuple(scope)):
+        fact = page.latest(row)
+        if isinstance(fact, SpecializationFact) and fact.dtype is not None:
+            dtypes[str(row[1])] = str(fact.dtype)
+    return dtypes
+
+
+def declared_specialization_dtype(graph: Any, node_id: int) -> str | None:
+    """The dtype a DECLARED literal argument gave ``node_id``.
+
+    A planner-fed Input reads its own ``planner_specialization`` row.  The
+    structural fold turns that Input into a constant in place, so the
+    constant is still the value the formal's first ``name_binding``
+    version names in this copy's scope; it reads that formal's row, when
+    the fact is the same literal.  (``proven_literal`` is keyed by function
+    name, shared by every copy, so its causes do not name this copy's
+    specialization.)"""
+
+    from .concordance_declarations import (
+        NAME_BINDING, PLANNER_SPECIALIZATION_PAGE, BindingFact,
+        SpecializationFact,
+    )
+    from .identity_concordance import current_identity_book
+
+    node_id = int(node_id)
+    if node_id not in graph.G:
+        return None
+    book = current_identity_book()
+    data = graph.G.nodes[node_id]
+    scope = graph.G.graph.get("lexical_read_scope")
+    binding = (data.get("attributes") or {}).get("binding_name")
+    if str(data.get("type") or "").casefold() == "input":
+        if scope is None or binding is None:
+            return None
+        page = book.pages.get(PLANNER_SPECIALIZATION_PAGE.name)
+        fact = (
+            page.latest((tuple(scope), str(binding)))
+            if page is not None
+            and book.latest_ref(
+                PLANNER_SPECIALIZATION_PAGE, (tuple(scope), str(binding)),
+            ) is not None
+            else None
+        )
+        return (
+            str(fact.dtype)
+            if isinstance(fact, SpecializationFact) and fact.dtype is not None
+            else None
+        )
+    attributes = data.get("attributes") or {}
+    if scope is None or not attributes.get("structural_specialization"):
+        return None
+    literal = attributes.get("value")
+    page = book.pages.get(PLANNER_SPECIALIZATION_PAGE.name)
+    if page is None:
+        return None
+    value_ids = {node_id, int(data.get("value_id", node_id))}
+    dtypes = set()
+    for row in page.scope_rows(tuple(scope)):
+        fact = page.latest(row)
+        if not (
+            isinstance(fact, SpecializationFact)
+            and fact.dtype is not None
+            and type(fact.value) is type(literal)
+            and fact.value == literal
+        ):
+            continue
+        binding_row = (row[0], row[1], 0)
+        if book.latest_ref(NAME_BINDING, binding_row) is None:
+            continue
+        binding = book.page(NAME_BINDING).latest(binding_row)
+        if isinstance(binding, BindingFact) and int(binding.value_id) in value_ids:
+            dtypes.add(str(fact.dtype))
+    return next(iter(dtypes)) if len(dtypes) == 1 else None
 
 
 def _callsite_descriptor_receipt(descriptor: Any) -> Any:

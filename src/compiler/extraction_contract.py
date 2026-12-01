@@ -15,7 +15,7 @@ import sysconfig
 import threading
 from typing import Any, Iterable, Mapping
 import types
-from importlib.machinery import BuiltinImporter
+from importlib.machinery import BuiltinImporter, FrozenImporter
 import yaml
 
 
@@ -934,12 +934,63 @@ def record_row_columns(
 
 
 @dataclass(frozen=True, slots=True)
+class ProgramABIKernelLibrary:
+    """Informed consent to compile an entry's whole type matrix.
+
+    Owner's rule (2026-11-26): a vague entry type is never silently
+    compiled as every type.  An author who does want the kernel library
+    states it here, with the exact number of versions per lane the matrix
+    requires (``versions: {llvm: 12, c: 11, fortran: 7}`` for one untyped
+    parameter); a count that disagrees with the matrix is refused.
+    """
+
+    function: str
+    versions: Mapping[str, int]
+
+    def receipt(self) -> dict[str, Any]:
+        return {"function": self.function, "versions": dict(self.versions)}
+
+
+@dataclass(frozen=True, slots=True)
+class ProgramABITensorIndexDispatch:
+    """The concrete source implementation admitted for vector subscripting."""
+
+    function: str
+    factory: str
+    backend: str
+    getitem: str
+    result: str
+
+    def __post_init__(self) -> None:
+        if not self.function or not all(part.isidentifier() for part in self.function.split(".")):
+            raise ExtractionContractError("tensor index dispatch requires an exact function")
+        if (
+            self.factory != "src.common.tensors.compression.octet_lz._tensor"
+            or self.backend != "src.common.tensors.numpy_backend.NumPyTensorOperations"
+            or self.getitem != "src.common.tensors.abstraction.AbstractTensor.__getitem__"
+            or self.result != "owned_rank_one_int64_tensor"
+        ):
+            raise ExtractionContractError("unsupported source tensor index dispatch contract")
+
+    def receipt(self) -> dict[str, str]:
+        return {
+            "function": self.function,
+            "factory": self.factory,
+            "backend": self.backend,
+            "getitem": self.getitem,
+            "result": self.result,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ProgramABIContract:
     """Typed host/native boundary independent of Python object identity."""
 
     records: Mapping[str, ProgramABIRecord] = field(default_factory=dict)
     bindings: tuple[ProgramABIBinding, ...] = ()
     values: tuple[ProgramABIValueBinding, ...] = ()
+    kernel_libraries: tuple[ProgramABIKernelLibrary, ...] = ()
+    tensor_index_dispatch: tuple[ProgramABITensorIndexDispatch, ...] = ()
 
     @classmethod
     def from_mapping(cls, raw: Any) -> "ProgramABIContract":
@@ -947,7 +998,9 @@ class ProgramABIContract:
             return cls()
         if not isinstance(raw, Mapping):
             raise ExtractionContractError("program_abi must be a mapping")
-        extra = sorted(set(raw) - {"records", "bindings", "values"})
+        extra = sorted(set(raw) - {
+            "records", "bindings", "values", "kernel_libraries", "tensor_index_dispatch",
+        })
         if extra:
             raise ExtractionContractError(
                 f"program_abi has unknown fields {extra}"
@@ -1111,7 +1164,61 @@ class ProgramABIContract:
                 expectations[0],
                 expectations,
             ))
-        return cls(records, tuple(bindings), tuple(values))
+        raw_libraries = raw.get("kernel_libraries", [])
+        if not isinstance(raw_libraries, list):
+            raise ExtractionContractError("program_abi.kernel_libraries must be a list")
+        libraries = []
+        for index, library_raw in enumerate(raw_libraries):
+            location = f"program_abi.kernel_libraries[{index}]"
+            if not isinstance(library_raw, Mapping) or set(library_raw) != {
+                "function", "versions",
+            }:
+                raise ExtractionContractError(
+                    f"{location} must define exactly function and versions"
+                )
+            versions_raw = library_raw["versions"]
+            if not isinstance(versions_raw, Mapping) or not versions_raw or any(
+                not isinstance(count, int) or isinstance(count, bool) or count <= 0
+                for count in versions_raw.values()
+            ):
+                raise ExtractionContractError(
+                    f"{location}.versions must map each lane to its positive "
+                    "number of versions"
+                )
+            libraries.append(ProgramABIKernelLibrary(
+                str(library_raw["function"]),
+                {str(lane): int(count) for lane, count in versions_raw.items()},
+            ))
+        raw_index_dispatch = raw.get("tensor_index_dispatch", [])
+        if not isinstance(raw_index_dispatch, list):
+            raise ExtractionContractError("program_abi.tensor_index_dispatch must be a list")
+        index_dispatch = []
+        for item in raw_index_dispatch:
+            if not isinstance(item, Mapping) or set(item) != {
+                "function", "factory", "backend", "getitem", "result",
+            } or any(not isinstance(value, str) for value in item.values()):
+                raise ExtractionContractError(
+                    "tensor index dispatch requires function, factory, backend, getitem and result strings"
+                )
+            index_dispatch.append(ProgramABITensorIndexDispatch(**item))
+        if len({item.function for item in index_dispatch}) != len(index_dispatch):
+            raise ExtractionContractError("duplicate source function in tensor index dispatch")
+        return cls(records, tuple(bindings), tuple(values), tuple(libraries), tuple(index_dispatch))
+
+    def kernel_library_for(
+        self, function_name: str, *, method_owner: str | None = None,
+    ) -> ProgramABIKernelLibrary | None:
+        """The entry's kernel-library consent, if the contract states one."""
+
+        found = tuple(
+            library for library in self.kernel_libraries
+            if binding_names_function(library.function, function_name, method_owner)
+        )
+        if len(found) > 1:
+            raise ExtractionContractError(
+                f"program_abi.kernel_libraries names {function_name!r} more than once"
+            )
+        return found[0] if found else None
 
     def records_for_function(
         self,
@@ -1169,6 +1276,12 @@ class ProgramABIContract:
             },
             "bindings": [binding.receipt() for binding in self.bindings],
             "values": [binding.receipt() for binding in self.values],
+            **({"kernel_libraries": [
+                library.receipt() for library in self.kernel_libraries
+            ]} if self.kernel_libraries else {}),
+            **({"tensor_index_dispatch": [
+                item.receipt() for item in self.tensor_index_dispatch
+            ]} if self.tensor_index_dispatch else {}),
         }
 
 
@@ -1576,6 +1689,15 @@ class ExtractionContract:
             getattr(module_spec, "origin", None) == "built-in"
             and getattr(module_spec, "loader", None) is BuiltinImporter
         )
+        # A frozen standard-library module (genericpath, ntpath, os, ...)
+        # reports a pseudo-filename such as "<frozen genericpath>". That is
+        # not a path: resolved against the working directory it lands inside
+        # the repository root and the definition was classified as
+        # repository_python with no source. The loaded spec is the evidence.
+        frozen_stdlib_module = (
+            getattr(module_spec, "origin", None) == "frozen"
+            and getattr(module_spec, "loader", None) is FrozenImporter
+        )
 
         resolved = Path(origin).resolve() if origin else None
         if module == "builtins":
@@ -1588,6 +1710,8 @@ class ExtractionContract:
             classification = "native_extension"
         elif not origin and native_builtin_module:
             classification = "native_extension"
+        elif frozen_stdlib_module:
+            classification = "stdlib_python"
         elif (
             resolved is not None
             and self.declared_sources.get(resolved) is not None

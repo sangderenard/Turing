@@ -15,12 +15,15 @@ the owner explicitly releases request/result payloads after reconciliation.
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import sys
 
 
 _MODULES = {}
-DEFAULT_NODUS_TOOLS = Path(__file__).resolve().parents[3] / "nodus" / "tools"
+# Managed checkouts are nested under srv/state/content rather than beside
+# Nodus. The host may name the exact installed tools directory explicitly.
+DEFAULT_NODUS_TOOLS = Path(os.environ.get("NODUS_TOOLS", Path(__file__).resolve().parents[3] / "nodus" / "tools"))
 # A measured full Studio scene is 28,460,700 raw JSON bytes, about 38 MB when
 # base64-wrapped. The existing store's 32 MiB default cannot retain that product.
 # Explicitly configure result PayloadStore(max_bytes=SCENE_PRODUCT_MAX_BYTES).
@@ -96,6 +99,13 @@ class StudioProductDispatcher:
         self.authorize, self.build_scene = authorize, build_scene
         self._retained = {}
 
+    def receive_request(self, loan, handle, raw, *, digest):
+        """Deliver bytes from the authenticated engine for the host's current OFFER."""
+        key = _values(loan.values(), 7)
+        if type(handle) is not int or handle != key[3]:
+            raise ValueError("Studio request handle differs from the current loan")
+        self.requests.receive(handle, _request_identity(self.prefix, key), raw, digest=digest)
+
     def dispatch(self, loan):
         identity = _result_identity(self.prefix, loan.values())
         key = tuple(loan.values())
@@ -133,12 +143,13 @@ class StudioProductProducer:
     A terminal decision is cached, so repeated ROUTEs cannot create another job.
     """
 
-    def __init__(self, contract, *, prefix, results, commit):
+    def __init__(self, contract, *, prefix, results, commit, await_delivery=False):
         self.contract = _values(contract, 4)
         _request_identity(prefix, self.contract)
         if not callable(commit):
             raise TypeError("An authorized producer commit callback is required")
         self.prefix, self.results, self.commit = prefix, results, commit
+        self.await_delivery = await_delivery
         self.admitted_seen = False
         self.result_handle = None
         self.uncertain = False
@@ -153,6 +164,16 @@ class StudioProductProducer:
         if identifier == self.contract[0]:
             self.admitted_seen = True
 
+    def receive_result(self, peer, handle, raw, *, digest):
+        """Resume the authenticated host's exact pending result on the peer's polling thread."""
+        result = peer.held_result
+        if (not self.await_delivery or peer.closed or peer.error is not None or self.uncertain
+                or result is None or result[:4] != self.contract
+                or type(handle) is not int or handle != result[7]):
+            return False
+        self.results.receive(handle, _result_identity(self.prefix, result[:7]), raw, digest=digest)
+        return peer.reconsider(result)
+
     def route(self, result):
         result = _values(result, 8)
         if result[:4] != self.contract or (self._result is not None and result != self._result):
@@ -161,7 +182,12 @@ class StudioProductProducer:
             return self._decision
         if self.uncertain:
             return 0
-        product = self.results.read(result[7], _result_identity(self.prefix, result[:7]))
+        try:
+            product = self.results.read(result[7], _result_identity(self.prefix, result[:7]))
+        except FileNotFoundError:
+            if self.await_delivery:
+                return 0
+            raise
         self._result, self.result_handle = result, result[7]
         try:
             decision = self.commit(product)

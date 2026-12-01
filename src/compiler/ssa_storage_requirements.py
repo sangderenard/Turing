@@ -275,7 +275,8 @@ def public_owned_sequence_returns(
     """Read the completed source return, descriptor, and heap owner chain."""
 
     from .concordance_declarations import (
-        PUBLIC_OWNED_SEQUENCE_RETURN, SOURCE_OWNED_SEQUENCE_RETURN, RECORD_OWNED_RETURN_PROJECTION,
+        PUBLIC_OWNED_SEQUENCE_RETURN, SOURCE_OWNED_SEQUENCE_RETURN, RECORD_OWNED_RETURN_PROJECTION, LOCAL_BYTEARRAY_RETURN,
+        FORWARDED_LOCAL_BYTES_RETURN,
         PublicOwnedSequenceReturn, SourceOwnedSequenceReturn,
     )
     from .identity_concordance import CorrelationTable
@@ -309,7 +310,19 @@ def public_owned_sequence_returns(
         fact = page.cell(cell.row, cell.column)
         if not isinstance(fact, PublicOwnedSequenceReturn):
             continue
-        if fact.source_cell.page == RECORD_OWNED_RETURN_PROJECTION:
+        if fact.source_cell.page == FORWARDED_LOCAL_BYTES_RETURN:
+            from .source_forwarded_local_bytes import validated_public_return
+            forwarded = validated_public_return(module, cell)
+            if forwarded is None:
+                continue
+            source_return_slot = forwarded.return_slot
+        elif fact.source_cell.page == LOCAL_BYTEARRAY_RETURN:
+            from .source_local_bytearray_return import validated_public_return
+            local = validated_public_return(module, cell)
+            if local is None:
+                continue
+            source_return_slot = local.return_slot
+        elif fact.source_cell.page == RECORD_OWNED_RETURN_PROJECTION:
             from .source_owned_record_projection_validation import validated_record_public_owned_return
             validated = validated_record_public_owned_return(module, cell)
             if validated is None:

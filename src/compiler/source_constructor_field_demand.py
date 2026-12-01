@@ -3,8 +3,8 @@
 import ast
 
 from .concordance_declarations import (
-    CLASS_DECLARATION, CLASS_METHOD_DECLARATION, FUNCTION_ADDRESS,
-    PROCESS_GRAPH_OPERANDS, REDUCTION, SOURCE_ACTIVITY_CALL,
+    CANONICAL_RELABEL, CLASS_DECLARATION, CLASS_METHOD_DECLARATION,
+    FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS, REDUCTION, SOURCE_ACTIVITY_CALL,
     SOURCE_CALL_OBJECT_ALIAS, SOURCE_CONSTRUCTOR_FIELD_EFFECT_DEMAND,
     SOURCE_FUNCTION_EXIT_FIELD_STATE,
     SOURCE_VALUE_CLASS,
@@ -12,6 +12,33 @@ from .concordance_declarations import (
 from .control_activity import binding
 from .identity_concordance import Derived, Mode, current_identity_book
 from ..transmogrifier.function_table import function_address_identity
+
+
+def source_constructor_declaration(book, class_cell):
+    """Read the class declaration that proved a source construction."""
+    if class_cell is None or class_cell.page != SOURCE_VALUE_CLASS:
+        return None
+    fact = book.page(SOURCE_VALUE_CLASS).cell(class_cell.row, class_cell.column)
+    if (
+        not isinstance(fact, tuple)
+        or len(fact) != 3
+        or fact[2] != 'source class construction'
+    ):
+        return None
+    declarations = set()
+    pending = [class_cell]
+    seen = set()
+    while pending:
+        cell = pending.pop()
+        if cell in seen:
+            continue
+        seen.add(cell)
+        for source, stage in book.edges_into(cell):
+            if source.page == CLASS_DECLARATION:
+                declarations.add(source)
+            elif stage == CANONICAL_RELABEL and source.page == SOURCE_VALUE_CLASS:
+                pending.append(source)
+    return next(iter(declarations)) if len(declarations) == 1 else None
 
 
 def candidate_constructor_field_demands(function_table, *, book):
@@ -36,21 +63,18 @@ def candidate_constructor_field_demands(function_table, *, book):
             class_cell = book.latest_ref(SOURCE_VALUE_CLASS, (scope, call_id))
             if class_cell is None:
                 continue
-            class_fact = book.page(SOURCE_VALUE_CLASS).cell(
-                class_cell.row, class_cell.column)
-            if (not isinstance(class_fact, tuple) or len(class_fact) != 3
-                    or class_fact[2] != 'source class construction'):
+            class_decl = source_constructor_declaration(book, class_cell)
+            if class_decl is None:
                 continue
-            class_name = str(class_fact[0])
-            class_decl = book.latest_ref(CLASS_DECLARATION,
-                                         (scope[0], class_name))
+            class_name = book.page(CLASS_DECLARATION).cell(
+                class_decl.row, class_decl.column).class_name
             method = book.latest_ref(CLASS_METHOD_DECLARATION,
-                                     (scope[0], class_name, '__init__'))
-            if class_decl is None or method is None:
+                                     (*class_decl.row, '__init__'))
+            if method is None:
                 continue
             method_fact = book.page(CLASS_METHOD_DECLARATION).cell(
                 method.row, method.column)
-            init_scope = (scope[0], method_fact.graph_identity)
+            init_scope = (method.row[0], method_fact.graph_identity)
             init_entry = by_scope.get(init_scope)
             if (init_entry is None or not method_fact.parameters
                     or method_fact.parameters[0] != 'self'):
@@ -160,22 +184,20 @@ def constructor_initializer(caller, scope, call_id, by_scope, *, book):
     class_cell = book.latest_ref(SOURCE_VALUE_CLASS, (scope, int(call_id)))
     if class_cell is None:
         return None
-    class_fact = book.page(SOURCE_VALUE_CLASS).cell(
-        class_cell.row, class_cell.column)
-    if (not isinstance(class_fact, tuple) or len(class_fact) != 3
-            or class_fact[2] != 'source class construction'):
+    class_decl = source_constructor_declaration(book, class_cell)
+    if class_decl is None:
         return None
-    class_name = str(class_fact[0])
-    class_decl = book.latest_ref(CLASS_DECLARATION, (scope[0], class_name))
+    class_name = book.page(CLASS_DECLARATION).cell(
+        class_decl.row, class_decl.column).class_name
     method = book.latest_ref(CLASS_METHOD_DECLARATION,
-                             (scope[0], class_name, '__init__'))
-    if (class_decl is None or method is None
-            or book.latest_ref(CLASS_METHOD_DECLARATION, (
-                scope[0], class_name, '__new__')) is not None):
+                             (*class_decl.row, '__init__'))
+    if method is None or book.latest_ref(
+        CLASS_METHOD_DECLARATION, (*class_decl.row, '__new__'),
+    ) is not None:
         return None
     method_fact = book.page(CLASS_METHOD_DECLARATION).cell(
         method.row, method.column)
-    init_scope = (scope[0], method_fact.graph_identity)
+    init_scope = (method.row[0], method_fact.graph_identity)
     init_entry = by_scope.get(init_scope)
     if (init_entry is None or not method_fact.parameters
             or method_fact.parameters[0] != 'self'):

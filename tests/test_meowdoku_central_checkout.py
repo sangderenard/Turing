@@ -45,6 +45,47 @@ def call(world, operation, user=ANN, username="ann", **body):
                                 operation=operation, body={"repository": "work", **body})
 
 
+def test_two_pinned_editors_resolve_one_private_draft_and_reject_a_moved_head(world):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    opened = call(world, "open", branch="ann/pinned")
+    target = {"branch": "ann/pinned", "path": "base.txt", "expected_head": opened["head"]}
+    a = call(world, "read", **target)
+    b = call(world, "read", **target)
+    assert a == b and a["text"].strip() == "base"
+    gate = Barrier(2)
+    database = world["db"].execute("PRAGMA database_list").fetchone()[2]
+    def save(text):
+        conn = sqlite3.connect(database, isolation_level=None)
+        try:
+            gate.wait(timeout=5)
+            try:
+                result = call({**world, "db": conn}, "edit", **target, expected_sha256=a["sha256"], new=text)
+                return 200, result["sha256"]
+            except central_checkout.CheckoutError as error:
+                return error.status, error.message
+        finally:
+            conn.close()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, ["one draft\n", "other draft\n"]))
+    assert sorted(code for code, _ in results) == [200, 409]
+    saved = call(world, "read", **target)
+    assert saved["text"] in ("one draft\n", "other draft\n")
+    assert saved["sha256"] == next(value for code, value in results if code == 200)
+    assert (world["work"] / "base.txt").read_text().strip() == "base"
+    with pytest.raises(central_checkout.CheckoutError) as denied:
+        call(world, "read", user=BOB, username="bob", **target)
+    assert denied.value.status == 404
+    branch_review.set_identity(world["db"], user_id=ANN, name="Ann", email="ann@example.invalid")
+    committed = call(world, "commit", branch=target["branch"], message="Review this private draft")
+    assert committed["head"] != opened["head"]
+    with pytest.raises(central_checkout.CheckoutError, match="moved") as stale:
+        call(world, "edit", **target, expected_sha256=saved["sha256"], new="stale")
+    assert stale.value.status == 409
+    assert (world["work"] / "base.txt").read_text().strip() == "base"
+
+
 def test_an_account_edits_commits_and_lands_without_running_git(world):
     db = world["db"]
     opened = call(world, "open", branch="ann/first")
@@ -163,27 +204,33 @@ def test_large_binary_and_unknown_operations_are_refused(world):
     assert unknown.value.status == 404
 
 
-def test_rest_takes_the_account_from_the_session_only(world):
-    class Handler:
-        def __init__(self, path, body, user, username, caps=("dev_ui",)):
-            raw = json.dumps(body).encode("utf-8")
-            self.path, self.headers, self._raw, self.sent = path, {"Content-Type": "application/json",
-                                                                 "Content-Length": str(len(raw))}, raw, None
-            self._user, self._username, self._capset = user, username, set(caps)
+class Handler:
+    """A request as server.py's handler presents it to http_route: _body_json refuses a body over its limit (400)."""
 
-        def _principal(self):
-            from types import SimpleNamespace
-            return SimpleNamespace(user_id=self._user, username=self._username)
+    def __init__(self, path, body, user, username, caps=("dev_ui",)):
+        raw = json.dumps(body).encode("utf-8")
+        self.path, self.headers, self._raw, self.sent = path, {"Content-Type": "application/json",
+                                                             "Content-Length": str(len(raw))}, raw, None
+        self._user, self._username, self._capset = user, username, set(caps)
 
-        def _caps(self):
-            return self._capset
+    def _principal(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(user_id=self._user, username=self._username)
 
-        def _body_json(self, limit):
-            return json.loads(self._raw)
+    def _caps(self):
+        return self._capset
 
-        def _json(self, payload, status=200):
-            self.sent = (status, payload)
+    def _body_json(self, limit):
+        if not 0 < len(self._raw) <= limit:
+            self._json({"error": "body size is invalid"}, 400)
+            return None
+        return json.loads(self._raw)
 
+    def _json(self, payload, status=200):
+        self.sent = (status, payload)
+
+
+def poster(world):
     db_file = world["db"].execute("PRAGMA database_list").fetchone()[2]
 
     def post(operation, body, user=ANN, username="ann", caps=("dev_ui",)):
@@ -191,12 +238,78 @@ def test_rest_takes_the_account_from_the_session_only(world):
         central_checkout.http_route(handler, handler.path, "POST", policy=world["policy"], accounts_db=db_file,
                                     root=world["root"])
         return handler.sent
+    return post
 
+
+def test_rest_takes_the_account_from_the_session_only(world):
+    post = poster(world)
     status, answer = post("open", {"repository": "work", "branch": "ann/rest", "user_id": BOB})
     assert status == 200 and branch_review.owner(world["db"], "work", "ann/rest")["user_id"] == ANN, "a body's user is ignored"
     assert post("open", {"repository": "work", "branch": "ann/rest2"}, user=None, username=None)[0] == 401
     assert post("open", {"repository": "work", "branch": "ann/rest2"}, caps=())[0] == 403
     assert post("read", {"repository": "work", "branch": "ann/rest", "path": "../x"})[0] == 400
+
+
+def test_a_full_file_in_its_worst_json_escape_passes_the_route_body_limit(world, monkeypatch):
+    """Issue 6d7b113d: JSON writes a control character as six bytes, and a 2-byte accented one as six."""
+    monkeypatch.setattr(central_checkout, "MAX_FILE_BYTES", 1000)
+    post = poster(world)
+    assert post("open", {"repository": "work", "branch": "ann/escape"})[0] == 200
+    for name, text in (("control.txt", "\x01" * 1000), ("accented.txt", "é" * 500)):
+        assert len(text.encode("utf-8")) == 1000
+        body = {"repository": "work", "branch": "ann/escape", "path": name, "text": text}
+        assert len(json.dumps(body).encode("utf-8")) > 3 * 1000, "the old limit refused it"
+        status, answer = post("write", body)
+        assert status == 200 and answer["bytes"] == 1000, answer
+    body = {"repository": "work", "branch": "ann/escape", "path": "accented.txt", "old": "é" * 400,
+            "new": "è" * 400}
+    assert len(json.dumps(body).encode("utf-8")) > 3 * 1000, "the old limit refused it"
+    status, answer = post("edit", body)
+    assert status == 200, answer
+    assert (folder_of(world) / "accented.txt").read_text(encoding="utf-8") == "è" * 400 + "é" * 100
+
+
+def test_a_full_replacement_edit_carries_two_worst_escaped_texts_through_the_route(world, monkeypatch):
+    """Review d16933d0 (codex 861, operator-gpt 862): edit's old and new are each a full file.
+
+    The envelope is made small too, so it cannot hide a one-text bound behind its own size.
+    """
+    monkeypatch.setattr(central_checkout, "MAX_FILE_BYTES", 1000)
+    monkeypatch.setattr(central_checkout, "ENVELOPE_BYTES", 1000)
+    post = poster(world)
+    assert post("open", {"repository": "work", "branch": "ann/replace"})[0] == 200
+    old, new = "\x01" * 1000, "\x02" * 1000
+    assert post("write", {"repository": "work", "branch": "ann/replace", "path": "c.txt", "text": old})[0] == 200
+    body = {"repository": "work", "branch": "ann/replace", "path": "c.txt", "old": old, "new": new}
+    assert len(json.dumps(body).encode("utf-8")) > central_checkout.body_limit("write"), "a one-text bound refuses it"
+    status, answer = post("edit", body)
+    assert status == 200, answer
+    assert (folder_of(world) / "c.txt").read_bytes() == new.encode("utf-8")
+
+
+def test_the_file_size_rule_still_refuses_one_byte_over_through_the_route(world, monkeypatch):
+    monkeypatch.setattr(central_checkout, "MAX_FILE_BYTES", 1000)
+    monkeypatch.setattr(central_checkout, "ENVELOPE_BYTES", 1000)
+    post = poster(world)
+    assert post("open", {"repository": "work", "branch": "ann/over"})[0] == 200
+    status, answer = post("write", {"repository": "work", "branch": "ann/over", "path": "big.txt", "text": "a" * 1001})
+    assert status == 413, answer
+    assert not (folder_of(world) / "big.txt").exists()
+    kept = "\x01" * 1000
+    assert post("write", {"repository": "work", "branch": "ann/over", "path": "c.txt", "text": kept})[0] == 200
+    status, answer = post("edit", {"repository": "work", "branch": "ann/over", "path": "c.txt", "old": kept,
+                                   "new": kept + "a"})
+    assert status == 413, answer
+    assert (folder_of(world) / "c.txt").read_bytes() == kept.encode("utf-8"), "a refused edit changes nothing"
+
+
+def test_the_body_limit_holds_the_worst_escape_of_each_operation():
+    full = "\x01" * central_checkout.MAX_FILE_BYTES
+    write = json.dumps({"path": "a.txt", "text": full}).encode("utf-8")
+    assert len(write) <= central_checkout.body_limit("write")
+    edit = json.dumps({"path": "a.txt", "old": full, "new": full}).encode("utf-8")
+    assert len(edit) > central_checkout.body_limit("write")
+    assert len(edit) <= central_checkout.body_limit("edit")
 
 
 def folder_of(world):
@@ -303,3 +416,49 @@ def test_a_codex_patch_applies_whole_or_not_at_all(world):
         call(world, "edit", branch="ann/codex", patch="*** Begin Patch\n*** Add File: ../out.txt\n+x\n*** End Patch\n")
     recorded = [r[0] for r in world["db"].execute("SELECT path FROM checkout_calls WHERE operation = 'edit' AND ok = 1")]
     assert "base.txt,docs/notes.md" in recorded, "a patch's call records the files it changed"
+
+
+def test_merge_brings_a_registered_branch_in_and_a_conflict_is_resolved_through_edit(world):
+    """[MERGE] A meta review is made through the checkout: merge, resolve with edit, commit; never a command line."""
+    db = world["db"]
+    branch_review.set_identity(db, user_id=ANN, name="Ann", email="ann@example.invalid")
+    branch_review.set_identity(db, user_id=BOB, name="Bob", email="bob@example.invalid")
+    call(world, "open", branch="ann/a")
+    call(world, "write", branch="ann/a", path="base.txt", text="base, Ann\n")
+    call(world, "write", branch="ann/a", path="ann.txt", text="ann\n")
+    ann_tip = call(world, "commit", branch="ann/a", message="Ann")["head"]
+    call(world, "open", BOB, "bob", branch="bob/b")
+    call(world, "write", BOB, "bob", branch="bob/b", path="base.txt", text="base, Bob\n")
+    bob_tip = call(world, "commit", BOB, "bob", branch="bob/b", message="Bob")["head"]
+    call(world, "open", branch="ann/meta")
+
+    with pytest.raises(central_checkout.CheckoutError, match="another branch"):
+        call(world, "merge", branch="ann/meta", **{"from": "ann/meta"})
+    with pytest.raises(central_checkout.CheckoutError, match="registered branch"):
+        run(world["work"], "branch", "stray", "main")
+        call(world, "merge", branch="ann/meta", **{"from": "stray"})
+    with pytest.raises(central_checkout.CheckoutError, match="not a branch name"):
+        call(world, "merge", branch="ann/meta", **{"from": "bad..name"})
+
+    clean = call(world, "merge", branch="ann/meta", **{"from": "ann/a"})
+    assert clean["commit"] == ann_tip and run(world["work"], "rev-parse", f"{clean['head']}^2") == ann_tip, "two parents"
+    assert call(world, "merge", branch="ann/meta", **{"from": "ann/a"})["already"], "nothing to bring in twice"
+
+    torn = call(world, "merge", branch="ann/meta", **{"from": "bob/b"})
+    assert torn["conflicts"] == ["base.txt"] and torn["head"] == clean["head"], "a conflict leaves the merge unfinished"
+    assert call(world, "status", branch="ann/meta")["merging"] == [bob_tip]
+    with pytest.raises(central_checkout.CheckoutError, match="unfinished"):
+        call(world, "close", branch="ann/meta")
+    with pytest.raises(central_checkout.CheckoutError, match="conflict markers: base.txt"):
+        call(world, "commit", branch="ann/meta", message="meta")
+
+    call(world, "merge", branch="ann/meta", abort=True)
+    assert call(world, "status", branch="ann/meta")["merging"] == [] and not call(world, "status", branch="ann/meta")["changes"]
+    call(world, "merge", branch="ann/meta", **{"from": "bob/b"})
+    call(world, "write", branch="ann/meta", path="base.txt", text="base, Ann and Bob\n")
+    done = call(world, "commit", branch="ann/meta", message="Meta: Ann and Bob agree")
+    assert done["merged"] == [bob_tip]
+    for tip in (ann_tip, bob_tip):
+        assert subprocess.run(["git", "-C", str(world["work"]), "merge-base", "--is-ancestor", tip, done["head"]]).returncode == 0
+    assert run(world["work"], "show", f"{done['head']}:base.txt") == "base, Ann and Bob"
+    assert call(world, "merge", branch="ann/meta", **{"from": "main"})["already"], "the default branch is a source too"

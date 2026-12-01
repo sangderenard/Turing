@@ -2813,6 +2813,10 @@ def _static_sequence_capacity_survey(
                 and not any(isinstance(element, ast.Starred)
                             for element in expression.elts)):
             bounds.setdefault(int(node_id), len(expression.elts))
+        elif (data.get("attributes") or {}).get("variadic_positional_parameter"):
+            attrs = data["attributes"]
+            if attrs.get("source_aggregate_layout_row"):
+                bounds.setdefault(int(node_id), len(attrs["aggregate_leaf_value_ids"]))
     # Program: ``a = [1, 2]; t = a if n > 2 else [3, 4]`` then ``len(a)``
     # (corpus c271).  Wrong record: the merge (an ``aggregate_phi``) was
     # bounded, but each folded literal arm is a resident arena of its own
@@ -3233,6 +3237,690 @@ def _discarded_dict_pop(graph_obj: Any, node_id: int, storage_aliases: Mapping[i
     return receiver, arguments, (
         "mapping_pop_default_none" if len(arguments) == 2 else "mapping_pop"
     )
+
+
+APPENDED_PAIR_LAYOUT_SOURCE = "authored resident integer pair appends"
+
+
+def committed_appended_pair_sequences(graph: Any, scope: Any) -> frozenset[int]:
+    """Identify layouts published by the private pair-list proof."""
+    from .concordance_declarations import SEQUENCE_ROW_LAYOUT
+    from .identity_concordance import current_identity_book
+
+    page = current_identity_book().pages.get(SEQUENCE_ROW_LAYOUT.name)
+    if page is None or scope is None:
+        return frozenset()
+    G = getattr(graph, "G", graph)
+    return frozenset(
+        int(row[1]) for row in page.scope_rows(scope)
+        if isinstance(G.nodes.get(int(row[1]), {}).get("expr_obj"), ast.List)
+        and page.latest(row) == (((), ()), ("int64", "int64"), APPENDED_PAIR_LAYOUT_SOURCE)
+    )
+
+
+def _live_process_uses(graph, value):
+    """Require both graph projections to agree with the current operand ledger."""
+    from ..common.tensors.topological_reducer import _operand_position_scope, node_identity_cell
+    from .concordance_declarations import PROCESS_GRAPH_OPERANDS
+    from .identity_concordance import _canonical_identity_base, current_identity_book
+
+    G = getattr(graph, "G", graph)
+    if value not in G or (scope := _operand_position_scope(graph)) is None:
+        return None
+    book = current_identity_book()
+    page = book.page(PROCESS_GRAPH_OPERANDS)
+    root = _canonical_identity_base(book, node_identity_cell(graph, value))
+    recorded = {
+        (int(row[1]), role) for row in page.scope_rows(scope) if int(row[1]) in G
+        for parent, role in page.latest(row) or () if int(parent.row[-1]) == value
+        and _canonical_identity_base(book, parent) == root
+    }
+    graph_uses = {
+        (int(child), str(role)) for child, role in G.nodes[value].get("children") or ()
+    } | {
+        (int(child), str(role)) for child, data in G.nodes(data=True)
+        for parent, role in data.get("parents") or () if int(parent) == value
+    }
+    return tuple(sorted(graph_uses)) if recorded == graph_uses else None
+
+
+def _appended_pair_layout_sources(graph: Any, sequence: int):
+    """Prove the ordered scalar columns of a fresh list of appended int pairs."""
+    from .process_graph_facts import operands
+    from ..common.tensors.topological_reducer import (
+        _source_numeric_scope, node_identity_cell,
+    )
+    from .concordance_declarations import (
+        CANONICAL_RELABEL, INGESTION_VALUE, SOURCE_AGGREGATE_LAYOUT,
+        SOURCE_PYTHON_IDENTITY, SOURCE_SEQUENCE_MUTATION, SOURCE_VALUE_CLASS,
+        STATIC_REFERENCE_USE, STATIC_SYMBOL_DEFINITION,
+        SourceAggregateLayout,
+    )
+    from .identity_concordance import (
+        SHAPE_STATE_PAGE, _canonical_identity_base, _identity_bases_of,
+        concordant_shape_transformation_state, current_identity_book,
+        shape_scope_of,
+    )
+    from .source_evidence_resolver import ClassEvidence, require_class
+
+    G = graph.G
+    sequence_data = G.nodes.get(sequence, {})
+    expression = sequence_data.get("expr_obj")
+    if not isinstance(expression, ast.List) or expression.elts:
+        return None
+    book = current_identity_book()
+    shape_scope = shape_scope_of(graph)
+    source_scope = G.graph.get("authored_function_identity") or _source_numeric_scope(G)
+    aggregate_scope = G.graph.get("source_aggregate_layout_scope")
+    if aggregate_scope is None:
+        return None
+    aggregates = book.page(SOURCE_AGGREGATE_LAYOUT)
+    mutations = book.page(SOURCE_SEQUENCE_MUTATION)
+
+    def base(value):
+        return _canonical_identity_base(book, node_identity_cell(graph, value))
+
+    def layout(value):
+        cell = book.latest_ref(SOURCE_AGGREGATE_LAYOUT, (aggregate_scope, value))
+        if cell is None or _identity_bases_of(book, cell, value) != {base(value)}:
+            return None, None
+        return aggregates.cell(cell.row, cell.column), cell
+
+    def ingestion_of(identity):
+        return tuple(
+            source for source, stage in book.edges_into(identity)
+            if source.page == INGESTION_VALUE and stage == CANONICAL_RELABEL
+        )
+
+    def class_predecessor(cell, value):
+        ingestion = ingestion_of(base(value))
+        if len(ingestion) != 1:
+            return None
+        predecessors = tuple(
+            parent for parent, stage in book.edges_into(cell)
+            if parent.page == SOURCE_VALUE_CLASS and stage == CANONICAL_RELABEL
+        )
+        if len(predecessors) != 1:
+            return None
+        parent, = predecessors
+        fact = book.page(SOURCE_VALUE_CLASS).cell(parent.row, parent.column)
+        if (parent.row == (source_scope, ingestion[0].row[1])
+                and isinstance(fact, tuple) and fact[:2] == ("builtins.int", 1)):
+            return parent
+        return None
+
+    def builtin_call(value, data, edges, name):
+        expression = data.get("expr_obj")
+        if not isinstance(expression, ast.Call) or not isinstance(expression.func, ast.Name):
+            return ()
+        callees = tuple(operand for operand, role in edges if role == "callee")
+        if len(callees) != 1:
+            return ()
+        ingestion = ingestion_of(_canonical_identity_base(book, callees[0]))
+        symbol = book.latest_ref(STATIC_SYMBOL_DEFINITION, ("builtins", name, ""))
+        identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (source_scope, value))
+        if symbol is None or identity is None or len(ingestion) != 1:
+            return ()
+        fact = book.page(SOURCE_PYTHON_IDENTITY).cell(identity.row, identity.column)
+        if (not isinstance(fact, tuple) or fact[:1] != (f"builtins.{name}",)
+                or _identity_bases_of(book, identity, value) != {base(value)}):
+            return ()
+        uses = []
+        for row in book.page(STATIC_REFERENCE_USE).rows():
+            if row[1] != id(expression.func):
+                continue
+            use = book.latest_ref(STATIC_REFERENCE_USE, row)
+            if use is not None and {symbol, ingestion[0]} <= {
+                parent for parent, _stage in book.edges_into(use)
+            }:
+                uses.append(use)
+        return (identity, symbol, uses[0]) if len(uses) == 1 else ()
+
+    birth, birth_cell = layout(sequence)
+    if not isinstance(birth, SourceAggregateLayout) or (
+        birth.aggregate_kind != "list" or birth.members
+    ):
+        return None
+    records = G.graph.get("source_sequence_mutation_records") or {}
+    writes = {
+        int(call) for call, record in records.items()
+        if record.get("sequence_value_id") == sequence
+    }
+    scoped_writes = {
+        int(row[1]) for row in mutations.scope_rows(source_scope)
+        if (fact := mutations.latest(row)) and fact[0] == sequence
+    }
+    if not writes or writes != scoped_writes:
+        return None
+
+    uses = _live_process_uses(graph, sequence)
+    if uses is None or not {(call, "operand") for call in writes}.issubset(uses):
+        return None
+    sources = [birth_cell, node_identity_cell(graph, sequence)]
+    for child, role in uses:
+        if child not in G:
+            return None
+        edges, edge_cell = operands(graph, child)
+        if (base(sequence), role) not in {
+            (_canonical_identity_base(book, parent), edge) for parent, edge in edges
+        }:
+            return None
+        sources.append(edge_cell)
+        if child in writes and role == "operand":
+            continue
+        data = G.nodes.get(child, {})
+        identity = (data.get("attributes") or {}).get("extraction_identity")
+        if identity == "builtins.len" and role == "arg:0":
+            receipts = builtin_call(child, data, edges, "len")
+            if not receipts:
+                return None
+            sources.extend(receipts)
+            continue
+        if isinstance(data.get("expr_obj"), ast.comprehension) and role == "iter":
+            owners = _live_process_uses(graph, child)
+            if owners and all(
+                edge == "generators"
+                and isinstance(G.nodes.get(owner, {}).get("expr_obj"), ast.ListComp)
+                for owner, edge in owners
+            ):
+                sources.extend(operands(graph, owner)[1] for owner, _edge in sorted(owners))
+                continue
+            return None
+        if identity == "builtins.zip" and role.startswith("arg:") and (
+            (zip_uses := _live_process_uses(graph, child)) and all(
+                str(edge) in {"iter", "iterable"}
+                and isinstance(G.nodes.get(consumer, {}).get("expr_obj"), ast.For)
+                for consumer, edge in zip_uses
+            )
+        ):
+            receipts = builtin_call(child, data, edges, "zip")
+            if not receipts:
+                return None
+            sources.extend(receipts)
+            for consumer, edge in zip_uses:
+                loop_edges, loop_cell = operands(graph, consumer)
+                if (base(child), edge) not in {
+                    (_canonical_identity_base(book, parent), role) for parent, role in loop_edges
+                }:
+                    return None
+                sources.append(loop_cell)
+            continue
+        return None
+
+    for call in sorted(writes):
+        if call not in G:
+            return None
+        record = records[call]
+        arguments = tuple(record.get("argument_value_ids") or ())
+        if (record.get("operator"), record.get("policy"), len(arguments)) != (
+            "append", "duplicates", 1,
+        ):
+            return None
+        pair, = arguments
+        if pair not in G or not isinstance(G.nodes[pair].get("expr_obj"), ast.Tuple):
+            return None
+        mutation = book.latest_ref(SOURCE_SEQUENCE_MUTATION, (source_scope, call))
+        if mutation is None or mutations.cell(mutation.row, mutation.column) != (
+            sequence, "append", "duplicates", arguments, "sequence",
+        ) or any(
+            _identity_bases_of(book, mutation, node) != {base(node)}
+            for node in (sequence, pair, call)
+        ):
+            return None
+        row, row_cell = layout(pair)
+        if not isinstance(row, SourceAggregateLayout) or (
+            row.aggregate_kind != "tuple" or len(row.members) != 2
+            or row.conditional_cell is not None
+        ):
+            return None
+        pair_edges, pair_cell = operands(graph, pair)
+        if tuple((_canonical_identity_base(book, parent), role)
+                 for parent, role in pair_edges) != tuple(
+            (_canonical_identity_base(book, member.value_cell), "elts")
+            for member in row.members
+        ):
+            return None
+        call_edges, call_cell = operands(graph, call)
+        if tuple((_canonical_identity_base(book, parent), role)
+                 for parent, role in call_edges) != (
+            (base(pair), "arg:0"), (base(sequence), "operand"),
+        ):
+            return None
+        sources.extend((mutation, row_cell, pair_cell, call_cell, node_identity_cell(graph, call)))
+        for member in row.members:
+            value = int(member.value_id)
+            if value not in G or _canonical_identity_base(book, member.value_cell) != base(value):
+                return None
+            evidence = require_class(source_scope, value)
+            shape_cell = book.latest_ref(SHAPE_STATE_PAGE, (shape_scope, value))
+            if not isinstance(evidence, ClassEvidence) or evidence.class_identity != "builtins.int" or (
+                evidence.class_cell is None or evidence.subject_cell != evidence.class_cell
+                or shape_cell is None or _identity_bases_of(book, shape_cell, value) != {base(value)}
+                or concordant_shape_transformation_state(shape_scope, value) != ((), "int64", 0, "static", None)
+            ):
+                return None
+            class_source = class_predecessor(evidence.subject_cell, value)
+            if class_source is None:
+                return None
+            sources.extend((node_identity_cell(graph, value), evidence.class_cell, class_source, shape_cell))
+    return tuple(dict.fromkeys(sources))
+
+
+def commit_appended_pair_layout(graph: Any, sequence: int):
+    from .identity_concordance import commit_sequence_row_layout, shape_scope_of
+
+    if sources := _appended_pair_layout_sources(graph, sequence):
+        return commit_sequence_row_layout(
+            shape_scope_of(graph), sequence, ((), ()), ("int64", "int64"),
+            source=APPENDED_PAIR_LAYOUT_SOURCE, sources=sources,
+        )
+    return None
+
+
+def appended_pair_member_reads(graph: Any, sequence: int, target: int, loop: int):
+    """Allow an exact whole-row target to feed only fixed member reads."""
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import SEQUENCE_ROW_LAYOUT, SOURCE_ACTIVITY_NODE
+    from .concorded_literals import literal_from_identity
+    from .control_activity import binding as activity_binding
+    from .identity_concordance import _canonical_identity_base, current_identity_book, shape_scope_of
+    from .process_graph_facts import operands
+
+    scope = shape_scope_of(graph)
+    if sequence not in committed_appended_pair_sequences(graph, scope):
+        return ()
+    uses = _live_process_uses(graph, target)
+    if not uses:
+        return ()
+    G = getattr(graph, "G", graph)
+    book = current_identity_book()
+    target_cell = node_identity_cell(graph, target)
+    target_base = _canonical_identity_base(book, target_cell)
+    layout = book.latest_ref(SEQUENCE_ROW_LAYOUT, (scope, sequence))
+    points, loop_activity = activity_binding(graph, loop, book=book)
+    if not points or loop_activity is None or any(
+        book.latest_ref(SOURCE_ACTIVITY_NODE, point.row) != point for point in points
+    ):
+        return ()
+    activity_page = book.page(SOURCE_ACTIVITY_NODE)
+    loop_occurrence = points[0].row[1]
+    activity_sources = [loop_activity, *points]
+    mutations = G.graph.get("source_sequence_mutation_records") or {}
+    for call, record in mutations.items():
+        if record.get("sequence_value_id") != sequence:
+            continue
+        points, activity = activity_binding(graph, call, book=book)
+        if not points or activity is None or any(
+            book.latest_ref(SOURCE_ACTIVITY_NODE, point.row) != point
+            or (loop_occurrence, "body") in activity_page.cell(point.row, point.column)[1]
+            for point in points
+        ):
+            return ()
+        activity_sources.extend((activity, *points))
+    readers = []
+    for reader, role in uses:
+        expression = G.nodes[reader].get("expr_obj")
+        if role != "base" or not isinstance(expression, ast.Subscript) or not isinstance(
+            expression.slice, ast.Constant,
+        ) or type(expression.slice.value) is not int:
+            return ()
+        edges, operand_cell = operands(graph, reader)
+        if (len(edges) != 2 or tuple(role for _, role in edges) != ("base", "index")
+                or _canonical_identity_base(book, edges[0][0]) != target_base):
+            return ()
+        ordinal, literal_cells = literal_from_identity(book, edges[1][0])
+        if type(ordinal) is not int or ordinal not in (0, 1) or ordinal != expression.slice.value:
+            return ()
+        points, activity = activity_binding(graph, reader, book=book)
+        if not points or activity is None or any(
+            book.latest_ref(SOURCE_ACTIVITY_NODE, point.row) != point
+            or (loop_occurrence, "body") not in activity_page.cell(point.row, point.column)[1]
+            for point in points
+        ):
+            return ()
+        readers.append((reader, ordinal, (
+            target_cell, layout, operand_cell, activity, *points, *literal_cells,
+        )))
+    # The resident list must still prove the same layout. At a later fork
+    # the original receipt can name earlier cells, so cite the live proofs too.
+    if not (sources := _appended_pair_layout_sources(graph, sequence)):
+        return ()
+    return tuple(
+        (reader, ordinal, tuple(dict.fromkeys((*cells, *activity_sources, *sources))))
+        for reader, ordinal, cells in readers
+    )
+
+
+def tensor_row_iteration_targets(graph: Any, loop: int):
+    """Exact flat row destructuring of a tensor iteration, before lowering.
+
+    This establishes the source/target relationship only. The caller must
+    additionally prove that the source tensor's second extent is the tuple
+    width; a name match or a collection's scalar dtype is insufficient.
+    """
+    from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell
+    from .concordance_declarations import (
+        CANONICAL_RELABEL, INGESTION_VALUE, NAME_BINDING, REDUCTION, BindingFact,
+    )
+    from .identity_concordance import (
+        _canonical_identity_base, _identity_bases_of, current_identity_book,
+    )
+    from .process_graph_facts import operands
+
+    G=graph.G
+    data=G.nodes[loop]
+    expression=data.get("expr_obj")
+    if not isinstance(expression,(ast.For,ast.comprehension)):
+        return ()
+    target=expression.target
+    if (not isinstance(target,(ast.Tuple,ast.List)) or not target.elts or
+            not all(isinstance(item,ast.Name) and isinstance(item.ctx,ast.Store) for item in target.elts) or
+            len({item.id for item in target.elts})!=len(target.elts)):
+        return ()
+    sources=tuple(int(parent) for parent,role in data.get("parents") or ()
+                  if role in {"iter","iterable"} and parent in G)
+    declared=(data.get("attributes") or {}).get("loop_target_bindings") or {}
+    if len(sources)!=1 or set(declared)!={item.id for item in target.elts}:
+        return ()
+    source,=sources
+    book=current_identity_book()
+    loop_edges,loop_cell=operands(graph,loop)
+    source_cell=node_identity_cell(graph,source)
+    if tuple(parent for parent,role in loop_edges if role in {"iter","iterable"})!=(source_cell,):
+        return ()
+    scope=G.graph.get("lexical_read_scope")
+    histories=G.graph.get("identity_table") or {}
+    members=[]
+    for name in target.elts:
+        value=declared[name.id]
+        node=G.nodes.get(value,{})
+        attributes=node.get("attributes") or {}
+        if node.get("type")!="Input" or attributes.get("binding_kind")!="loop":
+            return ()
+        occurrence=_occurrence_cell(graph,name)
+        member=node_identity_cell(graph,value)
+        canonical=_canonical_identity_base(book,member)
+        origins=tuple(origin for origin,stage in book.edges_into(canonical)
+                      if origin.page==INGESTION_VALUE and stage==CANONICAL_RELABEL)
+        if occurrence is None or len(origins)!=1 or (occurrence,REDUCTION) not in book.edges_into(origins[0]):
+            return ()
+        versions=tuple(i for i,held in enumerate(histories.get(name.id,())) if held==value)
+        if len(versions)!=1:
+            return ()
+        row=(scope,name.id,versions[0])
+        binding=book.latest_ref(NAME_BINDING,row)
+        fact=book.page(NAME_BINDING).latest(row)
+        if (binding is None or not isinstance(fact,BindingFact) or fact.value_id!=value or
+                fact.authored or _identity_bases_of(book,binding,value)!={canonical}):
+            return ()
+        members.append((value,(source_cell,loop_cell,member,binding,occurrence)))
+    if len({value for value,_ in members})!=len(members):
+        return ()
+    return source,tuple(members)
+
+
+def appended_pair_comprehension_targets(graph: Any, comprehension: int):
+    """Read the exact two selected names of an authored resident pair list."""
+    from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell
+    from .concordance_declarations import (
+        CANONICAL_RELABEL, INGESTION_VALUE, NAME_BINDING, REDUCTION,
+        SEQUENCE_ROW_LAYOUT, BindingFact,
+    )
+    from .identity_concordance import (
+        _canonical_identity_base, _identity_bases_of, current_identity_book, shape_scope_of,
+    )
+    from .process_graph_facts import operands
+
+    G = graph.G
+    data = G.nodes[comprehension]
+    expression = data.get("expr_obj")
+    if not isinstance(expression, ast.ListComp) or len(expression.generators) != 1:
+        return ()
+    authored, = expression.generators
+    target = authored.target
+    if (authored.is_async or authored.ifs or not isinstance(target, ast.Tuple)
+            or len(target.elts) != 2 or not all(
+                isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                for item in target.elts
+            ) or target.elts[0].id == target.elts[1].id):
+        return ()
+    generators = tuple(int(node) for node, role in data.get("parents") or ()
+                       if role == "generators" and node in G)
+    if len(generators) != 1:
+        return ()
+    generator, = generators
+    gen_data = G.nodes[generator]
+    if gen_data.get("expr_obj") is not authored:
+        return ()
+    iterators = tuple(int(node) for node, role in gen_data.get("parents") or ()
+                      if role == "iter" and node in G)
+    target_nodes = tuple(int(node) for node, role in gen_data.get("parents") or ()
+                         if role == "target" and node in G)
+    if len(iterators) != 1 or len(target_nodes) != 1:
+        return ()
+    source, = iterators
+    (target_node,) = target_nodes
+    source_expression = G.nodes[source].get("expr_obj")
+    if not isinstance(source_expression, ast.List) or source_expression.elts:
+        return ()
+    book = current_identity_book()
+    comp_edges, comp_cell = operands(graph, comprehension)
+    gen_edges, gen_cell = operands(graph, generator)
+    generator_cell = node_identity_cell(graph, generator)
+    source_cell = node_identity_cell(graph, source)
+    target_cell = node_identity_cell(graph, target_node)
+    target_occurrence = _occurrence_cell(graph, target)
+    if (tuple(parent for parent, role in comp_edges if role == "generators") != (generator_cell,)
+            or tuple(parent for parent, role in gen_edges if role == "iter") != (source_cell,)
+            or tuple(parent for parent, role in gen_edges if role == "target") != (target_cell,)
+            or target_occurrence is None or (target_occurrence, CANONICAL_RELABEL) not in book.edges_into(
+                _canonical_identity_base(book, target_cell),
+            )):
+        return ()
+    declared = (gen_data.get("attributes") or {}).get("loop_target_bindings") or {}
+    if set(declared) != {item.id for item in target.elts}:
+        return ()
+    scope = G.graph.get("lexical_read_scope")
+    histories = G.graph.get("identity_table") or {}
+    binding_page = book.page(NAME_BINDING)
+    members = []
+    for name in target.elts:
+        value = declared[name.id]
+        if value not in G or G.nodes[value].get("type") != "Input" or (
+            G.nodes[value].get("attributes") or {}
+        ).get("binding_kind") != "loop":
+            return ()
+        occurrence = _occurrence_cell(graph, name)
+        member = node_identity_cell(graph, value)
+        canonical = _canonical_identity_base(book, member)
+        sources = tuple(
+            origin for origin, stage in book.edges_into(canonical)
+            if origin.page == INGESTION_VALUE and stage == CANONICAL_RELABEL
+        )
+        if occurrence is None or len(sources) != 1 or (occurrence, REDUCTION) not in book.edges_into(sources[0]):
+            return ()
+        versions = tuple(index for index, held in enumerate(histories.get(name.id, ())) if held == value)
+        if len(versions) != 1:
+            return ()
+        row = (scope, name.id, versions[0])
+        binding = book.latest_ref(NAME_BINDING, row)
+        fact = binding_page.latest(row)
+        if (binding is None or not isinstance(fact, BindingFact) or fact.value_id != value
+                or fact.authored or _identity_bases_of(book, binding, value) != {canonical}):
+            return ()
+        members.append((value, (member, binding, occurrence)))
+    if members[0][0] == members[1][0] or commit_appended_pair_layout(graph, source) is None:
+        return ()
+    shape_scope = shape_scope_of(graph)
+    if source not in committed_appended_pair_sequences(graph, shape_scope):
+        return ()
+    layout = book.latest_ref(SEQUENCE_ROW_LAYOUT, (shape_scope, source))
+    return source, tuple(
+        (value, (layout, comp_cell, gen_cell, target_cell, target_occurrence, *cells))
+        for value, cells in members
+    )
+
+
+def appended_pair_target_reads(graph: Any, target: int):
+    """Find the authored zip source of a conceptual, nonescaping tuple row."""
+    from .loop_composer import exact_zip_projected_iterable_bindings
+
+    G = getattr(graph, "G", graph)
+    pairs = committed_appended_pair_sequences(graph, G.graph.get("shape_scope"))
+    if not pairs:
+        return ()
+    selected = []
+    for loop, data in G.nodes(data=True):
+        expression = data.get("expr_obj")
+        targets = (data.get("attributes") or {}).get("loop_target_bindings") or {}
+        if not isinstance(expression, ast.For) or target not in targets.values():
+            continue
+        iterables = tuple(parent for parent, role in data.get("parents") or ()
+                          if role in {"iter", "iterable"})
+        if len(iterables) != 1:
+            return ()
+        selected.extend(
+            (source, loop, induction) for source, bound, induction, projection in exact_zip_projected_iterable_bindings(
+                graph, loop, iterables[0], targets.items(), f"iteration_{loop}",
+            ) if bound == target and projection is None and source in pairs
+        )
+    if len(selected) != 1:
+        return ()
+    sequence, loop, induction = selected[0]
+    reads = appended_pair_member_reads(graph, sequence, target, loop)
+    return (sequence, loop, induction, reads) if reads else ()
+
+
+def project_appended_pair_member_reads(graph, control, dispatch_subgraphs, remove_regions):
+    """Replace dead whole-row transport with exact live column bindings."""
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import (
+        CONTROL_BLOCK, CONTROL_PROGRAM, DEPLOYMENT_REGION, DEPLOYMENT_REGION_MEMBER,
+        SHELL, ControlBlockFact, ControlProgramFact, MemberRole,
+    )
+    from .control_source import (
+        LoopBlock, StatementBlock, _control_block_arms, _flatten_control_sequence,
+        _markers_within, _region_marker, control_block_cell, post_control_rewrite,
+    )
+    from .identity_concordance import current_identity_book
+    from .process_graph_facts import operands
+
+    G = graph.G
+    pairs = committed_appended_pair_sequences(graph, G.graph.get("shape_scope"))
+    old_bindings = control.projected_iterable_bindings
+    candidates = tuple(binding for binding in old_bindings if (
+        binding[0] in pairs and binding[3] is None
+    ))
+    if not candidates:
+        return control
+    scope = G.graph.get("lexical_read_scope")
+    book = current_identity_book()
+    row = (scope, SHELL)
+    program = book.latest_ref(CONTROL_PROGRAM, row)
+    held = book.page(CONTROL_PROGRAM).latest(row)
+    if program is None or not isinstance(held, ControlProgramFact):
+        raise ValueError("projected integer pair lacks its current control program")
+    stack = list(_flatten_control_sequence(control.root))
+    loops = []
+    markers = []
+    while stack:
+        block = stack.pop()
+        if isinstance(block, LoopBlock):
+            loops.append(block)
+        if isinstance(block, StatementBlock) and (marker := _region_marker(block)) is not None:
+            markers.append(marker)
+        for _arm, _ordinal, children in _control_block_arms(block):
+            stack.extend(children)
+    overwritten = set()
+    new_bindings = []
+    retired_regions = set()
+    causes = [program]
+    region_nodes = {
+        index: frozenset(map(int, region.G.graph.get("deployment_nodes", ())))
+        for index, region in enumerate(dispatch_subgraphs)
+    }
+    planning_scope = G.graph.get("planning_scope")
+    members = book.page(DEPLOYMENT_REGION_MEMBER)
+    member_cells = {}
+    for member in members.scope_rows(planning_scope):
+        _scope, region, node = member
+        if region in control.region_indices and members.latest(member) in {MemberRole.NODE, MemberRole.OUTPUT}:
+            member_cells.setdefault(region, {})[node] = book.latest_ref(DEPLOYMENT_REGION_MEMBER, member)
+    bound = {int(target) for _source, target, _induction, _projection in old_bindings}
+    for binding in candidates:
+        source, target, induction, projection = binding
+        exact = appended_pair_target_reads(graph, target)
+        if not exact:
+            raise ValueError("projected integer pair requires only fixed reads in the current loop body")
+        saved_source, loop, saved_induction, reads = exact
+        matches = tuple(block for block in loops if block.induction == induction)
+        receipt = (node_identity_cell(graph, source), node_identity_cell(graph, target), induction, None)
+        if ((source, induction) != (saved_source, saved_induction) or len(matches) != 1
+                or matches[0].source_loop_node_id != loop
+                or held.projected_iterable_bindings.count(receipt) != 1
+                or any(result in bound for result, _ordinal, _cells in reads)):
+            raise ValueError("projected integer pair has no unique control binding and induction")
+        loop_cell = control_block_cell(book, scope, matches[0])
+        if loop_cell is None:
+            raise ValueError("projected integer pair lacks its live control loop")
+        block = matches[0]
+        control_fact = book.page(CONTROL_BLOCK).cell(loop_cell.row, loop_cell.column)
+        if not isinstance(control_fact, ControlBlockFact) or control_fact.extra[:5] != (
+            block.induction, block.start, block.stop, block.step, block.comparison,
+        ):
+            raise ValueError("projected integer pair requires the current control loop bounds")
+        loop_edges, loop_operands = operands(graph, loop)
+        iterable = tuple(parent for parent, role in loop_edges if role in {"iter", "iterable"})
+        if len(iterable) != 1 or (block.start, block.step, block.comparison) != ("0", "1", "lt"):
+            raise ValueError("projected integer pair requires its authored forward zip loop")
+        zip_edges, zip_operands = operands(graph, int(iterable[0].row[-1]))
+        zip_sources = tuple(
+            int(parent.row[-1]) for parent, role in sorted(
+                ((parent, role) for parent, role in zip_edges if role.startswith("arg:")),
+                key=lambda edge: int(edge[1][4:]),
+            )
+        )
+        if len(zip_sources) < 2 or source not in zip_sources or block.stop != (
+            "min(" + ", ".join(f"__iterable_extent_{value}__" for value in zip_sources) + ")"
+        ):
+            raise ValueError("projected integer pair requires the exact zip extent")
+        reader_ids = {result for result, _ordinal, _sources in reads}
+        regions = {
+            index: nodes for index, nodes in member_cells.items()
+            if not reader_ids.isdisjoint(nodes)
+        }
+        body_markers = _markers_within(matches[0].body)
+        if ({node for nodes in regions.values() for node in nodes} != reader_ids
+                or any(markers.count(index) != 1 or body_markers.count(index) != 1
+                       or region_nodes.get(index) != frozenset(regions[index])
+                       for index in regions)):
+            raise ValueError("projected integer pair reads require isolated regions in their loop body")
+        region_cells = tuple(book.latest_ref(
+            DEPLOYMENT_REGION, (planning_scope, index),
+        ) for index in sorted(regions))
+        if any(cell is None or cell not in held.regions for cell in region_cells):
+            raise ValueError("projected integer pair lacks its exact read regions")
+        overwritten.add(binding)
+        retired_regions.update(regions)
+        causes.extend((loop_cell, loop_operands, zip_operands, *region_cells))
+        causes.extend(cell for nodes in regions.values() for cell in nodes.values())
+        for result, ordinal, sources in reads:
+            bound.add(result)
+            causes.extend(sources)
+            new_bindings.append((source, result, induction, ordinal))
+    previous = control
+    root = remove_regions(control.root, retired_regions)
+    if any(marker in retired_regions for marker in _markers_within(root)):
+        raise ValueError("projected integer pair could not retire its old read regions")
+    control = replace(
+        control, root=root,
+        region_indices=tuple(index for index in control.region_indices if index not in retired_regions),
+        projected_iterable_bindings=(
+            *(binding for binding in old_bindings if binding not in overwritten), *new_bindings,
+        ),
+    )
+    post_control_rewrite(graph, control, previous=previous, cause=tuple(dict.fromkeys(causes)))
+    return control
 
 
 def _sequence_append_call_mutations(graph_obj: Any):
@@ -3787,6 +4475,233 @@ def _list_rebound_on_one_branch(graph_obj: Any, node_id: int) -> bool:
     return len(initial_nodes) == 1
 
 
+def _unrolled_call_tuple_rows(graph_obj, attributes):
+    """Read fixed-width tuple rows from the exact calls an unroll materialized."""
+    from .concordance_declarations import CALLSITE_RETURN_MEMBER
+    from .identity_concordance import current_identity_book
+
+    if (attributes.get("materialization_kind") != "unrolled_loop"
+            or attributes.get("aggregate_kind") != "list"):
+        return {}
+    scope = graph_obj.graph.get("lexical_read_scope")
+    members = current_identity_book().page(CALLSITE_RETURN_MEMBER)
+    rows = {}
+    booked = {}
+    if scope is not None:
+        for _scope, call, slot, member in members.scope_rows(scope):
+            booked.setdefault(call, set()).add((slot, member))
+    for row_id in attributes.get("materialized_value_ids", ()):
+        row_id = int(row_id)
+        row = graph_obj.nodes.get(row_id, {})
+        row_attributes = row.get("attributes") or {}
+        if (row_attributes.get("aggregate_kind") != "tuple"
+                or not isinstance(row.get("expr_obj"), ast.Call)):
+            continue
+        leaves = tuple(map(int, row_attributes.get("aggregate_leaf_value_ids", ())))
+        if (not leaves or set(enumerate(leaves)) != booked.get(row_id) or any(
+            leaf not in graph_obj
+            or (row_id, "base") not in graph_obj.nodes[leaf].get("parents", ())
+            for leaf in leaves
+        )):
+            raise ValueError(f"unrolled call {row_id} lacks its ordered return-member receipts")
+        rows[row_id] = leaves
+    if rows and (len({len(row) for row in rows.values()}) != 1
+                 or any(int(value) not in rows for value in attributes["materialized_value_ids"])):
+        raise ValueError("unrolled call rows do not share one fixed tuple layout")
+    return rows
+
+
+
+def positional_tensor_row_layouts(book, scope, mutations):
+    """Read the exact ordered member layouts of unrolled local tuple rows."""
+    from .concordance_declarations import (
+        CALL_RESULT_PROJECTION, CALLSITE_RETURN_MEMBER, CANONICAL_VALUE,
+    )
+    from .source_sequence_lifetime import _ast_kind
+    from ..transmogrifier.dtype_layout import layout_for
+
+    if scope is None:
+        return {}
+    rows = {}
+    for mutation in mutations:
+        rows.setdefault(int(mutation.sequence_value_id), []).append(mutation)
+    result = {}
+    for sequence_id, writes in rows.items():
+        resident = book.latest_ref(CANONICAL_VALUE, (scope, sequence_id))
+        if resident is None or _ast_kind(book, resident) != "value:ListComp":
+            continue
+        if len(writes) < 2 or writes[0].operator != "clear" or writes[0].effect_node_id != sequence_id:
+            continue
+        layouts, causes = [], [resident]
+        for display_ordinal, write in enumerate(writes[1:]):
+            if (write.operator != "append" or write.argument_kind != "row"
+                    or write.display_member != (sequence_id, display_ordinal)
+                    or len(write.argument_value_ids) != 2
+                    or len(set(write.argument_value_ids)) != 2):
+                break
+            dtypes = []
+            for ordinal, member_id in enumerate(write.argument_value_ids):
+                member = book.latest_ref(CALLSITE_RETURN_MEMBER,
+                    (scope, write.effect_node_id, ordinal, member_id))
+                projection = book.latest_ref(CALL_RESULT_PROJECTION,
+                    (scope, write.effect_node_id, member_id))
+                if member is None or projection is None:
+                    break
+                layout = book.page(CALLSITE_RETURN_MEMBER).cell(member.row, member.column)
+                occurrence = book.page(CALL_RESULT_PROJECTION).cell(projection.row, projection.column)
+                if not isinstance(layout, tuple) or layout[2:4] != (1, "dynamic") or occurrence != (ordinal,):
+                    break
+                try:
+                    dtype = layout_for(layout[1])
+                except (TypeError, KeyError):
+                    break
+                if dtype.llvm_type == "ptr" or dtype.alignment > 8:
+                    break
+                dtypes.append(dtype.name)
+                causes.extend((member, projection))
+            if len(dtypes) != 2:
+                break
+            layouts.append(tuple(dtypes))
+        if len(layouts) == len(writes) - 1 and len(set(layouts)) == 1:
+            result[sequence_id] = (layouts[0], tuple(dict.fromkeys(causes)))
+    return result
+
+
+def complete_positional_tensor_row_producers(graph, source, mutations):
+    """Match every installed append to the independently unrolled row inventory."""
+    data = graph.nodes.get(source, {})
+    attributes = data.get("attributes") or {}
+    rows = _unrolled_call_tuple_rows(graph, attributes)
+    if not rows:
+        return ()
+    expected = tuple(
+        (int(site), rows[int(site)])
+        for site in attributes.get("materialized_value_ids", ())
+    )
+    actual = tuple(
+        (write.effect_node_id, tuple(write.argument_value_ids))
+        for write in mutations if write.sequence_value_id == source
+        and write.operator == "append"
+    )
+    if actual != expected or len(set(site for site, _ in expected)) != len(expected):
+        return ()
+    return expected
+
+
+def positional_tensor_return_member_class_sources(
+    book, caller, call_id, member_id, ordinal, callee,
+):
+    """Prove the class of one exact returned tuple ordinal in one callsite copy."""
+    from .call_argument_binding import _callsite_parameter_name, _method_parameter_layout
+    from .concordance_declarations import (
+        CALL_BINDING, CALL_RESULT_PROJECTION, CANONICAL_VALUE, ContainerKind, CallResolution,
+        FUNCTION_ADDRESS, PLANNER_SPECIALIZATION_PAGE, PROCESS_GRAPH_OPERANDS,
+        RETURN_SITE_CONTAINER, RETURN_SITE_SLOT, SOURCE_AGGREGATE_LAYOUT,
+        SOURCE_VALUE_CLASS, SpecializationFact, SpecializationSource,
+    )
+    from .identity_concordance import Ref, _identity_bases_of, _canonical_identity_base
+    from .source_sequence_lifetime import _same_origin
+    from ..common.tensors.topological_reducer import _source_numeric_scope
+    from ..transmogrifier.function_table import function_address_identity
+
+    G = caller.G
+    scope = G.graph.get("lexical_read_scope")
+    callee_scope = callee.graph.get("lexical_read_scope")
+    table = getattr(caller, "function_table", None)
+    if scope is None or callee_scope is None or table is None:
+        return ()
+    scope, callee_scope = tuple(scope), tuple(callee_scope)
+
+    def current(page, row):
+        ref = book.latest_ref(page, row)
+        return (None, None) if ref is None else (ref, book.page(page).cell(row, ref.column))
+
+    def causes(ref):
+        return {parent for parent, _ in book.edges_into(ref)}
+
+    call, _ = current(CANONICAL_VALUE, (scope, call_id))
+    member, _ = current(CANONICAL_VALUE, (scope, member_id))
+    binding, choice = current(CALL_BINDING, (scope, call_id))
+    projection, path = current(CALL_RESULT_PROJECTION, (scope, call_id, member_id))
+    operands, actuals = current(PROCESS_GRAPH_OPERANDS, (scope, call_id))
+    if (None in (call, member, binding, projection, operands)
+            or path != (ordinal,) or not {call, member} <= causes(projection)
+            or getattr(choice, "resolution", None) != CallResolution.CALLSITE_SHELL
+            or choice.callee != callee.graph.get("function_ref")):
+        return ()
+    try:
+        entry = table.entry(choice.callee)
+    except (KeyError, TypeError, ValueError):
+        return ()
+    address, _ = current(FUNCTION_ADDRESS, (function_address_identity(entry),))
+    if address is None or not {call, address} <= causes(binding):
+        return ()
+
+    # The current call binding identifies a function, not a specialization.
+    # Require a literal born from an exact actual at this call occurrence.
+    if call not in causes(operands):
+        return ()
+    receiver, positional, _ = _method_parameter_layout(callee)
+    actual_cells = {}
+    for cell, role in actuals:
+        formal = _callsite_parameter_name(str(role), receiver, positional)
+        if formal is None:
+            continue
+        if formal in actual_cells or book.latest_ref(cell.page, cell.row) != cell:
+            return ()
+        actual_cells[formal] = cell
+    literals = []
+    for row in book.page(PLANNER_SPECIALIZATION_PAGE).scope_rows(callee_scope):
+        cell, fact = current(PLANNER_SPECIALIZATION_PAGE, row)
+        if not isinstance(fact, SpecializationFact) or fact.source != SpecializationSource.LITERAL:
+            continue
+        actual = actual_cells.get(row[1])
+        if actual is None or not {call, actual} <= causes(cell):
+            return ()
+        literals.append(cell)
+    if not literals:
+        return ()
+
+    authored_sites = callee.graph.get("return_site_spans") or {}
+    return_sites = tuple(book.page(RETURN_SITE_CONTAINER).scope_rows(callee_scope))
+    if not authored_sites or {row[1] for row in return_sites} != set(authored_sites):
+        return ()
+    slot_rows = set(book.page(RETURN_SITE_SLOT).scope_rows(callee_scope))
+    if slot_rows != {(*row, ordinal) for row in return_sites for ordinal in (0, 1)}:
+        return ()
+    proof = [call, member, binding, address, projection, operands, *literals]
+    for row in return_sites:
+        container, kind = current(RETURN_SITE_CONTAINER, row)
+        if kind != ContainerKind.TUPLE:
+            return ()
+        site = row[1]
+        slots = tuple(current(RETURN_SITE_SLOT, (*row, i)) for i in (0, 1))
+        if any(not isinstance(leaf, Ref) or book.latest_ref(leaf.page, leaf.row) != leaf
+               for _, leaf in slots):
+            return ()
+        layouts = []
+        for layout_row in book.page(SOURCE_AGGREGATE_LAYOUT).scope_rows(callee_scope):
+            layout_ref, layout = current(SOURCE_AGGREGATE_LAYOUT, layout_row)
+            if (getattr(layout, "aggregate_kind", None) != "tuple"
+                    or tuple(item.value_cell for item in layout.members)
+                    != tuple(leaf for _, leaf in slots)):
+                continue
+            tuple_cell, _ = current(CANONICAL_VALUE, layout_row)
+            if tuple_cell is not None and _same_origin(book, tuple_cell, site):
+                layouts.append((layout_ref, tuple_cell))
+        if len(layouts) != 1:
+            return ()
+        slot, leaf = slots[ordinal]
+        leaf_id = int(leaf.row[1])
+        source_class, fact = current(SOURCE_VALUE_CLASS, (_source_numeric_scope(callee), leaf_id))
+        if (not isinstance(fact, tuple) or fact[:2] != ("src.common.tensors.abstraction.AbstractTensor", 1)
+                or _identity_bases_of(book, source_class, leaf_id)
+                != {_canonical_identity_base(book, leaf)}):
+            return ()
+        proof.extend((container, *layouts[0], slot, leaf, source_class))
+    return tuple(dict.fromkeys(proof))
+
+
 def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tuple[Any, ...]:
     """Publish ordinary list rows at their exact authored construction site.
 
@@ -3875,6 +4790,19 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
         and int(data.get("value_id", node_id)) not in mutated_ids
         and int(data.get("value_id", node_id)) not in output_ids
     }
+    # Program: ``g = [[1, 2, 3], [4, 5, 6]]; return g[n % 3][n % 4]``
+    # (tests/test_native_list_index_error.py, NESTED).  Wrong record: the
+    # rows had no graph successor -- the outer literal names them in its
+    # ``aggregate_leaf_value_ids``, not by an edge -- so both rows counted as
+    # unread, were never born, and every ``g[i][j]`` raised IndexError on an
+    # empty row.  Rule: an aggregate that names a collection as its member
+    # reads it; the member is unread only when that aggregate is unread.
+    member_holders: dict[int, set[int]] = {}
+    for holder_id, holder_data in graph_obj.nodes(data=True):
+        for leaf_id in (holder_data.get("attributes") or {}).get(
+            "aggregate_leaf_value_ids"
+        ) or ():
+            member_holders.setdefault(int(leaf_id), set()).add(int(holder_id))
     unread_collections: set[int] = set()
     grew = True
     while grew:
@@ -3884,6 +4812,12 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
             readers.update(
                 int(child) for child, _role in
                 graph_obj.nodes[candidate].get("children") or ()
+            )
+            readers.update(
+                holder for holder in member_holders.get(int(
+                    graph_obj.nodes[candidate].get("value_id", candidate)
+                ), ())
+                if holder != int(candidate)
             )
             # Program: ``AbstractTensor.cat([a, b], dim=1)``.  Wrong record:
             # the list literal was born as resident sequence storage (a
@@ -3969,6 +4903,7 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
                 and attributes.get("materialization_kind") == "unrolled_loop"
                 and attributes.get("aggregate_kind") in {"list", "set"}):
             is_set = attributes.get("aggregate_kind") == "set"
+            call_rows = _unrolled_call_tuple_rows(graph_obj, attributes)
             rows = []
             for ordinal, row_id in enumerate(
                 attributes.get("materialized_value_ids", ())
@@ -3980,6 +4915,14 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
                         "exact producer"
                     )
                 row = graph_obj.nodes[producers[0]]
+                if int(row_id) in call_rows:
+                    rows.append(ControlSequenceMutation(
+                        sequence_value_id=sequence_id, operator="append",
+                        argument_value_ids=call_rows[int(row_id)],
+                        effect_node_id=int(producers[0]), policy="duplicates",
+                        argument_kind="row", display_member=(int(node_id), ordinal),
+                    ))
+                    continue
                 if (row.get("attributes") or {}).get(
                     "aggregate_kind"
                 ) is not None:

@@ -23,6 +23,7 @@ from typing import Any, Callable, Mapping
 import networkx as nx
 
 from .graph_refinement_kernels import broadcast_shape_extents
+from src.compiled_regions import compiled_region
 
 
 TOPOLOGICAL_ORDER = "compiler.graph.lexicographical_topological_order"
@@ -118,6 +119,11 @@ compiler_accelerators.register_fallback(
 )
 
 
+@compiled_region(
+    "metadata-copy", "compiler.graph.isolate_metadata_batch", kind="rejected-boundary",
+    consumes="frequent Python object batches", produces="copied Python object batches",
+    disposition="rejected-hot-boundary",
+)
 def metadata_copy_batch(values, *, copier, registry=compiler_accelerators):
     """One shared identity domain for graph and node metadata; no item dispatch."""
     return registry.resolve(METADATA_COPY).run(values, copier=copier)
@@ -886,22 +892,11 @@ def _native_read_only_module_runner(artifact, parameters):
     return run
 
 
-def compile_and_register_storage_effects_accelerator(
-    directory=None, *, registry=compiler_accelerators, pipeline=None, progress=None,
-):
+def _compile_storage_effects_kernel(directory, *, registry=compiler_accelerators,
+                                    pipeline=None, progress=None):
     """Compile the entire alias/call/write fixed point, not per-feed decisions."""
-    import dataclasses
-    import hashlib
-    from .opportunistic_pipeline import Artifact, ArtifactCheckpointStore
-    directory = _storage_effect_install_directory(directory)
-    store = ArtifactCheckpointStore(directory / 'checkpoints')
-    key = _storage_effect_install_key(store)
-    if directory.is_dir():
-        incumbent = load_storage_effects_accelerator(directory, registry=registry, pipeline=pipeline)
-        if incumbent is not None:
-            return incumbent
-    provider = _compile_authored_graph_accelerator(
-        directory / 'products' / key, registry=registry, pipeline=pipeline, progress=progress,
+    return _compile_authored_graph_accelerator(
+        directory, registry=registry, pipeline=pipeline, progress=progress,
         entrypoint="read_only_storage_effects", module_name="compiler_storage_effects",
         names=("n", "instruction_count", "use_count", "blocked", "kinds", "results",
                "argument_offsets", "operands", "call_formals", "writes", "active", "memory_addresses",
@@ -913,71 +908,162 @@ def compile_and_register_storage_effects_accelerator(
         semantic=READ_ONLY_MODULE, name="turing:whole-module-storage-effects",
         foundation_name="turing:compiler-storage-effects", runner=_native_read_only_module_runner,
     )
-    portable = dataclasses.replace(provider.metadata['artifact'], emission=None, _entry=None,
-        _library=None, _validation_error_reset=None, _validation_error_take=None,
-        library_path=provider.library_path.relative_to(directory))
-    metadata = {name: value for name, value in provider.metadata.items()
-                if name not in {'artifact', 'pipeline_foundation'}}
-    metadata['library_sha256'] = hashlib.sha256(provider.library_path.read_bytes()).hexdigest()
-    saved = store.save(key, Artifact('executable', portable, metadata))
-    if saved is None:
-        raise RuntimeError('could not save the compiled compiler storage-effect component')
-    provider.metadata['installation'] = str(directory)
-    return provider
 
 
-def _storage_effect_install_directory(directory=None):
+@dataclass(frozen=True)
+class _InstalledKernel:
+    """One self-hosted compiler kernel's durable installation."""
+
+    folder: str
+    compile: Callable[..., Any]
+    runner: Callable[..., Any]
+    name: str
+    foundation_name: str
+    sources: tuple[str, ...] = ("graph_refinement_kernels.py", "native_compiler_accelerators.py")
+
+
+def _installed_kernels() -> dict[str, _InstalledKernel]:
+    return {
+        TOPOLOGICAL_ORDER: _InstalledKernel(
+            "graph_topology", compile_and_register_topology_accelerator,
+            _native_topological_runner, "turing:lexicographical-topological-order",
+            "turing:compiler-topology"),
+        DEPENDENCY_LEVELS: _InstalledKernel(
+            "graph_levels", compile_and_register_dependency_levels_accelerator,
+            _native_dependency_levels_runner, "turing:dependency-levels",
+            "turing:compiler-dependency-levels"),
+        BROADCAST_SHAPES: _InstalledKernel(
+            "graph_shapes", compile_and_register_broadcast_shapes_accelerator,
+            _native_broadcast_shapes_runner, "turing:descriptor-broadcast-shapes",
+            "turing:compiler-broadcast-shapes"),
+        DEAD_METADATA_ORDER: _InstalledKernel(
+            "graph_dead_metadata", compile_and_register_dead_metadata_accelerator,
+            _native_dead_metadata_runner, "turing:ordered-dead-metadata-worklist",
+            "turing:compiler-dead-metadata"),
+        READ_ONLY_MODULE: _InstalledKernel(
+            "storage_effects", _compile_storage_effects_kernel,
+            _native_read_only_module_runner, "turing:whole-module-storage-effects",
+            "turing:compiler-storage-effects",
+            ("graph_refinement_kernels.py", "native_compiler_accelerators.py",
+             "ssa_call_input_adapters.py")),
+    }
+
+
+def compiler_accelerator_install_directory(semantic, directory=None):
     return (Path(directory) if directory is not None else
-            compiler_artifact_root() / 'build/compiler_foundations/storage_effects').resolve()
+            compiler_artifact_root() / 'build/compiler_foundations'
+            / _installed_kernels()[semantic].folder).resolve()
 
 
-def _storage_effect_install_key(store):
+def _compiler_accelerator_install_key(semantic, store):
     import hashlib
     import platform
     import struct
     from .project_compilation_product import compiler_toolchain_fingerprint
     digest = hashlib.sha256()
     digest.update(compiler_toolchain_fingerprint()['sha256'].encode())
-    for filename in ('graph_refinement_kernels.py', 'native_compiler_accelerators.py', 'ssa_call_input_adapters.py'):
+    for filename in _installed_kernels()[semantic].sources:
         digest.update(Path(__file__).with_name(filename).read_bytes())
     digest.update(repr((platform.system(), platform.machine(), struct.calcsize('P'))).encode())
     # Existing content-addressed artifact keys, not another cache/manifest system.
-    return store.key('executable', READ_ONLY_MODULE, digest.hexdigest())
+    return store.key('executable', semantic, digest.hexdigest())
 
 
-def load_storage_effects_accelerator(directory=None, *, registry=compiler_accelerators, pipeline=None):
-    """Load a matching installed component; NEVER lower, emit or compile code.
+def load_compiler_accelerator(semantic, directory=None, *, registry=compiler_accelerators,
+                              pipeline=None):
+    """Load a matching installed kernel; NEVER lower, emit or compile code.
 
-    Missing/stale assets return None, retaining the ordinary serial compiler.
+    Missing/stale assets return None, retaining the authored Python kernel.
     A matching asset whose library bytes changed is rejected before DLL load.
     """
     import dataclasses
     import hashlib
     from .opportunistic_pipeline import ArtifactCheckpointStore
-    directory = _storage_effect_install_directory(directory)
+    kernel = _installed_kernels()[semantic]
+    directory = compiler_accelerator_install_directory(semantic, directory)
     if not (directory / 'checkpoints').is_dir():
         return None
     store = ArtifactCheckpointStore(directory / 'checkpoints')
-    checkpoint = store.load(_storage_effect_install_key(store))
+    checkpoint = store.load(_compiler_accelerator_install_key(semantic, store))
     if checkpoint is None:
         return None
-    if checkpoint.kind != 'executable' or checkpoint.meta.get('abi', {}).get('metadata', {}).get('semantic') != READ_ONLY_MODULE:
-        raise ValueError('installed storage-effect component has a different semantic ABI')
+    if checkpoint.kind != 'executable' or checkpoint.meta.get('abi', {}).get('metadata', {}).get('semantic') != semantic:
+        raise ValueError(f'installed {kernel.name} component has a different semantic ABI')
     library = (directory / checkpoint.value.library_path).resolve()
     if not library.is_relative_to(directory) or not library.is_file():
-        raise ValueError('installed storage-effect library is absent or outside its installation')
+        raise ValueError(f'installed {kernel.name} library is absent or outside its installation')
     if hashlib.sha256(library.read_bytes()).hexdigest() != checkpoint.meta['library_sha256']:
-        raise ValueError('installed storage-effect library digest changed')
+        raise ValueError(f'installed {kernel.name} library digest changed')
     artifact = dataclasses.replace(checkpoint.value, library_path=library)
-    provider = registry.register_native(READ_ONLY_MODULE,
-        _native_read_only_module_runner(artifact, checkpoint.meta['abi']['parameters']),
-        name='turing:whole-module-storage-effects', library_path=library, exports=(artifact.name,),
+    provider = registry.register_native(semantic,
+        kernel.runner(artifact, checkpoint.meta['abi']['parameters']),
+        name=kernel.name, library_path=library, exports=(artifact.name,),
         metadata={**checkpoint.meta, 'artifact': artifact, 'installation': str(directory), 'loaded_without_compilation': True})
     if pipeline is not None:
-        foundation = pipeline.register_foundation('turing:compiler-storage-effects', library, accelerates=(READ_ONLY_MODULE,))
+        foundation = pipeline.register_foundation(kernel.foundation_name, library, accelerates=(semantic,))
         foundation.loaded = True
         provider.metadata['pipeline_foundation'] = foundation
     return provider
+
+
+def install_compiler_accelerator(semantic, directory=None, *, registry=compiler_accelerators,
+                                 pipeline=None, progress=None):
+    """Load the matching installed kernel, or compile and install it once.
+
+    The installation is content-addressed (compiler toolchain, kernel
+    sources, platform): a process that finds it loads the library without
+    lowering anything, and a version is compiled by one process at a time
+    under the product lease, never rewritten once another may have loaded it.
+    """
+    import dataclasses
+    import hashlib
+    from .build_product_retention import compiler_product_lease
+    from .opportunistic_pipeline import Artifact, ArtifactCheckpointStore
+    kernel = _installed_kernels()[semantic]
+    directory = compiler_accelerator_install_directory(semantic, directory)
+    incumbent = load_compiler_accelerator(semantic, directory, registry=registry, pipeline=pipeline)
+    if incumbent is not None:
+        return incumbent
+    store = ArtifactCheckpointStore(directory / 'checkpoints')
+    key = _compiler_accelerator_install_key(semantic, store)
+    with compiler_product_lease(directory / 'products' / key):
+        # Another process may have installed it while this one waited.
+        incumbent = load_compiler_accelerator(semantic, directory, registry=registry, pipeline=pipeline)
+        if incumbent is not None:
+            return incumbent
+        provider = kernel.compile(directory / 'products' / key, registry=registry,
+                                  pipeline=pipeline, progress=progress)
+        portable = dataclasses.replace(provider.metadata['artifact'], emission=None, _entry=None,
+            _library=None, _validation_error_reset=None, _validation_error_take=None,
+            library_path=provider.library_path.relative_to(directory))
+        metadata = {name: value for name, value in provider.metadata.items()
+                    if name not in {'artifact', 'pipeline_foundation'}}
+        metadata['library_sha256'] = hashlib.sha256(provider.library_path.read_bytes()).hexdigest()
+        saved = store.save(key, Artifact('executable', portable, metadata))
+        if saved is None:
+            raise RuntimeError(f'could not save the compiled {kernel.name} component')
+    provider.metadata['installation'] = str(directory)
+    return provider
+
+
+def compile_and_register_storage_effects_accelerator(
+    directory=None, *, registry=compiler_accelerators, pipeline=None, progress=None,
+):
+    """Install (or load) the whole-module storage-effects kernel."""
+    return install_compiler_accelerator(READ_ONLY_MODULE, directory, registry=registry,
+                                        pipeline=pipeline, progress=progress)
+
+
+def _storage_effect_install_directory(directory=None):
+    return compiler_accelerator_install_directory(READ_ONLY_MODULE, directory)
+
+
+def _storage_effect_install_key(store):
+    return _compiler_accelerator_install_key(READ_ONLY_MODULE, store)
+
+
+def load_storage_effects_accelerator(directory=None, *, registry=compiler_accelerators, pipeline=None):
+    return load_compiler_accelerator(READ_ONLY_MODULE, directory, registry=registry, pipeline=pipeline)
 
 
 __all__ = [
@@ -993,6 +1079,9 @@ __all__ = [
     "READ_ONLY_MODULE",
     "compile_and_register_storage_effects_accelerator",
     "load_storage_effects_accelerator",
+    "compiler_accelerator_install_directory",
+    "install_compiler_accelerator",
+    "load_compiler_accelerator",
     "compile_and_register_dead_metadata_accelerator",
     "broadcast_shape",
     "broadcast_shapes",

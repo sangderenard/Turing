@@ -354,3 +354,114 @@ def test_concordance_reports_shared_carried_identity_for_distinct_bindings():
         )
     finally:
         end_identity_book(token)
+
+
+def test_selected_powers_return_requires_live_loop_exit_port(monkeypatch):
+    import sys
+    import pytest
+
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import c_backend_repository_ssa_reference
+    from src.common.tensors.compression.octet_lz import _MODULI, _int, _prefix_hashes, _tensor
+    from src.compiler import native_tensor_family
+    from src.compiler.concordance_declarations import LOOP_CARRIED_BINDING, RETURN_SITE_SLOT
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.hierarchical_plan import PlanCall
+    from src.compiler.loop_composer import selected_loop_return_sources
+    from tests.test_explicit_tensor_index_dispatch import DECLARATION, policy
+
+    source = """
+def root(octets_data: bytes, positions_data: bytes, safe_data: bytes, source_data: bytes):
+    octets = _tensor(octets_data)
+    positions = _tensor(positions_data)
+    safe = _tensor(safe_data)
+    source = _tensor(source_data)
+    tables = [_prefix_hashes(octets, modulus) for modulus in _MODULI]
+    total = 0
+    for (hashes, powers), modulus in zip(tables, _MODULI):
+        here = (hashes[positions + safe] - hashes[positions] * powers[safe]) % modulus
+        there = (hashes[source + safe] - hashes[source] * powers[safe]) % modulus
+        total = total + _int(((here - there) == 0).to_dtype("int64").sum())
+    return total
+"""
+    contract = policy([DECLARATION])
+    abi = contract.program_abi.receipt()
+    abi["values"] = [
+        {
+            "function": "root", "parameter": name, "storage": "span", "rank": 1,
+            "dtype": "int64", "python_type": "builtins.bytes",
+        }
+        for name in ("octets_data", "positions_data", "safe_data", "source_data")
+    ]
+    verify_factories = native_tensor_family.require_numpy_factory_calls
+
+    class ResultObserved(Exception):
+        pass
+
+    def observe(book, caller, calls, children, **kwargs):
+        verify_factories(book, caller, calls, children, **kwargs)
+        if caller.G.graph.get("function_name") != "root":
+            return
+        caller_frame = sys._getframe(1)
+        assert "shell" in caller_frame.f_locals, "factory observer requires the active shell"
+        shell = caller_frame.f_locals["shell"]
+        selected = []
+        for plan in calls:
+            prefix = shell.callsite_function_shells.get(plan.callsite_id)
+            if prefix is None or prefix.process_graph.G.graph.get("function_name") != "_prefix_hashes":
+                continue
+            for item in plan.callee.items:
+                if not isinstance(item, PlanCall):
+                    continue
+                child = prefix.callsite_function_shells.get(item.callsite_id)
+                if child is None or child.process_graph.G.graph.get("function_name") != "_powers":
+                    continue
+                ((port_id, _),) = item.result_bindings
+                selected.append((child.process_graph, port_id))
+        assert len(selected) == 4
+        assert len({graph.G.graph["lexical_read_scope"] for graph, _ in selected}) == 4
+
+        for graph, port_id in selected:
+            proof = selected_loop_return_sources(book, graph, port_id)
+            assert proof
+            carry, = (ref for ref in proof if ref.page == LOOP_CARRIED_BINDING)
+            slot, = (ref for ref in proof if ref.page == RETURN_SITE_SLOT
+                     and ref == book.latest_ref(ref.page, ref.row)
+                     and ref.row[0] == graph.G.graph["lexical_read_scope"])
+            binding = graph.G.nodes[port_id]["attributes"]["binding_name"]
+            loop = graph.G.nodes[carry.row[1]]
+            ports = loop["attributes"]["loop_result_ports"]
+            wrong = next(value for name, value in ports.items() if name != binding)
+            for damaged in (
+                {name: value for name, value in ports.items() if name != binding},
+                {**ports, binding: wrong},
+                {**ports, "aliased_binding": port_id},
+            ):
+                with monkeypatch.context() as scoped:
+                    scoped.setitem(loop["attributes"], "loop_result_ports", damaged)
+                    assert not selected_loop_return_sources(book, graph, port_id)
+            edges_into = type(book).edges_into
+
+            def missing_predecessor(self, ref, *args, **kwargs):
+                edges = edges_into(self, ref, *args, **kwargs)
+                if ref != slot:
+                    return edges
+                return tuple((source, stage) for source, stage in edges if source.page != RETURN_SITE_SLOT)
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(type(book), "edges_into", missing_predecessor)
+                assert not selected_loop_return_sources(book, graph, port_id)
+        raise ResultObserved
+
+    monkeypatch.setattr(native_tensor_family, "require_numpy_factory_calls", observe)
+    with AbstractTensor.use_backend("numpy"), pytest.raises(ResultObserved):
+        lower_ast_source_to_ssa(
+            source, "root", name="reduced_octet_actual_gather",
+            python_bindings={
+                "AbstractTensor": AbstractTensor, "_MODULI": _MODULI, "_int": _int,
+                "_prefix_hashes": _prefix_hashes, "_tensor": _tensor,
+            },
+            extraction_contract=contract.with_program_abi(abi),
+            tensor_ssa_reference=c_backend_repository_ssa_reference(),
+            progress=lambda _: None, progress_bars=False,
+        )

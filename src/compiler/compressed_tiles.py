@@ -19,6 +19,8 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 import os
+from pathlib import Path
+import re
 import shutil
 import struct
 import sys
@@ -27,6 +29,7 @@ import weakref
 from threading import RLock
 from typing import Any, Callable
 
+from .build_product_retention import _lock as _lock_lease
 from .tile_row_codec import (
     compress_octets, decode_rows, decompress_octets, encode_rows, train_codebook,
 )
@@ -45,6 +48,51 @@ def _close_tile_directory(path):
     shutil.rmtree(path, ignore_errors=True)
 
 
+_SPILL_LEASE = ".turing-identity-tiles-v1"
+_SPILL_MAGIC = b"Turing DiskTileStore v1\n"
+_TILE_FILE = re.compile(r"(?:[0-9a-f]{16}\.tile|\.[0-9a-f]{16}\.[a-z0-9_]+\.tmp)\Z")
+
+
+def _reclaim_tile_directory(path):
+    """Reap only a marked store after its last OS lease handle has closed."""
+    marker = path / _SPILL_LEASE
+    try:
+        if not marker.is_file() or path.resolve() != path or marker.resolve() != marker:
+            return
+        if hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
+            return
+        with marker.open("r+b") as stream:
+            # An empty marker is still being initialized. On Windows the
+            # first byte of a live marker is mandatory-locked against reads.
+            if stream.read(len(_SPILL_MAGIC) + 1) != _SPILL_MAGIC:
+                return
+            if not _lock_lease(stream, blocking=False):
+                return
+            # Keep the marker until every generated file is gone. A killed
+            # reaper or a failed unlink leaves the store eligible for retry.
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if entry.name == _SPILL_LEASE:
+                        continue
+                    if not _TILE_FILE.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
+                        return
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if _TILE_FILE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                        os.unlink(entry.path)
+        marker.unlink()
+        path.rmdir()
+    except OSError:
+        # Live Windows lock, concurrent reaper, or inaccessible directory.
+        return
+
+
+def _release_tile_directory(path, stream):
+    # Closing the handle preserves the flock held by any forked reader.
+    stream.close()
+    _reclaim_tile_directory(path)
+
+
 class DiskTileStore:
     """Independently replaceable compressed artifacts owned by one tile set.
 
@@ -54,11 +102,38 @@ class DiskTileStore:
 
     def __init__(self, directory=None):
         directory = directory or os.environ.get("TURING_IDENTITY_SPILL_DIR") or None
-        self.path = tempfile.mkdtemp(prefix="identity_tiles_", dir=directory)
+        # The system temp root can contain many unrelated entries. Enumerate
+        # only this compiler's private spill namespace on the same volume.
+        namespace = ".turing-identity-spills-v1"
+        if hasattr(os, "getuid"):
+            namespace += f"-{os.getuid()}"
+        parent = Path(directory or tempfile.gettempdir()).resolve() / namespace
+        parent.mkdir(mode=0o700, exist_ok=True)
+        if parent.resolve() != parent:
+            raise OSError("identity tile spill namespace is a link")
+        if hasattr(os, "getuid") and parent.stat().st_uid != os.getuid():
+            raise OSError("identity tile spill namespace belongs to another user")
+        for candidate in parent.glob("identity_tiles_*"):
+            _reclaim_tile_directory(candidate)
+        self.path = tempfile.mkdtemp(prefix="identity_tiles_", dir=parent)
+        path = Path(self.path)
+        try:
+            lease = (path / _SPILL_LEASE).open("x+b")
+            try:
+                if not _lock_lease(lease, blocking=False):
+                    raise OSError("could not lock new identity tile store")
+                lease.write(_SPILL_MAGIC)
+                lease.flush()
+                self._finalizer = weakref.finalize(self, _release_tile_directory, path, lease)
+            except BaseException:
+                lease.close()
+                raise
+        except BaseException:
+            _close_tile_directory(path)
+            raise
         self._lock = RLock()
         self._next_record = 0
         self.reads = self.writes = self.bytes_written = 0
-        self._finalizer = weakref.finalize(self, _close_tile_directory, self.path)
 
     def tile_path(self, tile_or_offset):
         offset = (

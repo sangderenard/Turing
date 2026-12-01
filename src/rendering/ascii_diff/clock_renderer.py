@@ -6,6 +6,11 @@ from .time_units import TimeUnit
 from .theme_manager import ThemeManager
 from .render_backend import RenderingBackend
 
+def hand_vector(value: float, maximum: float, length: float):
+    angle = (value / maximum * 360.0 - 90.0) * 0.017453292519943295
+    return length * math.cos(angle), length * math.sin(angle)
+
+
 class ClockRenderer:
     @staticmethod
     def render_analog(
@@ -71,15 +76,14 @@ class ClockRenderer:
         hand_default = (200, 200, 200, 255)
         for u in units:
             val = u.get_value(time_obj)
-            ang = math.radians((val / u.max_value) * 360 - 90)
             length = radius * u.hand_length_factor
             width = max(1, int(dia * u.hand_width_factor))
             color = hand_default
             # fetch per-unit theme color if available
             if theme_manager and u.hand_color_key in theme_manager.current_theme.palette:
                 color = tuple(theme_manager.current_theme.palette[u.hand_color_key])
-            x2 = cx + length * math.cos(ang)
-            y2 = cy + length * math.sin(ang)
+            dx, dy = hand_vector(val, u.max_value, length)
+            x2, y2 = cx + dx, cy + dy
             draw.line((cx, cy, x2, y2), fill=color, width=width)
 
         # --- center dot ---

@@ -6,6 +6,8 @@ output spans belong to one invocation, so independent invocations share only
 the compiled code, never a work arena.
 """
 
+from src.compiled_regions import compiled_region
+
 
 def indegree_counts(edge_count, targets, indegree):
     """Accumulate one admitted integer edge table into its owned counts."""
@@ -17,6 +19,9 @@ def indegree_counts(edge_count, targets, indegree):
     return indegree
 
 
+@compiled_region("graph-topology", "compiler.graph.lexicographical_topological_order",
+                 kind="native-foundation", consumes="one admitted integer graph",
+                 produces="one lexical order")
 def topological_order(n, edge_count, offsets, targets, indegree, heap, output, status):
     """Kahn's algorithm with a lexical min-heap on normalized identities.
 
@@ -77,6 +82,9 @@ def topological_order(n, edge_count, offsets, targets, indegree, heap, output, s
     return status
 
 
+@compiled_region("graph-dependency-levels", "compiler.graph.dependency_levels",
+                 kind="native-foundation", consumes="one admitted graph and order",
+                 produces="one dependency-level table")
 def dependency_levels(n, preference, order, parent_offsets, parents, child_offsets, children, asap, levels):
     """The existing ILPScheduler equations, on an admitted DAG's integer CSR.
 
@@ -144,6 +152,9 @@ def broadcast_shape_extents(rank, start, left, right, output):
     return compatible
 
 
+@compiled_region("descriptor-broadcast", "compiler.graph.broadcast_shapes",
+                 kind="native-foundation", consumes="one descriptor batch",
+                 produces="one shape proposal table")
 def broadcast_shapes(n, offsets, left, right, output, status):
     """Independent descriptor rows, with outputs indexed by the SAME rows.
 
@@ -160,6 +171,9 @@ def broadcast_shapes(n, offsets, left, right, output, status):
     return status
 
 
+@compiled_region("graph-dead-metadata", "compiler.graph.dead_metadata_order",
+                 kind="native-foundation", consumes="one admitted metadata graph",
+                 produces="one ordered removal proposal")
 def dead_metadata_order(n, edge_count, offsets, parents, eligible, remaining, heap, output, status):
     """The ENTIRE ordered dead-metadata worklist, not a per-node predicate.
 
@@ -180,6 +194,9 @@ def dead_metadata_order(n, edge_count, offsets, parents, eligible, remaining, he
     return status
 
 
+@compiled_region("whole-module-storage-effects", "compiler.ssa.read_only_module",
+                 kind="native-foundation", consumes="one complete SSA module fact table",
+                 produces="read-only and pointer-storage fixed points")
 def read_only_storage_effects(n, instruction_count, use_count, blocked, kinds, results,
                              argument_offsets, operands, call_formals, writes,
                              active, memory_addresses, memory_dtypes,

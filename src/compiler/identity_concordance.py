@@ -113,6 +113,16 @@ from typing import Any, Iterable, Mapping
 from .id_space import MINTED, group_by_prefix, has_flag, label as id_label
 from .monotonic_ids import GLOBAL_MONOTONIC_IDS
 from ..transmogrifier.ssa import SSAValue
+from src.compiled_regions import compiled_module
+
+# The bootstrap's first, blocking compartment: this whole module.
+compiled_module(
+    __name__, "provenance-core", "compiler.provenance.whole_module",
+    kind="blocking-first-unit",
+    consumes="book operators, scopes, queries, provenance traversal and audit inputs",
+    produces="native books, complete query results, findings and formatted logs",
+    disposition="must-install-before-other-compiles",
+)
 
 
 def _edge_count(graph_obj: Any) -> int:
@@ -1179,6 +1189,45 @@ _UNSOURCED_KINDS = frozenset({"unsourced-fact", "unsourced-identity",
 _IDENTITY_PAGES = frozenset(("canonical_value", "ingestion_value"))
 
 
+def heap_view_result(function: Any, row: Any, fact: Any) -> Any:
+    """The caller id and Call that keep a receipted consumer's borrowed view.
+
+    ``row``/``fact`` are one ``TENSOR_HEAP_CONSUMER_NONESCAPE`` receipt. The
+    program: declared ``Sum(f(k, x), (k, 1, n))``. Region 5 returns its
+    borrowed arange formal 8 itself with new shape/rank outputs (unsqueeze is
+    metadata-only); the caller's aggregate Call names that output 11 through
+    ``output_ids``. Its single non-metadata output, when it is the borrowed
+    formal or a view of it, is still the caller's storage under this id.
+    Returns ``(view_id, call)`` or ``None`` (no view; a retired reborrow).
+    """
+
+    if not (isinstance(fact, tuple) and len(fact) == 4
+            and isinstance(fact[2], tuple) and isinstance(fact[3], tuple)
+            and len(fact[3]) == 1 and len(fact[3][0]) == 3):
+        return None
+    logical, data, alias = fact[3][0]
+    if data not in fact[2] and alias not in fact[2]:
+        return None
+    calls = tuple(
+        instruction for block in function.blocks.values()
+        for instruction in block.instrs
+        if instruction.op == "Call" and instruction.res is not None
+        and int(instruction.res.id) == int(row[2])
+        and instruction.attributes.get("callee") == fact[0]
+    )
+    if len(calls) != 1:
+        return None
+    call = calls[0]
+    outputs = tuple(map(int, call.attributes.get("output_ids", ()) or ()))
+    callee_outputs = tuple(map(int, call.attributes.get(
+        "callee_output_ids", ()) or ()))
+    if not outputs:
+        return int(call.res.id), call
+    if len(outputs) != len(callee_outputs) or callee_outputs.count(logical) != 1:
+        return None
+    return outputs[callee_outputs.index(logical)], call
+
+
 def _canonical_identity_base(book: Any, ref: Any) -> Any:
     """The first copy of an identity cell: a ``canonical_value`` row of a
     read-scope fork derives from the row it copies (``read_scope_fork``),
@@ -1641,10 +1690,12 @@ class CorrelationTable:
         found.extend(self._named_intrinsic_result_projection_findings(module))
         found.extend(self._source_intrinsic_admission_findings(module))
         found.extend(self._source_call_parameter_default_findings(module))
+        found.extend(self._declared_reduction_findings(module))
         found.extend(self._numerical_constructor_default_findings(module))
         found.extend(self._materialized_byte_row_findings(module))
         found.extend(self._specialized_literal_materialized_row_findings(module))
         found.extend(self._specialized_scalar_materialized_row_findings(module))
+        found.extend(self._bound_display_row_findings(module))
         found.extend(self._annotation_class_admission_findings(module))
         found.extend(self._numerical_schema_operand_findings(module))
         found.extend(self._numerical_constructor_dimension_findings(module))
@@ -1721,6 +1772,7 @@ class CorrelationTable:
         found.extend(self._source_evidence_flush_round_findings(module))
         found.extend(self._source_guarded_callable_findings(module))
         found.extend(self._source_parameter_memory_contract_findings(module))
+        found.extend(self._graph_tensor_descriptor_findings(module))
         found.extend(self._source_function_exit_field_state_findings(module))
         found.extend(self._source_constructor_field_effect_demand_findings(module))
         found.extend(self._source_call_tuple_member_projection_demand_findings(module))
@@ -1798,12 +1850,84 @@ class CorrelationTable:
         return found
 
     @staticmethod
+    def _graph_tensor_descriptor_findings(module: Any) -> list[Finding]:
+        """Each graph-native descriptor stands on its value and its evidence.
+
+        ``graph_tensor_descriptor`` (``process_graph_autograd.
+        _post_graph_tensor_descriptors``): the row must derive from its own
+        value's ``ingestion_value`` cell (same scope and id), and its fact's
+        basis must match its causes: ``program`` cites an
+        ``abstract_tensor_program_value`` cell, ``lineage`` an ancestor's or
+        parent's descriptor row, and any other basis names the compiler that
+        declared the value (a SymPy model scalar).  A ``source_value_class``
+        row posted as a graph-native tensor value must derive from a
+        descriptor row, or from such a class row (a specialization copy).
+        """
+        from .concordance_declarations import (
+            ABSTRACT_TENSOR_PROGRAM_VALUE, GRAPH_TENSOR_DESCRIPTOR,
+            INGESTION_VALUE, SOURCE_VALUE_CLASS,
+        )
+        book = (getattr(module, "metadata", {}) or {}).get("identity_book")
+        if book is None:
+            return []
+        found: list[Finding] = []
+        page = book.pages.get(GRAPH_TENSOR_DESCRIPTOR.name)
+        for row in (() if page is None else page.rows()):
+            cell = book.latest_ref(GRAPH_TENSOR_DESCRIPTOR, row)
+            causes = tuple(source for source, _stage in book.edges_into(cell))
+            identity = tuple(
+                source for source in causes
+                if source.page == INGESTION_VALUE
+                and tuple(source.row) == (tuple(row[0]), int(row[1]))
+            )
+            program = any(
+                source.page == ABSTRACT_TENSOR_PROGRAM_VALUE for source in causes
+            )
+            lineage = any(
+                source.page == GRAPH_TENSOR_DESCRIPTOR and source != cell
+                for source in causes
+            )
+            fact = page.latest(row)
+            basis = fact[2] if isinstance(fact, tuple) and len(fact) >= 3 else None
+            supported = (
+                program if basis == "program"
+                else lineage if basis == "lineage"
+                else isinstance(basis, str) and bool(basis)
+            )
+            if len(identity) != 1 or not supported:
+                found.append(Finding(
+                    "graph-tensor-descriptor-provenance", str(row[0]),
+                    int(row[1]),
+                    "graph tensor descriptor lacks its value identity, or its "
+                    f"basis {basis!r} has no cause behind it",
+                ))
+        class_page = book.pages.get(SOURCE_VALUE_CLASS.name)
+        for row in (() if class_page is None else class_page.rows()):
+            fact = class_page.latest(row)
+            if not (
+                isinstance(fact, tuple) and len(fact) >= 3
+                and fact[2] == "graph-native tensor value"
+            ):
+                continue
+            cell = book.latest_ref(SOURCE_VALUE_CLASS, row)
+            if not any(
+                source.page in (GRAPH_TENSOR_DESCRIPTOR, SOURCE_VALUE_CLASS)
+                for source, _stage in book.edges_into(cell)
+            ):
+                found.append(Finding(
+                    "graph-native-class-unproven", str(row[0]), int(row[1]),
+                    "graph-native tensor class has no descriptor row behind it",
+                ))
+        return found
+
+    @staticmethod
     def _source_parameter_memory_contract_findings(module: Any) -> list[Finding]:
         """Check the one selected contract against authored and formal cells."""
         from .concordance_declarations import (
             CLASS_DECLARATION, CLASS_METHOD_DECLARATION, NAME_BINDING,
             PARAMETER_ANNOTATION, SOURCE_FORMAL_ORDER,
-            SOURCE_PARAMETER_MEMORY_CONTRACT,
+            FUNCTION_ADDRESS, LOWERED_SOURCE_FUNCTION, SOURCE_FUNCTION_REACHABILITY,
+            SOURCE_PARAMETER_MEMORY_CONTRACT, SOURCE_SPAN,
         )
         from ..transmogrifier.function_table import (
             ParameterContract, ParameterStorage,
@@ -1813,6 +1937,10 @@ class CorrelationTable:
             return []
         page = book.page(SOURCE_PARAMETER_MEMORY_CONTRACT)
         found = []
+        # Authored identities this compilation reached or lowered, read once
+        # from the book on the first row whose function the module does not
+        # hold.
+        program_scopes = None
         for row in page.rows():
             cell = book.latest_ref(SOURCE_PARAMETER_MEMORY_CONTRACT, row)
             fact = page.cell(cell.row, cell.column)
@@ -1836,6 +1964,59 @@ class CorrelationTable:
                 if getattr(getattr(entry, "graph", None), "G", None) is not None
                 and tuple(entry.graph.G.graph.get("authored_function_identity") or ()) == row[0]
             )
+            # The definition catalogue is not the program (the emitter's
+            # ``_walk_planned_shells`` rule), and the book says which is
+            # which.  Program: linear-MSE training linked into
+            # ``lower_ast_source_to_ssa``.  The backward registry is compiled
+            # whole into this book (``_compiled_backward_rule_process_graph``)
+            # and linking adopts only the called closure, so
+            # ``NormalizedIndexAxis.advanced``'s receiver contract row has no
+            # function in this compilation.  Wrong record: the audit checked
+            # it as this module's and reported its receiver as lost.
+            # ``source_pursuit_activation`` is not the membership record: the
+            # registry build activates its whole generated module (demand =
+            # that module's span), so every helper there reads True.  Rule: a
+            # contract row is this compilation's when the module holds its
+            # function, when the book records the function reached by a call
+            # (``source_function_reachability``), or when a
+            # ``lowered_source_function`` row's address cell derives -- through
+            # its ``function_address`` predecessors -- from the function's
+            # definition span.  Such a row is checked in full, so a reached or
+            # lowered function missing from the module is still reported.  A
+            # row with none of these is a catalogue row of another
+            # compilation in the book.
+            if not matching_entries:
+                if program_scopes is None:
+                    program_scopes = {
+                        tuple(reach_row[2])
+                        for reach_row in book.page(
+                            SOURCE_FUNCTION_REACHABILITY
+                        ).rows()
+                    }
+                    lowered_page = book.page(LOWERED_SOURCE_FUNCTION)
+                    for lowered_row in lowered_page.rows():
+                        lowered = lowered_page.latest(lowered_row)
+                        pending = [
+                            lowered[0]
+                        ] if isinstance(lowered, tuple) and lowered and isinstance(
+                            lowered[0], Ref,
+                        ) else []
+                        visited = set()
+                        while pending:
+                            address = pending.pop()
+                            if address in visited:
+                                continue
+                            visited.add(address)
+                            for cause, _stage in book.edges_into(address):
+                                if cause.page == FUNCTION_ADDRESS:
+                                    pending.append(cause)
+                                elif (
+                                    cause.page == SOURCE_SPAN
+                                    and tuple(cause.row[2:]) == ((),)
+                                ):
+                                    program_scopes.add(tuple(cause.row[:2]))
+                if tuple(row[0]) not in program_scopes:
+                    continue
             installed = tuple(
                 installed_contract
                 for entry in matching_entries
@@ -2379,6 +2560,7 @@ class CorrelationTable:
             SOURCE_GUARDED_MAPPING_PAYLOAD, SOURCE_MAPPING_GET_READ,
             SOURCE_SPAN, SOURCE_VALUE_CLASS,
         )
+        from .source_constructor_field_demand import source_constructor_declaration
         book = (getattr(module, 'metadata', {}) or {}).get('identity_book')
         if book is None:
             return []
@@ -2465,8 +2647,7 @@ class CorrelationTable:
                         and len(declarations) == 1
                         and class_fact[1:] == (1, 'source class construction')
                         and class_cell.row == (read_fact[1].row[0], stored.row[-1])
-                        and declarations[0].row == (read_fact[1].row[0][0],
-                                                     class_fact[0])
+                        and declarations[0] == source_constructor_declaration(book, class_cell)
                         and method.row[:2] == declarations[0].row
                         and method_span.row[:2] == declarations[0].row
                         and book.page(SOURCE_SPAN).cell(
@@ -3338,7 +3519,9 @@ class CorrelationTable:
         # binding, and is checked against its recomputed proof
         # (source_constructor_field_demand.candidate_constructor_receiver_aliases).
         from .concordance_declarations import CANONICAL_VALUE as _CANONICAL_VALUE
-        from .source_constructor_field_demand import candidate_constructor_receiver_aliases
+        from .source_constructor_field_demand import (
+            candidate_constructor_receiver_aliases, source_constructor_declaration,
+        )
         table = getattr(module, "function_table", None)
         constructed = {} if table is None else {
             row: (fact, set(causes))
@@ -3367,7 +3550,7 @@ class CorrelationTable:
                     and actual_class.row == (row[0], int(row[1]))
                     and isinstance(class_fact, tuple) and len(class_fact) == 3
                     and class_fact[2] == "source class construction"
-                    and declaration.page == CLASS_DECLARATION and class_fact[0] == declaration.row[1]
+                    and declaration == source_constructor_declaration(book, actual_class)
                     and self_fact is not None and formal_binding.row[1] == "self" and self_fact.authored
                     and int(self_fact.value_id) == int(row[3])
                     and memory.row == (row[2], "self")
@@ -3418,6 +3601,7 @@ class CorrelationTable:
                 and tuple(source.row[:2]) == tuple(declaration.row)
                 for source in memory_sources
             )
+            actual_declaration = source_constructor_declaration(book, actual_class)
             valid = (
                 binding in sources
                 and all(cell in sources for cell in (
@@ -3434,10 +3618,13 @@ class CorrelationTable:
                 and declaration in memory_sources
                 and (declaration in annotation_sources or receiver_proof)
                 and declaration.page == CLASS_DECLARATION
-                and declaration.row[0] == row[0][0]
                 and actual_class.row == (row[0], actual.row[-1])
                 and isinstance(class_fact, tuple) and len(class_fact) >= 2
-                and class_fact[0] == declaration.row[1]
+                and (
+                    declaration == actual_declaration
+                    if actual_declaration is not None
+                    else declaration.row == (row[0][0], class_fact[0])
+                )
                 and isinstance(contract, ParameterContract)
                 and contract.name == binding_fact[2]
                 and contract.transfer is ParameterTransfer.ALIAS
@@ -3664,7 +3851,13 @@ class CorrelationTable:
             cell = book.latest_ref(SOURCE_ACTIVITY_NODE, row)
             kind, owners = value(cell)
             sources = {source for source, _stage in book.edges_into(cell)}
-            if (row[1].page != SOURCE_SPAN or row[1] not in sources
+            # A graph-native body (``ingest_graph_activity``) has no source
+            # text: its occurrence is the node's own ingestion cell, and it
+            # has no authored control owner.  Every other occurrence is a
+            # source span.
+            graph_native = row[1].page == INGESTION_VALUE and not owners
+            if ((row[1].page != SOURCE_SPAN and not graph_native)
+                    or row[1] not in sources
                     or not isinstance(kind, str)
                     or any(owner.page != SOURCE_SPAN or not isinstance(arm, str) for owner, arm in owners)):
                 found.append(Finding("activity-node-source", str(row[0]), None,
@@ -4093,18 +4286,18 @@ class CorrelationTable:
             receipt = book.latest_ref(SOURCE_EXCEPTION_NORMAL_BINDING, row)
             record = fact(receipt)
             causes = {source for source, _stage in book.edges_into(receipt)}
-            valid = isinstance(record, tuple) and len(record) == 12
+            valid = isinstance(record, tuple) and len(record) in (12, 15)
             if valid:
                 (name, binding, producer, authored_try, handler_exits,
                  barrier, terminal, conversion, wrapper_activity,
                  producer_activity, barrier_activity,
-                 terminal_activity) = record
+                 terminal_activity, *return_proof) = record
                 valid = isinstance(handler_exits, tuple) and bool(handler_exits)
             if valid:
                 members = (binding, producer, authored_try, *handler_exits,
                            barrier, terminal, conversion, wrapper_activity,
                            producer_activity, barrier_activity,
-                           terminal_activity)
+                           terminal_activity, *return_proof)
                 valid = (
                     isinstance(name, str)
                     and all(isinstance(member, Ref) and member in causes
@@ -4119,8 +4312,14 @@ class CorrelationTable:
                     and barrier.row[1] == row[1]
                     and authored_try.page == SOURCE_SPAN
                     and getattr(fact(authored_try), "kind", None) == "Try"
+                    and len(set(handler_exits)) == len(handler_exits)
+                    and set(handler_exits) == {
+                        source for source in causes
+                        if source.page == SOURCE_SPAN and source != authored_try
+                    }
                     and all(exit_cell.page == SOURCE_SPAN
-                            and getattr(fact(exit_cell), "kind", None) == "Raise"
+                            and getattr(fact(exit_cell), "kind", None) in (
+                                {"Return", "Raise"} if return_proof else {"Raise"})
                             for exit_cell in handler_exits)
                     and conversion.page == SOURCE_EXCEPTION_INGESTION
                     and {authored_try, *handler_exits} <= {
@@ -4157,6 +4356,18 @@ class CorrelationTable:
                             fact(producer_points[0])[1]
                         and (barrier_points[0].row[1], "body") in
                             fact(terminal_points[0])[1]
+                    )
+                if valid and return_proof:
+                    from .concordance_declarations import SOURCE_TERMINAL_RETURN, SOURCE_ACTIVITY_EDGE
+                    successor, returned, flow = return_proof
+                    valid = (
+                        successor.page == SOURCE_ACTIVITY_BINDING
+                        and returned.page == SOURCE_TERMINAL_RETURN
+                        and flow.page == SOURCE_ACTIVITY_EDGE
+                        and successor.row[0] == returned.row[0] == wrapper_activity.row[0]
+                        and flow.row == (successor.row[0], barrier_points[1], fact(successor)[0], "flow")
+                        and (fact(successor)[0].row[1], "body") in fact(returned)[2]
+                        and any(fact(exit_cell).kind == "Return" for exit_cell in handler_exits)
                     )
             if not valid:
                 found.append(Finding(
@@ -4439,6 +4650,46 @@ class CorrelationTable:
                             or imported.owner is not source_book))):
                     found.append(Finding(finding_kind, str(name), None,
                                          f"{lane} exception operation disagrees with its source identity"))
+        # A protected failure site (reducer) is caused by its statement, its
+        # protected guard declaration and each failable operator's kind; its
+        # bindings are cells the post cites.  Each C exit test names a site
+        # and the ExceptionPending instruction it materialized.
+        from .concordance_declarations import (
+            C_FAILURE_EXIT, SOURCE_EXCEPTION_GUARD, SOURCE_FAILURE_SITE,
+            SOURCE_OPERATOR_KIND,
+        )
+        from .concorded_literals import origin_cell
+        for row in book.page(SOURCE_FAILURE_SITE).rows():
+            site = book.latest_ref(SOURCE_FAILURE_SITE, row)
+            operators, named, _loops, guard = fact(site)
+            sources = {source for source, _stage in book.edges_into(site)}
+            guard_ref = book.latest_ref(SOURCE_EXCEPTION_GUARD, (guard,))
+            kinds = [book.latest_ref(SOURCE_OPERATOR_KIND, (origin_cell(book, cell),))
+                     for cell in operators]
+            if (row[0].page != SOURCE_SPAN or row[0] not in sources
+                    or guard_ref is None or guard_ref not in sources
+                    or not fact(guard_ref)[1] or not operators
+                    or any(kind is None or kind not in sources
+                           or not OPERATOR_FAILURE_ARMS.get(str(fact(kind)))
+                           for kind in kinds)
+                    or any(cell not in sources for _name, cell in named)):
+                found.append(Finding("failure-site-provenance", str(row[0].row), None,
+                                     "failure site disagrees with its guard, operators or bindings"))
+        pending_tests = {
+            (instruction.attributes.get("failure_site_cell"), str(name), int(instruction.res.id))
+            for name, function in (getattr(module, "functions", {}) or {}).items()
+            for block in function.blocks.values()
+            for instruction in block.instrs
+            if instruction.op == "ExceptionPending"
+        }
+        for row in book.page(C_FAILURE_EXIT).rows():
+            policy_ref = book.latest_ref(C_FAILURE_EXIT, row)
+            site, name, result = row
+            if (site.page != SOURCE_FAILURE_SITE
+                    or (site, str(name), int(result)) not in pending_tests
+                    or site not in {cell for cell, _stage in book.edges_into(policy_ref)}):
+                found.append(Finding("c-failure-exit-provenance", str(name), None,
+                                     "C failure exit disagrees with its failure site"))
         return found
 
     @staticmethod
@@ -6353,7 +6604,10 @@ class CorrelationTable:
                         and len(previous_fact) == 2
                         and previous_fact[1] == fact[1]
                         and len(previous_fact[0]) == len(fact[0])
-                        and len(rebindings) == 3
+                        # A partial fold (unsqueeze keeps only its element
+                        # count) rebinds just the ids it replaced; each is
+                        # checked below, every other id must stay unchanged.
+                        and 1 <= len(rebindings) <= len(previous_fact[0])
                         and bool(result_refs)
                     )
                     if valid:
@@ -6466,8 +6720,31 @@ class CorrelationTable:
                         data_projection = metadata_result_caller_value(
                             module, caller, producers[0], predecessor, book=book,
                         )
+
+                        folded_result = any(
+                            len(binding) == 6
+                            and int(binding[1]) == int(result_row[3])
+                            and binding[4] == "runtime_view_storage"
+                            for binding in tuple(producers[0].attributes.get(
+                                "aggregate_output_passthrough_bindings", ()))
+                        )
+
+                        def presents(actual, result_id=int(result_row[3]),
+                                     folded_result=folded_result):
+                            # A runtime view folded onto its storage reads
+                            # the storage's id as that view: such an
+                            # occurrence presents only the view's result row,
+                            # and the view's row only such occurrences.
+                            view = (actual.accounting or {}).get("ssa_storage_view")
+                            folded = (view.get("folded_view_id")
+                                      if isinstance(view, Mapping) else None)
+                            if folded_result:
+                                return folded is not None and int(folded) == result_id
+                            return folded is None
+
                         if (data_projection is None or data_projection[0] not in {
                                 int(actual.id) for actual, _ in source_pairs
+                                if presents(actual)
                         }):
                             continue
                         result_fact = result_page.cell(
@@ -6476,6 +6753,7 @@ class CorrelationTable:
                         data_matches = tuple(
                             formal for actual, formal in source_pairs
                             if int(actual.id) == data_projection[0]
+                            and presents(actual)
                         )
                         projected = (
                             tuple(result_fact[2])
@@ -6744,7 +7022,8 @@ class CorrelationTable:
             TENSOR_SOURCE_OWNED_RETURN,
         )
         from .ssa_record_return_state import (
-            function_scope_of, posted_ssa_value_fact, ssa_value_identity_cell,
+            exact_source_owned_result_members, function_scope_of,
+            posted_ssa_value_fact, source_owned_result_position, ssa_value_identity_cell,
         )
 
         book = identity_book(module)
@@ -6808,6 +7087,16 @@ class CorrelationTable:
                     if int(caller_id) == fact[4]
                     and int(callee_id) in (row[4], fact[0])
                 )
+                exact_members = (() if len(records) != 1 else
+                                 exact_source_owned_result_members(book, record_ref, call, records[0]))
+                matching_members = tuple(
+                    cells for source_id, caller_id, cells in exact_members
+                    if (source_id, caller_id) == (row[4], fact[4])
+                )
+                caller_index = None
+                if len(matching_members) == len(projected) == 1:
+                    caller_index = (source_owned_result_position(call, projected[0], fact[4])
+                                    if matching_members[0] else 0)
                 source_table = (getattr(module, "tensor_tables", {}) or {}).get(
                     source.name)
                 caller_table = (getattr(module, "tensor_tables", {}) or {}).get(
@@ -6818,7 +7107,7 @@ class CorrelationTable:
                                      caller_table.by_id(fact[4]))
                 valid = (
                     len(records) == 1 and outer_ref is not None
-                    and len(projected) == 1
+                    and caller_index is not None
                     and len(call.attributes.get("callee_output_ids", ()))
                         == len(call.attributes.get("output_ids", ()))
                     and int(row[4]) in {int(value.id) for value in returns[0].args}
@@ -6941,14 +7230,14 @@ class CorrelationTable:
                             for formal, kind, actual in records[0].frame_bindings)
                 )
             if valid:
-                def loaded_projection(function, call, carrier_id, semantic_id):
+                def loaded_projection(function, call, carrier_id, semantic_id, position):
                     carrier = tuple(
                         instruction for block in function.blocks.values()
                         for instruction in block.instrs
                         if instruction.op == "Load" and instruction.res is not None
                         and int(instruction.res.id) == carrier_id
                         and instruction.attributes.get("source_owned_carrier") is True
-                        and instruction.attributes.get("aggregate_index") == 0
+                        and instruction.attributes.get("aggregate_index") == position
                         and instruction.attributes.get("source_output_id")
                             == semantic_id
                     )
@@ -6963,13 +7252,14 @@ class CorrelationTable:
                     )
                     return (carrier[0] if len(addresses) == 1
                             and addresses[0].args
+                            and addresses[0].attributes.get("aggregate_index") == position
                             and addresses[0].args[0] is call.res else None)
 
                 source_load = loaded_projection(
-                    source, region_calls[0], fact[0], row[4],
+                    source, region_calls[0], fact[0], row[4], 0,
                 )
                 caller_load = loaded_projection(
-                    caller, call, fact[2], fact[4],
+                    caller, call, fact[2], fact[4], caller_index,
                 )
                 outer_fact = book.page(TENSOR_METADATA_RESULT_BINDING).cell(
                     outer_ref.row, outer_ref.column,
@@ -7027,7 +7317,7 @@ class CorrelationTable:
                 causes = {parent for parent, _stage in book.edges_into(cell)}
                 required = {
                     owned_ref, owner_ref, source_result_ref, outer_ref,
-                    record_ref,
+                    record_ref, *matching_members[0],
                 }
                 for function, identities in (
                     (source, (row[4], fact[0], fact[1], fact[5],
@@ -7075,7 +7365,9 @@ class CorrelationTable:
                         release_ref.row, release_ref.column,
                     ))
                 valid = (
-                    release_fact == (row[2], fact[4], "entry")
+                    isinstance(release_fact, tuple) and len(release_fact) == 3
+                    and release_fact[:2] == (row[2], fact[4])
+                    and release_fact[2] in caller.blocks
                     and cell in {parent for parent, _stage in book.edges_into(
                         release_ref)}
                 )
@@ -7113,6 +7405,24 @@ class CorrelationTable:
             )
             caller = module.functions.get(str(row[1]))
             callee = module.functions.get(fact[0]) if valid else None
+            if (valid and caller is not None and callee is not None
+                    and function_scope_of(caller) == row[0]
+                    and callee.metadata.get("ssa_sequence_operation") == "append_positional_child_copy"):
+                from .tensor_ssa_lowering import positional_span_consumer_evidence
+
+                calls = tuple(ins for block in caller.blocks.values() for ins in block.instrs
+                              if ins.op == "Call" and ins.res is not None and ins.res.id == row[2]
+                              and ins.attributes.get("callee") == callee.name)
+                proof = (None if len(calls) != 1 else positional_span_consumer_evidence(
+                    module, caller, calls[0], fact[1], row[3], book=book,
+                ))
+                if (proof is None or proof[0] != fact[2] or fact[3]
+                        or not set(proof[1]) <= {source for source, _ in book.edges_into(cell)}):
+                    found.append(Finding(
+                        "tensor-heap-consumer-nonescape", caller.name, fact[1],
+                        "positional span copy has no exact load-only owner proof",
+                    ))
+                continue
             valid = (valid and caller is not None and callee is not None
                      and function_scope_of(caller) == row[0]
                      and "__planned_region_" in callee.name)
@@ -7155,6 +7465,22 @@ class CorrelationTable:
                         candidate)[3:5] == (int(row[3]), fact[1])
                 ) if len(calls) == 1 else ()
                 owner_bindings = (*owner_bindings, *source_bindings)
+                if not owner_bindings:
+                    # The borrowed tensor is a view an earlier consumer of
+                    # this same owner returned: that consumer's receipt, whose
+                    # exact caller output is this tensor, stands for the owner.
+                    owner_bindings = tuple(
+                        source for source, _stage in book.edges_into(cell)
+                        if source.page == TENSOR_HEAP_CONSUMER_NONESCAPE
+                        and source.row[:2] == row[:2]
+                        and source.row[3] == row[3]
+                        and book.latest_ref(source.page, source.row) == source
+                        and (parent_view := heap_view_result(
+                            caller, source.row,
+                            page.cell(source.row, source.column),
+                        )) is not None
+                        and parent_view[0] == fact[1]
+                    )
                 valid = len(calls) == len(owner_bindings) == 1
             if valid:
                 call = calls[0]
@@ -7231,7 +7557,29 @@ class CorrelationTable:
                                  for logical, data, alias in layouts
                                  if data in formals or alias in formals)
                 valid = valid and tuple(layouts) == fact[3]
-                if valid and borrowed:
+                if valid and borrowed and call.res is not None:
+                    # A returned view: its Call result stays borrowed; the
+                    # release audit follows its own consumers.
+                    valid = (len(borrowed) == len(layouts) == 1
+                             and (heap_view_result(caller, row, fact)
+                                  is not None
+                                  # A runtime view folded onto this borrowed
+                                  # storage: its consumers read the borrowed
+                                  # id itself, already followed by the owner.
+                                  or any(
+                                      len(binding) == 6
+                                      and int(binding[3]) == int(fact[1])
+                                      and binding[4] == "runtime_view_storage"
+                                      and book.latest_ref(
+                                          AGGREGATE_PASSTHROUGH_REBINDING,
+                                          (row[0], int(binding[1])),
+                                      ) is not None
+                                      for binding in tuple(call.attributes.get(
+                                          "aggregate_output_passthrough_bindings",
+                                          (),
+                                      ))
+                                  )))
+                elif valid and borrowed:
                     retirement_causes = {
                         source for source, _stage in book.edges_into(retired)
                     } if isinstance(retired, Ref) else set()
@@ -7382,6 +7730,39 @@ class CorrelationTable:
                 producer_block, producer_index, producer = producers[0]
                 release_index, release = releases[0]
                 return_index, terminal = terminals[0]
+                # The owner's tensor plus every view a receipted consumer
+                # returned of it: the same borrowed storage under each id.
+                nonescape_page = book.page(TENSOR_HEAP_CONSUMER_NONESCAPE)
+                borrowed_ids = {fact[1]}
+                view_definitions = {}
+                views_defined = True
+                frontier = [fact[1]]
+                while frontier:
+                    current = frontier.pop()
+                    for candidate in nonescape_page.rows():
+                        candidate_fact = nonescape_page.latest(candidate)
+                        if (candidate[:2] != row[:2] or candidate[3] != row[2]
+                                or not isinstance(candidate_fact, tuple)
+                                or len(candidate_fact) != 4
+                                or candidate_fact[1] != current):
+                            continue
+                        view = heap_view_result(
+                            function, candidate, candidate_fact,
+                        )
+                        if view is None:
+                            continue
+                        if (view[0] in borrowed_ids
+                                or not any(instruction is view[1]
+                                           for instruction in producer_block.instrs)):
+                            views_defined = False
+                            continue
+                        borrowed_ids.add(view[0])
+                        view_definitions[view[0]] = next(
+                            index for index, instruction
+                            in enumerate(producer_block.instrs)
+                            if instruction is view[1]
+                        )
+                        frontier.append(view[0])
                 if terminal.op != "Ret":
                     valid = producer_block is block
                 control_refs = ()
@@ -7454,16 +7835,19 @@ class CorrelationTable:
                          or book.page(TENSOR_HEAP_OWNER_CALL_BINDING).cell(
                              owner_calls[0].row, owner_calls[0].column,
                          )[1] == int(row[2]))
-                    and valid
+                    and valid and views_defined
                     and (producer_block is not block
                          or producer_index < release_index)
                     and release_index < return_index
-                    and all(int(value.id) not in (fact[1], int(row[2]))
+                    and all(int(value.id) not in {*borrowed_ids, int(row[2])}
                             for value in terminal.args)
                     and all(
                         ((other is producer_block and index > producer_index
-                          and (other is not block or index < release_index))
-                         if any(int(value.id) == fact[1]
+                          and (other is not block or index < release_index)
+                          and all(view_definitions.get(int(value.id), -1) < index
+                                  for value in instruction.args
+                                  if int(value.id) in borrowed_ids))
+                         if any(int(value.id) in borrowed_ids
                                 for value in instruction.args)
                          else (
                              (instruction is producer
@@ -7473,7 +7857,7 @@ class CorrelationTable:
                         for other in function.blocks.values()
                         for index, instruction in enumerate(other.instrs)
                         if instruction is not release
-                        and any(int(value.id) in (fact[1], int(row[2]))
+                        and any(int(value.id) in {*borrowed_ids, int(row[2])}
                                 for value in instruction.args)
                     )
                 )
@@ -7483,7 +7867,7 @@ class CorrelationTable:
                     instruction for other in function.blocks.values()
                     for instruction in other.instrs
                     if instruction is not producer and instruction is not release
-                    and any(int(value.id) == fact[1]
+                    and any(int(value.id) in borrowed_ids
                             for value in instruction.args)
                 )
                 def consumer_result_id(instruction):
@@ -7807,8 +8191,8 @@ class CorrelationTable:
         """An axis-changing view owns an exact transform of its storage."""
 
         from .concordance_declarations import (
-            CANONICAL_VALUE, SSA_VALUE, TENSOR_METADATA_RESULT_BINDING,
-            TENSOR_RUNTIME_VIEW_GEOMETRY,
+            CANONICAL_VALUE, SSA_VALUE, TENSOR_METADATA_CALL_BINDING,
+            TENSOR_METADATA_RESULT_BINDING, TENSOR_RUNTIME_VIEW_GEOMETRY,
         )
         from .concorded_literals import literal_from_identity
         from .ssa_record_return_state import (
@@ -7868,9 +8252,14 @@ class CorrelationTable:
                 values = (source_id, row[2], source_shape, source_rank,
                           source_count, result_shape, result_rank)
                 if unsqueeze:
+                    from .concordance_declarations import INGESTION_VALUE
+
+                    # A SymPy law's axis literal is an ``ingestion_value``
+                    # identity (no canonical relabel), exactly as the
+                    # lowering that posted this view reads it.
                     axis_cell = ssa_value_identity_cell(function, axis_id, book=book)
                     canonical_axes = (tuple(cause for cause, _stage in book.edges_into(
-                        axis_cell) if cause.page == CANONICAL_VALUE)
+                        axis_cell) if cause.page in (CANONICAL_VALUE, INGESTION_VALUE))
                         if axis_cell is not None else ())
                     literal, literal_cells = (
                         literal_from_identity(book, canonical_axes[0])
@@ -7909,9 +8298,33 @@ class CorrelationTable:
                     and rank_definition is not None
                     and _constant_payload(rank_definition) == output_rank
                 )
+                # Program: declared Sum; region 5 unsqueezes its input formal
+                # 8 (the caller's arange span). Its geometry is not measured
+                # by local extents: it arrives as the formals 020/021/022
+                # that the caller's exact metadata Call binding pairs with
+                # the producer's projected triple. That booked binding is the
+                # source metadata's identity here.
+                formal_ids = {int(formal.id) for formal in function.args}
+                call_bound = (
+                    source_id in formal_ids
+                    and {source_shape, source_rank, source_count} <= formal_ids
+                    and any(
+                        binding[4] == function.name
+                        and (bound := book.page(
+                            TENSOR_METADATA_CALL_BINDING).latest(binding))
+                        and isinstance(bound, tuple) and len(bound) == 2
+                        and any(tuple(map(int, bound[1][index:index + 3]))
+                                == (source_shape, source_rank, source_count)
+                                for index in range(0, len(bound[1]), 3))
+                        for binding in book.page(
+                            TENSOR_METADATA_CALL_BINDING).rows()
+                    )
+                )
                 for value_id, kind in ((source_shape, "shape"),
                                        (source_rank, "rank"),
                                        (source_count, "element_count")):
+                    if call_bound:
+                        continue
                     extent = definition(value_id, "extent", (source_id,))
                     valid = (valid and extent is not None
                              and extent.attributes.get("extent_kind") == kind)
@@ -7981,13 +8394,38 @@ class CorrelationTable:
                     for block in caller.blocks.values() for call in block.instrs
                     if call.op == "Call" and call.res is not None
                     and call.attributes.get("callee") == function.name
-                    and int(row[2]) in tuple(map(int, call.attributes.get("output_ids", ())))
+                    and (int(row[2]) in tuple(map(int, call.attributes.get("output_ids", ())))
+                         # The view folded onto the caller's storage
+                         # (``legalize_aggregate_output_views``) keeps its
+                         # result binding though it left the Call's outputs.
+                         or any(len(binding) == 6
+                                and int(binding[1]) == int(row[2])
+                                and binding[4] == "runtime_view_storage"
+                                for binding in tuple(call.attributes.get(
+                                    "aggregate_output_passthrough_bindings", ()))))
                 }
+                def revision_causes(binding):
+                    # A passthrough fold revises the result row (its latest
+                    # column cites its prior column and the rebinding); the
+                    # row's own revision chain is one identity.
+                    causes, seen = set(), set()
+                    pending = [book.latest_ref(TENSOR_METADATA_RESULT_BINDING, binding)]
+                    while pending:
+                        revision = pending.pop()
+                        if revision is None or revision in seen:
+                            continue
+                        seen.add(revision)
+                        for cause, _stage in book.edges_into(revision):
+                            causes.add(cause)
+                            if (cause.page == TENSOR_METADATA_RESULT_BINDING
+                                    and cause.row == binding):
+                                pending.append(cause)
+                    return causes
+
                 valid = set(bindings) == expected and all(
                     book.page(TENSOR_METADATA_RESULT_BINDING).latest(binding)[1]
                     == (result_shape, result_rank, source_count)
-                    and ref in {cause for cause, _stage in book.edges_into(
-                        book.latest_ref(TENSOR_METADATA_RESULT_BINDING, binding))}
+                    and ref in revision_causes(binding)
                     for binding in bindings
                 )
             if not valid:
@@ -8264,8 +8702,10 @@ class CorrelationTable:
                 narrow_fact = posted_ssa_value_fact(function, narrow, book=book)
                 result_fact = posted_ssa_value_fact(function, row[2], book=book)
                 valid = (
-                    c_tensor_opcode(operation) is not None
-                    and c_tensor_opcode(operation)[0] == "binary"
+                    (operation == "where" or (
+                        c_tensor_opcode(operation) is not None
+                        and c_tensor_opcode(operation)[0] == "binary"
+                    ))
                     and left != right and {wide, narrow} == {left, right}
                     and all(item is not None for item in (
                         left_desc, right_desc, wide_desc, narrow_desc,
@@ -8317,7 +8757,8 @@ class CorrelationTable:
                         physical = posted_ssa_value_fact(
                             function, source_id, book=book,
                         )
-                        return (not float_call or physical is not None
+                        return (not (float_call or float_equal)
+                                or physical is not None
                                 and physical.physical_dtype == "float64"
                                 and physical.storage == "span")
                     if not float_call:
@@ -8578,6 +9019,18 @@ class CorrelationTable:
                     ) == signature
                     and len(source.args) == 2
                 )
+                # Raw equality keeps its Boolean result while the checked
+                # operands use the float64 broadcast kernel.
+                float_equal = (
+                    operation == "equal"
+                    and source is not None
+                    and _SHAPED_SSA_OPERATIONS.get(source.op) == "equal"
+                    and len(source.args) == 2
+                    and wide_fact.dtype == wide_fact.physical_dtype == "float64"
+                    and narrow_fact.dtype == narrow_fact.physical_dtype == "float64"
+                    and result_fact.dtype == result_fact.physical_dtype == "bool"
+                    and output_desc.dtype == "bool"
+                )
                 # The float lane lowers the authored binary to the incumbent
                 # binary_double Call. Its result is still the logical tensor;
                 # output argument 2 is the distinct owned data carrier.
@@ -8595,8 +9048,18 @@ class CorrelationTable:
                     and opcode_def.attributes.get("constant") == signature[1]
                     and result_fact.physical_dtype == "float64"
                 )
+                # A selection broadcasts its two span arms and stays the
+                # instruction (``tensor_ssa_lowering``): each arm is the
+                # typed broadcast of its own element; the third arm is rank 0.
+                selection = (
+                    operation == "where"
+                    and source is not None and source.op != "Call"
+                    and str(source.attributes.get("tensor_operation")
+                            or source.op) == "where"
+                    and len(source.args) == 3
+                )
                 valid = valid and (
-                    (raw_int64 or float_call)
+                    (raw_int64 or float_call or float_equal or selection)
                     and helper_call is not None
                     and helper_call.attributes.get("callee") == helper_name
                     and len(helper_call.args) == 5
@@ -8693,12 +9156,37 @@ class CorrelationTable:
                     # an unrelated result must not discharge this row.
                     broadcast_calls = tuple(
                         definition(int(value.id), "Call")
-                        for value in source.args[:2]
+                        for value in (
+                            tuple(value for value in source.args
+                                  if definition(int(value.id), "Call")
+                                  is not None)
+                            if selection else source.args[:2]
+                        )
                     )
-                    valid = all(call is not None for call in broadcast_calls)
+                    valid = len(broadcast_calls) == 2 and all(
+                        call is not None for call in broadcast_calls
+                    )
+                    if valid and selection:
+                        # Each arm's kernel is its own element's.
+                        arm_kernels = {
+                            "bool": "broadcast_bool",
+                            "int64": "broadcast_int64",
+                            "float64": "broadcast_double",
+                        }
+                        valid = all(
+                            call.attributes.get("callee") == arm_kernels.get(
+                                str(getattr(posted_ssa_value_fact(
+                                    function, operand_id, book=book,
+                                ), "physical_dtype", None))
+                            )
+                            for call, operand_id in zip(
+                                broadcast_calls, (left, right), strict=True,
+                            )
+                        )
                     if valid:
                         broadcast_callee = (
-                            "broadcast_double" if float_call
+                            None if selection
+                            else "broadcast_double" if float_call or float_equal
                             else "broadcast_int64"
                         )
                         input_geometry = tuple(
@@ -8708,7 +9196,8 @@ class CorrelationTable:
                             for operand_id in (left, right)
                         )
                         valid = all(
-                            call.attributes.get("callee") == broadcast_callee
+                            (selection
+                             or call.attributes.get("callee") == broadcast_callee)
                             and call.attributes.get("ssa_output_argument") == 1
                             and len(call.args) >= 6
                             and exact_broadcast_input(
@@ -8726,6 +9215,44 @@ class CorrelationTable:
                                 strict=True,
                             ))
                         )
+                if valid and float_equal:
+                    checked_block = function.blocks[pass_name]
+                    owners = book.page(TENSOR_OWNED_HEAP_BINDING)
+                    boolean_owner = owners.latest(row)
+                    valid = (
+                        output_desc.data_value_id is not None
+                        and output_desc.heap_owner_value_id is not None
+                        and boolean_owner == (
+                            output_desc.data_value_id, output_desc.heap_owner_value_id,
+                            output_count, "bool",
+                        )
+                        and definitions[row[2]][0][0] is checked_block
+                    )
+                    carriers = {output_desc.data_value_id}
+                    for broadcast_call in broadcast_calls:
+                        value_id = int(broadcast_call.res.id)
+                        conformed = table.by_id(value_id)
+                        physical = posted_ssa_value_fact(function, value_id, book=book)
+                        carrier = int(broadcast_call.args[1].id)
+                        valid = (
+                            valid and len(broadcast_call.args) == 6
+                            and definitions[value_id][0][0] is checked_block
+                            and checked_block.instrs.index(broadcast_call)
+                            < checked_block.instrs.index(source)
+                            and carrier not in carriers
+                            and conformed is not None and conformed.data_value_id == carrier
+                            and conformed.heap_owner_value_id is not None
+                            and (conformed.shape_value_id, conformed.rank_value_id,
+                                 conformed.element_count_value_id)
+                            == (output_shape, output_rank, output_count)
+                            and owners.latest((*row[:2], value_id)) == (
+                                carrier, conformed.heap_owner_value_id, output_count, "float64",
+                            )
+                            and physical is not None
+                            and (physical.physical_dtype, physical.storage, physical.rank)
+                            == ("float64", "span", wide_fact.rank)
+                        )
+                        carriers.add(carrier)
                 if valid and narrow_fact.rank == wide_fact.rank:
                     valid = aligned == narrow_shape
                 elif valid:
@@ -8956,6 +9483,130 @@ class CorrelationTable:
             ref = book.latest_ref(TENSOR_ELEMENTWISE_EXTENT_BINDING, row)
             fact = page.cell(ref.row, ref.column)
             function = module.functions.get(str(row[1])) if isinstance(row, tuple) and len(row) == 3 else None
+            if (function is not None and isinstance(fact, tuple)
+                    and len(fact) == 7 and fact[0] == "where"):
+                # The selection over one shared runtime geometry
+                # (``tensor_ssa_lowering._shared_select_geometry``):
+                # ``("where", condition, if_true, if_false, shape, rank,
+                # count)``. The live where_double reads each operand or the
+                # fill_double temporary of its rank-0 value over that count.
+                ids = tuple(fact[4:7])
+                table = module.tensor_tables.get(function.name)
+                producers = [instruction for block in function.blocks.values()
+                             for instruction in block.instrs
+                             if instruction.res is not None
+                             and int(instruction.res.id) == row[2]]
+                call = producers[0] if len(producers) == 1 else None
+                result = None if table is None else table.by_id(row[2])
+                if (call is not None and call.op != "Call"
+                        and str(call.attributes.get("tensor_operation") or call.op) == "where"):
+                    # A non-float selection stays the instruction
+                    # (``_reference_kernel_lacks_dtype``): its operands are
+                    # exactly the booked three, its descriptor the shared one.
+                    valid = (
+                        function_scope_of(function) == row[0]
+                        and all(type(value_id) is int for value_id in fact[1:])
+                        and tuple(int(value.id) for value in call.args) == tuple(fact[1:4])
+                        and result is not None and result.metadata_state == "dynamic"
+                        and tuple(getattr(result, field) for field in (
+                            "shape_value_id", "rank_value_id",
+                            "element_count_value_id")) == ids
+                        and any(
+                            (descriptor := table.by_id(operand_id)) is not None
+                            and descriptor.metadata_state == "dynamic"
+                            and tuple(getattr(descriptor, field) for field in (
+                                "shape_value_id", "rank_value_id",
+                                "element_count_value_id")) == ids
+                            for operand_id in fact[1:4]
+                        )
+                    )
+                    if valid:
+                        causes = {cause for cause, _stage in book.edges_into(ref)}
+                        valid = all(
+                            (cell := ssa_value_identity_cell(
+                                function, value_id, book=book,
+                            )) is not None and cell in causes
+                            for value_id in (*fact[1:4], row[2], *ids)
+                        )
+                    if not valid:
+                        found.append(Finding(
+                            "tensor-elementwise-extent-binding", str(row[1]), row[2],
+                            "selection over runtime span lacks exact operands or "
+                            "shared descriptor",
+                        ))
+                    continue
+                valid = (
+                    function_scope_of(function) == row[0]
+                    and all(type(value_id) is int for value_id in fact[1:])
+                    and call is not None and call.op == "Call"
+                    and call.attributes.get("callee") == "where_double"
+                    and call.attributes.get("ssa_output_argument") == 3
+                    and len(call.args) == 5
+                    and int(call.args[4].id) == ids[2]
+                    and result is not None and result.metadata_state == "dynamic"
+                    and int(call.args[3].id) == result.data_value_id
+                    and tuple(getattr(result, field) for field in (
+                        "shape_value_id", "rank_value_id",
+                        "element_count_value_id")) == ids
+                )
+                fills = {}
+                if valid:
+                    for block in function.blocks.values():
+                        for instruction in block.instrs:
+                            if (instruction.op == "Call"
+                                    and instruction.attributes.get("callee") == "fill_double"
+                                    and len(instruction.args) == 3
+                                    and instruction.res is not None):
+                                fills.setdefault(int(instruction.res.id), []).append(instruction)
+                    spans = 0
+                    for position, operand_id in enumerate(fact[1:4]):
+                        argument = call.args[position]
+                        operand_fact = posted_ssa_value_fact(function, operand_id, book=book)
+                        if operand_fact is None:
+                            valid = False
+                            break
+                        if operand_fact.storage == "span":
+                            descriptor = None if table is None else table.by_id(operand_id)
+                            valid = (
+                                int(argument.id) == operand_id
+                                and descriptor is not None
+                                and descriptor.metadata_state == "dynamic"
+                                and tuple(getattr(descriptor, field) for field in (
+                                    "shape_value_id", "rank_value_id",
+                                    "element_count_value_id")) == ids
+                            )
+                            spans += 1
+                        else:
+                            filled = fills.get(int(argument.id), ())
+                            descriptor = None if table is None else table.by_id(int(argument.id))
+                            valid = (
+                                operand_fact.storage == "scalar" and operand_fact.rank == 0
+                                and len(filled) == 1
+                                and int(filled[0].args[2].id) == ids[2]
+                                and descriptor is not None
+                                and descriptor.metadata_state == "dynamic"
+                                and tuple(getattr(descriptor, field) for field in (
+                                    "shape_value_id", "rank_value_id",
+                                    "element_count_value_id")) == ids
+                            )
+                        if not valid:
+                            break
+                    valid = valid and spans > 0
+                if valid:
+                    causes = {cause for cause, _stage in book.edges_into(ref)}
+                    valid = all(
+                        (cell := ssa_value_identity_cell(
+                            function, value_id, book=book,
+                        )) is not None and cell in causes
+                        for value_id in (*fact[1:4], row[2], *ids)
+                    )
+                if not valid:
+                    found.append(Finding(
+                        "tensor-elementwise-extent-binding", str(row[1]), row[2],
+                        "selection over runtime span lacks exact operands, shared "
+                        "descriptor, fill or where_double execution",
+                    ))
+                continue
             valid = (
                 function is not None and function_scope_of(function) == row[0]
                 and isinstance(fact, tuple) and len(fact) in (5, 6)
@@ -9370,7 +10021,8 @@ class CorrelationTable:
             CALL_RECORD,
         )
         from .ssa_record_return_state import (
-            function_scope_of, ssa_value_identity_cell,
+            exact_source_owned_result_members, function_scope_of,
+            source_owned_result_position, ssa_value_identity_cell,
         )
 
         book = identity_book(module)
@@ -9458,6 +10110,15 @@ class CorrelationTable:
                         and record_ref is not None
                         and source.row == record_ref.row
                     )
+                    semantic_pairs = (() if len(records) != 1 else
+                                      tuple(records[0].result_bindings))
+                    exact_members = (() if len(records) != 1 or record_ref is None else
+                                     exact_source_owned_result_members(book, record_ref, call, records[0]))
+                    selected = tuple(
+                        caller_id for source_id, caller_id, _cells in exact_members
+                        if source_id == row[3]
+                    )
+                    caller_data_id = selected[0] if len(selected) == 1 else None
                     historical_result_records = tuple(
                         candidate
                         for source in result_record_causes
@@ -9467,9 +10128,7 @@ class CorrelationTable:
                         if candidate.callee_symbol == callee.name
                         and candidate.callsite_id == call.attributes.get(
                             "plan_callsite_id")
-                        and tuple(candidate.result_bindings) == (
-                            (int(row[3]), int(caller_ids[0])),
-                        )
+                        and tuple(candidate.result_bindings) == semantic_pairs
                     )
                     returned = tuple(instruction for block in callee.blocks.values()
                                      for instruction in block.instrs
@@ -9490,27 +10149,31 @@ class CorrelationTable:
                         and instruction.args
                         and int(instruction.args[0].id) in addresses
                     )
+                    expected_callee_ids = (int(row[3]), *fact[1])
+                    expected_caller_ids = (caller_data_id, *fact[2])
+                    positions = tuple(
+                        source_owned_result_position(call, source_id, caller_id)
+                        for source_id, caller_id in zip(expected_callee_ids, expected_caller_ids)
+                    )
                     valid = (
                         len(source_calls) == 1 and len(records) == 1
-                        and len(caller_ids) == 4 and len(callee_ids) == 4
+                        and len(selected) == 1
+                        and len(caller_ids) == len(callee_ids)
+                        and len(set(positions)) == 4 and None not in positions
                         and record_ref is not None
                         and len(result_record_causes) == 1
                         and result_record_causes[0] in record_ancestors
                         and len(historical_result_records) == 1
                         and records[0] in book.page(CALL_RECORD).cell(
                             record_ref.row, record_ref.column)
-                        and len(records[0].result_bindings) == 1
-                        and records[0].result_bindings[0] == (
-                            int(row[3]), int(caller_ids[0]),
-                        )
                         and len(upstream) == 1
                         and book.latest_ref(TENSOR_METADATA_RESULT_BINDING,
                                             upstream[0]) in causes
                         and len(returned) == 1
                         and tuple(int(value.id) for value in returned[0].args)
-                            == (int(row[3]), *fact[1])
-                        and callee_ids == (int(row[3]), *fact[1])
-                        and caller_ids == (int(caller_ids[0]), *fact[2])
+                            == callee_ids
+                        and tuple(zip(callee_ids, caller_ids))[:len(semantic_pairs)]
+                            == semantic_pairs
                         and len(projections) >= 4
                         and all(sum(
                             int(projection.res.id) == int(value_id)
@@ -9518,11 +10181,11 @@ class CorrelationTable:
                             and addresses[int(projection.args[0].id)].attributes.get(
                                 "aggregate_index") == position
                             for projection in projections
-                        ) == 1 for position, value_id in enumerate(caller_ids))
+                        ) == 1 for position, value_id in zip(positions, expected_caller_ids))
                     )
                     if valid:
                         data = next(projection.res for projection in projections
-                                    if int(projection.res.id) == caller_ids[0])
+                                    if int(projection.res.id) == caller_data_id)
                         table = module.tensor_tables.get(callee.name)
                         descriptor = None if table is None else table.by_id(
                             int(row[3]))
@@ -9539,7 +10202,7 @@ class CorrelationTable:
                                     function, int(value_id), book=book,
                                 )) is not None and cell in causes
                                 for function, value_id in (
-                                    (callee, row[3]), (caller, caller_ids[0]),
+                                    (callee, row[3]), (caller, caller_data_id),
                                     *((callee, value_id) for value_id in fact[1]),
                                     *((caller, value_id) for value_id in fact[2]),
                                 )
@@ -9632,22 +10295,49 @@ class CorrelationTable:
                         ),
                     ) for source in rebinding_cells
                 }
+                # Program: declared Sum; region 5 returns arange.unsqueeze(0).
+                # Only its element count passes through unchanged; its new
+                # shape and rank remain live caller projections. The fold
+                # names exactly the ids it replaced, each with its receipt.
+                # A runtime view folded onto the caller's storage
+                # (``legalize_aggregate_output_views``) is no Call output:
+                # its fold binding and receipt stand for the output, and its
+                # consumers' occurrences (the storage's id declaring this
+                # view) carry the geometry a projection would.
+                folded_view_binding = next((
+                    binding for binding in passthroughs
+                    if len(binding) == 6 and int(binding[1]) == int(row[3])
+                    and binding[4] == "runtime_view_storage"
+                    and book.latest_ref(AGGREGATE_PASSTHROUGH_REBINDING,
+                                        (row[0], int(row[3]))) is not None
+                ), None)
+                folded = (
+                    {int(old_id) for old_id, new_id in zip(
+                        previous_fact[2], fact[2], strict=True)
+                     if int(old_id) != int(new_id)}
+                    if isinstance(previous_fact, tuple) and len(previous_fact) == 3
+                    and isinstance(fact, tuple) and len(fact) == 3
+                    and len(previous_fact[2]) == len(fact[2]) else set()
+                )
                 valid = (
-                    previous in causes and len(rebinding_cells) == 3
+                    previous in causes and bool(folded)
+                    and len(rebinding_cells) == len(folded)
                     and isinstance(previous_fact, tuple)
                     and len(previous_fact) == 3
                     and previous_fact[0] == fact[0]
                     and previous_fact[1] == fact[1]
                     and len(returns) == 1
-                    and row[3] in tuple(map(int, call.attributes.get(
-                        "output_ids", ())))
-                    and set(map(int, previous_fact[2])) == set(mapping)
-                    and len(passthroughs) >= 3
+                    and (row[3] in tuple(map(int, call.attributes.get(
+                        "output_ids", ()))) or folded_view_binding)
+                    and folded == set(mapping)
+                    and len(passthroughs) >= len(folded)
                 )
                 if valid:
                     for old_id, new_id, callee_id in zip(
                         previous_fact[2], fact[2], fact[1], strict=True,
                     ):
+                        if int(old_id) not in folded:
+                            continue
                         rebind = mapping.get(int(old_id))
                         matching = tuple(binding for binding in passthroughs
                                          if len(binding) >= 4
@@ -9670,7 +10360,22 @@ class CorrelationTable:
                                        )) != 1):
                             valid = False
                             break
-                if valid:
+                if valid and folded_view_binding is not None:
+                    views = tuple(
+                        argument for block in caller.blocks.values()
+                        for instruction in block.instrs
+                        for argument in instruction.args
+                        if int(argument.id) == int(folded_view_binding[3])
+                        and isinstance(view := (argument.accounting or {}).get(
+                            "ssa_storage_view"), Mapping)
+                        and view.get("folded_view_id") == int(row[3])
+                    )
+                    valid = bool(views) and all(
+                        (view.accounting or {}).get(key) == value_id
+                        for view in views
+                        for key, value_id in zip(keys, fact[2], strict=True)
+                    )
+                elif valid:
                     projections = tuple(instruction for block in caller.blocks.values()
                                         for instruction in block.instrs
                                         if instruction.op == "Load"
@@ -9867,13 +10572,29 @@ class CorrelationTable:
                         and binding[0] == int(carried_id)
                     )
 
+                # The aggregate fold (``legalize_aggregate_output_views``)
+                # removes a passthrough slot from the Call's outputs and keeps
+                # each retained slot's Ret position in ``output_positions``;
+                # the callee Ret keeps every slot. Program: declared Sum over
+                # a tensor; region 6 returns the mask's input geometry
+                # (folded onto the caller's actuals) beside the term's
+                # computed geometry (projected): Ret 8, Call outputs 5.
+                positions = tuple(map(int, call.attributes.get(
+                    "output_positions", range(len(callee_ids)),
+                )))
                 valid = valid and len(returned) == 1 and len(
-                    returned[0].args
-                ) == len(callee_ids) and all(
-                    exact_return_carrier(value, carried_id)
-                    for value, carried_id in zip(
-                        returned[0].args, callee_ids
-                    )
+                    positions
+                ) == len(callee_ids) and len(set(positions)) == len(
+                    positions
+                ) and all(
+                    0 <= position < len(returned[0].args)
+                    for position in positions
+                ) and (
+                    len(returned[0].args) == len(callee_ids)
+                    or call.attributes.get("aggregate_output_passthrough_bindings")
+                ) and all(
+                    exact_return_carrier(returned[0].args[position], carried_id)
+                    for position, carried_id in zip(positions, callee_ids)
                 )
                 projections = [instruction for block in caller.blocks.values()
                                for instruction in block.instrs
@@ -9894,12 +10615,12 @@ class CorrelationTable:
                         if int(projection.res.id) == actual_id
                         and projection.attributes.get("source_output_id") == actual_id
                         and projection.attributes.get("aggregate_index")
-                        == caller_ids.index(actual_id)
+                        == positions[caller_ids.index(actual_id)]
                         and len(projection.args) == 1
                         and int(projection.args[0].id) in addresses
                         and addresses[int(projection.args[0].id)].attributes.get(
                             "aggregate_index"
-                        ) == caller_ids.index(actual_id)
+                        ) == positions[caller_ids.index(actual_id)]
                     ) == 1
                     for actual_id in fact[2]
                 )
@@ -10857,8 +11578,16 @@ class CorrelationTable:
                     source for source, _ in book.edges_into(value_cell)})
                 abi_causes = {source for source, _ in
                               book.edges_into(abi_cell)}
+                # The value's identity at the ABI row: its canonical cell, or
+                # -- for a graph-native function, whose read scope IS its
+                # ingestion scope (``admit_process_graph_function``) -- its
+                # ingestion cell at that same row.  Training graph inputs
+                # (``ingestion:training_motion|fork``) carry no canonical
+                # relabel; requiring one refused every typed seed.
+                from .concordance_declarations import INGESTION_VALUE
                 canonical = tuple(source for source in binding_causes
-                                  if source.page == CANONICAL_VALUE
+                                  if source.page in (CANONICAL_VALUE,
+                                                     INGESTION_VALUE)
                                   and source.row == abi_cell.row)
                 valid = (
                     len(canonical) == 1
@@ -11088,6 +11817,162 @@ class CorrelationTable:
                         upper = (1 << (bits - (1 if layout.kind == "int" else 0))) - 1
                         if lower <= literal <= upper:
                             authored_domains.append(width)
+            # Program: ``AbstractTensor.atomic_add(words, i, one)`` with
+            # ``one: 'uint32' = 1``.  The callee copy's formal is folded to
+            # the declared literal (``SpecializationFact.dtype``) and
+            # materialized uint32, but the materialization cites the value's
+            # ``canonical_value`` identity, not its ABI row, so the audit read
+            # the Python int default (int64).  Rule: that canonical identity
+            # keys the value's own ``value_type_abi`` row (the same row key);
+            # a single scalar arm citing an ANNOTATION_DECLARATION is the
+            # authored domain, width-checked exactly as above.  Only for a
+            # receipt that cites neither direct cause: one citing just one
+            # of the two is a broken receipt and stays refused.
+            from .concordance_declarations import CANONICAL_VALUE as _CANONICAL
+            cites_direct_width_cause = any(
+                cell.page in (VALUE_TYPE_ABI, ANNOTATION_DECLARATION)
+                for cell in materialization_sources
+            )
+            for canonical in materialization_sources:
+                if (authored_domains or cites_direct_width_cause
+                        or canonical.page != _CANONICAL
+                        or not isinstance(canonical.row, tuple)
+                        or len(canonical.row) != 2
+                        or int(canonical.row[1]) != int(value_id)):
+                    continue
+                abi_ref = book.latest_ref(VALUE_TYPE_ABI, canonical.row)
+                if abi_ref is None:
+                    continue
+                abi = book.page(VALUE_TYPE_ABI).cell(abi_ref.row, abi_ref.column)
+                arms = tuple(getattr(abi, "physical_alternatives", ()))
+                if len(arms) != 1 or arms[0].storage != "scalar" or arms[0].rank != 0 or arms[0].shape:
+                    continue
+                arm = arms[0]
+                for annotation_cell in arm.source_cells:
+                    if annotation_cell.page != ANNOTATION_DECLARATION:
+                        continue
+                    annotation = book.page(ANNOTATION_DECLARATION).cell(annotation_cell.row, annotation_cell.column)
+                    width = source_annotation_dtype(annotation.annotation)
+                    layout = resolve(width) if width is not None else None
+                    if width == arm.dtype and layout is not None and layout.kind in {"int", "uint"}:
+                        bits = layout.byte_size * 8
+                        lower = -(1 << (bits - 1)) if layout.kind == "int" else 0
+                        upper = (1 << (bits - (1 if layout.kind == "int" else 0))) - 1
+                        if lower <= literal <= upper:
+                            authored_domains.append(width)
+            # Program: GLSL ``ivec3 q = ivec3(3, 0, 2);`` (an authored
+            # dataclass whose fields are declared ``'int32'``).  Wrong record:
+            # ``materialize_program_abi_record_literals`` materialized each
+            # field literal at its field's declared width, citing the value's
+            # ``ssa_value`` cell, which that field declaration revised; the
+            # audit read only local annotations and called it int64.  Rule:
+            # a CLASS_FIELD_DECLARATION that directly causes this value's own
+            # ``ssa_value`` cell declares its domain, width-checked as above.
+            from .concordance_declarations import (
+                CLASS_FIELD_DECLARATION as _FIELD_DECLARATION,
+                SSA_VALUE as _SSA_VALUE,
+            )
+            for value_cell in materialization_sources:
+                if (authored_domains or value_cell.page != _SSA_VALUE
+                        or not isinstance(value_cell.row, tuple)
+                        or len(value_cell.row) != 2
+                        or int(value_cell.row[1]) != int(value_id)):
+                    continue
+                field_widths = set()
+                for cause, _stage in book.edges_into(value_cell):
+                    if cause.page != _FIELD_DECLARATION:
+                        continue
+                    field = book.page(_FIELD_DECLARATION).cell(cause.row, cause.column)
+                    field_widths.add(source_annotation_dtype(getattr(field, "annotation", None)))
+                width = next(iter(field_widths)) if len(field_widths) == 1 else None
+                layout = resolve(width) if width is not None else None
+                if (width == str(dtype) and layout is not None
+                        and layout.kind in {"int", "uint"}):
+                    bits = layout.byte_size * 8
+                    lower = -(1 << (bits - 1)) if layout.kind == "int" else 0
+                    upper = (1 << (bits - (1 if layout.kind == "int" else 0))) - 1
+                    if lower <= literal <= upper:
+                        authored_domains.append(width)
+            # Program: GLSL ``uint bump(uint x) { return x + 1u; }`` called
+            # as ``bump(7u)``.  Wrong record: the planner's structural fold
+            # proved ``x + 1u`` == 8 and the shell materialized a Const
+            # uint32 citing only the copy's canonical identity, which has no
+            # VALUE_TYPE_ABI row; the audit read int64.  Rule: a receipt
+            # citing the fold's PROVEN_LITERAL (same value id, same literal)
+            # and one VALUE_TYPE_ABI cell for every canonical operand the
+            # fold read, each a single scalar arm of this dtype, declares the
+            # domain, width-checked as above.  An operand ABI from another
+            # copy of the function counts only when its arm cites an
+            # ANNOTATION_DECLARATION (issue 250c1b07).
+            from .concordance_declarations import PROVEN_LITERAL as _PROVEN
+            proven_cells = [
+                cell for cell in materialization_sources
+                if cell.page == _PROVEN and isinstance(cell.row, tuple)
+                and len(cell.row) == 2 and int(cell.row[1]) == int(value_id)
+            ]
+            own_canonical = [
+                cell for cell in materialization_sources
+                if cell.page == _CANONICAL and isinstance(cell.row, tuple)
+                and len(cell.row) == 2 and int(cell.row[1]) == int(value_id)
+            ]
+            if (not authored_domains and len(proven_cells) == 1
+                    and len(own_canonical) == 1
+                    and book.page(_PROVEN).cell(
+                        proven_cells[0].row, proven_cells[0].column,
+                    ) == literal):
+                own_scope = own_canonical[0].row[0]
+                # The proof row is shared by every copy of the function; it
+                # declares this copy's domain only when it binds to this copy
+                # (``proven_literal_copy_scope``: made here, or in a sibling
+                # fork with the same specialization facts).  Its operands
+                # are read in the proving copy (review fabd0c85 comment 998).
+                from .concorded_literals import (
+                    proven_literal_copy_scope as _proof_scope_of,
+                )
+                proof_scope = _proof_scope_of(
+                    book, proven_cells[0], value_id, own_scope,
+                )
+                operand_ids = {
+                    int(cause.row[1])
+                    for cause, _stage in book.edges_into(proven_cells[0])
+                    if cause.page == _CANONICAL
+                    and isinstance(cause.row, tuple) and len(cause.row) == 2
+                    and cause.row[0] == proof_scope
+                    and int(cause.row[1]) != int(value_id)
+                } if proof_scope is not None else set()
+                operand_abis = {}
+                consistent = bool(operand_ids)
+                for abi_cell in materialization_sources:
+                    if (abi_cell.page != VALUE_TYPE_ABI
+                            or int(abi_cell.row[1]) == int(value_id)):
+                        continue
+                    abi = book.page(VALUE_TYPE_ABI).cell(abi_cell.row, abi_cell.column)
+                    arms = tuple(getattr(abi, "physical_alternatives", ()))
+                    same_copy = abi_cell.row[0] == own_scope
+                    same_function = (
+                        isinstance(abi_cell.row[0], tuple)
+                        and isinstance(own_scope, tuple)
+                        and len(abi_cell.row[0]) == len(own_scope) == 2
+                        and abi_cell.row[0][0] == own_scope[0]
+                    )
+                    if (len(arms) != 1 or arms[0].storage != "scalar"
+                            or arms[0].rank != 0 or arms[0].shape
+                            or arms[0].dtype != str(dtype)
+                            or not (same_copy or (same_function and any(
+                                cell.page == ANNOTATION_DECLARATION
+                                for cell in arms[0].source_cells)))):
+                        consistent = False
+                        break
+                    operand_abis[int(abi_cell.row[1])] = abi_cell
+                layout = resolve(str(dtype))
+                if (consistent and set(operand_abis) == operand_ids
+                        and layout is not None
+                        and layout.kind in {"int", "uint"}):
+                    bits = layout.byte_size * 8
+                    lower = -(1 << (bits - 1)) if layout.kind == "int" else 0
+                    upper = (1 << (bits - (1 if layout.kind == "int" else 0))) - 1
+                    if lower <= literal <= upper:
+                        authored_domains.append(str(dtype))
             if len(set(authored_domains)) == 1:
                 expected_dtype = authored_domains[0]
             discrepancies = []
@@ -11863,6 +12748,22 @@ class CorrelationTable:
                     expected_rank = (
                         None if rank is None else rank if keepdim else rank - 1
                     )
+                    # A static result (its posted fact states every extent):
+                    # the kernel reads the source's runtime shape, and no
+                    # runtime output geometry is consumed.
+                    static_result_desc = bool(
+                        result_desc is not None and result_fact is not None
+                        and expected_rank is not None and expected_rank > 0
+                        and result_fact.storage == "span"
+                        and len(tuple(result_fact.shape or ())) == expected_rank
+                        and all(int(extent) > 0 for extent in result_fact.shape)
+                        and result_desc.metadata_state == "static"
+                        and tuple(result_desc.shape) == tuple(result_fact.shape)
+                        and (result_desc.shape_value_id,
+                             result_desc.rank_value_id,
+                             result_desc.element_count_value_id)
+                        == (None, None, None)
+                    )
                     valid = (
                         source_desc is not None and result_desc is not None
                         and source_fact is not None and result_fact is not None
@@ -11888,6 +12789,10 @@ class CorrelationTable:
                                    result_desc.rank_value_id,
                                    result_desc.element_count_value_id)
                               == (output_shape, output_rank, output_count))
+                             # A result whose posted fact states every
+                             # extent (the runtime axis was the reduced one)
+                             # is static: its descriptor is that shape.
+                             or static_result_desc
                              or (source_fact.physical_dtype == "int64"
                                  and expected_rank == 0
                                  and result_fact.storage == "scalar"
@@ -11984,7 +12889,7 @@ class CorrelationTable:
                                  rank_value.attributes.get("constant") == 0)
                         )
                     else:
-                        valid = (
+                        valid = static_result_desc or (
                             output_vector is not None
                             and tuple(output_vector.attributes.get("values", ()))
                             == (0,) * expected_rank
@@ -11992,7 +12897,7 @@ class CorrelationTable:
                             and rank_value.attributes.get("constant")
                             == expected_rank
                         )
-                if valid:
+                if valid and not static_result_desc:
                     dimension_ids = []
                     for source_axis in range(rank):
                         if source_axis == axis and not keepdim:
@@ -13302,6 +14207,102 @@ class CorrelationTable:
         return found
 
     @staticmethod
+    def _declared_reduction_findings(module: Any) -> list[Finding]:
+        """Re-derive each declared-reduction row from its own cause cells.
+
+        ``declared_tensor_operation``: the operator named is the op of the
+        value's ``ingestion_value`` row it derives from.
+        ``law_value_axes``: False exactly when a ``reduction_index_axis``
+        transform, a False operand row or a non-scalar literal is among its
+        causes; one operand row per edge of its ``process_graph_operands``
+        cause.  ``runtime_arange_parameters``: ``(None, 1, None)``, proved
+        by a ``reduction_index_axis`` transform or by source default cells.
+        """
+
+        from .concordance_declarations import (
+            DECLARED_TENSOR_OPERATION, INGESTION_VALUE, LAW_VALUE_AXES,
+            PROCESS_GRAPH_OPERANDS, RUNTIME_ARANGE_PARAMETERS,
+            SOURCE_CALL_PARAMETER_DEFAULT, SYMBOLIC_TRANSFORM,
+        )
+        from .symbolic_process_graph import REDUCTION_INDEX_AXIS
+
+        book = (getattr(module, "metadata", {}) or {}).get("identity_book")
+        if book is None:
+            return []
+        found: list[Finding] = []
+
+        def causes(page, row):
+            receipt = book.latest_ref(page, row)
+            return receipt, tuple(
+                source for source, _stage in book.edges_into(receipt)
+            )
+
+        def is_axis(cell) -> bool:
+            return (cell.page == SYMBOLIC_TRANSFORM and getattr(
+                book.page(SYMBOLIC_TRANSFORM).cell(cell.row, cell.column),
+                "transform", None,
+            ) == REDUCTION_INDEX_AXIS)
+
+        page = book.page(DECLARED_TENSOR_OPERATION)
+        for row in page.rows():
+            _receipt, sources = causes(DECLARED_TENSOR_OPERATION, row)
+            values = [cell for cell in sources if cell.page == INGESTION_VALUE]
+            if not (len(values) == 1 and getattr(book.page(INGESTION_VALUE).cell(
+                    values[0].row, values[0].column), "op", None)
+                    == page.latest(row)):
+                found.append(Finding(
+                    "declared-tensor-operation", str(row), None,
+                    "declared operator is not its value's ingested operation",
+                ))
+
+        page = book.page(LAW_VALUE_AXES)
+        for row in page.rows():
+            _receipt, sources = causes(LAW_VALUE_AXES, row)
+            fact = page.latest(row)
+            operand_rows = [cell for cell in sources if cell.page == LAW_VALUE_AXES]
+            edge_rows = [cell for cell in sources if cell.page == PROCESS_GRAPH_OPERANDS]
+            edges = (book.page(PROCESS_GRAPH_OPERANDS).cell(
+                edge_rows[0].row, edge_rows[0].column) if edge_rows else ())
+            axis = any(is_axis(cell) for cell in sources)
+            operand_false = any(
+                not book.page(LAW_VALUE_AXES).cell(cell.row, cell.column).axis_free
+                for cell in operand_rows
+            )
+            literal = any(
+                cell.page not in {LAW_VALUE_AXES, PROCESS_GRAPH_OPERANDS,
+                                  SYMBOLIC_TRANSFORM, INGESTION_VALUE}
+                for cell in sources
+            )
+            valid = (
+                len(edge_rows) <= 1
+                and len(operand_rows) == len(tuple(edges or ()))
+                and (not fact.axis_free or not (axis or operand_false))
+                and (fact.axis_free or axis or operand_false or literal)
+            )
+            if not valid:
+                found.append(Finding(
+                    "law-value-axes", str(row), None,
+                    "law_value_axes row does not follow from its axis, operand "
+                    "and literal causes",
+                ))
+
+        page = book.page(RUNTIME_ARANGE_PARAMETERS)
+        for row in page.rows():
+            _receipt, sources = causes(RUNTIME_ARANGE_PARAMETERS, row)
+            declared = [cell for cell in sources if is_axis(cell)]
+            defaults = [cell for cell in sources
+                        if cell.page == SOURCE_CALL_PARAMETER_DEFAULT]
+            if not (page.latest(row) == (None, 1, None) and (
+                    (len(declared) == 1 and len(sources) == 1)
+                    or (len(defaults) == 3 and len(sources) == 3))):
+                found.append(Finding(
+                    "runtime-arange-parameters", str(row), None,
+                    "runtime arange parameters lack a declared index axis or "
+                    "their three source default cells",
+                ))
+        return found
+
+    @staticmethod
     def _source_call_parameter_default_findings(module: Any) -> list[Finding]:
         """Check an intrinsic omitted argument against its source call."""
 
@@ -14340,6 +15341,81 @@ class CorrelationTable:
         return found
 
     @staticmethod
+    def _bound_display_row_findings(module: Any) -> list[Finding]:
+        """Replay scalar display layouts from their call operands and booked native arms."""
+        from .concordance_declarations import (
+            CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS, SEQUENCE_ROW_DTYPE,
+            SOURCE_PYTHON_IDENTITY, VALUE_TYPE_ABI,
+        )
+
+        book = (getattr(module, "metadata", {}) or {}).get("identity_book")
+        if book is None:
+            return []
+        page = book.page(SEQUENCE_ROW_DTYPE)
+        scalar_classes = {"bool": "builtins.bool", "int64": "builtins.int",
+                          "float64": "builtins.float"}
+
+        def value(ref):
+            return book.page(ref.page).cell(ref.row, ref.column)
+
+        def native_arm(ref, dtype, identity, storage, rank):
+            arms = tuple(getattr(value(ref), "physical_alternatives", ()))
+            return (len(arms) == 1 and arms[0].dtype == dtype and arms[0].identity == identity
+                    and arms[0].rank == rank and arms[0].storage == storage)
+
+        def formal_proof(row, causes, dtype):
+            inputs = {c for c in causes if c.page == VALUE_TYPE_ABI
+                      and native_arm(c, dtype, "builtins.list", "span", 1)}
+            formal = [c for c in inputs if c.row == row]
+            if len(formal) != 1 or len(inputs) < 2:
+                return False
+            operands = [c for c in causes if c.page == PROCESS_GRAPH_OPERANDS]
+            canonical = {c.row: c for c in causes if c.page == CANONICAL_VALUE}
+            abi = {c.row: c for c in causes if c.page == VALUE_TYPE_ABI}
+            for display in inputs - set(formal):
+                source = canonical.get(display.row)
+                listings = [value(c) for c in operands if c.row == display.row]
+                if (source is None or len(listings) != 1 or not listings[0]
+                        or source not in value(formal[0]).physical_alternatives[0].source_cells
+                        or not any(r.startswith("arg:") and actual == source
+                                   for c in operands for actual, r in value(c))):
+                    return False
+                for member, role in listings[0]:
+                    ref = abi.get(member.row)
+                    if (role != "elts" or member not in causes or ref is None
+                            or not native_arm(ref, dtype, scalar_classes[dtype], "scalar", 0)
+                            or member not in {c for c, _stage in book.edges_into(ref)}):
+                        return False
+            return row in canonical
+
+        found = []
+        for row in page.rows():
+            for column, fact in page.history(row):
+                if not isinstance(fact, tuple) or len(fact) != 2 or fact[1] not in (
+                    "fresh scalar display call arguments", "bound scalar display materialization",
+                ):
+                    continue
+                receipt = Ref(SEQUENCE_ROW_DTYPE, row, column)
+                causes = {c for c, _stage in book.edges_into(receipt)}
+                valid = isinstance(fact[0], tuple) and len(fact[0]) == 1 and fact[0][0] in scalar_classes
+                if valid and fact[1] == "fresh scalar display call arguments":
+                    valid = formal_proof(row, causes, fact[0][0])
+                elif valid:
+                    inputs = [c for c in causes if c.page == SEQUENCE_ROW_DTYPE and c.row != row]
+                    operations = [c for c in causes if c.page == PROCESS_GRAPH_OPERANDS and c.row == row]
+                    actuals = [v for op in operations for v, r in value(op) if r == "arg:0"]
+                    valid = (len(inputs) == len(operations) == len(actuals) == 1
+                             and actuals[0] in causes and inputs[0].row == actuals[0].row
+                             and value(inputs[0]) == (fact[0], "fresh scalar display call arguments")
+                             and any(c.page == CANONICAL_VALUE and c.row == row for c in causes)
+                             and any(c.page == SOURCE_PYTHON_IDENTITY and value(c)[0] in
+                                     {"builtins.list", "builtins.tuple"} for c in causes))
+                if not valid:
+                    found.append(Finding("bound-display-row", str(row), int(row[1]),
+                                         "materialized row lost its call, input or scalar member ABI proof"))
+        return found
+
+    @staticmethod
     def _specialized_scalar_materialized_row_findings(module: Any) -> list[Finding]:
         """A materialized scalar aggregate retains every exact member's ABI."""
 
@@ -14519,8 +15595,15 @@ class CorrelationTable:
                     and (parent, role) in book.page(PROCESS_GRAPH_OPERANDS).cell(
                         operands[0].row, operands[0].column,
                     )
-                    and consumer in {
-                        source for source, _stage in book.edges_into(operands[0])
+                    # A read-scope fork's operand row is a copy of the
+                    # authored operand row (its ``_canonical_identity_base``);
+                    # that row derives from the consumer.
+                    and _canonical_identity_base(book, consumer) in {
+                        _canonical_identity_base(book, source)
+                        for source, _stage in book.edges_into(
+                            _canonical_identity_base(book, operands[0]),
+                        )
+                        if source.page == consumer.page
                     }
                 )
             if valid:
@@ -14528,7 +15611,7 @@ class CorrelationTable:
                     dtype_cells[0].row, dtype_cells[0].column,
                 )
                 valid = (
-                    dtype_cells[0].row == consumer.row
+                    dtype_cells[0].row[1] == consumer.row[1]
                     and settled_dtype == dtype
                     and consumer in {
                         source for source, _stage in book.edges_into(dtype_cells[0])
@@ -16639,20 +17722,24 @@ class CorrelationTable:
                         if (
                             later_origins != origins
                             or book.stamp_of(later_cell) <= book.stamp_of(cell)
+                            # Compare the class and its precision, not the
+                            # reason label: a base row learns the source
+                            # class from the parameter annotation while the
+                            # specialization learns it from the call argument.
                             or book.page(SOURCE_VALUE_CLASS).cell(
                                 later.destination_class_cell.row,
                                 later.destination_class_cell.column,
-                            ) != book.page(SOURCE_VALUE_CLASS).cell(
+                            )[:2] != book.page(SOURCE_VALUE_CLASS).cell(
                                 destination_class.row,
                                 destination_class.column,
-                            )
+                            )[:2]
                             or book.page(SOURCE_VALUE_CLASS).cell(
                                 later.source_class_cell.row,
                                 later.source_class_cell.column,
-                            ) != book.page(SOURCE_VALUE_CLASS).cell(
+                            )[:2] != book.page(SOURCE_VALUE_CLASS).cell(
                                 source_class.row,
                                 source_class.column,
-                            )
+                            )[:2]
                         ):
                             continue
                         inherited = any(
@@ -17114,11 +18201,12 @@ class CorrelationTable:
         return found
 
     @staticmethod
-    def _public_owned_sequence_return_findings(module: Any) -> list[Finding]:
+    def _public_owned_sequence_return_findings(module: Any, *, rows=None) -> list[Finding]:
         """Check the source-owned return's native descriptor and owner."""
 
         from .concordance_declarations import (
-            PUBLIC_OWNED_SEQUENCE_RETURN, RECORD_OWNED_RETURN_PROJECTION, SEQUENCE_DESCRIPTOR,
+            PUBLIC_OWNED_SEQUENCE_RETURN, RECORD_OWNED_RETURN_PROJECTION, LOCAL_BYTEARRAY_RETURN, SEQUENCE_DESCRIPTOR,
+            FORWARDED_LOCAL_BYTES_RETURN,
             SOURCE_OWNED_SEQUENCE_RETURN, SSA_VALUE,
             PublicOwnedSequenceReturn, SourceOwnedSequenceReturn,
         )
@@ -17131,13 +18219,25 @@ class CorrelationTable:
             return []
         page = book.page(PUBLIC_OWNED_SEQUENCE_RETURN)
         found = []
-        for row in page.rows():
+        for row in page.rows() if rows is None else rows:
             cell = book.latest_ref(PUBLIC_OWNED_SEQUENCE_RETURN, row)
             fact = page.cell(cell.row, cell.column)
             function = module.functions.get(str(row[0]))
             table = (getattr(module, "sequence_tables", {}) or {}).get(
                 str(row[0])
             )
+            if isinstance(fact, PublicOwnedSequenceReturn) and fact.source_cell.page == FORWARDED_LOCAL_BYTES_RETURN:
+                from .source_forwarded_local_bytes import validated_public_return
+                if validated_public_return(module, cell) is None:
+                    found.append(Finding('public-owned-sequence-return', str(row[0]), int(row[1]),
+                                         'forwarded bytes lack their exact owned child frame'))
+                continue
+            if isinstance(fact, PublicOwnedSequenceReturn) and fact.source_cell.page == LOCAL_BYTEARRAY_RETURN:
+                from .source_local_bytearray_return import validated_public_return
+                if validated_public_return(module, cell) is None:
+                    found.append(Finding('public-owned-sequence-return', str(row[0]), int(row[1]),
+                                         'local bytes result lacks exact birth, writer, return or owner proof'))
+                continue
             if (isinstance(fact, PublicOwnedSequenceReturn)
                     and fact.source_cell.page == RECORD_OWNED_RETURN_PROJECTION):
                 from .source_owned_record_projection_validation import validated_record_public_owned_return
@@ -19508,12 +20608,26 @@ class IdentityPage:
             count += sum(item.rows for item in away.values())
         return count
 
+    def __reduce_ex__(self, protocol):
+        # A compressed page that was packed (``unpack_cell_page``) thaws back
+        # into records, a class change: it must happen before pickle records
+        # the class, not inside ``__getstate__``.
+        state = self.__dict__
+        if state.get("_compressed_ram") and state.get("_repack_on_thaw"):
+            from .identity_compression import thaw_page
+
+            thaw_page(self)
+        return object.__reduce_ex__(self, protocol)
+
     def __getstate__(self) -> dict:
         # A copy or a pickle of a page is of the whole page.
         if self.__dict__.get("_compressed_ram"):
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                # Thawed back into records (``unpack_cell_page``).
+                return self.__getstate__()
         state = self.__dict__
         book = state.get("book")
         if book is not None and (
@@ -19531,6 +20645,8 @@ class IdentityPage:
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                return None  # thawed back into records: nothing to index
         self.column_positions = {
             column: position for position, column in enumerate(self.columns)
         }
@@ -19553,6 +20669,10 @@ class IdentityPage:
             from .identity_compression import thaw_page
 
             thaw_page(self)
+            if self.__dict__.get("_packed"):
+                # Thawed back into records (``unpack_cell_page``): the
+                # packed page's own writer takes it from here.
+                return self._stamp(row, column, fact)
         positions = self.column_positions
         if len(positions) != len(self.columns):
             self._reindex()
@@ -19979,6 +21099,362 @@ class IdentityPage:
         return found
 
 
+#: The two private pages whose rows are provenance edges: one packed record
+#: per edge, read from its target end and its source end (``packed_edges``).
+PACKED_EDGE_PAGES = (EDGE_PAGE.name, DEPENDENTS_PAGE.name)
+
+
+class PackedEdgePage(IdentityPage):
+    """``concordance_edge`` or ``concordance_dependents`` over one
+    ``PackedEdgeStore``: the same rows, cells, stamps, scopes and order as
+    the dictionary page, held as ctypes records (see ``packed_edges``).
+
+    ``_stamp`` is its one writer, as before: the edge page's write records
+    or re-stamps the edge; the dependents page's write names the same edge
+    from its source end and re-stamps it (a post stamps both rows with one
+    clock reading).  The tables are read-only views; assigning one raises,
+    and spill partitions, RAM compression and live tiles skip the page."""
+
+    def __init__(self, name: str, store: Any, kind: str, *,
+                 clock: list[int], book: Any = None) -> None:
+        from .packed_edges import install_views
+
+        state = self.__dict__
+        state["name"] = name
+        state["clock"] = clock
+        state["book"] = book
+        state["store"] = store
+        state["kind"] = kind
+        state["_packed"] = True
+        install_views(self, store, kind)
+
+    def __setattr__(self, name, value):
+        if name in _SPILLABLE_TABLES:
+            raise TypeError(f"{self.name}: a packed edge page's {name} is a view")
+        object.__setattr__(self, name, value)
+
+    def __repr__(self) -> str:
+        return f"PackedEdgePage({self.name!r}, edges={len(self.store)})"
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, IdentityPage):
+            return NotImplemented
+        return (self.name == other.name
+                and dict(self.cells.items()) == dict(other.cells.items())
+                and dict(self.stamps.items()) == dict(other.stamps.items()))
+
+    __hash__ = None
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__
+        return {key: state[key] for key in ("name", "clock", "book", "store", "kind")}
+
+    def __setstate__(self, state: dict) -> None:
+        from .packed_edges import install_views
+
+        self.__dict__.update(state)
+        self.__dict__["_packed"] = True
+        install_views(self, state["store"], state["kind"])
+
+    def _reindex(self) -> None:
+        return None
+
+    def _stamp(self, row: Any, column: int, fact: Any) -> None:
+        from .packed_edges import EDGE
+
+        if column != 0 or fact is not True:
+            raise ConcordanceRefusal(
+                f"{self.name}: an edge row is one cell at column 0 with fact "
+                f"True, got column {column!r}, fact {fact!r}"
+            )
+        book = self.book
+        stamp = None if book is None else book.__dict__.get("_stamp_override")
+        stamp = self.clock[0] if stamp is None else stamp
+        store = self.store
+        if self.kind == EDGE:
+            target_key, source_key, stage_name = row
+            store.add(target_key, source_key, stage_name, stamp)
+            return
+        source_key, edge_row = row
+        edge = store.find(*edge_row)
+        if edge is None or edge_row[1] != source_key:
+            raise ConcordanceRefusal(
+                f"{self.name}: dependents row {row!r} names no recorded edge "
+                "(the edge page's row is written first)"
+            )
+        store.set_stamp(edge, stamp)
+
+
+#: Private pages that keep the dictionary form: their rows are cut by owner
+#: when the owner page spills (``identity_spill.PARTITIONED``).
+DICTIONARY_PAGES = frozenset({MINT_PAGE.name, UNSOURCED_PAGE.name})
+
+
+def _live_tiles_active() -> bool:
+    from .live_tiles import _ACTIVE_ARENA
+
+    return _ACTIVE_ARENA.get() is not None
+
+
+class PackedCellPage(IdentityPage):
+    """An ordinary page over one ``packed_pages.CellStore``: the same cells,
+    stamps, rows, columns, scopes and order as the dictionary page, held as
+    ctypes records (see ``packed_pages``).
+
+    ``_stamp`` is its one writer, as before.  The readers below are the
+    dictionary page's, reading the records; copy-on-read forks, projection
+    misses and virtual cells behave exactly as there.  The tables are
+    read-only views.  Spill writes the store's record bytes and reloads
+    them; RAM compression and live tiles skip the page."""
+
+    def __init__(self, name: str, store: Any = None, *,
+                 clock: list[int] | None = None, book: Any = None) -> None:
+        # Program: ``_publish_concordant_function_aliases`` resolves against
+        # an empty scratch page ``type(page)(page.name)``.  Wrong record:
+        # the packed page required ``clock`` where IdentityPage defaults it,
+        # so any function whose alias page was packed raised TypeError.
+        # Rule: as for IdentityPage, a page outside a book keeps a clock of
+        # its own.
+        if clock is None:
+            clock = [0]
+        from .packed_pages import CellStore, install_views
+
+        state = self.__dict__
+        state["name"] = name
+        state["clock"] = clock
+        state["book"] = book
+        state["_packed"] = True
+        install_views(self, CellStore() if store is None else store)
+
+    def __setattr__(self, name, value):
+        if name in _SPILLABLE_TABLES or name == "store":
+            raise TypeError(f"{self.name}: a packed page's {name} is a view")
+        object.__setattr__(self, name, value)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _SPILLABLE_TABLES or name == "store":
+            state = self.__dict__
+            if state.get("spill") is not None:
+                book = state.get("book")
+                if book is not None:
+                    from .identity_spill import PAGE
+
+                    book._reload(self.name, (PAGE,), "access")
+                    return state[name]
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+    def __repr__(self) -> str:
+        if self.__dict__.get("spill") is not None:
+            return f"PackedCellPage({self.name!r}, spilled)"
+        return f"PackedCellPage({self.name!r}, cells={len(self.store)})"
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, IdentityPage):
+            return NotImplemented
+        return (self.name == other.name
+                and dict(self.cells.items()) == dict(other.cells.items())
+                and dict(self.stamps.items()) == dict(other.stamps.items()))
+
+    __hash__ = None
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__
+        book = state.get("book")
+        if book is not None and state.get("spill") is not None:
+            book._reload_everything_of(self.name, "pickle")
+        return {key: state[key] for key in ("name", "clock", "book", "store")}
+
+    def __setstate__(self, state: dict) -> None:
+        from .packed_pages import install_views
+
+        self.__dict__.update({key: state[key] for key in ("name", "clock", "book")})
+        self.__dict__["_packed"] = True
+        install_views(self, state["store"])
+
+    def _reindex(self) -> None:
+        return None
+
+    # -------------------------------------------------------------- writer
+    def _stamp(self, row: Any, column: int, fact: Any) -> None:
+        """Write one cell at the current clock reading without ticking."""
+        store = self.store
+        book = self.book
+        if (book is not None and book.__dict__.get("read_through_origins")
+                and store.find(row, column) is not None):
+            # An in-place overwrite of a cell some fork may read through to:
+            # the fork's snapshot is taken (its row materialised) first.
+            book._preserve_fork_snapshots(self, row, (row, column), fact)
+        stamp = None if book is None else book.__dict__.get("_stamp_override")
+        store.write(row, column, fact, self.clock[0] if stamp is None else stamp)
+
+    # ------------------------------------------------------------- readers
+    def _resolved(
+        self, row: Any, asof: int | None = None, *, through: bool = False,
+    ) -> tuple[Any, int] | None:
+        store = self.store
+        cells = store.cells
+        while True:
+            row_id = None if through else store.row_id(row)
+            through = False
+            if row_id is not None:
+                if asof is None:
+                    return row, cells[store.row_records[row_id].last].column
+                for cell in reversed(tuple(store.chain(row_id))):
+                    record = cells[cell]
+                    if record.stamp < asof:
+                        return row, record.column
+            fork = (
+                self._fork_of_scope(row[0])
+                if type(row) is tuple and row else None
+            )
+            if fork is None or not self._reaches_origin(row[0], row):
+                return None
+            origin, stamp = fork
+            asof = stamp if asof is None or stamp < asof else asof
+            row = (origin, *row[1:])
+
+    def _virtual_fact(self, row: Any) -> Any:
+        found = self._resolved(row, through=True)
+        if found is None:
+            return None
+        cell = self.store.find(*found)
+        return None if cell is None else self.store.facts[cell]
+
+    def cell(self, row: Any, column: int, default: Any = None) -> Any:
+        store = self.store
+        cell = store.find(row, column)
+        if cell is not None:
+            return store.facts[cell]
+        if column == 0 and not store.has_row(row):
+            fact = self._virtual_fact(row)
+            if fact is not None:
+                return fact
+        return default
+
+    def is_virtual(self, row: Any, column: int = 0) -> bool:
+        store = self.store
+        return (
+            column == 0 and not store.has_row(row)
+            and self._virtual_fact(row) is not None
+        )
+
+    def stamp_at(self, row: Any, column: int) -> int:
+        cell = self.store.find(row, column)
+        if cell is not None:
+            return int(self.store.cells[cell].stamp)
+        if self.is_virtual(row, column):
+            return self._fork_of_scope(row[0])[1] - 1
+        raise KeyError((row, column))
+
+    def holds(self, row: Any) -> bool:
+        return self.store.has_row(row)
+
+    def materialised_scope_rows(self, scope: Any) -> tuple[Any, ...]:
+        return self.store.scope_rows(scope)
+
+    def scope_rows(self, scope: Any) -> tuple[Any, ...]:
+        store = self.store
+        own = store.scope_rows(scope)
+        fork = self._fork_of_scope(scope)
+        if fork is None:
+            return own
+        resolved: dict[Any, None] = {}
+        for origin_row in self.scope_rows(fork[0]):
+            row = (scope, *origin_row[1:])
+            if store.has_row(row) or self._virtual_fact(row) is not None:
+                resolved[row] = None
+        if own:
+            resolved.update(dict.fromkeys(own))
+        return tuple(resolved)
+
+    def scope_row_count(self, scope: Any) -> int:
+        if self._fork_of_scope(scope) is None:
+            return self.store.scope_len(scope)
+        return IdentityPage.scope_row_count(self, scope)
+
+    def latest(self, row: Any, default: Any = None) -> Any:
+        store = self.store
+        row_id = store.row_id(row)
+        if row_id is None:
+            if type(row) is tuple and row and self._fork_of_scope(row[0]):
+                fact = self._virtual_fact(row)
+                if fact is not None:
+                    return fact
+            self._missed(row)
+            return default
+        return store.facts[store.row_records[row_id].last]
+
+    def latest_column(self, row: Any) -> int | None:
+        store = self.store
+        row_id = store.row_id(row)
+        if row_id is None:
+            if type(row) is tuple and row and self._fork_of_scope(row[0]):
+                if self._virtual_fact(row) is not None:
+                    return 0
+            self._missed(row)
+            return None
+        return store.cells[store.row_records[row_id].last].column
+
+    def rows(self) -> tuple[Any, ...]:
+        return tuple(self.store.rows)
+
+    def history(self, row: Any) -> tuple[tuple[int, Any], ...]:
+        store = self.store
+        row_id = store.row_id(row)
+        if row_id is None:
+            if type(row) is tuple and row and self._fork_of_scope(row[0]):
+                fact = self._virtual_fact(row)
+                if fact is not None:
+                    return ((0, fact),)
+            return ()
+        cells, facts = store.cells, store.facts
+        return tuple((cells[cell].column, facts[cell]) for cell in store.chain(row_id))
+
+
+def unpack_cell_page(page: Any, tables: Mapping[str, Any]) -> None:
+    """Make a packed page a dictionary-form page over ``tables`` (the six
+    tables the residency tiers build from its views: compressed tiles or
+    live tiles), as the existing tiers hold every page.  Same cells, same
+    order; the record store is dropped."""
+    concurrent = {PackedCellPage: IdentityPage,
+                  _ConcurrentPackedCellPage: _ConcurrentIdentityPage}
+    plain = concurrent.get(type(page))
+    if plain is None:
+        raise TypeError(f"{page.name}: not a packed cell page")
+    state = page.__dict__
+    state.pop("store", None)
+    state.pop("_packed", None)
+    state.update(tables)
+    page.__class__ = plain
+
+
+def repack_cell_page(page: Any) -> None:
+    """Make a dictionary-form page (one ``unpack_cell_page`` made, thawed to
+    plain dicts) a packed page again: its cells written in their order."""
+    from .packed_pages import CellStore, install_views
+
+    plain = {IdentityPage: PackedCellPage,
+             _ConcurrentIdentityPage: _ConcurrentPackedCellPage}
+    packed = plain.get(type(page))
+    if packed is None:
+        raise TypeError(f"{page.name}: not a dictionary-form page")
+    state = page.__dict__
+    store = CellStore()
+    for column in state["columns"]:
+        store.positions[column] = len(store.columns)
+        store.columns.append(column)
+    stamps = state["stamps"]
+    for key, fact in state["cells"].items():
+        store.write(key[0], key[1], fact, stamps[key])
+    for name in _SPILLABLE_TABLES:
+        state.pop(name, None)
+    state["_packed"] = True
+    page.__class__ = packed
+    install_views(page, store)
+
+
 class PageMapping(MutableMapping):
     """Rows ``(scope, key)`` of one page, read and written as a mapping."""
 
@@ -20173,6 +21649,7 @@ class IdentityBook:
         state = dict(self.__dict__)
         state["_spill"] = None
         state.pop("_tile_store", None)  # the serialized copy owns no tile file
+        state.pop("_row_readers", None)  # live callbacks, not facts (await_row)
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -20327,6 +21804,7 @@ class IdentityBook:
                 ):
                     for attribute in _SPILLABLE_TABLES:
                         del state[attribute]
+                    state.pop("store", None)    # a packed page's records
                     state["spill"] = segment
                     spill.detached[name].add(PAGE)
                 elif not spill.detached.get(name):
@@ -20352,12 +21830,40 @@ class IdentityBook:
             name = name.name
         page = dict.get(self.pages, name)
         if page is None:
-            page = self.pages[name] = IdentityPage(
-                name, clock=self.clock, book=self,
-            )
+            if name in PACKED_EDGE_PAGES:
+                page = self.pages[name] = self._packed_edge_page(name)
+            elif name in DICTIONARY_PAGES or _live_tiles_active():
+                # (Under an active live-tile arena a new page is born tiled,
+                # as ``IdentityPage.__post_init__`` makes it.)
+                page = self.pages[name] = IdentityPage(
+                    name, clock=self.clock, book=self,
+                )
+            else:
+                page = self.pages[name] = PackedCellPage(
+                    name, clock=self.clock, book=self,
+                )
         elif page.book is None:
             page.book = self
         return page
+
+    def _packed_edge_page(self, name: str) -> "PackedEdgePage":
+        """The edge or dependents page over this book's one edge store.
+        A book unpickled with dictionary edge pages keeps them: both pages
+        are packed together or not at all."""
+        from .packed_edges import DEPENDENTS, EDGE, PackedEdgeStore
+
+        other = dict.get(self.pages, (
+            DEPENDENTS_PAGE.name if name == EDGE_PAGE.name else EDGE_PAGE.name
+        ))
+        if other is not None and not other.__dict__.get("_packed"):
+            return IdentityPage(name, clock=self.clock, book=self)
+        store = self.__dict__.get("_edge_store")
+        if store is None:
+            store = self.__dict__["_edge_store"] = PackedEdgeStore()
+        return PackedEdgePage(
+            name, store, EDGE if name == EDGE_PAGE.name else DEPENDENTS,
+            clock=self.clock, book=self,
+        )
 
     # ------------------------------------------------------------- the api
     def derive_current(
@@ -20573,9 +22079,27 @@ class IdentityBook:
         cells the claim stood on (``FailureClaim``).  The neighborhood is not
         walked here -- a refusal is also control flow for some callers -- but
         by ``annotate_failure_with_neighborhood`` where the failure reports.
+
+        A successful post hands its cell to the readers waiting on its row
+        (``await_row``), whichever writer made it.  The row is committed
+        before any reader runs; every reader taken runs, and if any raised,
+        the first error is raised once all have run (the others as notes).
         """
+        target, readers = self._post_taking_readers(
+            page, row, fact, stage=stage, provenance=provenance, mode=mode,
+        )
+        _run_row_readers(readers, target)
+        return target
+
+    def _post_taking_readers(
+        self, page: Page, row: tuple, fact: Any, *, stage: Stage,
+        provenance: Derived | Novel | Unsourced, mode: Mode,
+    ) -> tuple[Ref, list]:
+        """Commit one post and take the readers waiting on its row, as one
+        transaction (``_ConcurrentIdentityBook`` holds the publication lock
+        across both, the same lock ``_await_or_latest`` holds)."""
         try:
-            return self._post(
+            target = self._post(
                 page, row, fact, stage=stage, provenance=provenance,
                 mode=mode,
             )
@@ -20584,6 +22108,81 @@ class IdentityBook:
                 self, error, page, row, fact, stage, provenance, mode,
             )
             raise
+        readers = self.__dict__.get("_row_readers")
+        # Taken before any reader runs: a reader that posts this row again,
+        # or waits on it again, does not see itself here.
+        taken = readers.pop((page.name, target.row), []) if readers else []
+        return target, taken
+
+    def post_against_latest(
+        self, page: Page, row: tuple, decide: Any, *, stage: Stage,
+        provenance: Derived | Novel | Unsourced, mode: Mode,
+    ) -> tuple[Any, Ref | None]:
+        """Decide a post from the row's latest fact and commit it, as one
+        transaction with every other post of the row.
+
+        ``decide(incumbent)`` gets the row's latest fact (``None`` when the
+        row has no cell) and returns ``(fact, result)``: ``fact`` is posted,
+        or nothing when it is ``None``; ``result`` is handed back.  It may
+        raise to refuse.  A writer that looks before it posts with two
+        calls lets another post fall between them: two writers both find
+        the row absent and the second CONCORD post disagrees with the first
+        over a free ``source`` string (ticket 53cc36f3, review 176f3a29).
+        Readers the post wakes run after the transaction, as ``post``'s do.
+        Returns ``(result, ref)``; ``ref`` is ``None`` when nothing was
+        posted.
+        """
+        result, target, readers = self._decide_post_taking_readers(
+            page, row, decide, stage=stage, provenance=provenance, mode=mode,
+        )
+        if target is not None:
+            _run_row_readers(readers, target)
+        return result, target
+
+    def _decide_post_taking_readers(
+        self, page: Page, row: tuple, decide: Any, *, stage: Stage,
+        provenance: Derived | Novel | Unsourced, mode: Mode,
+    ) -> tuple[Any, Ref | None, list]:
+        """The look, the decision and ``_post_taking_readers`` in one
+        transaction (``_ConcurrentIdentityBook`` holds the publication lock,
+        a re-entrant lock, across all three)."""
+        row = tuple(row)
+        fact, result = decide(self.page(page).latest(row))
+        if fact is None:
+            return result, None, []
+        target, readers = self._post_taking_readers(
+            page, row, fact, stage=stage, provenance=provenance, mode=mode,
+        )
+        return result, target, readers
+
+    def await_row(self, page: Page, row: tuple, reader: Any) -> None:
+        """Run ``reader(ref)`` once with the cell of ``row`` on ``page``.
+
+        If the row has a cell, ``reader`` runs now with its latest Ref;
+        otherwise it runs with the Ref of the next post of the row.  The
+        look and the registration are one transaction with ``post``'s
+        commit (``_await_or_latest``), so no post falls between them, and
+        the reader is handed the cell itself: it never looks the row up
+        again (ticket 53cc36f3).  The writer owns the transition: ``post``
+        is the one sanctioned writer, so every writer of the row wakes its
+        readers, not only the one the reader expected.  The readers are
+        held by this book and end with it: a later book that reuses its
+        address never sees them, and a copy or pickle of the book carries
+        none (they hold live graphs, not facts).
+        """
+        present = self._await_or_latest(page, row, reader)
+        if present is not None:
+            reader(present)
+
+    def _await_or_latest(self, page: Page, row: tuple, reader: Any) -> Ref | None:
+        """The row's latest Ref, or None after registering ``reader`` on it."""
+        present = self.latest_ref(page, tuple(row))
+        if present is not None:
+            return present
+        self.__dict__.setdefault("_row_readers", {}).setdefault(
+            (page.name, tuple(row)), [],
+        ).append(reader)
+        return None
 
     def _post(
         self,
@@ -21063,6 +22662,15 @@ class IdentityBook:
             # The cell the book has not written yet has the one edge its
             # materialisation will write: to the origin's cell, at the fork.
             return self._virtual_edges_into(page, ref)
+        if edge_page.__dict__.get("_packed"):
+            # The target's incoming list, read as records: no row tuple is
+            # spelled and parsed again (the dictionary page's scope_rows did).
+            stages = self.registry.stages
+            ref_from_key = self._ref_from_key
+            return tuple(
+                (ref_from_key(source), stages[stage])
+                for source, stage in edge_page.store.into_pairs(ref.key)
+            )
         return tuple(
             (self._ref_from_key(row[1]), self.registry.stages[row[2]])
             for row in edge_page.scope_rows(ref.key)
@@ -21074,6 +22682,13 @@ class IdentityBook:
         if dependents is None:
             return ()
         self._ensure_parts(ref.page.name, (DEPENDENTS_PAGE.name,), "edges_out_of")
+        if dependents.__dict__.get("_packed"):
+            stages = self.registry.stages
+            ref_from_key = self._ref_from_key
+            return tuple(
+                (ref_from_key(target), stages[stage])
+                for target, stage in dependents.store.out_pairs(ref.key)
+            )
         return tuple(
             (self._ref_from_key(row[1][0]), self.registry.stages[row[1][2]])
             for row in dependents.scope_rows(ref.key)
@@ -21254,6 +22869,22 @@ class IdentityBook:
                         for column, _fact in unsourced_page.history(row):
                             copy_cell(UNSOURCED_PAGE.name, row, column)
         projected.clock[0] = self.clock[0]
+        edge_page = dict.get(self.pages, EDGE_PAGE.name)
+        if edge_page is not None and edge_page.__dict__.get("_packed"):
+            # The selected edges, as records in the order this book recorded
+            # them: each target's incoming and each source's outgoing list
+            # keep this book's relative order, as the filtered scope rows of
+            # the dictionary copy did.
+            store = edge_page.store
+            chosen = sorted(
+                store.find(*row) for row, _column in selected.pop(EDGE_PAGE.name, {})
+            )
+            selected.pop(DEPENDENTS_PAGE.name, None)
+            if chosen:
+                projected_store = projected._page(EDGE_PAGE.name).store
+                projected._page(DEPENDENTS_PAGE.name)
+                for edge in chosen:
+                    projected_store.add(*store.edge_row(edge), store.stamp(edge))
         for name, cells in selected.items():
             rows = {row for row, _column in cells}
             columns = {column for _row, column in cells}
@@ -21323,6 +22954,30 @@ class IdentityBook:
         return None
 
 
+def _run_row_readers(readers: list, target: Ref) -> None:
+    """Run every reader with ``target``; then raise the first error, if any.
+
+    One reader's failure must not cancel the others: they are already off
+    the book and would never be woken again.  The row is committed, so the
+    error is the reader's, not the write's.
+    """
+    failures = []
+    for reader in readers:
+        try:
+            reader(target)
+        except Exception as error:  # every reader runs; re-raised below
+            failures.append(error)
+    if not failures:
+        return
+    first = failures[0]
+    for later in failures[1:]:
+        first.add_note(
+            f"another reader of {target.page.name} row {target.row!r} also "
+            f"failed: {type(later).__name__}: {later}"
+        )
+    raise first
+
+
 class _ConcurrentIdentityBook(IdentityBook):
     """The same authority while isolated deployment workers publish to it.
 
@@ -21335,8 +22990,9 @@ class _ConcurrentIdentityBook(IdentityBook):
     def _page(self, name):
         with self._publication_lock:
             page = IdentityBook._page(self, name)
-            if type(page) is IdentityPage:
-                page.__class__ = _ConcurrentIdentityPage
+            concurrent = _CONCURRENT_PAGE_CLASSES.get(type(page))
+            if concurrent is not None:
+                page.__class__ = concurrent
             return page
 
 
@@ -21354,7 +23010,7 @@ def _concurrent_book_operation(operation):
     return locked
 
 
-for _operation in ("post", "latest_ref", "mint_scope", "_source_stamp",
+for _operation in ("_post_taking_readers", "_decide_post_taking_readers", "_await_or_latest", "latest_ref", "mint_scope", "_source_stamp",
                    "derive_current", "current_ref", "stale_derivations", "settle_derivations", "import_cell",
                    "_materialise_row", "_preserve_fork_snapshots", "register_read_through",
                    "register_scope_projection", "edges_into", "edges_out_of", "mint_of"):
@@ -21372,10 +23028,23 @@ def _concurrent_page_operation(operation):
     return locked
 
 
+class _ConcurrentPackedCellPage(PackedCellPage):
+    """A packed page whose reads and writes observe the same atomic book
+    publication (``_ConcurrentIdentityPage`` for the record form)."""
+
+
 for _operation in ("latest", "latest_column", "history", "cell", "stamp_at", "is_virtual",
                    "scope_rows", "materialised_scope_rows", "_stamp", "set", "revise", "concord"):
     setattr(_ConcurrentIdentityPage, _operation,
             _concurrent_page_operation(getattr(IdentityPage, _operation)))
+    setattr(_ConcurrentPackedCellPage, _operation,
+            _concurrent_page_operation(getattr(PackedCellPage, _operation)))
+
+#: page class -> its locking form while workers publish to the book.
+_CONCURRENT_PAGE_CLASSES = {
+    IdentityPage: _ConcurrentIdentityPage,
+    PackedCellPage: _ConcurrentPackedCellPage,
+}
 
 
 def concurrent_identity_publication(book):
@@ -21394,14 +23063,17 @@ def concurrent_identity_publication(book):
         book._publication_lock = RLock()
         book.__class__ = _ConcurrentIdentityBook
         for page in dict.values(book.pages):
-            if type(page) is IdentityPage:
-                page.__class__ = _ConcurrentIdentityPage
+            concurrent = _CONCURRENT_PAGE_CLASSES.get(type(page))
+            if concurrent is not None:
+                page.__class__ = concurrent
+        serial = {concurrent: plain for plain, concurrent in _CONCURRENT_PAGE_CLASSES.items()}
         try:
             yield book
         finally:
             for page in dict.values(book.pages):
-                if type(page) is _ConcurrentIdentityPage:
-                    page.__class__ = IdentityPage
+                plain = serial.get(type(page))
+                if plain is not None:
+                    page.__class__ = plain
             book.__class__ = original_class
             del book._publication_lock
     return joined()
@@ -21753,14 +23425,18 @@ def withdraw_superseded_shape_derivations(
 
 
 def concordant_shape_transformation_state(
-    scope: Any, value_id: Any,
+    scope: Any, value_id: Any, *, book: IdentityBook | None = None,
 ) -> tuple[Any, ...] | None:
     """Read the latest causally recorded shape at one graph identity."""
 
     row = (_shape_key(scope), value_id)
-    fact = current_identity_book().page(
-        "shape_transformation_state"
-    ).latest(row)
+    if book is None:
+        page = current_identity_book().page("shape_transformation_state")
+    else:
+        page = book.pages.get(SHAPE_STATE_PAGE.name)
+        if page is None:
+            return None
+    fact = page.latest(row)
     if not (isinstance(fact, tuple) and fact and fact[0] == "resolved"):
         return None
     return shape_transformation_state(fact[1])
@@ -21885,6 +23561,7 @@ def committed_sequence_row_layout(
 
 def invalidate_sequence_row_layout(
     scope: Any, sequence_id: int, source_id: Any, reason: Any,
+    *, source_cells: tuple[Ref, ...] = (),
 ) -> None:
     """Withdraw a row layout whose deriving shape state was superseded.
 
@@ -21906,7 +23583,7 @@ def invalidate_sequence_row_layout(
         _post_or_unsourced(
             book, book.registry.page("sequence_row_layout_concordance"),
             row, fact, book.registry.declare_stage(str(reason)),
-            () if state_ref is None else (state_ref,),
+            tuple(dict.fromkeys((*source_cells, *(() if state_ref is None else (state_ref,))))),
             SEQUENCE_ROW_LAYOUT_SOURCE_NOT_ON_BOOK,
         )
 

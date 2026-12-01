@@ -1953,6 +1953,9 @@ class SSASequenceDescriptor:
     # runtime-sized arenas. Their owner is a separate pointer cell; opaque
     # Python reference handles never imply this dereferenceable contract.
     heap_owner_value_id: int | None = None
+    # A positional row owns one child pool per authored handle column.
+    # The singular field retains the incumbent nested-table representation.
+    positional_child_pools: tuple["SSAChildTablePoolDescriptor", ...] = ()
 
     def __post_init__(self) -> None:
         storage_ids = (
@@ -2027,10 +2030,52 @@ class SSASequenceDescriptor:
                 raise ValueError(
                     "nested-table handle column is outside the outer row layout"
                 )
+        if self.positional_child_pools:
+            if self.child_table_pool is not None or self.heap_owner_value_id is None:
+                raise ValueError("positional child pools require one enclosing heap owner")
+            ordinals = tuple(pool.handle_column for pool in self.positional_child_pools)
+            if ordinals != tuple(range(len(self.column_value_ids))):
+                raise ValueError("positional child pools must cover the exact row ordinals")
+            if len(set(self.column_value_ids)) != len(self.column_value_ids):
+                raise ValueError("positional child pool handle columns must be distinct")
+            if self.key_columns or self.live_flags_value_id is not None or any(self.column_shapes):
+                raise ValueError("positional child pools require dense unkeyed rows")
+            from .dtype_layout import layout_for
+            if any(layout_for(dtype).name != "int64" for dtype in self.column_dtypes):
+                raise ValueError("positional child pool handle columns require int64 layout")
+            for pool in self.positional_child_pools:
+                if len(pool.column_value_ids) != 1 or len(pool.column_dtypes) != 1:
+                    raise ValueError("positional child pools require one explicit element layout")
+                try:
+                    layout = layout_for(pool.column_dtypes[0])
+                except (KeyError, TypeError) as error:
+                    raise ValueError("positional child pools require an explicit fixed-width element layout") from error
+                if layout.llvm_type == "ptr" or layout.byte_size <= 0 or layout.alignment > 8:
+                    raise ValueError("positional child pools require an explicit fixed-width element layout")
+            # A member cannot silently overwrite another ordinal's storage.
+            member_ids = [
+                value_id
+                for pool in self.positional_child_pools
+                for value_id in (
+                    *pool.column_value_ids, pool.length_value_id, pool.capacity_value_id,
+                    pool.row_stride_value_id, pool.shape_value_id, pool.rank_value_id,
+                    pool.shape_stride_value_id, pool.status_value_id, pool.live_flags_value_id,
+                )
+                if value_id is not None
+            ]
+            outer = {*storage_ids, self.status_address_id, self.heap_owner_value_id}
+            if len(set(member_ids)) != len(member_ids) or outer.intersection(member_ids):
+                raise ValueError("positional child pool identities must be disjoint")
 
     @property
     def allows_duplicates(self) -> bool:
         return not self.key_columns
+
+    @property
+    def child_pools(self) -> tuple["SSAChildTablePoolDescriptor", ...]:
+        if self.child_table_pool is not None:
+            return (self.child_table_pool,)
+        return self.positional_child_pools
 
     @property
     def retains_deleted_rows(self) -> bool:
@@ -2055,6 +2100,9 @@ class SSASequenceDescriptor:
                 if self.child_table_pool is None
                 else self.child_table_pool.to_mapping()
             ),
+            **({"positional_child_pools": [
+                pool.to_mapping() for pool in self.positional_child_pools
+            ]} if self.positional_child_pools else {}),
         }
 
 
@@ -2383,16 +2431,19 @@ def sequence_member_roles(
         "heap_owner_value_id",
     ):
         claim(getattr(descriptor, attribute, None), (attribute,))
-    pool = descriptor.child_table_pool
-    if pool is not None:
+    pools = [(("positional_child_pool", pool.handle_column), pool)
+             for pool in descriptor.positional_child_pools]
+    if descriptor.child_table_pool is not None:
+        pools.append((("child_pool",), descriptor.child_table_pool))
+    for prefix, pool in pools:
         for position, column in enumerate(pool.column_value_ids):
-            claim(column, ("child_pool", "column", position))
+            claim(column, (*prefix, "column", position))
         for attribute in (
             "length_value_id", "capacity_value_id", "row_stride_value_id",
             "shape_value_id", "rank_value_id", "shape_stride_value_id",
             "status_value_id", "live_flags_value_id",
         ):
-            claim(getattr(pool, attribute, None), ("child_pool", attribute))
+            claim(getattr(pool, attribute, None), (*prefix, attribute))
     return claims
 
 
@@ -2727,6 +2778,14 @@ class _BookCallList(__import__("collections.abc").abc.MutableSequence):
     ) -> Any:
         records = list(self._records())
         records.append(value)
+        if sources:
+            from ..compiler.concordance_declarations import CALL_RECORD
+
+            # The appended fact still contains every incumbent call. Keep
+            # their result provenance when adding the new call's sources.
+            incumbent = self._page.book.latest_ref(CALL_RECORD, self._row)
+            if incumbent is not None:
+                sources = tuple(dict.fromkeys((incumbent, *sources)))
         return self._commit(records, sources=sources, stage=stage)
 
     def replace(

@@ -3,7 +3,7 @@
 // HAND-AUTHORED. createElement/textContent only. The server enforces every capability; this only decides what to show.
 const byId = id => document.getElementById(id);
 const el = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
-const OPEN = new Set(["waiting", "objected", "accepted", "revoked", "held"]);
+const OPEN = new Set(["waiting", "objected", "accepted", "revoked", "held", "consolidating"]);
 const DIFF_LINES = 6000;
 let who = null, caps = new Set(), reviews = [], selected = null, detailGeneration = 0;
 let landing = { queue: [], updater: false, apply: true, schedule: null, clockOffset: 0 };
@@ -127,7 +127,8 @@ function render() {
     const row = el("button", null, "row"); row.type = "button";
     const title = el("strong", `${review.repository} · ${review.branch}`);
     row.append(title, badge(review.standing),
-      el("small", `${review.owner_name} · commit ${review.head.slice(0, 12)} · review ${review.id.slice(0, 12)} · submitted ${when(review.created_at)}`));
+      el("small", `${review.owner_name} · commit ${review.head.slice(0, 12)} · review ${review.id.slice(0, 12)} · submitted ${when(review.created_at)}`
+        + (review.together?.length ? ` · with ${review.together.map(t => `${t.repository} ${t.branch}`).join(", ")}` : "")));
     row.setAttribute("aria-current", String(review.id === selected));
     row.onclick = () => show(review.id);
     list.append(row);
@@ -155,6 +156,7 @@ async function load({quiet = false} = {}) {
     byId("approve-all").hidden = who.role !== "admin" || !approvable.length;
     byId("approve-all").textContent = `Approve all ${approvable.length} waiting`;
     render();
+    loadBundles();
     loadThreads();
     loadRoom();
     if (selected && reviews.some(r => r.id === selected) && (!quiet || priorStanding !== reviews.find(r => r.id === selected).standing)) show(selected);
@@ -393,6 +395,274 @@ function controls(review, detail) {
   }
   box.append(noteLabel, note, buttons, feedback);
   detail.append(box);
+  if (moderator() && review.standing !== "redelegated")
+    detail.append(redelegateBox("review", review.id, `${review.repository} ${review.branch}`));
+}
+
+// The consolidation and redelegation queues (review_bundles.py): only flagged work is held there.
+let bundleState = { bundles: [], checked_out: [], redelegations: [], may_flag: false, repositories: [] };
+const picked = new Set();          // "repository branch" keys ticked for a new bundle, kept across refreshes
+
+// "title: detail", one separate path per line.
+function pathsFrom(text) {
+  return text.split("\n").map(line => line.trim()).filter(Boolean).map(line => {
+    const at = line.indexOf(":");
+    return at > 0 ? { title: line.slice(0, at).trim(), detail: line.slice(at + 1).trim() } : { title: line, detail: "" };
+  });
+}
+
+function redelegateBox(kind, id, label) {
+  const box = el("div", null, "decide");
+  const area = document.createElement("textarea"); area.rows = 4; area.maxLength = 30000;
+  area.id = `redelegate-${kind}-${id}`;
+  const areaLabel = el("label", "Separate paths, one per line (title: detail)"); areaLabel.htmlFor = area.id;
+  const why = document.createElement("textarea"); why.rows = 2; why.maxLength = 2000; why.id = `${area.id}-why`;
+  const whyLabel = el("label", "Why (optional)"); whyLabel.htmlFor = why.id;
+  const feedback = el("p", null, "muted"); feedback.setAttribute("role", "status");
+  const go = el("button", `Redelegate ${label} into a ticket`); go.type = "button";
+  go.onclick = async () => {
+    const paths = pathsFrom(area.value);
+    if (paths.length < 2) { feedback.textContent = "Name at least two separate paths."; return; }
+    if (!confirm(`Redelegate ${label}? It will not land; one issue ticket names its ${paths.length} paths.`)) return;
+    try {
+      const { redelegation } = await request("/api/reviews/redelegate", { kind, id, paths, note: why.value });
+      status(`Redelegated into ticket ${redelegation.ticket_id}.`);
+      await load();
+    } catch (error) { feedback.textContent = error.message; }
+  };
+  const actions = el("div", null, "actions");
+  actions.append(go);
+  box.append(el("h3", "Redelegate"), areaLabel, area, whyLabel, why, actions, feedback);
+  return box;
+}
+
+// What each action of the branch selector says and asks (the selector is the operators' and admins' tool).
+const BRANCH_ACTIONS = {
+  bundle: { button: "Bundle the selected branches", reason: "Why they are to be merged together", needsReason: true },
+  reopen: { button: "Reopen the selected branches' reviews", reason: "Note (optional; not sent)", needsReason: false },
+  delete: { button: "Delete the selected branches", reason: "Why they are deleted: abandoned on purpose, superseded, "
+            + "already landed…", needsReason: true },
+};
+
+// The review "reopen" would put back up for a row, or why there is none.
+function reopenable(row) {
+  if (row.review) return { why: `review ${row.review.id.slice(0, 8)} is ${row.review.standing} already` };
+  if (row.removing) return { why: "it is to be removed" };
+  if (!row.latest_review) return { why: "it has no review" };
+  if (row.latest_review.standing !== "withdrawn") return { why: `its latest review is ${row.latest_review.standing}` };
+  return { id: row.latest_review.id };
+}
+
+function renderFlagForm(rows, repositories) {
+  const select = byId("bundle-repo"), chosen = select.value || rows[0]?.repository || repositories[0] || "";
+  select.replaceChildren(...repositories.map(name => { const option = el("option", name); option.value = name; return option; }));
+  select.value = chosen;
+  select.onchange = renderBundles;
+  const shown = rows.filter(r => r.repository === select.value);
+  const keyOf = row => `${row.repository} ${row.branch}`;
+  const count = () => {
+    const n = shown.filter(row => picked.has(keyOf(row))).length;
+    byId("bundle-count").textContent = `${n} of ${shown.length} selected`;
+  };
+  const picks = byId("bundle-picks");
+  picks.replaceChildren();
+  for (const row of shown) {
+    const key = keyOf(row);
+    const label = el("label"), box = document.createElement("input");
+    box.type = "checkbox"; box.checked = picked.has(key); box.disabled = row.removing;
+    box.onchange = () => { if (box.checked) picked.add(key); else picked.delete(key); count(); };
+    const latest = !row.review && row.latest_review ? ` · last review ${row.latest_review.id.slice(0, 8)} ${row.latest_review.standing}` : "";
+    const text = `${row.branch} — ${row.owner || "unregistered"}` + (row.checked_out ? "" : " (registered, not checked out)")
+      + (row.review ? ` · review ${row.review.id.slice(0, 8)} ${row.review.standing}` : latest)
+      + (row.bundle ? ` · in bundle ${row.bundle.slice(0, 8)}` : "")
+      + (row.removing ? " · to be removed at the cleanup's next run" : "");
+    label.append(box, el("span", text));
+    picks.append(label);
+  }
+  if (!picks.children.length) picks.append(el("p", "No branch of this repository is checked out.", "muted"));
+  count();
+  byId("bundle-all").onclick = () => { shown.filter(row => !row.removing).forEach(row => picked.add(keyOf(row))); renderBundles(); };
+  byId("bundle-none").onclick = () => { shown.forEach(row => picked.delete(keyOf(row))); renderBundles(); };
+  const action = byId("bundle-action");
+  const describe = () => {
+    const said = BRANCH_ACTIONS[action.value];
+    byId("bundle-make").textContent = said.button;
+    byId("bundle-reason-label").textContent = said.reason;
+    byId("bundle-work-row").hidden = action.value !== "delete";
+    byId("bundle-reason").hidden = byId("bundle-reason-label").hidden = action.value === "reopen";
+  };
+  action.onchange = describe;
+  describe();
+  byId("bundle-make").onclick = async () => {
+    const chosenRows = shown.filter(row => picked.has(keyOf(row)));
+    const feedback = byId("bundle-feedback");
+    const reason = byId("bundle-reason").value.trim();
+    if (!chosenRows.length) { feedback.textContent = "Select at least one branch."; return; }
+    if (BRANCH_ACTIONS[action.value].needsReason && !reason) { feedback.textContent = "Say why."; return; }
+    if (action.value === "bundle") {
+      if (chosenRows.length < 2) { feedback.textContent = "Select at least two branches to bundle."; return; }
+      const bundled = chosenRows.filter(row => row.bundle);
+      if (bundled.length) { feedback.textContent = `${bundled.map(row => row.branch).join(", ")} already in a bundle.`; return; }
+      try {
+        const { bundle, tell } = await request("/api/reviews/bundles",
+          { repository: select.value, branches: chosenRows.map(row => row.branch), reason });
+        chosenRows.forEach(row => picked.delete(keyOf(row)));
+        byId("bundle-reason").value = "";
+        feedback.textContent = `Bundle ${bundle.id.slice(0, 8)} made; told ${tell.join(", ") || "nobody else"}. `
+          + "Copy its notice below into each conversation working on these branches.";
+        await load();
+      } catch (error) { feedback.textContent = error.message; }
+      return;
+    }
+    if (action.value === "delete") {
+      const work = byId("bundle-work").value;
+      if (!confirm(`Delete ${chosenRows.length} branch(es) of ${select.value}? The cleanup account removes each one's `
+        + "worktree, checkout and branch at its next run, "
+        + (work === "archive" ? "keeping its final commit as archive/<branch>." : "discarding its unlanded work.")
+        + " A bundled branch is closed out of its bundle.")) return;
+    }
+    const done = [], failed = [];
+    for (const row of chosenRows) {
+      try {
+        if (action.value === "reopen") {
+          const target = reopenable(row);
+          if (!target.id) { failed.push(`${row.branch}: ${target.why}`); continue; }
+          await request("/api/reviews/reopen", { id: target.id });
+        } else if (row.bundle) {
+          await request("/api/reviews/bundles/close", { bundle: row.bundle, branch: row.branch, reason, remove: true,
+                                                        work: byId("bundle-work").value });
+        } else {
+          await request("/api/reviews/branches/delete", { repository: select.value, branch: row.branch, reason,
+                                                          work: byId("bundle-work").value });
+        }
+        done.push(row.branch);
+        picked.delete(keyOf(row));
+      } catch (error) { failed.push(`${row.branch}: ${error.message}`); }
+    }
+    const verb = action.value === "reopen" ? "Reopened" : "To be deleted";
+    feedback.textContent = (done.length ? `${verb}: ${done.join(", ")}.` : "Nothing was done.")
+      + (failed.length ? ` Not done: ${failed.join("; ")}.` : "");
+    if (done.length) { if (action.value === "delete") byId("bundle-reason").value = ""; await load(); }
+  };
+}
+
+// Close one branch of a bundle, with its reason (review_bundles.close): its owner, an operator or an admin. Removing
+// it is carried out by the cleanup account at its next run; archive keeps the branch's final commit as archive/<branch>.
+function closeMemberBox(bundle, member) {
+  const box = el("details", null, "close-member");
+  box.append(el("summary", "Close"));
+  const key = `${bundle.id}-${member.branch}`.replace(/[^A-Za-z0-9_-]/g, "-");
+  const reason = document.createElement("input"); reason.id = `close-reason-${key}`; reason.size = 40;
+  reason.placeholder = "why: abandoned on purpose, superseded, needs a continuation report…";
+  const reasonLabel = el("label", "Reason"); reasonLabel.htmlFor = reason.id;
+  const what = document.createElement("select"); what.id = `close-what-${key}`;
+  for (const [value, text] of [["keep", "close, keep the branch"], ["archive", "close and remove, archive its work"],
+                               ["discard", "close and remove, discard its work"]]) {
+    const option = el("option", text); option.value = value; what.append(option);
+  }
+  const whatLabel = el("label", "Branch"); whatLabel.htmlFor = what.id;
+  const go = el("button", "Close this branch"); go.type = "button";
+  const feedback = el("small", null, "muted"); feedback.setAttribute("role", "status");
+  go.onclick = async () => {
+    if (!reason.value.trim()) { feedback.textContent = "Say why it is closed."; return; }
+    const remove = what.value !== "keep";
+    if (remove && !confirm(`Remove ${member.branch}? The cleanup account removes its worktree, checkout and branch at `
+      + `its next run${what.value === "archive" ? ", keeping its final commit as archive/" + member.branch : ""}.`)) return;
+    try {
+      await request("/api/reviews/bundles/close", { bundle: bundle.id, branch: member.branch, reason: reason.value,
+        remove, ...(remove ? { work: what.value } : {}) });
+      status(`${member.branch} closed.`);
+      await load();
+    } catch (error) { feedback.textContent = error.message; }
+  };
+  box.append(reasonLabel, reason, whatLabel, what, go, feedback);
+  return box;
+}
+
+function bundleItem(bundle, mayFlag) {
+  const item = el("div", null, "bundle");
+  const head = el("div");
+  head.append(el("strong", `${bundle.repository} · bundle ${bundle.id.slice(0, 8)}`), badge(bundle.status));
+  item.append(head, el("small", `by ${bundle.created_by} ${when(bundle.created_at)} · ${bundle.reason}`
+    + (bundle.settle_note ? ` · ${bundle.settle_note}` : ""), "muted"));
+  const members = el("ul", null, "commits");
+  for (const member of bundle.members) {
+    const li = el("li", `${member.branch} — ${member.owner || "unregistered"}`);
+    if (member.review) li.append(" · review ", el("code", member.review.id.slice(0, 8)), badge(member.review.standing));
+    if (member.closed) {
+      const closed = member.closed;
+      li.append(badge("closed"), el("small", ` by ${closed.closed_by} ${when(closed.closed_at)}: ${closed.reason}`
+        + (closed.remove ? ` · to be removed, work ${closed.work === "archive" ? "archived" : "discarded"}`
+          + (closed.carried_at ? ` · done ${when(closed.carried_at)}: ${closed.carried}` : " · at the cleanup's next run")
+          : " · branch kept"), "muted"));
+    } else if (bundle.status === "consolidating") {
+      li.append(closeMemberBox(bundle, member));
+    }
+    members.append(li);
+  }
+  const copy = el("button", "Copy notice"); copy.type = "button";
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(bundle.notice); status("Notice copied."); }
+    catch (error) { status("Select the notice and copy it."); }
+  };
+  const copyRow = el("div", null, "actions");
+  copyRow.append(copy);
+  item.append(members, el("div", bundle.notice, "notice-text"), copyRow);
+  if (bundle.status !== "consolidating") return item;
+  const feedback = el("p", null, "muted"); feedback.setAttribute("role", "status");
+  const meta = document.createElement("input"); meta.id = `meta-${bundle.id}`; meta.placeholder = "meta review id"; meta.size = 34;
+  const metaLabel = el("label", "Meta review (its commit must contain every branch above that is not closed)");
+  metaLabel.htmlFor = meta.id;
+  const resolve = el("button", "Resolve with this meta review", "approve"); resolve.type = "button";
+  resolve.onclick = async () => {
+    try {
+      await request("/api/reviews/bundles/consolidate", { bundle: bundle.id, id: meta.value.trim() });
+      status(`Bundle ${bundle.id.slice(0, 8)} resolved.`);
+      await load();
+    } catch (error) { feedback.textContent = error.message; }
+  };
+  const actions = el("div", null, "actions");
+  actions.append(resolve);
+  if (mayFlag) {
+    const dissolve = el("button", "Dissolve"); dissolve.type = "button";
+    dissolve.onclick = async () => {
+      const reason = prompt("Why is this bundle dissolved?");
+      if (!reason) return;
+      try { await request("/api/reviews/bundles/dissolve", { bundle: bundle.id, reason }); await load(); }
+      catch (error) { feedback.textContent = error.message; }
+    };
+    actions.append(dissolve);
+  }
+  item.append(metaLabel, meta, actions, feedback);
+  if (mayFlag) item.append(redelegateBox("bundle", bundle.id, `bundle ${bundle.id.slice(0, 8)}`));
+  return item;
+}
+
+function renderBundles() {
+  const { bundles, checked_out: rows, redelegations, may_flag: mayFlag, repositories } = bundleState;
+  byId("bundle-flag").hidden = !mayFlag;
+  if (mayFlag) renderFlagForm(rows, repositories);
+  const list = byId("bundle-list");
+  list.replaceChildren(...bundles.map(bundle => bundleItem(bundle, mayFlag)));
+  if (!bundles.length) list.append(el("p", "No bundle. Nothing is waiting for consolidation.", "muted"));
+  const done = byId("redelegation-list");
+  done.replaceChildren();
+  for (const made of redelegations) {
+    const item = el("div", null, "bundle");
+    item.append(el("strong", `${made.repository} · ${made.source_kind} ${made.source_id.slice(0, 8)} → ticket ${made.ticket_id.slice(0, 8)}`),
+      el("small", ` by ${made.created_by} ${when(made.created_at)}` + (made.note ? ` · ${made.note}` : ""), "muted"));
+    const paths = el("ol");
+    for (const path of made.paths) paths.append(el("li", path.detail ? `${path.title} — ${path.detail}` : path.title));
+    const link = el("a", "Open the issue tickets"); link.href = "/issues.html";
+    item.append(paths, link);
+    done.append(item);
+  }
+  if (!redelegations.length) done.append(el("p", "No redelegation yet.", "muted"));
+}
+
+async function loadBundles() {
+  try { bundleState = await request("/api/reviews/bundles"); renderBundles(); }
+  catch (error) { byId("bundle-list").replaceChildren(el("p", `Could not read the bundles: ${error.message}`, "muted")); }
 }
 
 async function show(id) {
@@ -413,6 +683,9 @@ async function show(id) {
     ...(review.revoked_at ? [["Approval revoked", `by ${review.revoked_by}, ${when(review.revoked_at)}: ${review.revoke_reason}`]] : []),
     ...(review.held_at ? [["Held for review", `by ${review.held_by}, ${when(review.held_at)}: ${review.held_reason}`]] : []),
     ...(review.landed_at ? [["Landed", `${when(review.landed_at)} ${review.landed_detail || ""}`]] : []),
+    ...(review.together?.length ? [["Lands together with", review.together.map(t => `${t.repository} ${t.branch} (${t.standing})`).join("; ")
+      + (review.together_ready ? "" : " — waits until every one is accepted or approved")
+      + ". The lander lands a ready set in one run; a push by hand can still move one alone."]] : []),
   ]) { facts.append(el("dt", term)); const dd = el("dd"); dd.append(el(term === "Commit" || term === "Review ID" ? "code" : "span", value)); facts.append(dd); }
   detail.replaceChildren(heading, facts);
   detail.append(el("p", "Reviewer remarks are formal agree or object votes. Discussion comments are in Threads.", "muted"));

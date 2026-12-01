@@ -990,12 +990,15 @@ class _FunctionEmitter:
         value_dtypes: Mapping[int, str] | None = None,
         value_shapes: Mapping[int, Sequence[int]] | None = None,
         tensor_table: SSATensorTable | None = None,
+        runtime_shape_vectors: Mapping[int, int] | None = None,
         sequence_table: SSASequenceTable | None = None,
         native_symbol: str | None = None,
         callee_native_symbols: Mapping[str, str] | None = None,
         extent_namespace: str = "",
         release_heap_owners: bool = False,
+        owned_sequence_result=None,
         dynamic_extent_aliases: Mapping[int, int] | None = None,
+        owned_tensor_bindings: Mapping[str, Sequence[Any]] | None = None,
     ):
         # ``intrinsic`` (the default) spells sin/cos with gfortran's own
         # SIN/COS, as every other transcendental is: the 1e-6 ``lut`` matched
@@ -1019,6 +1022,12 @@ class _FunctionEmitter:
         self.dtype = dtype
         self.outputs = tuple(outputs)
         self.tensor_table = tensor_table or SSATensorTable()
+        # Runtime tensor id -> the shape vector its producing call publishes
+        # (TENSOR_METADATA_RESULT_BINDING), for operands with no descriptor.
+        self.runtime_shape_vectors = {
+            int(key): int(value)
+            for key, value in dict(runtime_shape_vectors or {}).items()
+        }
         self.sequence_table = sequence_table
         # Value ids used as an address base anywhere in the module (dynamic
         # arrays), and those a store mutates -- shared across a method's
@@ -1090,6 +1099,23 @@ class _FunctionEmitter:
             int(value.id)
             for value in self.function.args
             if str(value.dtype or "").casefold() in {"ptr", "pointer"}
+        )
+        # Program: declared Sum over a tensor (broadcast_bool's mask
+        # buffers).  Wrong record: a typed kernel buffer (the int64 and bool
+        # registries of c_backend_llvm_ssa retype its ``ptr``) lost the
+        # pointer mark, so callers' runtime ranks unified into it and its
+        # dynamic extents climbed to the root as public parameters.  Rule:
+        # an imported kernel's pointer argument, as its LLVM origin declares
+        # it, is a raw flat buffer whatever element type it was given.
+        kernel_origins = (
+            self.function.metadata.get("llvm_repository_kernel") or (None, {})
+        )[1] or {}
+        self._pointer_value_ids.update(
+            int(value.id)
+            for value in self.function.args
+            if (origin := kernel_origins.get(int(value.id))) is not None
+            and origin[1] == "argument"
+            and str(origin[2]).startswith("ptr ")
         )
         sequence_columns = set() if sequence_table is None else {
             int(column)
@@ -1185,6 +1211,8 @@ class _FunctionEmitter:
         # (``t<id>_v``) refreshed whenever the cell can change.
         self._heap_elements: dict[int, str] = {}
         self._heap_owner_ids: set[int] = set()
+        # Logical tensors that view an owned carrier's arena (value -> carrier).
+        self._owned_views: dict[int, int] = {}
         heap_occurrences: dict[int, SSAValue] = {}
         # Returned/forwarded record pools retain their complete storage
         # descriptor even when a formal occurrence has no resident heap
@@ -1255,12 +1283,54 @@ class _FunctionEmitter:
                 value_id, "ptr", (), occurrence.device,
                 dict(occurrence.accounting or {}),
             )
+        # Owned-heap tensors (``tensor_ssa_lowering``'s Alloca under a
+        # caller-owned owner), read through the audited bindings as the C
+        # module lane reads them.  Program: declared ``Sum(k*x, (k, 1, n))``
+        # over scalar ``n, x`` (owner, 2026-11-25: "use the owner chain").
+        # Rule: (1) a logical tensor bound to a local carrier is that
+        # carrier's arena over its count; (2) a value a region Call names
+        # (``output_ids``) for a callee carrier (``callee_output_ids``) is a
+        # pointer cell holding the arena the callee allocated on the
+        # caller's owner.
+        owned_bindings = dict(owned_tensor_bindings or {})
+        self._owned_counts: dict[int, int] = {}
+        self._caller_heap_cells: set[int] = set()
+        self._owned_outputs: set[int] = set()
+        for binding in owned_bindings.get(function.name, ()):
+            if int(binding.data_value_id) in self._heap_elements:
+                self._owned_views[int(binding.tensor_id)] = int(binding.data_value_id)
+                self._owned_counts[int(binding.tensor_id)] = int(binding.count_value_id)
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                callee_name = str(instruction.attributes.get("callee") or "")
+                callee_carriers = {
+                    int(binding.data_value_id): binding
+                    for binding in owned_bindings.get(callee_name, ())
+                }
+                if instruction.op not in ("Call", "call") or not callee_carriers:
+                    continue
+                caller_ids = tuple(map(int, instruction.attributes.get(
+                    "output_ids", ()) or ()))
+                callee_ids = tuple(map(int, instruction.attributes.get(
+                    "callee_output_ids", ()) or ()))
+                if len(caller_ids) != len(callee_ids):
+                    continue
+                for caller_id, callee_id in zip(caller_ids, callee_ids):
+                    binding = callee_carriers.get(callee_id)
+                    if binding is None:
+                        continue
+                    self._heap_elements[caller_id] = str(binding.element_dtype)
+                    self._caller_heap_cells.add(caller_id)
+                    self.array_base_ids.discard(caller_id)
+                    self._pointer_value_ids.discard(caller_id)
+                    self._value_types[caller_id] = SSAValue(caller_id, "ptr", (), None, {})
         # Every heap arena value has a pointer view, refreshed wherever its
         # cell can change; ``_heap_indexed`` are those an element access
         # actually reads through.
         self._heap_views: set[int] = set(self._heap_elements)
         self._heap_indexed: set[int] = set()
         self.release_heap_owners = bool(release_heap_owners)
+        self.owned_sequence_result = owned_sequence_result
         from .compiled_program_api import is_frame_workspace
         source_parameter_names = {
             int(value_id): str(name)
@@ -1396,6 +1466,47 @@ class _FunctionEmitter:
                     self.dynamic_array_leading_extents[column_id] = (extent,)
                     if column_id in self.dynamic_array_extents:
                         self.dynamic_array_extents[column_id] = extent
+        # A runtime-sized rank-1 tensor's extent is its dynamic descriptor's
+        # element count, an SSA value of this frame (``tensor_ssa_lowering``),
+        # exactly as the sequence capacity above: never a host-supplied
+        # extent the program computes itself (the declared Sum's index axis).
+        # An owned carrier's extent is its Alloca's count, so a kernel's
+        # array dummy is sized by the arena it receives.
+        defined_ids = {int(argument.id) for argument in self.function.args} | {
+            int(instruction.res.id)
+            for block in self.function.blocks.values()
+            for instruction in block.instrs
+            if instruction.res is not None
+        }
+
+        def counted_extent(count_id: int) -> str:
+            extent = (
+                f"int({_name(SSAValue(int(count_id), 'int32', ()))}, c_int)"
+            )
+            self._local_sequence_extent_expressions.add(extent)
+            return extent
+
+        for descriptor in self.tensor_table.tensors.values():
+            tensor_id = int(descriptor.tensor_id)
+            count_id = descriptor.element_count_value_id
+            if (
+                descriptor.metadata_state == "dynamic"
+                and count_id is not None
+                and int(count_id) in defined_ids
+                and self.dynamic_array_ranks.get(tensor_id) == 1
+                and tensor_id not in self._owned_views
+                and tensor_id not in self._caller_heap_cells
+            ):
+                extent = counted_extent(int(count_id))
+                self.dynamic_array_leading_extents[tensor_id] = (extent,)
+                if tensor_id in self.dynamic_array_extents:
+                    self.dynamic_array_extents[tensor_id] = extent
+        for tensor_id, carrier_id in self._owned_views.items():
+            count_id = self._owned_counts.get(tensor_id)
+            if count_id is not None and int(count_id) in defined_ids:
+                self.dynamic_array_leading_extents[carrier_id] = (
+                    counted_extent(int(count_id)),
+                )
         self._propagate_phi_dynamic_ranks()
         self.runtime_sized_ids = {
             int(value_id) for value_id, rank in dict(
@@ -1755,9 +1866,20 @@ class _FunctionEmitter:
     # -- expression construction ------------------------------------------
     def _operand(self, value: SSAValue) -> str:
         inlined = self._inlined.get(value.id)
+        if inlined is None and int(value.id) in self._owned_views:
+            return self._owned_arena(int(value.id))
         return inlined if inlined is not None else _name(value)
 
-    def _call_operand(self, value: SSAValue, *, array_expected: bool) -> str:
+    def _owned_arena(self, value_id: int) -> str:
+        """An owned tensor's elements: its carrier's arena over its count."""
+
+        carrier = _name(SSAValue(self._owned_views[int(value_id)], "ptr", ()))
+        count = self._owned_counts.get(int(value_id))
+        if count is None:
+            return f"{carrier}_v"
+        return f"{carrier}_v(1:int({self._operand(SSAValue(count, 'int32', ()))}, c_int))"
+
+    def _call_operand(self, value: SSAValue, *, array_expected: bool, formal: SSAValue | None) -> str:
         """Render one call operand, folding a repository address to a section.
 
         SSA represents a selected nested row as ``GetElementPtr(child, off)``.
@@ -1767,6 +1889,11 @@ class _FunctionEmitter:
         temporary copy or runtime object.
         """
 
+        # An append helper takes the mutable pointer cell so growth can replace
+        # the allocation. An ordinary numeric array formal takes its elements.
+        if (formal is not None and formal.dtype == "ptr" and int(value.id) in self._heap_elements
+                and (formal.accounting or {}).get("heap_element_dtype") is not None):
+            return self._operand(value)
         if array_expected:
             producer = self._address_producers.get(int(value.id))
             if producer is not None:
@@ -1789,6 +1916,11 @@ class _FunctionEmitter:
                     # section retains its rank and aliases the same storage.
                     return f"{self._indexed_base(collection)}({subscripts}:)"
                 return f"{self._indexed_base(collection)}({subscripts})"
+            if int(value.id) in self._heap_elements:
+                # An owned-heap carrier (``tensor_ssa_lowering``'s Alloca):
+                # the kernel's array dummy receives its arena, as the C and
+                # LLVM lanes pass it, never the pointer cell.
+                return self._indexed_base(value)
         return self._operand(value)
 
     def _collect_use_sites(self) -> None:
@@ -2134,8 +2266,15 @@ class _FunctionEmitter:
         if operation == "arange":
             start = int(attributes.get("start", 0))
             step = int(attributes.get("step", 1))
-            end = int(attributes["end"])
             index = self._loop_variable()
+            if "end" not in attributes:
+                # ``arange(count)`` with a runtime count (a declared Sum's
+                # index axis, ``tensor_ssa_lowering``'s dynamic descriptor):
+                # its one operand IS the end, read at run time.
+                if len(args) != 1 or start != 0 or step != 1:
+                    return None
+                return f"[({index}, {index} = 0, int({args[0]}) - 1)]"
+            end = int(attributes["end"])
             # An implied-do array constructor: the Fortran form of arange,
             # with no materialised element list regardless of length.
             return (
@@ -2180,7 +2319,16 @@ class _FunctionEmitter:
             return f"{args[0]}({', '.join(subscripts)})"
 
         if operation == "permute":
-            dims = list(attributes.get("dims") or ())
+            # The permutation's record is AbstractTensor's own: the tape writes
+            # params={"perm": ...} (abstraction_methods/reshape.py), and
+            # precompile_to_ssa copies a FusedProgram step's attrs onto the
+            # instruction unchanged. Reading only "dims" refused every
+            # transpose of a captured backward graph (the matmul VJP of the
+            # palette scorer, perm=[1, 0]: "no Fortran intrinsic or expression
+            # is registered"). "dims" is still what c_primitive_program
+            # renames it to; both name the one value, as fortran_jit_backend
+            # and c_backend_llvm_ssa already read it.
+            dims = list(attributes.get("perm", attributes.get("dims")) or ())
             if len(dims) != rank or sorted(dims) != list(range(rank)):
                 return None
             # RESHAPE fills the result so that its dimension ORDER(k) takes
@@ -2667,6 +2815,9 @@ class _FunctionEmitter:
         result_rank = self.dynamic_array_ranks.get(
             int(instr.res.id), len(result_shape)
         )
+        if int(instr.res.id) in self._owned_views:
+            # An owned result is its carrier's arena over its count.
+            result_rank = max(int(result_rank), 1)
         result_count = _element_count(result_shape)
         conformed: list[str] = []
         for position, expression in enumerate(args):
@@ -2684,6 +2835,25 @@ class _FunctionEmitter:
             if result_rank == 0 and source_rank > 0 and not shape:
                 subscripts = ", ".join("1" for _ in range(source_rank))
                 conformed.append(f"{expression}({subscripts})")
+                continue
+            owned_count = (
+                self._owned_counts.get(int(instr.res.id))
+                if int(instr.res.id) in self._owned_views else None
+            )
+            if (not shape and source_rank > 1 and owned_count is not None
+                    and not result_shape):
+                # Program: declared Sum over a tensor; the folded view
+                # ``arange(count).unsqueeze(-1)`` reaches region 6 as a
+                # rank-2 runtime dummy.  Wrong record: its elementwise
+                # results are owned arenas, flat over their count, and the
+                # whole-array assignment mixed ranks 1 and 2 (gfortran
+                # refused).  Rule: an owned result is its arena over its
+                # count, so a runtime span operand is read in its storage
+                # order over the same count, the flat walk LLVM and C take.
+                count = self._operand(SSAValue(owned_count, "int32", ()))
+                conformed.append(
+                    f"reshape({expression}, [int({count}, c_int)])"
+                )
                 continue
             if shape == result_shape or not shape:
                 conformed.append(expression)
@@ -2788,6 +2958,37 @@ class _FunctionEmitter:
                 if axis == 1 and dynamic_extent is not None:
                     replacement = str(dynamic_extent)
                     break
+                # Program: declared Sum over a tensor.  Wrong record: every
+                # runtime-shaped region operand (the folded arange view, the
+                # mask and term arenas) had no static shape and no dummy
+                # extent here, so its extents climbed to the root as public
+                # parameters the host cannot know.  Rule: a runtime tensor's
+                # extents are its runtime shape vector, a value this caller
+                # already computes.
+                shape_vector_id = (actual.accounting or {}).get(
+                    "tensor_shape_value_id"
+                )
+                if shape_vector_id is None:
+                    shape_vector_id = self.runtime_shape_vectors.get(
+                        int(actual.id)
+                    )
+                if shape_vector_id is None:
+                    descriptor = self.tensor_table.by_id(int(actual.id))
+                    if (descriptor is not None
+                            and descriptor.metadata_state == "dynamic"):
+                        shape_vector_id = descriptor.shape_value_id
+                if shape_vector_id is not None:
+                    shape_vector = self._value_types.get(int(shape_vector_id))
+                    vector_shape = tuple(
+                        getattr(shape_vector, "shape", None) or ()
+                    )
+                    if (len(vector_shape) == 1
+                            and axis <= int(vector_shape[0])):
+                        replacement = (
+                            f"int({_name(SSAValue(int(shape_vector_id), 'int32', ()))}"
+                            f"({axis}), c_int)"
+                        )
+                        break
             resolved.append(replacement or extent)
         return tuple(resolved)
 
@@ -2890,7 +3091,11 @@ class _FunctionEmitter:
             for position, record_value in enumerate(raw_record):
                 slot = slot_index_by_id.get(int(record_value.id))
                 if slot is None:
-                    return None
+                    if position in outputs:
+                        return None
+                    # An unread record position with no native slot (a
+                    # returned view of the callee's own formal storage).
+                    continue
                 position_to_slot[position] = slot
             if any(position not in position_to_slot for position in outputs):
                 return None
@@ -2910,6 +3115,11 @@ class _FunctionEmitter:
                         slot_dtypes[slot] if slot < len(slot_dtypes) else None
                     )
                     first_dtype = str(self._typed(first).dtype or self.dtype)
+                    # An owned callee output and this caller's pointer cell
+                    # are both the arena address (``type(c_ptr)``); the
+                    # slot's logical element dtype is not a conversion.
+                    if int(first.id) in self._caller_heap_cells:
+                        slot_dtype = None
                     if slot_dtype and slot_dtype != first_dtype:
                         kind = _DTYPE_KIND.get(slot_dtype, "real(c_double)")
                         bridge = f"bridge_c{callsite}_p{slot}"
@@ -2990,6 +3200,10 @@ class _FunctionEmitter:
                 self._locals[value.id] = self._typed(value)
             output_binding_values = list(ordered_outputs)
             output_binding_names = [_name(value) for value in ordered_outputs]
+        # A pointer cell the callee filled: this frame's view follows it.
+        for value in output_binding_values:
+            if int(value.id) in self._caller_heap_cells:
+                postlude.extend(self._heap_refresh(value))
         for value in consumed:
             self._consumed.add(value.id)
 
@@ -3011,7 +3225,7 @@ class _FunctionEmitter:
         for argument_index, value in enumerate(instr.args):
             array_expected = argument_index in array_positions
             operand = self._call_operand(
-                value, array_expected=array_expected
+                value, array_expected=array_expected, formal=self._resolved_formal(str(callee), argument_index)
             )
             if not array_expected:
                 operand = self._coerce_call_operand(
@@ -3163,7 +3377,7 @@ class _FunctionEmitter:
         call_operands = []
         for position, value in enumerate(instr.args):
             operand = self._call_operand(
-                value, array_expected=position in array_positions
+                value, array_expected=position in array_positions, formal=self._resolved_formal(callee, position)
             )
             typed = self._typed(value)
             if position not in array_positions and tuple(typed.shape):
@@ -3192,9 +3406,18 @@ class _FunctionEmitter:
             aliases_frame = bool(
                 instr.attributes.get("result_aliases_frame", False)
             )
+            result_descriptor = self.tensor_table.by_id(int(instr.res.id))
+            owned_carrier = (
+                result_descriptor is not None
+                and result_descriptor.heap_owner_value_id is not None
+                and int(result_descriptor.data_value_id)
+                == int(instr.args[position].id)
+                and int(instr.args[position].id) in self._heap_elements
+            )
             if (
                 int(instr.args[position].id) != int(instr.res.id)
                 and not aliases_frame
+                and not owned_carrier
             ):
                 return None
             # Linked aggregate/sequence calls publish into an explicit caller
@@ -3218,6 +3441,10 @@ class _FunctionEmitter:
                 # an identity-returning method declared t6 twice.
                 output_value = self._typed(instr.args[position])
                 self._locals[int(output_value.id)] = output_value
+            elif owned_carrier:
+                # The logical tensor views its carrier's arena (the C lane's
+                # ``expressions[result] = expressions[carrier]``).
+                self._owned_views[int(instr.res.id)] = int(instr.args[position].id)
             elif not aliases_frame:
                 self._locals[instr.res.id] = self._typed(instr.res)
         elif output_count == 1 and instr.res is not None:
@@ -4625,6 +4852,9 @@ class _FunctionEmitter:
                     "llvm.trunc.f64": "aint({0})",
                     "llvm.floor.f64": "floor({0}, kind=c_int64_t)",
                     "llvm.ceil.f64": "ceiling({0}, kind=c_int64_t)",
+                    # ``binary_value``'s atan2 arm (repository kernel; the
+                    # LLVM lane's ``@atan2``, the C lane's libm atan2).
+                    "atan2": "atan2({0}, {1})",
                 }.get(callee)
                 if intrinsic is None and len(instr.args) == 1:
                     # A call whose callee is simply the operation's own name,
@@ -5225,7 +5455,7 @@ class _FunctionEmitter:
         return None
 
     # -- statement emission ------------------------------------------------
-    def _entry_heap_release_lines(self) -> list[str]:
+    def _entry_heap_release_lines(self, *, success=False) -> list[str]:
         """Release the entry frame's heap arenas on every exit.
 
         The entry owns its frame's heap, as the C and LLVM wrappers do:
@@ -5240,6 +5470,8 @@ class _FunctionEmitter:
             f"    call turing_heap_release({_name(argument)})"
             for argument in self.function.args
             if int(argument.id) in self._frame_heap_owner_ids
+            and not (success and self.owned_sequence_result is not None
+                     and int(argument.id) == self.owned_sequence_result.owner_id)
         ]
 
     def _emit_block(self, block: BasicBlock, body: list[str]) -> None:
@@ -5360,7 +5592,17 @@ class _FunctionEmitter:
                                     output, returned, self._operand(returned)
                                 )
                             )
-                body.extend(self._entry_heap_release_lines())
+                # An owned output crosses as its arena's address: the
+                # caller's pointer cell receives the carrier (the C lane's
+                # ``*((void **)(out)) = carrier``).
+                for output in self.outputs:
+                    carrier = self._owned_views.get(int(output.id))
+                    if carrier is not None:
+                        body.append(
+                            f"    {_name(output)} = "
+                            f"{_name(SSAValue(carrier, 'ptr', ()))}"
+                        )
+                body.extend(self._entry_heap_release_lines(success=not instr.attributes.get("fault_exit")))
                 body.append("    return")
                 continue
 
@@ -5472,8 +5714,25 @@ class _FunctionEmitter:
                 )
                 body.append(f"    ! UNSUPPORTED {instr.op}")
                 continue
-            if self._may_inline(instr, block):
+            owned_target = int(instr.res.id) in self._owned_views
+            if not owned_target and self._may_inline(instr, block):
                 self._inlined[instr.res.id] = expression
+                continue
+            if owned_target:
+                # The owned tensor's storage is its carrier's arena (the C
+                # lane writes its elementwise loop into the carrier local).
+                if (
+                    self._instruction_is_logical(instr)
+                    != (str(instr.res.dtype or self.dtype) in _LOGICAL_DTYPES)
+                ):
+                    expression = (
+                        _UNARY["bool_to_float64"].format(expression)
+                        if self._instruction_is_logical(instr)
+                        else f"(({expression}) /= 0)"
+                    )
+                body.append(
+                    f"    {self._owned_arena(int(instr.res.id))} = {expression}"
+                )
                 continue
             self._locals[instr.res.id] = self._typed(instr.res)
             if (
@@ -5688,7 +5947,9 @@ class _FunctionEmitter:
                     "new output; a heap sequence result has no Fortran ABI",
                 ))
         if self.release_heap_owners and any(
-            int(value.id) in self._heap_elements for value in self.outputs
+            int(value.id) in self._heap_elements and (
+                self.owned_sequence_result is None or int(value.id) != self.owned_sequence_result.data_id
+            ) for value in self.outputs
         ):
             self.shortfalls.append(FortranShortfall(
                 "Ret", "",
@@ -5748,6 +6009,12 @@ class _FunctionEmitter:
                 # address contract.  An assumed-size rank-one dummy accepts
                 # the caller's contiguous tensor by sequence association;
                 # locals retain the exact compiler-owned element count.
+                # A rank-one static shape is already that flat contract and
+                # states its upper bound, which a whole-array write needs
+                # (the declared Sum's shape vector: ``t = 0`` then
+                # ``t(i + 1) = n``; gfortran refuses an assumed-size target).
+                if dummy and len(extents) == 1:
+                    return extents[0]
                 return "*" if dummy else " * ".join(extents)
             return ", ".join(extents)
 
@@ -5925,6 +6192,11 @@ class _FunctionEmitter:
         for value in self.outputs:
             if value.id in argument_ids:
                 continue
+            if int(value.id) in self._owned_views:
+                declarations.append(
+                    f"    type(c_ptr), intent(out) :: {_name(value)}"
+                )
+                continue
             kind = _DTYPE_KIND.get(value.dtype or self.dtype, "real(c_double)")
             dynamic_extents = self.dynamic_array_leading_extents.get(
                 int(value.id), ()
@@ -5995,6 +6267,27 @@ class _FunctionEmitter:
                 ))
                 continue
             declarations.append(f"    {kind}, pointer :: t{value_id}_v(:)")
+        # A dummy sized by another formal (a runtime tensor's descriptor
+        # count, ``int(tN, c_int)``) needs that formal typed first: gfortran
+        # refuses "Symbol 'tN' is used before it is typed".
+        extent_symbols = {
+            match.group(1)
+            for expression in self._local_sequence_extent_expressions
+            for match in (re.fullmatch(r"int\((t\d+), c_int\)", expression),)
+            if match is not None
+        }
+        if extent_symbols:
+            leading = [
+                line for line in declarations
+                if (" :: " in line and "intent(" in line
+                    and line.rsplit(" :: ", 1)[1].strip() in extent_symbols)
+            ]
+            if leading:
+                remaining = [line for line in declarations if line not in leading]
+                position = len(extent_names)
+                declarations = [
+                    *remaining[:position], *leading, *remaining[position:],
+                ]
 
         name = self.function.name
         native_name = self.native_symbol
@@ -6067,12 +6360,15 @@ def emit_function(
     value_dtypes: Mapping[int, str] | None = None,
     value_shapes: Mapping[int, Sequence[int]] | None = None,
     tensor_table: SSATensorTable | None = None,
+    runtime_shape_vectors: Mapping[int, int] | None = None,
     sequence_table: SSASequenceTable | None = None,
     native_symbol: str | None = None,
     callee_native_symbols: Mapping[str, str] | None = None,
     extent_namespace: str = "",
     release_heap_owners: bool = False,
+    owned_sequence_result=None,
     dynamic_extent_aliases: Mapping[int, int] | None = None,
+    owned_tensor_bindings: Mapping[str, Sequence[Any]] | None = None,
 ) -> FortranSubroutine:
     """Translate one SSA function into a bind(C) Fortran subroutine.
 
@@ -6123,12 +6419,15 @@ def emit_function(
         value_dtypes=value_dtypes,
         value_shapes=value_shapes,
         tensor_table=tensor_table,
+        runtime_shape_vectors=runtime_shape_vectors,
         sequence_table=sequence_table,
         native_symbol=native_symbol,
         callee_native_symbols=callee_native_symbols,
         extent_namespace=extent_namespace,
         release_heap_owners=release_heap_owners,
+        owned_sequence_result=owned_sequence_result,
         dynamic_extent_aliases=dynamic_extent_aliases,
+        owned_tensor_bindings=owned_tensor_bindings,
     ).emit()
 
 
@@ -6394,6 +6693,29 @@ def emit_module(
         if isinstance(module, IRModule)
         else {}
     )
+    # A region's computed tensor result publishes its runtime geometry as
+    # outputs of the same call; the exact binding names the caller's shape
+    # vector for that result (TENSOR_METADATA_RESULT_BINDING).
+    module_runtime_shape_vectors: dict[str, dict[int, int]] = {}
+    if isinstance(module, IRModule):
+        from .concordance_declarations import TENSOR_METADATA_RESULT_BINDING
+        from .identity_concordance import identity_book
+        from .ssa_record_return_state import function_scope_of
+
+        result_page = identity_book(module).page(TENSOR_METADATA_RESULT_BINDING)
+        scope_names = {
+            function_scope_of(function): str(name)
+            for name, function in module.functions.items()
+        }
+        for row in result_page.rows():
+            owner = scope_names.get(row[0])
+            fact = result_page.latest(row)
+            if (owner is None or not isinstance(fact, tuple) or len(fact) != 3
+                    or len(tuple(fact[2])) != 3):
+                continue
+            module_runtime_shape_vectors.setdefault(owner, {})[
+                int(row[3])
+            ] = int(tuple(fact[2])[0])
 
     def _published_tensor_layout(
         function_name: str, value_id: int, seen: set[tuple[str, int]] | None = None,
@@ -6742,9 +7064,40 @@ def emit_module(
         function_name: tuple(values)
         for function_name, values in named_outputs.items()
     }
+    def _unread_storage_view(function_name: str, value: SSAValue) -> bool:
+        """A returned formal of the function itself, read by no caller.
+
+        Program: declared Sum over a tensor; planned region 5 returns
+        ``arange(count).unsqueeze(-1)``: its own formal arange storage (and
+        count) beside the view's shape and rank, and the aggregate fold
+        rebinds every caller to that storage.  Wrong record: the returned
+        formal still named an in/out slot, so the storage formal was
+        declared at the view's rank 2 and the caller passed it the arena's
+        ``c_ptr`` (type mismatch).  Rule: a formal returned unchanged is the
+        caller's own value; when no caller projects it, it is not a native
+        output.
+        """
+
+        function = functions.get(function_name)
+        if function is None:
+            return False
+        if int(value.id) not in {int(formal.id) for formal in function.args}:
+            return False
+        if str(function_name) not in aggregate_outputs:
+            # Only aggregate call sites say which positions they read; a
+            # root or single-result callee publishes every return.
+            return False
+        record = named_output_records.get(function_name, ())
+        projected = aggregate_outputs.get(str(function_name), {})
+        return not any(
+            position < len(record) and int(record[position].id) == int(value.id)
+            for position in projected
+        )
+
     named_outputs = {
         function_name: tuple({
             int(value.id): value for value in values
+            if not _unread_storage_view(function_name, value)
         }.values())
         for function_name, values in named_outputs.items()
     }
@@ -7111,6 +7464,23 @@ def emit_module(
                         continue
                     callee_ranks = function_value_ranks[callee_name]
                     for actual, formal in zip(instruction.args, callee.args):
+                        folded_view = (actual.accounting or {}).get(
+                            "ssa_storage_view"
+                        )
+                        if (isinstance(folded_view, Mapping)
+                                and folded_view.get("folded_view_id") is not None):
+                            # Program: declared Sum over a tensor.  Wrong
+                            # record: a folded view occurrence carries its
+                            # storage's id, so unifying it with the view
+                            # formal (rank 2) raised the storage (rank 1)
+                            # and, through it, region 5's storage formal.
+                            # Rule: the formal takes the view's rank; the
+                            # storage keeps its own.
+                            view_rank = int(folded_view.get("view_rank") or 0)
+                            if callee_ranks.get(int(formal.id), 0) < view_rank:
+                                callee_ranks[int(formal.id)] = view_rank
+                                changed_ranks = True
+                            continue
                         if unify_rank(
                             caller_ranks, actual, callee_ranks, formal
                         ):
@@ -7389,6 +7759,7 @@ def emit_module(
     # particular, aggregate loads frequently carry no dtype occurrence of
     # their own, while logical consumers provide stronger evidence than a
     # provisional numeric default inherited from Python scalar handling.
+    variadic_spans = {}
     function_value_dtypes: dict[str, dict[int, str]] = {}
     logical_dtype_ids: dict[str, set[int]] = {}
     for function_name, function in functions.items():
@@ -7458,6 +7829,19 @@ def emit_module(
                 # integer and be compared with zero at emission.
         for value_id in logical_ids:
             dtypes[value_id] = "bool"
+        variadic = function.metadata.get("variadic_positional_parameter")
+        table = module_sequence_tables.get(function_name)
+        if variadic and table is not None:
+            parameter_ids = dict(function.metadata.get("parameter_names", ()))
+            sid = parameter_ids.get(variadic)
+            descriptor = table.sequences.get(sid)
+            if (descriptor is not None and descriptor.heap_owner_value_id is None
+                    and tuple(descriptor.column_value_ids) == (sid,)
+                    and tuple(descriptor.column_dtypes) == ("int64",) and dtypes.get(sid) in ("int", "int64")):
+                # *values: int is an array of the descriptor's int64 elements.
+                # The generic SSA integer spelling alone would emit a 32-bit array.
+                dtypes[sid] = descriptor.column_dtypes[0]
+                variadic_spans[function_name] = {"parameter": variadic, "sequence_id": sid}
         function_value_dtypes[str(function_name)] = dtypes
         logical_dtype_ids[str(function_name)] = logical_ids
 
@@ -7729,6 +8113,21 @@ def emit_module(
         for function_name in functions
     }
     extent_aliases = _runtime_extent_aliases(functions)
+    # The audited owned-heap carriers of every frame (``ssa_storage_
+    # requirements.owned_tensor_data_bindings``), read exactly as the C module
+    # lane reads them: a region's logical tensor views its carrier's arena,
+    # and a caller's value named for a callee carrier is one pointer cell.
+    owned_tensor_bindings: dict[str, tuple[Any, ...]] = {}
+    if isinstance(module, IRModule) and getattr(module, "tensor_tables", None):
+        from .ssa_storage_requirements import owned_tensor_data_bindings
+
+        for owned_function in functions:
+            if owned_function in module.functions:
+                owned_tensor_bindings[owned_function] = tuple(
+                    binding for binding in owned_tensor_data_bindings(
+                        module, owned_function,
+                    ) if not binding.inherited
+                )
 
     def extent_signature(
         function_name: str,
@@ -7768,11 +8167,15 @@ def emit_module(
                 value_dtypes=function_value_dtypes.get(function_name, {}),
                 value_shapes=function_value_shapes.get(function_name, {}),
                 tensor_table=module_tensor_tables.get(function_name),
+                runtime_shape_vectors=module_runtime_shape_vectors.get(
+                    function_name, {}
+                ),
                 sequence_table=module_sequence_tables.get(function_name),
                 native_symbol=native_symbols[function_name],
                 callee_native_symbols=native_symbols,
                 extent_namespace=extent_namespaces[function_name],
                 dynamic_extent_aliases=extent_aliases.get(function_name, {}),
+                owned_tensor_bindings=owned_tensor_bindings,
             ).extent_names
 
     # Extents are a finite call-signature dataflow problem, but dynamic names
@@ -7803,6 +8206,14 @@ def emit_module(
         for instruction in block.instrs
         if instruction.op in {"Call", "call"}
     }
+
+    from . import fortran_owned_result
+    owned_results = {}
+    if isinstance(module, IRModule):
+        for function_name in functions.keys() - called_functions:
+            result = fortran_owned_result.single_result(module, function_name, named_outputs.get(function_name, ()))
+            if result is not None:
+                owned_results[function_name] = result
 
     def emit_subroutines(
         signatures: Mapping[str, Sequence[str]],
@@ -7839,12 +8250,17 @@ def emit_module(
                 value_dtypes=function_value_dtypes.get(function_name, {}),
                 value_shapes=function_value_shapes.get(function_name, {}),
                 tensor_table=module_tensor_tables.get(function_name),
+                runtime_shape_vectors=module_runtime_shape_vectors.get(
+                    function_name, {}
+                ),
                 sequence_table=module_sequence_tables.get(function_name),
                 native_symbol=native_symbols[function_name],
                 callee_native_symbols=native_symbols,
                 extent_namespace=extent_namespaces[function_name],
                 release_heap_owners=function_name not in called_functions,
+                owned_sequence_result=owned_results.get(function_name),
                 dynamic_extent_aliases=extent_aliases.get(function_name, {}),
+                owned_tensor_bindings=owned_tensor_bindings,
             )
             for function_name, function in functions.items()
         )
@@ -8095,6 +8511,10 @@ def emit_module(
                 == int(descriptor.sequence_id)
                 and str(record.get("lowering") or "").startswith("immutable")
             ), None)
+            if materialization is None and function_name in owned_results:
+                proved = owned_results[function_name]
+                if int(descriptor.sequence_id) == proved.data_id:
+                    materialization = "builtins.bytes"
             surfaces.append({
                 "output_index": int(output_index),
                 "sequence_id": int(descriptor.sequence_id),
@@ -8102,6 +8522,20 @@ def emit_module(
             })
         if surfaces:
             sequence_output_surfaces[function_name] = surfaces
+    owned_result_contracts = {}
+    for ordinal, entry in enumerate(entry_points):
+        result = owned_results.get(entry.name)
+        if result is None:
+            continue
+        procedure = f"turing_result_release_{ordinal}"
+        occupied = {symbol.casefold() for symbol in native_symbols.values()}
+        while procedure.casefold() in occupied:
+            procedure += "_r"
+        if entry.symbol + "_release_owned_results" in functions:
+            raise FortranEmissionError(f"owned-result release symbol collides with an entry of {name}")
+        release_source, contract = fortran_owned_result.publish_release(entry, result, procedure)
+        lines[-1:-1] = release_source
+        owned_result_contracts[entry.name] = contract
     sequence_runtime_bindings: dict[str, list[dict[str, Any]]] = {}
     sequence_source_transforms = {
         function_name: {
@@ -8194,6 +8628,10 @@ def emit_module(
                 *parameter.extents,
             )))
             for extent in parameter_extents:
+                # A source span's length cell has the same authored name, but its
+                # one physical slot stays one even when the returned bytes grow.
+                if function_name in owned_results and extent == "extent_1" and parameter.shape == (1,):
+                    continue
                 if extent in extent_runtime_policies:
                     extent_runtime_policies[extent] = (
                         f"source_length:{parameter.source_name}"
@@ -8439,6 +8877,8 @@ def emit_module(
                 "turing.repository-ssa-sequence-output-surfaces.v1"
             ),
             "sequence_output_surfaces": sequence_output_surfaces,
+            **({"variadic_spans": variadic_spans} if variadic_spans else {}),
+            **({"owned_sequence_results": owned_result_contracts} if owned_result_contracts else {}),
             "sequence_runtime_binding_schema": (
                 "turing.repository-ssa-sequence-runtime-bindings.v1"
             ),
@@ -8790,7 +9230,7 @@ _FORTRAN_ABI_NUMPY_DTYPES["c_void_p"] = np.dtype(np.uintp)
 class FortranCoreExecution:
     """Allocated buffers and a bound packed entry, mirroring the LLVM face."""
 
-    def __init__(self, buffers, entry, pointers, count, slots=()):
+    def __init__(self, buffers, entry, pointers, count, slots=(), owned_result=None, release=None):
         self.buffers = buffers
         self._entry = entry
         self._pointers = pointers
@@ -8798,10 +9238,19 @@ class FortranCoreExecution:
         # Pointer-table entries do not own their NumPy allocations. Extent
         # cells also need to live through every repeated native invocation.
         self._slots = tuple(slots)
+        self._owned_result = owned_result
+        self._release = release
+        self._physical_buffers = dict(buffers) if owned_result else None
 
     def run(self) -> "FortranCoreExecution":
         if not self._entry(self._pointers, self._count):
             raise RuntimeError("packed Fortran entry rejected its arguments")
+        if self._owned_result is not None:
+            from .runtime_abi import copy_owned_sequence_results
+            try:
+                self.buffers.update(copy_owned_sequence_results(self._physical_buffers, (self._owned_result,)))
+            finally:
+                self._release(self._pointers)
         return self
 
 
@@ -8820,6 +9269,8 @@ class FortranCoreNative:
     #: its own runtime, and unloading it takes the process down, so a library
     #: is loaded once, never unloaded, and re-used by every later variant that
     #: resolves to the same path.
+    _owned_contract = None
+    _release = None
     _LIBRARIES: dict = _native_residency._RESIDENT
     # ``os.add_dll_directory`` search handles are active only while the handle
     # lives.  The compiled API already publishes the exact runtime dependency
@@ -8836,22 +9287,17 @@ class FortranCoreNative:
         symbol = f"{entry_record.symbol}__packed"
         resolved = str(Path(library_path).resolve())
         library = FortranCoreNative._LIBRARIES.get(resolved)
+        metadata = {} if api is None else dict(api.metadata)
+        published_path = Path(resolved).with_suffix(".api.yaml")
+        # The library publishes its loader paths and ownership/release metadata
+        # beside its executable, including when a caller has just its entry.
+        if published_path.is_file() and (api is None or library is None):
+            from .compiled_program_api import load_api
+
+            metadata.update(load_api(published_path).get("metadata") or {})
+        self._metadata = metadata
         if library is None:
             if os.name == "nt" and hasattr(os, "add_dll_directory"):
-                metadata = {} if api is None else dict(api.metadata)
-                # Compilation appends its selected runtime paths to the API it
-                # publishes beside the DLL.  Callers often still hold the
-                # emitter's pre-build API object, so the artifact's own exact
-                # contract is authoritative for loader dependencies.
-                published_path = Path(resolved).with_suffix(".api.yaml")
-                if published_path.is_file():
-                    from .compiled_program_api import load_api
-
-                    published = load_api(published_path)
-                    metadata = {
-                        **metadata,
-                        **dict(published.get("metadata") or {}),
-                    }
                 for dependency in metadata.get("runtime_dependencies", ()):
                     dependency_path = Path(str(dependency["path"])).resolve()
                     directory = str(dependency_path.parent)
@@ -8867,6 +9313,11 @@ class FortranCoreNative:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t,
         ]
         self._packed = function
+        self._owned_contract = metadata.get("owned_sequence_results", {}).get(entry_record.name)
+        self._release = None
+        if self._owned_contract:
+            from .fortran_owned_result import bind_release
+            self._release = bind_release(library, self._owned_contract)
 
     def prepare_execution(self, feeds, *, extent_overrides=None) -> FortranCoreExecution:
         import ctypes
@@ -8902,7 +9353,8 @@ class FortranCoreNative:
                 fed = feeds.get(value_id)
                 count = _element_count(parameter, extents)
                 if fed is None:
-                    if parameter.role in {"input", "inout"}:
+                    owned_data = self._owned_contract and value_id == self._owned_contract["ports"][0]
+                    if parameter.role in {"input", "inout"} and not owned_data:
                         raise ValueError(f"missing Fortran feed {value_id}")
                     held = np.zeros(count, dtype=dtype)
                 else:
@@ -8914,7 +9366,7 @@ class FortranCoreNative:
         # Local sequence workspaces are caller-owned in Fortran. Publish the
         # capacity of the actual allocations through the EXISTING descriptor,
         # just as C/LLVM publish their privately owned root allocations.
-        metadata = {} if self._api is None else dict(self._api.metadata)
+        metadata = self._metadata if hasattr(self, "_metadata") else self._api.metadata
         descriptors = {int(item["sequence_id"]): item for item in
             (metadata.get("sequence_tables") or {}).get(self._entry_record.name, ())}
         pointer_parameters = {
@@ -8960,4 +9412,5 @@ class FortranCoreNative:
         ))
         return FortranCoreExecution(
             buffers, self._packed, pointers, len(slots), slots,
+            self._owned_contract["ports"] if self._owned_contract else None, self._release,
         )

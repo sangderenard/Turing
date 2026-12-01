@@ -554,7 +554,11 @@ def spill_pages(
     extracted: dict[str, dict] = {}
     for part in PARTITIONED:
         private = dict.get(pages, part)
-        if private is not None and wanted and private.__dict__["cells"]:
+        # A packed edge page (``packed_edges``) is already the compact form
+        # of its rows: it is not cut by owner and stays resident whole.
+        if (private is not None and wanted
+                and not private.__dict__.get("_packed")
+                and private.__dict__["cells"]):
             extracted[part] = _extract(private, wanted)
 
     committed: list[tuple[str, list[Segment]]] = []
@@ -564,11 +568,18 @@ def spill_pages(
         start = spill.size()
         segments: list[Segment] = []
         try:
+            if state.get("_packed"):
+                # A packed page (``packed_pages``) is written as its store:
+                # record bytes and counts, its rows and facts as values.
+                store = state["store"]
+                payload = {"packed_store": store}
+                cell_count, row_count = len(store), len(store.rows)
+            else:
+                payload = {"cells": state["cells"], "stamps": state["stamps"],
+                           "columns": state["columns"]}
+                cell_count, row_count = len(state["cells"]), len(state["row_columns"])
             segments.append(spill.write(
-                PAGE, name,
-                {"cells": state["cells"], "stamps": state["stamps"],
-                 "columns": state["columns"]},
-                cells=len(state["cells"]), rows=len(state["row_columns"]),
+                PAGE, name, payload, cells=cell_count, rows=row_count,
             ))
             for part, per_owner in extracted.items():
                 ordinals, keys, facts, stamps = per_owner[name]
@@ -598,6 +609,7 @@ def spill_pages(
         page_segment = segments[0]
         for attribute in SPILLABLE_ATTRS:
             del state[attribute]
+        state.pop("store", None)    # a packed page's records go too
         state["spill"] = page_segment
         detached = spill.detached.setdefault(name, set())
         detached.add(PAGE)
@@ -642,6 +654,11 @@ def _load_page(book: Any, owner: str) -> Segment:
     state = page.__dict__
     segment = state.pop("spill")
     payload = book._spill.read(segment)
+    if "packed_store" in payload:
+        from .packed_pages import install_views
+
+        install_views(page, payload["packed_store"])
+        return segment
     columns = payload["columns"]
     state["cells"] = payload["cells"]
     state["stamps"] = payload["stamps"]

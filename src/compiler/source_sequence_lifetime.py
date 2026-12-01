@@ -5,6 +5,7 @@ from .concordance_declarations import (
     PARAMETER_ABI_DECLARATION, PARAMETER_ABI_UNDECLARED, ParameterAbiKind,
     SEQUENCE_STORAGE_LIFETIME, SequenceStorageLifetime, SequenceLifetimeKind,
     SOURCE_SEQUENCE_CONSTRUCTOR_SNAPSHOT, SSA_VALUE, STORAGE_ROOT_STAGE,
+    PROCESS_GRAPH_OPERANDS, INGESTION_VALUE,
     SEQUENCE_CONTRACT_CONCORDANCE, SEQUENCE_DESCRIPTOR,
 )
 from .identity_concordance import Derived, Mode, Unresolved
@@ -43,8 +44,37 @@ def _same_origin(book, a, b):
         return False
 
 
+def _builtin_call(book, source, identity):
+    """The ingested call binds the actual builtin, including across canonical scope copies."""
+    from .concorded_literals import origin_cell
+    if source is None or source.page != CANONICAL_VALUE:
+        return None
+    try:
+        origin = origin_cell(book, source)
+    except ValueError:
+        return None
+    if origin.page != INGESTION_VALUE:
+        return None
+    node = _fact(book, origin)
+    if (getattr(node, "type", None), getattr(node, "op", None), getattr(node, "label", None)) != (
+            "Call", "Call", "intrinsic: " + identity):
+        return None
+    operands = book.latest_ref(PROCESS_GRAPH_OPERANDS, source.row)
+    if operands is None:
+        return None
+    return origin, operands
+
+
 def _local_birth(book, source):
-    if _ast_kind(book, source) == 'value:List':
+    builtin = _builtin_call(book, source, "builtins.bytearray")
+    if builtin:
+        origin, operands = builtin
+        # bytearray() owns fresh empty storage. Positional/keyword construction
+        # requires its own initialization proof. A same-spelled user call does
+        # not have this intrinsic ingestion identity.
+        if tuple(role for _, role in _fact(book, operands)) == ("callee",):
+            return (origin, operands)
+    if _ast_kind(book, source) in {'value:List', 'value:ListComp'}:
         return (source,)
     for row in book.page(SOURCE_SEQUENCE_CONSTRUCTOR_SNAPSHOT).rows():
         cell = book.latest_ref(SOURCE_SEQUENCE_CONSTRUCTOR_SNAPSHOT, row)
@@ -276,8 +306,29 @@ def validated_sequence_lifetime(module, function_name, sequence_id):
     return cell,fact
 
 
+def _descriptor_retired(table, sequence_id):
+    """Whether the owning pass retired this table's descriptor.
+
+    A retirement is the descriptor row's ``None`` revision DERIVED from that
+    same row's prior descriptor cell (``_BookRows.remove``): the sequence no
+    longer exists, so the lifetime it was born with ended there.  Program:
+    ``atomic_add(layer, (q.z, q.y, q.x), 5)`` -- the tuple formal's
+    descriptor is retired once its members are scalar formals.
+    """
+    row = (table.owner, int(sequence_id))
+    cell = table.book.latest_ref(SEQUENCE_DESCRIPTOR, row)
+    if cell is None or table.book.page(SEQUENCE_DESCRIPTOR).cell(cell.row, cell.column) is not None:
+        return False
+    return any(parent.page == SEQUENCE_DESCRIPTOR and parent.row == row
+               for parent, _ in table.book.edges_into(cell))
+
+
 def sequence_lifetime_findings(module):
     from .identity_concordance import Finding
+    from .concordance_declarations import TENSOR_SHAPE_CONCORDANCE
+    from .source_sequence_child_lifetime import positional_child_tensor_geometry
+    from .ssa_record_return_state import function_scope_of
+
     book = dict(getattr(module,'metadata',{}) or {}).get('identity_book')
     if book is None:
         return ()
@@ -285,14 +336,30 @@ def sequence_lifetime_findings(module):
     for row in book.page(SEQUENCE_STORAGE_LIFETIME).rows():
         try:
             _validate(book,book.latest_ref(SEQUENCE_STORAGE_LIFETIME,row))
-            from .ssa_record_return_state import function_scope_of
             tables = getattr(module, 'sequence_tables', {})
-            matches = [name for name, function in module.functions.items()
-                       if function_scope_of(function) == row[0]
-                       and name in tables and int(row[1]) in tables[name].sequences]
+            owners = [name for name, function in module.functions.items()
+                      if function_scope_of(function) == row[0] and name in tables]
+            matches = [name for name in owners if int(row[1]) in tables[name].sequences]
+            if not matches and [name for name in owners
+                                if _descriptor_retired(tables[name], row[1])]:
+                continue
             if len(matches) != 1:
                 raise ValueError('lifetime has no unique current descriptor owner')
             validated_sequence_lifetime(module, matches[0], row[1])
         except (ValueError,KeyError,AttributeError,TypeError) as error:
             findings.append(Finding('sequence-lifetime-unproven',str(row[0]),int(row[1]),str(error)))
+    for row in book.page(TENSOR_SHAPE_CONCORDANCE).rows():
+        fact = book.page(TENSOR_SHAPE_CONCORDANCE).latest(row)
+        if not isinstance(fact, dict) or fact.get("source") != "control-positional-tensor-lookup":
+            continue
+        contract = book.latest_ref(TENSOR_SHAPE_CONCORDANCE, row)
+        matches = tuple(function for function in module.functions.values()
+                        if function_scope_of(function) == row[0]
+                        and function.name in module.sequence_tables
+                        and positional_child_tensor_geometry(module, function, contract) is not None)
+        if len(matches) != 1:
+            findings.append(Finding(
+                "positional-child-geometry", str(row[0]), int(row[1]),
+                "positional child geometry lacks its live ordinal and closed read phase",
+            ))
     return tuple(findings)

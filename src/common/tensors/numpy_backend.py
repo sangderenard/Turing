@@ -877,9 +877,6 @@ class NumPyTensorOperations(AbstractTensor):
     def tolist_(self):
         return self._AbstractTensor__unwrap(self.data).tolist()
 
-    def less_(self, value):
-        return self.data < value
-
     def index_select_(self, dim, indices):
         tensor = self.data
         idx = np.asarray(self._AbstractTensor__unwrap(indices))
@@ -1060,4 +1057,9 @@ class NumPyTensorOperations(AbstractTensor):
 
     # _tensor_from_list is provided centrally by AbstractTensor; do not duplicate here.
 
+_AUTHORED_NUMPY_TENSOR_CLASS = NumPyTensorOperations
+_AUTHORED_NUMPY_ARANGE = (
+    NumPyTensorOperations.arange_, NumPyTensorOperations.arange_.__code__, np.arange,
+)
+_AUTHORED_NUMPY_SCALAR_ARRAY = np.array
 register_backend("numpy", NumPyTensorOperations)

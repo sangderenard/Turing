@@ -39,12 +39,14 @@ import argparse
 import base64
 import os
 import json
+import io
 import re
 import secrets
 import sqlite3
 import struct
 import sys
 import threading
+import tempfile
 import time
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
@@ -97,7 +99,7 @@ from meowdoku.rest_api import routes as shared_rest   # noqa: E402  SpeakToMe ow
 from meowdoku.rest_api import reports as shared_reports
 from meowdoku.rest_api import groups as shared_groups
 from meowdoku import account_content
-from meowdoku import authored_pages
+from meowdoku import authored_pages, publication_reconciliation as page_releases
 from meowdoku.game_pages import GAMES
 from meowdoku.rest_api import catalog as shared_catalog   # noqa: E402  the declared REST index (None on an older checkout)
 from meowdoku import experience_reports as experience_reports_mod
@@ -455,6 +457,7 @@ class Sessions:
     # ---- [FEDERATE begin] what this instance promises a federating peer (see _contract_socket)
     federation_port: int | None = None          # --federation-port: the local Nodus host's 127.0.0.1 contract port (not read from the supervisor yet)
     federation_canvas: str | None = None        # --federation-canvas: the running Nodus instance's canvas file
+    mail_submit = None                          # [MAIL] submit(task, message_id) to the Nodus mail table, when --mail-port is given
 
     def system_map(self) -> dict:
         """[SITE] the running Nodus canvas as the Living Data map: the same document GET /api/nodus/map returns."""
@@ -1974,7 +1977,7 @@ def make_handler(sessions: Sessions):
             import binascii
             import re
             import sqlite3
-            from urllib.parse import parse_qs
+            from urllib.parse import parse_qs, unquote
 
             self._set_cookie = []
             self._classify()
@@ -1983,31 +1986,93 @@ def make_handler(sessions: Sessions):
             db = None
             try:
                 db = authored_pages.connect(sessions.accounts_db)
+                caps = self._caps()
+                origin = None
+                if method == "GET":
+                    origin = authored_pages.product_origin(os.environ.get("SPEAKTOME_PRODUCT_ORIGIN"), self.headers.get("Host"),
+                                                           site_origin=os.environ.get("SPEAKTOME_PUBLIC_ORIGIN"))
                 if method == "GET" and path == "/api/pages":
                     query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
-                    if set(query) - {"author", "mine"} or any(len(v) != 1 for v in query.values()):
+                    if set(query) - {"author", "mine", "shared"} or any(len(v) != 1 for v in query.values()):
                         raise authored_pages.PageError("invalid feed query")
                     author = query.get("author", [None])[0]
                     if author is not None and (not isinstance(author, str) or not 3 <= len(author) <= 32):
                         raise authored_pages.PageError("invalid author")
                     mine = query.get("mine", ["0"])[0] == "1"
-                    if query.get("mine", ["0"])[0] not in ("0", "1"):
+                    shared = query.get("shared", ["0"])[0] == "1"
+                    if any(query.get(key, ["0"])[0] not in ("0", "1") for key in ("mine", "shared")):
                         raise authored_pages.PageError("invalid feed query")
-                    return self._json({"pages": authored_pages.listing(db, site=site, actor=actor, author=author, mine=mine)})
+                    pages = authored_pages.listing(db, site=site, actor=actor, author=author, mine=mine, shared=shared, caps=caps)
+                    for page in pages:
+                        if page["stage"] == "release":
+                            page["current_view"] = "/p/" + page["id"] + "/?view=current"
+                        if origin and page["stage"] == "release":
+                            page["product_view"] = "/p/" + page["id"] + "/?view=product"
+                    return self._json({"pages": pages})
+                from meowdoku import dev_page_projects
+                project_match = re.fullmatch(r"/api/pages/([0-9a-f]{32})/project", path)
+                if method == "GET" and project_match:
+                    return self._json(dev_page_projects.editor(db, project_match[1], actor, caps))
+                release_match = re.fullmatch(r"/api/pages/([0-9a-f]{32})/(releases|default|writer)", path)
+                if method == "GET" and release_match and release_match[2] == "releases":
+                    return self._json(page_releases.owner_versions(db, actor, release_match[1]))
+                access_match = re.fullmatch(r"/api/pages/(?:([0-9a-f]{32})/access|access-default)", path)
+                if method == "GET" and access_match:
+                    return self._json(authored_pages.sharing(db, actor, access_match[1]))
                 match = re.fullmatch(r"/api/pages/([0-9a-f]{32})/contract", path)
                 if method == "GET" and match:
-                    return self._json(authored_pages.descriptor(db, match[1], site=site, actor=actor))
+                    return self._json(authored_pages.descriptor(db, match[1], site=site, actor=actor, caps=caps))
                 if method == "GET" and (path.startswith("/p/") or path.startswith("/site/programs/")):
                     if path.startswith("/p/"):
                         match = re.fullmatch(r"/p/([0-9a-f]{32})(?:/(.*))?", path)
                         if match is None:
                             raise authored_pages.PageError("page not found", 404)
-                        data, content_type = authored_pages.read(db, match[1], site=site, actor=actor,
-                                                                  path=match[2] or "index.html")
+                        view = self.path.partition("?")[2]
+                        if not match[2] and view == "view=current":
+                            selected = page_releases.current(db, match[1])
+                            self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
+                            self.send_header("Location", "/p/" + selected + "/" + ("?view=product" if origin else ""))
+                            self.send_header("Content-Length", "0")
+                            self.send_header("Cache-Control", "no-store")
+                            self.end_headers()
+                            return
+                        if not match[2] and view in ("view=product", "view=development", "view=files"):
+                            if view == "view=product":
+                                data = authored_pages.release_product_shell(db, match[1], origin)
+                            elif view == "view=files":
+                                data = authored_pages.release_file_index(db, match[1], origin)
+                            else:
+                                data = authored_pages.development_view(db, match[1], actor, caps, origin=origin)
+                            self.send_response(HTTPStatus.OK)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            # Keep the site-nav response filter from rewriting the product document.
+                            self.send_header("Content-Disposition", "inline")
+                            self.send_header("Content-Length", str(len(data)))
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Content-Security-Policy", ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+                                                                        + (f"; frame-src {origin}; script-src 'sha256-{authored_pages.FRAME_HOST_HASH}'" if origin else "")))
+                            self.send_header("Referrer-Policy", "no-referrer")
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
+                        page_id, asset = match[1], unquote(match[2] or "index.html")
                     else:
-                        data, content_type = authored_pages.read_bundle_url(db, path, site=site, actor=actor)
+                        page_id, asset = authored_pages.bundle_asset_ref(db, path, site=site, actor=actor)
+                    data, content_type, stage = authored_pages.read_asset(db, page_id, path=asset, site=site, actor=actor)
+                    if stage == "release" and origin:
+                        self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
+                        self.send_header("Location", origin + self.path)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Referrer-Policy", "no-referrer")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", content_type)
+                    if stage == "release" and self.path.partition("?")[2] == "download=1":
+                        from urllib.parse import quote
+                        filename = quote(asset.rsplit("/", 1)[-1], safe="")
+                        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + filename)
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("X-Content-Type-Options", "nosniff")
@@ -2024,6 +2089,28 @@ def make_handler(sessions: Sessions):
                         return self._json({"error": "same-origin publication required"}, HTTPStatus.FORBIDDEN)
                     if actor is None:
                         return self._json({"error": "sign in first"}, HTTPStatus.UNAUTHORIZED)
+                    if project_match:
+                        body = self._body_json(limit=16384)
+                        if body is None:
+                            return
+                        return self._json(dev_page_projects.editor(db, project_match[1], actor, caps, body=body,
+                                          deploy=HERE / "deploy", content=sessions.state.content_dir, accounts=sessions.accounts_db))
+                    if access_match:
+                        body = self._body_json(limit=16384)
+                        if body is None:
+                            return
+                        return self._json(authored_pages.sharing(db, actor, access_match[1], body=body))
+                    if release_match:
+                        body = self._body_json()
+                        if body is None:
+                            return
+                        if (isinstance(body, dict) and release_match[2] == "default" and "strategy" in body
+                                and set(body) <= {"strategy", "release_id", "request_id"}):
+                            return self._json(page_releases.select(db, actor, release_match[1], body["strategy"],
+                                                                   body.get("release_id"), body.get("request_id")))
+                        if isinstance(body, dict) and release_match[2] == "writer" and set(body) == {"writer", "peer_source_ref", "allow"}:
+                            return self._json(page_releases.bind(db, actor, release_match[1], body["writer"], body["peer_source_ref"], body["allow"]))
+                        raise authored_pages.PageError("invalid source release operation")
                     if path == "/api/pages":
                         body = self._body_json(limit=750000)
                         if body is None:
@@ -2053,7 +2140,7 @@ def make_handler(sessions: Sessions):
                             raise authored_pages.PageError("expected stage")
                         return self._json(authored_pages.stage(db, actor, match[1], body["stage"]))
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
-            except authored_pages.PageError as error:
+            except (authored_pages.PageError, authored_pages.account_content.AccessError) as error:
                 return self._json({"error": str(error)}, error.status)
             except (ValueError, TypeError, binascii.Error):
                 return self._json({"error": "invalid page request"}, HTTPStatus.BAD_REQUEST)
@@ -2586,8 +2673,28 @@ def make_handler(sessions: Sessions):
                 return self._json({"error": "the branch policy is not readable"}, HTTPStatus.SERVICE_UNAVAILABLE)
             notify = None if sessions.system_notify is None else (
                 lambda names, text, review_id: sessions.system_notify(names, text, "review", review_id))
+            notify_bundle = None if sessions.system_notify is None else (
+                lambda names, text, subject: sessions.system_notify(names, text, "review_bundle", subject))
+
+            def open_ticket(title, description, diagnostics):
+                """A redelegation's issue ticket, opened by the caller's own account (issue_tickets.py)."""
+                import uuid
+                from http.cookies import SimpleCookie
+                jar = SimpleCookie(self.headers.get("Cookie", ""))
+                token = (self.headers["Authorization"][7:] if self._oauth_internal else
+                         self.headers["Authorization"][8:] if self._mcp_preview_internal else
+                         jar[ACCOUNT_COOKIE].value if ACCOUNT_COOKIE in jar else None)
+                try:
+                    made = issue_tickets_mod.Service(sessions.accounts, sessions.oauth_mcp).create(token, {
+                        "title": title, "description": description, "diagnostics": diagnostics,
+                        "client_key": uuid.uuid4().hex})
+                except issue_tickets_mod.IssueError as error:
+                    raise branch_review.ReviewError(f"the ticket could not be opened: {error}",
+                                                    getattr(error, "status", 400)) from None
+                return made["id"]
             return branch_review.http_route(self, path, method, policy=policy, accounts_db=sessions.accounts_db,
                                             land_request=sessions.land_request, notify=notify,
+                                            notify_bundle=notify_bundle, open_ticket=open_ticket,
                                             landing_schedule_path=sessions.state.jobs_dir / "cron" / "cron.table")
 
         def _orientation_route(self, path: str, method: str) -> None:
@@ -2621,6 +2728,26 @@ def make_handler(sessions: Sessions):
                 return self._json({"error": "the branch policy is not readable"}, HTTPStatus.SERVICE_UNAVAILABLE)
             return central_checkout.http_route(self, path, method, policy=policy, accounts_db=sessions.accounts_db,
                                                root=sessions.state.content_dir / "checkouts")
+
+        def _projects_route(self, path: str, method: str) -> None:
+            """[PROJECTS] a dev page's project opened in its placement (project_open.py, research case d442be8d); the
+            branch placement works through the central checkout, the standalone one in the readable project space
+            (project_space.py, research case 35c3b249), configured by the operator in deploy/project_space.json."""
+            from meowdoku import branch_gate, project_open, project_space
+            self._classify()
+            try:
+                policy = branch_gate.load_policy(HERE / "deploy" / "branch_policy.json")
+            except (OSError, ValueError, branch_gate.GateError):
+                return self._json({"error": "the branch policy is not readable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            try:
+                config = project_space.load_config(HERE / "deploy" / "project_space.json")
+            except project_space.SpaceError as error:
+                return self._json({"error": error.message}, HTTPStatus.SERVICE_UNAVAILABLE)
+            space = project_space.Space(sessions.accounts_db, sessions.state.content_dir, config)
+            if path.startswith("/api/projects/space/"):
+                return project_space.http_route(self, path, method, space=space, accounts_db=sessions.accounts_db)
+            return project_open.http_route(self, path, method, policy=policy, accounts_db=sessions.accounts_db,
+                                           root=sessions.state.content_dir / "checkouts", space=space)
 
         def _link_ticket_route(self, path: str) -> None:
             """[LINK] POST /api/link/ticket/<prefix> {grant_id, secret, direction} -> the two tickets of one new Nodus link.
@@ -2688,6 +2815,17 @@ def make_handler(sessions: Sessions):
             from meowdoku import fortune
             self._classify()
             return fortune.http_route(self, path, method, accounts_db=sessions.accounts_db)
+
+        def _mail_route(self, path: str, method: str) -> None:
+            """[MAIL] the session account's mailbox: inbox, read, send, remove (mail.py). Rows in mail.db beside
+            accounts.db; routing through the Nodus mail table when this instance was given its port."""
+            from meowdoku import mail
+            self._classify()
+            declared = HERE / "deploy" / "mail.json"
+            return mail.http_route(self, path, method, accounts_db=sessions.accounts_db,
+                                   mail_db=mail.mail_db_beside(sessions.accounts_db),
+                                   config=mail.load_config(declared if declared.is_file() else None),
+                                   submit=sessions.mail_submit)
 
         def _instance_control(self, method: str, cancel: bool = False) -> None:
             import sqlite3
@@ -2787,13 +2925,44 @@ def make_handler(sessions: Sessions):
             self._classify()
             account, origin, tier = self._account(), self._origin, self._tier
             keys = ["account:" + str(account["id"])] if account is not None else []
+            # Compiled assets stay under the same account/capability gate as
+            # their Nodus receipt. ComputeRuntime fetches these immutable bytes
+            # by manifest-relative URL after the browser verifies the receipt.
+            file_match = re.fullmatch(r"/api/compute/requests/([0-9a-f]{32})/files/([A-Za-z0-9][A-Za-z0-9_.-]*)", path)
+            if method == "GET" and file_match:
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if account is None:
+                    return self._json({"error": "sign in to read compute files"}, 401)
+                if self.path.partition("?")[2]:
+                    return self._json({"error": "compute file routes accept no query parameters"}, 400)
+                try:
+                    service = sessions.studio_pictures
+                    if service is None:
+                        return self._json({"error": "no Nodus compute destination configured"}, 503)
+                    receipt = service.status(account["id"], file_match[1])
+                    if receipt.get("schema") != "speaktome.compute.v1":
+                        return self._json({"error": "not found"}, 404)
+                    if not self._require(service.capability(receipt["operation"])):
+                        return
+                    data = service.product_file(account["id"], file_match[1], file_match[2])
+                except PictureError as error:
+                    return self._json({"error": str(error)}, error.status)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json" if file_match[2].endswith(".json") else "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             def recheck_for(capability):
                 def recheck():
                     principal = authz_mod.principal_from(account, origin, tier, sessions.accounts_db)
                     return account is not None and capability in authz_mod.capabilities(principal, sessions.authz_policy.get())
                 return recheck
             return shared_rest.compute_route(self, path, method, service=sessions.studio_pictures,
-                owners=keys, recheck_for=recheck_for, ComputeError=PictureError, MAX_BODY=MAX_BODY)
+                owners=keys, recheck_for=recheck_for, ComputeError=PictureError, MAX_BODY=max(MAX_BODY, 32 * 1024 * 1024 - 4096))
 
         # ---- [SITE] /site/<map>/...: a declared map as pages (speaktome_api.site); each map names its own capability.
         def _site_get(self, path):
@@ -2818,6 +2987,35 @@ def make_handler(sessions: Sessions):
                     # The scheduler may run under a different Windows account from this web service.
                     days = os.environ.get("SPEAKTOME_AGENT_DAYS") or None
                     return self._json(agent_presence_mod.snapshot(sessions.accounts_db, agent_days=days))
+                if path == "/api/worldmap/edit-target":
+                    from contextlib import closing
+                    values = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+                    if set(values) != {"page", "repo", "commit", "file"} or any(len(v) != 1 for v in values.values()):
+                        return self._json({"error": "select one project, repository, revision and file"}, 400)
+                    try:
+                        with closing(authored_pages.connect(sessions.accounts_db)) as db:
+                            return self._json(worldmap_mod.edit_target(sessions.state, db, values["page"][0],
+                                              self._principal().user_id, self._caps(), values["repo"][0],
+                                              values["commit"][0], values["file"][0]))
+                    except authored_pages.PageError as error:
+                        return self._json({"error": str(error)}, error.status)
+                if path == "/api/worldmap/unit":
+                    values = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+                    if any(len(v) != 1 for v in values.values()) or set(values) - {"page", "address", "repo", "commit"}:
+                        return self._json({"error": "invalid unit query"}, 400)
+                    query = {k: v[0] for k, v in values.items()}
+                    if "page" in query:
+                        if "repo" in query or "commit" in query:
+                            return self._json({"error": "a project selects its own prepared commit"}, 400)
+                        from contextlib import closing
+                        try:
+                            with closing(authored_pages.connect(sessions.accounts_db)) as db:
+                                return self._json(worldmap_mod.project_unit(sessions.state, db, query["page"],
+                                                  self._principal().user_id, self._caps(), query.get("address")))
+                        except authored_pages.PageError as error:
+                            return self._json({"error": str(error)}, error.status)
+                    return self._json(worldmap_mod.served_unit(sessions.state, query.get("repo", ""),
+                                      query.get("commit", ""), query.get("address")))
                 if path != "/api/worldmap/map":
                     return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 query = {k: v[0] for k, v in parse_qs(self.path.partition("?")[2]).items()}
@@ -3221,7 +3419,7 @@ def make_handler(sessions: Sessions):
                 path = getattr(self, "path", "").split("?", 1)[0]
                 self.send_header("Cache-Control", "no-store" if path in
                                  ("/marble_studio.html", "/marble_studio.js", "/marble_drive_input.js", "/marble_chase_camera.js", "/marble_studio_scene.js", "/marble_studio_transition.js", "/marble_studio_phong.js", "/marble_studio_dof.js", "/marble_autofocus.js", "/marble_camera_toolbox.js", "/marble_camera_toolbox_mount.js", "/marble_spot_sample.js", "/marble_rangefinder.js", "/marble_rangefinder_panel.js", "/marble_camera_binding.js", "/marble_object.js",
-                                  "/marble_mesh.js", "/dice_mesh.js", "/marble_photo.js", "/marble_live.js", "/marble_downloads.js", "/marble_autosave.js", "/marble_object_snapshot.js", "/marble_imported_object.js", "/marble_geometry_policy.js", "/marble_film_response.js", "/marble_film_science.js",
+                                  "/marble_mesh.js", "/dice_mesh.js", "/marble_photo.js", "/marble_live.js", "/marble_downloads.js", "/marble_autosave.js", "/marble_object_snapshot.js", "/marble_imported_object.js", "/marble_imported_scene.js", "/marble_scene_archive.js", "/marble_geometry_policy.js", "/marble_film_response.js", "/marble_film_science.js",
                                   "/marble_room.js", "/marble_studio_lighting.js", "/marble_light_strengths.js", "/marble_backdrop.js",
                                   "/marble_glass_preview.js", "/marble_materials.js", "/marble_studio_surfaces.js",
                                   "/marble_studio_table.js", "/marble_studio_scale.js", "/marble_table_lights.js", "/marble_bubbles.js",
@@ -3809,6 +4007,8 @@ def make_handler(sessions: Sessions):
                 return self._git_route(path, "GET")
             if path == "/api/checkouts" or path.startswith("/api/checkouts/"):   # [CHECKOUT]
                 return self._checkout_route(path, "GET")
+            if path == "/api/projects" or path.startswith("/api/projects/"):   # [PROJECTS]
+                return self._projects_route(path, "GET")
             if path == "/api/operator-control":
                 from meowdoku import admin_script_control
                 return admin_script_control.route(self, sessions, "GET")
@@ -3820,6 +4020,8 @@ def make_handler(sessions: Sessions):
                 return self._fortune_route(path, "GET")
             if path in ("/api/condition", "/api/condition/controls.js", "/api/condition/notice"):   # [CONDITION] [NOTICE]
                 return self._condition_route(path, "GET")
+            if path.startswith("/api/mail/"):                     # [MAIL]
+                return self._mail_route(path, "GET")
             if path.startswith("/api/files/"):                    # [FILES] the cleanup account's flat index of the core (file_index.py)
                 from meowdoku import file_index
                 self._classify()
@@ -3963,27 +4165,6 @@ def make_handler(sessions: Sessions):
             if path == "/api/marble_objects":
                 account = self._account()
                 return self._json({"entries": sessions.marble_objects.for_account(account["id"] if account else None).entries()})
-            if path == "/api/marble_preview_spec":
-                # The Studio drive uses the same compiled 4k SDF toy course and
-                # contact law as Marble Madness in an independent 1–16 marble run.
-                # Opening Studio does not replace the user's game.
-                from urllib.parse import parse_qs
-                try:
-                    count = int((parse_qs(self.path.partition("?")[2]).get("count") or ["1"])[0])
-                except ValueError:
-                    return self.send_error(400, "invalid marble count")
-                if not 1 <= count <= 16:
-                    return self.send_error(400, "marble count must be 1–16")
-                preview = MarbleMadness()
-                spec = preview.state()["compute"]
-                spec["uniforms"]["emit_rate"] = 0.16 if count > 1 else 1.0e9
-                # The existing start-column contract initializes age. IDs above
-                # count stay parked for this run; the product and contact law stay
-                # the same 4k compiled toy rather than pretending N is a new size.
-                ages = [0.0] * count + [-1.0e9] * (preview.n - count)
-                spec["start"] = {"age_f32": base64.b64encode(struct.pack(f"<{preview.n}f", *ages)).decode("ascii")}
-                spec["studio_count"] = count
-                return self._json(spec)
             if path.startswith("/api/marble_objects/"):
                 try:
                     account = self._account()
@@ -4351,7 +4532,8 @@ def make_handler(sessions: Sessions):
                     return sessions.oauth_mcp.mcp(self, "POST", guest=True)
             if self._principal().role == "trial" and path0 not in (
                     "/api/account/keep", "/api/account/recover", "/api/account/logout", "/api/account/login", "/api/account/signup",
-                    "/api/guest/tests", "/api/guest/submissions", "/api/palette/rank", "/api/palette/feedback", "/api/scratch"):
+                    "/api/guest/tests", "/api/guest/submissions", "/api/guest/inbound-request", "/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
+                    "/api/palette/round", "/api/palette/clear", "/api/scratch"):
                 return self._json({"error": "preview accounts are read-only; keep this account to participate"}, HTTPStatus.FORBIDDEN)
             if self._kiosk_gate(path0, "POST"):
                 return
@@ -4359,7 +4541,8 @@ def make_handler(sessions: Sessions):
                 return
             if path0.startswith("/api/guest/"):
                 return self._guest_route(path0, "POST")
-            if path0 in ("/api/palette/rank", "/api/palette/feedback"):
+            if path0 in ("/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
+                         "/api/palette/round", "/api/palette/clear"):
                 from meowdoku import palette_feedback
                 return palette_feedback.route(self, path0, "POST", accounts_db=sessions.accounts_db)
             if path0.startswith("/api/hosted-agents/") and path0.endswith(("/last-word", "/controls")):
@@ -4432,6 +4615,8 @@ def make_handler(sessions: Sessions):
                 return self._git_route(path0, "POST")
             if path0 == "/api/checkouts" or path0.startswith("/api/checkouts/"):   # [CHECKOUT]
                 return self._checkout_route(path0, "POST")
+            if path0 == "/api/projects" or path0.startswith("/api/projects/"):   # [PROJECTS]
+                return self._projects_route(path0, "POST")
             if path0 == "/api/operator-control":
                 from meowdoku import admin_script_control
                 return admin_script_control.route(self, sessions, "POST")
@@ -4472,6 +4657,8 @@ def make_handler(sessions: Sessions):
                 print(f"[stable] {principal.username} signed off candidate {made['id']}: {made['repository']} {made['commit'][:12]}",
                       flush=True)
                 return self._json({"candidate": made})
+            if path0.startswith("/api/mail/"):                    # [MAIL]
+                return self._mail_route(path0, "POST")
             if path0 == "/api/control/instances":
                 return self._instance_control("POST")
             if path0 == "/api/control/instances/cancel":
@@ -4603,14 +4790,87 @@ def make_handler(sessions: Sessions):
                 account = self._account()
                 if account is None:
                     return self._json({"error": "Log in to add an OBJ asset"}, HTTPStatus.UNAUTHORIZED)
+                upload_action = self.headers.get('X-OBJ-Upload-Action')
+                if upload_action:
+                    try:
+                        if self.headers.get('X-Meowdoku-Marble') != '1':
+                            raise obj_assets_mod.AssetError('Missing Studio upload header', 403)
+                        length = int(self.headers.get('Content-Length') or 0)
+                        if self.headers.get('Transfer-Encoding') or length < 0:
+                            raise obj_assets_mod.AssetError('OBJ upload size is invalid', 413)
+                        store = sessions.obj_assets
+                        token = self.headers.get('X-OBJ-Upload-Token', '')
+                        if upload_action == 'begin':
+                            if not 0 < length <= 4096:
+                                raise obj_assets_mod.AssetError('OBJ upload metadata is invalid', 413)
+                            meta = json.loads(self.rfile.read(length))
+                            if not isinstance(meta, dict):
+                                raise obj_assets_mod.AssetError('OBJ upload metadata must be an object')
+                            result = store.begin_upload(account['id'], meta.get('name'),
+                                                        meta.get('objBytes'), meta.get('mtlBytes'))
+                            return self._json(result, HTTPStatus.CREATED)
+                        if upload_action == 'append':
+                            if not 0 < length <= obj_assets_mod.UPLOAD_CHUNK_BYTES:
+                                raise obj_assets_mod.AssetError('OBJ upload chunk size is invalid', 413)
+                            data = self.rfile.read(length)
+                            if len(data) != length:
+                                raise obj_assets_mod.AssetError('Truncated OBJ upload chunk')
+                            result = store.append_upload(token, account['id'],
+                                self.headers.get('X-OBJ-Upload-Kind'),
+                                int(self.headers.get('X-OBJ-Upload-Offset', '-1')), data)
+                            return self._json(result)
+                        if length:
+                            raise obj_assets_mod.AssetError('Unexpected OBJ upload body')
+                        if upload_action == 'finish':
+                            return self._json(store.finish_upload(token, account['id']), HTTPStatus.ACCEPTED)
+                        if upload_action == 'status':
+                            return self._json(store.upload_status(token, account['id']))
+                        if upload_action == 'abort':
+                            return self._json(store.abort_upload(token, account['id']))
+                        raise obj_assets_mod.AssetError('Unknown OBJ upload action')
+                    except (ValueError, TypeError) as error:
+                        self.close_connection = True
+                        return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
-                    if self.headers.get("Transfer-Encoding") or not 0 < length <= obj_assets_mod.MAX_BYTES:
+                    if self.headers.get("Transfer-Encoding") or length <= 0:
                         self.close_connection = True
                         raise obj_assets_mod.AssetError("OBJ upload size is invalid", 413)
                     if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
                         raise obj_assets_mod.AssetError("Expected application/json")
-                    result = sessions.obj_assets.put(json.loads(self.rfile.read(length)), account["id"])
+                    if not obj_assets_mod.UPLOAD_LOCK.acquire(blocking=False):
+                        self.close_connection = True
+                        raise obj_assets_mod.AssetError("Another OBJ import is running", 503)
+                    try:
+                        if length > obj_assets_mod.upload_capacity(sessions.obj_assets.directory):
+                            self.close_connection = True
+                            raise obj_assets_mod.AssetError("OBJ exceeds current server memory or disk headroom", 413)
+                        deadline = time.monotonic() + obj_assets_mod.UPLOAD_GRACE_SECONDS + length / obj_assets_mod.UPLOAD_MIN_RATE
+                        previous_timeout = self.connection.gettimeout()
+                        self.connection.settimeout(obj_assets_mod.UPLOAD_RECV_TIMEOUT)
+                        try:
+                            with tempfile.TemporaryFile() as body:
+                                left = length
+                                while left:
+                                    try:
+                                        chunk = self.rfile.read1(min(left, 1024 * 1024))
+                                    except TimeoutError:
+                                        self.close_connection = True
+                                        raise obj_assets_mod.AssetError("OBJ upload stalled", 408) from None
+                                    if not chunk:
+                                        raise obj_assets_mod.AssetError("Truncated OBJ upload")
+                                    body.write(chunk)
+                                    left -= len(chunk)
+                                    if left and time.monotonic() > deadline:
+                                        self.close_connection = True
+                                        raise obj_assets_mod.AssetError("OBJ upload is too slow", 408)
+                                self.connection.settimeout(previous_timeout)
+                                body.seek(0)
+                                result = sessions.obj_assets.put(json.load(io.TextIOWrapper(body, encoding="utf-8")), account["id"])
+                        finally:
+                            self.connection.settimeout(previous_timeout)
+                    finally:
+                        obj_assets_mod.UPLOAD_LOCK.release()
                     return self._json(result, HTTPStatus.CREATED)
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))
@@ -5474,6 +5734,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--nodus-ui", action="append", default=[], metavar="INSTANCE:PORT",
                         help="loopback Nodus UI feed for an instance's inner console wall; repeat for multiple instances")
     parser.add_argument("--studio-nodus-prefix", default="studio.product", help="[SHOW] the Studio contract prefix on that port")
+    parser.add_argument("--mail-port", type=int, default=None,
+                        help="[MAIL] the local Nodus host's contract port of the mail table (appended by the supervisor from mail_prefix)")
+    parser.add_argument("--mail-jobs-dir", default=None, help="[MAIL] the mail table's directory (one request file per task)")
     parser.add_argument("--studio-assets", default=None, help="[SHOW] the trusted generated material catalog (JSON) for the Studio builder")
     parser.add_argument("--studio-defaults", default=None,
                         help="[SHOW] a baked Studio settings record (JSON); without it every picture request must carry its settings")
@@ -5575,6 +5838,11 @@ def main(argv: list[str] | None = None) -> int:
     sessions.jobs = service_jobs.Registry(sessions.accounts_db, sessions.instance)
     sessions.marble_photos.registry = sessions.jobs
     sessions.federation_port, sessions.federation_canvas = args.federation_port, args.federation_canvas      # [FEDERATE]
+    if args.mail_port and args.mail_jobs_dir:                        # [MAIL] a send asks the Nodus mail table to route it
+        from meowdoku import mail as mail_mod
+        sessions.mail_submit = mail_mod.table_submitter(port=args.mail_port, jobs_dir=args.mail_jobs_dir,
+                                                        engine_id=mail_mod.ENGINE_IDS["server"])
+        print(f"[mail] sends are routed through Nodus port {args.mail_port} (the mail table)", flush=True)
     # A supervised instance restart keeps the supervisor's loaded spec. The
     # deployed product is discoverable from this instance's own state root,
     # so installing the native row does not require a whole-stack restart.

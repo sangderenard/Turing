@@ -15,7 +15,25 @@ The account then works through declared operations only, each a name and typed a
     status  {repository, branch}            what differs from the branch's last commit
     diff    {repository, branch, path?}     the change in the tracked files, as a unified diff
     commit  {repository, branch, message}   commit everything, as the author identity this account declared
+    merge   {repository, branch, from, message?}   bring another branch into this one (see [MERGE])
+            {repository, branch, abort: true}      give up an unfinished merge
     close   {repository, branch}            remove the working folder (it must be committed); the branch stays
+
+For an edit opened from a commit-pinned file, read additionally accepts expected_head and returns head and sha256.
+The pinned edit accepts repository, branch, path, expected_head, expected_sha256 and new (the complete new UTF-8
+text). A moved HEAD or a changed private draft returns 409. Both calls resolve the account's own checkout. The
+read and all worktree changes share a lock scoped to that checkout. A successful edit changes its working copy.
+Commit and submission for review remain explicit operations.
+
+[MERGE] The one Git act beyond committing that an account reaches, and still a declared operation, not a command line.
+``from`` must be the repository's default branch or a branch registered in this repository (branch_review: a central
+checkout or a registered branch, anyone's), never this branch itself. The working folder must be committed first and
+the account's author identity declared. A merge that applies is committed at once (both parents, the declared
+identity). A merge that conflicts stays unfinished in the working folder: ``status`` names the commits it brings in
+(``merging``) and the conflicted files; the account resolves them with ``edit`` or ``write`` and ends the merge with
+``commit``, which refuses while any conflicted file still holds a conflict marker line; or gives it up with
+``abort``. ``close`` refuses an unfinished merge. The merge is then an ordinary commit of this branch: it is
+submitted, reviewed and landed like any other (it is how a review bundle's meta review is made, review_bundles.py).
 
 [LOAN] Opening a turing or speaktome checkout also lends its owner a server for the branch (branch_servers.py); the answer
 says which (``server``), or why there is none. Closing the checkout ends the loan.
@@ -29,19 +47,24 @@ Only this account's own checkouts are reachable. A path is relative to the worki
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
+from contextlib import contextmanager, nullcontext
 import time
 from pathlib import Path
 
 from meowdoku import branch_gate, branch_review, branch_servers
 
-MAX_FILE_BYTES = 2_000_000
+MAX_FILE_BYTES = 10_000_000
+ENVELOPE_BYTES = 65_536                 # room beside the text for path, repository, branch, message and count
 MAX_LISTING = 2000
 MAX_DIFF_BYTES = 400_000
 MAX_MESSAGE = 5000
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
-OPERATIONS = ("open", "files", "read", "write", "remove", "edit", "status", "diff", "commit", "close")
+OPERATIONS = ("open", "files", "read", "write", "remove", "edit", "status", "diff", "commit", "merge", "close")
+MAX_BRANCH = 200
+CONFLICT_MARKERS = ("<<<<<<< ", ">>>>>>> ", "<<<<<<<\n", ">>>>>>>\n")
 
 DDL = (
     "CREATE TABLE IF NOT EXISTS checkouts (repository TEXT NOT NULL, branch TEXT NOT NULL, user_id INTEGER NOT NULL, "
@@ -207,6 +230,19 @@ def read(row, path) -> dict:
         return {"path": path, "text": data.decode("utf-8"), "bytes": len(data)}
     except UnicodeDecodeError:
         raise CheckoutError("that file is not UTF-8 text", 415) from None
+
+
+def body_limit(operation=None) -> int:
+    """The REST body limit for one operation: its full-size texts in their worst JSON escape, plus the envelope.
+
+    A JSON client may write a control character as a six-byte u-escape, so a full file can be six times its
+    UTF-8 size on the wire. edit carries two texts (old and new, each up to MAX_FILE_BYTES); every other
+    operation carries at most one (write's text, or edit's patch, which edit caps at MAX_FILE_BYTES). The
+    per-file rule (413) stays the one size rule; this limit only keeps the transport from refusing (400) a
+    request that rule allows. It is read at call time, so it follows MAX_FILE_BYTES and ENVELOPE_BYTES.
+    """
+    texts = 2 if operation == "edit" else 1
+    return texts * 6 * MAX_FILE_BYTES + ENVELOPE_BYTES
 
 
 def write(row, path, text) -> dict:
@@ -467,7 +503,7 @@ def status(row) -> dict:
     lines = _porcelain(row["path"])
     return {"head": _git(row["path"], "rev-parse", "HEAD"),
             "changes": [{"state": line[:2], "path": line[3:]} for line in lines[:MAX_LISTING]],
-            "truncated": len(lines) > MAX_LISTING}
+            "truncated": len(lines) > MAX_LISTING, "merging": _merging(row["path"])}
 
 
 def diff(row, path=None) -> dict:
@@ -487,16 +523,104 @@ def commit(db, row, *, user_id, message) -> dict:
     if not declared:
         raise CheckoutError("declare your Git author identity first (POST /api/reviews/identity, reviews_identity_set)", 409)
     folder = row["path"]
-    if not _porcelain(folder):
+    merging = _merging(folder)
+    if merging:                                    # [MERGE] ending an unfinished merge: no conflict may be left in it
+        marked = [name for name in _unmerged(folder) if _has_marker(Path(folder) / name)]
+        if marked:
+            raise CheckoutError("these files still hold conflict markers: " + ", ".join(marked[:20]) +
+                                "; resolve them with edit or write, or give the merge up (merge with abort)", 409)
+    elif not _porcelain(folder):
         raise CheckoutError("nothing to commit", 409)
     _git(folder, "add", "--all")
     _git(folder, "-c", f"user.name={declared['name']}", "-c", f"user.email={declared['email']}", "commit", "--quiet",
          "-m", message)
-    return {"head": _git(folder, "rev-parse", "HEAD"), "branch": row["branch"],
+    return {"head": _git(folder, "rev-parse", "HEAD"), "branch": row["branch"], **({"merged": merging} if merging else {}),
             "next": "submit it: reviews_submit (POST /api/reviews) with this repository, branch and head"}
 
 
+# ---------------------------------------------------------------- merge: another branch brought into this one [MERGE]
+
+def _merging(folder) -> list:
+    """The commits an unfinished merge is bringing in (Git's MERGE_HEAD), or [] when none is."""
+    place = Path(_git(folder, "rev-parse", "--git-path", "MERGE_HEAD"))
+    place = place if place.is_absolute() else Path(folder) / place
+    return place.read_text(encoding="ascii").split() if place.is_file() else []
+
+
+def _unmerged(folder) -> list:
+    """The files Git still records as conflicted in the unfinished merge."""
+    text = _git(folder, "diff", "--name-only", "--diff-filter=U", check=False)
+    return sorted({line.strip() for line in text.splitlines() if line.strip()})
+
+
+def _has_marker(place: Path) -> bool:
+    if not place.is_file():
+        return False
+    return any(line.startswith(CONFLICT_MARKERS) for line in
+               place.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n").splitlines(keepends=True))
+
+
+def _source(db, policy, row, source) -> str:
+    """The commit ``from`` names, or a refusal: the default branch, or a branch registered in this repository."""
+    repo, default, remote = _repository(policy, row["repository"])
+    if not isinstance(source, str) or not source or len(source) > MAX_BRANCH or source == row["branch"]:
+        raise CheckoutError("from must name another branch of this repository")
+    if _git(repo, "check-ref-format", "--branch", source, check=False) != source:
+        raise CheckoutError(f"{source!r} is not a branch name", 400)
+    if source != default and branch_review.owner(db, row["repository"], source) is None:
+        raise CheckoutError("from must be the default branch or a registered branch of this repository", 404)
+    _git(repo, "fetch", "--quiet", remote, default if source == default else source, check=False)
+    places = ((f"refs/remotes/{remote}/{default}",) if source == default
+              else (f"refs/heads/{source}", f"refs/remotes/{remote}/{source}"))
+    for place in places:                           # a checkout commits to refs/heads; the default lands on the remote
+        found = _git(repo, "rev-parse", "-q", "--verify", f"{place}^{{commit}}", check=False)
+        if found:
+            return found
+    raise CheckoutError(f"there is no branch {source!r} in this repository", 404)
+
+
+def merge(db, policy, row, *, user_id, source, message=None, abort=False) -> dict:
+    import subprocess
+    folder = row["path"]
+    merging = _merging(folder)
+    if abort:
+        if not merging:
+            raise CheckoutError("no merge is unfinished here", 409)
+        _git(folder, "merge", "--abort")
+        return {"aborted": merging, "head": _git(folder, "rev-parse", "HEAD")}
+    if merging:
+        raise CheckoutError("a merge is unfinished here: resolve it and commit, or merge with abort", 409)
+    if _porcelain(folder):
+        raise CheckoutError("the working folder has uncommitted changes: commit them first", 409)
+    declared = branch_review.identity(db, user_id)
+    if not declared:
+        raise CheckoutError("declare your Git author identity first (POST /api/reviews/identity, reviews_identity_set)", 409)
+    if message is not None and (not isinstance(message, str) or not message.strip() or len(message) > MAX_MESSAGE):
+        raise CheckoutError(f"message must be text of 1 to {MAX_MESSAGE} characters")
+    commit_id = _source(db, policy, row, source)
+    before = _git(folder, "rev-parse", "HEAD")
+    if subprocess.run(["git", "-C", str(folder), "merge-base", "--is-ancestor", commit_id, "HEAD"],
+                      capture_output=True).returncode == 0:      # already contained: nothing to bring in
+        return {"from": source, "commit": commit_id, "head": before, "already": True, "files": []}
+    done = subprocess.run(["git", "-C", str(folder), "-c", f"user.name={declared['name']}",
+                           "-c", f"user.email={declared['email']}", "merge", "--no-ff", "--no-edit",
+                           "-m", message or f"Merge {source} into {row['branch']}", commit_id],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.returncode == 0:
+        return {"from": source, "commit": commit_id, "head": _git(folder, "rev-parse", "HEAD"), "files": [],
+                "next": "submit it: reviews_submit (POST /api/reviews) with this repository, branch and head"}
+    conflicts = _unmerged(folder)
+    if _merging(folder) and conflicts:
+        return {"from": source, "commit": commit_id, "head": before, "conflicts": conflicts, "files": conflicts,
+                "next": "resolve each conflicted file with edit or write, then commit; or merge with abort"}
+    if _merging(folder):
+        _git(folder, "merge", "--abort", check=False)
+    raise CheckoutError(f"the merge did not apply (nothing was changed): {(done.stderr or done.stdout).strip()[-600:]}", 409)
+
+
 def close(db, policy, row) -> dict:
+    if _merging(row["path"]):
+        raise CheckoutError("a merge is unfinished here: commit it or give it up (merge with abort) first", 409)
     if _porcelain(row["path"]):
         raise CheckoutError("the working folder has uncommitted changes: commit them first", 409)
     repo, _, _ = _repository(policy, row["repository"])
@@ -513,6 +637,51 @@ def listing(db, user_id) -> list:
     return [{"repository": r[0], "branch": r[1], "base": r[2], "opened_at": r[3]} for r in rows]
 
 
+@contextmanager
+def _checkout_operation(row):
+    """Serialize changes to one managed worktree across service processes."""
+    from meowdoku.deploy.file_lock import acquire_lock, release_lock
+
+    folder = Path(row["path"])
+    lock = folder.with_name("." + folder.name + ".operation.lock")
+    deadline = time.monotonic() + 10
+    while (handle := acquire_lock(lock)) is None:
+        if time.monotonic() >= deadline:
+            raise CheckoutError("the checkout is busy; retry this operation", 409)
+        time.sleep(.025)
+    try:
+        yield
+    finally:
+        release_lock(handle)
+
+
+def _pinned_read(row, body):
+    head, path = body.get("expected_head"), body.get("path")
+    if not isinstance(head, str) or len(head) != 40 or any(c not in "0123456789abcdef" for c in head):
+        raise CheckoutError("expected_head must be a full commit ID")
+    target(row["path"], path)
+    if head != _git(row["path"], "rev-parse", "HEAD"):
+        raise CheckoutError("the checkout has moved from the selected commit", 409)
+    if _git(row["path"], "cat-file", "-t", head + ":" + path, check=False) != "blob":
+        raise CheckoutError("the selected commit does not contain this file", 404)
+    result = read(row, path)
+    return {**result, "head": head, "sha256": hashlib.sha256(result["text"].encode("utf-8")).hexdigest()}
+
+
+def _pinned_edit(row, body):
+    if set(body) != {"repository", "branch", "path", "expected_head", "expected_sha256", "new"}:
+        raise CheckoutError("a pinned edit requires the new whole text and the read revision")
+    previous = _pinned_read(row, body)
+    if body["expected_sha256"] != previous["sha256"]:
+        raise CheckoutError("this private draft changed; reload it before saving", 409)
+    replacement = body["new"]
+    if not isinstance(replacement, str):
+        raise CheckoutError("new must be UTF-8 text")
+    path = body["path"]
+    return {**write(row, path, replacement), "files": [path], "format": "pinned",
+            "sha256": hashlib.sha256(replacement.encode("utf-8")).hexdigest()}
+
+
 def run(db, policy, root, *, user_id, username, operation, body) -> dict:
     """One declared operation for the signed-in account; recorded whether it succeeds or not."""
     ensure(db)
@@ -526,27 +695,35 @@ def run(db, policy, root, *, user_id, username, operation, body) -> dict:
             result["server"] = branch_servers.lend(db, repository=repository, branch=branch, user_id=user_id)   # [LOAN]
         else:
             row = _mine(db, user_id=user_id, repository=repository, branch=branch)
-            if operation == "files":
-                result = files(row, path or "")
-            elif operation == "read":
-                result = read(row, path)
-            elif operation == "write":
-                result = write(row, path, body.get("text"))
-            elif operation == "remove":
-                result = remove(row, path)
-            elif operation == "edit":
-                result = edit(row, body)
-            elif operation == "status":
-                result = status(row)
-            elif operation == "diff":
-                result = diff(row, path)
-            elif operation == "commit":
-                result = commit(db, row, user_id=user_id, message=body.get("message"))
-            else:
-                result = close(db, policy, row)
-                ended = branch_servers.release(db, row["repository"], row["branch"])                       # [LOAN]
-                if ended is not None:
-                    result["server"] = {"ended": branch_servers.name(ended)}
+            guarded = "expected_head" in body or "expected_sha256" in body
+            if guarded and operation not in ("read", "edit"):
+                raise CheckoutError("revision guards apply to checkout read and edit")
+            changes = operation in {"write", "edit", "remove", "commit", "merge", "close"}
+            with _checkout_operation(row) if changes or guarded else nullcontext():
+                if operation == "files":
+                    result = files(row, path or "")
+                elif operation == "read":
+                    result = _pinned_read(row, body) if guarded else read(row, path)
+                elif operation == "write":
+                    result = write(row, path, body.get("text"))
+                elif operation == "remove":
+                    result = remove(row, path)
+                elif operation == "edit":
+                    result = _pinned_edit(row, body) if guarded else edit(row, body)
+                elif operation == "status":
+                    result = status(row)
+                elif operation == "diff":
+                    result = diff(row, path)
+                elif operation == "commit":
+                    result = commit(db, row, user_id=user_id, message=body.get("message"))
+                elif operation == "merge":
+                    result = merge(db, policy, row, user_id=user_id, source=body.get("from"), message=body.get("message"),
+                                   abort=body.get("abort") is True)
+                else:
+                    result = close(db, policy, row)
+                    ended = branch_servers.release(db, row["repository"], row["branch"])                       # [LOAN]
+                    if ended is not None:
+                        result["server"] = {"ended": branch_servers.name(ended)}
     except CheckoutError as error:
         _record(db, who, repository, branch, operation, path, error=error.message)
         raise
@@ -580,12 +757,12 @@ def http_route(self, path, method, *, policy, accounts_db, root):
             return self._json({"error": "not found"}, 404)
         if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
             return self._json({"error": "JSON only"}, 415)
-        body = self._body_json(3 * MAX_FILE_BYTES)
+        operation = path[len("/api/checkouts/"):]
+        body = self._body_json(body_limit(operation))
         if body is None:
             return
         if not isinstance(body, dict):
             return self._json({"error": "a JSON object is required"}, 400)
-        operation = path[len("/api/checkouts/"):]
         result = run(db, policy, root, user_id=principal.user_id, username=principal.username, operation=operation, body=body)
         print(f"[checkout] {principal.username} {operation} {body.get('repository')} {body.get('branch')}", flush=True)
         return self._json(result)

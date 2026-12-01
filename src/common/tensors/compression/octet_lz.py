@@ -32,6 +32,8 @@ copied octet to the literal it ultimately copies by pointer doubling over
 
 from __future__ import annotations
 
+from src.compiled_regions import compiled_region
+
 from ..abstraction import AbstractTensor
 from .bitstream import tensor_octets_to_bytes
 
@@ -264,6 +266,9 @@ def _read_header(packet: bytes, count: int) -> tuple[list[int], int]:
     return values, at
 
 
+@compiled_region("octet-lz-encode", "compression.octet_lz.encode",
+                 consumes="octets and a shared dictionary",
+                 produces="the match-coded packet")
 def lz_encode(
     data: bytes, dictionary: bytes = b"", *, level: int = 1,
 ) -> bytes:

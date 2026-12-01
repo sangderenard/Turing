@@ -2,10 +2,10 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Operator control</title><link rel="stylesheet" href="/pages.css">
 <style>
-main{max-width:980px;margin:2rem auto;padding:1rem}section{border:1px solid #8885;border-radius:.6rem;padding:1rem;margin:1rem 0}
+main{max-width:980px;margin:2rem auto;padding:1rem}section{border:1px solid color-mix(in srgb,var(--palette-line,#888888) 33%,transparent);border-radius:.6rem;padding:1rem;margin:1rem 0}
 label{display:block;margin:.5rem 0}input,select,textarea,button{font:inherit}input,select,textarea{max-width:100%;padding:.35rem}
 textarea{width:100%;min-height:4rem}button{cursor:pointer;margin:.25rem;padding:.4rem .7rem}
-.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}.card{padding:.5rem;border-top:1px solid #8885}
+.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}.card{padding:.5rem;border-top:1px solid color-mix(in srgb,var(--palette-line,#888888) 33%,transparent)}
 #notice{min-height:1.5rem}small{opacity:.8}
 </style></head><body><main>
 <h1>Operator control</h1><p>Run reviewed deploy scripts through saved actions. An admin sets each action's exact arguments and grants it to an operator until a chosen expiry.</p>
@@ -42,5 +42,17 @@ permissions; chat shows a verified badge only when the account has the server's 
 <label>Brief (its character profile; blank: Gemini's) <textarea id="agent-brief" maxlength="4000"></textarea></label>
 <button id="agent-declare" type="button">Save declaration</button>
 <div id="agents"></div></section>
+<section id="inbound-section" hidden><h2>Inbound agent identities</h2>
+<p>These permanent SpeakToMe accounts have no password or scheduled Windows worker. An admin authorizes each incoming OAuth request for one identity and a fixed time. The connected client holds the temporary token; revoking it leaves the identity and private memory intact.</p>
+<label>New identity username <input id="inbound-username" maxlength="32" autocomplete="off" pattern="[A-Za-z0-9_-]{3,32}"></label>
+<button id="inbound-create" type="button">Create inbound identity</button><div id="inbound-agents"></div>
+<h3>Look preview requests</h3><p>These are untrusted requests to be considered for an identity. They do not prove which OAuth connection belongs to the requester. Confirm the client with the requester before authorizing an exact pending connection.</p><div id="inbound-look-requests"></div>
+<h3>Pending MCP connections</h3><p>Begin connecting in the MCP client, then select that exact request below. The client must finish its authorization page before the request expires.</p>
+<div id="inbound-pending"></div>
+<label>Identity for selected request <select id="inbound-identity"></select></label>
+<label>Permitted MCP tools, comma separated <textarea id="inbound-tools">whoami, memory_files, memory_file, memory_change, newsletter_list, newsletter_article, newsletter_submit</textarea></label>
+<label>Session duration in minutes (1–60) <input id="inbound-minutes" type="number" min="1" max="60" value="60"></label>
+<button id="inbound-authorize" type="button">Authorize inbound session</button>
+<h3>Authorized sessions</h3><div id="inbound-sessions"></div></section>
 <section><h2>Recent runs</h2><div id="jobs"></div></section>
 </main><script type="module" src="/site-nav.js" data-site-nav="allow"></script><script type="module" src="/operator-control.js"></script></body></html>

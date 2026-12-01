@@ -445,7 +445,11 @@ def _record_numeric_annotation_descriptors(graph: Any) -> dict[str, Any]:
     metadata["function_parameter_numeric_descriptors"] = normalized
 
     local = {}
-    for name, annotation in (metadata.get("type_annotations") or {}).items():
+    from ...transmogrifier.graph.node_special_cases import (
+        function_type_annotations as _function_type_annotations,
+    )
+
+    for name, annotation in _function_type_annotations(metadata).items():
         descriptor = numeric_feature_descriptor(annotation)
         if descriptor is not None:
             local[str(name)] = descriptor.receipt()
@@ -463,6 +467,75 @@ def _canonical_source_class_identity(class_identity: Any) -> str:
     )
 
     return canonical_python_type_identity(class_identity)
+
+
+def _field_element_class_declaration(book, field_cell, element_name):
+    """Resolve a sequence field's element in the declaration's own module."""
+    import sys
+    from ...transmogrifier.graph.graph_express2 import _resolve_ast_parent_reference
+
+    if (field_cell is None or field_cell.page != _CLASS_FIELD_DECLARATION
+            or str(element_name).startswith("builtins.")
+            or book.latest_ref(field_cell.page, field_cell.row) != field_cell):
+        return None
+    module_name, owner_name, _ = field_cell.row
+    module = sys.modules.get(module_name)
+    if module is None:
+        return None
+    fact = book.page(field_cell.page).cell(field_cell.row, field_cell.column)
+    if not isinstance(fact.annotation, str) or not fact.annotation:
+        return None
+    try:
+        annotation = ast.parse(fact.annotation, mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+    if not isinstance(annotation, ast.Subscript):
+        return None
+    element = annotation.slice
+    if isinstance(element, ast.Tuple) and len(element.elts) == 2 and (
+        isinstance(element.elts[1], ast.Constant) and element.elts[1].value is Ellipsis
+    ):
+        element = element.elts[0]
+    if not isinstance(element, (ast.Name, ast.Attribute)):
+        return None
+    root = element
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if not isinstance(root, ast.Name):
+        return None
+    # A method-local or closure binding is not the module binding. The field
+    # row names the exact source statements that declared it, including those
+    # in __init__ when the containing class was discovered by source pursuit.
+    scopes = {source.row[:2] for source, _stage in book.edges_into(field_cell)
+              if source.page == _SOURCE_SPAN}
+    if not scopes:
+        return None
+    for source_module, scope in scopes:
+        if source_module != module_name:
+            return None
+        try:
+            expression = ast.parse(scope, mode="eval").body
+        except SyntaxError:
+            return None
+        declared_in = _resolve_ast_parent_reference(expression, vars(module))
+        if inspect.ismethod(declared_in):
+            declared_in = declared_in.__func__
+        if inspect.isfunction(declared_in):
+            code = declared_in.__code__
+            if root.id in (*code.co_varnames, *code.co_cellvars, *code.co_freevars):
+                return None
+        elif inspect.isclass(declared_in) and scope == owner_name:
+            if root.id in vars(declared_in):
+                return None
+        else:
+            return None
+    target = _resolve_ast_parent_reference(element, vars(module))
+    if not inspect.isclass(target):
+        return None
+    spelling = element.id if isinstance(element, ast.Name) else element.attr
+    if element_name not in (spelling, f"{target.__module__}.{target.__qualname__}"):
+        return None
+    return book.latest_ref(_CLASS_DECLARATION, (target.__module__, target.__qualname__))
 
 
 def _concord_source_value_class(
@@ -490,52 +563,60 @@ def _concord_source_value_class(
     from ...compiler.identity_concordance import Derived, Mode
 
     book = current_identity_book()
-    page = book.page(SOURCE_VALUE_CLASS)
     row = (scope, int(value_id))
     proposed = (
         _canonical_source_class_identity(class_identity),
         max(int(precision_limbs or 1), 1),
     )
-    incumbent = page.latest(row)
-    if incumbent is not None:
-        recorded = (str(incumbent[0]), int(incumbent[1]))
-        if recorded != proposed:
-            from ...compiler.identity_concordance import attach_failure_claim
 
-            error = ValueError(
-                "source value class concordance disagreement for "
-                f"{scope!r} value {value_id}: recorded={recorded!r}, "
-                f"recorded_source={tuple(incumbent[2:])!r}, "
-                f"{source} says {proposed!r}"
+    def decide(incumbent):
+        if incumbent is not None:
+            recorded = (str(incumbent[0]), int(incumbent[1]))
+            if recorded != proposed:
+                from ...compiler.identity_concordance import (
+                    attach_failure_claim,
+                )
+
+                error = ValueError(
+                    "source value class concordance disagreement for "
+                    f"{scope!r} value {value_id}: recorded={recorded!r}, "
+                    f"recorded_source={tuple(incumbent[2:])!r}, "
+                    f"{source} says {proposed!r}"
+                )
+                # Refused here, not through ``post``: hand the claim to the
+                # failure report so its concordance neighborhood is shown.
+                attach_failure_claim(
+                    book, error, SOURCE_VALUE_CLASS, row,
+                    (*proposed, str(source)), REDUCTION, provenance,
+                    Mode.CONCORD,
+                )
+                raise error
+            if isinstance(provenance, Derived):
+                # CONCORD owns exactly this case: the fact remains unchanged
+                # while every independently established predecessor edge is
+                # retained.  Returning before this post severed later
+                # call/annotation paths whenever an earlier reduction had
+                # already named the same class.
+                return incumbent, recorded
+            return None, recorded
+        if not isinstance(provenance, Derived):
+            raise ValueError(
+                f"source_value_class: no source cell for {row!r} -- the "
+                f"caller ({source}) passed no Derived cells"
             )
-            # Refused here, not through ``post``: hand the claim to the
-            # failure report so its concordance neighborhood is shown.
-            attach_failure_claim(
-                book, error, SOURCE_VALUE_CLASS, row,
-                (*proposed, str(source)), REDUCTION, provenance,
-                Mode.CONCORD,
-            )
-            raise error
-        if isinstance(provenance, Derived):
-            # CONCORD owns exactly this case: the fact remains unchanged while
-            # every independently established predecessor edge is retained.
-            # Returning before this post severed later call/annotation paths
-            # whenever an earlier reduction had already named the same class.
-            book.post(
-                SOURCE_VALUE_CLASS, row, incumbent, stage=REDUCTION,
-                provenance=provenance, mode=Mode.CONCORD,
-            )
-        return recorded
-    if not isinstance(provenance, Derived):
-        raise ValueError(
-            f"source_value_class: no source cell for {row!r} -- the caller "
-            f"({source}) passed no Derived cells"
-        )
-    book.post(
-        SOURCE_VALUE_CLASS, row, (*proposed, str(source)), stage=REDUCTION,
+        return (*proposed, str(source)), proposed
+
+    # The look and the post are one transaction (ticket 53cc36f3, review
+    # 176f3a29): two writers of the row that both looked before either
+    # posted would each post their own ``source`` string, and the second
+    # CONCORD post would refuse an agreeing class over that free string.
+    # Readers of the row run once the transaction is over, so a reader
+    # (``_class_call_result``) may race any other writer of this row.
+    decided, _posted = book.post_against_latest(
+        SOURCE_VALUE_CLASS, row, decide, stage=REDUCTION,
         provenance=provenance, mode=Mode.CONCORD,
     )
-    return proposed
+    return decided
 
 
 def _source_numeric_scope(graph: Any, fallback: str = "<module>") -> Any:
@@ -1028,6 +1109,9 @@ def specialize_python_precision_widths(
     target = getattr(graph, "G", graph)
     metadata = getattr(target, "graph", {})
     specializations = dict(metadata.get("planner_specializations") or {})
+    from ...compiler.planner_concordance_posts import (
+        planner_specialization_dtypes as _planner_specialization_dtypes,
+    )
 
     def stable(value: Any) -> Any:
         if isinstance(value, Mapping):
@@ -1114,6 +1198,14 @@ def specialize_python_precision_widths(
         (str(name), stable(value))
         for name, value in specializations.items()
     )) + tuple(
+        # A literal declared uint32 at its callsite computes in uint32; one
+        # with no declaration computes as its Python class.  Two numeric
+        # identities (``SpecializationFact.dtype``).
+        (f"literal_dtype:{name}", str(dtype))
+        for name, dtype in sorted(
+            _planner_specialization_dtypes(metadata).items()
+        )
+    ) + tuple(
         (f"class:{name}", stable(value))
         for name, value in sorted(parameter_classes.items())
     ) + tuple(
@@ -1316,6 +1408,16 @@ def specialize_python_precision_widths(
                 _Derived(class_sources) if class_sources else None
             ),
         )
+    # The operator results of this copy, now that its formals have the
+    # classes its callsite passed.  Program: the palette scorer's training
+    # graph; ``bw_mul``'s ``g * y`` is reduced once, when the backward
+    # registry is built and ``g``/``y`` have no class, so no operator result
+    # of a rule body was ever classed and ``unbroadcast(g * y, ...)`` copies
+    # had no ``value_type_abi`` for ``G``.  Rule: the existing operator class
+    # pass runs in each specialization scope after its formal classes are
+    # posted, to its fixed point.
+    while _propagate_builtin_scalar_operator_classes(target_wrapper):
+        pass
     # The _tensor(bytes) callsite's first structural descriptor read happens
     # before the later Precision refresh. Its exact actual class must already
     # be in this specialization scope for list(bytes) row typing. The early
@@ -3121,7 +3223,11 @@ def _operand_numeric_descriptor(
     if not isinstance(node, ast.Name):
         return None
     try:
-        annotations = graph.G.graph.get("type_annotations") or {}
+        from ...transmogrifier.graph.node_special_cases import (
+            function_type_annotations as _function_type_annotations,
+        )
+
+        annotations = _function_type_annotations(graph.G.graph)
     except AttributeError:
         return None
     declared = annotations.get(node.id) or _parameter_declaration(
@@ -3328,12 +3434,18 @@ def _replication_name_needs_storage(graph: Any, node_id: Any, expression: Any) -
     reads at a runtime index (``name[i]``): both need resident storage, which
     a folded literal does not have."""
 
+    # ``active: list['u32'] = [0] * 4`` (an annotated binding, GLSL
+    # ``uint active[4]``) binds its name exactly as ``active = [0] * 4``.
     names = {
         target.id
         for successor in graph.G.successors(node_id)
         for statement in (graph.G.nodes[successor].get("expr_obj"),)
-        if isinstance(statement, ast.Assign) and statement.value is expression
-        for target in statement.targets
+        if isinstance(statement, (ast.Assign, ast.AnnAssign))
+        and statement.value is expression
+        for target in (
+            statement.targets if isinstance(statement, ast.Assign)
+            else (statement.target,)
+        )
         if isinstance(target, ast.Name)
     }
     if not names:
@@ -3364,6 +3476,23 @@ def _replication_name_needs_storage(graph: Any, node_id: Any, expression: Any) -
             and other.func.attr in writers
             and isinstance(other.func.value, ast.Name)
             and other.func.value.id in names
+        ):
+            return True
+        # Program: ``active = [0] * 4; begin(active); active[2]`` with
+        # ``def begin(active): active[2] = 5`` (GLSL ``uint active[4]``
+        # written by a helper).  Wrong record: the call was no writer, so
+        # the list folded to a literal and ``active[2]`` read 0 -- the
+        # helper's store was lost (a silent wrong value).  Rule: a list
+        # handed to a call is the callee's object too, which may write it.
+        # This pass runs before any call has an identity, so no callee is
+        # known to only read (a name spelled ``len`` proves nothing); as an
+        # unknown callee may store, every call keeps the list's storage.
+        if isinstance(other, ast.Call) and any(
+            isinstance(argument, ast.Name) and argument.id in names
+            for argument in (
+                *other.args,
+                *(keyword.value for keyword in other.keywords),
+            )
         ):
             return True
     return False
@@ -3647,9 +3776,11 @@ def _set_operands(
     (declared by step 5; the Append post landed with step 9, plan 100 1.2):
     a new position with no move source and no fork is
     ``OperandAppend(cause, operand)`` DERIVED(operand node cell, consumer
-    node cell); a graph with no operand-position scope posts one
-    ``Unsourced(NO_OPERAND_POSITION_SCOPE)`` row per rewrite under
-    ``_UNSCOPED_OPERANDS``, which the audit lists.
+    node cell).  A graph with no operand-position scope (neither built by
+    ``build_from_ast`` nor entered normalization, e.g. a bare
+    ``build_graph``) has no cell to derive from: a rewrite that moves or
+    adds a position raises ``ValueError``, and an identity rewrite returns
+    without posting.
 
     Step 9 also makes this the writer of the other two copies of every
     operand edge: ``children`` on the parents and the networkx edge
@@ -5295,6 +5426,321 @@ _BUILTIN_SCALAR_COMPARISONS = (
 )
 
 
+_TENSOR_BINARY_DUNDERS = {
+    ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "truediv",
+    ast.FloorDiv: "floordiv", ast.Mod: "mod", ast.Pow: "pow",
+    ast.MatMult: "matmul",
+}
+_TENSOR_COMPARE_DUNDERS = {
+    ast.Lt: "__lt__", ast.Gt: "__gt__", ast.LtE: "__le__", ast.GtE: "__ge__",
+    ast.Eq: "__eq__", ast.NotEq: "__ne__",
+}
+_TENSOR_UNARY_DUNDERS = {
+    ast.USub: "__neg__", ast.UAdd: "__pos__", ast.Invert: "__invert__",
+}
+
+
+def _abstract_tensor_operator_class(
+    expression: Any, operand_classes: tuple,
+) -> tuple[str, Any] | None:
+    """The class an ``AbstractTensor`` operator returns, and the cell of the
+    dunder that defines it; None where the operands do not decide it.
+
+    Program: ``bw_mul``'s ``unbroadcast(g * y, x.shape)`` in the palette
+    scorer's training graph (``examples/meowdoku/palette_native_training``).
+    Wrong record: ``g * y`` of two AbstractTensor formals had no
+    ``source_value_class`` row (only builtin scalar operators were classed),
+    so the ``unbroadcast`` copy's ``G`` had no ``value_type_abi`` and its
+    planned ``sum`` refused "dynamic reduction lacks a typed source span".
+    Rule: an operator with at least one AbstractTensor operand and every
+    other operand AbstractTensor or a builtin number dispatches to the
+    AbstractTensor dunder for it (reflected when only the right operand is a
+    tensor), which returns an AbstractTensor; the row derives from that
+    dunder's ``static_symbol_definition`` cell.  ``not`` (truthiness) and an
+    operator AbstractTensor does not define get no class.
+    """
+
+    from .abstraction import AbstractTensor
+
+    tensor = _canonical_source_class_identity(
+        f"{AbstractTensor.__module__}.{AbstractTensor.__qualname__}"
+    )
+    classes = tuple(operand_classes)
+    numbers = {"builtins.int", "builtins.bool", "builtins.float", tensor}
+    if tensor not in classes or any(item not in numbers for item in classes):
+        return None
+    name = None
+    if isinstance(expression, (ast.BinOp, ast.AugAssign)) and len(classes) == 2:
+        stem = _TENSOR_BINARY_DUNDERS.get(type(expression.op))
+        if stem is not None:
+            name = f"__{stem}__" if classes[0] == tensor else f"__r{stem}__"
+    elif (
+        isinstance(expression, ast.Compare) and len(classes) == 2
+        and len(expression.ops) == 1 and classes[0] == tensor
+    ):
+        name = _TENSOR_COMPARE_DUNDERS.get(type(expression.ops[0]))
+    elif isinstance(expression, ast.UnaryOp) and len(classes) == 1:
+        name = _TENSOR_UNARY_DUNDERS.get(type(expression.op))
+    dunder = None if name is None else getattr(AbstractTensor, name, None)
+    if dunder is None:
+        return None
+    definition = _static_symbol_definition_cell(dunder)
+    if definition is None:
+        return None
+    return tensor, definition
+
+
+def _installed_static_tensor_cat_signature(target, *, ingest=True):
+    """Read the declared signature only for the actually resolved installed cat."""
+    import inspect
+
+    from .abstraction import AbstractTensor
+    from .power_scale import _STATIC_CAT_INSTALLATION
+    from ...compiler.concordance_declarations import SOURCE_CALLABLE_SIGNATURE
+    from ...transmogrifier.graph.graph_express2 import ingest_callable_signature_by_reference
+
+    entry = _STATIC_CAT_INSTALLATION
+    if entry is None:
+        return None
+    original = entry.original
+    if (
+        entry.descriptor.__func__ is not target
+        or inspect.getattr_static(AbstractTensor, "cat", None) is not entry.descriptor
+        or target.__code__ is not entry.seam_code
+        or original.__code__ is not entry.original_code
+        or getattr(target, "__wrapped__", None) is not original
+        or getattr(original, "__wrapped__", None) is not None
+    ):
+        return None
+    try:
+        closure = inspect.getclosurevars(target).nonlocals
+    except ValueError:
+        return None
+    if set(closure) != {"name", "rule", "original"} or (
+        closure["name"], closure["rule"],
+    ) != ("cat", "align") or closure["original"] is not original:
+        return None
+    expected_chain = tuple(
+        (function.__module__, function.__qualname__, hashlib.sha256(
+            code.co_code + repr(tuple(code.co_names)).encode("utf-8")
+        ).hexdigest())
+        for function, code in ((target, entry.seam_code), (original, entry.original_code))
+    )
+    book = current_identity_book()
+    symbol = _static_symbol_definition_cell(target)
+    if symbol is None or book.page(symbol.page).cell(symbol.row, symbol.column).digest != expected_chain[0][2]:
+        return None
+    signature = book.latest_ref(SOURCE_CALLABLE_SIGNATURE, (symbol,))
+    if signature is None and ingest:
+        signature = ingest_callable_signature_by_reference(target)
+    if signature is None:
+        return None
+    definition, chain, _ = book.page(SOURCE_CALLABLE_SIGNATURE).cell(signature.row, signature.column)
+    if chain != expected_chain or definition.row[:2] != (AbstractTensor.__module__, "AbstractTensor.cat"):
+        return None
+    return signature
+
+
+def _abstract_tensor_static_cat_class(graph, node_id, data, scope, page):
+    """Class the authored static cat result from its installed seam and first tensor."""
+    import inspect
+
+    from .abstraction import AbstractTensor
+    from ...compiler.concordance_declarations import (
+        INGESTION_VALUE, SOURCE_CALLABLE_SIGNATURE, STATIC_REFERENCE_USE,
+    )
+    from ...compiler.intrinsic_result_layouts import declared_return_class
+    from ...compiler.process_graph_facts import operands
+
+    target = getattr(graph, "G", graph)
+    expression = data.get("expr_obj")
+    attributes = data.get("attributes") or {}
+    reference_id = attributes.get("operator_reference_node")
+    if (
+        not isinstance(expression, ast.Call) or not expression.args
+        or any(isinstance(argument, ast.Starred) for argument in expression.args)
+        or any(keyword.arg is None for keyword in expression.keywords)
+        or attributes.get("static_python_reference") != "AbstractTensor.cat"
+        or type(reference_id) is not int
+    ):
+        return None
+    book = current_identity_book()
+    call = node_identity_cell(graph, int(node_id))
+    callee = _occurrence_cell(graph, expression.func)
+    if call is None or callee is None:
+        return None
+    uses = []
+    use_page = book.page(STATIC_REFERENCE_USE)
+    for row in use_page.rows():
+        if row[1:] != (id(expression.func), reference_id):
+            continue
+        use = book.latest_ref(STATIC_REFERENCE_USE, row)
+        reference = book.latest_ref(INGESTION_VALUE, (row[0], reference_id))
+        if use is None or reference is None or use_page.cell(use.row, use.column).path != "AbstractTensor.cat":
+            continue
+        causes = {source for source, _ in book.edges_into(use)}
+        signatures = tuple(
+            source for source in causes if source.page == SOURCE_CALLABLE_SIGNATURE
+            and source.row[0] in causes
+            and book.latest_ref(source.page, source.row) == source
+            and book.latest_ref(source.row[0].page, source.row[0].row) == source.row[0]
+        )
+        if len(signatures) == 1 and {callee, reference} <= causes:
+            uses.append((use, signatures[0]))
+    if len(uses) != 1:
+        return None
+    (use, signature), = uses
+    descriptor = inspect.getattr_static(AbstractTensor, "cat", None)
+    if not isinstance(descriptor, staticmethod) or signature != _installed_static_tensor_cat_signature(
+        descriptor.__func__, ingest=False,
+    ):
+        return None
+
+    try:
+        arguments, arguments_cell = operands(graph, int(node_id))
+        outer, = (value for value, role in arguments if role == "arg:0")
+        outer_data = target.nodes[int(outer.row[-1])]
+        if (
+            outer.row[0] != call.row[0]
+            or node_identity_cell(graph, int(outer.row[-1])) != outer
+            or not isinstance(outer_data.get("expr_obj"), ast.Tuple)
+        ):
+            return None
+        members, members_cell = operands(graph, int(outer.row[-1]))
+    except (ValueError, KeyError):
+        return None
+    layout = book.latest_ref(_SOURCE_AGGREGATE_LAYOUT, outer.row)
+    if layout is None or not members or any(role != "elts" for _, role in members):
+        return None
+    layout_fact = book.page(_SOURCE_AGGREGATE_LAYOUT).cell(layout.row, layout.column)
+    if (layout_fact.aggregate_kind != "tuple"
+            or tuple(member.value_cell for member in layout_fact.members)
+            != tuple(member for member, _ in members)
+            or outer not in {parent for parent, _ in book.edges_into(layout)}):
+        return None
+    first = members[0][0]
+    first_id = int(first.row[-1])
+    first_value = target.nodes[first_id].get("value_id", first_id) if first_id in target else None
+    if first_value is None or first.row[0] != call.row[0] or node_identity_cell(graph, first_id) != first:
+        return None
+    first_class = book.latest_ref(_SOURCE_VALUE_CLASS, (scope, int(first_value)))
+    if (
+        first_class is None or first_class.row != (scope, int(first_value))
+        or _canonical_source_class_identity(page.cell(first_class.row, first_class.column)[0])
+        != "src.common.tensors.abstraction.AbstractTensor"
+    ):
+        return None
+
+    expected = (AbstractTensor.__module__, "AbstractTensor.cat")
+    result, result_sources = declared_return_class(book, expected)
+    if result != "src.common.tensors.abstraction.AbstractTensor":
+        return None
+    _concord_source_value_class(
+        scope, int(data.get("value_id", node_id)), result,
+        source="authored static AbstractTensor.cat result",
+        provenance=_Derived((
+            call, use, signature, arguments_cell, outer, layout, members_cell,
+            first, first_class, *result_sources,
+        )),
+    )
+    return result
+
+
+def _abstract_tensor_method_result_class(
+    graph: Any, node_id: int, data: Mapping[str, Any], scope: Any, page: Any,
+) -> str | None:
+    """Class one AbstractTensor method result by the method's declaration.
+
+    Program: ``bw_tanh``'s ``y = x.detach().tanh()`` in the palette scorer's
+    training graph.  Wrong record: a tensor method call (a node whose
+    ``tensor_candidate`` names the method, receiver in role ``operand`` or
+    ``arg:0``) had no class row, so ``g * (1 - y * y)`` and the
+    ``unbroadcast`` copy fed by it had none.  Rule: when the receiver's class
+    row is AbstractTensor and ``AbstractTensor.<method>`` declares its return
+    ``AbstractTensor``, the result is AbstractTensor, DERIVED from the node's
+    cell, the receiver's class cell and the method's
+    ``static_symbol_definition`` cell.  A method with no such declaration
+    (``sum``/``mean`` return a scalar for a full reduction) gets no class.
+    Returns the class posted, or None.
+    """
+
+    import inspect
+
+    from .abstraction import AbstractTensor
+
+    attributes = data.get("attributes") or {}
+    method_name = attributes.get("tensor_candidate")
+    if not isinstance(method_name, str) or not method_name:
+        return None
+    target = getattr(graph, "G", graph)
+    value_id = int(data.get("value_id", node_id))
+    if page.latest((scope, value_id)) is not None:
+        return None
+    if method_name == "cat":
+        static_result = _abstract_tensor_static_cat_class(graph, node_id, data, scope, page)
+        if static_result is not None:
+            return static_result
+    receiver = next((
+        int(parent) for parent, role in data.get("parents") or ()
+        if str(role) in {"operand", "arg:0"} and int(parent) in target
+    ), None)
+    if receiver is None:
+        return None
+    receiver_value = int(target.nodes[receiver].get("value_id", receiver))
+    receiver_cell = current_identity_book().latest_ref(
+        _SOURCE_VALUE_CLASS, (scope, receiver_value),
+    )
+    if receiver_cell is None:
+        return None
+    tensor = _canonical_source_class_identity(
+        f"{AbstractTensor.__module__}.{AbstractTensor.__qualname__}"
+    )
+    receiver_class = _canonical_source_class_identity(
+        page.cell(receiver_cell.row, receiver_cell.column)[0]
+    )
+    if receiver_class != tensor:
+        return None
+    method = getattr(AbstractTensor, method_name, None)
+    if method is None:
+        return None
+    try:
+        declared = inspect.signature(method).return_annotation
+    except (TypeError, ValueError):
+        return None
+    # Under ``from __future__ import annotations`` a quoted ``-> "AbstractTensor"``
+    # arrives as the text ``'AbstractTensor'`` with its quotes; read the
+    # annotation expression, not its spelling.
+    if declared is not AbstractTensor:
+        text = declared if isinstance(declared, str) else None
+        while isinstance(text, str):
+            try:
+                parsed = ast.parse(text, mode="eval").body
+            except SyntaxError:
+                return None
+            if isinstance(parsed, ast.Constant) and isinstance(parsed.value, str):
+                text = parsed.value
+                continue
+            break
+        if not (isinstance(text, str) and isinstance(parsed, ast.Name)
+                and parsed.id == AbstractTensor.__name__):
+            return None
+    definition = _static_symbol_definition_cell(method)
+    if definition is None:
+        return None
+    _concord_source_value_class(
+        scope, value_id, tensor,
+        source="AbstractTensor method result",
+        provenance=_Derived(tuple(dict.fromkeys(
+            cell for cell in (
+                node_identity_cell(graph, int(node_id)), receiver_cell,
+                definition,
+            )
+            if cell is not None
+        ))),
+    )
+    return tensor
+
+
 def _builtin_scalar_operator_class(expression: Any, operand_classes: tuple) -> str | None:
     """Python's own result class of a builtin scalar operator, or None.
 
@@ -5490,6 +5936,70 @@ def _project_iterated_mapping_key_classes(
         )
         changed = True
     return changed
+
+
+def _post_bytes_element_read_class(
+    graph: Any, node_id: int, data: Mapping, expression: ast.Subscript,
+    scope: Any,
+) -> bool:
+    """Publish ``builtins.int`` for an integer element read of bytes.
+
+    Program: ``out = bytearray(); ...; return out[len(out) - 1] + 1``
+    (issue c50fc686).  Wrong record: only a bytes *parameter* element read
+    settled, through its ABI span dtype; a local bytearray/bytes base had
+    its class but its element read had none, and the host-scalar gate
+    refused it with missing_source_value_class.  Rule: an Indexed read whose
+    base class row is builtins.bytes or builtins.bytearray and whose index
+    class row is builtins.int or builtins.bool is an int, DERIVED from the
+    read's node cell, the base class cell and the index class cell.  This
+    runs in the numeric fixed point, so a computed index (``len(out) - 1``)
+    takes its class first.  A slice, a tuple subscript (``out[0, 0]``) or
+    an index whose class is float or unknown (``out[1.5]``) gets no row and
+    stays refused at the host-scalar gate (codex 1232, 1237).
+    """
+
+    from ...compiler.concordance_declarations import SOURCE_VALUE_CLASS
+
+    if isinstance(expression.slice, (ast.Slice, ast.Tuple)):
+        return False
+    target = getattr(graph, "G", graph)
+    book = current_identity_book()
+    value_id = int(data.get("value_id", node_id))
+    if book.page(SOURCE_VALUE_CLASS).latest((scope, value_id)) is not None:
+        return False
+    parents = {
+        str(role): int(parent) for parent, role in data.get("parents") or ()
+    }
+    if set(parents) != {"base", "index"}:
+        return False
+    cells = tuple(
+        book.latest_ref(SOURCE_VALUE_CLASS, (scope, int(
+            target.nodes[parents[role]].get("value_id", parents[role])
+            if parents[role] in target else parents[role]
+        )))
+        for role in ("base", "index")
+    )
+    if any(cell is None for cell in cells):
+        return False
+    base_class, index_class = (
+        _canonical_source_class_identity(
+            book.page(SOURCE_VALUE_CLASS).cell(cell.row, cell.column)[0]
+        )
+        for cell in cells
+    )
+    if (
+        base_class not in {"builtins.bytes", "builtins.bytearray"}
+        or index_class not in {"builtins.int", "builtins.bool"}
+    ):
+        return False
+    _concord_source_value_class(
+        scope, value_id, "builtins.int",
+        source="authored bytes element read",
+        provenance=_Derived(tuple(dict.fromkeys(filter(None, (
+            node_identity_cell(graph, int(node_id)), *cells,
+        ))))),
+    )
+    return True
 
 
 def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
@@ -5732,6 +6242,20 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
                             ))),
                         )
                         changed = True
+        method_class = _abstract_tensor_method_result_class(
+            graph, int(node_id), data, scope, page,
+        )
+        if method_class is not None:
+            changed = True
+            continue
+        if (
+            isinstance(expression, ast.Subscript)
+            and str(data.get("type") or "") == "Indexed"
+        ):
+            if _post_bytes_element_read_class(
+                graph, int(node_id), data, expression, scope,
+            ):
+                changed = True
             continue
         if conditional_phi:
             roles = ("body", "orelse")
@@ -5780,15 +6304,26 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
             result_limbs = int(arm_facts[0][1])
         else:
             result_class = _builtin_scalar_operator_class(expression, operand_classes)
+        dunder_cell = None
+        if result_class is None and not conditional_phi:
+            tensor_result = _abstract_tensor_operator_class(
+                expression, operand_classes,
+            )
+            if tensor_result is not None:
+                result_class, dunder_cell = tensor_result
         if result_class is None:
             continue
         node_cell = node_identity_cell(graph, int(node_id))
         _concord_source_value_class(
             scope, value_id, result_class,
             precision_limbs=result_limbs,
-            source="conditional scalar arm classes" if conditional_phi else "builtin scalar operator result",
+            source=(
+                "conditional scalar arm classes" if conditional_phi
+                else "AbstractTensor operator result" if dunder_cell is not None
+                else "builtin scalar operator result"
+            ),
             provenance=_Derived(tuple(dict.fromkeys(
-                cell for cell in (node_cell, *operand_cells, *(
+                cell for cell in (node_cell, *operand_cells, dunder_cell, *(
                     (node_identity_cell(graph, parents["test"]),) if conditional_phi else ()
                 ))
                 if cell is not None
@@ -5796,6 +6331,55 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
         )
         changed = True
     return changed
+
+
+#: The parent multimap of the function being reduced (functions reduce one
+#: at a time): ``(root, {id(child): [parent, ...]})``.  One entry, so no
+#: function AST is pinned past the next one's reduction.
+_AST_PARENTS: list = [None]
+
+
+def _ast_parent_map(root: ast.AST) -> dict[int, list[ast.AST]]:
+    parents: dict[int, list[ast.AST]] = {}
+    for node in ast.walk(root):
+        for child in ast.iter_child_nodes(node):
+            parents.setdefault(id(child), []).append(node)
+    _AST_PARENTS[0] = (root, parents)
+    return parents
+
+
+def _ast_ancestors(root: ast.AST, target: ast.AST) -> frozenset[int]:
+    """Ids of ``target`` and of every node of ``root`` above it.
+
+    ``any(m is target for m in ast.walk(member))`` is exactly
+    ``id(member) in _ast_ancestors(root, target)`` for every ``member`` of
+    ``root``.  Each parent link used is checked against
+    ``ast.iter_child_nodes``; a link the live tree no longer has, or a
+    ``target`` the map has not seen, rebuilds the map once.
+    """
+
+    entry = _AST_PARENTS[0]
+    parents = entry[1] if entry is not None and entry[0] is root else None
+    for attempt in range(2):
+        if parents is None:
+            parents = _ast_parent_map(root)
+        found = {id(target)}
+        pending = [target]
+        stale = target is not root and id(target) not in parents
+        while pending and not stale:
+            node = pending.pop()
+            for parent in parents.get(id(node), ()):
+                if not any(child is node for child in ast.iter_child_nodes(parent)):
+                    stale = True
+                    break
+                if id(parent) not in found:
+                    found.add(id(parent))
+                    pending.append(parent)
+        if not stale and (target is root or id(root) in found):
+            return frozenset(found)
+        parents = None
+    # The rebuilt map is the live tree; a target outside it has no ancestors.
+    return frozenset({id(target)})
 
 
 def _builtin_int_operator_range(
@@ -7873,6 +8457,7 @@ def _normalize_lexical_values(
         str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]
     ] | None = None,
     closure_environment_cells: dict | None = None,
+    resolved_definitions: Mapping[int, ast.AST] | None = None,
 ) -> dict[int, tuple[str, ...]]:
     """Resolve unique lexical occurrences into a monotonic value DAG.
 
@@ -7937,7 +8522,8 @@ def _normalize_lexical_values(
         ownership_frontier.extend((child, child_owner) for child in ast.iter_child_nodes(member))
     ingestion_definitions: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     loop_target_bindings_by_ast: dict[int, int] = {}
-    static_reference_nodes: dict[tuple[int, str], int] = {}
+    comprehension_iterator_values: dict[int, int] = {}
+    static_reference_nodes: dict[tuple[int, int | None, str], int] = {}
     first_class_function_nodes: dict[int, int] = {}
     # StaticReference node -> the definition cell its row derives from; every
     # use row cites it (edges lane C).
@@ -7974,11 +8560,65 @@ def _normalize_lexical_values(
     storing_call_values: set[int] = set()
     storing_call_effects: dict[int, list[int]] = {}
     #: For each loop being reduced, innermost last: the names a call in the
-    #: body may store into, and the values they hold at loop entry.  A call
-    #: later in the body stores before the next iteration's read.
+    #: body may store into, the values they hold at loop entry, and the
+    #: loop's own node.  A call later in the body stores before the next
+    #: iteration's read.
     loop_body_storing_receivers: list[
-        tuple[frozenset[str], frozenset[int]]
+        tuple[frozenset[str], frozenset[int], int]
     ] = []
+
+    def loop_stores_into(
+        name: Any, receiver: int,
+        names: frozenset[str], values: frozenset[int], depth: int,
+    ) -> bool:
+        """Whether one open loop's storing call may reach this receiver.
+
+        Program: Studio ``trace_bounce``'s ``rd = vec3(...)`` built in the
+        bounce loop and read on the next line (``rd.x * n.x``), while a call
+        later in that loop may store into ``rd``.  Wrong record: the read
+        was refused (record_stored_by_call) by the name alone.  Rule: a
+        record constructed in the loop's own body is a fresh object each
+        iteration; a call reaches it only once it is passed, which the
+        receiver's own storing-call record decides.  A receiver from
+        before the loop (or carried by it) is still reached by name.
+        """
+
+        if record_built_in_loop(name, receiver, depth):
+            return False
+        return name in names or int(receiver) in values
+
+    def record_built_in_loop(name: Any, receiver: int, depth: int) -> bool:
+        """Whether ``name``'s binding to ``receiver`` is executed by the open
+        loop at ``depth`` (or one nested in it), as the book records it.
+
+        The binding's own ``name_binding`` row names its value; the
+        ``name_binding_loop_owner`` row beside it names the loop whose body
+        executes it.  Such a record is a fresh object each iteration of that
+        loop: nothing that loop did on an earlier iteration reaches it.
+        """
+
+        from ...compiler.concordance_declarations import (
+            NAME_BINDING_LOOP_OWNER,
+        )
+
+        if not isinstance(name, str):
+            return False
+        open_loops = {
+            int(loop)
+            for _names, _values, loop in loop_body_storing_receivers[depth:]
+        }
+        book = current_identity_book()
+        binding_page = book.page(_NAME_BINDING)
+        owner_page = book.page(NAME_BINDING_LOOP_OWNER)
+        for version in range(len(identity_bindings.get(name, ())) - 1, -1, -1):
+            row = (ingestion_read_scope, name, version)
+            binding = binding_page.latest(row)
+            bound = getattr(binding, "value_id", None)
+            if bound is None or int(bound) != int(receiver):
+                continue
+            owner = owner_page.latest(row)
+            return isinstance(owner, int) and int(owner) in open_loops
+        return False
     storing_definitions = dict(authored_definitions_by_name or {})
     #: ``acc.add`` in ``acc.add(b)`` is a method lookup, not a field read.
     method_lookup_ids = {
@@ -8036,9 +8676,56 @@ def _normalize_lexical_values(
             if not (isinstance(node, ast.Name) and node.id == name):
                 continue
             if isinstance(node.ctx, (ast.Store, ast.Del)):
-                stores = True
-                break
+                # Program: Studio ``studio_boundary_step(t, rd, ...)`` does
+                # ``rd = vec3(...)``.  Rebinding (or unbinding) the local
+                # name gives it another object; the caller's record is not
+                # touched.  Only ``name += ...`` (an in-place ``__iadd__``)
+                # may store into it.
+                if isinstance(parents.get(id(node)), ast.AugAssign):
+                    stores = True
+                    break
+                continue
             attribute = parents.get(id(node))
+            # Program: Studio ``splat_segment_multiscale(a, b, ...)`` hands
+            # ``b`` straight on to ``splat_segment_spectral(a, b, ...)``,
+            # which only reads its fields.  Wrong record: a bare name passed
+            # to a call was an escape, so ``b`` (and every caller's record
+            # passed through it) "may store", and the tracer's later
+            # ``hp.x`` refused (record_stored_by_call).  Rule: a bare
+            # argument may store exactly when the callee's own parameter at
+            # that position or keyword may (``callee_may_store``; an
+            # unknown callee still may).
+            call = parents.get(id(attribute)) if isinstance(
+                attribute, ast.keyword,
+            ) else attribute
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(node.ctx, ast.Load)
+                and call.func is not node
+            ):
+                callee = (
+                    call.func.id if isinstance(call.func, ast.Name)
+                    else call.func.attr
+                    if isinstance(call.func, ast.Attribute) else None
+                )
+                if isinstance(attribute, ast.keyword):
+                    forwarded_store = (
+                        callee is None or attribute.arg is None
+                        or callee_may_store(callee, keyword=attribute.arg)
+                    )
+                else:
+                    position = next((
+                        index for index, argument in enumerate(call.args)
+                        if argument is node
+                    ), None)
+                    forwarded_store = (
+                        callee is None or position is None
+                        or callee_may_store(callee, position=position)
+                    )
+                if forwarded_store:
+                    stores = True
+                    break
+                continue
             if not (
                 isinstance(attribute, ast.Attribute)
                 and attribute.value is node
@@ -8140,6 +8827,19 @@ def _normalize_lexical_values(
     #: carried binding ``name.field`` (initial, body-exit value), exactly as
     #: a rebound name is carried.
     loop_field_entry_values: list[dict[tuple[int, str], tuple[str, int]]] = []
+    #: Per loop being reduced, innermost last: ``name -> pre-loop tuple value
+    #: id`` for the names the loop carries by member
+    #: (``loop_carried_tuple_names``).  At the loop exit each member the body
+    #: changed becomes a carried binding ``name[k]`` (initial member,
+    #: body-exit member), exactly as a record field is carried ``name.field``.
+    loop_tuple_entry_values: list[dict[str, int]] = []
+    #: ``(name, tuple value id)`` while a loop that carries ``name`` by member
+    #: is being reduced and ``name`` still holds its entry tuple: a read
+    #: ``name[k]`` there is the read of binding ``name[k]``.
+    loop_carried_tuple_entries: set[tuple[str, int]] = set()
+    #: Exit tuple value id -> the carried name it continues.  Its member
+    #: ``k`` is the loop's exit value of binding ``name[k]``.
+    loop_exit_tuple_bindings: dict[int, str] = {}
 
     def loop_may_change_field(name: Any, attr: str, receiver: int) -> bool:
         """Whether an open loop may rebind ``name.attr`` on a later iteration.
@@ -8157,11 +8857,19 @@ def _normalize_lexical_values(
             return False
         if not isinstance(name, str):
             return True
+        # A record constructed in a loop's own body is a fresh object each
+        # iteration (``record_built_in_loop``): that loop's field writes are
+        # this iteration's, read through the field-state cursor like any
+        # straight-line write, not a change carried from a previous one.
         return any(
-            (name, str(attr)) in writes for writes in loop_body_field_writes
+            (name, str(attr)) in writes
+            and not record_built_in_loop(name, receiver, depth)
+            for depth, writes in enumerate(loop_body_field_writes)
         ) or any(
-            name in names or int(receiver) in values
-            for names, values in loop_body_storing_receivers
+            loop_stores_into(name, receiver, names, values, depth)
+            for depth, (names, values, _loop) in enumerate(
+                loop_body_storing_receivers
+            )
         )
 
     def concord_carried_field_read(
@@ -8191,13 +8899,18 @@ def _normalize_lexical_values(
             ),
         )
 
-    def constructed_field_value(name: str, attr: str) -> int | None:
+    def constructed_field_value(
+        name: str | None, attr: str, *, receiver: int | None = None,
+        exact_operand: bool = False,
+    ) -> int | None:
         """The current value of field ``attr`` of the record ``name`` this
         function constructed: the field-state cursor's value, else the
         constructor argument that initialised it.  None when neither is
-        known (no constructor schema, a nested call)."""
-
-        receiver = environment.get(name)
+        known (no constructor schema, a nested call).  ``receiver`` names the
+        record by its value instead of its name; ``exact_operand`` answers
+        the constructor's operand edge (see below)."""
+        if receiver is None:
+            receiver = environment.get(name)
         if not isinstance(receiver, int) or receiver not in graph.G:
             return None
         receiver_data = graph.G.nodes[int(receiver)]
@@ -8227,6 +8940,28 @@ def _normalize_lexical_values(
             # is not the constructor's argument order (``self.b = a``).
             return None
         field_names = tuple(map(str, dict(matching[0].get("fields") or {})))
+        if exact_operand:
+            # The constructor's operand edge for the field (``kw:<field>``
+            # or the field's position), read through the declared edge
+            # roles exactly as the field-read path reads it (``_set_operands``
+            # writes these edges with the operand-position rows): the value
+            # the field was initialised with, never the argument re-read in
+            # a later environment.  Answers ``(value, None)``.
+            from ...transmogrifier.graph.edge_roles import (
+                keyword_arguments as _keyword_arguments,
+                ordered_arguments as _ordered_arguments,
+            )
+
+            parents = tuple(receiver_data.get("parents") or ())
+            operand = _keyword_arguments(parents).get(attr)
+            if operand is None and attr in field_names:
+                positional = _ordered_arguments(parents)
+                position = field_names.index(attr)
+                if position < len(positional):
+                    operand = positional[position]
+            if isinstance(operand, int) and int(operand) in graph.G:
+                return int(operand), None
+            return None
         field_expression = next((
             keyword.value for keyword in construction.keywords
             if keyword.arg == attr
@@ -8691,6 +9426,19 @@ def _normalize_lexical_values(
     if navigation_table is None:
         navigation_table = build_class_navigation_table(graph)
         graph.G.graph["_class_navigation_table"] = navigation_table
+    # The ClassDef's lexical binding and its semantic identity are both in
+    # Map IR. A retained imported class can have a local binding spelling
+    # while its constructor and method receiver share the authored identity.
+    source_class_objects = {}
+    source_class_identities = {}
+    for object_map in (graph.G.graph.get("map_ir") or {}).get("objects", ()):
+        source_class_objects.setdefault(object_map["class_name"], []).append(
+            object_map
+        )
+        if object_map["class_node_id"] is not None:
+            source_class_identities[tuple(object_map["class_node_id"][:2])] = (
+                object_map["class_identity"]
+            )
     parameter_class_names: dict[str, str] = {}
     parameter_contract_declared: set[str] = set()
     parameter_numeric_descriptors: dict[str, NumericFeatureDescriptor] = {}
@@ -8746,6 +9494,23 @@ def _normalize_lexical_values(
         "str": "builtins.str",
         "builtins.str": "builtins.str",
     }
+    # Program: the entry type matrix (``def root(a)`` compiled with ``a:
+    # int8``, ``a: float64``...).  Wrong record: a fixed-width scalar
+    # annotation named no class here, so the formal had no
+    # SOURCE_VALUE_CLASS, no VALUE_TYPE_ABI row and no posted physical
+    # dtype, and the C lane refused it (scalar-physical-layout-unproven)
+    # while ``a: int`` compiled.  Rule: a declared fixed-width scalar layout
+    # name is the Python class of its kind; its width stays in the scalar
+    # receipt (``_authored_annotation_field_receipt``).
+    from ...transmogrifier.dtype_layout import DTYPES as _SCALAR_LAYOUTS
+
+    for _layout_name, _layout in _SCALAR_LAYOUTS.items():
+        _kind_class = {
+            "int": "builtins.int", "uint": "builtins.int",
+            "float": "builtins.float", "bool": "builtins.bool",
+        }.get(_layout.kind)
+        if _kind_class is not None:
+            primitive_class_identities.setdefault(str(_layout_name), _kind_class)
 
     local_class_declarations: dict[str, tuple[str, Any]] = {}
     local_scalar_declarations: dict[str, tuple[str, Any]] = {}
@@ -9114,6 +9879,46 @@ def _normalize_lexical_values(
             elif element_identity in known_class_identities:
                 parameter_sequence_element_classes[argument.arg] = str(
                     element_identity
+                )
+        # Issue c2a20f27.  Program: ``def total(rows: Sequence[Row])`` then
+        # ``for row in rows: result += row.value``.  ``typing.Sequence`` has
+        # origin ``collections.abc.Sequence``, which names no concrete
+        # aggregate, so no aggregate_kind is claimed (the record-sequence
+        # ABI owns the storage).  Its element annotation is still the exact
+        # authority for the class of each iterated value: publish it when it
+        # names one known class.  Optional, union or unknown elements, and
+        # any other protocol, publish nothing.
+        # The protocol may be spelled qualified, ``typing.Sequence[Row]``:
+        # resolve the attribute chain from its root name in the static
+        # bindings, one getattr per segment.  An unbound root or a missing
+        # attribute resolves to nothing and publishes nothing.
+        def static_annotation_object(node: ast.AST) -> Any:
+            if isinstance(node, ast.Name):
+                return (static_bindings or {}).get(node.id)
+            if isinstance(node, ast.Attribute):
+                owner = static_annotation_object(node.value)
+                return (
+                    None if owner is None
+                    else getattr(owner, node.attr, None)
+                )
+            return None
+
+        if (
+            aggregate_kind is None
+            and isinstance(aggregate_annotation, ast.Subscript)
+            and isinstance(
+                aggregate_annotation.value, (ast.Name, ast.Attribute)
+            )
+            and isinstance(aggregate_annotation.slice, ast.Name)
+            and aggregate_annotation.slice.id in known_class_identities
+        ):
+            from collections.abc import Sequence as abc_sequence
+            from typing import get_origin
+
+            protocol = static_annotation_object(aggregate_annotation.value)
+            if (get_origin(protocol) or protocol) is abc_sequence:
+                parameter_sequence_element_classes[argument.arg] = str(
+                    aggregate_annotation.slice.id
                 )
     if statement.args.vararg is not None:
         # ``def _header(*values: int)`` declares one tuple-valued formal;
@@ -9484,6 +10289,27 @@ def _normalize_lexical_values(
                     activity_book.edges_into(identity)
                     if source.page == SOURCE_SPAN
                 )
+                if not occurrences:
+                    # Program: ``sorted(item ... for item in axis)`` in the
+                    # rejected ``elif`` of backward_registry.expand_reduction.
+                    # Wrong record: the loop-target Input derives from the
+                    # target Name's own ingestion cell (bind_loop_target),
+                    # not from a SOURCE_SPAN, so it was taken for a
+                    # source-free capture and bound to FunctionDef.entry; the
+                    # rejected arm's membership never named it, the fold left
+                    # it resident, and the host-scalar freeze refused it
+                    # (tests/test_llvm_training_runtime, 2026-11-22, case
+                    # 9f272724).  Rule: an Input derived from an authored
+                    # occurrence's ingestion cell owns that occurrence's
+                    # activity; only an Input with no such derivation is
+                    # source-free.
+                    occurrences = tuple(dict.fromkeys(
+                        span
+                        for source, _stage in activity_book.edges_into(identity)
+                        if source.page == _INGESTION_VALUE
+                        for span, _span_stage in activity_book.edges_into(source)
+                        if span.page == SOURCE_SPAN
+                    ))
                 if len(occurrences) == 1:
                     bind_activity(
                         identity, value_class_scope, occurrences[0],
@@ -9614,6 +10440,45 @@ def _normalize_lexical_values(
             "source_aggregate_layout_row"
         ] = row
         return cell
+
+    def collect_variadic_input(call, call_id, definition, inputs):
+        from ...compiler.call_argument_binding import positional_variadic_tail
+        formal = definition.args.vararg
+        tail = positional_variadic_tail(call, definition.args, inputs)
+        if not tail:
+            return  # The agreed omitted-argument default is the empty tuple.
+        leaves, roles = zip(*tail)
+        original_slots = tuple(aggregate_position_cell(call_id, role, 0) for role in roles)
+        if any(slot is None for slot in original_slots):
+            raise ValueError("variadic input lacks an authored call operand position")
+        call_attrs = graph.G.nodes[call_id].setdefault("attributes", {})
+        prior = call_attrs.get("variadic_positional_value")
+        packed_inputs = tuple((v, r) for v, r in inputs if r not in roles)
+        if prior is not None:
+            old_attrs = graph.G.nodes[prior]["attributes"]
+            if old_attrs["aggregate_leaf_value_ids"] != leaves or old_attrs["variadic_positional_parameter"] != formal.arg:
+                raise ValueError("variadic call operand identities changed after collection")
+            _replace_inputs(graph, call_id, packed_inputs + ((prior, f"variadic:{formal.arg}"),))
+            return
+        packed = new_node("Tuple", "positional variadic tuple",
+                          parents=tuple((value, "elts") for value in leaves), source=call,
+                          source_cell=(*original_slots, _post_source_span(formal)),
+                          attributes={"producer_kind": "aggregate", "aggregate_kind": "tuple",
+                                      "aggregate_leaf_value_ids": leaves, "sequence_column_count": 1,
+                                      "sequence_writable": False, "variadic_positional_parameter": formal.arg})
+        members = []
+        for index, (member, original) in enumerate(zip(leaves, original_slots)):
+            cell = node_identity_cell(graph, member)
+            position = aggregate_position_cell(packed, "elts", index)
+            if cell is None or position is None:
+                raise ValueError("variadic input lacks its tuple member identity")
+            members.append(_SourceAggregateMember(int(member), cell, (original, position)))
+        layout = post_source_aggregate_layout(packed, "tuple", tuple(members))
+        _concord_source_value_class(value_class_scope, packed, "builtins.tuple",
+                                   source="authored variadic positional binding",
+                                   provenance=_Derived((layout,)))
+        call_attrs["variadic_positional_value"] = packed
+        _replace_inputs(graph, call_id, packed_inputs + ((packed, f"variadic:{formal.arg}"),))
 
     def source_aggregate_layout(value_id: int):
         row = (value_class_scope, int(value_id))
@@ -9870,7 +10735,13 @@ def _normalize_lexical_values(
                 annotation_cell.row, annotation_cell.column,
             )
         )
-        if numeric_descriptor is None and annotation_fact is not None:
+        is_positional_tail = statement.args.vararg is not None and statement.args.vararg.arg == name
+        if is_positional_tail:
+            # The arg annotation is the element's class; the formal is the
+            # collected tuple even when called with just one integer.
+            class_identity = "builtins.tuple"
+            numeric_descriptor = None
+        elif numeric_descriptor is None and annotation_fact is not None:
             numeric_descriptor = numeric_feature_descriptor(annotation_fact)
         if class_identity is None and numeric_descriptor is not None:
             class_identity = str(numeric_descriptor.type_name)
@@ -9879,6 +10750,7 @@ def _normalize_lexical_values(
                 str(annotation_fact)
             )
         receiver_class_proof: tuple = ()
+        receiver_class_identity = None
         if (class_identity is None and method_owner is not None
                 and name == receiver_formal):
             # Program: the AbstractTensor YoungMan; ``__init__`` writes
@@ -9911,6 +10783,9 @@ def _normalize_lexical_values(
             if method_cell is not None and owner_class_cell is not None and not subclassed:
                 class_identity = str(method_owner)
                 receiver_class_proof = (method_cell, owner_class_cell)
+                receiver_class_identity = source_class_identities.get(
+                    owner_class_cell.row
+                )
         if class_identity is not None:
             # A typed parameter already IS an instance of its declared class.
             # ``class_ref`` has the narrower, executable meaning "this node
@@ -9972,6 +10847,16 @@ def _normalize_lexical_values(
                     "mapping_value_class_ref": str(value_class),
                     "mapping_value_annotation_cell": annotation_cell,
                 })
+        elif parameter_sequence_element_classes.get(name) is not None:
+            # A protocol-annotated sequence (``Sequence[Row]``) declares its
+            # element class without an aggregate kind; the loop binding
+            # projects SOURCE_VALUE_CLASS from this cell.
+            attributes.update({
+                "sequence_element_class_ref": str(
+                    parameter_sequence_element_classes[name]
+                ),
+                "sequence_element_annotation_cell": annotation_cell,
+            })
         scalar_parameters = tuple(
             graph.G.graph.get("scalar_parameters") or ()
         )
@@ -10019,7 +10904,7 @@ def _normalize_lexical_values(
         # Same program/rule as ``canonical_known_class_identities``: a
         # spelling admitted from ``known_class_identities`` posts as its
         # canonical identity (every admitted spelling has one by construction).
-        posted_class_identity = (
+        posted_class_identity = receiver_class_identity or (
             canonical_known_class_identities[class_identity]
             if class_identity in canonical_known_class_identities
             and numeric_descriptor is None
@@ -10412,7 +11297,7 @@ def _normalize_lexical_values(
         )
 
     def post_static_reference_use(
-        occurrence: Any, node_id: int, path: str,
+        occurrence: Any, node_id: int, path: str, target: Any = None,
     ) -> int:
         """One ``static_reference_use`` row for the authored occurrence that
         resolved to the shared StaticReference ``node_id`` (edges lane C):
@@ -10428,11 +11313,25 @@ def _normalize_lexical_values(
         use_cell = _occurrence_cell(graph, occurrence)
         if use_cell is None:
             return node_id
+        definition = static_reference_definition_cells.get(int(node_id))
+        signature = (
+            _installed_static_tensor_cat_signature(target) if path == "AbstractTensor.cat" else None
+        )
+        if signature is not None and signature.row[0] != definition:
+            signature = None
+        factory_sources = ()
+        if path == "_tensor":
+            from ...compiler.native_tensor_family import numpy_factory_definition_sources
+            factory_sources = numpy_factory_definition_sources(
+                target, book=current_identity_book(),
+            )
         cells = tuple(dict.fromkeys(
             cell for cell in (
                 use_cell,
-                static_reference_definition_cells.get(int(node_id)),
+                definition,
                 _posted_node_identity_cell(graph, int(node_id)),
+                signature,
+                *factory_sources,
             )
             if cell is not None
         ))
@@ -10453,19 +11352,24 @@ def _normalize_lexical_values(
         ``static_symbol_definition`` row), and every use posts its own
         ``static_reference_use`` row from ``reference.occurrence``."""
 
-        key = (id(reference.value), reference.path)
+        target = reference.value
+        if inspect.ismethod(target) and isinstance(target.__self__, type):
+            # Each class attribute read creates a new bound method object.
+            # Its function and bound receiver identify the same callable.
+            key = (id(target.__func__), id(target.__self__), reference.path)
+        else:
+            key = (id(target), None, reference.path)
         existing = static_reference_nodes.get(key)
         if existing is not None and existing in graph.G:
             cached = graph.G.nodes[existing]
             if (cached.get("type") == "StaticReference" and
                     (cached.get("attributes") or {}).get("static_python_reference") == reference.path):
                 return post_static_reference_use(
-                    reference.occurrence, existing, reference.path,
+                    reference.occurrence, existing, reference.path, target,
                 )
         # Lexical normalization can remove an already-resolved reference
         # projection. Recreate its compiler symbol from the real reference;
         # the cache must never publish a removed or repurposed graph node.
-        target = reference.value
         target_name = str(getattr(target, "__name__", ""))
         class_descriptor = graph.G.graph.get("class_table", {}).get(
             target_name
@@ -10559,7 +11463,7 @@ def _normalize_lexical_values(
             static_reference_definition_cells[int(node_id)] = definition_cell
         static_reference_nodes[key] = node_id
         return post_static_reference_use(
-            reference.occurrence, node_id, reference.path,
+            reference.occurrence, node_id, reference.path, target,
         )
 
     def post_intrinsic_parameter_defaults(
@@ -10630,7 +11534,7 @@ def _normalize_lexical_values(
             defaults[str(name)] = receipt
 
     def first_class_function_node(
-        name: str, reference: Any, *, occurrence: Any = None,
+        name: str, reference: Any, *, occurrence: Any = None, target: Any = None,
     ) -> int:
         """Represent a source function used as data by its table address.
 
@@ -10642,7 +11546,7 @@ def _normalize_lexical_values(
         address = int(reference.address)
         existing = first_class_function_nodes.get(address)
         if existing is not None:
-            return post_static_reference_use(occurrence, existing, name)
+            return post_static_reference_use(occurrence, existing, name, target)
         definition_cell = function_address_cell(address)
         node_id = new_node(
             "StaticReference",
@@ -10660,7 +11564,7 @@ def _normalize_lexical_values(
         # ``function_address`` row and the node's own cell (plan 60, 3.8).
         post_callable_identity(int(node_id), address)
         first_class_function_nodes[address] = node_id
-        return post_static_reference_use(occurrence, node_id, name)
+        return post_static_reference_use(occurrence, node_id, name, target)
 
     def post_callable_identity(
         node_id: int,
@@ -10966,9 +11870,16 @@ def _normalize_lexical_values(
         target_attributes = graph.G.nodes[int(target_value)].setdefault(
             "attributes", {}
         )
+        # CompressedTable._pack iterates its annotated _tiles field. Its
+        # local CompressedTile name and decode's receiver have one declaration.
+        declaration = _field_element_class_declaration(
+            field_state_book, annotation_cell, class_identity,
+        )
+        if declaration is not None:
+            class_identity = ".".join(declaration.row)
         target_attributes["result_class_ref"] = str(class_identity)
         sources = tuple(dict.fromkeys(filter(None, (
-            annotation_cell,
+            annotation_cell, declaration,
             node_identity_cell(graph, int(iterator_value)),
             node_identity_cell(graph, int(target_value)),
         ))))
@@ -11261,7 +12172,21 @@ def _normalize_lexical_values(
         deliberately not stamped as globally non-None.
         """
 
+        # Program: the whole-program bootstrap's topology reduction, 55 of
+        # 838 functions in 4h53m (py-spy: every frame in this ``walk``).
+        # Wrong record: ``contains(member, target)`` re-walked ``member``'s
+        # whole subtree, at every statement of every nesting level, for every
+        # guarded expression the reducer resolves.  Rule: ``member`` contains
+        # ``target`` exactly when it is ``target`` or one of its ancestors.
+        # The ancestors come from one parent multimap of the function (AST
+        # nodes may be shared), and every link is re-verified against the
+        # live tree when used, so a rewritten tree rebuilds the map rather
+        # than answering from a stale one.
+        ancestors = _ast_ancestors(statement, target)
+
         def contains(root: ast.AST, sought: ast.AST) -> bool:
+            if sought is target:
+                return id(root) in ancestors
             return any(member is sought for member in ast.walk(root))
 
         receiver_attributes = (
@@ -11347,6 +12272,7 @@ def _normalize_lexical_values(
                                 )))),
                             )
                     continue
+                visited_arm = None
                 if isinstance(member, ast.If):
                     matched = guard(member.test)
                     in_body = any(contains(child, target) for child in member.body)
@@ -11370,13 +12296,17 @@ def _normalize_lexical_values(
                                     class_cell,
                                 ),
                             )))
-                    nested = walk(list(
-                        member.body if in_body else member.orelse
-                    ))
+                    visited_arm = member.body if in_body else member.orelse
+                    nested = walk(list(visited_arm))
                     if nested[0] is not None:
                         return nested
                 for field_name in ("body", "orelse", "finalbody"):
                     nested_block = getattr(member, field_name, None)
+                    # Twelve nested Ifs in the bootstrap reproducer caused
+                    # 8,191 walk calls without a refinement. Only other blocks
+                    # remain to check, including a shared target's opposite arm.
+                    if nested_block is visited_arm:
+                        continue
                     if isinstance(nested_block, list) and any(
                         contains(child, target) for child in nested_block
                     ):
@@ -11759,6 +12689,61 @@ def _normalize_lexical_values(
                             "materializer_node_id": node_id,
                         })
                         attributes["loop_iteration_outputs"] = tuple(outputs)
+                # Issue c2a20f27.  Program: ``selected = [row for row in rows
+                # if row.kind == 'keep']`` then ``for row in selected:
+                # result += row.value``.  A comprehension whose element is
+                # its own loop target emits the iterated elements unchanged,
+                # so its result carries the iterable's declared element class
+                # from the same annotation cell.  Any other element
+                # expression, or an iterable with no declared element class,
+                # publishes nothing here.
+                if (
+                    isinstance(expression, (ast.ListComp, ast.SetComp))
+                    and isinstance(expression.elt, ast.Name)
+                    and isinstance(value_id, int)
+                    and node_id in graph.G
+                ):
+                    for generator in reversed(expression.generators):
+                        if not (
+                            isinstance(generator.target, ast.Name)
+                            and generator.target.id == expression.elt.id
+                        ):
+                            continue
+                        iterated = comprehension_iterator_values.get(
+                            id(generator)
+                        )
+                        if (
+                            loop_target_bindings_by_ast.get(
+                                id(generator.target)
+                            ) == int(value_id)
+                            and iterated is not None
+                            and iterated in graph.G
+                        ):
+                            iterated_attributes = (
+                                graph.G.nodes[iterated].get("attributes")
+                                or {}
+                            )
+                            element_class = iterated_attributes.get(
+                                "sequence_element_class_ref"
+                            )
+                            element_cell = iterated_attributes.get(
+                                "sequence_element_annotation_cell"
+                            )
+                            if (
+                                element_class is not None
+                                and element_cell is not None
+                            ):
+                                graph.G.nodes[node_id].setdefault(
+                                    "attributes", {}
+                                ).update({
+                                    "sequence_element_class_ref": str(
+                                        element_class
+                                    ),
+                                    "sequence_element_annotation_cell": (
+                                        element_cell
+                                    ),
+                                })
+                        break
             for name in comprehension_target_names:
                 if name in shadowed_bindings:
                     environment[name] = shadowed_bindings[name]
@@ -11965,6 +12950,10 @@ def _normalize_lexical_values(
             return node_id if node_id in graph.G else None
         if isinstance(expression, ast.comprehension):
             iterator_value = resolve_expression(expression.iter)
+            if isinstance(iterator_value, int):
+                comprehension_iterator_values[id(expression)] = int(
+                    iterator_value
+                )
             bind_loop_target(expression.target)
             concord_iterated_target_class(
                 iterator_value, expression.target,
@@ -12050,10 +13039,15 @@ def _normalize_lexical_values(
                     and function_reference is not None
                 ):
                     _remove_node(graph, node_id)
+                    static_target = None
+                    if expression.id == "_tensor" and inspect.isfunction(static_value):
+                        source_identity = static_value.__module__, static_value.__qualname__
+                        lexical_target = function_table.reference_by_source_identity(source_identity)
+                        if lexical_target == function_reference:
+                            static_target = static_value
                     return first_class_function_node(
-                        expression.id,
-                        function_reference,
-                        occurrence=expression,
+                        expression.id, function_reference,
+                        occurrence=expression, target=static_target,
                     )
                 if (
                     producer_id is None
@@ -12311,9 +13305,13 @@ def _normalize_lexical_values(
                     and (
                         int(receiver) in storing_call_values
                         or any(
-                            str(expression.value.id) in names
-                            or int(receiver) in values
-                            for names, values in loop_body_storing_receivers
+                            loop_stores_into(
+                                str(expression.value.id), int(receiver),
+                                names, values, depth,
+                            )
+                            for depth, (names, values, _loop) in enumerate(
+                                loop_body_storing_receivers
+                            )
                         )
                     )
                 )
@@ -12359,6 +13357,13 @@ def _normalize_lexical_values(
                             graph, int(attribute_id), int(current_value)
                         )
                         return int(current_value)
+                # Program: the Studio tracer's ``emit_pkt = vec4(...)``
+                # built in the bounce loop, then ``emit_pkt.z *= w`` under an
+                # ``if``.  Wrong record: the loop writes ``emit_pkt.z``, so
+                # the read was refused as a field the loop carries with no
+                # merge.  Rule: a record constructed in a loop's own body is
+                # a fresh object each iteration (``loop_stores_into``); that
+                # loop rewrites none of its fields from a previous one.
                 rewritten_by_enclosing_loop = (
                     isinstance(expression.value, ast.Name)
                     and any(
@@ -12366,9 +13371,12 @@ def _normalize_lexical_values(
                         in writes
                         and (int(receiver), str(expression.attr))
                         not in entries
-                        for writes, entries in zip(
-                            loop_body_field_writes, loop_field_entry_values,
+                        and not record_built_in_loop(
+                            str(expression.value.id), int(receiver), depth,
                         )
+                        for depth, (writes, entries) in enumerate(zip(
+                            loop_body_field_writes, loop_field_entry_values,
+                        ))
                     )
                 )
                 if (
@@ -12425,8 +13433,44 @@ def _normalize_lexical_values(
                         position = field_names.index(expression.attr)
                         if position < len(receiver_expression.args):
                             field_expression = receiver_expression.args[position]
+                    # Program: ``u = vec2(u.x * k, u.y * k)`` then ``u.x``.
+                    # Wrong record: the field's value was found by resolving
+                    # the constructor's argument AST again, in the CURRENT
+                    # environment, where ``u`` already names this
+                    # constructor, so ``u.x`` resolved through itself
+                    # without end (and a rebound argument name would have
+                    # been read at its later value).  Rule: the argument the
+                    # constructor was built from is its own operand edge
+                    # (``kw:<field>`` or the field's position), already the
+                    # producer resolved at construction.
+                    from ...transmogrifier.graph.edge_roles import (
+                        keyword_arguments as _keyword_arguments,
+                        ordered_arguments as _ordered_arguments,
+                    )
+
+                    constructor_parents = tuple(
+                        receiver_data.get("parents") or ()
+                    )
+                    constructed_operand = _keyword_arguments(
+                        constructor_parents,
+                    ).get(expression.attr)
+                    if (
+                        constructed_operand is None
+                        and expression.attr in field_names
+                    ):
+                        positional_operands = _ordered_arguments(
+                            constructor_parents,
+                        )
+                        position = field_names.index(expression.attr)
+                        if position < len(positional_operands):
+                            constructed_operand = positional_operands[position]
                     if field_expression is not None:
-                        field_value = resolve_expression(field_expression)
+                        field_value = (
+                            int(constructed_operand)
+                            if isinstance(constructed_operand, int)
+                            and int(constructed_operand) in graph.G
+                            else resolve_expression(field_expression)
+                        )
                         if isinstance(field_value, int) and (
                             constructed_state is None
                             or _cell_node_id(constructed_state.value)
@@ -13359,15 +14403,49 @@ def _normalize_lexical_values(
                 if "precision" not in _NUMERIC_TYPE_FEATURES.get(
                     str(expression.func.id), frozenset(),
                 ):
+                    from ...compiler.concordance_declarations import CLASS_DECLARATION
+
+                    class_objects = source_class_objects.get(expression.func.id, ())
+                    if len(class_objects) > 1:
+                        # A pursued tree can retain identically spelled
+                        # classes from different modules. Prefer the exact
+                        # static binding, or a declaration in this module's
+                        # own top-level lexical namespace.
+                        static_class = static_bindings.get(expression.func.id)
+                        binding_row = (
+                            (static_class.__module__, static_class.__qualname__)
+                            if isinstance(static_class, type)
+                            else (value_class_scope[0], expression.func.id)
+                        )
+                        class_objects = tuple(
+                            record for record in class_objects
+                            if record["class_node_id"] is not None
+                            and tuple(record["class_node_id"][:2]) == binding_row
+                        )
+                    if len(class_objects) != 1:
+                        raise ValueError(
+                            f"source class construction {expression.func.id!r} "
+                            "requires one ingested class declaration"
+                        )
+                    object_map = class_objects[0]
+                    class_row = object_map["class_node_id"]
+                    class_cell = (
+                        current_identity_book().latest_ref(
+                            CLASS_DECLARATION, tuple(class_row[:2]),
+                        )
+                        if class_row is not None else None
+                    )
+                    if class_cell is None or construction_cell is None:
+                        raise ValueError(
+                            f"source class construction {expression.func.id!r} "
+                            "lacks its exact value or class declaration"
+                        )
                     _concord_source_value_class(
                         value_class_scope,
                         int(node_id),
-                        str(expression.func.id),
+                        object_map["class_identity"],
                         source="source class construction",
-                        provenance=(
-                            _Derived((construction_cell,))
-                            if construction_cell is not None else None
-                        ),
+                        provenance=_Derived((construction_cell, class_cell)),
                     )
             if (
                 isinstance(expression.func, ast.Attribute)
@@ -14180,6 +15258,14 @@ def _normalize_lexical_values(
                     graph, node_id, tuple(resolved_inputs),
                     fork_from=receiver_fork or None,
                 )
+                # The lexical call's argument slots now have their exact source
+                # bindings. A known positional variadic formal collects those
+                # ordered values into one immutable tuple for the callee.
+                if callee_reference is not None and isinstance(expression.func, ast.Name):
+                    target = function_table.entry(int(callee_reference))
+                    definition = (resolved_definitions or {}).get(target.metadata.get("source_node"))
+                    if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)) and definition.args.vararg:
+                        collect_variadic_input(expression, node_id, definition, resolved_inputs)
                 if isinstance(callee, _StaticPythonReference):
                     post_intrinsic_parameter_defaults(expression, node_id, callee)
                 if (
@@ -14361,6 +15447,46 @@ def _normalize_lexical_values(
                             _Derived(call_sources) if call_sources else None
                         ),
                     )
+                native_contract = call_attributes.get("extraction_contract")
+                native_contract = (
+                    dict(native_contract)
+                    if isinstance(native_contract, Mapping) else {}
+                )
+                if (
+                    call_attributes.get("extraction_action") == "use_native"
+                    and native_contract.get("action") == "use_native"
+                    and dict(native_contract.get("parameters") or {}).get(
+                        "result_dtype"
+                    ) == "float64"
+                ):
+                    # Program: ``t = time.time(); return t + 1.0`` (ticket
+                    # b043a7c9, case 6b7d429f; also ``time.perf_counter()``
+                    # minus a reading).  Wrong record: the use_native
+                    # boundary's contract states ``result_dtype: float64``,
+                    # but no SOURCE_VALUE_CLASS row was published for the
+                    # call, so the terminal freeze
+                    # (``_refuse_unsettled_host_scalars``) refused value 0
+                    # (the call) as ``missing_source_value_class`` once it
+                    # was consumed as a host scalar.  A direct ``return
+                    # time.time()`` passed only because the native callsite
+                    # supplies the return dtype itself.  Rule: the contract
+                    # is the authority for a native boundary's result; a
+                    # float64 result is a Python float, published here like
+                    # the ``builtins.len`` intrinsic above.  Only float64 is
+                    # read as a class: the contract's int64 also transports
+                    # handles (``lzma.open``), which are not Python ints.
+                    call_sources = tuple(filter(None, (
+                        node_identity_cell(graph, int(node_id)),
+                    )))
+                    _concord_source_value_class(
+                        value_class_scope,
+                        int(node_id),
+                        "builtins.float",
+                        source="use_native float64 result",
+                        provenance=(
+                            _Derived(call_sources) if call_sources else None
+                        ),
+                    )
                 page_declaration_cell = None
                 if isinstance(expression.func, ast.Attribute):
                     if (
@@ -14455,6 +15581,32 @@ def _normalize_lexical_values(
                 result_class = call_attributes.get(
                     "result_class_ref", call_attributes.get("class_ref")
                 )
+                result_book = current_identity_book()
+                selected_callee = None
+                return_sources = ()
+                if result_class is not None and callee_reference is not None:
+                    try:
+                        selected_callee = function_table.entry(int(callee_reference))
+                    except KeyError:
+                        pass
+                if selected_callee is not None and isinstance(expression.func, ast.Attribute):
+                    callable_row = (value_class_scope, int(node_id))
+                    callable_cell = result_book.latest_ref(_CALLABLE_IDENTITY, callable_row)
+                    if (
+                        callable_cell is not None
+                        and result_book.page(_CALLABLE_IDENTITY).cell(
+                            callable_cell.row, callable_cell.column,
+                        ) == callee_reference
+                    ):
+                        from ...compiler.intrinsic_result_layouts import mapped_declared_return_class
+
+                        mapped_class, sources = mapped_declared_return_class(
+                            result_book, selected_callee, source_class_identities,
+                        )
+                        if mapped_class is not None:
+                            result_class = mapped_class
+                            return_sources = (callable_cell, *sources)
+                            call_attributes["result_class_ref"] = mapped_class
                 if result_class is not None:
                     # A width is recorded only where the source states it;
                     # a Precision-bearing result whose width is computed is
@@ -14494,13 +15646,9 @@ def _normalize_lexical_values(
                     # but no predecessor edge; a compilation-unit cut then
                     # quite correctly exposes the broken chain.
                     result_cell = None
-                    if callee_reference is not None:
-                        callee_entry = next((
-                            entry for entry in function_table
-                            if int(entry.reference.address)
-                            == int(callee_reference)
-                        ), None)
-                        if callee_entry is not None and callee_entry.graph is not None:
+                    if selected_callee is not None:
+                        callee_entry = selected_callee
+                        if callee_entry.graph is not None:
                             callee_identity = tuple(
                                 callee_entry.graph.G.graph.get(
                                     "authored_function_identity"
@@ -14530,6 +15678,7 @@ def _normalize_lexical_values(
                                         _FUNCTION_ADDRESS,
                                         (function_address_identity(canonical_entry),),
                                     ),
+                                    *return_sources,
                                 )
                                 if cell is not None
                             ))
@@ -14724,6 +15873,10 @@ def _normalize_lexical_values(
                 continue
             resolve_expression(child)
         node_id = id(expression)
+        if isinstance(expression, ast.Subscript):
+            carried_member = carried_tuple_member_read(expression)
+            if carried_member is not None:
+                return carried_member
         if (
             isinstance(expression, ast.Call)
             and isinstance(expression.func, ast.Attribute)
@@ -17438,8 +18591,20 @@ def _normalize_lexical_values(
                 aggregate_attributes = graph.G.nodes[int(value)].setdefault(
                     "attributes", {}
                 )
+                # Program: GLSL ``uint active[4]`` read as ``active:
+                # list['u32'] = [0] * 4``.  Wrong record: the declaration
+                # replaced the value's ``sequence_replication`` birth, so the
+                # fill was lowered as an elementwise ``Mul`` of ``[0]`` by 4
+                # (one row) and ``active[2] = 5`` faulted out of range.
+                # Rule: an annotation declares the binding's kind; the
+                # replication that produced the value stays its producer.
                 aggregate_attributes.update({
-                    "producer_kind": "annotated_aggregate_binding",
+                    "producer_kind": (
+                        "sequence_replication"
+                        if aggregate_attributes.get("producer_kind")
+                        == "sequence_replication"
+                        else "annotated_aggregate_binding"
+                    ),
                     "aggregate_kind": aggregate_kind,
                     "sequence_key_columns": (
                         (0,) if aggregate_kind in {"set", "dict"} else ()
@@ -17505,6 +18670,31 @@ def _normalize_lexical_values(
                 ) if cell is not None)
                 book.post(NAME_BINDING_CAPTURE, row, (source_binding, source_version, owner),
                           stage=_REDUCTION, provenance=_Derived(cells), mode=_Mode.CONCORD)
+            # The loop whose body executes this binding, as the AST owns it
+            # (``binding_loop_owners``), on the book beside the binding's
+            # own ``name_binding`` row.  ``record_built_in_loop`` reads it to
+            # decide that a record built in a loop body is fresh each
+            # iteration; nothing outside the book decides that.
+            from ...compiler.concordance_declarations import (
+                NAME_BINDING_LOOP_OWNER,
+            )
+            owner_book = current_identity_book()
+            owner_row = (
+                ingestion_read_scope, target.id,
+                len(identity_bindings[target.id]) - 1,
+            )
+            owner_loop = binding_loop_owners.get(id(target))
+            owner_cells = tuple(cell for cell in (
+                owner_book.latest_ref(_NAME_BINDING, owner_row),
+                node_identity_cell(graph, owner_loop)
+                if owner_loop is not None else None,
+            ) if cell is not None)
+            if owner_cells:
+                owner_book.post(
+                    NAME_BINDING_LOOP_OWNER, owner_row, owner_loop,
+                    stage=_REDUCTION, provenance=_Derived(owner_cells),
+                    mode=_Mode.CONCORD,
+                )
             _remove_node(graph, id(target))
             return
         if isinstance(target, ast.Attribute):
@@ -18205,6 +19395,185 @@ def _normalize_lexical_values(
             })
         return id(dispatch)
 
+    def literal_tuple_position(index: ast.AST, arity: int) -> int | None:
+        """``k`` of an authored ``name[k]`` whose ``k`` is a plain integer
+        literal inside the tuple."""
+
+        if not (
+            isinstance(index, ast.Constant)
+            and type(index.value) is int
+            and 0 <= index.value < int(arity)
+        ):
+            return None
+        return int(index.value)
+
+    def loop_carried_tuple_names(
+        body_statement: ast.stmt, before_loop: Mapping[str, Any],
+    ) -> dict[str, int]:
+        """The names this loop carries by member: ``name -> entry tuple id``.
+
+        Program: ``best = (zero, zero, zero)`` then ``for index in range(8):
+        best = (T.where(take, x, best[0]), T.where(take, y, best[1]),
+        T.where(take, z, best[2]))`` (Studio ``convex_triangle_sat``,
+        ``best_normal``).  Wrong record: the loop carried the pair of the two
+        tuple displays.  A tuple display is no instruction, so the carried
+        update had no producer in the body, and each ``best[k]`` stayed a
+        projection of the pre-loop display that nothing defines.  Rule: a
+        tuple is its members.  When the body rebinds the name only by direct
+        tuple displays of the entry tuple's length and reads it only as
+        ``name[literal]``, the loop carries one binding ``name[k]`` per
+        member, as it carries a record field ``name.field``
+        (``capture_loop_field_entries``).  Any other use of the name inside
+        the loop -- a whole read, another store, a nested member aggregate, a
+        ``break``/``continue``/``else`` -- leaves the name carried as before.
+        """
+
+        if body_statement.orelse:
+            return {}
+        members = tuple(
+            member
+            for nested in body_statement.body
+            for member in source_walk(nested)
+        )
+        if any(
+            isinstance(member, (ast.Break, ast.Continue)) for member in members
+        ):
+            return {}
+        rebinds: dict[str, list[int]] = {}
+        for nested in body_statement.body:
+            if (
+                isinstance(nested, ast.Assign)
+                and len(nested.targets) == 1
+                and isinstance(nested.targets[0], ast.Name)
+                and isinstance(nested.value, ast.Tuple)
+                and nested.value.elts
+                and not any(
+                    isinstance(element, (
+                        ast.Starred, ast.Tuple, ast.List, ast.Set, ast.Dict,
+                    ))
+                    for element in nested.value.elts
+                )
+            ):
+                rebinds.setdefault(str(nested.targets[0].id), []).append(
+                    len(nested.value.elts)
+                )
+        if not rebinds:
+            return {}
+        test_members = (
+            source_walk(body_statement.test)
+            if isinstance(body_statement, ast.While) else ()
+        )
+        target_names = (
+            set(loop_target_names(body_statement.target))
+            if isinstance(body_statement, ast.For) else set()
+        )
+        carried: dict[str, int] = {}
+        for name, arities in rebinds.items():
+            entry = before_loop.get(name)
+            if not isinstance(entry, int) or isinstance(entry, bool):
+                continue
+            layout, _layout_cell = source_aggregate_layout(int(entry))
+            if not (
+                isinstance(layout, _SourceAggregateLayout)
+                and str(layout.aggregate_kind) == "tuple"
+                and set(arities) == {len(layout.members)}
+                and name not in target_names
+                and all(
+                    source_aggregate_layout(int(member.value_id))[0] is None
+                    for member in layout.members
+                )
+            ):
+                continue
+            arity = len(layout.members)
+            member_reads = {
+                id(member.value)
+                for member in members
+                if isinstance(member, ast.Subscript)
+                and isinstance(member.value, ast.Name)
+                and literal_tuple_position(member.slice, arity) is not None
+            }
+            stores = 0
+            other_use = False
+            for member in (*members, *test_members):
+                if isinstance(member, ast.Name):
+                    if member.id != name:
+                        continue
+                    if isinstance(member.ctx, ast.Load):
+                        other_use = other_use or id(member) not in member_reads
+                    else:
+                        stores += 1
+                elif isinstance(member, (
+                    ast.arg, ast.alias, ast.ExceptHandler, ast.FunctionDef,
+                    ast.AsyncFunctionDef, ast.ClassDef, ast.MatchAs,
+                    ast.MatchStar, ast.MatchMapping, ast.Global,
+                    ast.Nonlocal,
+                )) and name in (
+                    getattr(member, "name", None),
+                    getattr(member, "asname", None),
+                    getattr(member, "arg", None),
+                    getattr(member, "rest", None),
+                    *(
+                        member.names
+                        if isinstance(member, (ast.Global, ast.Nonlocal))
+                        else ()
+                    ),
+                ):
+                    # Another binder of the same name inside the loop: a
+                    # parameter of a nested definition, an ``except ... as``,
+                    # an import, a definition, a match capture, a scope
+                    # declaration.
+                    other_use = True
+            if stores == len(arities) and not other_use:
+                carried[name] = int(entry)
+        return carried
+
+    def carried_tuple_member_read(expression: ast.Subscript) -> int | None:
+        """The member a read ``name[k]`` of a loop-carried tuple names.
+
+        Inside the loop, while ``name`` still holds its entry tuple, the read
+        is the entry member and the header chooses its value per read; after
+        the loop the exit tuple's member is the loop's exit value.  Both are
+        reads of binding ``name[k]``, committed on the consumer edges before
+        the projection dissolves into a plain value edge, as a ``Name`` read
+        and a carried field read (``concord_carried_field_read``) are.
+        """
+
+        if not isinstance(expression.value, ast.Name):
+            return None
+        name = str(expression.value.id)
+        tuple_id = environment.get(name)
+        if not isinstance(tuple_id, int) or isinstance(tuple_id, bool):
+            return None
+        if (name, int(tuple_id)) in loop_carried_tuple_entries:
+            binding = name
+        else:
+            binding = loop_exit_tuple_bindings.get(int(tuple_id))
+            if binding is None:
+                return None
+        layout, _layout_cell = source_aggregate_layout(int(tuple_id))
+        if not isinstance(layout, _SourceAggregateLayout):
+            return None
+        position = literal_tuple_position(
+            expression.slice, len(layout.members),
+        )
+        if position is None:
+            return None
+        member_id = int(layout.members[position].value_id)
+        node_id = id(expression)
+        if node_id in graph.G:
+            index_id = id(expression.slice)
+            _concord_lexical_reads(
+                graph, ingestion_read_scope, node_id,
+                f"{binding}[{position}]",
+                binding_cell=current_name_binding_cell(name, int(tuple_id)),
+            )
+            _redirect_value(graph, node_id, member_id)
+            if index_id in graph.G and not tuple(
+                graph.G.successors(index_id)
+            ):
+                _remove_node(graph, index_id)
+        return member_id
+
     def capture_loop_field_entries(body_statement: ast.stmt) -> None:
         """Push the pre-loop value of every constructed-record field the
         loop body writes (``loop_field_entry_values``).  A ``while``
@@ -18293,7 +19662,126 @@ def _normalize_lexical_values(
             )
             pending_closure_environments.append((address, name, cell))
 
+    def record_failure_site(
+        body_statement: ast.stmt, bindings: dict[str, int],
+    ) -> None:
+        """Post where a failing operator leaves its protected body.
+
+        Program: ``try: for i in range(4): total = total + 12 // (i - n)``.
+        Wrong record: the division filled the native error slot, the loop
+        ran on with a placeholder quotient, and only the body's trailing
+        ExceptionTake saw the failure (179 for Python's 150).  Rule: a
+        statement inside a protected exception guard that holds an operator
+        whose SSA kind has fundamental failure arms is a failure site.  Its
+        row records, as a ``break`` site does, the lexical (name, value)
+        bindings visible before the statement: the versions every exit from
+        the site carries.  It names the loops inside the guard that hold it,
+        innermost first (each is kept iterative: an evaporated copy has no
+        place to branch from), and the guard itself (where the exit lands,
+        before the body's ExceptionTake).  Whether the arm
+        is enabled stays the operator instruction's compile policy.
+        """
+
+        from ...compiler.concordance_declarations import (
+            SOURCE_ACTIVITY_NODE, SOURCE_EXCEPTION_GUARD, SOURCE_FAILURE_SITE,
+            SOURCE_OPERATOR_KIND,
+        )
+        from ...compiler.concorded_literals import origin_cell
+        from ...transmogrifier.graph.graph_express2 import post_source_span
+        from ...transmogrifier.operator_safety import OPERATOR_FAILURE_ARMS
+
+        # The statement's own expressions: a compound statement's header,
+        # never the statements of its bodies (each is its own site).
+        if isinstance(body_statement, (ast.If, ast.While)):
+            roots = (body_statement.test,)
+        elif isinstance(body_statement, (ast.For, ast.AsyncFor)):
+            roots = (body_statement.iter,)
+        elif isinstance(body_statement, (
+            ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+            ast.With, ast.AsyncWith, ast.Try,
+        )):
+            return
+        else:
+            roots = (body_statement,)
+        book = current_identity_book()
+        operators = []
+        for root in roots:
+            pending = [root]
+            while pending:
+                node = pending.pop()
+                if isinstance(node, (ast.Lambda, ast.FunctionDef,
+                                     ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                pending.extend(ast.iter_child_nodes(node))
+                if not isinstance(node, ast.BinOp) or id(node) not in graph.G:
+                    continue
+                node_cell = node_identity_cell(graph, id(node))
+                if node_cell is None:
+                    continue
+                kind = book.latest_ref(
+                    SOURCE_OPERATOR_KIND, (origin_cell(book, node_cell),),
+                )
+                if kind is None or not OPERATOR_FAILURE_ARMS.get(str(
+                    book.page(SOURCE_OPERATOR_KIND).cell(kind.row, kind.column)
+                )):
+                    continue
+                operators.append((node_cell, kind))
+        if not operators:
+            return
+        occurrence = post_source_span(None, body_statement)
+        activity = book.latest_ref(
+            SOURCE_ACTIVITY_NODE, (value_class_scope, occurrence, 'enter'),
+        )
+        if activity is None:
+            return
+        activity_page = book.page(SOURCE_ACTIVITY_NODE)
+        _kind, owners = activity_page.cell(activity.row, activity.column)
+        guard = guard_cell = None
+        loops = []
+        for owner, arm in reversed(tuple(owners)):
+            declared = book.latest_ref(SOURCE_EXCEPTION_GUARD, (owner,))
+            if declared is not None and arm == 'body' and book.page(
+                SOURCE_EXCEPTION_GUARD,
+            ).cell(declared.row, declared.column)[1]:
+                guard, guard_cell = owner, declared
+                break
+            owner_fact = activity_page.latest((value_class_scope, owner, 'enter'))
+            if (arm == 'body' and owner_fact is not None
+                    and owner_fact[0] in {'For', 'AsyncFor', 'While'}):
+                loops.append(owner)
+        if guard is None:
+            return
+        named_cells = tuple(
+            (str(name), node_identity_cell(graph, int(value)))
+            for name, value in sorted(bindings.items())
+            if isinstance(value, int) and not isinstance(value, bool)
+            and int(value) in graph.G
+        )
+        if any(cell is None for _name, cell in named_cells):
+            raise ValueError(
+                f"failure site {occurrence} has a binding with no identity"
+            )
+        book.post(
+            SOURCE_FAILURE_SITE, (occurrence,),
+            (tuple(cell for cell, _kind in operators), named_cells,
+             tuple(loops), guard),
+            stage=_REDUCTION,
+            provenance=_Derived(tuple(dict.fromkeys((
+                occurrence, activity, guard_cell,
+                *(cell for pair in operators for cell in pair),
+                *(cell for _name, cell in named_cells),
+            )))),
+            mode=_Mode.CONCORD,
+        )
+
     def reduce_statement_body(body_statement: ast.stmt) -> int | None:
+        # Recorded before reduction: the bindings are the versions visible
+        # before the statement, and its operators still have their ingested
+        # identities.
+        record_failure_site(body_statement, dict(environment))
+        return _reduce_statement_body(body_statement)
+
+    def _reduce_statement_body(body_statement: ast.stmt) -> int | None:
         from ...compiler.exception_graph import require_exception_control
         if not isinstance(body_statement, (ast.With, ast.AsyncWith)):
             require_exception_control(graph, id(body_statement))
@@ -18860,7 +20348,41 @@ def _normalize_lexical_values(
             # value ... Add has no settled dtype", also before 2716cd06).  Rule:
             # the arm a literal-constant test never takes does not reach the
             # statement after the If -- it is terminal, as a raising arm is.
-            if isinstance(body_statement.test, ast.Constant):
+            #
+            # Program: ``total = 1; try: total = total + 12 // n; total =
+            # total * 10; except ZeroDivisionError: total = total + 50``.
+            # Wrong record: the protected body's guard is ``if True:``, so
+            # its else was terminal and ``total`` after the guard was the
+            # body's ``total * 10`` alone; the failure exit reached the
+            # guard's end with ``total`` at 1, and the handler read a value
+            # defined only on the path that did not fail (final concordance:
+            # "reads a value defined at failure_continue").  Rule: a guard a
+            # failure site exits to (``source_failure_site``, recorded as
+            # its body statements were reduced) is reached at its end from
+            # the site as well; it keeps its merge, whose true arm is the
+            # failure join of the control builder.  A name the body binds
+            # first has no version on the exit (Python leaves it unbound),
+            # so the body's binding stands for it, as for the terminal arm.
+            failure_exit_guard = False
+            if (
+                isinstance(body_statement.test, ast.Constant)
+                and bool(body_statement.test.value)
+            ):
+                from ...compiler.concordance_declarations import (
+                    SOURCE_FAILURE_SITE as _FAILURE_SITE,
+                )
+                failure_page = current_identity_book().pages.get(
+                    _FAILURE_SITE.name,
+                )
+                guard_occurrence = (
+                    None if failure_page is None
+                    else _post_source_span(body_statement)
+                )
+                failure_exit_guard = guard_occurrence is not None and any(
+                    failure_page.latest(row)[3].row == guard_occurrence.row
+                    for row in failure_page.rows()
+                )
+            if isinstance(body_statement.test, ast.Constant) and not failure_exit_guard:
                 if bool(body_statement.test.value):
                     else_terminal = True
                 else:
@@ -18934,6 +20456,12 @@ def _normalize_lexical_values(
                     body_value = body_environment.get(name, before.get(name))
                     else_value = else_environment.get(name, before.get(name))
                     if body_value == else_value:
+                        if body_value is not None:
+                            environment[name] = body_value
+                        continue
+                    if failure_exit_guard and else_value is None:
+                        # Bound first in the protected body: no exit carries
+                        # a version of it (see ``failure_exit_guard``).
                         if body_value is not None:
                             environment[name] = body_value
                         continue
@@ -19091,6 +20619,36 @@ def _normalize_lexical_values(
                             sources=field_state_sources(
                                 field_key[0], field_key[1],
                                 node_identity_cell(graph, int(carried_entry[1])),
+                            ),
+                            stage=_REDUCER_FIELD_MERGE,
+                        )
+                        before_field_cells[field_key] = seeded_cell
+                        for arm_cells in (body_field_cells, else_field_cells):
+                            if arm_effect_cell(arm_cells, field_key) is None:
+                                arm_cells[field_key] = seeded_cell
+                        continue
+                    # Program: the Studio tracer's ``emit_pkt = vec4(...)``
+                    # built in the bounce loop, then ``if w: emit_pkt.z *=
+                    # k``.  Wrong record: the field had no state before the
+                    # branch, so the arm that left it alone was seeded with a
+                    # GetAttr of the record -- a handle no storage backs, an
+                    # undefined operand once the loop kept it.  Rule: a field
+                    # of a record this function constructed, untouched since,
+                    # holds its constructor operand; the seed is that value.
+                    constructed = constructed_field_value(
+                        None, str(field_key[1]), receiver=int(field_key[0]),
+                        exact_operand=True,
+                    )
+                    if constructed is not None:
+                        constructed, position_cell = constructed
+                        seeded_cell = post_field_state(
+                            field_key[0], field_key[1],
+                            _FieldStateKind.OBSERVED,
+                            int(constructed), int(constructed),
+                            sources=field_state_sources(
+                                field_key[0], field_key[1],
+                                node_identity_cell(graph, int(constructed)),
+                                *(() if position_cell is None else (position_cell,)),
                             ),
                             stage=_REDUCER_FIELD_MERGE,
                         )
@@ -19433,12 +20991,10 @@ def _normalize_lexical_values(
             ))
             if normal_bindings:
                 # The exception ingester selected only direct protected-body
-                # assignments whose handlers all end in authored Raise, with
-                # no else/finally.  The generated exception_raise barrier is
-                # the last edge before a normal successor.  Keep its exact
-                # producer/handler/operation cells on one concordance row;
-                # a lexical read may resume that producer only after this
-                # barrier has been reduced and proved terminal on error.
+                # assignments whose handlers end in Raise or Return, with
+                # no else/finally. _compress_one's handler returns an error
+                # result. Its protected columns value is visible only after
+                # both the exception and pending-return barriers have closed.
                 from ...compiler.concorded_literals import origin_cell
                 from ...compiler.concordance_declarations import (
                     SOURCE_ACTIVITY_NODE, SOURCE_EXCEPTION_INGESTION,
@@ -19450,13 +21006,14 @@ def _normalize_lexical_values(
                 )
 
                 book = current_identity_book()
-                barrier_id = int(id(body_statement))
+                raise_barrier = getattr(body_statement, "_turing_exception_raise_barrier", body_statement)
+                barrier_id = int(id(raise_barrier))
                 barrier_cell = node_identity_cell(graph, barrier_id)
                 ingestion = getattr(
                     body_statement, "_turing_ingestion_conversion_cell", None,
                 )
                 terminal_operations = []
-                for member in body_statement.body:
+                for member in raise_barrier.body:
                     for call in ast.walk(member):
                         if not isinstance(call, ast.Call) or id(call) not in graph.G:
                             continue
@@ -19512,6 +21069,28 @@ def _normalize_lexical_values(
                     if (wrapper_span == barrier_span
                             or (barrier_span, "body") not in terminal_owners):
                         return id(body_statement)
+                    return_proof = ()
+                    if raise_barrier is not body_statement:
+                        from ...compiler.concordance_declarations import SOURCE_ACTIVITY_EDGE, SOURCE_TERMINAL_RETURN
+                        if (len(body_statement.body) != 1
+                                or not isinstance(body_statement.body[0], ast.Return)
+                                or body_statement.orelse):
+                            return id(body_statement)
+                        guarded_return = body_statement.body[0]
+                        successor, successor_binding = activity_binding(
+                            graph, id(body_statement), book=book, scope=activity_scope,
+                        )
+                        from ...transmogrifier.graph.graph_express2 import post_source_span
+                        occurrence = post_source_span(None, guarded_return)
+                        terminal_return = book.latest_ref(SOURCE_TERMINAL_RETURN, (activity_scope, occurrence))
+                        flow = (book.latest_ref(SOURCE_ACTIVITY_EDGE, (
+                            activity_scope, barrier_points[1], successor[0], "flow",
+                        )) if successor else None)
+                        if (successor_binding is None or terminal_return is None or flow is None
+                                or (successor[0].row[1], "body") not in book.page(SOURCE_TERMINAL_RETURN).cell(
+                                    terminal_return.row, terminal_return.column)[2]):
+                            return id(body_statement)
+                        return_proof = (successor_binding, terminal_return, flow)
                     ingestion_causes = {
                         source for source, _stage in book.edges_into(ingestion)
                     }
@@ -19524,7 +21103,7 @@ def _normalize_lexical_values(
                                        or exit_cell.page != SOURCE_SPAN
                                        or book.page(SOURCE_SPAN).cell(
                                            exit_cell.row, exit_cell.column,
-                                       ).kind != "Raise"
+                                       ).kind not in ({"Raise", "Return"} if return_proof else {"Raise"})
                                        for exit_cell in exits)):
                             continue
                         producer_cell = node_identity_cell(graph, producer_id)
@@ -19554,13 +21133,13 @@ def _normalize_lexical_values(
                             (name, binding_cell, producer_cell, try_cell,
                              tuple(exits), barrier_cell, terminal, ingestion,
                              wrapper_activity, producer_activity,
-                             barrier_activity, terminal_activity),
+                             barrier_activity, terminal_activity, *return_proof),
                             stage=_REDUCTION,
                             provenance=_Derived(tuple(dict.fromkeys((
                                 binding_cell, producer_cell, try_cell,
                                 *exits, barrier_cell, terminal, ingestion,
                                 wrapper_activity, producer_activity,
-                                barrier_activity, terminal_activity,
+                                barrier_activity, terminal_activity, *return_proof,
                             )))),
                             mode=_Mode.CONCORD,
                         )
@@ -19979,6 +21558,12 @@ def _normalize_lexical_values(
             before_loop_field_cells = dict(field_state_cursor)
             if not isinstance(body_statement, ast.While):
                 capture_loop_field_entries(body_statement)
+            loop_tuple_entry_values.append(
+                loop_carried_tuple_names(body_statement, before_loop)
+            )
+            loop_carried_tuple_entries.update(
+                loop_tuple_entry_values[-1].items()
+            )
             loop_body_field_writes.append(frozenset(
                 (str(target.value.id), str(target.attr))
                 for nested in body_statement.body
@@ -20003,6 +21588,7 @@ def _normalize_lexical_values(
                     int(environment[name]) for name in loop_storing_names
                     if isinstance(environment.get(name), int)
                 ),
+                id(body_statement),
             ))
             try:
                 for nested in body_statement.body:
@@ -20011,6 +21597,10 @@ def _normalize_lexical_values(
                 loop_body_field_writes.pop()
                 loop_body_storing_receivers.pop()
                 carried_field_entries = loop_field_entry_values.pop()
+                carried_tuple_entries = loop_tuple_entry_values.pop()
+                loop_carried_tuple_entries.difference_update(
+                    carried_tuple_entries.items()
+                )
             for nested in body_statement.orelse:
                 reduce_statement(nested)
             loop_id = id(body_statement)
@@ -20236,6 +21826,61 @@ def _normalize_lexical_values(
                     and isinstance(member.ctx, ast.Load)
                     and int(getattr(member, "lineno", -1)) > loop_end
                 }
+                # Program: ``node = order[0]; if p: while k > 0: k = k - 1;
+                # node = order[k]`` (dependency_levels' ALAP arm).  Wrong
+                # record: no ``Name`` load follows the loop, so ``node`` (an
+                # overwrite-before-read) got no loop-result port, yet the
+                # enclosing ``if`` merges every name its arm rebinds -- and
+                # its Phi took the BODY's ``order[k]`` as the arm, a value
+                # that does not dominate the loop exit
+                # (``carried-name-arm-missing``).  Rule: the merge closing an
+                # enclosing ``if`` reads the post-loop version of every name
+                # bound before that ``if``, exactly as a lexical load after
+                # the loop does.
+                def enclosing_conditionals(node, ancestors=()):
+                    if node is body_statement:
+                        yield from (
+                            item for item in ancestors
+                            if isinstance(item, ast.If)
+                        )
+                        return
+                    for child in ast.iter_child_nodes(node):
+                        if isinstance(child, (
+                            ast.FunctionDef, ast.AsyncFunctionDef,
+                            ast.ClassDef, ast.Lambda,
+                        )):
+                            continue
+                        yield from enclosing_conditionals(
+                            child, (*ancestors, node),
+                        )
+
+                merge_lines = tuple(
+                    int(getattr(conditional, "lineno", -1))
+                    for conditional in enclosing_conditionals(statement)
+                )
+                if merge_lines:
+                    # The innermost enclosing ``if`` merges every name bound
+                    # before it (an outer one merges a subset of those).
+                    innermost = max(merge_lines)
+                    arguments = getattr(statement, "args", None)
+                    if arguments is not None:
+                        live_after_loop |= {
+                            argument.arg
+                            for argument in (
+                                *arguments.posonlyargs, *arguments.args,
+                                *arguments.kwonlyargs,
+                                *(item for item in (
+                                    arguments.vararg, arguments.kwarg,
+                                ) if item is not None),
+                            )
+                        }
+                    live_after_loop |= {
+                        member.id
+                        for member in same_scope_walk(statement)
+                        if isinstance(member, ast.Name)
+                        and isinstance(member.ctx, ast.Store)
+                        and int(getattr(member, "lineno", -1)) < innermost
+                    }
                 def same_loop_storage_version(initial: int, updated: int) -> bool:
                     # `broadcast_shape_extents` has `output[i] = ...` in
                     # three conditional arms.  The lexical name advances to
@@ -20277,11 +21922,67 @@ def _normalize_lexical_values(
                     )
                     return True
 
+                # A tuple the loop carries by member (``loop_carried_tuple_
+                # names``): one carried binding ``name[k]`` per member the
+                # body changed, under the name's own liveness rule below.
+                carried_tuple_members: dict[str, tuple[int, int]] = {}
+                carried_tuple_exits: dict[str, tuple] = {}
+                for name, entry_tuple in carried_tuple_entries.items():
+                    exit_tuple = environment.get(name)
+                    entry_layout, _entry_cell = source_aggregate_layout(
+                        int(entry_tuple)
+                    )
+                    exit_layout, exit_layout_cell = (
+                        source_aggregate_layout(int(exit_tuple))
+                        if isinstance(exit_tuple, int) else (None, None)
+                    )
+                    if not (
+                        isinstance(entry_layout, _SourceAggregateLayout)
+                        and isinstance(exit_layout, _SourceAggregateLayout)
+                        and str(exit_layout.aggregate_kind) == "tuple"
+                        and len(exit_layout.members)
+                        == len(entry_layout.members)
+                        and all(
+                            source_aggregate_layout(
+                                int(member.value_id)
+                            )[0] is None
+                            for member in exit_layout.members
+                        )
+                    ):
+                        raise ValueError(
+                            f"tuple {name!r} is carried through its loop by "
+                            "member, but the value the body leaves it bound "
+                            "to has no flat member layout of the entry "
+                            f"tuple's length: entry={int(entry_tuple)} "
+                            f"exit={exit_tuple!r}"
+                        )
+                    if (
+                        name in overwritten_before_read
+                        and name not in live_after_loop
+                    ):
+                        continue
+                    carried_positions = []
+                    for position, (entry_member, exit_member) in enumerate(
+                        zip(entry_layout.members, exit_layout.members)
+                    ):
+                        if int(entry_member.value_id) != int(
+                            exit_member.value_id
+                        ):
+                            carried_tuple_members[f"{name}[{position}]"] = (
+                                int(entry_member.value_id),
+                                int(exit_member.value_id),
+                            )
+                            carried_positions.append(position)
+                    carried_tuple_exits[name] = (
+                        exit_layout, exit_layout_cell,
+                        tuple(carried_positions),
+                    )
                 loop_carried_bindings = {
                     name: (before_loop[name], environment[name])
                     for name in before_loop.keys() & environment.keys()
                     if (
                         before_loop[name] != environment[name]
+                        and name not in carried_tuple_entries
                         and not same_loop_storage_version(
                             before_loop[name], environment[name],
                         )
@@ -20374,6 +22075,8 @@ def _normalize_lexical_values(
                             int(initial), next(iter(continuation_values)),
                         )
                 for binding, pair in carried_fields.items():
+                    loop_carried_bindings.setdefault(binding, pair)
+                for binding, pair in carried_tuple_members.items():
                     loop_carried_bindings.setdefault(binding, pair)
                 loop_attributes["loop_carried_bindings"] = (
                     loop_carried_bindings
@@ -20574,6 +22277,122 @@ def _normalize_lexical_values(
                         span_positions=(None,) * 4, context_sha256="",
                         cells=(),
                     )
+                # After the loop the name holds the loop's exit values, not
+                # the body's display: on zero trips they are the entry
+                # members.  The exit tuple is that value.  It stands after
+                # the loop (no lexical span, so it is no body node), each of
+                # its member positions is a read of binding ``name[k]``, and
+                # the loop's result ports continue those reads.
+                for name, (
+                    exit_layout, exit_layout_cell, carried_positions,
+                ) in carried_tuple_exits.items():
+                    exit_member_ids = tuple(
+                        int(member.value_id) for member in exit_layout.members
+                    )
+                    carried_exit_ids = tuple(
+                        exit_member_ids[position]
+                        for position in carried_positions
+                    )
+                    if len(set(carried_exit_ids)) != len(carried_exit_ids):
+                        # Two members rebound to one value would share one
+                        # entry of the exit tuple's leaf ledger, which a
+                        # result port retargets by value: on zero trips the
+                        # second member would read the first one's entry
+                        # value.  Refuse by name instead.
+                        raise ValueError(
+                            f"tuple {name!r} is carried through its loop by "
+                            "member, but the body rebinds two members to one "
+                            f"value: members={exit_member_ids!r}"
+                        )
+                    # The form the reducer gives every tuple that control
+                    # merges and no display spells: a ``Phi`` whose
+                    # ``aggregate_phi`` ledger and layout are its members
+                    # (``post_conditional_aggregate_layout``, the return
+                    # output).  Here the control is the loop's exit.
+                    exit_id = new_node(
+                        "Phi", f"{name} after loop",
+                        parents=tuple(
+                            (member_id, "elts") for member_id in exit_member_ids
+                        ),
+                        source_cell=tuple(dict.fromkeys(filter(None, (
+                            loop_cell, exit_layout_cell,
+                            *(member.value_cell for member in exit_layout.members),
+                        )))),
+                        attributes={
+                            "binding_name": str(name),
+                            "producer_kind": "aggregate_phi",
+                            "aggregate_kind": "tuple",
+                            "aggregate_leaf_value_ids": exit_member_ids,
+                        },
+                        cause=_AGGREGATE_MEMBER,
+                    )
+                    # Its evaluation point is the loop statement's own (the
+                    # exit, where the result ports are), bound without the
+                    # statement's lexical span.
+                    from ...compiler.source_control_ingestion import (
+                        bind_activity,
+                    )
+                    loop_occurrence_cell = _post_source_span(body_statement)
+                    if loop_occurrence_cell is not None:
+                        bind_activity(
+                            node_identity_cell(graph, int(exit_id)),
+                            value_class_scope, loop_occurrence_cell,
+                        )
+                    exit_members = []
+                    for position, member in enumerate(exit_layout.members):
+                        position_cell = aggregate_position_cell(
+                            exit_id, "elts", position,
+                        )
+                        if position_cell is None:
+                            raise ValueError(
+                                f"loop exit tuple of {name!r} lacks its "
+                                f"member position {position}"
+                            )
+                        member_binding = f"{name}[{position}]"
+                        binding_cell = (
+                            current_name_binding_cell(
+                                member_binding, int(member.value_id),
+                            )
+                            if member_binding in loop_carried_bindings
+                            else None
+                        )
+                        if binding_cell is not None:
+                            current_identity_book().post(
+                                _LEXICAL_READ_BINDING,
+                                (
+                                    ingestion_read_scope, int(exit_id),
+                                    "elts", int(position),
+                                ),
+                                member_binding,
+                                stage=_REDUCTION,
+                                provenance=_Derived(_source_cells((
+                                    binding_cell, position_cell,
+                                    node_identity_cell(graph, int(exit_id)),
+                                ))),
+                                mode=_Mode.CONCORD,
+                            )
+                        exit_members.append(_SourceAggregateMember(
+                            int(member.value_id), member.value_cell,
+                            tuple(filter(None, (
+                                position_cell, exit_layout_cell, loop_cell,
+                            ))),
+                        ))
+                    exit_cell = post_source_aggregate_layout(
+                        exit_id, "tuple", tuple(exit_members),
+                    )
+                    _concord_source_value_class(
+                        value_class_scope, exit_id, "builtins.tuple",
+                        source="loop exit of a tuple carried by its members",
+                        provenance=_Derived((exit_cell,)),
+                    )
+                    environment[name] = exit_id
+                    identity_bindings.setdefault(name, []).append(exit_id)
+                    post_name_binding(
+                        name, int(exit_id), authored=False,
+                        span_positions=(None,) * 4, context_sha256="",
+                        cells=(exit_cell,),
+                    )
+                    loop_exit_tuple_bindings[int(exit_id)] = name
                 # A discarded bound-method call is retained here only as a
                 # source effect fact.  Its Python return value is not the
                 # mutated state, and no synthetic state transition belongs in
@@ -25416,10 +27235,25 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         imported_name,
                     )
                 elif requirement["kind"] == "import":
-                    static_bindings[local_name] = importlib.import_module(
+                    imported_module = importlib.import_module(
                         qualified_name,
                         package=python_package,
                     )
+                    top_package = qualified_name.split(".")[0]
+                    if (
+                        "." in qualified_name
+                        and local_name == top_package
+                        and any(
+                            tuple(entry) == (imported_name, None)
+                            for entry in requirement.get("names") or ()
+                        )
+                    ):
+                        # ``import a.b`` without ``as`` binds the top
+                        # package ``a``; the attribute chain reaches ``b``.
+                        imported_module = importlib.import_module(
+                            top_package
+                        )
+                    static_bindings[local_name] = imported_module
             except (ImportError, AttributeError, TypeError, ValueError):
                 # The contextual requirement remains available to deployment even
                 # when it cannot be resolved in the compiler's current process.
@@ -26551,6 +28385,11 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
         for function_node_id, reference in function_nodes.items()
         if method_owners.get(function_node_id) is not None
     }
+    returned_class_identities = {
+        tuple(record["class_node_id"][:2]): record["class_identity"]
+        for record in (graph.G.graph.get("map_ir") or {}).get("objects", ())
+        if record["class_node_id"] is not None
+    }
     returned_class_by_reference: dict[int, str] = {}
 
     def authored_return_class_identities(annotation: ast.AST | None) -> tuple[str, ...]:
@@ -26776,9 +28615,13 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 int(entry.reference.address), declared_element,
             )
 
-    def propagate_returned_receiver_types(target_graph: Any) -> None:
+    def propagate_returned_receiver_types(
+        target_graph: Any, *, before_lexical_binding: bool = False,
+    ) -> None:
         target_class_table = graph.G.graph.get("class_table", {})
         calls = tuple(target_graph.nodes(data=True))
+        result_book = current_identity_book()
+        caller_scope = _source_numeric_scope(target_graph)
         for _node_id, call_data in calls:
             expression = call_data.get("expr_obj")
             if not isinstance(expression, ast.Call):
@@ -26795,20 +28638,64 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
             callee_reference = attributes.get(
                 "callee_ref", attributes.get("method_ref")
             )
+            try:
+                callee_entry = (None if callee_reference is None else
+                                function_table.entry(int(callee_reference)))
+            except KeyError:
+                callee_entry = None
             return_declaration_cell = None
-            intrinsic_return_sources = ()
+            return_sources = ()
+            annotation_source = "authored method return annotation"
             returned_class = (
                 None if callee_reference is None
                 else returned_class_by_reference.get(int(callee_reference))
             )
+            result_row = (caller_scope, int(_node_id))
+            method_call = isinstance(expression.func, ast.Attribute)
+            callable_cell = (
+                result_book.latest_ref(_CALLABLE_IDENTITY, result_row)
+                if method_call else None
+            )
+            method_bound = callable_cell is not None and (
+                result_book.page(_CALLABLE_IDENTITY).cell(
+                    callable_cell.row, callable_cell.column,
+                ) == callee_reference
+            )
+            # Direct and lexically selected method calls read the authored
+            # declaration before the spelling cache becomes a result fact.
+            if (
+                returned_class is not None
+                and callee_entry is not None
+                and (isinstance(expression.func, ast.Name) or method_bound)
+            ):
+                from ...compiler.intrinsic_result_layouts import mapped_declared_return_class
+
+                mapped_class, sources = mapped_declared_return_class(
+                    result_book, callee_entry, returned_class_identities,
+                )
+                if mapped_class is not None:
+                    returned_class = mapped_class
+                    return_sources = sources
+                    return_declaration_cell = sources[0]
+                    annotation_source = "authored function return annotation"
             if returned_class is None:
                 from ...compiler.intrinsic_result_layouts import intrinsic_return_class
-                returned_class, intrinsic_return_sources = intrinsic_return_class(
+                returned_class, return_sources = intrinsic_return_class(
                     target_graph, int(_node_id),
                 )
-                if intrinsic_return_sources:
-                    return_declaration_cell = next(cell for cell in intrinsic_return_sources
+                if return_sources:
+                    return_declaration_cell = next(cell for cell in return_sources
                                                    if cell.page == _FUNCTION_RETURN_ANNOTATION)
+            if returned_class is None and callee_entry is not None and callee_entry.graph is not None:
+                from ...compiler.intrinsic_result_layouts import declared_return_class
+                identity = callee_entry.graph.G.graph.get("authored_function_identity")
+                if identity:
+                    returned_class, return_sources = declared_return_class(
+                        current_identity_book(), tuple(identity),
+                    )
+                    if return_sources:
+                        return_declaration_cell = return_sources[0]
+                        annotation_source = "authored function return annotation"
             declared_element = (
                 None if callee_reference is None
                 else returned_element_by_reference.get(int(callee_reference))
@@ -26889,15 +28776,15 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         str(returned_class).rsplit(".", 1)[-1]
                     ) or ()
                 )
-                callee_entry = (
-                    None if callee_reference is None else next((
-                        entry for entry in function_table
-                        if int(entry.reference.address)
-                        == int(callee_reference)
-                    ), None)
-                )
+                awaiting_method_binding = before_lexical_binding and method_call
+                # The derive_current cut initially carries the imported
+                # IdentityBook.page reference. The lexical receiver binds
+                # the authored method. Keep the early class view, but only
+                # publish a method address when its exact call binding owns it.
+                address_proven = not awaiting_method_binding or method_bound
                 if (
                     not carries_width
+                    and address_proven
                     and callee_entry is not None
                     and callee_entry.graph is not None
                 ):
@@ -26918,16 +28805,15 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                         equivalent_entries,
                         key=lambda entry: int(entry.reference.address),
                     ) if equivalent_entries else callee_entry
-                    caller_scope = _source_numeric_scope(target_graph)
-                    result_row = (caller_scope, int(_node_id))
-                    result_book = current_identity_book()
                     result_sources = tuple(dict.fromkeys(
                         cell for cell in (
                             node_identity_cell(target_graph, int(_node_id)),
+                            callable_cell if method_bound else None,
                             result_book.latest_ref(
                                 _FUNCTION_ADDRESS,
                                 (function_address_identity(canonical_entry),),
                             ),
+                            *return_sources,
                         )
                         if cell is not None
                     ))
@@ -26960,18 +28846,17 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 # produces the value states the width. Posting width 1 here
                 # contradicted ``x.exp()`` on a two-limb ``x``.
                 if return_declaration_cell is not None and not carries_width:
-                    caller_scope = _source_numeric_scope(target_graph)
                     result_sources = tuple(dict.fromkeys(
                         cell for cell in (
                             node_identity_cell(target_graph, int(_node_id)),
                             return_declaration_cell,
-                            *intrinsic_return_sources,
+                            *return_sources,
                         ) if cell is not None
                     ))
                     _concord_source_value_class(
                         caller_scope, int(_node_id), str(returned_class),
                         precision_limbs=1,
-                        source="authored method return annotation",
+                        source=annotation_source,
                         provenance=_Derived(result_sources),
                     )
         for _node_id, call_data in calls:
@@ -29061,7 +30946,9 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 "ProcessGraph function extraction requires its authoritative "
                 "BitTensorMemoryGraph topology"
             )
-        function_graph.G = graph.G._induced_copy(included)
+        # A lexical body is a cut of the whole source graph. Its physical
+        # arena grows with its own records through the normal allocator.
+        function_graph.G = graph.G._induced_copy(included, inherit_capacity=False)
         function_graph.MG = function_graph.G.bit_tensor_memory_graph
         # NetworkX copies each node-data dictionary but not mutable values
         # nested inside it.  Topology normalization writes the ``attributes``
@@ -29543,7 +31430,9 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
         # Normalize attributes with returned receiver classes already
         # attached.  This lets a field on an authored method result inherit
         # the class's aggregate/storage contract just like ``self.field``.
-        propagate_returned_receiver_types(function_graph.G)
+        propagate_returned_receiver_types(
+            function_graph.G, before_lexical_binding=True,
+        )
         local_mapping_contracts = dict(class_field_mapping_contracts)
         local_owner = method_owners.get(node_id)
         if local_owner is not None:
@@ -29582,6 +31471,7 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
             static_parameter_bindings=static_parameter_bindings,
             authored_definitions_by_name=authored_definitions_by_name,
             closure_environment_cells=closure_environment_cells,
+            resolved_definitions=function_definitions,
         )
         if parameter_contracts and contract_scope is not None:
             from ...compiler.concordance_declarations import (
@@ -29608,6 +31498,28 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 )
                 if prior is None or order_cell is None:
                     continue
+                # Program: GLSL ``put(inout vec3 r, vec3 d){ r = d; }`` ->
+                # ``def put(r, d): r = d; return r``.  Wrong record: ``r`` is
+                # overwritten before any read, so the formal is never bound
+                # and version 0 of ``r`` is the ASSIGNMENT; the contract cited
+                # it as the formal's entry binding and the final audit found
+                # no Input behind it.  Rule: version 0 is the formal's binding
+                # only when it names this parameter's Input; otherwise the
+                # formal is dead on entry and has no binding to cite.
+                if binding_cell is not None:
+                    bound = contract_book.page(NAME_BINDING).cell(
+                        binding_cell.row, binding_cell.column,
+                    )
+                    bound_node = function_graph.G.nodes.get(
+                        int(getattr(bound, "value_id", -1)), {},
+                    )
+                    if not (
+                        str(bound_node.get("type") or "") == "Input"
+                        and (bound_node.get("attributes") or {}).get(
+                            "binding_name"
+                        ) == contract.name
+                    ):
+                        binding_cell = None
                 contract_book.post(
                     SOURCE_PARAMETER_MEMORY_CONTRACT, row, (contract,),
                     stage=_REDUCTION,
@@ -29655,6 +31567,10 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
         publishing it on the formal node; copied AST annotations are not an
         independent typing channel.
         """
+
+        from ...compiler.source_constructor_field_demand import (
+            constructor_initializer, source_constructor_declaration,
+        )
 
         entries = {
             int(entry.reference.address): entry
@@ -29824,9 +31740,6 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 constructed = False
                 constructor_cells: tuple = ()
                 if callee_ref is None and call_attributes.get("class_ref") is not None:
-                    from ...compiler.source_constructor_field_demand import (
-                        constructor_initializer,
-                    )
                     initializer = constructor_initializer(
                         caller_entry.graph, caller_scope, int(call_id),
                         entries_by_scope, book=current_identity_book(),
@@ -30594,10 +32507,17 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                     )
                     if receiver_declarations:
                         annotation_cell = receiver_declarations[0]
+                    constructed_declaration = source_constructor_declaration(
+                        binding_book, actual_class_cell,
+                    )
                     class_declarations = tuple(
                         source for source in memory_sources
                         if source.page == CLASS_DECLARATION
-                        and source.row == (caller_scope[0], concorded[0])
+                        and (
+                            source == constructed_declaration
+                            if constructed_declaration is not None
+                            else source.row == (caller_scope[0], concorded[0])
+                        )
                         and (source in annotation_sources or any(
                             declared.row[:2] == source.row
                             for declared in receiver_declarations

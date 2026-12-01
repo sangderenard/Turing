@@ -132,7 +132,9 @@ def test_structured_while_operand_region_moves_from_flat_schedule_to_condition()
 
 
 def test_plan_call_uses_exact_comprehension_loop_owner_without_source_span():
-    import networkx as nx
+    import ast
+    import contextlib
+    import io
 
     from src.compiler.control_source import (
         ControlProgram,
@@ -141,38 +143,63 @@ def test_plan_call_uses_exact_comprehension_loop_owner_without_source_span():
         StatementBlock,
     )
     from src.compiler.hierarchical_plan import PlanCall, PlanClosure
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
 
-    graph = SimpleNamespace(G=nx.DiGraph())
-    graph.G.add_node(9, source_span={
-        "line": 13, "column": 19, "end_line": 13, "end_column": 35,
-    })
+    # Since #1207 (cf57b8c1) conditional ownership is read from ingestion,
+    # not syntax: the placer's _branch_compartments refuses a graph that
+    # build_from_ast never ingested (issue c2a20f27, test 1).  Build the
+    # graph through ingestion so the call, its comprehension and the
+    # comprehension's loop control are real ingested nodes.
+    graph = ProcessGraph()
+    with contextlib.redirect_stdout(io.StringIO()):
+        graph.build_from_ast(ast.parse(
+            "def helper(x):\n"
+            "    return x + 1\n"
+            "\n"
+            "def root(n: int):\n"
+            "    return sum([helper(i) for i in range(n)])\n"
+        ))
+
+    def ingested(predicate):
+        (node_id,) = [
+            node_id for node_id, data in graph.G.nodes(data=True)
+            if predicate(data.get("expr_obj"))
+        ]
+        return int(node_id)
+
+    call_id = ingested(lambda expr: (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "helper"
+    ))
+    comprehension_id = ingested(lambda expr: isinstance(expr, ast.ListComp))
+    loop_id = ingested(lambda expr: isinstance(expr, ast.comprehension))
     # Persisted comprehension controls can lack an AST source span entirely.
-    graph.G.add_node(68, expr_obj=object())
-    graph.G.add_node(67, source_span={
-        "line": 13, "column": 8, "end_line": 13, "end_column": 35,
-    })
+    assert graph.G.nodes[loop_id].get("source_span") is None
+    assert graph.G.nodes[call_id].get("source_span") is not None
+
     loop = LoopBlock(
-        induction="iteration_68",
+        induction=f"iteration_{loop_id}",
         start="0",
         stop="4",
         step="1",
         body=SequenceBlock((
             StatementBlock(("__scheduled_region_0__",)),
         )),
-        source_loop_node_id=68,
+        source_loop_node_id=loop_id,
     )
     control = ControlProgram(loop, region_indices=(0,))
     plan = PlanClosure(
         "root",
         (),
         (PlanCall(
-            9,
+            call_id,
             PlanClosure("scalar", (), ()),
-            enclosing_loop_ids=(68,),
+            enclosing_loop_ids=(loop_id,),
         ),),
     )
     region = SimpleNamespace(G=SimpleNamespace(graph={
-        "deployment_nodes": (67,),
+        "deployment_nodes": (comprehension_id,),
     }))
 
     placed = _place_plan_callsites_lexically(
@@ -182,7 +209,7 @@ def test_plan_call_uses_exact_comprehension_loop_owner_without_source_span():
     assert isinstance(placed.root, LoopBlock)
     assert any(
         isinstance(block, StatementBlock)
-        and block.lines == ("__plan_callsite_9__",)
+        and block.lines == (f"__plan_callsite_{call_id}__",)
         for block in placed.root.body.blocks
     )
 
@@ -2711,8 +2738,155 @@ def test_sequence_of_authored_records_projects_fields_inside_loop():
     assert projected_fields == {"kind", "value"}
 
 
+def test_qualified_sequence_of_authored_records_projects_fields_inside_loop():
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.project_compilation_product import (
+        _unexplained_root_argument_ids,
+    )
+
+    # Issue c2a20f27 (b): ``typing.Sequence[Row]`` carries the same element
+    # contract as ``from typing import Sequence``.
+    module, _outputs, _exports = lower_ast_source_to_ssa(
+        "from dataclasses import dataclass\n"
+        "import typing\n"
+        "@dataclass\n"
+        "class Row:\n"
+        "    kind: str\n"
+        "    value: int\n"
+        "def total(rows: typing.Sequence[Row]) -> int:\n"
+        "    result = 0\n"
+        "    for row in rows:\n"
+        "        if row.kind == 'keep':\n"
+        "            result += row.value\n"
+        "    return result\n",
+        "total",
+        name="qualified_record_row_projection",
+        extraction_contract=CONTRACT,
+    )
+    function = module.functions["qualified_record_row_projection__total"]
+
+    assert _unexplained_root_argument_ids(function) == ()
+    projected_fields = {
+        field_name
+        for _value_id, field_name, _dtype
+        in function.metadata["record_sequence_projection_fields"]
+    }
+    assert projected_fields == {"kind", "value"}
+
+
+def test_dotted_import_sequence_of_authored_records_projects_fields():
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.project_compilation_product import (
+        _unexplained_root_argument_ids,
+    )
+
+    # Issue fe9ac0db: ``import collections.abc`` binds ``collections`` (the
+    # top package), so ``collections.abc.Sequence[Row]`` resolves the same
+    # element contract as ``typing.Sequence[Row]``.
+    module, _outputs, _exports = lower_ast_source_to_ssa(
+        "from dataclasses import dataclass\n"
+        "import collections.abc\n"
+        "@dataclass\n"
+        "class Row:\n"
+        "    kind: str\n"
+        "    value: int\n"
+        "def total(rows: collections.abc.Sequence[Row]) -> int:\n"
+        "    result = 0\n"
+        "    for row in rows:\n"
+        "        if row.kind == 'keep':\n"
+        "            result += row.value\n"
+        "    return result\n",
+        "total",
+        name="dotted_import_record_row_projection",
+        extraction_contract=CONTRACT,
+    )
+    function = module.functions["dotted_import_record_row_projection__total"]
+
+    assert _unexplained_root_argument_ids(function) == ()
+    projected_fields = {
+        field_name
+        for _value_id, field_name, _dtype
+        in function.metadata["record_sequence_projection_fields"]
+    }
+    assert projected_fields == {"kind", "value"}
+
+
+def test_aliased_dotted_import_sequence_of_authored_records_projects_fields():
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.project_compilation_product import (
+        _unexplained_root_argument_ids,
+    )
+
+    # Control for issue fe9ac0db: ``import collections.abc as collections``
+    # binds the submodule even though its local name equals the package
+    # name, so ``collections.Sequence[Row]`` must still resolve.
+    module, _outputs, _exports = lower_ast_source_to_ssa(
+        "from dataclasses import dataclass\n"
+        "import collections.abc as collections\n"
+        "@dataclass\n"
+        "class Row:\n"
+        "    kind: str\n"
+        "    value: int\n"
+        "def total(rows: collections.Sequence[Row]) -> int:\n"
+        "    result = 0\n"
+        "    for row in rows:\n"
+        "        if row.kind == 'keep':\n"
+        "            result += row.value\n"
+        "    return result\n",
+        "total",
+        name="aliased_dotted_import_record_row_projection",
+        extraction_contract=CONTRACT,
+    )
+    function = module.functions[
+        "aliased_dotted_import_record_row_projection__total"
+    ]
+
+    assert _unexplained_root_argument_ids(function) == ()
+    projected_fields = {
+        field_name
+        for _value_id, field_name, _dtype
+        in function.metadata["record_sequence_projection_fields"]
+    }
+    assert projected_fields == {"kind", "value"}
+
+
+def test_qualified_iterator_of_authored_records_is_refused():
+    import pytest
+
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    # Issue c2a20f27 (b) control: the qualified lookup resolves
+    # ``typing.Iterator`` too, but only ``Sequence`` publishes the row
+    # element class, so the loop's accumulation stays unsettled and is
+    # refused.  The match pins that refusal to the Add in ``total``
+    # (measured: "region value 7 (Add in function 'total') has no settled
+    # dtype"), leaving the SSA value id free.
+    with pytest.raises(
+        ValueError,
+        match=r"\(Add in function 'total'\) has no settled dtype",
+    ):
+        lower_ast_source_to_ssa(
+            "from dataclasses import dataclass\n"
+            "import typing\n"
+            "@dataclass\n"
+            "class Row:\n"
+            "    kind: str\n"
+            "    value: int\n"
+            "def total(rows: typing.Iterator[Row]) -> int:\n"
+            "    result = 0\n"
+            "    for row in rows:\n"
+            "        if row.kind == 'keep':\n"
+            "            result += row.value\n"
+            "    return result\n",
+            "total",
+            name="qualified_record_iterator_refusal",
+            extraction_contract=CONTRACT,
+        )
+
+
 def test_filtered_authored_record_sequence_keeps_row_provenance():
     from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.identity_concordance import CorrelationTable
     from src.compiler.project_compilation_product import (
         _unexplained_root_argument_ids,
     )
@@ -2748,10 +2922,38 @@ def test_filtered_authored_record_sequence_keeps_row_provenance():
         in function.metadata["record_sequence_projection_fields"]
     }
 
+    # A ``str`` field is a borrowed span (dc1096f8): its value is a selected
+    # row view whose producers name the projected id, not a scalar result.
+    span_fields = {
+        int(binding[1])
+        for binding in function.metadata["record_sequence_projection_bindings"]
+        if isinstance(binding[3], tuple) and binding[3][0] == "record_span"
+    }
+    span_views = {
+        int(instruction.attributes["source_value_id"])
+        for block in function.blocks.values()
+        for instruction in block.instrs
+        if instruction.attributes.get("binding") == "selected_child_row_view"
+    }
+    # The filter predicate is the fixture's only sequence equality; it must
+    # consume the projected ``kind`` span, not some other valid span.
+    sequence_equals = [
+        instruction
+        for block in function.blocks.values()
+        for instruction in block.instrs
+        if instruction.attributes.get("ssa_sequence_operation") == "equal"
+    ]
+
     assert set(projected_fields.values()) == {"kind", "value"}
-    assert set(projected_fields).issubset(definitions)
+    assert {projected_fields[value_id] for value_id in span_fields} == {"kind"}
+    (kind_id,) = span_fields
+    assert span_fields.issubset(span_views)
+    assert len(sequence_equals) == 1
+    assert int(sequence_equals[0].attributes["left_sequence_id"]) == kind_id
+    assert (set(projected_fields) - span_fields).issubset(definitions)
     assert not set(projected_fields).intersection(unexplained)
     assert unexplained == ()
+    assert CorrelationTable.build(module).findings(module) == []
 
 
 def test_local_record_sequence_expands_linked_record_return_into_typed_row():
@@ -3880,7 +4082,7 @@ def _native_shell_write_plan():
     }
 
 
-def _native_shell_write_module():
+def _native_shell_write_module(phase=None, count_role="output"):
     source = """
 module native_shell_write_fortran
   use, intrinsic :: iso_c_binding
@@ -3915,7 +4117,7 @@ end module native_shell_write_fortran
             "value", source_name="payload_length", source_transform="sequence_length",
         ),
         Parameter(
-            "count", "output", "i64", "int64_t", "c_int64",
+            "count", count_role, "i64", "int64_t", "c_int64",
             "reference", source_name="count",
         ),
     )
@@ -3927,7 +4129,10 @@ end module native_shell_write_fortran
         metadata={
             "shell_io": {
                 "boundary_plan_schema": "turing.shell-boundary-plan.v1",
-                "boundary_plans": (_native_shell_write_plan(),),
+                "boundary_plans": (
+                    _native_shell_write_plan() if phase is None
+                    else {**_native_shell_write_plan(), "phase": phase},
+                ),
             },
         },
     )
@@ -3935,6 +4140,30 @@ end module native_shell_write_fortran
         api, ShellIOManifest((ShellIORequest.create("files"),)),
     )
     return FortranModule("native_shell_write_fortran", source, api=api)
+
+
+def test_native_shell_refuses_pre_entry_result_promoted_to_entry_input():
+    # Ticket b043a7c9, case 6b7d429f, piece P2: a consumed pre-entry broker
+    # result becomes an entry input named by the plan result.  The shell
+    # still runs the plan after the entry, so the entry would read caller
+    # storage for it: a silent wrong value.  Until the shell runs pre-entry
+    # plans before the entry (piece P3), it must refuse by name.
+    module = _native_shell_write_module(phase="pre_entry", count_role="input")
+
+    with pytest.raises(ValueError, match=r"pre-entry boundary plan.*'count'"):
+        emit_fortran_c_shell_source(module)
+
+
+def test_native_shell_keeps_pre_entry_plan_whose_result_is_an_output():
+    # Control for the refusal above: a pre-entry plan whose result publishes
+    # to an output slot promotes no input, so the post-entry plan still
+    # renders as before.
+    source = emit_fortran_c_shell_source(
+        _native_shell_write_module(phase="pre_entry"),
+    )
+
+    assert "turing_shell_file_write(" in source
+    assert "return turing_shell_file_fail(11);" in source
 
 
 def test_native_shell_consumes_file_boundary_plan_outside_backend_entry():

@@ -25,6 +25,9 @@ agent's own lock (<AgentDays>\running\<agent>.lock), so two ticks never start th
      session as the agent's account that asks for new notices every 10 seconds and answers each within seconds, briefed
      in full only once a day or when its documents change, and ends after 30 idle minutes. While it lives the tick
      still asks the bell's question, only to keep what was seen current; the session answers. It never blocks a work run.
+     The tick starts it through a relay (this script, -Session, as the operator), which writes every line the session
+     prints (each turn, a failed turn, its end) and the session's exit to tick.log: the agent's account cannot write
+     <AgentDays>.
 Whatever stops a tick from starting a run is written to <AgentDays>\tick.log; nothing is skipped silently.
 
 Every run's prompt is the preamble (built in; <AgentDays>\preamble.md replaces it) and, for a work run, the day's prompt:
@@ -43,6 +46,7 @@ stopped after -TimeoutMinutes. What each did, the agents report in SpeakToMe; ea
 #Requires -Version 7
 param(
     [switch]$Tick,
+    [switch]$Session,
     [string]$Agent,
     [string]$RunOne,
     [string]$Reason = 'manual',
@@ -64,6 +68,57 @@ param(
     [string]$GeminiModel = 'gemini-3.5-flash-lite'
 )
 $ErrorActionPreference = 'Stop'
+# One tick per agent alive at a time (owner, 2026-11-28). While an older tick for this agent still runs, a new tick does
+# nothing and exits at once, before any other work. 2026-11-28: the external-agent registry read below hung, and every
+# minute's five ticks stacked behind it: 431 ticks and 133 Python reads, 13 GB of memory and 1.4 GB left on C:. The
+# mutex belongs to the process: the OS releases it when the tick exits or is killed, so a dead tick never blocks.
+if ($Tick -and $Agent) {
+    $TickMutex = [Threading.Mutex]::new($false, "Local\SpeakToMe-agent-tick-$Agent")
+    try { $TickHeld = $TickMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $TickHeld = $true }
+    if (-not $TickHeld) { exit 0 }
+    # No orphans (owner, 2026-11-28). The tick and every process it starts (the Python calls, a work run) go into one
+    # job object whose only handle lives in the tick's parent, the headless conhost Task Scheduler started. When that
+    # parent ends for any reason (the task stopped, conhost killed), the kernel closes the handle and kills the tick
+    # with its whole tree at once: Task Scheduler stopping conhost used to leave the pwsh and its Python behind.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SpeakToMeTickJob {
+    [StructLayout(LayoutKind.Sequential)] struct Basic {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit;
+        public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Io { public ulong R, W, O, RB, WB, OB; }
+    [StructLayout(LayoutKind.Sequential)] struct Extended {
+        public Basic BasicLimitInformation; public Io IoInfo;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref Extended info, int length);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool DuplicateHandle(IntPtr sourceProcess, IntPtr source, IntPtr targetProcess, out IntPtr target, int access, bool inherit, int options);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    public static void BindToParent(int parentPid) {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        Extended info = new Extended();
+        info.BasicLimitInformation.LimitFlags = 0x2000;                    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if (!SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(Extended)))) throw new System.ComponentModel.Win32Exception();
+        if (!AssignProcessToJobObject(job, GetCurrentProcess())) throw new System.ComponentModel.Win32Exception();
+        IntPtr parent = OpenProcess(0x0040, false, parentPid);             // PROCESS_DUP_HANDLE
+        if (parent == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        IntPtr moved;                                                       // DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS
+        bool ok = DuplicateHandle(GetCurrentProcess(), job, parent, out moved, 0, false, 3);
+        CloseHandle(parent);
+        if (!ok) throw new System.ComponentModel.Win32Exception();
+    }
+}
+'@
+    [SpeakToMeTickJob]::BindToParent((Get-Process -Id $PID).Parent.Id)
+}
 Import-Module (Join-Path $PSScriptRoot 'AgentAccounts.psm1') -Force
 $Workspace = 'C:\dev\Powershell'
 $Base = 'https://stichka.duckdns.org:8766'
@@ -95,6 +150,35 @@ $Agents = [ordered]@{
 while (`$prompt -match '^(room|tail):\s*(\S+)\s*\r?\n') { `$extra += "--`$(`$Matches[1])", `$Matches[2]; `$prompt = `$prompt.Substring(`$Matches[0].Length) }
 `$null | & '$Python' '$Workspace\turing\examples\meowdoku\deploy\gemini_agent.py' --model '$GeminiModel' --tools '$GeminiTools' --prompt `$prompt @extra 2>&1
 "@ }
+}
+
+# One Python call that cannot outlive -Seconds: on timeout its whole process tree is killed and the call reports exit
+# -1. A tick's own time limit does not reach it: Task Scheduler stops the headless conhost the task started, not the
+# pwsh under it, so a call hung on a locked or slow disk kept its tick alive (2026-11-20: ~190 ticks piled up behind
+# the execution-queue claim while icacls rewrote the tree's permissions).
+function Invoke-BoundedPython([string[]]$Arguments, [int]$Seconds = 60, [string]$InputText = $null) {
+    $info = [Diagnostics.ProcessStartInfo]::new($Python)
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.RedirectStandardInput = $null -ne $InputText
+    $utf8 = [Text.UTF8Encoding]::new($false)                  # Python here speaks UTF-8 (PYTHONIOENCODING above)
+    $info.StandardOutputEncoding = $utf8
+    $info.StandardErrorEncoding = $utf8
+    if ($null -ne $InputText) { $info.StandardInputEncoding = $utf8 }
+    $process = [Diagnostics.Process]::Start($info)
+    $out = $process.StandardOutput.ReadToEndAsync()
+    $err = $process.StandardError.ReadToEndAsync()
+    if ($null -ne $InputText) { $process.StandardInput.Write($InputText); $process.StandardInput.Close() }
+    if (-not $process.WaitForExit($Seconds * 1000)) {
+        try { $process.Kill($true) } catch { }
+        $process.WaitForExit()
+        return [pscustomobject]@{ ExitCode = -1; Output = ''; TimedOut = $true }
+    }
+    $process.WaitForExit()
+    [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $out.Result; TimedOut = $false; Error = $err.Result }
 }
 
 # External API agents (case 989e507e): each one an admin declared on /operator-control.html and the owner installed with
@@ -211,10 +295,30 @@ function Get-DefaultMemoryId([string]$name, [bool]$bellRun) {
     $memoryId
 }
 
-# [SESSIONS] A kept bell session, started as the agent's account; its record names its own process, so it lives exactly
-# as long as the session does.
-function Start-AgentSession([string]$name, [pscredential]$cred, [string]$why) {
+# [SESSIONS] A kept bell session, started as the agent's account by a relay that runs as the operator (owner,
+# 2026-11-27: the bell session logs to tick.log).  The session's own log went to a hidden console nobody read, so a long
+# session could not be told from a stuck one, and the agent's account cannot write <AgentDays>.  The relay (this script,
+# -Session) holds the session's output and writes each line, then its exit, with Log.  The record names the relay, which
+# lives exactly as long as the session does.
+function Start-AgentSession([string]$name, [string]$why) {
+    # Started by WMI, not as the tick's child: the tick's job kills everything in it when the tick's parent ends, and
+    # the relay is meant to outlive the tick. A WMI-created process is in no job of the tick's.
+    $quote = { param($s) '"' + ($s -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
+    $line = (@((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile', '-NonInteractive', '-File', $PSCommandPath, '-Session',
+               '-Agent', $name, '-Why', $why, '-AgentDays', $AgentDays, '-AccountsDb', $AccountsDb,
+               '-BellTimeoutMinutes', "$BellTimeoutMinutes") | ForEach-Object { & $quote $_ }) -join ' '
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = $line; CurrentDirectory = $PSScriptRoot; ProcessStartupInformation = $startup }
+    if ($created.ReturnValue -ne 0) { throw "relay not started: Win32_Process.Create returned $($created.ReturnValue)" }
+    Add-AgentRecord $AgentDays 'session' $Agents[$name].account ([int]$created.ProcessId) @{ agent = $name; reason = 'bell' } | Out-Null
+}
+
+# The relay's body: the session as the agent's account, its output into tick.log line by line, then its exit.
+function Invoke-AgentSession([string]$name, [string]$why) {
     $declared = $Agents[$name]
+    $cred = Read-AgentCredential $declared.account
+    if (-not $cred) { Log "${name}: bell session not started: no saved password for $($declared.account)"; return }
     $memoryId = Get-DefaultMemoryId $name $true
     & $Python (Join-Path $PSScriptRoot 'profile_prompt.py') --accounts-db $AccountsDb --individual $declared.login --ensure-memory $memoryId
     if ($LASTEXITCODE -ne 0) { throw "Could not prepare persistence $memoryId for $name" }
@@ -226,9 +330,17 @@ function Start-AgentSession([string]$name, [pscredential]$cred, [string]$why) {
         '--answer-minutes', "$BellTimeoutMinutes", '--base', $Base, '--why', $why)
     if (Test-AgentExecution $declared.login) { $arguments += '--allow-exec' }
     if ($workId -match '^[a-f0-9]{32}$') { $arguments += @('--work-memory', $workId) }
-    $process = Start-AsAgent $cred $Python $arguments $Workspace -Hidden
-    Add-AgentRecord $AgentDays 'session' $declared.account $process.Id @{ agent = $name; reason = 'bell' } | Out-Null
-    Log "${name}: bell session started as $($declared.account), instance $catalogId, persistence $memoryId, pid $($process.Id): $why"
+    $started = Get-Date
+    $process = Start-AsAgent $cred $Python $arguments $Workspace -Hidden -Redirect
+    $process.StandardInput.Close()
+    $out = $process.StandardOutput.ReadToEndAsync()
+    Log "${name}: bell session started as $($declared.account), instance $catalogId, persistence $memoryId, pid $($process.Id), relay $PID`: $why"
+    while ($null -ne ($line = $process.StandardError.ReadLine())) {
+        if ($line.Trim()) { Log "${name}: session: $line" }
+    }
+    $process.WaitForExit()
+    foreach ($line in ($out.Result -split "`r?`n")) { if ($line.Trim()) { Log "${name}: session: $line" } }
+    Log "${name}: bell session ended: exit $($process.ExitCode) in $([int]((Get-Date) - $started).TotalSeconds) s"
 }
 
 function Invoke-AgentRun([string]$name, [string]$reason, [string]$why) {
@@ -307,35 +419,6 @@ function Invoke-AgentRun([string]$name, [string]$reason, [string]$why) {
         ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $AgentDays 'runs.jsonl') -Encoding utf8
 }
 
-# One Python call that cannot outlive -Seconds: on timeout its whole process tree is killed and the call reports exit
-# -1. A tick's own time limit does not reach it: Task Scheduler stops the headless conhost the task started, not the
-# pwsh under it, so a call hung on a locked or slow disk kept its tick alive (2026-11-20: ~190 ticks piled up behind
-# the execution-queue claim while icacls rewrote the tree's permissions).
-function Invoke-BoundedPython([string[]]$Arguments, [int]$Seconds = 60, [string]$InputText = $null) {
-    $info = [Diagnostics.ProcessStartInfo]::new($Python)
-    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.RedirectStandardInput = $null -ne $InputText
-    $utf8 = [Text.UTF8Encoding]::new($false)                  # Python here speaks UTF-8 (PYTHONIOENCODING above)
-    $info.StandardOutputEncoding = $utf8
-    $info.StandardErrorEncoding = $utf8
-    if ($null -ne $InputText) { $info.StandardInputEncoding = $utf8 }
-    $process = [Diagnostics.Process]::Start($info)
-    $out = $process.StandardOutput.ReadToEndAsync()
-    $err = $process.StandardError.ReadToEndAsync()
-    if ($null -ne $InputText) { $process.StandardInput.Write($InputText); $process.StandardInput.Close() }
-    if (-not $process.WaitForExit($Seconds * 1000)) {
-        try { $process.Kill($true) } catch { }
-        $process.WaitForExit()
-        return [pscustomobject]@{ ExitCode = -1; Output = ''; TimedOut = $true }
-    }
-    $process.WaitForExit()
-    [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $out.Result; TimedOut = $false; Error = $err.Result }
-}
-
 function Invoke-AgentExecution([string]$name, $declared) {
     # HTTP queued this agent's own command. The existing owner task, which already
     # holds the saved account credential, starts it through Invoke-AsAgent.
@@ -369,6 +452,14 @@ function Invoke-AgentExecution([string]$name, $declared) {
     return $true
 }
 
+# ---------------------------------------------------------------- a kept bell session's relay (Start-AgentSession)
+if ($Session) {
+    if (-not $Agents.Contains($Agent)) { Write-Host "-Session needs -Agent, one of: $($Agents.Keys -join ', ')"; exit 2 }
+    try { Invoke-AgentSession $Agent $Why }
+    catch { Log "${Agent}: bell session failed: $($_.Exception.Message)"; exit 1 }
+    exit 0
+}
+
 # ---------------------------------------------------------------- the tasks
 if ($Register -or $Unregister) {
     $order = 0
@@ -397,9 +488,9 @@ if ($Register -or $Unregister) {
         # -MaxRunning runs before any had written its record (2026-11-14 23:50: three ran at once under a limit of two).
         $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddSeconds((15 * $order++) % 60) -RepetitionInterval (New-TimeSpan -Minutes 1)
         $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-        # Parallel: a tick that is waiting for its work run must not stop the next minute's bell. The agent's lock in
-        # -Tick keeps two ticks from deciding at once.
-        $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances Parallel `
+        # IgnoreNew (owner, 2026-11-28; was Parallel): while a tick still runs, the next minute's start does nothing.
+        # Parallel let hung ticks stack without limit (431 on 2026-11-28). The tick's own mutex enforces the same rule.
+        $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
             -ExecutionTimeLimit (New-TimeSpan -Minutes ($TimeoutMinutes + 10))
         Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
         Write-Host "registered '$task': every minute, hourly work at :$('{0:00}' -f $Agents[$name].offset), only while $env:USERNAME is signed in"
@@ -501,7 +592,7 @@ try {
         }
         Save-State $Agent $state
         if ($run -and $run.kind -eq 'session') {                    # started under this lock, so two ticks never start two
-            try { Start-AgentSession $Agent $cred $run.why }
+            try { Start-AgentSession $Agent $run.why }
             catch { Log "${Agent}: bell session not started: $($_.Exception.Message)" }
             exit 0
         }

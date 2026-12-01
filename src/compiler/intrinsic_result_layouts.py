@@ -34,7 +34,15 @@ def intrinsic_return_class(graph, node_id: int):
     if not isinstance(signature, Ref) or signature.page != SOURCE_CALLABLE_SIGNATURE:
         return None, ()
     definition = book.page(signature.page).cell(signature.row, signature.column)[0]
-    annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, definition.row[:2])
+    identity, sources = declared_return_class(book, definition.row[:2])
+    if identity is None:
+        return None, ()
+    return identity, (call, origin, admission, signature, definition, *sources)
+
+
+def declared_return_class(book, function_identity):
+    """Read one concrete class from an authored function's return declaration."""
+    annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, function_identity)
     if annotation is None:
         return None, ()
     spelling = book.page(annotation.page).cell(annotation.row, annotation.column)
@@ -56,7 +64,27 @@ def intrinsic_return_class(graph, node_id: int):
     identity = name if name.startswith(module + ".") else module + "." + name
     if ast.unparse(expression) not in {declared.class_name, name, identity}:
         return None, ()
-    return identity, (call, origin, admission, signature, definition, annotation, declaration)
+    if identity in {"builtins.object", "typing.Any"}:
+        return None, ()
+    return identity, (annotation, declaration)
+
+
+def mapped_declared_return_class(book, entry, class_identities):
+    """Read a selected callee's exact return declaration using its Map IR identity."""
+
+    identity = entry.metadata.get("source_identity")
+    if entry.graph is not None:
+        identity = entry.graph.G.graph.get("authored_function_identity") or identity
+    if not identity:
+        return None, ()
+    _, sources = declared_return_class(book, tuple(identity))
+    if not sources:
+        return None, ()
+    declaration = sources[1]
+    if book.latest_ref(declaration.page, declaration.row) != declaration:
+        return None, ()
+    class_identity = class_identities.get(declaration.row)
+    return (class_identity, sources) if class_identity is not None else (None, ())
 
 
 def intrinsic_result_fields(graph, node_id: int):

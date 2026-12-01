@@ -49,6 +49,10 @@ def thaw_page(page: Any) -> None:
     restored["columns"] = list(state["columns"])
     state.update(restored)
     state.pop("_compressed_ram", None)
+    if state.pop("_repack_on_thaw", None):
+        from .identity_concordance import repack_cell_page
+
+        repack_cell_page(page)
 
 
 def compression_stats(book: Any) -> tuple[int, int]:
@@ -239,6 +243,7 @@ def compress_pages(
     private = tuple(
         name for name in names if name in PARTITIONED
         and (page := dict.get(book.pages, name)) is not None
+        and not page.__dict__.get("_packed")
         and not page.__dict__.get("_compressed_ram")
         and not page.__dict__.get("_live_tile_owner")
         and not page.__dict__.get("_detached")
@@ -275,6 +280,10 @@ def _compress_one(book, name, tile_rows, dispatch, load, boundary, *, record):
     if page is None:
         return False, 0, None
     state = page.__dict__
+    if state.get("_packed") and "store" in state and "kind" in state:
+        # Packed edge records (``packed_edges``) are the compact form; their
+        # tables are views, never re-encoded as tiles.
+        return False, 0, None
     if state.get("_live_tile_owner") is not None:
         # Already writable tile-local storage in the compile-wide arena.
         # Taking another immutable snapshot would duplicate it and reintroduce
@@ -303,6 +312,14 @@ def _compress_one(book, name, tile_rows, dispatch, load, boundary, *, record):
     raw = sum(table.stats().raw_bytes for table in tables.values())
     stored = sum(table.stats().resident_bytes for table in tables.values())
     cells, rows = len(state["cells"]), len(state["row_columns"])
+    if state.get("_packed"):
+        # A cold packed page (``packed_pages``) becomes the same compressed
+        # tiles a dictionary page does, read tile-locally by the dictionary
+        # page's readers; its first write thaws it back into records.
+        from .identity_concordance import unpack_cell_page
+
+        unpack_cell_page(page, {**tables, "columns": columns})
+        state["_repack_on_thaw"] = True
     state.update(tables)
     state["columns"] = columns
     state["_compressed_ram"] = True

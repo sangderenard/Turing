@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {
   createLivingMapWalkController, createLivingMapControlState,
-  LIVING_MAP_VIEWPORT_BINDINGS, LIVING_MAP_VIEWPORT_POLICY_DEFAULTS,
+  LIVING_MAP_VIEWPORT_BINDINGS, LIVING_MAP_VIEWPORT_POLICY_DEFAULTS, LIVING_MAP_INPUT_CONTRACT,
   LIVING_MAP_WALK_SOURCE_FUNCTIONS, LIVING_MAP_WALK_REQUIRED_CALLBACKS,
   LIVING_MAP_WALK_REQUIRED_STATE,
 } from "../examples/meowdoku/web/living_map_walk_controls.js";
 
 const source = readFileSync(new URL("../src/compiler/abstract_ui_div_map.py", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-const moduleSource = readFileSync(new URL("../examples/meowdoku/web/living_map_walk_controls.js", import.meta.url), "utf8");
+const moduleSource = readFileSync(new URL("../examples/meowdoku/web/living_map_walk_controls.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const originalFunction = name => {
   const match = source.match(new RegExp(`^function ${name}\\([^\\n]*\\) \\{\\n[\\s\\S]*?^\\}`, "m"));
   assert.ok(match, `incumbent function ${name}`);
@@ -42,7 +42,8 @@ function fixture() {
   canvas.requestPointerLock = () => { doc.pointerLockElement = canvas; };
   const model = {viewer: {camera: {eye_height: 1.15, collision_radius: .25},
     control_policy: {identity: "world/controls", actor: "player", ...structuredClone(LIVING_MAP_VIEWPORT_POLICY_DEFAULTS),
-      bindings: structuredClone(LIVING_MAP_VIEWPORT_BINDINGS)}}, document_geometry: {}};
+      bindings: structuredClone(LIVING_MAP_VIEWPORT_BINDINGS)}}, document_geometry: {},
+    input_contract: structuredClone(LIVING_MAP_INPUT_CONTRACT)};
   const context = {model, viewportControls: createLivingMapControlState(model),
     shaderViewer: {element, canvas, mapElement: null, colliders: [], geometry: [],
       inhabitedCameraFacing: [1, 0, 0]},
@@ -73,7 +74,7 @@ function reference(context) {
 
 const sample = fixture(), api = createLivingMapWalkController(sample.context);
 for (const name of LIVING_MAP_WALK_SOURCE_FUNCTIONS) {
-  assert.equal(api[name].toString(), originalFunction(name), `unchanged body: ${name}`);
+  assert.equal(api[name].toString().replaceAll("\r\n", "\n"), originalFunction(name), `unchanged body: ${name}`);
 }
 const originalState = source.match(/^const viewportControls = \{\n[\s\S]*?^\};/m)[0];
 assert.ok(moduleSource.includes(originalState), "state initializer is verbatim");
@@ -136,6 +137,32 @@ parity("gamepad, touch and car's declared control record", (f, c) => {
     {name: "steering", control: "+strafe-right -strafe-left"}, {name: "brake", control: "jump"}]};
   f.context.viewportControls.keys.add("ShiftLeft"); c.updateViewportControls(.04);
   assert.ok(f.calls.some(call => call[0] === "updateActiveVehicle"));
+});
+
+parity("the joystick drives the declared action on foot and in the vehicle", (f, c) => {
+  c.requestViewportControls();
+  const {model, mobileControlState, viewportControls} = f.context;
+  model.input_contract.widgets.joystick.drives = {up: "strafe-right", left: "strafe-right", down: "jump"};
+  mobileControlState.move = [0, -0.75];
+  assert.equal(c.viewportInputValue("move-forward", null), 0);
+  assert.equal(c.viewportInputValue("strafe-right", null), 0.75);
+  assert.equal(c.vehicleControlValue("+strafe-right -strafe-left", null), 0.75);
+  c.updateViewportControls(0.05);
+  assert.equal(viewportControls.horizontalVelocity[0], 0);
+  assert.ok(viewportControls.horizontalVelocity[1] > 0);
+  mobileControlState.move = [0, 0.5];
+  assert.equal(c.viewportInputValue("jump", null), 0.5);
+  delete model.input_contract.widgets.joystick;
+  assert.equal(c.viewportInputValue("jump", null), 0);
+  viewportControls.keys.add("KeyW");
+  assert.equal(c.viewportInputValue("move-forward", null, true), 1);
+});
+
+parity("default walking and driving retain their device combination", (f, c) => {
+  f.context.mobileControlState.move = [0, -0.25];
+  const pad = {axes: [0, -0.5], buttons: []};
+  assert.equal(c.viewportInputValue("move-forward", pad, true), 0.75);
+  assert.equal(c.vehicleControlValue("+move-forward -move-backward", pad), 0.5);
 });
 
 parity("jump and portal suspension", (f, c) => {

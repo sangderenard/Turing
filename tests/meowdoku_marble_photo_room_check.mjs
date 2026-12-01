@@ -37,6 +37,7 @@ const context = vm.createContext({
 });
 vm.runInContext(source.slice(start,end).replace('export function','function'),context,{timeout:1000});
 installScenePackerInputs(context);
+context.ids=ids;
 const scene=JSON.parse(JSON.stringify(vm.runInContext('sceneForPhoto()',context,{timeout:1000})));
 const all=[...fixture,...floor,...backdrop], scale=.11/3.45;
 assert.equal(scene.material_ids.length,all.length);

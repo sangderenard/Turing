@@ -9,7 +9,7 @@ import math
 import os
 import re
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping
 
 import networkx as nx
@@ -157,6 +157,7 @@ from .control_source import (
     DispatchBlock,
     ResourceScopeBlock,
     ExternalReferenceCallBlock,
+    FailureExitBlock,
     LoopControlBlock,
     LoopBlock,
     ParallelDeployment,
@@ -425,6 +426,7 @@ class SSALoweringShortfall:
     name: str
     location: str
     reason: str
+    pending_scan_result: int | None = field(default=None, compare=False)
 
 
 class SSALoweringIncompleteError(ValueError):
@@ -1913,11 +1915,18 @@ def _runtime_rank_physical(
 
         shape, dtype, rank, _metadata, _row_shape = state
         layout = resolve(dtype)
+        # Python's ``int``/``float`` spell a value whose width scalar
+        # settlement decides (an inferred integer widens to int64), not a
+        # physical layout. Program: the authored broadcast kernel's
+        # ``compatible = rank - rank`` in its break arm was minted physical
+        # ``int`` (int32) while the same expression's loop seed, minted with
+        # no physical dtype, settled int64; the exit Phi then merged i64 and
+        # i32 and LLVM refused it.
         if (
             layout is not None
             and layout.kind in {"bool", "int", "uint", "float"}
             and str(dtype) == str(value.dtype)
-            and str(dtype) != "opaque_ref"
+            and str(dtype) not in {"opaque_ref", "int", "float"}
             and rank == len(shape)
             and tuple(shape) == tuple(value.shape or ())
         ):
@@ -2770,6 +2779,7 @@ class _ControlSSABuilder(TiledObject):
         # is born DYNAMIC with a heap owner, never FIXED at an unproven size.
         self.dynamic_sequence_ids = frozenset(map(int, dynamic_sequence_ids))
         self.sequence_heap_owners: dict[int, SSAValue] = {}
+        self.positional_tensor_row_layouts = {}
         # Record-typed columns of fixed-width rows: (authored column,
         # identity, physical width) per resident sequence.
         self.sequence_row_record_slots = {
@@ -3096,6 +3106,10 @@ class _ControlSSABuilder(TiledObject):
             if not history:
                 continue
             value_id = int(history[0])
+            # A parameter overwritten before any read has no entry value of
+            # its own: its first version may be another parameter's Input.
+            if not self._is_parameter_entry(str(name), value_id):
+                continue
             if value_id in self.external_values:
                 continue
             value = self._value_from_meta(value_id)
@@ -3549,6 +3563,33 @@ class _ControlSSABuilder(TiledObject):
             return tuple(found)
 
         control_mutations = authored_sequence_mutations(program.root)
+        from .resident_sequence_materialization import positional_tensor_row_layouts
+        self.positional_tensor_row_layouts = positional_tensor_row_layouts(
+            self._book(), self.lexical_read_scope, control_mutations,
+        )
+        self.dynamic_sequence_ids = self.dynamic_sequence_ids.union(self.positional_tensor_row_layouts)
+        if self.positional_tensor_row_layouts:
+            from .concordance_declarations import CALLSITE_RETURN_MEMBER
+            from .identity_concordance import record_shape_transformation
+            from .glsl_deployment_strategy import _descriptor_from_callsite_receipt
+
+            book = self._book()
+            member_page = book.page(CALLSITE_RETURN_MEMBER)
+            for sequence_id, target, _induction, ordinal in program.projected_iterable_bindings:
+                layout = self.positional_tensor_row_layouts.get(sequence_id)
+                if layout is None or type(ordinal) is not int or ordinal not in (0, 1):
+                    continue
+                for member in layout[1]:
+                    if member.page != CALLSITE_RETURN_MEMBER or member.row[2] != ordinal:
+                        continue
+                    state = _descriptor_from_callsite_receipt(member_page.cell(member.row, member.column))
+                    record_shape_transformation(
+                        member.row[0], ("callsite_return_member", *member.row[1:]),
+                        self.shape_scope, int(target),
+                        stage="projected_iterable_type", operation="projected_iterable_member",
+                        source_state=state, target_state=state,
+                        role=f"column:{ordinal}", source_cells=(member,),
+                    )
         # Program: ``d.setdefault(k, []).append(100 + i)`` with no loop over
         # a looked-up row (string_core core.py).  Wrong record: only a loop
         # target reading a row named the child element, so a write-only
@@ -3828,6 +3869,24 @@ class _ControlSSABuilder(TiledObject):
                     and not tuple(getattr(key_meta, "shape", ()) or ())
                 ):
                     column_dtypes[0] = str(key_meta.dtype)
+            # A linked bytes result used in a concatenation already has its
+            # physical element dtype on VALUE_TYPE_ABI. Its read-only input
+            # descriptor has no local row writer to supply that dtype.
+            dtype_sources = ()
+            if len(column_dtypes) == 1 and column_dtypes[0] in {None, "unknown"}:
+                abi = self.native_value_type_abi.get(int(sequence_id))
+                arms = abi.physical_alternatives if abi is not None else ()
+                if (
+                    len(arms) == 1 and arms[0].identity == "builtins.bytes"
+                    and arms[0].storage == "sequence" and arms[0].rank == 1
+                    and arms[0].dtype not in {None, "", "unknown"}
+                ):
+                    abi_cell = self._book().latest_ref(
+                        VALUE_TYPE_ABI, (self.lexical_read_scope, int(sequence_id)),
+                    )
+                    if abi_cell is not None:
+                        column_dtypes[0] = arms[0].dtype
+                        dtype_sources = (abi_cell,)
             self._sequence_descriptor(
                 int(sequence_id),
                 policy=committed.policy,
@@ -3846,6 +3905,7 @@ class _ControlSSABuilder(TiledObject):
                 ),
                 column_dtypes=tuple(column_dtypes),
                 column_shapes=tuple(column_shapes),
+                dtype_sources=dtype_sources,
             )
         # Sequence arms were correlated when their semantic parameter was
         # declared, but their authoritative descriptor rows only exist after
@@ -5450,6 +5510,7 @@ class _ControlSSABuilder(TiledObject):
     def _emit_sequence_row_load(
         self, result_id: int, sequence_id: int, index_id: int,
         index_literal: int | None, column: int, _row_value_id: int,
+        *, selected_index: SSAValue | None = None,
     ) -> None:
         if (
             int(sequence_id) not in self.sequence_descriptors
@@ -5471,7 +5532,7 @@ class _ControlSSABuilder(TiledObject):
                 f"sequence {sequence_id} has no column {column}",
             ))
             return
-        index = self._sequence_row_index(
+        index = selected_index if selected_index is not None else self._sequence_row_index(
             int(sequence_id), int(index_id), index_literal
         )
         # Program: ``xs = [5] * (n % 4 + 1); xs[0]`` (scratch c_k1).  Wrong
@@ -5495,7 +5556,8 @@ class _ControlSSABuilder(TiledObject):
         source = (
             self.sequence_storage_values[int(sequence_id)][int(column)]
             if (
-                int(sequence_id) in self.child_table_selections
+                selected_index is not None
+                or int(sequence_id) in self.child_table_selections
                 or int(column) > 0
             )
             and int(sequence_id) in self.sequence_storage_values
@@ -5803,12 +5865,17 @@ class _ControlSSABuilder(TiledObject):
             dtype="int", transform=REGION_CALL_RESULT,
             operands=(contract_cell, value),
         )
+        # The fill helper's count formal is int64 (``lower_sequence_fill``:
+        # compared with and stored into the int64 length cell).  Passing it
+        # as ``int`` (a class, not a width) made the shape transport between
+        # caller and helper flip int <-> int64 with no new cause; program
+        # ``a = [0] * 5; a[2] = 3`` on the LLVM lane was refused.
         self.emit(
             Handler.Call,
             [
                 *self.sequence_storage_values[int(sequence_id)],
                 value,
-                self.external_value(int(count_id), dtype="int"),
+                self.external_value(int(count_id), dtype="int64"),
             ],
             status,
             attributes={
@@ -5858,12 +5925,13 @@ class _ControlSSABuilder(TiledObject):
             dtype="int", transform=REGION_CALL_RESULT,
             operands=(contract_cell, value),
         )
+        # As for ``fill``: the helper's count formal is int64.
         self.emit(
             Handler.Call,
             [
                 *self.sequence_storage_values[int(sequence_id)],
                 value,
-                self.external_value(int(count_id), dtype="int"),
+                self.external_value(int(count_id), dtype="int64"),
             ],
             status,
             attributes={
@@ -6567,7 +6635,9 @@ class _ControlSSABuilder(TiledObject):
         if value is None:
             value = self._value_from_meta(value_id, dtype=dtype)
             description = self.source_value_descriptions.get(value_id)
-            if description is not None:
+            # A parameter Input's entry (``input_binding`` only) describes no
+            # source expression, so it is no execution receipt.
+            if description is not None and "construct" in description:
                 receipt = dict(description)
                 node_id = int(receipt.get("node_id", value_id))
                 fact = None
@@ -6648,6 +6718,33 @@ class _ControlSSABuilder(TiledObject):
             if cell is not None:
                 return cell
         return None
+
+    def _is_parameter_entry(self, name: str, value_id: int) -> bool:
+        """Whether ``value_id`` is parameter ``name``'s own entry value: not
+        another parameter's Input reached through an assignment.
+
+        Program: GLSL ``put(vec3 d)`` writing the global ``recorded`` becomes
+        ``def put(d, recorded): recorded = d; return recorded``; the first
+        identity version of ``recorded`` is ``d``'s Input.  The graph
+        declares which parameter an Input enters (its ``binding_name``,
+        carried as ``input_binding``); a value that is no Input is not
+        claimed here."""
+
+        description = self.source_value_descriptions.get(int(value_id), {})
+        binding = description.get("input_binding")
+        # Program: the same global read with GLSL value copies: ``def
+        # begin(d, recorded): recorded = vec3(d.x, d.y, d.z)``.  ``recorded``
+        # is dead on entry; its only identity version is the constructor
+        # call.  Wrong record: that call result was named the formal
+        # ``recorded`` and the call site was refused for a caller value no
+        # one binds.  Rule: only a value the book records as an ingested
+        # Input (``ingested_kind``, read from ``ingestion_value``) is a
+        # parameter's entry value; one the callee computes never is.
+        if binding is None and description.get("ingested_kind") not in (
+            None, "Input",
+        ):
+            return False
+        return binding is None or str(binding) == str(name)
 
     def _value_from_meta(
         self, value_id: int, *, dtype: str | None = None
@@ -6975,6 +7072,11 @@ class _ControlSSABuilder(TiledObject):
             int,
             (source.accounting or {}).get("sequence_row_shape") or (),
         ))
+        if not row_shape and len(tuple(source.shape or ())) > 1 and len(indices) == 1:
+            # A declared tensor matrix has the same contiguous row-view
+            # semantics as a shaped sequence column. Loading one scalar here
+            # left the remaining row components uninitialized in loop targets.
+            row_shape = tuple(map(int, source.shape[1:]))
         if row_shape and len(indices) == 1:
             # A shaped sequence column is one flat arena. Selecting row i is
             # an address view at i * elements_per_row; it neither loads one
@@ -8101,6 +8203,8 @@ class _ControlSSABuilder(TiledObject):
         *,
         child_key: tuple[str, int, int],
         attributes: dict[str, Any],
+        positional_pool: SSAChildTablePoolDescriptor | None = None,
+        read_phase_sources: tuple = (),
     ) -> SSAValue:
         """Bind one caller-owned child row selected by an integer handle.
 
@@ -8138,8 +8242,20 @@ class _ControlSSABuilder(TiledObject):
                 handle,
                 attributes=handle_attributes,
             )
-        child = self._nested_child_storage(child_key, target_id)
-        child_data, child_lengths, sequence_stride, row_stride = child
+        if positional_pool is None:
+            child_data, child_lengths, sequence_stride, row_stride = (
+                self._nested_child_storage(child_key, target_id)
+            )
+            row_dtype = child_data.dtype
+        else:
+            if (selected_sequence or not read_phase_sources
+                    or None in (positional_pool.shape_value_id, positional_pool.rank_value_id,
+                                positional_pool.shape_stride_value_id)):
+                raise ValueError("positional child row lacks exact closed read phase")
+            child_data = self.ssa_value_objects[positional_pool.column_value_ids[0]]
+            child_lengths = self.ssa_value_objects[positional_pool.length_value_id]
+            row_stride = self.ssa_value_objects[positional_pool.row_stride_value_id]
+            row_dtype = positional_pool.column_dtypes[0]
         self.nested_row_selections[int(target_id)] = (
             child_lengths, handle,
         )
@@ -8170,12 +8286,12 @@ class _ControlSSABuilder(TiledObject):
                 },
             )
         offset = self.fresh_value(
-            dtype="int", transform=CONTROL_EXPRESSION,
+            dtype="int64" if positional_pool is not None else "int", transform=CONTROL_EXPRESSION,
             operands=(row_index if selected_sequence else handle, row_stride),
         )
         row_base = self.fresh_value(
-            dtype=str(child_data.dtype or "unknown"),
-            transform=ROW_COLUMN_PROJECTION, operands=(child_data, offset),
+            dtype=str(row_dtype or "unknown"),
+            transform=ROW_COLUMN_PROJECTION, operands=(child_data, offset, *read_phase_sources),
         )
         row_base.accounting.update({
             "source_value_id": int(target_id),
@@ -8198,6 +8314,53 @@ class _ControlSSABuilder(TiledObject):
             row_base,
             attributes={**attributes, "binding": "nested_row_base"},
         )
+        if positional_pool is not None:
+            shape_data = self.ssa_value_objects[positional_pool.shape_value_id]
+            rank_data = self.ssa_value_objects[positional_pool.rank_value_id]
+            shape_stride = self.ssa_value_objects[positional_pool.shape_stride_value_id]
+            shape_offset = self.fresh_value(
+                dtype="int64", transform=CONTROL_EXPRESSION, operands=(handle, shape_stride),
+            )
+            shape = self.fresh_value(
+                dtype="int32", shape=(1,), transform=ADDRESS, operands=(shape_data, shape_offset),
+                physical={"physical_dtype": "int32", "storage": "span", "rank": 1},
+            )
+            rank_address = self.fresh_value(
+                dtype="ptr", transform=ADDRESS, operands=(rank_data, handle),
+            )
+            rank = self.fresh_value(
+                dtype="int32", transform=LOAD, operands=(rank_address,),
+                physical={"physical_dtype": "int32", "storage": "scalar", "rank": 0},
+            )
+            count = self.fresh_value(
+                dtype="int32", transform=LOAD, operands=(shape,),
+                physical={"physical_dtype": "int32", "storage": "scalar", "rank": 0},
+            )
+            self.emit(Handler.Mul, [handle, shape_stride], shape_offset)
+            self.emit(Handler.GetElementPtr, [shape_data, shape_offset], shape)
+            self.emit(Handler.GetElementPtr, [rank_data, handle], rank_address)
+            self.emit(Handler.Load, [rank_address], rank)
+            # This sealed positional pool writes its one shape cell from
+            # the same int32 copy count used to initialize each row.
+            self.emit(Handler.Load, [shape], count)
+            contract = {
+                "program_abi_storage": "span", "program_abi_rank": 1,
+                "tensor_metadata_state": "dynamic",
+                "tensor_shape_value_id": int(shape.id),
+                "tensor_rank_value_id": int(rank.id),
+                "tensor_element_count_value_id": int(count.id),
+                "source": "control-positional-tensor-lookup",
+            }
+            contract_cell = self._post_tensor_shape_contract(
+                int(target_id), contract, handle, row_base, shape, rank, count,
+                child_data, shape_data, rank_data, shape_stride, *read_phase_sources,
+            )
+            self._revise_value(
+                row_base, contract_cell,
+                physical={"physical_dtype": row_dtype, "storage": "span", "rank": 1},
+            )
+            row_base.accounting.update(contract)
+            row_base.accounting.update(self._posted_physical_accounting(row_base))
         self._bind(
             int(target_id), row_base, BindingKind.SEQUENCE_RESULT,
             child_data, offset,
@@ -9041,10 +9204,19 @@ class _ControlSSABuilder(TiledObject):
         Rule: a Phi is one storage with its operands; every operand row that
         carries the fields must carry the SAME fields, which the Phi posts;
         operand rows that carry none are no evidence.  Operands that disagree
-        are refused by name -- a Phi of two storages is not one value."""
+        are refused by name -- a Phi of two storages is not one value.
+
+        Program: c11_break_continue (a ``continue`` merges ``total`` at the
+        latch).  Wrong record: the latch Phi posted storage/rank but no
+        ``physical_dtype``, so ``require_physical_layout`` refused it with
+        ``missing_physical_dtype`` though both operands posted ``int64``.
+        Rule: when every operand row that carries a ``physical_dtype``
+        carries the SAME one, the Phi posts it; operands that disagree post
+        none here (the row stays unproven, never guessed)."""
 
         book = self._book()
         seen: dict[tuple, SSAValue] = {}
+        physical_dtypes: set[str] = set()
         for operand in operands:
             cell = book.latest_ref(
                 SSA_VALUE, (self._scope(), int(operand.id)),
@@ -9056,6 +9228,8 @@ class _ControlSSABuilder(TiledObject):
             if not isinstance(fact, SSAValueFact) or fact.storage is None:
                 continue
             seen.setdefault((fact.storage, fact.rank), operand)
+            if isinstance(fact.physical_dtype, str) and fact.physical_dtype:
+                physical_dtypes.add(fact.physical_dtype)
         if not seen:
             return None
         if len(seen) > 1:
@@ -9067,7 +9241,10 @@ class _ControlSSABuilder(TiledObject):
                 )
             )
         (storage, rank), = seen
-        return {"storage": storage, "rank": rank}
+        physical = {"storage": storage, "rank": rank}
+        if len(physical_dtypes) == 1:
+            physical["physical_dtype"] = next(iter(physical_dtypes))
+        return physical
 
     def _posted_carried_type(
         self, initial: SSAValue, *operands: SSAValue,
@@ -9504,6 +9681,128 @@ class _ControlSSABuilder(TiledObject):
             return False
         self.lower_control_expression(expression)
         return True
+
+    def _lower_failure_exit(self, block: FailureExitBlock) -> None:
+        """Test the native error slot after a failure site's region.
+
+        Program: ``try: for i in range(4): total = total + 12 // (i - n)``.
+        Wrong record: nothing after the division read the slot, so the loop
+        ran its later iterations and its ``else`` (179 for Python's 150).
+        Rule: on failure, branch out of every construct between the site
+        and its protected guard, to the end of the guard's body, carrying
+        the versions visible before the site statement.  The guard's
+        conditional joins them (``_join_failure_exits``).
+        """
+
+        exits = self.__dict__.get("_failure_exit_edges", {})
+        collector = exits.get(int(block.guard_node_id))
+        if collector is None:
+            raise ValueError(
+                f"failure exit {block.site_cell} is lowered outside its "
+                f"protected guard {block.guard_node_id}"
+            )
+        # The versions at the site, as this builder holds them here; a name
+        # not yet bound here is not read (no provisional formal is minted).
+        carried = {
+            str(name): self.external_values.get(int(value_id))
+            for name, value_id in block.bindings
+        }
+        pending = self.fresh_value(
+            dtype="bool", transform=CONTROL_PREDICATE,
+            operands=(block.site_cell,),
+        )
+        self.emit(Handler.ExceptionPending, [], pending, attributes={
+            "failure_site_cell": block.site_cell,
+            "effectful": True,
+            "ordered_effect": True,
+        })
+        failed = self.new_block("failure_exit")
+        passed = self.new_block("failure_continue")
+        self.conditional_branch(pending, failed, passed)
+        collector.append((failed, carried, block.site_cell))
+        self.current = passed
+
+    def _join_failure_exits(
+        self,
+        conditional: ConditionalBlock,
+        exits: tuple,
+        carried_snapshots: dict,
+        snapshot_cells: dict,
+        *,
+        path: str,
+    ) -> None:
+        """Join a guard arm's normal end and its failure exits.
+
+        Each carried alias the arm rebinds takes, on a failure edge, the
+        version its name had at that site; the Phi is bound to the alias's
+        arm id, so the guard's own merge reads it as the arm's value.  A
+        guard whose merge carries anything other than names (results,
+        sequences, fields, optional glyphs) refuses until that carry is
+        joined too.
+        """
+
+        if (conditional.result_aliases or conditional.carried_sequence_aliases
+                or any(cell is not None for cell in conditional.carried_field_cells)
+                or conditional.optional_glyph_carry_cells):
+            raise ValueError(
+                f"{path}: a protected guard with failure exits carries a "
+                "non-name merge the failure join does not represent"
+            )
+        binding_names = self.__dict__.get("_conditional_binding_names")
+        if binding_names is None:
+            binding_names = {}
+            page = self._book().pages.get(NAME_BINDING.name)
+            if page is not None and self.lexical_read_scope is not None:
+                for row in page.scope_rows(self.lexical_read_scope):
+                    fact = page.latest(row)
+                    value_id = getattr(fact, "value_id", None)
+                    if value_id is not None:
+                        binding_names.setdefault(int(value_id), set()).add(row[1])
+            self._conditional_binding_names = binding_names
+        normal = self.current
+        joined = []
+        for true_id, _false_id, initial_id, merged_id in conditional.carried_aliases:
+            if int(true_id) == int(initial_id):
+                continue
+            normal_value, _source = self._carried_name_arm(
+                true_id, initial_id, carried_snapshots[int(initial_id)],
+                snapshot_cells.get(int(initial_id)), path=path,
+            )
+            names = binding_names.get(int(merged_id), set())
+            failure_values = []
+            for _block, carried, site in exits:
+                values = {id(carried[name]): carried[name] for name in names
+                          if carried.get(name) is not None}
+                if len(values) != 1:
+                    raise ValueError(
+                        f"{path}: failure site {site} has no unique version "
+                        f"of {sorted(names)!r} for carried alias {int(merged_id)}"
+                    )
+                failure_values.append(next(iter(values.values())))
+            joined.append((int(true_id), normal_value, failure_values))
+        join = self.new_block("failure_join")
+        self.branch(join)
+        for failed, _carried, _site in exits:
+            self.current = failed
+            self.branch(join)
+        self.current = join
+        for true_id, normal_value, failure_values in joined:
+            phi = self.fresh_value(
+                dtype=normal_value.dtype, transform=CONTROL_PREDICATE,
+                operands=(normal_value, *failure_values,
+                          *(site for _block, _carried, site in exits)),
+            )
+            phi.shape = tuple(normal_value.shape or ())
+            self.emit(Handler.Phi, [normal_value, *failure_values], phi,
+                      attributes={
+                          "incoming_blocks": (
+                              normal.name,
+                              *(failed.name for failed, _c, _s in exits),
+                          ),
+                          "binding": "failure_exit_join",
+                      })
+            self._bind(true_id, phi, BindingKind.CONDITIONAL_MERGE,
+                       normal_value, *failure_values)
 
     def _carried_name_arm(
         self,
@@ -11325,6 +11624,15 @@ class _ControlSSABuilder(TiledObject):
         ``integer_narrowing`` (``trap`` reports ``INT_OVERFLOW`` for a value
         the header's width does not hold).  Same width, a non-integer or a
         shaped value is returned as is.
+
+        The conversion's target is the header's width, not a width of its
+        own: ``carried_header_id`` declares that the Cast follows its header,
+        so scalar settlement moves both together.  Program: the authored
+        broadcast kernel's ``axis = rank - rank`` header was minted int32
+        from its seed's planning row; settlement widened the inferred seed
+        to int64 but left this Cast at int32, so the header received int64
+        and int32 and its one carried identity fed int64 and int32 into the
+        same region formal.
         """
 
         if header is None:
@@ -11347,6 +11655,7 @@ class _ControlSSABuilder(TiledObject):
             Handler.Cast, [update], narrowed,
             attributes={
                 "target_dtype": target,
+                "carried_header_id": int(header.id),
                 **_numeric_conversion_attributes(source, target),
             },
         )
@@ -13215,6 +13524,9 @@ class _ControlSSABuilder(TiledObject):
                 self.branch(passed)
                 self.current = passed
             return
+        if isinstance(block, FailureExitBlock):
+            self._lower_failure_exit(block)
+            return
         if isinstance(block, ValidationBlock):
             self.validation_contracts.append({
                 "predicate_value_id": int(block.predicate_value_id),
@@ -13453,6 +13765,12 @@ class _ControlSSABuilder(TiledObject):
         proposes (a row a writer stores); their cells derive the row
         dtype the proposal refines."""
         value_id = int(value_id)
+        positional_dtypes, positional_sources = self.positional_tensor_row_layouts.get(value_id, ((), ()))
+        if positional_dtypes:
+            column_dtypes = ("int64",) * len(positional_dtypes)
+            column_shapes = ((),) * len(positional_dtypes)
+            element_dtype = None
+            dtype_sources = (*dtype_sources, *positional_sources)
         selected = self.child_table_selections.get(value_id)
         if selected is not None and value_id in self.empty_default_child_ids:
             self.shortfalls.append(SSALoweringShortfall(
@@ -13603,6 +13921,8 @@ class _ControlSSABuilder(TiledObject):
             if policy == "unique" else ()
         )
         def _canonicalize_column(raw_dtype: str | None, column: int) -> str | None:
+            if positional_dtypes:
+                return "int64"
             # c633: the constructor and every record read already agree on
             # array("b")'s int8 row. Generic Python-integer inference must
             # not widen that authored physical row to int64 in this callee.
@@ -13732,6 +14052,7 @@ class _ControlSSABuilder(TiledObject):
                 self._sequence_contract_cell(value_id),
                 self.ssa_value_objects.get(value_id),
                 self._canonical_cell(value_id),
+                *dtype_sources,
             ) or (self._function_root(),),
             stage=self._stage(),
         )
@@ -13843,7 +14164,7 @@ class _ControlSSABuilder(TiledObject):
         }
         # Every storage cell of the descriptor descends from the data arena
         # (the authored sequence's value) and its contract cell.
-        descriptor_operands = (data, self._sequence_contract_cell(int(value_id)))
+        descriptor_operands = (data, self._sequence_contract_cell(int(value_id)), *positional_sources)
         handle_column = (
             int(declared_child_layout[0])
             if declared_child_layout is not None else
@@ -13920,7 +14241,16 @@ class _ControlSSABuilder(TiledObject):
         if live_flags is not None:
             self.arguments.append(live_flags)
         child_table_pool = None
+        positional_child_pools = []
+        pool_layouts = []
         child_pool_values: tuple[SSAValue, ...] = ()
+        if positional_dtypes:
+            if nested_table or key_columns or retains_deleted_rows or not writable:
+                raise ValueError("positional tensor rows require a local dense writable sequence")
+            pool_layouts.extend(
+                (ordinal, (dtype,), (), True, True)
+                for ordinal, dtype in enumerate(positional_dtypes)
+            )
         if nested_table:
             if declared_child_layout is None:
                 child_column_dtypes = (
@@ -13945,6 +14275,10 @@ class _ControlSSABuilder(TiledObject):
                     in {"", "None", "unknown"}
                 ):
                     child_column_dtypes = (str(nested_value_dtype),)
+            pool_layouts.append((
+                handle_column, child_column_dtypes, child_key_columns, child_writable, nested_tensor,
+            ))
+        for handle_column, child_column_dtypes, child_key_columns, child_writable, tensor_pool in pool_layouts:
             child_columns = tuple(
                 storage_cell(dtype) for dtype in child_column_dtypes
             )
@@ -13953,29 +14287,29 @@ class _ControlSSABuilder(TiledObject):
             child_capacity = storage_cell("int64", scalar=True)
             child_stride = storage_cell("int64", scalar=True)
             child_shapes = (
-                storage_cell("int32") if nested_tensor else None
+                storage_cell("int32") if tensor_pool else None
             )
             child_ranks = (
-                storage_cell("int32") if nested_tensor else None
+                storage_cell("int32") if tensor_pool else None
             )
             child_shape_stride = (
-                storage_cell("int64") if nested_tensor else None
+                storage_cell("int64", scalar=bool(positional_dtypes)) if tensor_pool else None
             )
             child_status = (
-                storage_cell("int") if child_writable else None
+                storage_cell("int") if child_writable and not positional_dtypes else None
             )
             child_live = (
                 storage_cell("bool") if child_writable and child_key_columns else None
             )
-            child_pool_values = (
+            pool_values = (
                 *child_columns, child_lengths, child_capacity,
                 child_stride,
                 *((child_shapes, child_ranks, child_shape_stride)
-                  if nested_tensor else ()),
+                  if tensor_pool else ()),
                 *((child_status,) if child_status is not None else ()),
                 *((child_live,) if child_live is not None else ()),
             )
-            for member, pool_value in enumerate(child_pool_values):
+            for member, pool_value in enumerate(pool_values, start=len(child_pool_values)):
                 pool_value.accounting = {
                     **dict(pool_value.accounting or {}),
                     "compiler_frame_storage": str(self.function_name),
@@ -13984,15 +14318,16 @@ class _ControlSSABuilder(TiledObject):
                     "transformation_priority": "compiler_storage_identity",
                     "transformation_tie_policy": "incumbent",
                 }
-            self.arguments.extend(child_pool_values)
+            self.arguments.extend(pool_values)
+            child_pool_values += pool_values
             # The pool cells are bound under their own (minted) ids: the
             # sequence contract is their cause.
-            for pool_value in child_pool_values:
+            for pool_value in pool_values:
                 self._bind(
                     int(pool_value.id), pool_value,
                     BindingKind.SEQUENCE_RESULT, *descriptor_operands,
                 )
-            child_table_pool = SSAChildTablePoolDescriptor(
+            child_pool = SSAChildTablePoolDescriptor(
                 handle_column=int(handle_column),
                 column_value_ids=tuple(
                     int(column.id) for column in child_columns
@@ -14021,6 +14356,10 @@ class _ControlSSABuilder(TiledObject):
                 key_columns=tuple(child_key_columns),
                 writable=bool(child_writable),
             )
+            if positional_dtypes:
+                positional_child_pools.append(child_pool)
+            else:
+                child_table_pool = child_pool
         # Program: ``xs = []; for i in range(n): xs.append(i * i)``.  Wrong
         # record: the descriptor was FIXED while nothing proves its rows, so
         # the frame allocated one element; LLVM's append reported "full" into
@@ -14124,6 +14463,10 @@ class _ControlSSABuilder(TiledObject):
             capacity_policy=SSASequenceCapacityPolicy.FIXED,
             writable=bool(writable),
             child_table_pool=child_table_pool,
+            positional_child_pools=tuple(positional_child_pools),
+            heap_owner_value_id=(
+                int(self.sequence_heap_owners[value_id].id) if positional_child_pools else None
+            ),
         )
         descriptor = self._heap_sequence_contract(descriptor)
         # NOTE: a key column here is routinely left with the provisional
@@ -14152,6 +14495,11 @@ class _ControlSSABuilder(TiledObject):
                 if descriptor.heap_owner_value_id is not None else ()
             ),
         )
+        if positional_child_pools:
+            from .ir_sequence_tables import _storage_values
+            self.sequence_storage_values[value_id] = tuple(
+                self.ssa_value_objects[int(value.id)] for value in _storage_values(descriptor)
+            )
         if status_address is not None:
             self.sequence_status_values[value_id] = status_address
         # A sequence rooted at an authored parameter is BORROWED storage.
@@ -14349,13 +14697,17 @@ class _ControlSSABuilder(TiledObject):
             self.ssa_value_objects[int(value_id)]
             for value_id in descriptor.column_value_ids
         )
-        if descriptor.child_table_pool is not None:
-            pool = descriptor.child_table_pool
-            if pool.key_columns or pool.live_flags_value_id is not None or pool.shape_value_id is not None:
+        for pool in descriptor.child_pools:
+            if (pool.key_columns or pool.live_flags_value_id is not None
+                    or (pool.shape_value_id is not None and not descriptor.positional_child_pools)):
                 return descriptor
             pool_ids = (*pool.column_value_ids, pool.length_value_id,
+                        *(() if pool.shape_value_id is None else (
+                            pool.shape_value_id, pool.rank_value_id,
+                        )),
                         *(() if pool.status_value_id is None else (pool.status_value_id,)))
             pool_dtypes = (*pool.column_dtypes, "int64",
+                          *(() if pool.shape_value_id is None else ("int32", "int32")),
                           *(() if pool.status_value_id is None else ("int",)))
             try:
                 pool_layouts = tuple(layout_for(dtype) for dtype in pool_dtypes)
@@ -18185,6 +18537,55 @@ class _ControlSSABuilder(TiledObject):
             )
             return
 
+        if operation == "append" and destination.positional_child_pools:
+            from .concordance_declarations import CALLSITE_RETURN_MEMBER
+            from .ir_sequence_tables import lower_positional_sequence_append_with_child_copy
+
+            members = tuple(self._book().latest_ref(
+                CALLSITE_RETURN_MEMBER,
+                (self.lexical_read_scope, mutation.effect_node_id, ordinal, value_id),
+            ) for ordinal, value_id in enumerate(mutation.argument_value_ids))
+            control_sources = self._sequence_mutation_call_sources(mutation)
+            if (len(members) != 2 or any(member is None for member in members)
+                    or not control_sources or mutation.argument_kind != "row"):
+                raise ValueError("positional span append lacks exact authored return ordinals")
+            storage = self.sequence_storage_values[int(destination.sequence_id)]
+            arguments = tuple(self.external_value(value_id)
+                              for value_id in mutation.argument_value_ids)
+            formals = []
+            for ordinal, (argument, member) in enumerate(zip(arguments, members, strict=True)):
+                dtype = destination.positional_child_pools[ordinal].column_dtypes[0]
+                count = self.fresh_value(dtype="int32", transform=CONTROL_EXPRESSION,
+                                         operands=(*control_sources, member),
+                                         physical={"physical_dtype": "int32", "storage": "scalar", "rank": 0})
+                data = self.fresh_value(
+                    dtype=dtype, transform=CONTROL_EXPRESSION,
+                    operands=(*control_sources, member, argument),
+                    physical={"physical_dtype": dtype, "storage": "span", "rank": 1},
+                )
+                data.accounting.update(self._posted_physical_accounting(data))
+                formals.append((data, count))
+            lowering = lower_positional_sequence_append_with_child_copy(
+                destination, tuple(formals), function_name=self._sequence_helper_name(
+                    int(destination.sequence_id), "append_positional_child_copy",
+                    int(mutation.effect_node_id),
+                ),
+            )
+            self._register_sequence_lowering(lowering)
+            status = self.fresh_value(dtype="int", transform=REGION_CALL_RESULT,
+                                      operands=(*storage, *arguments, *members, *control_sources))
+            self.emit(Handler.Call, [*storage, *arguments], status, attributes={
+                "callee": lowering.entry.name, "source_linked": True,
+                "ssa_sequence_operation": operation, "sequence_id": int(destination.sequence_id),
+                "source_effect_node_id": int(mutation.effect_node_id),
+                "ssa_deferred_positional_span_row": (control_sources[-1], members),
+            })
+            status_arena = self.sequence_status_values.get(int(destination.sequence_id))
+            if status_arena is not None:
+                self.emit(Handler.Store, [status, self._sequence_status_address(status_arena)],
+                          attributes={"binding": "ssa_sequence_status"})
+            return
+
         if operation == "clear" and not mutation.argument_kind.startswith(
             "mapping_"
         ):
@@ -18197,6 +18598,33 @@ class _ControlSSABuilder(TiledObject):
             storage = self.sequence_storage_values[
                 int(destination.sequence_id)
             ]
+            if destination.positional_child_pools:
+                from .concordance_declarations import SEQUENCE_STORAGE_LIFETIME, SequenceLifetimeKind
+                from .source_sequence_lifetime import _validate
+                from .ir_sequence_tables import lower_sequence_allocate
+
+                sources = self._sequence_mutation_call_sources(mutation)
+                lifetime_cell = self._book().latest_ref(
+                    SEQUENCE_STORAGE_LIFETIME, (self._scope(), int(destination.sequence_id)),
+                )
+                lifetime = _validate(self._book(), lifetime_cell) if lifetime_cell is not None else None
+                if (not sources or mutation.effect_node_id != destination.sequence_id
+                        or lifetime is None or lifetime.kind is not SequenceLifetimeKind.LOCAL_NEW
+                        or lifetime.owner_cell is None
+                        or lifetime.owner_cell.row[-1] != destination.heap_owner_value_id):
+                    raise ValueError("positional child-pool initialization lacks exact local birth")
+                helper = lower_sequence_allocate(
+                    destination, function_name=self._sequence_helper_name(
+                        int(destination.sequence_id), "allocate_positional_child_pools",
+                    ),
+                )
+                self._register_sequence_lowering(helper)
+                self.emit(Handler.Call, list(storage), attributes={
+                    "callee": helper.entry.name, "source_linked": True,
+                    "sequence_id": int(destination.sequence_id),
+                    "ssa_sequence_operation": "allocate",
+                })
+                return
             length_address = storage[len(destination.column_value_ids)]
             self.emit(
                 Handler.Store,
@@ -20032,6 +20460,8 @@ class _ControlSSABuilder(TiledObject):
                 "ssa_sequence_operation": "append_child_copy" if borrowed_span_sources else operation,
                 "sequence_id": int(destination.sequence_id),
                 "source_effect_node_id": int(mutation.effect_node_id),
+                **({"return_edge_source_sequence_id": int(mutation.argument_value_ids[0])}
+                   if mutation.argument_kind == "return_edge_sequence" else {}),
                 **({"source_sequence_snapshot_cell": mutation.snapshot_cell}
                    if mutation.snapshot_cell is not None else {}),
                 "native_type_tag_sequence": native_type_tag_sequence_receipt,
@@ -20778,6 +21208,11 @@ class _ControlSSABuilder(TiledObject):
         # (``if retries < 2: dt = dt * 0.5; continue`` -- the arm published
         # ``dt`` = ``dt * 0.5`` and the fall-through call read it.)
         values_before_body = dict(self.external_values)
+        failure_exits = self.__dict__.setdefault("_failure_exit_edges", {})
+        guard_key = (None if conditional.source_node_id is None
+                     else int(conditional.source_node_id))
+        if guard_key is not None:
+            failure_exits[guard_key] = []
         self.lower(conditional.body, path=f"{path}.body")
         for value_id, expression in conditional.body_value_expressions:
             if self._entry_presence_arm(value_id, expression):
@@ -20790,6 +21225,13 @@ class _ControlSSABuilder(TiledObject):
                 cause=(conditional_cell,),
             )
             self.lower_control_expression(expression, result_override=result)
+        exits = (() if guard_key is None
+                 else tuple(failure_exits.pop(guard_key, ())))
+        if exits:
+            self._join_failure_exits(
+                conditional, exits, carried_snapshots, snapshot_cells,
+                path=f"{path}.body",
+            )
         body_reachable, body_continuation_cell = self._arm_continuation(true_block)
         body_falls_through = body_reachable and (
             not self.current.successors or merge_block.name in self.current.successors
@@ -22619,6 +23061,25 @@ class _ControlSSABuilder(TiledObject):
             restored_values[int(target_id)] = self.external_values.get(
                 int(target_id)
             )
+            if type(projection) is int:
+                from .concordance_declarations import SEQUENCE_ROW_LAYOUT
+                from .resident_sequence_materialization import APPENDED_PAIR_LAYOUT_SOURCE
+
+                fact = self._book().page(SEQUENCE_ROW_LAYOUT).latest((self.shape_scope, int(iterable_id)))
+                if fact == (((), ()), ("int64", "int64"), APPENDED_PAIR_LAYOUT_SOURCE):
+                    descriptor = self.sequence_descriptors.get(int(iterable_id))
+                    storage = self.sequence_storage_values.get(int(iterable_id), ())
+                    if (projection not in (0, 1) or descriptor is None
+                            or tuple(descriptor.column_dtypes) != ("int64", "int64")
+                            or tuple(descriptor.column_shapes) != ((), ())
+                            or tuple(int(value.id) for value in storage[:2]) != descriptor.column_value_ids
+                            or descriptor.child_table_pool is not None or descriptor.positional_child_pools):
+                        raise ValueError("projected integer pair requires its two live resident columns")
+                    self._emit_sequence_row_load(
+                        int(target_id), int(iterable_id), int(induction.id),
+                        None, projection, int(target_id), selected_index=induction,
+                    )
+                    continue
             if projection == "induction":
                 # LOOP_CONTROL: the induction Phi is the target's value.
                 # ``enumerate(a, start)`` counts from ``start``: its counter
@@ -22693,6 +23154,35 @@ class _ControlSSABuilder(TiledObject):
                     int(projection[2]), dtype="int"
                 )
             source = self.external_value(iterable_id)
+            if (type(projection) is int and len(tuple(source.shape or ())) == 2
+                    and int(iterable_id) not in self.sequence_descriptors):
+                # A declared matrix is one row-major tensor, not independent
+                # collection columns. Keep both authored indices on its GEP;
+                # manufacturing column formals loses the caller's buffer.
+                width = int(source.shape[1])
+                target_meta = self.region_value_meta.get(int(target_id))
+                from .identity_concordance import concordant_shape_transformation_state
+                target_state = concordant_shape_transformation_state(
+                    self.shape_scope, int(target_id), book=self._book())
+                scalar_member = (
+                    tuple(target_meta.shape or ()) == ()
+                    and str(target_meta.dtype) == str(source.dtype)
+                    if target_meta is not None else
+                    target_state == ((), str(source.dtype), 0, "static", None))
+                if not 0 <= projection < width or not scalar_member:
+                    raise ValueError(
+                        "tensor row projection disagrees with its declared scalar member: "
+                        f"source={source.id}/{source.shape}/{source.dtype}, "
+                        f"target={target_id}/{target_meta!r}/{target_state!r}, column={projection}")
+                column = self.constant_value(projection, source)
+                self.indexed_load(
+                    source, (projection_index, column), int(target_id),
+                    attributes={"binding": "tensor_row_projection",
+                                "iterable_id": int(iterable_id),
+                                "induction": loop.induction, "projection": projection},
+                    claim_provisional_definition=True,
+                )
+                continue
             if projection is not None:
                 column_key = (int(iterable_id), int(column_projection))
                 source = self.projected_row_columns.get(column_key)
@@ -22799,6 +23289,38 @@ class _ControlSSABuilder(TiledObject):
                         })
                         self.arguments.append(source)
                     self.projected_row_columns[column_key] = source
+                resident = self.sequence_descriptors.get(int(iterable_id))
+                if resident is not None and resident.positional_child_pools:
+                    from .source_owned_child_read_phase import owned_child_read_phase_sources
+
+                    projected = tuple(
+                        (int(column), int(value))
+                        for sequence, value, name, column in self.program.projected_iterable_bindings
+                        if sequence == iterable_id and name == induction_name and type(column) is int
+                    )
+                    ordinal = int(column_projection)
+                    pools = tuple(pool for pool in resident.positional_child_pools
+                                  if pool.handle_column == ordinal)
+                    if (type(projection) is not int or len(projected) != 2
+                            or tuple(column for column, _ in projected) != (0, 1)
+                            or (ordinal, int(target_id)) not in projected or len(pools) != 1
+                            or resident.heap_owner_value_id is None
+                            or int(source.id) != resident.column_value_ids[ordinal]):
+                        raise ValueError("positional tensor projection lacks exact ordinal storage")
+                    read_phase = owned_child_read_phase_sources(
+                        self._book(), self.lexical_read_scope, int(iterable_id),
+                        loop_cell, int(target_id),
+                        positional_target_ids=tuple(value for _, value in projected),
+                    )
+                    if not read_phase:
+                        raise ValueError("positional tensor projection lacks exact closed read phase")
+                    self.bind_nested_row(
+                        source, projection_index, int(target_id),
+                        child_key=("projected", int(iterable_id), ordinal),
+                        attributes={"induction": loop.induction, "projection": projection},
+                        positional_pool=pools[0], read_phase_sources=read_phase,
+                    )
+                    continue
                 if int(target_id) in self.variant_projected_target_ids:
                     scalar_source = source
                     handle_source = self.variant_handle_columns.get(column_key)
@@ -24956,6 +25478,7 @@ class _ControlSSABuilder(TiledObject):
             (name, value_id)
             for name, value_id in value_names
             if name in self.parameter_names and int(value_id) in argument_ids
+            and self._is_parameter_entry(str(name), int(value_id))
         )
         # Structured control expressions can consume the initial authored
         # parameter and then publish a loop-carried alias as the latest value
@@ -24983,6 +25506,7 @@ class _ControlSSABuilder(TiledObject):
                 for candidate in self.value_name_histories.get(name, ())
                 if int(candidate) in argument_ids
                 and int(candidate) in used_value_ids
+                and self._is_parameter_entry(str(name), int(candidate))
             ), None)
             if value_id is None:
                 continue
@@ -25881,7 +26405,7 @@ class _ControlSSABuilder(TiledObject):
         def register_sequence(table, descriptor):
             # A descriptor stands on the cells of the values it names.
             from .concordance_declarations import SOURCE_PRIVATE_DYNAMIC_SEQUENCE
-            from .ir_sequence_tables import _child_pool_identity_ids
+            from ..transmogrifier.ssa import sequence_member_roles
             private_dynamic = (
                 None if self.lexical_read_scope is None else
                 self._book().latest_ref(
@@ -25902,17 +26426,7 @@ class _ControlSSABuilder(TiledObject):
                 private_dynamic,
                 *(
                     self.ssa_value_objects.get(int(value_id))
-                    for value_id in (
-                        descriptor.sequence_id,
-                        *descriptor.column_value_ids,
-                        descriptor.length_address_id,
-                        descriptor.capacity_value_id,
-                        descriptor.status_address_id,
-                        descriptor.live_flags_value_id,
-                        descriptor.heap_owner_value_id,
-                        *_child_pool_identity_ids(descriptor.child_table_pool),
-                    )
-                    if value_id is not None
+                    for value_id in sequence_member_roles(descriptor)
                 ),
             )
             return table.register(
@@ -26167,13 +26681,26 @@ def _post_ssa_block_geometry(book, scope, function):
     are refused, rather than given a diagnostic-only root or guessed edge.
     """
     from .concordance_declarations import (
-        CALL_BINDING_INPUT, LOOP_RESULT_USE_REBINDING, SSA_BLOCK_GEOMETRY,
-        SSA_CONSTANT_HOIST, SSA_CONSTANT_MATERIALIZATION,
+        CALL_BINDING_INPUT, LOOP_RESULT_USE_REBINDING,
+        PASSTHROUGH_OUTPUT_RETIREMENT, PURE_CALL_RETIREMENT,
+        SCALAR_KERNEL_OPERAND,
+        SSA_BLOCK_GEOMETRY, SSA_CONSTANT_HOIST, SSA_CONSTANT_MATERIALIZATION,
         TENSOR_HEAP_RELEASE_BINDING, TENSOR_METADATA_CALL_BINDING,
         TENSOR_METADATA_RESULT_BINDING,
     )
     from .ssa_heap_allocation import HEAP_RELEASE_SYMBOL
     result = {}
+    # A pure call ``drop_dead_pure_region_calls`` removed: its row is the
+    # cause of the block's shorter geometry.
+    # So is a Ret slot ``retire_passthrough_aggregate_outputs`` retired.
+    retired = {}
+    for retirement_page in (PURE_CALL_RETIREMENT, PASSTHROUGH_OUTPUT_RETIREMENT):
+        for row in book.page(retirement_page).scope_rows(
+            (scope, str(function.name))
+        ):
+            cell = book.latest_ref(retirement_page, row)
+            if cell is not None:
+                retired.setdefault(str(row[1]), []).append(cell)
     moved = {}
     for row in book.page(SSA_CONSTANT_HOIST).scope_rows((scope, str(function.name))):
         cell = book.latest_ref(SSA_CONSTANT_HOIST, row)
@@ -26323,6 +26850,7 @@ def _post_ssa_block_geometry(book, scope, function):
         sources = tuple(dict.fromkeys(cell for cell in (
             book.latest_ref(SSA_BLOCK, (scope, str(function.name), str(label))),
             *moved.get(label, ()),
+            *retired.get(str(label), ()),
             *rebound.get(str(label), ()),
             *materialized.get(str(label), ()),
             *metadata_bindings.get(str(label), ()),
@@ -26336,6 +26864,16 @@ def _post_ssa_block_geometry(book, scope, function):
                      for value in instruction.args)),
             *release_cells,
             *block_call_bindings,
+            # Program: tests/test_graph_function_splicing.py finite sum.  A
+            # scalar ``to_dtype`` lowered to its scalar ``Cast`` keeps its
+            # value IDs and facts; the decision that changed the opcode is
+            # its ``scalar_kernel_operand_concordance`` row, which owns that
+            # revision of the block's geometry.
+            *(book.latest_ref(SCALAR_KERNEL_OPERAND, (
+                str(function.name), int(instruction.res.id),
+            ))
+              for instruction in block.instrs
+              if instruction.res is not None),
             *(function_outputs if any(
                 instruction.op in {"Ret", "ret", "Return", "return"}
                 for instruction in block.instrs
@@ -26854,6 +27392,8 @@ def lower_control_program_to_ssa(
                     sum(int(width) - 1 for _position, _identity, _name, width in slots[1])
                     if slots is not None else 0
                 )
+                if instruction.attributes.get("ssa_deferred_positional_span_row"):
+                    expansion = 2
                 if expansion > 0 and len(instruction.args) + expansion == len(helper.args):
                     # The declared record-row expansion is still pending;
                     # physical argument IDs cannot be stamped until that
@@ -35232,6 +35772,7 @@ def lower_control_sections_to_ssa(
                 item.operation,
                 f"{item.function}:{item.block}",
                 item.reason,
+                pending_scan_result=item.pending_scan_result,
             )
             for item in complete_tensor_call_closure(
                 module, tensor_ssa_reference, finalize_private_owners=False,

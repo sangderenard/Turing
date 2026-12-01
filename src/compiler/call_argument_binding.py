@@ -37,10 +37,13 @@ def _method_parameter_layout(graph: Any) -> tuple[
 
     metadata = graph.graph
     all_parameters = tuple(metadata.get("function_parameters", ()))
-    positional = tuple(
-        metadata.get("positional_parameters", ())
-        or all_parameters
-    )
+    # An explicit empty tuple is the authored signature of f(*args) or
+    # f(*, key). Only older graphs lacking the layout need the fallback.
+    declared = metadata.get("positional_parameters")
+    if declared is None:
+        excluded = {*metadata.get("keyword_only_parameters", ()), *_variadic_parameter_layout(graph)}
+        declared = (name for name in all_parameters if name not in excluded)
+    positional = tuple(declared)
     binding = metadata.get("method_binding")
     receiver = None
     if binding == "instance":
@@ -78,6 +81,40 @@ def _variadic_parameter_layout(graph: Any) -> tuple[str | None, str | None]:
     )
 
 
+def positional_variadic_tail(call, signature, inputs):
+    """Return the direct positional tail in Python order after fixed argument binding."""
+    fixed = (*signature.posonlyargs, *signature.args)
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        raise ValueError("variadic call with starred arguments requires a proved expanded input")
+    names = {param.arg for param in (*signature.args, *signature.kwonlyargs)}
+    supplied = {param.arg for param in fixed[:len(call.args)]}
+    for kw in call.keywords:
+        if kw.arg is None:
+            raise ValueError("variadic call requires an exact separate keyword binding")
+        if kw.arg not in names or kw.arg in supplied:
+            raise ValueError("variadic call has no distinct declared keyword binding")
+        supplied.add(kw.arg)
+    roles = tuple(f"arg:{i}" for i in range(len(fixed), len(call.args)))
+    values = {role: parent for parent, role in inputs if role in roles}
+    if len(values) != len(roles):
+        raise ValueError("variadic input has an unresolved positional argument")
+    return tuple((values[role], role) for role in roles)
+
+
+def require_collected_variadic_formal(metadata, fixed_positional, edges):
+    """Reject a call frame that would ignore or scalar-bind its remaining arguments."""
+    name = metadata.get("variadic_positional_parameter")
+    if name is None:
+        return
+    roles = tuple(str(role) for _, role in edges)
+    if any((index := _positional_argument_index(role)) is not None and index >= len(fixed_positional)
+           for role in roles):
+        raise ValueError(f"call has positional values but no proved tuple binding for *{name}")
+    packed = [role for role in roles if role.startswith("variadic:")]
+    if packed and packed != [f"variadic:{name}"]:
+        raise ValueError(f"call has a conflicting positional tuple binding for *{name}")
+
+
 def _callsite_parameter_name(
     role: str,
     receiver: str | None,
@@ -97,7 +134,10 @@ def _callsite_parameter_name(
         return str(positional[position])
     if str(role) == "operand" and receiver is not None:
         return str(receiver)
-    if str(role).startswith("kw:"):
+    # Captured values are authored call edges too. Return-shape inference
+    # must bind them just as the final call binder does; otherwise a tuple
+    # return computed from a captured tensor has no member descriptors.
+    if str(role).startswith(("kw:", "variadic:", "closure:")):
         return str(role).split(":", 1)[1]
     return None
 

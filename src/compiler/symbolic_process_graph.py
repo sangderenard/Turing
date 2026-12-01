@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 from collections import defaultdict
+from src.compiled_regions import compiled_region
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
@@ -191,6 +192,66 @@ _CANONICAL_FUNCTIONS = {
     "max": sympy.Max,
     "maximum": sympy.Max,
 }
+
+#: Operation of a Derivative SymPy could not take: operand ``arg:0`` is the
+#: differentiated value, operand ``wrt`` the variable.  It is resolved by
+#: :func:`resolve_graph_reverse_sockets`, never lowered.
+GRAPH_REVERSE_SOCKET = "graph_reverse"
+
+
+def resolve_graph_reverse_sockets(graph: Any) -> tuple[int, ...]:
+    """Replace every ``graph_reverse`` socket with its spliced graph reverse.
+
+    Call this once the graph is complete and every node carries its tensor
+    descriptor.  Sockets resolve in dependency order, so a higher order
+    differentiates the reverse spliced for the order below it.  Each splice
+    happens at the socket's own identity cell.  Returns the gradient value
+    ids that replaced the sockets.
+    """
+
+    import networkx as nx
+
+    from ..common.tensors.topological_reducer import (
+        _redirect_value, node_identity_cell,
+    )
+    from .process_graph_autograd import splice_graph_reverse
+    from .process_graph_function_linking import _replace_graph_metadata_value
+
+    resolved: list[int] = []
+    while True:
+        sockets = tuple(
+            int(node_id) for node_id in nx.topological_sort(graph.G)
+            if graph.G.nodes[node_id].get("op") == GRAPH_REVERSE_SOCKET
+        )
+        if not sockets:
+            return tuple(resolved)
+        # The reverse is taken from these descriptors, so they go on the book
+        # first: the SymPy compilers' stamped scalar model types are their
+        # declaration; values spliced in earlier derive from their reverse.
+        from .process_graph_autograd import post_graph_tensor_descriptors
+
+        post_graph_tensor_descriptors(graph, declared_by="symbolic equation model")
+        socket = sockets[0]
+        operands = dict(
+            (str(role), int(parent))
+            for parent, role in graph.G.nodes[socket].get("parents") or ()
+        )
+        if set(operands) != {"arg:0", "wrt"}:
+            raise ValueError(
+                f"graph_reverse socket {socket} has operands {sorted(operands)!r}"
+            )
+        result = splice_graph_reverse(
+            graph,
+            output=operands["arg:0"],
+            wrt=(operands["wrt"],),
+            context_cells=(node_identity_cell(graph, socket),),
+        )
+        gradient = int(result.gradient_value_ids[operands["wrt"]])
+        _replace_graph_metadata_value(graph, socket, gradient)
+        _redirect_value(graph, socket, gradient)
+        graph.node_map.pop(socket, None)
+        resolved.append(gradient)
+
 
 _LOGICAL_FUNCTIONS = {
     "LAnd": sympy.And,
@@ -579,11 +640,22 @@ def _split_reduction(value):
     return value
 
 
-def _place_axis(ingest, node_id: int, position: int, rank: int) -> int:
+#: The ``symbolic_transform`` kind a declared reduction posts on the trailing
+#: ``unsqueeze(-1)`` that leaves room for the batch the law runs over.  A
+#: callsite whose every input is a declared scalar has no batch: its
+#: specialized copy folds this node to its operand (``glsl_deployment_strategy``
+#: structural fold), so a Sum of scalars is a scalar.
+REDUCTION_BATCH_AXIS = "reduction_batch_axis"
+
+
+def _place_axis(ingest, node_id: int, position: int, rank: int,
+                authored: Any = None) -> int:
     """A 1-D axis tensor reshaped to ``rank + 1`` dims, its extent at ``position``.
 
     The trailing dimension is left for the batch the law runs over, so every
     ordinary law value (shape ``(batch,)``) broadcasts against every axis.
+    That last ``unsqueeze(-1)`` is declared the batch axis
+    (``REDUCTION_BATCH_AXIS``) on the book.
     """
 
     # The axes are their own constants (``literal``: not memoized), never the
@@ -598,7 +670,199 @@ def _place_axis(ingest, node_id: int, position: int, rank: int) -> int:
         node_id = ingest.op("unsqueeze", (node_id, zero))
     for _ in range(rank - position):
         node_id = ingest.op("unsqueeze", (node_id, minus_one))
+    # The last axis appended is the batch's (every unsqueeze(-1) appends one
+    # unit axis; the final one is dimension ``rank``).
+    # The cell rides on the node as the index axis's does
+    # (``declared_lowering_cell``), so a copy of the graph reads its row.
+    if authored is not None:
+        ingest.node_attributes(node_id)["declared_batch_axis_cell"] = (
+            ingest.transform(node_id, REDUCTION_BATCH_AXIS,
+                             f"batch axis {rank} of {rank + 1}", authored)
+        )
     return node_id
+
+
+def resident_identity_nodes(graph: Any) -> dict[Any, int]:
+    """Each resident node by its identity cell: the one map an operand cell
+    (``process_graph_operands``) is resolved through, built once."""
+
+    from ..common.tensors.topological_reducer import node_identity_cell
+
+    return {node_identity_cell(graph, int(node)): int(node) for node in graph.G}
+
+
+def post_law_value_axes(graph: Any, node_id: int, resident: Mapping[Any, int]):
+    """Post whether a declared reduction axis is among ``node_id``'s causes.
+
+    A value with a ``reduction_index_axis`` transform row is an axis; any
+    other value is axis-free exactly when every operand is.  The row is DERIVED
+    from the value's identity cell, its ``process_graph_operands`` row and
+    each operand's own ``law_value_axes`` row, so the whole answer is a path
+    through the book.  An operand with no row (a graph this rule never
+    declared) leaves the value undeclared: ``None``, no claim either way.
+    """
+
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import (
+        INGESTION, LAW_VALUE_AXES, SYMBOLIC_TRANSFORM, LawValueAxesFact,
+    )
+    from .identity_concordance import Derived, Mode, current_identity_book
+    from .process_graph_facts import operands
+
+    book = current_identity_book()
+    scope = tuple(graph.G.graph["ingestion_value_scope"])
+    data = graph.G.nodes[int(node_id)]
+    sources = [node_identity_cell(graph, int(node_id))]
+    # An axis is what a declared reduction says it is: its
+    # ``reduction_index_axis`` transform row (the Sum's arange, the
+    # Integral's rule nodes and weights).  ``max(n - 1)`` and the count's
+    # ``to_dtype`` are tensor operations but values of the law.
+    axis_cell = book.latest_ref(SYMBOLIC_TRANSFORM, (scope, int(node_id)))
+    axis_free = not (
+        axis_cell is not None
+        and getattr(book.page(SYMBOLIC_TRANSFORM).cell(
+            axis_cell.row, axis_cell.column,
+        ), "transform", None) == REDUCTION_INDEX_AXIS
+    )
+    if not axis_free:
+        sources.append(axis_cell)
+    if str(data.get("type") or data.get("op") or "").casefold() in {
+        "const", "constant",
+    }:
+        # A literal is one value of the law only when its own concorded
+        # payload is rank zero; the quadrature rule's node tuple is not.
+        import numpy
+
+        from .concorded_literals import MISSING, literal
+
+        payload, literal_cells = literal(graph, int(node_id))
+        if payload is MISSING:
+            return None
+        sources.extend(literal_cells)
+        axis_free = axis_free and numpy.ndim(payload) == 0
+    if data.get("parents"):
+        edges, edge_cell = operands(graph, int(node_id))
+        sources.append(edge_cell)
+        for operand_cell, _role in edges:
+            parent = resident.get(operand_cell)
+            row = (None if parent is None
+                   else book.latest_ref(LAW_VALUE_AXES, (scope, int(parent))))
+            if row is None:
+                return None
+            sources.append(row)
+            axis_free = axis_free and book.page(LAW_VALUE_AXES).cell(
+                row.row, row.column,
+            ).axis_free
+    return book.post(
+        LAW_VALUE_AXES, (scope, int(node_id)), LawValueAxesFact(axis_free),
+        stage=INGESTION, provenance=Derived(tuple(dict.fromkeys(sources))),
+        mode=Mode.CONCORD,
+    )
+
+
+def declared_tensor_operation(graph: Any, node_id: int) -> str | None:
+    """The operator ``node_id`` was declared at ingestion
+    (``declared_tensor_operation`` row), else ``None``."""
+
+    from .concordance_declarations import DECLARED_TENSOR_OPERATION
+    from .identity_concordance import current_identity_book
+
+    scope = graph.G.graph.get("ingestion_value_scope")
+    if scope is None:
+        return None
+    return current_identity_book().page(DECLARED_TENSOR_OPERATION).latest(
+        (tuple(scope), int(node_id)),
+    )
+
+
+def law_value_axis_free(graph: Any, node_id: int) -> bool:
+    """Read ``node_id``'s ``law_value_axes`` row: True only when posted
+    axis-free."""
+
+    from .concordance_declarations import LAW_VALUE_AXES
+    from .identity_concordance import current_identity_book
+
+    scope = graph.G.graph.get("ingestion_value_scope")
+    if scope is None:
+        return False
+    fact = current_identity_book().page(LAW_VALUE_AXES).latest(
+        (tuple(scope), int(node_id)),
+    )
+    return bool(getattr(fact, "axis_free", False))
+
+
+#: The source class a law scalar's stamped element kind states: the class a
+#: source ``x: float`` (or ``int``, ``bool``) value carries.
+_LAW_SCALAR_CLASSES = {
+    "bool": "builtins.bool",
+    "int": "builtins.int",
+    "uint": "builtins.int",
+    "float": "builtins.float",
+}
+
+
+def post_law_scalar_class(graph: Any, node_id: int):
+    """Post the ``source_value_class`` of one value of the law.
+
+    Program: tests/test_graph_function_splicing.py finite sum,
+    ``Le(k_axis, n - 1)``.  Wrong record: the elementwise law took the rank-0
+    side ``n - 1`` (every SymPy node carries a ``tensor`` stamp) for an
+    unsettled placeholder and dropped it.  Owner decision (2026-11-27): a law
+    scalar is declared settled the way a source scalar is, by its class row,
+    and the law reads that row for SymPy and source values alike.  Rule: a
+    value whose ``law_value_axes`` row says no declared reduction axis is
+    among its causes, that is no declared tensor operation, and whose stamp
+    states rank 0 is one value of the law; its class is the one its stamped
+    element kind states (``builtins.float``; an integer structural constant
+    ``builtins.int``; a predicate ``builtins.bool``).  DERIVED from the
+    value's identity cell, its ``law_value_axes`` row and, for a constant,
+    its ``constant_role`` row (which decides its dtype).  ``None`` when the
+    value is not a law scalar.
+    """
+
+    from ..common.tensors.topological_reducer import (
+        _concord_source_value_class, _source_numeric_scope, node_identity_cell,
+    )
+    from ..transmogrifier.dtype_layout import resolve as resolve_dtype
+    from .concordance_declarations import CONSTANT_ROLE, LAW_VALUE_AXES
+    from .identity_concordance import Derived, current_identity_book
+
+    book = current_identity_book()
+    scope = graph.G.graph.get("ingestion_value_scope")
+    if scope is None:
+        return None
+    axes = book.latest_ref(LAW_VALUE_AXES, (tuple(scope), int(node_id)))
+    if axes is None or not book.page(LAW_VALUE_AXES).cell(
+        axes.row, axes.column,
+    ).axis_free:
+        return None
+    if declared_tensor_operation(graph, int(node_id)) is not None:
+        return None
+    stamp = graph.G.nodes[int(node_id)].get("tensor") or {}
+    if "shape" not in stamp or tuple(stamp["shape"] or ()) != ():
+        return None
+    layout = resolve_dtype(stamp.get("dtype"))
+    class_identity = None if layout is None else _LAW_SCALAR_CLASSES.get(
+        str(layout.kind),
+    )
+    if class_identity is None:
+        return None
+    sources = [node_identity_cell(graph, int(node_id)), axes]
+    role = book.latest_ref(CONSTANT_ROLE, (tuple(scope), int(node_id)))
+    if role is not None:
+        sources.append(role)
+    return _concord_source_value_class(
+        _source_numeric_scope(graph.G), int(node_id), class_identity,
+        source="law scalar",
+        provenance=Derived(tuple(dict.fromkeys(
+            cell for cell in sources if cell is not None
+        ))),
+    )
+
+
+#: The ``symbolic_transform`` kind a declared Sum posts on its index axis:
+#: ``arange(count)`` with end None, step 1 and no dtype, by declaration.
+REDUCTION_INDEX_AXIS = "reduction_index_axis"
 
 
 def _reduce_axes(ingest, term: int, rank: int, reduction: str) -> int:
@@ -639,9 +903,26 @@ def lower_sum_declaration(declaration, graph, ingest) -> int:
             span_id = ingest.bound(span, bindings)
             extent = ingest.op("max", (span_id,))
             step = sympy.Dummy("extent")
-            count = ingest.bound(step + 1, {step: extent})
+            # An index range is integral by the Sum's own declaration: its
+            # count is that integer, ``to_dtype(count, "int64")`` as the
+            # AbstractTensor source spells it, so the arange is the
+            # runtime-count arange every backend receives as a dynamic
+            # descriptor (``tensor_ssa_lowering``).
+            count = ingest.op("to_dtype", (
+                ingest.bound(step + 1, {step: extent}), ingest.literal("int64"),
+            ), roles=("receiver", "arg:0"))
         offset = sympy.Dummy("k")
-        axis = _place_axis(ingest, ingest.op("arange", (count,)), position, rank)
+        arange = ingest.op("arange", (count,))
+        # The transform edge: this arange is the Sum's index axis, declared
+        # here as ``arange(count)`` -- end None, step 1, no dtype -- so the
+        # lowering reads its parameters from this row, not from an authored
+        # call's omitted arguments (there is no authored call).
+        graph.G.nodes[arange].setdefault("attributes", {})[
+            "declared_lowering_cell"
+        ] = ingest.transform(
+            arange, REDUCTION_INDEX_AXIS, "arange(count)", declaration.sympy,
+        )
+        axis = _place_axis(ingest, arange, position, rank, declaration.sympy)
         spanned = sympy.Dummy("span")
         masks.append(ingest.bound(sympy.Le(offset, spanned), {offset: axis, spanned: span_id}))
         bindings[var] = ingest.bound(offset + limit.lower, {**bindings, offset: axis})
@@ -681,10 +962,17 @@ def lower_integral_declaration(declaration, graph, ingest) -> int:
                 f"declare a mapped Domain before quadrature: {declaration.sympy!r}")
         half = (limit.upper - limit.lower) / 2
         mid = (limit.upper + limit.lower) / 2
-        nodes = _place_axis(ingest, ingest.op("get_tensor", (
-            ingest.literal(tuple(float(node) for node, _weight in rule)),)), position, rank)
-        weights = _place_axis(ingest, ingest.op("get_tensor", (
-            ingest.literal(tuple(float(weight) for _node, weight in rule)),)), position, rank)
+        rule_nodes = ingest.op("get_tensor", (
+            ingest.literal(tuple(float(node) for node, _weight in rule)),))
+        rule_weights = ingest.op("get_tensor", (
+            ingest.literal(tuple(float(weight) for _node, weight in rule)),))
+        # The quadrature's axis, declared as the Sum's index axis is.
+        for axis_value, detail in ((rule_nodes, "quadrature nodes"),
+                                   (rule_weights, "quadrature weights")):
+            ingest.transform(axis_value, REDUCTION_INDEX_AXIS, detail,
+                             declaration.sympy)
+        nodes = _place_axis(ingest, rule_nodes, position, rank, declaration.sympy)
+        weights = _place_axis(ingest, rule_weights, position, rank, declaration.sympy)
         node_symbol, weight_symbol = sympy.Dummy("node"), sympy.Dummy("weight")
         bindings[var] = ingest.bound(mid + half * node_symbol, {**bindings, node_symbol: nodes})
         weight_bindings[weight_symbol] = weights
@@ -926,6 +1214,25 @@ def ingest_sympy_expression(
         # cell) under this ingestion's scope.
         if parents:
             _set_operands(graph, node_id, parents, cause=INGEST_EDGE)
+        if "value" in attributes and str(node_type).casefold() in {
+            "const", "constant",
+        }:
+            # A SymPy literal enters the same literal page an authored one
+            # does (``topological_reducer``): readers -- the cast's dtype
+            # fold, ``law_value_axes`` -- read the row, never the payload.
+            from ..common.tensors.topological_reducer import (
+                _source_numeric_scope, node_identity_cell,
+            )
+            from .concordance_declarations import INGESTION, SOURCE_LITERAL_VALUE
+            from .identity_concordance import Derived, Mode
+
+            provenance.book.post(
+                SOURCE_LITERAL_VALUE,
+                (_source_numeric_scope(graph), int(node_id)),
+                attributes["value"], stage=INGESTION,
+                provenance=Derived((node_identity_cell(graph, node_id),)),
+                mode=Mode.CONCORD,
+            )
         return node_id
 
     _unbound = object()
@@ -954,12 +1261,32 @@ def ingest_sympy_expression(
                 else:
                     memo[symbol] = previous
 
-    def tensor_operation(name: str, parent_ids: Sequence[int]) -> int:
-        return make_node(
+    def tensor_operation(
+        name: str, parent_ids: Sequence[int],
+        roles: Sequence[str] | None = None,
+    ) -> int:
+        from .concordance_declarations import (
+            DECLARED_TENSOR_OPERATION, INGESTION, INGESTION_VALUE,
+        )
+        from .identity_concordance import Derived, Mode
+
+        node_id = make_node(
             sympy.Dummy(name), SympyProcessGraphRule(name), tuple(parent_ids),
-            tuple(f"arg:{index}" for index in range(len(parent_ids))),
+            tuple(roles) if roles is not None
+            else tuple(f"arg:{index}" for index in range(len(parent_ids))),
             {"tensor_operation": name},
         )
+        # The declaration that this value's result is stated by ``name``'s
+        # operator law (the stamp reads this row, not the attribute).
+        provenance.book.post(
+            DECLARED_TENSOR_OPERATION, (provenance.scope, int(node_id)),
+            str(name), stage=INGESTION,
+            provenance=Derived((provenance.book.latest_ref(
+                INGESTION_VALUE, (provenance.scope, int(node_id)),
+            ),)),
+            mode=Mode.CONCORD,
+        )
+        return node_id
 
     def literal(value: Any) -> int:
         return make_node(
@@ -993,13 +1320,16 @@ def ingest_sympy_expression(
         cells = tuple(dict.fromkeys((
             *provenance.node_cells(authored), *extra_cells,
             *((result_cell,) if result_cell is not None else ()))))
-        book.post(
+        return book.post(
             SYMBOLIC_TRANSFORM, (provenance.scope, int(result_id)),
             SymbolicTransformFact(str(transform), str(detail)),
             stage=INGESTION, provenance=Derived(cells), mode=Mode.CONCORD,
         )
 
     ingest.transform = post_transform
+    ingest.node_attributes = (
+        lambda node_id: graph.G.nodes[int(node_id)].setdefault("attributes", {})
+    )
 
     def lower_declared(value: sympy.Basic) -> int:
         from . import bitops
@@ -1174,130 +1504,38 @@ def ingest_sympy_expression(
                         tuple(declared[name] for name in names if name in declared))
                 return result_id
             # SymPy could not reduce the interior: it holds content SymPy
-            # cannot see into (an applied undefined function, a bound table
-            # or callee whose body exists only once ingested), so diff hands
-            # back an unevaluated Derivative.  Only then turn to the process
-            # graph itself: ingest the interior as ordinary nodes and invert
-            # that subgraph with the existing graph reversal, one order at a
-            # time (the nesting below).  No SymPy content survives ingestion,
-            # so this is the only place such a derivative can be taken.
-            from .process_graph_autograd import obtain_graph_reverse
-
-            inner_id = add_node(value.expr)
-            # sympy.Derivative.variables repeats a symbol for higher orders
-            # (e.g. (x, x) for d^2/dx^2); this excises one order at a time by
-            # reversing w.r.t. the first variable and recursing on the rest.
-            wrt_symbol = value.variables[0]
-            wrt_id = add_node(wrt_symbol)
-            product = obtain_graph_reverse(graph, outputs=[inner_id], wrt=[wrt_id])
-            backward = product.graph
-            adjoint = product.adjoint
-
-            # `backward` is a genuinely separate ProcessGraph with its own
-            # 0-based id numbering (_AdjointBuilder.__init__ starts
-            # next_id at 0) -- it is NOT a subgraph sharing ids with `graph`.
-            # Any of its "input" nodes standing in for an already-built
-            # forward value carries that value's id as
-            # attributes['source_forward_id'] (_AdjointBuilder.input /
-            # saved_value); those redirect straight to the existing forward
-            # node instead of being duplicated. Every other backward node is
-            # a genuinely new computation and gets folded in via make_node,
-            # which already owns this graph's id counter and edge
-            # bookkeeping -- no hand-rolled id allocation here.
+            # cannot see into (a function SymPy has no derivative for, a sum
+            # whose bound depends on the variable), so diff hands back an
+            # unevaluated Derivative.  Only then turn to the process graph:
+            # ingest the interior as ordinary nodes and record one
+            # ``graph_reverse`` socket per order of differentiation.  The
+            # reverse itself cannot be taken here: the graph is not complete
+            # and carries no tensor descriptors yet, and the reverse reads
+            # them.  ``resolve_graph_reverse_sockets`` takes it once the
+            # caller has annotated the graph (``compile_sympy_equations``,
+            # ``MathProgram``), splicing the canonical graph reverse in.
             #
-            # `source_forward_id` is provenance metadata _AdjointBuilder.add
-            # attaches to nearly every backward node (which forward node a
-            # gradient contribution is FOR); it is not a redirect signal --
-            # every node carries it. Only two `binding_kind`s from
-            # _AdjointBuilder.input are real stand-ins:
-            #   "saved_forward"  -- reuses an already-computed forward value:
-            #                       redirect straight to that forward node.
-            #   "gradient_seed"  -- the incoming cotangent for one output;
-            #                       under unit_output_seed=True (the default
-            #                       obtain_graph_reverse uses) this is the
-            #                       constant 1.0, not a forward-graph alias.
-            # Every folded node is a copy of one backward node: its row is
-            # DERIVED from that node's cell in the backward graph's scope
-            # (and from the Derivative being ingested, its context).
-            from ..common.tensors.topological_reducer import (
-                node_identity_cell,
-            )
-
-            remap: dict[int, int] = {}
-            for node_id, data in backward.G.nodes(data=True):
-                attrs = data.get("attributes") or {}
-                kind = attrs.get("binding_kind")
-                source_forward_id = attrs.get("source_forward_id")
-                if kind == "saved_forward" and source_forward_id is not None \
-                        and int(source_forward_id) in graph.G:
-                    remap[node_id] = int(source_forward_id)
-                elif kind == "gradient_seed":
-                    remap[node_id] = make_node(
-                        sympy.Integer(1),
-                        SympyProcessGraphRule("const", node_type="Constant"),
-                        (), (), {"value": 1},
-                        source_cells=(node_identity_cell(backward, node_id),),
-                    )
-
-            import networkx as nx
-
-            def _rehomed_callee_ref(old_ref: int) -> int:
-                """Copy one backward-rule function-table entry from
-                `backward` into `graph`'s own table (declare() itself
-                dedupes by qualified name, so shared rules like bw_mul/
-                bw_sin across several derivatives in one equation collapse
-                to one entry), and return the address to use in `graph`.
-                """
-                old_entry = backward.function_table.entry(old_ref)
-                new_ref = graph.function_table.declare(
-                    old_entry.name,
-                    qualified_name=old_entry.qualified_name,
-                    external=(old_entry.state.name == "EXTERNAL"),
-                    metadata=dict(old_entry.metadata),
-                    parameter_contracts=old_entry.parameter_contracts,
+            # Program: ``Derivative(x*floor(x), x)``.  Wrong record: the
+            # reverse ran during ingestion and refused "forward value 0
+            # reaches the adjoint graph with no recorded tensor dtype"; had
+            # it got further, the rule functions were redeclared with no
+            # ``function_address`` source and a higher order differentiated
+            # a placeholder Symbol, which is zero.  Rule: the socket waits for
+            # the annotated graph, and each order is a socket over the last.
+            current = add_node(value.expr)
+            variables = tuple(value.variables)
+            for order, variable in enumerate(variables, start=1):
+                wrt_id = add_node(variable)
+                current = make_node(
+                    sympy.Derivative(value.expr, *variables[:order]),
+                    SympyProcessGraphRule(
+                        GRAPH_REVERSE_SOCKET, node_type="Derivative",
+                    ),
+                    (current, wrt_id), ("arg:0", "wrt"),
+                    {"graph_reverse_order": int(order)},
                 )
-                new_entry = graph.function_table.entry(new_ref)
-                if old_entry.graph is not None and new_entry.graph is None:
-                    graph.function_table.resolve_graph(new_ref, old_entry.graph)
-                if old_entry.python_callable is not None:
-                    graph.function_table.resolve_callable(
-                        new_ref, old_entry.python_callable)
-                for target, impl in old_entry.implementations.items():
-                    graph.function_table.install_implementation(new_ref, target, impl)
-                return int(new_ref.address) if hasattr(new_ref, "address") else int(new_ref)
-
-            for node_id in nx.topological_sort(backward.G):
-                if node_id in remap:
-                    continue
-                data = backward.G.nodes[node_id]
-                parent_ids = tuple(remap[p] for p, _role in data.get("parents", ()))
-                roles = tuple(role for _p, role in data.get("parents", ()))
-                rule = SympyProcessGraphRule(
-                    data.get("op") or "grad", node_type=data.get("type"))
-                attributes = dict(data.get("attributes") or {})
-                if attributes.get("callee_ref") is not None:
-                    attributes["callee_ref"] = _rehomed_callee_ref(attributes["callee_ref"])
-                placeholder = sympy.Symbol(f"_adjoint_{node_id}_{data.get('label', 'grad')}")
-                new_id = make_node(
-                    placeholder, rule, parent_ids, roles, attributes,
-                    source_cells=(node_identity_cell(backward, node_id),),
-                )
-                if data.get("tensor"):
-                    graph.G.nodes[new_id]["tensor"] = dict(data["tensor"])
-                remap[node_id] = new_id
-
-            grad_backward_id = adjoint.gradient_value_ids[wrt_id]
-            grad_id = remap[grad_backward_id]
-            remaining_variables = value.variables[1:]
-            if remaining_variables:
-                result_id = add_node(
-                    sympy.Derivative(graph.node_map.get(grad_id, sympy.Symbol(f"_grad_{grad_id}")),
-                                      *remaining_variables)
-                )
-            else:
-                result_id = grad_id
-            memo[value] = result_id
-            return result_id
+            memo[value] = current
+            return current
 
         respelled = _exact_respelling(value)
         if respelled is not None:
@@ -1484,6 +1722,12 @@ def ingest_sympy_expression(
     return root
 
 
+@compiled_region(
+    "sympy-ingestion", "compiler.frontend.sympy_ingestion", kind="frontend-partition",
+    consumes="one complete named SymPy expression set",
+    produces="one canonical ProcessGraph",
+    disposition="candidate-after-process-graph-lowering",
+)
 def ingest_sympy_expressions(
     graph: Any,
     expressions: Sequence[sympy.Basic],
@@ -2274,6 +2518,8 @@ __all__ = [
     "matrix_component_name",
     "process_graph_to_sympy_expressions",
     "process_graph_to_sympy_relations",
+    "GRAPH_REVERSE_SOCKET",
+    "resolve_graph_reverse_sockets",
     "ingest_sympy_process_model",
     "process_graph_to_sympy_package",
     "symbolically_reduce_process_graph",

@@ -5,7 +5,7 @@ and embedding proofs; boxes use the incumbent exact cuboid union admission.
 Same-body separation remains independently checked by StudioMeshEnvironment.
 """
 from meowdoku.studio_open_sheet import orient_open_sheet
-from meowdoku.studio_cuboid_union import build_cuboid_union
+from meowdoku.studio_cuboid_union import build_cuboid_union,native_feature_capacity
 from meowdoku.studio_mesh_manifold import NativeMeshBoundary
 import copy
 import numpy as np
@@ -131,7 +131,8 @@ def prepare_fixture_boundaries(mesh,part,metadata):
         record['sourceProvenance']['meshDigest']=mesh.digest
         record['sourceProvenance']['sourceTriangleIndices']=[i for j in ordered for i in boxes[j][0]['source_indices']]
         NativeMeshBoundary(record['vertices'],record['triangles'],record['sourceTriangleIds'],closed=True,
-            body_id=part.body_id,embedded_boundary_evidence=union.embedded_boundary_evidence)
+            body_id=part.body_id,embedded_boundary_evidence=union.embedded_boundary_evidence,
+            max_features=native_feature_capacity(record))
         records.append(record)
     if accounted!=set(range(count)):raise ValueError('fixture boundary source accounting is incomplete')
     if len({r['id'] for r in records})!=len(records):raise ValueError('fixture output boundary identity collision')

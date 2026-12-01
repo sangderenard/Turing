@@ -10,6 +10,9 @@ import copy
 from dataclasses import dataclass
 
 
+_SHARED_SYNTAX = (ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop)
+
+
 def _copy_source(value):
     """Copy syntax/operation records, retain readonly pursuit binding maps.
 
@@ -26,6 +29,19 @@ def _copy_source(value):
             bindings = getattr(node, '_python_bindings', None)
             if isinstance(bindings, dict):
                 memo[id(bindings)] = bindings
+            # Program: the bootstrap's whole identity_concordance.py.  Wrong
+            # record: ``ast.parse`` gives every Name one shared ``Load()``
+            # (and one ``Add()``, ``And()``, ``Lt()``...).  Each copy copied
+            # that shared object and the loop below set its
+            # ``_turing_source_copy`` to the copy, so the next function's
+            # copy also copied the previous twin: a chain one link longer
+            # per converted function, and RecursionError in deepcopy at the
+            # 239th (``_specialized_scalar_materialized_row_findings``).
+            # Rule: a field-less context/operator node is shared syntax, not
+            # an occurrence; the copy keeps it shared, as parse made it, and
+            # it gets no twin.
+            if isinstance(node, _SHARED_SYNTAX):
+                memo[id(node)] = node
     copied = copy.deepcopy(value, memo)
     # The conversion installs the copy's body in place of the authored one.
     # Record, on each authored node, the node it became, so a receipt that
@@ -320,7 +336,7 @@ class FailureArms:
         # reducer's normal-continuation binding, never its source spelling.
         normal_bindings = ()
         if (node.handlers and not node.orelse and not node.finalbody
-                and all(handler.body and isinstance(handler.body[-1], ast.Raise)
+                and all(handler.body and isinstance(handler.body[-1], (ast.Raise, ast.Return))
                         for handler in node.handlers)
                 and len(protected_body) == len(node.body)
                 and all(isinstance(item, (ast.Assign, ast.AnnAssign))
@@ -430,7 +446,17 @@ class FailureArms:
                 barrier._turing_exception_normal_wrapper = lowered[0]
                 lowered.append(barrier)
                 if self.return_flag is not None:
-                    lowered.append(ast.If(test=self.load(self.return_flag), body=[ast.Return(value=self.load(self.return_value))], orelse=[]))
+                    return_barrier = ast.If(test=self.load(self.return_flag),
+                        body=[ast.Return(value=self.load(self.return_value))], orelse=[])
+                    if any(handler.body and isinstance(handler.body[-1], ast.Return)
+                           for handler in statement.handlers):
+                        # _compress_one stores columns only after the handler's
+                        # pending return, as well as any exception, has exited.
+                        return_barrier._turing_exception_normal_bindings = barrier._turing_exception_normal_bindings
+                        return_barrier._turing_exception_normal_wrapper = lowered[0]
+                        return_barrier._turing_exception_raise_barrier = barrier
+                        barrier._turing_exception_normal_bindings = ()
+                    lowered.append(return_barrier)
                 for item in lowered: ast.copy_location(item, statement)
                 result += lowered
             elif isinstance(statement, ast.Raise):
@@ -528,7 +554,11 @@ def ingest_exception_syntax(tree, *, module_name=None):
         function = _copy_source(function)
         sources = [source, *import_sources]
         for node in ast.walk(authored_function):
-            if isinstance(node, (ast.Try, ast.Raise)):
+            if (isinstance(node, (ast.Try, ast.Raise))
+                    or isinstance(node, ast.ExceptHandler) and node.body
+                    and isinstance(node.body[-1], ast.Return)):
+                if isinstance(node, ast.ExceptHandler):
+                    node = node.body[-1]
                 owner_key = tuple(getattr(node, "_turing_source_span_row", ()))[:2]
                 owner = owners.get(owner_key, function)
                 cell = post_source_span(owner, node)

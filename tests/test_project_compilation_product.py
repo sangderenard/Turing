@@ -2275,6 +2275,61 @@ def test_unexplained_root_argument_details_persist_structural_use_sites():
     },)
 
 
+def test_detached_region_projects_its_own_signature_and_instruction_receipts():
+    import pickle
+    from src.compiler import project_compilation_product as product_module
+    from src.compiler.concordance_declarations import (
+        COMPILE_ENTRY, COMPILE_POLICY, INGESTION, INGEST_SOURCE, POLICY_DECLARATION,
+        REGION_SIGNATURE, RegionSignature, SSA_VALUE, SSAValueFact, SSAValueOrigin,
+    )
+    from src.compiler.identity_concordance import Mode, Novel, begin_identity_book, end_identity_book
+    from src.transmogrifier.ssa import BasicBlock, Function, Instr, SSAValue
+
+    book, token = begin_identity_book()
+    try:
+        scope = "builder@control:0"
+        parent = Function("builder", [], {}, metadata={"tensor_shape_concordance_scope": scope})
+        source = SSAValue(1, dtype="int64")
+        output = SSAValue(2, dtype="int64")
+
+        def post(page, row, fact):
+            return book.post(page, row, fact, stage=INGESTION,
+                             provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD)
+
+        signature = post(REGION_SIGNATURE, (scope, 0), RegionSignature((1,), (2,)))
+        policy = book.post(COMPILE_POLICY, ("operator_safety_arms",), "on", stage=COMPILE_ENTRY,
+                           provenance=Novel(POLICY_DECLARATION, ()), mode=Mode.CONCORD)
+        unused = post(REGION_SIGNATURE, (scope, 2), RegionSignature((), ()))
+        for value in (source, output):
+            post(SSA_VALUE, (scope, value.id),
+                 SSAValueFact("int64", (), SSAValueOrigin.ADOPTED_GRAPH_ID))
+        name = "builder__planned_region_0"
+        region = Function(name, [source], {"entry": BasicBlock("entry", [
+            Instr("FloorDiv", [source, source], output, attributes={
+                "operator_safety_policy": policy, "operator_safety_arms": True,
+            }),
+            Instr("Ret", [output], None),
+        ])}, metadata={
+            "tensor_shape_concordance_scope": scope, "shape_scope": ("builder|shape", 0),
+            "source_region_integral": {"owner": parent.name, "region_index": 0,
+                                       "capture_value_ids": (1,), "output_value_ids": (2,)},
+        })
+        module = IRModule({parent.name: parent, name: region}, metadata={"identity_book": book})
+        detached = product_module._source_region_module(module, name)
+        projected = pickle.loads(pickle.dumps(detached)).metadata["identity_book"]
+        assert projected.latest_ref(REGION_SIGNATURE, signature.row) == signature
+        assert projected.latest_ref(COMPILE_POLICY, policy.row) == policy
+        assert projected.latest_ref(REGION_SIGNATURE, unused.row) is None
+
+        region.metadata["tensor_shape_concordance_scope"] = "other@control:0"
+        assert "identity_book" not in product_module._source_region_module(module, name).metadata
+        region.metadata["tensor_shape_concordance_scope"] = scope
+        region.metadata["source_region_integral"]["output_value_ids"] = (3,)
+        assert "identity_book" not in product_module._source_region_module(module, name).metadata
+    finally:
+        end_identity_book(token)
+
+
 def test_source_region_accounting_accepts_only_a_complete_physical_abi():
     from src.transmogrifier.ssa import BasicBlock, Function, Instr, SSAValue
 
@@ -2691,6 +2746,32 @@ def encode(value):
     }
 
 
+def test_project_call_counts_the_native_compression_level_guard(tmp_path):
+    from src.compiler.project_compilation_product import (
+        _load_pickle_artifact, _native_validation_guard_count,
+    )
+
+    source = Path(__file__).resolve().parents[1] / "src/common/tensors/compression/octet_lz.py"
+    receipt = compile_project_call(source, "_compression_effort", tmp_path)
+    assert receipt["root_control_accounting"]["validation_count"] == 1
+    assert receipt["repository_ssa_complete"]
+
+    # A native exception in an unrelated arm cannot prove this guard.
+    module, _outputs, exports = _load_pickle_artifact(tmp_path / "repository-ssa.pkl")
+    function = module.functions[exports[0]]
+    guarded_sites = {}
+    authored_control_contract(
+        source.read_text(encoding="utf-8"), "_compression_effort", guarded_raise_sites=guarded_sites,
+    )
+    wrong_site = {(("body", 0),): next(iter(guarded_sites.values()))}
+    assert _native_validation_guard_count(module, function, wrong_site) == 0
+    # Losing the fault edge also loses the receipt even with the exact Raise.
+    fault, = [instruction for block in function.blocks.values() for instruction in block.instrs
+              if instruction.op == "Trap" and instruction.attributes.get("fault_exit")]
+    del fault.attributes["fault_exit"]
+    assert _native_validation_guard_count(module, function, guarded_sites) == 0
+
+
 def test_authored_control_contract_counts_return_that_terminates_a_loop():
     assert authored_control_contract(
         "def encode(value):\n"
@@ -3102,6 +3183,85 @@ def test_link_product_loads_the_selected_repository_ssa_unit(tmp_path):
     assert product.load_repository_ssa("leaf") == (
         "module", "outputs", "exports",
     )
+
+
+def test_variadic_bytes_probes_keep_argument_order_and_fixed_defaults(monkeypatch):
+    from src.compiler import project_compilation_product as projects
+
+    def packet(prefix: bytes, /, flag=7, *values: int, suffix=b"!"):
+        return prefix + bytes((flag, *values)) + suffix
+
+    def check(product, cases, *, _verified_callables):
+        specification = cases["packet"]
+        probes = specification["probes"]
+        assert probes[0] == (b"", 7)
+        assert [p[2:] for p in probes] == [(), (1,), (0, 127, 128, 5)]
+        assert all(p[1] == 7 for p in probes)
+        assert specification["expected_probe_results"] == [packet(*p) for p in probes]
+        _verified_callables["packet"] = packet
+        return ({"verified": True, "replay_status": "available"},)
+
+    monkeypatch.setattr(projects, "verify_project_product_cases", check)
+    deployed = projects._verify_bytes_product_automatically(
+        None, "packet", packet, variadic_span={"parameter": "values", "sequence_id": 1},
+    )
+    assert deployed is packet
+    with pytest.raises(ValueError, match="no matching authored positional collector"):
+        projects._verify_bytes_product_automatically(
+            None, "packet", packet, variadic_span={"parameter": "flag", "sequence_id": 1},
+        )
+
+
+def test_undeclared_variadic_input_never_activates_automatic_bytes_probes():
+    from src.compiler import project_compilation_product as projects
+
+    def packet(*values):
+        pytest.fail("missing native span must refuse before evaluating probes")
+
+    with pytest.raises(ValueError, match="published positional span"):
+        projects._verify_bytes_product_automatically(None, "packet", packet)
+
+
+def test_automatic_bytes_surface_uses_replayable_sequence_cases(tmp_path, monkeypatch):
+    from src.compiler import project_compilation_product as projects
+
+    def packet(data: bytes, prefix: bytes = b"", *, level=1):
+        return prefix + data + bytes([level])
+
+    product = SimpleNamespace(root=tmp_path, links={"packet": {
+        "source_module": "packet_module", "native_api": "api.yaml",
+        "native_entrypoint": "native_packet",
+    }})
+    monkeypatch.setattr(projects, "_resolve_product_callable", lambda *_: (None, packet))
+    monkeypatch.setattr("src.compiler.compiled_program_api.load_api", lambda _: {
+        "entry_points": [{"name": "native_packet"}],
+        "metadata": {"sequence_output_surfaces": {"native_packet": [
+            {"materialization_identity": "builtins.bytes"},
+        ]}},
+    })
+    deployed = object()
+
+    def check_cases(received, cases, *, _verified_callables):
+        assert received is product
+        specification = cases["packet"]
+        probes = specification["probes"]
+        assert probes[0] == {"data": b"", "prefix": b""}
+        assert probes[1]["data"] != probes[1]["prefix"]
+        assert 255 in probes[1]["data"]
+        assert probes[2]["data"][:5] == probes[2]["data"][5:10]
+        assert specification["expected_probe_results"] == [
+            probe["prefix"] + probe["data"] + bytes([1]) for probe in probes
+        ]
+        _verified_callables["packet"] = deployed
+        return ({"verified": True, "replay_status": "available"},)
+
+    monkeypatch.setattr(projects, "verify_project_product_cases", check_cases)
+    assert projects.verify_project_unit_automatically(product, "packet") is deployed
+
+    monkeypatch.setattr(projects, "verify_project_product_cases", lambda *a, **kw: (
+        {"verified": False, "reason": "missing runtime binding"},))
+    with pytest.raises(ValueError, match="missing runtime binding"):
+        projects.verify_project_unit_automatically(product, "packet")
 
 
 def test_automatic_scalar_verification_is_abi_selected(

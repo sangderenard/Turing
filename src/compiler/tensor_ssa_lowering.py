@@ -84,6 +84,373 @@ class TensorSSALoweringShortfall:
     block: str
     operation: str
     reason: str
+    pending_scan_result: int | None = dataclasses.field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class PendingWeightedScanInput:
+    signature: Any
+    function: str
+    multiply_result_id: int
+    pending_feed_id: int
+
+
+@dataclass(frozen=True)
+class PendingSourceScanGeometry:
+    caller: str
+    consumer: str
+    scope: str
+    result_id: int
+    source_id: int
+    callee_result_id: int
+    call_binding: Any
+    weighted: PendingWeightedScanInput | None = None
+
+
+def _pending_weighted_scan_input(module, scope, source_id, binding, calls, *, book):
+    from .concordance_declarations import (
+        BindingKind, CONTROL_VALUE_BINDING, ControlBinding, REGION_SIGNATURE, RegionSignature,
+    )
+    from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
+
+    signatures = tuple(cell for cell, _stage in book.edges_into(binding)
+                       if cell.page == REGION_SIGNATURE)
+    if len(signatures) != 1:
+        return None
+    signature, = signatures
+    if signature != book.latest_ref(REGION_SIGNATURE, signature.row) or signature.row[0] != scope:
+        return None
+    fact = book.page(REGION_SIGNATURE).cell(signature.row, signature.column)
+    if (not isinstance(fact, RegionSignature) or fact.outputs != (source_id,)
+            or len(fact.feeds) != 2 or len(set(fact.feeds)) != 2):
+        return None
+    producing = tuple(
+        (owner, index, ins)
+        for owner, index, ins in calls
+        if ins.attributes.get("region_index") == signature.row[1]
+        and ins.attributes.get("result_convention") == "ssa.aggregate"
+        and ins.attributes.get("feed_ids") == fact.feeds
+        and tuple(arg.id for arg in ins.args) == fact.feeds
+        and ins.attributes.get("output_ids") == fact.outputs
+        and ins.res is not None
+    )
+    if len(producing) != 1:
+        return None
+    owner, index, producer = producing[0]
+    region_name = producer.attributes.get("callee")
+    region = module.functions.get(region_name)
+    if region is None or function_scope_of(region) != scope or len(region.blocks) != 1:
+        return None
+    instructions = next(iter(region.blocks.values())).instrs
+    returns = tuple(ins for ins in instructions if ins.op == "Ret")
+    modulo = tuple(ins for ins in instructions if ins.res is not None and ins.res.id == source_id)
+    if (len(returns) != 1 or tuple(arg.id for arg in returns[0].args) != fact.outputs
+            or len(modulo) != 1 or modulo[0].op != "Mod" or len(modulo[0].args) != 2):
+        return None
+    modulo, = modulo
+    multiply = tuple(ins for ins in instructions if ins.res is not None
+                     and ins.res.id == modulo.args[0].id)
+    if (len(multiply) != 1 or multiply[0].op != "Mul"
+            or tuple(arg.id for arg in multiply[0].args) != fact.feeds
+            or not instructions.index(multiply[0]) < instructions.index(modulo) < instructions.index(returns[0])):
+        return None
+    multiply, = multiply
+    for argument in (*multiply.args, multiply.res, modulo.res):
+        physical = posted_ssa_value_fact(region, argument.id, book=book)
+        if physical is None or (physical.physical_dtype, physical.storage, physical.rank) != ("int64", "span", 1):
+            return None
+    scalar = posted_ssa_value_fact(region, modulo.args[1].id, book=book)
+    if scalar is None or (scalar.physical_dtype, scalar.storage, scalar.rank) != ("int64", "scalar", 0):
+        return None
+    feed_bindings = tuple(book.page(CONTROL_VALUE_BINDING).latest((scope, item))
+                          for item in fact.feeds)
+    if any(not isinstance(item, ControlBinding) or item.ssa_value.row != (scope, identity)
+           for identity, item in zip(fact.feeds, feed_bindings, strict=True)):
+        return None
+    pending = tuple(identity for identity, item in zip(fact.feeds, feed_bindings, strict=True)
+                    if item.kind is BindingKind.CALL_RESULT)
+    if len(pending) != 1 or not any(
+        item.kind in {BindingKind.PARAMETER_SEED, BindingKind.FIELD_INCUMBENT}
+        for item in feed_bindings
+    ):
+        return None
+    return PendingWeightedScanInput(signature, region_name, multiply.res.id, pending[0]), (owner, index)
+
+
+def pending_source_scan_geometry(
+    module, caller_name, graph, planned_calls, shortfall, *, book,
+):
+    """Identify a local scan whose input can only be resolved after source linking."""
+    from .concordance_declarations import (
+        BindingKind, CALL_BINDING, CallBinding, CallResolution,
+        CONTROL_VALUE_BINDING, ControlBinding,
+    )
+    from .identity_concordance import CorrelationTable
+    from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
+
+    if (shortfall.domain != "tensor-ssa-reference" or shortfall.name != "cumsum"
+            or shortfall.pending_scan_result is None):
+        return None
+    consumer_name, _, block_name = shortfall.location.rpartition(":")
+    caller = module.functions.get(caller_name)
+    consumer = module.functions.get(consumer_name)
+    block = None if consumer is None else consumer.blocks.get(block_name)
+    if caller is None or block is None:
+        return None
+    scans = tuple(ins for ins in block.instrs
+                  if ins.op == "cumsum" and ins.res is not None
+                  and ins.res.id == shortfall.pending_scan_result and len(ins.args) == 2)
+    if len(scans) != 1:
+        return None
+    scan, = scans
+    scope = function_scope_of(caller)
+    if function_scope_of(consumer) != scope:
+        return None
+    source_id, result_id = int(scan.args[0].id), int(scan.res.id)
+    source_fact = posted_ssa_value_fact(consumer, source_id, book=book)
+    if (source_fact is None or source_fact.storage != "span" or source_fact.rank != 1
+            or source_fact.physical_dtype not in {"int64", "float64"}):
+        return None
+    binding_cell = book.latest_ref(CONTROL_VALUE_BINDING, (scope, source_id))
+    source = book.page(CONTROL_VALUE_BINDING).latest((scope, source_id))
+    table = module.tensor_tables.get(consumer_name)
+    descriptor = None if table is None else table.by_id(source_id)
+    if (not isinstance(source, ControlBinding)
+            or source.kind not in {BindingKind.CALL_RESULT, BindingKind.REGION_RESULT}
+            or source.ssa_value.row != (scope, source_id)
+            or descriptor is None or descriptor.metadata_state != "unresolved"
+            or any(getattr(descriptor, name) is not None for name in (
+                "shape_value_id", "rank_value_id", "element_count_value_id",
+            ))):
+        return None
+    calls = tuple(
+        (owner, index, ins)
+        for owner in caller.blocks.values()
+        for index, ins in enumerate(owner.instrs)
+        if ins.op == "Call"
+    )
+    weighted, intermediate = None, None
+    if source.kind is BindingKind.REGION_RESULT:
+        proof = _pending_weighted_scan_input(module, scope, source_id, binding_cell, calls, book=book)
+        if proof is None:
+            return None
+        weighted, intermediate = proof
+    feed = source_id if weighted is None else weighted.pending_feed_id
+    planned = tuple(call for call in planned_calls if call.result_value_ids == (feed,)
+                    and len(call.result_bindings) == 1
+                    and call.result_bindings[0][1] == feed)
+    if len(planned) != 1:
+        return None
+    planned, = planned
+    callsite = planned.callsite_id
+    binding = book.latest_ref(CALL_BINDING, (graph.graph.get("lexical_read_scope"), callsite))
+    binding_fact = None if binding is None else book.page(CALL_BINDING).cell(
+        binding.row, binding.column,
+    )
+    if (not isinstance(binding_fact, CallBinding)
+            or binding_fact.resolution is not CallResolution.CALLSITE_SHELL):
+        return None
+    live = tuple((owner, index) for owner, index, ins in calls
+                 if ins.res is not None and ins.res.id == feed
+                 and ins.attributes.get("plan_callsite_id") == callsite
+                 and ins.attributes.get("callee") == f"__plan_callsite_{callsite}__"
+                 and ins.attributes.get("output_ids") == (feed,))
+    uses = tuple((owner, index) for owner, index, ins in calls
+                 if ins.attributes.get("callee") == consumer_name
+                 and tuple(arg.id for arg in ins.args).count(source_id) == 1)
+    if len(live) != 1 or len(uses) != 1:
+        return None
+    route = (*live, *(() if intermediate is None else (intermediate,)), *uses)
+    for (source_block, source_index), (use_block, use_index) in zip(route, route[1:]):
+        if source_block is use_block:
+            if source_index >= use_index:
+                return None
+        elif source_block.name not in CorrelationTable._dominators(caller).get(use_block.name, ()):
+            return None
+    return PendingSourceScanGeometry(
+        caller_name, consumer_name, scope, result_id, source_id,
+        planned.result_bindings[0][0], binding, weighted,
+    )
+
+
+def linked_source_scan_geometry_fulfilled(module, pending, *, book):
+    """Require this exact source link and the existing audited native scan receipt."""
+    from .concordance_declarations import (
+        CALL_BINDING, CALL_RECORD, REGION_SIGNATURE, TENSOR_ELEMENTWISE_EXTENT_BINDING,
+        TENSOR_METADATA_RESULT_BINDING, TENSOR_RUNTIME_BROADCAST_VALIDITY,
+        TENSOR_RUNTIME_SCAN_GEOMETRY,
+    )
+    from .ssa_record_return_state import metadata_result_caller_value
+
+    if (module.call_table is None or pending.caller not in module.functions
+            or pending.consumer not in module.functions):
+        return False
+    caller = module.functions[pending.caller]
+    callsite = pending.call_binding.row[1]
+    weighted = pending.weighted
+    feed = pending.source_id if weighted is None else weighted.pending_feed_id
+    if book.latest_ref(CALL_BINDING, pending.call_binding.row) != pending.call_binding:
+        return False
+    record_cell = book.latest_ref(CALL_RECORD, (module.call_table.owner, pending.caller))
+    if record_cell is None:
+        return False
+    records = tuple(record for record in book.page(CALL_RECORD).cell(
+        record_cell.row, record_cell.column,
+    ) if record.callsite_id == callsite
+        and tuple(record.result_bindings) == ((pending.callee_result_id, feed),))
+    if len(records) != 1:
+        return False
+    record, = records
+    remaining, seen = [record_cell], set()
+    while remaining:
+        cell = remaining.pop()
+        if cell in seen:
+            continue
+        seen.add(cell)
+        remaining.extend(parent for parent, _stage in book.edges_into(cell)
+                         if parent.page in {CALL_RECORD, CALL_BINDING})
+    if pending.call_binding not in seen:
+        return False
+    calls = tuple(ins for block in caller.blocks.values() for ins in block.instrs
+                  if ins.op == "Call" and ins.res is not None
+                  and ins.attributes.get("source_linked")
+                  and ins.attributes.get("plan_callsite_id") == callsite
+                  and ins.attributes.get("callee") == record.callee_symbol)
+    if len(calls) != 1:
+        return False
+    call, = calls
+    geometry = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, (
+        pending.scope, call.res.id, record.callee_symbol, pending.callee_result_id,
+    ))
+    projected = metadata_result_caller_value(module, caller, call, geometry, book=book)
+    if projected is None or projected[0] != feed:
+        return False
+    if weighted is not None:
+        if book.latest_ref(REGION_SIGNATURE, weighted.signature.row) != weighted.signature:
+            return False
+        region = module.functions.get(weighted.function)
+        if region is None:
+            return False
+        regional_calls = tuple(
+            ins for block in caller.blocks.values() for ins in block.instrs
+            if ins.op == "Call" and ins.res is not None
+            and ins.attributes.get("callee") == weighted.function
+            and ins.attributes.get("region_index") == weighted.signature.row[1]
+        )
+        if len(regional_calls) != 1:
+            return False
+        regional, = regional_calls
+        regional_geometry = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, (
+            pending.scope, regional.res.id, weighted.function, pending.source_id,
+        ))
+        regional_projection = metadata_result_caller_value(
+            module, caller, regional, regional_geometry, book=book,
+        )
+        if regional_projection is None or regional_projection[0] != pending.source_id:
+            return False
+        inherited = book.latest_ref(TENSOR_ELEMENTWISE_EXTENT_BINDING, (
+            pending.scope, weighted.function, pending.source_id,
+        ))
+        broadcast = book.latest_ref(TENSOR_RUNTIME_BROADCAST_VALIDITY, (
+            pending.scope, weighted.function, weighted.multiply_result_id,
+        ))
+        if inherited is None or broadcast is None:
+            return False
+        inherited_fact = book.page(inherited.page).cell(inherited.row, inherited.column)
+        broadcast_fact = book.page(broadcast.page).cell(broadcast.row, broadcast.column)
+        signature = book.page(REGION_SIGNATURE).cell(weighted.signature.row, weighted.signature.column)
+        if (not isinstance(inherited_fact, tuple) or len(inherited_fact) != 6
+                or inherited_fact[:2] != ("mod", weighted.multiply_result_id)
+                or not isinstance(broadcast_fact, tuple) or len(broadcast_fact) != 19
+                or broadcast_fact[:3] != ("mul", *signature.feeds)
+                or tuple(sorted(broadcast_fact[3:5])) != tuple(sorted(signature.feeds))):
+            return False
+        feed_offset = 5 if broadcast_fact[3] == feed else 8
+        feed_evidence = _dynamic_tensor_geometry_evidence(module, region, feed)
+        if (feed_evidence is None or geometry not in feed_evidence[1]
+                or tuple(value.id for value in feed_evidence[0])
+                != broadcast_fact[feed_offset:feed_offset + 3]):
+            return False
+        evidence = _dynamic_tensor_geometry_evidence(module, region, pending.source_id)
+        regional_fact = book.page(regional_geometry.page).cell(regional_geometry.row, regional_geometry.column)
+        if (evidence is None or not {inherited, broadcast} <= set(evidence[1])
+                or tuple(value.id for value in evidence[0]) != tuple(regional_fact[1])):
+            return False
+        geometry = regional_geometry
+    scan = book.page(TENSOR_RUNTIME_SCAN_GEOMETRY).latest((
+        pending.scope, pending.consumer, pending.result_id,
+    ))
+    if scan is None or scan[:2] != ("cumsum", pending.source_id):
+        return False
+    source_geometry = book.page(TENSOR_METADATA_RESULT_BINDING).cell(
+        geometry.row, geometry.column,
+    )
+    return tuple(scan[4:7]) == tuple(source_geometry[2])
+
+
+def _complete_scan_source_owner_geometry(module, book):
+    """Concord the unchanged scan receipt with its late native source carrier."""
+    from .concordance_declarations import (
+        TENSOR_METADATA_RESULT_BINDING, TENSOR_OWNED_HEAP_BINDING,
+        TENSOR_RUNTIME_SCAN_GEOMETRY, TENSOR_SSA_LOWERING,
+    )
+    from .identity_concordance import Derived, Mode
+
+    page = book.page(TENSOR_RUNTIME_SCAN_GEOMETRY)
+    for row in page.rows():
+        receipt = book.latest_ref(TENSOR_RUNTIME_SCAN_GEOMETRY, row)
+        fact = page.cell(receipt.row, receipt.column)
+        function = module.functions.get(row[1])
+        if function is None or not isinstance(fact, tuple) or len(fact) != 9:
+            continue
+        evidence = _dynamic_tensor_geometry_evidence(module, function, fact[1])
+        if evidence is None or tuple(value.id for value in evidence[0]) != fact[4:7]:
+            continue
+        causes = {cell for cell, _stage in book.edges_into(receipt)}
+        missing = set(evidence[1]) - causes
+        if len(missing) != 1:
+            continue
+        owner, = missing
+        if (owner.page != TENSOR_OWNED_HEAP_BINDING
+                or owner != book.latest_ref(owner.page, owner.row)
+                or owner.row == row
+                or any(cell.page == owner.page and cell.row == owner.row for cell in causes)):
+            continue
+        metadata = tuple(
+            cell for cell in evidence[1]
+            if cell in causes and cell.page == TENSOR_METADATA_RESULT_BINDING
+            and cell.row[2:] == owner.row[1:]
+        )
+        if len(metadata) != 1:
+            continue
+        native = book.page(owner.page).cell(owner.row, owner.column)
+        projection = book.page(metadata[0].page).cell(metadata[0].row, metadata[0].column)
+        if (not isinstance(native, tuple) or len(native) != 4
+                or native[2] != projection[1][2] or projection[2] != fact[4:7]):
+            continue
+        book.post(
+            TENSOR_RUNTIME_SCAN_GEOMETRY, row, fact, stage=TENSOR_SSA_LOWERING,
+            provenance=Derived((metadata[0], owner)), mode=Mode.CONCORD,
+        )
+
+
+def _shared_geometry_formal(
+    target: Any, formal: Any, tensor_id: int, metadata_ids: Any, keys: Any,
+) -> bool:
+    """Whether metadata formal ``formal`` belongs to tensor ``tensor_id``'s
+    geometry: it is declared for that tensor, or for a formal tensor that
+    carries this exact shape/rank/count triple (tensors sharing ONE
+    geometry -- a declared Sum's ``Le`` and ``Mul`` over its index axis --
+    share its formals; the first tensor's id is on the formal)."""
+
+    owner_id = (formal.accounting or {}).get("tensor_extent_for")
+    if owner_id == tensor_id:
+        return True
+    owner = next((member for member in target.args
+                  if int(member.id) == owner_id), None)
+    return owner is not None and tuple(
+        (owner.accounting or {}).get(key) for key in keys
+    ) == tuple(metadata_ids)
 
 
 def _own_dynamic_tensor_output(
@@ -426,7 +793,8 @@ def _bind_source_return_owned_producers(module: IRModule, book) -> bool:
     from .precompile_to_ssa import _mint_ssa_id
     from .ssa_call_input_adapters import _infer_pointer_storage
     from .ssa_record_return_state import (
-        function_scope_of, posted_ssa_value_fact, revise_ssa_value,
+        exact_source_owned_result_members, function_scope_of, posted_ssa_value_fact, revise_ssa_value,
+        source_owned_result_position,
         ssa_value_identity_cell,
     )
 
@@ -459,134 +827,137 @@ def _bind_source_return_owned_producers(module: IRModule, book) -> bool:
                     "plan_callsite_id"
                 )
             )
-            if len(matched) != 1 or len(matched[0].result_bindings) != 1:
+            if len(matched) != 1:
                 continue
-            source_id, caller_id = map(int, matched[0].result_bindings[0])
-            if any(
-                ret.op == "Ret"
-                and any(int(value.id) == caller_id for value in ret.args)
-                for block in outer.blocks.values() for ret in block.instrs
-            ):
-                continue
-            source_returns = tuple(
-                ret for block in source.blocks.values()
-                for ret in block.instrs if ret.op == "Ret"
-                and any(int(value.id) == source_id for value in ret.args)
-            )
-            if len(source_returns) != 1:
-                continue
-            region_calls = tuple(
-                call for block in source.blocks.values()
-                for call in block.instrs
-                if call.op == "Call" and call.res is not None
-                and source_id in tuple(map(
-                    int, call.attributes.get("output_ids", ()),
-                ))
-                and str(call.attributes.get("callee") or "")
-                    in module.tensor_tables
-            )
-            if len(region_calls) != 1:
-                continue
-            region_call = region_calls[0]
-            producer_name = str(region_call.attributes["callee"])
-            producer = module.functions.get(producer_name)
-            table = module.tensor_tables.get(producer_name)
-            descriptor = None if table is None else table.by_id(source_id)
-            if producer is None or descriptor is None:
-                continue
-            owned_row = (function_scope_of(producer), producer_name, source_id)
-            if book.latest_ref(TENSOR_OWNED_HEAP_BINDING, owned_row) is not None:
-                continue
-            if (descriptor.metadata_state != "dynamic"
-                    or descriptor.element_count_value_id is None
-                    or int(descriptor.data_value_id) != source_id):
-                continue
-            producer_calls = tuple(
-                (block, call) for block in producer.blocks.values()
-                for call in block.instrs
-                if call.op == "Call" and call.res is not None
-                and int(call.res.id) == source_id
-            )
-            if len(producer_calls) != 1:
-                continue
-            producer_block, native_call = producer_calls[0]
-            native_name = str(native_call.attributes.get("callee") or "")
-            selected = module.functions.get(native_name)
-            position = None if selected is None else selected.metadata.get(
-                "ssa_output_argument"
-            )
-            if (selected is None or not isinstance(position, int)
-                    or position < 0 or position >= len(selected.args)
-                    or position >= len(native_call.args)
-                    or int(native_call.args[position].id) != source_id):
-                continue
-            _infer_pointer_storage({native_name: selected})
-            formal = selected.args[position]
-            formal_fact = posted_ssa_value_fact(
-                selected, int(formal.id), book=book,
-            )
-            result_cell = ssa_value_identity_cell(producer, source_id, book=book)
-            formal_cell = ssa_value_identity_cell(
-                selected, int(formal.id), book=book,
-            )
-            region_cell = ssa_value_identity_cell(
-                source, int(region_call.res.id), book=book,
-            )
-            count = next((value for value in producer.args
-                          if int(value.id) == int(
-                              descriptor.element_count_value_id)), None)
-            if (formal_fact is None or formal_fact.physical_dtype is None
-                    or result_cell is None or formal_cell is None
-                    or region_cell is None or count is None):
-                continue
-            result_fact = posted_ssa_value_fact(
-                producer, source_id, book=book,
-            )
-            if (result_fact is None or result_fact.storage != "span"
-                    or type(result_fact.rank) is not int
-                    or result_fact.rank <= 0
-                    or result_fact.physical_dtype not in (
-                        None, formal_fact.physical_dtype,
-                    )):
-                raise ValueError(
-                    "source-owned kernel result disagrees with selected output storage"
+            members = exact_source_owned_result_members(book, record_ref, source_call, matched[0])
+            for source_id, caller_id, member_cells in members:
+                if member_cells and source_owned_result_position(source_call, source_id, caller_id) is None:
+                    continue
+                if any(
+                    ret.op == "Ret"
+                    and any(int(value.id) == caller_id for value in ret.args)
+                    for block in outer.blocks.values() for ret in block.instrs
+                ):
+                    continue
+                source_returns = tuple(
+                    ret for block in source.blocks.values()
+                    for ret in block.instrs if ret.op == "Ret"
+                    and any(int(value.id) == source_id for value in ret.args)
                 )
-            # make(count).to_dtype(float64) acquires its private output
-            # after the original cast visit. The selected cast output formal
-            # proves float64, but result4's SSA_VALUE still has no physical
-            # dtype. Post that exact kernel edge before the owned carrier and
-            # later source/caller Call transport read the logical result.
-            result_cell = revise_ssa_value(
-                producer, source_id, dtype=result_fact.dtype,
-                shape=result_fact.shape,
-                stage=TENSOR_SSA_LOWERING, sources=(formal_cell,), book=book,
-                physical={"physical_dtype": formal_fact.physical_dtype},
-            )
-            native_call.res.accounting = _accounting_view(
-                producer, native_call.res, module,
-            )
-            causes = (result_cell, formal_cell, region_cell, record_ref)
-            scope = function_scope_of(producer)
-
-            def fresh(*, dtype="unknown", shape=(), physical=None):
-                value_id = _mint_ssa_id(
-                    book, scope, TENSOR_LOWERING_VALUE, causes,
-                    dtype=dtype, shape=tuple(shape or ()),
-                    stage=TENSOR_SSA_LOWERING, physical=physical,
+                if len(source_returns) != 1:
+                    continue
+                region_calls = tuple(
+                    call for block in source.blocks.values()
+                    for call in block.instrs
+                    if call.op == "Call" and call.res is not None
+                    and source_id in tuple(map(
+                        int, call.attributes.get("output_ids", ()),
+                    ))
+                    and str(call.attributes.get("callee") or "")
+                        in module.tensor_tables
                 )
-                return SSAValue(value_id, dtype=dtype, shape=tuple(shape or ()))
+                if len(region_calls) != 1:
+                    continue
+                region_call = region_calls[0]
+                producer_name = str(region_call.attributes["callee"])
+                producer = module.functions.get(producer_name)
+                table = module.tensor_tables.get(producer_name)
+                descriptor = None if table is None else table.by_id(source_id)
+                if producer is None or descriptor is None:
+                    continue
+                owned_row = (function_scope_of(producer), producer_name, source_id)
+                if book.latest_ref(TENSOR_OWNED_HEAP_BINDING, owned_row) is not None:
+                    continue
+                if (descriptor.metadata_state != "dynamic"
+                        or descriptor.element_count_value_id is None
+                        or int(descriptor.data_value_id) != source_id):
+                    continue
+                producer_calls = tuple(
+                    (block, call) for block in producer.blocks.values()
+                    for call in block.instrs
+                    if call.op == "Call" and call.res is not None
+                    and int(call.res.id) == source_id
+                )
+                if len(producer_calls) != 1:
+                    continue
+                producer_block, native_call = producer_calls[0]
+                native_name = str(native_call.attributes.get("callee") or "")
+                selected = module.functions.get(native_name)
+                position = None if selected is None else selected.metadata.get(
+                    "ssa_output_argument"
+                )
+                if (selected is None or not isinstance(position, int)
+                        or position < 0 or position >= len(selected.args)
+                        or position >= len(native_call.args)
+                        or int(native_call.args[position].id) != source_id):
+                    continue
+                _infer_pointer_storage({native_name: selected})
+                formal = selected.args[position]
+                formal_fact = posted_ssa_value_fact(
+                    selected, int(formal.id), book=book,
+                )
+                result_cell = ssa_value_identity_cell(producer, source_id, book=book)
+                formal_cell = ssa_value_identity_cell(
+                    selected, int(formal.id), book=book,
+                )
+                region_cell = ssa_value_identity_cell(
+                    source, int(region_call.res.id), book=book,
+                )
+                count = next((value for value in producer.args
+                              if int(value.id) == int(
+                                  descriptor.element_count_value_id)), None)
+                if (formal_fact is None or formal_fact.physical_dtype is None
+                        or result_cell is None or formal_cell is None
+                        or region_cell is None or count is None):
+                    continue
+                result_fact = posted_ssa_value_fact(
+                    producer, source_id, book=book,
+                )
+                if (result_fact is None or result_fact.storage != "span"
+                        or type(result_fact.rank) is not int
+                        or result_fact.rank <= 0
+                        or result_fact.physical_dtype not in (
+                            None, formal_fact.physical_dtype,
+                        )):
+                    raise ValueError(
+                        "source-owned kernel result disagrees with selected output storage"
+                    )
+                # make(count).to_dtype(float64) acquires its private output
+                # after the original cast visit. The selected cast output formal
+                # proves float64, but result4's SSA_VALUE still has no physical
+                # dtype. Post that exact kernel edge before the owned carrier and
+                # later source/caller Call transport read the logical result.
+                result_cell = revise_ssa_value(
+                    producer, source_id, dtype=result_fact.dtype,
+                    shape=result_fact.shape,
+                    stage=TENSOR_SSA_LOWERING, sources=(formal_cell,), book=book,
+                    physical={"physical_dtype": formal_fact.physical_dtype},
+                )
+                native_call.res.accounting = _accounting_view(
+                    producer, native_call.res, module,
+                )
+                causes = (result_cell, formal_cell, region_cell, record_ref, *member_cells)
+                scope = function_scope_of(producer)
 
-            prefix: list[Instr] = []
-            carrier = _own_dynamic_tensor_output(
-                module, producer, book, table, fresh,
-                lambda value, storage: table.by_id(int(value.id)),
-                native_call.res, count, str(formal_fact.physical_dtype),
-                prefix,
-            )
-            native_call.args[position] = carrier
-            insert_at = producer_block.instrs.index(native_call)
-            producer_block.instrs[insert_at:insert_at] = prefix
-            changed = True
+                def fresh(*, dtype="unknown", shape=(), physical=None):
+                    value_id = _mint_ssa_id(
+                        book, scope, TENSOR_LOWERING_VALUE, causes,
+                        dtype=dtype, shape=tuple(shape or ()),
+                        stage=TENSOR_SSA_LOWERING, physical=physical,
+                    )
+                    return SSAValue(value_id, dtype=dtype, shape=tuple(shape or ()))
+
+                prefix: list[Instr] = []
+                carrier = _own_dynamic_tensor_output(
+                    module, producer, book, table, fresh,
+                    lambda value, storage: table.by_id(int(value.id)),
+                    native_call.res, count, str(formal_fact.physical_dtype),
+                    prefix,
+                )
+                native_call.args[position] = carrier
+                insert_at = producer_block.instrs.index(native_call)
+                producer_block.instrs[insert_at:insert_at] = prefix
+                changed = True
     return changed
 
 
@@ -602,7 +973,8 @@ def _publish_source_owned_return_bindings(module: IRModule, book) -> bool:
     from .identity_concordance import Derived, Mode
     from .precompile_to_ssa import _mint_ssa_id
     from .ssa_record_return_state import (
-        function_scope_of, metadata_result_caller_value,
+        exact_source_owned_result_members, function_scope_of, metadata_result_caller_value,
+        source_owned_result_position,
         ssa_value_identity_cell,
     )
 
@@ -635,243 +1007,499 @@ def _publish_source_owned_return_bindings(module: IRModule, book) -> bool:
                         "plan_callsite_id"
                     )
                 )
-                if len(bound) != 1 or len(bound[0].result_bindings) != 1:
+                if len(bound) != 1:
                     continue
-                source_id, caller_id = map(int, bound[0].result_bindings[0])
-                row = (outer_scope, outer.name, int(source_call.res.id),
-                       source_name, source_id)
-                if book.latest_ref(TENSOR_SOURCE_OWNED_RETURN, row) is not None:
-                    continue
-                source_scope = function_scope_of(source)
-                outer_result_ref = book.latest_ref(
-                    TENSOR_METADATA_RESULT_BINDING,
-                    (outer_scope, int(source_call.res.id),
-                     source_name, source_id),
-                )
-                if outer_result_ref is None:
-                    continue
-                projected = metadata_result_caller_value(
-                    module, outer, source_call, outer_result_ref, book=book,
-                )
-                if projected is None or projected[0] != caller_id:
-                    continue
-                region_rows = tuple(
-                    candidate for candidate in book.page(
-                        TENSOR_HEAP_OWNER_CALL_BINDING
-                    ).rows()
-                    if candidate[0] == source_scope
-                    and candidate[1] == source_name
-                    and int(candidate[4]) == source_id
-                )
-                if len(region_rows) != 1:
-                    continue
-                owner_row = region_rows[0]
-                owner_ref = book.latest_ref(
-                    TENSOR_HEAP_OWNER_CALL_BINDING, owner_row,
-                )
-                owner_fact = book.page(TENSOR_HEAP_OWNER_CALL_BINDING).cell(
-                    owner_ref.row, owner_ref.column,
-                )
-                source_owner = int(owner_fact[1])
-                producer_name = str(owner_row[3])
-                producer = module.functions.get(producer_name)
-                producer_table = module.tensor_tables.get(producer_name)
-                producer_descriptor = (None if producer_table is None else
-                                       producer_table.by_id(source_id))
-                if producer is None or producer_descriptor is None:
-                    continue
-                owned_ref = book.latest_ref(TENSOR_OWNED_HEAP_BINDING, (
-                    function_scope_of(producer), producer_name, source_id,
-                ))
-                if owned_ref is None:
-                    continue
-                owned = book.page(TENSOR_OWNED_HEAP_BINDING).cell(
-                    owned_ref.row, owned_ref.column,
-                )
-                if (int(owned[0]) != int(producer_descriptor.data_value_id)
-                        or int(owned[1]) != int(owner_fact[2])):
-                    raise ValueError("source return lost its owned producer")
-                region_calls = tuple(
-                    call for source_block in source.blocks.values()
-                    for call in source_block.instrs
-                    if call.op == "Call" and call.res is not None
-                    and int(call.res.id) == int(owner_row[2])
-                    and call.attributes.get("callee") == producer_name
-                )
-                if len(region_calls) != 1:
-                    continue
-                region_call = region_calls[0]
-                source_result_ref = book.latest_ref(
-                    TENSOR_METADATA_RESULT_BINDING,
-                    (source_scope, int(region_call.res.id),
-                     producer_name, source_id),
-                )
-                source_table = module.tensor_tables.get(source_name)
-                source_descriptor = (None if source_table is None else
-                                     source_table.by_id(source_id))
-                if (source_result_ref is None or source_descriptor is None
-                        or source_descriptor.metadata_state != "dynamic"
-                        or source_descriptor.element_count_value_id is None
-                        or tuple(map(int, region_call.attributes.get(
-                            "callee_output_ids", ())))[:1]
-                            != (int(owned[0]),)):
-                    continue
-                formal_ids = tuple(map(int, source_call.attributes.get(
-                    "callee_input_ids", ())))
-                if len(formal_ids) != len(source_call.args):
-                    continue
-                owner_actuals = tuple(
-                    actual for formal_id, actual in zip(
-                        formal_ids, source_call.args, strict=True,
-                    ) if formal_id == source_owner
-                )
-                if len(owner_actuals) != 1:
-                    continue
-                caller_owner = int(owner_actuals[0].id)
-                if not any(
-                    int(formal_id) == source_owner
-                    and kind in {"caller_storage", "caller_value", "caller_alias"}
-                    and type(actual_id) is int
-                    and int(actual_id) == caller_owner
-                    for formal_id, kind, actual_id in bound[0].frame_bindings
-                ):
-                    # The late frame binder owns this relation. A live Call
-                    # operand without its CALL_RECORD is not an owner proof.
-                    continue
-                if any(
-                    ret.op == "Ret"
-                    and any(int(value.id) == caller_id for value in ret.args)
-                    for caller_block in outer.blocks.values()
-                    for ret in caller_block.instrs
-                ):
-                    raise ValueError("owned source tensor escapes its caller")
-
-                def projection(function, call, data_id):
-                    matches = tuple(
-                        (projection_block, index, instruction)
-                        for projection_block in function.blocks.values()
-                        for index, instruction in enumerate(
-                            projection_block.instrs
-                        )
-                        if instruction.op == "Load"
-                        and instruction.res is not None
-                        and int(instruction.res.id) == data_id
-                        and instruction.attributes.get("aggregate_index") == 0
-                        and instruction.attributes.get("source_output_id")
-                            == data_id
-                        and instruction.args
-                        and any(
-                            gep.op == "GetElementPtr"
-                            and gep.res is instruction.args[0]
-                            and gep.args and gep.args[0] is call.res
-                            for gep in projection_block.instrs
-                        )
+                members = exact_source_owned_result_members(book, record_ref, source_call, bound[0])
+                for source_id, caller_id, member_cells in members:
+                    caller_index = (source_owned_result_position(source_call, source_id, caller_id)
+                                    if member_cells else 0)
+                    if caller_index is None:
+                        continue
+                    row = (outer_scope, outer.name, int(source_call.res.id),
+                           source_name, source_id)
+                    if book.latest_ref(TENSOR_SOURCE_OWNED_RETURN, row) is not None:
+                        continue
+                    source_scope = function_scope_of(source)
+                    outer_result_ref = book.latest_ref(
+                        TENSOR_METADATA_RESULT_BINDING,
+                        (outer_scope, int(source_call.res.id),
+                         source_name, source_id),
                     )
-                    return matches[0] if len(matches) == 1 else None
-
-                source_projection = projection(source, region_call, source_id)
-                caller_projection = projection(outer, source_call, caller_id)
-                if source_projection is None or caller_projection is None:
-                    continue
-                source_cells = tuple(
-                    ssa_value_identity_cell(source, int(value.id), book=book)
-                    for value in (source_projection[2].res,
-                                  source_projection[2].args[0],
-                                  source.args[formal_ids.index(source_owner)])
-                )
-                caller_cells = tuple(
-                    ssa_value_identity_cell(outer, int(value.id), book=book)
-                    for value in (caller_projection[2].res,
-                                  caller_projection[2].args[0],
-                                  owner_actuals[0])
-                )
-                causes = tuple(dict.fromkeys((
-                    owned_ref, owner_ref, source_result_ref,
-                    outer_result_ref, record_ref,
-                    *projected[1], *source_cells, *caller_cells,
-                )))
-                if any(cell is None for cell in causes):
-                    raise ValueError("owned source return lacks exact SSA causes")
-
-                def loaded_carrier(function, source_projection, sources):
-                    projection_block, index, instruction = source_projection
-                    ptr_id = _mint_ssa_id(
-                        book, function_scope_of(function),
-                        TENSOR_LOWERING_VALUE, sources,
-                        dtype="ptr", shape=(), stage=TENSOR_SSA_LOWERING,
-                        physical={"physical_dtype": "ptr",
-                                  "storage": "scalar", "rank": 0},
+                    if outer_result_ref is None:
+                        continue
+                    projected = metadata_result_caller_value(
+                        module, outer, source_call, outer_result_ref, book=book,
                     )
-                    carrier = SSAValue(ptr_id, dtype="ptr", shape=())
-                    projection_block.instrs.insert(index + 1, Instr(
-                        "Load", [instruction.args[0]], carrier,
-                        attributes={"aggregate_index": 0,
-                                    "source_output_id": int(instruction.res.id),
-                                    "source_owned_carrier": True},
+                    if projected is None or projected[0] != caller_id:
+                        continue
+                    region_rows = tuple(
+                        candidate for candidate in book.page(
+                            TENSOR_HEAP_OWNER_CALL_BINDING
+                        ).rows()
+                        if candidate[0] == source_scope
+                        and candidate[1] == source_name
+                        and int(candidate[4]) == source_id
+                    )
+                    if len(region_rows) != 1:
+                        continue
+                    owner_row = region_rows[0]
+                    owner_ref = book.latest_ref(
+                        TENSOR_HEAP_OWNER_CALL_BINDING, owner_row,
+                    )
+                    owner_fact = book.page(TENSOR_HEAP_OWNER_CALL_BINDING).cell(
+                        owner_ref.row, owner_ref.column,
+                    )
+                    source_owner = int(owner_fact[1])
+                    producer_name = str(owner_row[3])
+                    producer = module.functions.get(producer_name)
+                    producer_table = module.tensor_tables.get(producer_name)
+                    producer_descriptor = (None if producer_table is None else
+                                           producer_table.by_id(source_id))
+                    if producer is None or producer_descriptor is None:
+                        continue
+                    owned_ref = book.latest_ref(TENSOR_OWNED_HEAP_BINDING, (
+                        function_scope_of(producer), producer_name, source_id,
                     ))
-                    return carrier
+                    if owned_ref is None:
+                        continue
+                    owned = book.page(TENSOR_OWNED_HEAP_BINDING).cell(
+                        owned_ref.row, owned_ref.column,
+                    )
+                    if (int(owned[0]) != int(producer_descriptor.data_value_id)
+                            or int(owned[1]) != int(owner_fact[2])):
+                        raise ValueError("source return lost its owned producer")
+                    region_calls = tuple(
+                        call for source_block in source.blocks.values()
+                        for call in source_block.instrs
+                        if call.op == "Call" and call.res is not None
+                        and int(call.res.id) == int(owner_row[2])
+                        and call.attributes.get("callee") == producer_name
+                    )
+                    if len(region_calls) != 1:
+                        continue
+                    region_call = region_calls[0]
+                    source_result_ref = book.latest_ref(
+                        TENSOR_METADATA_RESULT_BINDING,
+                        (source_scope, int(region_call.res.id),
+                         producer_name, source_id),
+                    )
+                    source_table = module.tensor_tables.get(source_name)
+                    source_descriptor = (None if source_table is None else
+                                         source_table.by_id(source_id))
+                    if (source_result_ref is None or source_descriptor is None
+                            or source_descriptor.metadata_state != "dynamic"
+                            or source_descriptor.element_count_value_id is None
+                            or tuple(map(int, region_call.attributes.get(
+                                "callee_output_ids", ())))[:1]
+                                != (int(owned[0]),)):
+                        continue
+                    formal_ids = tuple(map(int, source_call.attributes.get(
+                        "callee_input_ids", ())))
+                    if len(formal_ids) != len(source_call.args):
+                        continue
+                    owner_actuals = tuple(
+                        actual for formal_id, actual in zip(
+                            formal_ids, source_call.args, strict=True,
+                        ) if formal_id == source_owner
+                    )
+                    if len(owner_actuals) != 1:
+                        continue
+                    caller_owner = int(owner_actuals[0].id)
+                    if not any(
+                        int(formal_id) == source_owner
+                        and kind in {"caller_storage", "caller_value", "caller_alias"}
+                        and type(actual_id) is int
+                        and int(actual_id) == caller_owner
+                        for formal_id, kind, actual_id in bound[0].frame_bindings
+                    ):
+                        # The late frame binder owns this relation. A live Call
+                        # operand without its CALL_RECORD is not an owner proof.
+                        continue
+                    if any(
+                        ret.op == "Ret"
+                        and any(int(value.id) == caller_id for value in ret.args)
+                        for caller_block in outer.blocks.values()
+                        for ret in caller_block.instrs
+                    ):
+                        raise ValueError("owned source tensor escapes its caller")
 
-                source_carrier = loaded_carrier(
-                    source, source_projection, causes,
-                )
-                caller_carrier = loaded_carrier(
-                    outer, caller_projection, (
-                        *causes,
-                        ssa_value_identity_cell(
-                            source, int(source_carrier.id), book=book,
+                    def projection(function, call, data_id, expected_index):
+                        matches = tuple(
+                            (projection_block, index, instruction)
+                            for projection_block in function.blocks.values()
+                            for index, instruction in enumerate(
+                                projection_block.instrs
+                            )
+                            if instruction.op == "Load"
+                            and instruction.res is not None
+                            and int(instruction.res.id) == data_id
+                            and instruction.attributes.get("aggregate_index") == expected_index
+                            and instruction.attributes.get("source_output_id")
+                                == data_id
+                            and instruction.args
+                            and any(
+                                gep.op == "GetElementPtr"
+                                and gep.res is instruction.args[0]
+                                and gep.args and gep.args[0] is call.res
+                                and gep.attributes.get("aggregate_index") == expected_index
+                                for gep in projection_block.instrs
+                            )
+                        )
+                        return matches[0] if len(matches) == 1 else None
+
+                    source_projection = projection(source, region_call, source_id, 0)
+                    caller_projection = projection(outer, source_call, caller_id, caller_index)
+                    if source_projection is None or caller_projection is None:
+                        continue
+                    source_cells = tuple(
+                        ssa_value_identity_cell(source, int(value.id), book=book)
+                        for value in (source_projection[2].res,
+                                      source_projection[2].args[0],
+                                      source.args[formal_ids.index(source_owner)])
+                    )
+                    caller_cells = tuple(
+                        ssa_value_identity_cell(outer, int(value.id), book=book)
+                        for value in (caller_projection[2].res,
+                                      caller_projection[2].args[0],
+                                      owner_actuals[0])
+                    )
+                    causes = tuple(dict.fromkeys((
+                        owned_ref, owner_ref, source_result_ref,
+                        outer_result_ref, record_ref, *member_cells,
+                        *projected[1], *source_cells, *caller_cells,
+                    )))
+                    if any(cell is None for cell in causes):
+                        raise ValueError("owned source return lacks exact SSA causes")
+
+                    def loaded_carrier(function, source_projection, sources):
+                        projection_block, index, instruction = source_projection
+                        ptr_id = _mint_ssa_id(
+                            book, function_scope_of(function),
+                            TENSOR_LOWERING_VALUE, sources,
+                            dtype="ptr", shape=(), stage=TENSOR_SSA_LOWERING,
+                            physical={"physical_dtype": "ptr",
+                                      "storage": "scalar", "rank": 0},
+                        )
+                        carrier = SSAValue(ptr_id, dtype="ptr", shape=())
+                        projection_block.instrs.insert(index + 1, Instr(
+                            "Load", [instruction.args[0]], carrier,
+                            attributes={"aggregate_index": instruction.attributes["aggregate_index"],
+                                        "source_output_id": int(instruction.res.id),
+                                        "source_owned_carrier": True},
+                        ))
+                        return carrier
+
+                    source_data = int(source_descriptor.data_value_id)
+                    if source_data == source_id and source_descriptor.heap_owner_value_id is None:
+                        source_carrier = loaded_carrier(
+                            source, source_projection, (
+                                owned_ref, owner_ref, source_result_ref, *source_cells,
+                            ),
+                        )
+                        source_table.tensors[source_id] = dataclasses.replace(
+                            source_descriptor,
+                            data_value_id=int(source_carrier.id),
+                            heap_owner_value_id=source_owner,
+                        )
+                    else:
+                        source_block, _, logical_load = source_projection
+                        live_carriers = tuple(
+                            load.res for load in source_block.instrs
+                            if load.op == "Load" and load.res is not None and load.res.id == source_data
+                            and load.res.dtype == "ptr"
+                            and len(load.args) == 1 and load.args[0] is logical_load.args[0]
+                            and load.attributes.get("source_owned_carrier") is True
+                            and load.attributes.get("source_output_id") == source_id
+                            and load.attributes.get("aggregate_index") == 0
+                        )
+                        if (len(live_carriers) != 1
+                                or source_descriptor.heap_owner_value_id != source_owner
+                                or ssa_value_identity_cell(source, source_data, book=book) is None):
+                            continue
+                        source_carrier, = live_carriers
+                    caller_carrier = loaded_carrier(
+                        outer, caller_projection, (
+                            *causes,
+                            ssa_value_identity_cell(
+                                source, int(source_carrier.id), book=book,
+                            ),
                         ),
-                    ),
-                )
-                source_table.tensors[source_id] = dataclasses.replace(
-                    source_descriptor,
-                    data_value_id=int(source_carrier.id),
-                    heap_owner_value_id=source_owner,
-                )
-                caller_metadata = book.page(
-                    TENSOR_METADATA_RESULT_BINDING
-                ).cell(outer_result_ref.row, outer_result_ref.column)[2]
-                caller_table = module.tensor_tables.setdefault(
-                    outer.name, SSATensorTable(),
-                )
-                incumbent = caller_table.by_id(caller_id)
-                if incumbent is not None:
-                    raise ValueError("owned source caller has conflicting descriptor")
-                caller_table.register(dataclasses.replace(
-                    source_descriptor, tensor_id=caller_id,
-                    data_value_id=int(caller_carrier.id),
-                    heap_owner_value_id=caller_owner,
-                    shape_value_id=int(caller_metadata[0]),
-                    rank_value_id=int(caller_metadata[1]),
-                    element_count_value_id=int(caller_metadata[2]),
-                    storage="temporary",
-                ))
-                carrier_causes = tuple(
-                    ssa_value_identity_cell(function, int(value.id), book=book)
-                    for function, value in (
-                        (source, source_carrier), (outer, caller_carrier),
                     )
-                )
-                transport_causes = tuple(
-                    ssa_value_identity_cell(function, value_id, book=book)
-                    for function, value_id in (
-                        (source, int(source_descriptor.element_count_value_id)),
-                        (outer, int(caller_metadata[2])),
-                        (outer, int(source_call.res.id)),
+                    caller_metadata = book.page(
+                        TENSOR_METADATA_RESULT_BINDING
+                    ).cell(outer_result_ref.row, outer_result_ref.column)[2]
+                    caller_table = module.tensor_tables.setdefault(
+                        outer.name, SSATensorTable(),
                     )
-                )
-                if any(cell is None for cell in transport_causes):
-                    raise ValueError("owned source return lacks count or Call proof")
-                book.post(TENSOR_SOURCE_OWNED_RETURN, row, (
-                    int(source_carrier.id), source_owner,
-                    int(caller_carrier.id), caller_owner,
-                    caller_id, int(source_descriptor.element_count_value_id),
-                    str(owned[3]),
-                ), stage=TENSOR_SSA_LOWERING,
-                    provenance=Derived((*causes, *carrier_causes,
-                                        *transport_causes)),
-                    mode=Mode.CONCORD)
-                changed = True
+                    incumbent = caller_table.by_id(caller_id)
+                    if incumbent is not None:
+                        raise ValueError("owned source caller has conflicting descriptor")
+                    caller_table.register(dataclasses.replace(
+                        source_descriptor, tensor_id=caller_id,
+                        data_value_id=int(caller_carrier.id),
+                        heap_owner_value_id=caller_owner,
+                        shape_value_id=int(caller_metadata[0]),
+                        rank_value_id=int(caller_metadata[1]),
+                        element_count_value_id=int(caller_metadata[2]),
+                        storage="temporary",
+                    ))
+                    carrier_causes = tuple(
+                        ssa_value_identity_cell(function, int(value.id), book=book)
+                        for function, value in (
+                            (source, source_carrier), (outer, caller_carrier),
+                        )
+                    )
+                    transport_causes = tuple(
+                        ssa_value_identity_cell(function, value_id, book=book)
+                        for function, value_id in (
+                            (source, int(source_descriptor.element_count_value_id)),
+                            (outer, int(caller_metadata[2])),
+                            (outer, int(source_call.res.id)),
+                        )
+                    )
+                    if any(cell is None for cell in transport_causes):
+                        raise ValueError("owned source return lacks count or Call proof")
+                    book.post(TENSOR_SOURCE_OWNED_RETURN, row, (
+                        int(source_carrier.id), source_owner,
+                        int(caller_carrier.id), caller_owner,
+                        caller_id, int(source_descriptor.element_count_value_id),
+                        str(owned[3]),
+                    ), stage=TENSOR_SSA_LOWERING,
+                        provenance=Derived((*causes, *carrier_causes,
+                                            *transport_causes)),
+                        mode=Mode.CONCORD)
+                    changed = True
     return changed
+
+
+def bind_source_positional_span_rows(module):
+    """Resolve both input extents on each staged positional append Call."""
+    from .concordance_declarations import (
+        CALL_RECORD, CALLSITE_RETURN_MEMBER, CONTROL_BLOCK, SSA_BLOCK,
+        SSABlockKind, TENSOR_METADATA_RESULT_BINDING, TENSOR_SOURCE_OWNED_RETURN,
+    )
+    from .ssa_record_return_state import (
+        exact_source_owned_result_members, function_scope_of,
+        metadata_result_caller_value, posted_ssa_value_fact,
+    )
+
+    book = identity_book(module)
+    resolved = []
+    for caller in module.functions.values():
+        scope = function_scope_of(caller)
+        table = module.tensor_tables.get(caller.name)
+        for block in caller.blocks.values():
+            for ordinal, append in enumerate(block.instrs):
+                pending = append.attributes.get("ssa_deferred_positional_span_row")
+                if pending is None:
+                    continue
+                control, members = pending
+
+                def refuse():
+                    raise ValueError(
+                        "positional span append has no bound fresh owned extents "
+                        f"for source ordinals {tuple(member.row[1:] for member in members)}"
+                    )
+
+                if (len(members) != 2 or table is None or module.call_table is None
+                        or control.page != CONTROL_BLOCK
+                        or book.latest_ref(control.page, control.row) != control
+                        or any(member.page != CALLSITE_RETURN_MEMBER
+                               or book.latest_ref(member.page, member.row) != member
+                               for member in members)):
+                    refuse()
+                source_ids = tuple(member.row[3] for member in members)
+                lexical_scope, site, _ordinal, _result = members[0].row
+                if (tuple(member.row for member in members) != tuple(
+                        (lexical_scope, site, index, result)
+                        for index, result in enumerate(source_ids))
+                        or tuple(value.id for value in append.args[-2:]) != source_ids
+                        or append.attributes.get("source_effect_node_id") != site):
+                    refuse()
+                control_fact = book.page(control.page).cell(control.row, control.column)
+                sequence_id = append.attributes.get("sequence_id")
+                if sum(
+                    (mutation[0].row[-1], mutation[1], tuple(cell.row[-1] for cell in mutation[2]),
+                     mutation[3].row[-1], mutation[5]) == (sequence_id, "append", source_ids, site, "row")
+                    for mutation in control_fact.sequence_mutations
+                ) != 1:
+                    refuse()
+                target = module.functions.get(append.attributes.get("callee"))
+                if (target is None or len(target.args) != len(append.args) + 2
+                        or target.metadata.get("ssa_sequence_operation") != "append_positional_child_copy"
+                        or target.metadata.get("sequence_id") != sequence_id
+                        or not all(
+                            (cell := book.latest_ref(SSA_BLOCK, (target.name, target.name, label))) is not None
+                            and book.page(SSA_BLOCK).cell(cell.row, cell.column) is SSABlockKind.SEQUENCE_HELPER
+                            and control in {source for source, _stage in book.edges_into(cell)}
+                            for label in target.blocks
+                        )):
+                    refuse()
+                records = book.latest_ref(CALL_RECORD, (module.call_table.owner, caller.name))
+                calls = tuple(ins for ins in block.instrs[:ordinal]
+                              if ins.op == "Call" and ins.res is not None
+                              and ins.attributes.get("source_linked")
+                              and ins.attributes.get("plan_callsite_id") == site)
+                if records is None or len(calls) != 1:
+                    refuse()
+                source_call, = calls
+                name = source_call.attributes.get("callee")
+                matching = tuple(record for record in book.page(CALL_RECORD).cell(records.row, records.column)
+                                 if (record.callee_symbol, record.callsite_id) == (name, site))
+                if len(matching) != 1:
+                    refuse()
+                pairs = exact_source_owned_result_members(book, records, source_call, matching[0])
+                if len(pairs) != 2 or any(
+                    actual != source_id or member not in causes
+                    for (_, actual, causes), source_id, member in zip(pairs, source_ids, members, strict=True)
+                ):
+                    refuse()
+                payload = []
+                owners, carriers, counts = [], [], []
+                source_receipts = []
+                for index, (source_id, actual, causes) in enumerate(pairs):
+                    owned = book.latest_ref(TENSOR_SOURCE_OWNED_RETURN, (
+                        scope, caller.name, source_call.res.id, name, source_id,
+                    ))
+                    metadata = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, (
+                        scope, source_call.res.id, name, source_id,
+                    ))
+                    projection = metadata_result_caller_value(
+                        module, caller, source_call, metadata, book=book,
+                    )
+                    if owned is None or projection is None or projection[0] != actual:
+                        refuse()
+                    source_fact = book.page(owned.page).cell(owned.row, owned.column)
+                    meta_fact = book.page(metadata.page).cell(metadata.row, metadata.column)
+                    owned_causes = {cell for cell, _stage in book.edges_into(owned)}
+                    if (not {metadata, *causes} <= owned_causes or source_fact[4] != actual
+                            or source_fact[5] != meta_fact[1][2]):
+                        refuse()
+                    descriptor = table.by_id(actual)
+                    carrier_id, owner_id = source_fact[2:4]
+                    count_id = meta_fact[2][2]
+                    dtype = source_fact[6]
+                    if (descriptor is None or descriptor.metadata_state != "dynamic"
+                            or not descriptor.owns_allocation or descriptor.alias_of is not None
+                            or (descriptor.dtype, descriptor.data_value_id, descriptor.heap_owner_value_id,
+                                descriptor.element_count_value_id) != (dtype, carrier_id, owner_id, count_id)):
+                        refuse()
+                    data_formal, count_formal = target.args[-4 + 2 * index:][:2]
+                    logical = append.args[-2 + index]
+                    count_definitions = tuple(ins.res for ins in block.instrs[:ordinal]
+                                              if ins.res is not None and ins.res.id == count_id)
+                    count_fact = posted_ssa_value_fact(caller, count_id, book=book)
+                    if (len(count_definitions) != 1 or count_fact is None
+                            or (count_fact.physical_dtype, count_fact.storage, count_fact.rank) != ("int32", "scalar", 0)
+                            or (data_formal.dtype, count_formal.dtype) != (dtype, "int32")
+                            or int(data_formal.id) not in target.metadata["sequence_array_argument_ids"]):
+                        refuse()
+                    if any(
+                        ins is not append and any(value.id in {actual, carrier_id} for value in ins.args)
+                        for other in caller.blocks.values() for ins in other.instrs
+                    ):
+                        refuse()
+                    payload.extend((logical, count_definitions[0]))
+                    owners.append(owner_id)
+                    carriers.append(carrier_id)
+                    counts.append(count_id)
+                    source_receipts.append(owned)
+                if any(len(set(values)) != 2 for values in (owners, carriers, counts)):
+                    refuse()
+                resolved.append((append, target, payload, control, tuple(source_receipts)))
+    for append, target, payload, control, receipts in resolved:
+        append.args[:] = [*append.args[:-2], *payload]
+        del append.attributes["ssa_deferred_positional_span_row"]
+        append.attributes["callee_input_ids"] = tuple(value.id for value in target.args)
+        append.attributes["ssa_positional_span_sources"] = (control, receipts)
+
+
+def positional_span_consumer_evidence(module, caller, call, borrowed_id, owner_id, *, book):
+    """Read the registered copy port and its live load-only source use."""
+    from .concordance_declarations import (
+        CALLSITE_RETURN_MEMBER, CONTROL_BLOCK, SSA_BLOCK, SSABlockKind, TENSOR_METADATA_RESULT_BINDING,
+        TENSOR_SOURCE_OWNED_RETURN,
+    )
+    from .ssa_record_return_state import function_scope_of, ssa_value_identity_cell
+
+    binding = call.attributes.get("ssa_positional_span_sources")
+    target = module.functions.get(call.attributes.get("callee"))
+    if (binding is None or target is None or call.op != "Call" or call.res is None
+            or target.metadata.get("ssa_sequence_operation") != "append_positional_child_copy"
+            or tuple(call.attributes.get("callee_input_ids", ())) != tuple(arg.id for arg in target.args)
+            or len(call.args) != len(target.args) or len(call.args) < 4):
+        return None
+    control, receipts = binding
+    if (control.page != CONTROL_BLOCK or book.latest_ref(control.page, control.row) != control
+            or len(receipts) != 2 or len(set(receipts)) != 2):
+        return None
+    scope = function_scope_of(caller)
+    owners, matched = [], []
+    for ordinal, receipt in enumerate(receipts):
+        if (receipt.page != TENSOR_SOURCE_OWNED_RETURN
+                or receipt.row[:2] != (scope, caller.name)
+                or book.latest_ref(receipt.page, receipt.row) != receipt):
+            return None
+        source = book.page(receipt.page).cell(receipt.row, receipt.column)
+        metadata = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, (
+            scope, *receipt.row[2:],
+        ))
+        if metadata is None:
+            return None
+        meta = book.page(metadata.page).cell(metadata.row, metadata.column)
+        member = book.latest_ref(CALLSITE_RETURN_MEMBER, (
+            control.row[0], call.attributes.get("source_effect_node_id"), ordinal, source[4],
+        ))
+        if (member is None
+                or member not in {parent for parent, _stage in book.edges_into(receipt)}):
+            return None
+        if (tuple(value.id for value in call.args[-4 + 2 * ordinal:][:2])
+                != (source[4], meta[2][2])):
+            return None
+        owners.append(source[3])
+        if (source[4], source[3]) == (borrowed_id, owner_id):
+            matched.append((ordinal, receipt, metadata))
+    table = module.sequence_tables.get(caller.name)
+    sequence_id = target.metadata.get("sequence_id")
+    destination = None if table is None else table.by_id(sequence_id)
+    if (len(matched) != 1 or len(set(owners)) != 2 or destination is None
+            or len(destination.positional_child_pools) != 2
+            or destination.heap_owner_value_id is None
+            or destination.heap_owner_value_id in owners):
+        return None
+    ordinal, receipt, metadata = matched[0]
+    formal, count = target.args[-4 + 2 * ordinal:][:2]
+    all_instructions = tuple((block, ins) for block in target.blocks.values() for ins in block.instrs)
+    definitions = tuple((block, ins) for block, ins in all_instructions
+                        if any(arg.id == formal.id for arg in ins.args))
+    if len(definitions) != 1:
+        return None
+    block, address = definitions[0]
+    if (address.op != "GetElementPtr" or address.res is None
+            or tuple(arg.id for arg in address.args).count(formal.id) != 1
+            or address.args[0].id != formal.id):
+        return None
+    reads = tuple(ins for _block, ins in all_instructions
+                  if any(arg.id == address.res.id for arg in ins.args))
+    if (len(reads) != 1 or reads[0].op != "Load" or reads[0].res is None
+            or tuple(arg.id for arg in reads[0].args) != (address.res.id,)
+            or reads[0].res.dtype != formal.dtype):
+        return None
+    block_cell = book.latest_ref(SSA_BLOCK, (target.name, target.name, block.name))
+    if (block_cell is None or book.page(SSA_BLOCK).cell(block_cell.row, block_cell.column)
+            is not SSABlockKind.SEQUENCE_HELPER
+            or control not in {source for source, _stage in book.edges_into(block_cell)}):
+        return None
+    cells = (
+        control, *receipts, metadata, block_cell,
+        *(ssa_value_identity_cell(caller, value_id, book=book)
+          for value_id in (call.res.id, borrowed_id, call.args[-3 + 2 * ordinal].id)),
+        *(ssa_value_identity_cell(target, item.id, book=book)
+          for item in (formal, count, address.res, reads[0].res)),
+    )
+    if any(cell is None for cell in cells):
+        return None
+    return (formal.id,), cells
 
 
 # In _ascending_order, region4's aggregate fold changed tensor22's returned
@@ -1165,7 +1793,8 @@ def publish_computed_region_result_metadata(
     from .identity_concordance import Derived, Mode
     from .precompile_to_ssa import _mint_ssa_id
     from .ssa_record_return_state import (
-        function_scope_of, metadata_result_caller_value,
+        exact_source_owned_result_members, function_scope_of, metadata_result_caller_value,
+        source_owned_result_position,
         ssa_value_identity_cell,
     )
 
@@ -1191,9 +1820,24 @@ def publish_computed_region_result_metadata(
         if binding is None:
             return False
         result_ref = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, result_row)
-        if result_ref is None or result_ref not in {
-            cause for cause, _stage in book.edges_into(binding)
-        }:
+        # The binding is one row per Call; tensors sharing one geometry are
+        # each its cause in some revision (an aggregate fold revises it
+        # citing only the row it folded).  Read the whole revision chain.
+        chain_causes, pending_chain, seen_chain = set(), [binding], set()
+        while pending_chain:
+            current = pending_chain.pop()
+            if current in seen_chain:
+                continue
+            seen_chain.add(current)
+            for cause, _stage in book.edges_into(current):
+                chain_causes.add(cause)
+                if cause.page == current.page and cause.row == current.row:
+                    pending_chain.append(cause)
+        if result_ref is None or not any(
+            cause.page == TENSOR_METADATA_RESULT_BINDING
+            and cause.row == result_ref.row
+            for cause in chain_causes
+        ):
             return False
         bound_actuals, bound_formals = book.page(
             TENSOR_METADATA_CALL_BINDING
@@ -1230,8 +1874,9 @@ def publish_computed_region_result_metadata(
                 extent_formals = tuple(
                     formal for formal in target.args
                     if int(formal.id) == value_id
-                    and (formal.accounting or {}).get("tensor_extent_for")
-                        == target_tensor_id
+                    and _shared_geometry_formal(
+                        target, formal, target_tensor_id, local_ids, keys,
+                    )
                     and (formal.accounting or {}).get("tensor_extent_kind")
                         == kind
                 )
@@ -1283,40 +1928,36 @@ def publish_computed_region_result_metadata(
         source_outputs = tuple(map(int, (callee.metadata or {}).get(
             "source_output_value_ids", (),
         )))
-        if (source_outputs and len(returned.args) == 1
-                and (table is None or table.by_id(int(returned.args[0].id)) is None)):
+        if source_outputs == tuple(int(value.id) for value in returned.args):
             from .ssa_record_return_state import posted_ssa_value_fact
-            source_output = returned.args[0]
-            source_id = int(source_output.id)
-            source_metadata = tuple((source_output.accounting or {}).get(key)
-                                    for key in keys)
             source_scope = function_scope_of(callee)
-            upstream = tuple(
-                row for row in book.page(TENSOR_METADATA_RESULT_BINDING).rows()
-                if row[0] == source_scope and row[3] == source_id
-                and book.page(TENSOR_METADATA_RESULT_BINDING).latest(row)[2]
-                    == source_metadata
-            )
-            physical = posted_ssa_value_fact(callee, source_id, book=book)
-            if (source_outputs == (source_id,)
-                    and len(upstream) == 1
-                    and all(type(value_id) is int for value_id in source_metadata)
-                    and physical is not None and physical.storage == "span"
-                    and isinstance(physical.rank, int) and physical.rank > 0
-                    and all(ssa_value_identity_cell(callee, value_id, book=book)
-                            is not None for value_id in source_metadata)):
-                table = module.tensor_tables.setdefault(
-                    callee_name, SSATensorTable(),
+            result_page = book.page(TENSOR_METADATA_RESULT_BINDING)
+            for output in returned.args:
+                source_id = int(output.id)
+                if table is not None and table.by_id(source_id) is not None:
+                    continue
+                source_metadata = tuple((output.accounting or {}).get(key) for key in keys)
+                upstream = tuple(
+                    row for row in result_page.scope_rows(source_scope)
+                    if row[3] == source_id and result_page.latest(row)[2] == source_metadata
                 )
-                table.register(SSATensorDescriptor(
-                    tensor_id=source_id, data_value_id=source_id,
-                    dtype=str(physical.dtype), shape=tuple(source_output.shape or ()),
-                    shape_value_id=source_metadata[0],
-                    rank_value_id=source_metadata[1],
-                    element_count_value_id=source_metadata[2],
-                    storage="output", metadata_state="dynamic",
-                    arena_id=source_id, allocation_owner=source_id,
-                ))
+                physical = posted_ssa_value_fact(callee, source_id, book=book)
+                if (len(upstream) == 1
+                        and all(type(value_id) is int for value_id in source_metadata)
+                        and physical is not None and physical.storage == "span"
+                        and isinstance(physical.rank, int) and physical.rank > 0
+                        and all(ssa_value_identity_cell(callee, value_id, book=book)
+                                is not None for value_id in source_metadata)):
+                    table = module.tensor_tables.setdefault(callee_name, SSATensorTable())
+                    table.register(SSATensorDescriptor(
+                        tensor_id=source_id, data_value_id=source_id,
+                        dtype=str(physical.dtype), shape=tuple(output.shape or ()),
+                        shape_value_id=source_metadata[0],
+                        rank_value_id=source_metadata[1],
+                        element_count_value_id=source_metadata[2],
+                        storage="output", metadata_state="dynamic",
+                        arena_id=source_id, allocation_owner=source_id,
+                    ))
         if table is None:
             continue
         original_outputs = tuple(returned.args)
@@ -1428,8 +2069,27 @@ def publish_computed_region_result_metadata(
                     for call in tuple(block.instrs):
                         if (call.op != "Call" or call.res is None
                                 or call.attributes.get("callee") != callee_name
-                                or not call.attributes.get("source_linked")
-                                or call.attributes.get("result_convention") == "ssa.aggregate"):
+                                or not call.attributes.get("source_linked")):
+                            continue
+                        if (len(source_outputs) == 2 and record_ref is not None
+                                and call.attributes.get("result_convention") == "ssa.aggregate"):
+                            matched = tuple(
+                                record for record in records
+                                if record.callee_symbol == callee_name
+                                and record.callsite_id == call.attributes.get("plan_callsite_id")
+                            )
+                            if len(matched) == 1:
+                                members = exact_source_owned_result_members(
+                                    book, record_ref, call, matched[0],
+                                )
+                                if (tuple(source for source, _caller, _cells in members)
+                                        == source_outputs
+                                        and all(source_owned_result_position(call, source, caller_id)
+                                                == ordinal for ordinal, (source, caller_id, _cells)
+                                                in enumerate(members))):
+                                    call.attributes["computed_source_metadata_outputs"] = True
+                            continue
+                        if call.attributes.get("result_convention") == "ssa.aggregate":
                             continue
                         caller_id = int(call.res.id)
                         matching = tuple(record for record in records
@@ -1568,9 +2228,25 @@ def publish_computed_region_result_metadata(
                     break
                 prior_projections[id(call)] = facts
                 continue
+            # Program: declared Sum(k*x) over a tensor x. Region 6 returns
+            # the mask, whose geometry is its input's (the booked row names
+            # the caller's actuals for those formals: folded, as above), and
+            # the term, whose geometry was projected after the Call. Only the
+            # projected slots are Call outputs; requiring every metadata id
+            # among them skipped the region, and its consumer never received
+            # either geometry. A slot is folded exactly when the Call binds
+            # that callee formal to that caller actual.
+            formal_ids = call.attributes.get("callee_input_ids") or tuple(
+                int(value.id) for value in callee.args
+            )
+            bound_actuals = {
+                int(formal_id): int(actual.id)
+                for formal_id, actual in zip(formal_ids, call.args)
+            }
             projected_ids = tuple(dict.fromkeys(
-                int(value_id) for fact in facts.values()
-                for value_id in fact[2]
+                int(caller_id) for fact in facts.values()
+                for callee_id, caller_id in zip(fact[1], fact[2], strict=True)
+                if bound_actuals.get(int(callee_id)) != int(caller_id)
             ))
             if (
                 len(facts) != len(computed)
@@ -1818,8 +2494,11 @@ def publish_computed_region_result_metadata(
                         if target is None or "__planned_region_" not in downstream_name:
                             continue
                         feeds = tuple(map(int, downstream.attributes.get("feed_ids", ())))
+                        # A folded runtime view of this storage shares its id
+                        # but not its geometry; its own binding forwards that.
                         positions = tuple(index for index, actual in enumerate(downstream.args)
-                                          if int(actual.id) == caller_data_id)
+                                          if int(actual.id) == caller_data_id
+                                          and not _folded_view_occurrence(actual))
                         if len(positions) != 1:
                             continue
                         position = positions[0]
@@ -1968,9 +2647,42 @@ def publish_computed_region_result_metadata(
                         )
                         if not fresh_formals:
                             if local_descriptor is None:
-                                raise ValueError(
-                                    "computed tensor metadata has no exact live Call binding"
+                                # Program: tests/test_graph_function_splicing.py
+                                # finite sum.  Region 6's ``Le`` (12) and
+                                # ``Mul`` (21) results carry ONE callee
+                                # geometry triple, projected to one caller
+                                # triple; the triple's formals were added for
+                                # the first tensor.  Rule: a second tensor of
+                                # the same triple binds those existing formals
+                                # when this live Call already pairs each with
+                                # the same metadata actual; no formal is added
+                                # twice.
+                                existing_formals = tuple(
+                                    formal for formal_id in formal_ids
+                                    for formal in target.args
+                                    if int(formal.id) == int(formal_id)
                                 )
+                                live = tuple(zip(
+                                    (int(value.id) for value in downstream.args),
+                                    (int(value.id) for value in target.args),
+                                ))
+                                if (len(existing_formals) != len(keys)
+                                        or any(
+                                            (int(actual.id), int(formal.id)) not in live
+                                            for actual, formal in zip(
+                                                metadata_actuals, existing_formals,
+                                                strict=True,
+                                            )
+                                        )):
+                                    raise ValueError(
+                                        "computed tensor metadata has no exact live Call binding"
+                                    )
+                                pending_input_bindings.append((
+                                    caller, downstream_block, downstream, target,
+                                    metadata_actuals, existing_formals, row,
+                                    target_tensor_id, alias_cell,
+                                ))
+                                changed = True
                             continue
                         from .concordance_declarations import (
                             TENSOR_HEAP_OWNER_CALL_BINDING,
@@ -2147,12 +2859,18 @@ def publish_computed_region_result_metadata(
                 entry for entry in pending_input_bindings
                 if entry[2] is downstream and entry[3] is target
             )
-            requested_pairs = tuple(
+            # Tensors sharing one geometry name the same (actual, formal)
+            # pair; that is one binding.  An actual bound to two formals, or
+            # a formal fed by two actuals, is a conflict.
+            requested_pairs = tuple(dict.fromkeys(
                 (int(actual.id), int(formal.id))
                 for entry in same_call
                 for actual, formal in zip(entry[4], entry[5], strict=True)
-            )
-            if len(set(requested_pairs)) != len(requested_pairs):
+            ))
+            if (len({actual for actual, _formal in requested_pairs})
+                    != len(requested_pairs)
+                    or len({formal for _actual, formal in requested_pairs})
+                    != len(requested_pairs)):
                 raise ValueError("computed tensor metadata repeats a Call binding")
             live_pairs = tuple(
                 (int(actual.id), int(formal.id))
@@ -2209,13 +2927,26 @@ def publish_computed_region_result_metadata(
         metadata_ids = tuple(int(formal.id) for formal in fresh_formals)
         if len(metadata_ids) != len(keys):
             raise ValueError("computed tensor metadata has incomplete formal geometry")
+        # Program: tests/test_graph_function_splicing.py finite sum.  The
+        # declared Sum's ``arange(count).unsqueeze(-1)`` lowers to a view
+        # that keeps the storage id (``ssa_storage_view``: storage 8, its
+        # own rank-2 geometry).  Wrong record: that view occurrence took the
+        # rank-1 formal's projected metadata and refused as a conflict.
+        # Rule: a declared view of this storage is its own identity
+        # (``ssa_view_structure``); only the formal's occurrences take the
+        # formal's geometry.
+        def _view_of_formal(value: SSAValue) -> bool:
+            view = (value.accounting or {}).get("ssa_storage_view")
+            return (isinstance(view, Mapping)
+                    and view.get("storage_value_id") == tensor_id)
+
         occurrences = (
             *formal_matches,
             *(value for block in target.blocks.values()
               for instruction in block.instrs
               for value in (*instruction.args,
                             *((instruction.res,) if instruction.res is not None else ()))
-              if int(value.id) == tensor_id),
+              if int(value.id) == tensor_id and not _view_of_formal(value)),
         )
         for occurrence in occurrences:
             prior = dict(occurrence.accounting or {})
@@ -2302,7 +3033,8 @@ def publish_computed_region_result_metadata(
                                           if int(member.id) == value_id), None)
                                      for value_id in metadata_ids)
             if (any(member is None for member in metadata_formals)
-                    or any((member.accounting or {}).get("tensor_extent_for") != tensor_id
+                    or any(not _shared_geometry_formal(
+                               target, member, tensor_id, metadata_ids, keys)
                            or (member.accounting or {}).get("tensor_extent_kind") != kind
                            or ssa_value_identity_cell(target, value_id, book=book)
                               is None
@@ -2342,6 +3074,7 @@ def publish_computed_region_result_metadata(
     changed |= _publish_source_owned_return_bindings(module, book)
     if not finalize_private_owners:
         return changed
+    _complete_scan_source_owner_geometry(module, book)
 
     # Program: private arange -> cast -> sum returns a scalar. The two heap
     # owners are caller frame cells, and neither tensor escapes. Their
@@ -2512,11 +3245,51 @@ def publish_computed_region_result_metadata(
                 "private owned tensor has no ordered final consumer"
             )
         nonescape_cells = []
-        for other_block, position in uses:
+        # Program: declared Sum(f(k, x), (k, 1, n)). Region 5 returns
+        # arange_k.unsqueeze(0), a view of the caller-owned arange storage;
+        # regions 6 and 7 consume that view. The caller still owns the one
+        # heap cell. Each returned view is the same borrowed storage under a
+        # new caller id: it is followed here exactly like the owned tensor
+        # (uses ordered after its defining Call, in the producer block, never
+        # returned), its consumers get their own nonescape receipts derived
+        # from the view-producing receipt, and the release stays after them.
+        borrowers = [(tensor_id, uses, None)]
+        borrowed_ids = {tensor_id}
+        receipted_consumers = set()
+        while borrowers:
+          borrowed_id, borrowed_uses, parent_cell = borrowers.pop(0)
+          for other_block, position in borrowed_uses:
             consumer = other_block.instrs[position]
+            if id(consumer) in receipted_consumers or sum(
+                int(value.id) in borrowed_ids for value in consumer.args
+            ) != sum(int(value.id) == borrowed_id for value in consumer.args):
+                raise ValueError(
+                    "private owned tensor consumer reads two borrowed views"
+                )
+            receipted_consumers.add(id(consumer))
+            view_output = None
             target = module.functions.get(str(
                 consumer.attributes.get("callee") or ""
             )) if consumer.op == "Call" else None
+            positional = positional_span_consumer_evidence(
+                module, caller, consumer, borrowed_id, owner_actual_id, book=book,
+            )
+            if positional is not None:
+                formals, causes = positional
+                nonescape_row = (
+                    function_scope_of(caller), caller.name, int(consumer.res.id), owner_actual_id,
+                )
+                book.post(
+                    TENSOR_HEAP_CONSUMER_NONESCAPE, nonescape_row,
+                    (target.name, borrowed_id, formals, ()),
+                    stage=TENSOR_SSA_LOWERING,
+                    provenance=Derived(tuple(dict.fromkeys((owner_origin, *causes)))),
+                    mode=Mode.CONCORD,
+                )
+                nonescape_cells.append(book.latest_ref(
+                    TENSOR_HEAP_CONSUMER_NONESCAPE, nonescape_row,
+                ))
+                continue
             if target is None or "__planned_region_" not in target.name:
                 raise ValueError(
                     "private owned tensor has an unproved escaping use"
@@ -2534,7 +3307,7 @@ def publish_computed_region_result_metadata(
             consumed_formals = {
                 formal_id for formal_id, actual in zip(
                     declared_inputs, consumer.args
-                ) if int(actual.id) == tensor_id
+                ) if int(actual.id) == borrowed_id
             }
             if not consumed_formals:
                 raise ValueError(
@@ -2600,17 +3373,17 @@ def publish_computed_region_result_metadata(
                             source.page == SSA_VALUE
                             and source.row == (function_scope_of(caller), value_id)
                             for source in rebinding_causes
-                        ) for value_id in (alias_id, tensor_id))
+                        ) for value_id in (alias_id, borrowed_id))
                         or book.latest_ref(prior_call.page, prior_call.row) != prior_call
                         or book.latest_ref(rebinding.page, rebinding.row) != rebinding
                         or rebinding.row != (function_scope_of(caller), alias_id)
-                        or binding_fact != (tensor_id, target.name, alias_id)
+                        or binding_fact != (borrowed_id, target.name, alias_id)
                         or passthroughs[0][4] != "exact_callee_output_formal"
                         or any(int(value.id) == alias_id
                                for caller_block in caller.blocks.values()
                                for live in caller_block.instrs
                                for value in live.args)
-                        or any(int(value.id) in {tensor_id, alias_id, owner_actual_id}
+                        or any(int(value.id) in {*borrowed_ids, alias_id, owner_actual_id}
                                for value in returns[0][1].args)):
                     raise ValueError(
                         "private owned tensor reborrow escapes its owning caller"
@@ -2644,7 +3417,7 @@ def publish_computed_region_result_metadata(
                 if (len(data_outputs) != 1
                         or data_outputs[0] not in consumed_formals
                         or passthroughs[0][:4] != (
-                            0, alias_id, data_outputs[0], tensor_id,
+                            0, alias_id, data_outputs[0], borrowed_id,
                         )):
                     raise ValueError(
                         "private owned tensor reborrow lacks exact data output"
@@ -2693,9 +3466,14 @@ def publish_computed_region_result_metadata(
                     and int(descriptor.data_value_id) == reborrow[3]
                     and descriptor.alias_of is None
                 ):
-                    raise ValueError(
-                        "private owned tensor consumer may return its storage"
-                    )
+                    # The borrowed formal itself (a metadata-only view such
+                    # as unsqueeze) or a view of it stays borrowed under the
+                    # caller's exact output id; it is followed below.
+                    if consumer.res is None or view_output is not None:
+                        raise ValueError(
+                            "private owned tensor consumer may return its storage"
+                        )
+                    view_output = int(output.id)
                 output_layouts.append((
                     int(output.id), int(descriptor.data_value_id),
                     None if descriptor.alias_of is None
@@ -2722,8 +3500,12 @@ def publish_computed_region_result_metadata(
                 caller, (int(consumer.res.id) if consumer.res is not None
                          else int(reborrow[0].row[1])), book=book,
             )
+            if view_output is not None and len(output_layouts) != 1:
+                raise ValueError(
+                    "private owned tensor view consumer has more than one output"
+                )
             tensor_cell = ssa_value_identity_cell(
-                caller, tensor_id, book=book,
+                caller, borrowed_id, book=book,
             )
             if consumer_cell is None or tensor_cell is None:
                 raise ValueError(
@@ -2740,11 +3522,12 @@ def publish_computed_region_result_metadata(
             )
             book.post(
                 TENSOR_HEAP_CONSUMER_NONESCAPE, nonescape_row,
-                (target.name, tensor_id,
+                (target.name, borrowed_id,
                  tuple(sorted(consumed_formals)), tuple(output_layouts)),
                 stage=TENSOR_SSA_LOWERING,
                 provenance=Derived(tuple(dict.fromkeys((
                     owner_origin,
+                    *((parent_cell,) if parent_cell is not None else ()),
                     consumer_cell, tensor_cell, *output_cells,
                     *metadata_cells,
                     *((reborrow[1], reborrow[2])
@@ -2755,6 +3538,48 @@ def publish_computed_region_result_metadata(
             nonescape_cells.append(book.latest_ref(
                 TENSOR_HEAP_CONSUMER_NONESCAPE, nonescape_row,
             ))
+            if view_output is not None:
+                from .identity_concordance import heap_view_result
+
+                view = heap_view_result(caller, nonescape_row, (
+                    target.name, borrowed_id,
+                    tuple(sorted(consumed_formals)), tuple(output_layouts),
+                ))
+                # A runtime view folded onto this very storage
+                # (``legalize_aggregate_output_views``) left the Call's
+                # outputs; its consumers read the borrowed id itself as the
+                # view and are already among this storage's uses.
+                if view is None and any(
+                    len(binding) == 6 and int(binding[3]) == borrowed_id
+                    and binding[4] == "runtime_view_storage"
+                    for binding in tuple(consumer.attributes.get(
+                        "aggregate_output_passthrough_bindings", (),
+                    ))
+                ):
+                    continue
+                if view is None or view[1] is not consumer:
+                    raise ValueError(
+                        "private owned tensor view lost its caller output"
+                    )
+                view_id = view[0]
+                view_uses = tuple(
+                    (use_block, use_block.instrs.index(instruction))
+                    for use_block in caller.blocks.values()
+                    for instruction in use_block.instrs
+                    if any(int(value.id) == view_id
+                           for value in instruction.args)
+                )
+                if (view_id in borrowed_ids
+                        or any(use_block is not other_block
+                               or use_position <= position
+                               for use_block, use_position in view_uses)
+                        or any(int(value.id) == view_id
+                               for value in returns[0][1].args)):
+                    raise ValueError(
+                        "private owned tensor view has no ordered nonescaping lifetime"
+                    )
+                borrowed_ids.add(view_id)
+                borrowers.append((view_id, view_uses, nonescape_cells[-1]))
         owner_actual = owner_actuals[0]
         block.instrs.insert(return_position, heap_release(owner_actual))
         release_sources = (
@@ -3485,6 +4310,107 @@ def _elementwise_extent_execution(module, function, instruction, fact, *, book):
     return tuple(dict.fromkeys(cells)) if all(cell is not None for cell in cells) else None
 
 
+from .concordance_declarations import (  # noqa: E402
+    AGGREGATE_PASSTHROUGH_REBINDING as _AGGREGATE_PASSTHROUGH_REBINDING_PAGE,
+)
+
+
+def _folded_view_occurrence(value: Any) -> bool:
+    """Whether ``value`` is a runtime view folded onto its storage.
+
+    ``legalize_aggregate_output_views`` folds a region's returned runtime
+    unsqueeze onto the caller's actual: the consumers read the storage's id
+    with the view's own accounting (geometry, rank) and an
+    ``ssa_storage_view`` naming the folded view id, exactly as an in-region
+    runtime view is spelled. That occurrence's geometry is the view's.
+    """
+
+    view = (getattr(value, "accounting", None) or {}).get("ssa_storage_view")
+    return isinstance(view, Mapping) and view.get("folded_view_id") is not None
+
+
+def _shared_select_geometry(module, function, operands, *, pending=()):
+    """The one runtime geometry a ``where`` selects over, or ``None``.
+
+    Program: declared ``Sum(f(k, x), (k, 1, n))`` masks entries past each
+    axis's bound to the reduction's neutral: ``where(mask, term, 0)``. The
+    mask and the term are runtime spans sharing one metadata triple; the
+    neutral is a rank-0 scalar. Every span operand's exact geometry evidence
+    must name the same (shape, rank, count) values; each other operand must be
+    a posted rank-0 scalar. Returns ``(metadata values, evidence cells)``.
+    """
+    from .ssa_record_return_state import posted_ssa_value_fact
+
+    book = identity_book(module)
+    if len(operands) != 3:
+        return None
+    spans, scalars = [], []
+    for operand in operands:
+        fact = posted_ssa_value_fact(function, int(operand.id), book=book)
+        if fact is None:
+            return None
+        if fact.storage == "span" and isinstance(fact.rank, int) and fact.rank > 0:
+            spans.append((operand, fact))
+        elif fact.storage == "scalar" and fact.rank == 0:
+            scalars.append(operand)
+        else:
+            return None
+    if not spans or len({fact.rank for _operand, fact in spans}) != 1:
+        return None
+    evidences = tuple(
+        _dynamic_tensor_geometry_evidence(
+            module, function, int(operand.id), pending=pending,
+        ) for operand, _fact in spans
+    )
+    if any(evidence is None for evidence in evidences):
+        return None
+    triples = {tuple(int(value.id) for value in evidence[0]) for evidence in evidences}
+    if len(triples) != 1:
+        return None
+    return evidences[0][0], tuple(dict.fromkeys(
+        cell for evidence in evidences for cell in evidence[1]
+    ))
+
+
+def _selected_local_geometry_for_call(module, caller, block, call, callee, contract, pairs, *, book):
+    from .source_sequence_child_lifetime import positional_child_tensor_geometry
+
+    proof = positional_child_tensor_geometry(module, caller, contract)
+    if proof is None or len(call.args) != len(callee.args):
+        return None
+    # Unlike transported producer-call metadata, this local view proof
+    # licenses just this comparison region's one live call occurrence.
+    callers = tuple(item for owner in module.functions.values()
+                    for source_block in owner.blocks.values() for item in source_block.instrs
+                    if item.op in {"Call", "call"} and item.attributes.get("callee") == callee.name)
+    if len(callers) != 1 or callers[0] is not call:
+        return None
+    (data, *extents), causes = proof
+    live = tuple((int(actual.id), int(formal.id))
+                 for actual, formal in zip(call.args, callee.args, strict=True))
+    matches = tuple(formal for actual, formal in zip(call.args, callee.args, strict=True)
+                    if int(actual.id) == data)
+    if len(matches) != 1:
+        return None
+    formal, = matches
+    if sum(int(arg.id) == int(formal.id) for arg in callee.args) != 1:
+        return None
+    formal_extents = tuple((formal.accounting or {}).get(f"tensor_{kind}_value_id")
+                           for kind in ("shape", "rank", "element_count"))
+    if any(type(value) is not int for value in formal_extents) or len(set(formal_extents)) != 3:
+        return None
+    expected = tuple(zip(extents, formal_extents, strict=True))
+    if any(live.count(pair) != 1 or pairs.count(pair) != 1 for pair in expected):
+        return None
+    index = next((index for index, item in enumerate(block.instrs) if item is call), None)
+    if index is None or any(
+        sum(item.res is not None and int(item.res.id) == value for item in block.instrs[:index]) != 1
+        for value in (data, *extents)
+    ):
+        return None
+    return int(formal.id), formal_extents, causes
+
+
 def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(), _ancestors=()):
     """Read exact local extents or the existing transported metadata binding.
 
@@ -3497,7 +4423,7 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         BindingKind, CONTROL_VALUE_BINDING, ControlBinding,
         TENSOR_ELEMENTWISE_EXTENT_BINDING,
         TENSOR_METADATA_CALL_BINDING, TENSOR_METADATA_RESULT_BINDING,
-        TENSOR_RUNTIME_BROADCAST_VALIDITY,
+        TENSOR_RUNTIME_BROADCAST_VALIDITY, TENSOR_SHAPE_CONCORDANCE,
     )
     from .ssa_record_return_state import (
         function_scope_of, metadata_result_caller_value,
@@ -3619,7 +4545,13 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         return None
     if not all(any(int(formal.id) == identity for formal in function.args) for identity in ids):
         return None
-    if any((value.accounting or {}).get("tensor_extent_for") != value_id
+    # Tensors sharing one geometry share its formals; the first tensor's id is
+    # on them (``_shared_geometry_formal``: region 7's mask 12 and term 21).
+    if any(not _shared_geometry_formal(
+               function, value, int(value_id), ids,
+               ("tensor_shape_value_id", "tensor_rank_value_id",
+                "tensor_element_count_value_id"),
+           )
            or (value.accounting or {}).get("tensor_extent_kind") != kind
            for value, kind in zip(metadata, kinds, strict=True)):
         return None
@@ -3644,6 +4576,11 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         ))
         if any(pair not in live_pairs for pair in pairs):
             continue
+        selected = tuple(found for origin, _stage in book.edges_into(binding)
+                         if origin.page == TENSOR_SHAPE_CONCORDANCE
+                         and (found := _selected_local_geometry_for_call(
+                             module, caller, block, calls[0], function, origin, pairs, book=book,
+                         )) is not None and found[:2] == (value_id, ids))
         predecessors = tuple(cause for cause, _stage in book.edges_into(binding)
                              if cause.page == TENSOR_METADATA_RESULT_BINDING
                              and cause.row[0] == row[0])
@@ -3667,6 +4604,8 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
             ) == 1:
                 projected_producers.append((predecessor, projection[1]))
         if len(projected_producers) != 1:
+            if not projected_producers and len(selected) == 1:
+                proofs.extend((binding, *selected[0][2]))
             continue
         predecessor, projection_cells = projected_producers[0]
         projected = book.page(predecessor.page).cell(
@@ -4029,6 +4968,105 @@ def _used_value_ids(module: IRModule) -> set[int]:
         for value in (*instruction.args, instruction.res)
         if value is not None
     }
+
+
+def _fold_literal_tuple_iterable_extent(function, block, instruction, book):
+    """Read an authored immutable tuple's extent before tensor registration."""
+    from ..transmogrifier.dtype_layout import python_int_literal_dtype
+    from .concordance_declarations import (
+        SOURCE_LITERAL_VALUE, SSA_CONSTANT_MATERIALIZATION, TENSOR_SSA_LOWERING,
+    )
+    from .identity_concordance import CorrelationTable, Derived, Mode
+    from .ssa_record_return_state import (
+        function_scope_of, revise_ssa_value, ssa_block_identity_cell,
+        ssa_value_identity_cell,
+    )
+
+    attrs = instruction.attributes
+    if (instruction.op != "Call" or instruction.res is None
+            or len(instruction.args) != 1
+            or attrs.get("binding") != "iterable_extent"
+            or attrs.get("tensor_operation") != "extent"
+            or attrs.get("extent_kind") != "dim"
+            or attrs.get("axis") != 0):
+        return None
+    source, = instruction.args
+    source_id = int(source.id)
+    if (attrs.get("source_value_id") != source_id
+            or any(arg.id == source_id for arg in function.args)):
+        return None
+    definitions = tuple(
+        (owner, index, definition)
+        for owner in function.blocks.values()
+        for index, definition in enumerate(owner.instrs)
+        if definition.res is not None and definition.res.id == source_id
+    )
+    if len(definitions) != 1:
+        return None
+    owner, definition_index, definition = definitions[0]
+    # This is the authored Const form emitted by _materialize_control_constants.
+    # The general constant reader normalizes numerical vectors to tuples.
+    attrs = definition.attributes
+    payload = attrs.get("value")
+    if (definition.op != Handler.Const.value or type(payload) is not tuple
+            or any(key in attrs for key in ("values", "constant", "data"))
+            or not (definition.res.accounting or {}).get("authored_constant")):
+        return None
+    if owner is block:
+        if definition_index >= next(i for i, item in enumerate(block.instrs)
+                                    if item is instruction):
+            return None
+    elif owner.name not in CorrelationTable._dominators(function).get(block.name, ()):
+        return None
+
+    materialization = book.latest_ref(SSA_CONSTANT_MATERIALIZATION, (
+        function_scope_of(function), function.name, owner.name, source_id,
+    ))
+    if materialization is None or book.page(materialization.page).cell(
+            materialization.row, materialization.column
+    ) != ("Const", str(definition.res.dtype), repr(payload)):
+        return None
+    authored = tuple(
+        cell for cell, _stage in book.edges_into(materialization)
+        if cell.page == SOURCE_LITERAL_VALUE
+        and book.latest_ref(cell.page, cell.row) == cell
+    )
+    if len(authored) != 1:
+        return None
+    literal = book.page(SOURCE_LITERAL_VALUE).cell(authored[0].row, authored[0].column)
+    if type(literal) is not tuple or repr(literal) != repr(payload):
+        return None
+    source_cell = ssa_value_identity_cell(function, source_id, book=book)
+    result = instruction.res
+    result_cell = ssa_value_identity_cell(function, result.id, book=book)
+    owner_cell = ssa_block_identity_cell(function, owner.name, book=book)
+    target_cell = ssa_block_identity_cell(function, block.name, book=book)
+    if any(cell is None for cell in (source_cell, result_cell, owner_cell, target_cell)):
+        return None
+
+    length = len(literal)
+    dtype = python_int_literal_dtype(length)
+    causes = tuple(dict.fromkeys((
+        source_cell, owner_cell, target_cell, materialization, *authored,
+    )))
+    result_cell = revise_ssa_value(
+        function, result.id, dtype=dtype, shape=(), stage=TENSOR_SSA_LOWERING,
+        sources=causes, book=book,
+        physical={"physical_dtype": dtype, "storage": "scalar", "rank": 0},
+    )
+    book.post(
+        SSA_CONSTANT_MATERIALIZATION,
+        (function_scope_of(function), function.name, block.name, int(result.id)),
+        ("Const", dtype, repr(length)), stage=TENSOR_SSA_LOWERING,
+        provenance=Derived((result_cell, *causes)), mode=Mode.CONCORD,
+    )
+    result.dtype, result.shape = dtype, ()
+    result.accounting = {
+        **(result.accounting or {}), "physical_dtype": dtype,
+        "program_abi_storage": "scalar", "program_abi_rank": 0,
+    }
+    return Instr("Const", [], result, attributes={"value": length},
+                 source_span=instruction.source_span)
 
 
 def _constant_payload(instruction: Instr) -> Any:
@@ -4719,7 +5757,8 @@ def _matching_elementwise_metadata_cause(
         "tensor_element_count_value_id",
     ))
     return (
-        cell if isinstance(fact, tuple) and len(fact) in (5, 6)
+        # 5/6: unary/binary; 7: ("where", three operands, shape, rank, count).
+        cell if isinstance(fact, tuple) and len(fact) in (5, 6, 7)
         and all(type(value_id) is int for value_id in metadata)
         and tuple(fact[-3:]) == metadata else None
     )
@@ -5021,6 +6060,19 @@ def propagate_repository_ssa_call_metadata(
         # the same SSA identity.  Use its concordant dtype for this whole
         # enrichment pass so a later occurrence cannot revise a proven
         # float64 edge back to ``unknown``.
+        # A transported Python int carries no bit width. Preserve the
+        # target's exact signed scalar ABI when that width is already booked.
+        if source_dtype == "int" and source_physical_dtype is None and not source_shape:
+            from .ssa_record_return_state import posted_ssa_value_fact
+            from .structural_concordance import function_value_structure
+
+            book = identity_book(module)
+            target = posted_ssa_value_fact(function, value_id, book=book)
+            if target is not None and target.dtype in {"int8", "int16", "int32", "int64"}:
+                layout, _ = function_value_structure(function, value_id, book=book)
+                if (layout.declared_storage == "scalar" and layout.rank == 0
+                        and not layout.shape and layout.physical_dtype == target.dtype):
+                    source_dtype = target.dtype
         if source_dtype in {None, "unknown"}:
             sibling_dtypes = {
                 str(occurrence.dtype)
@@ -5077,8 +6129,16 @@ def propagate_repository_ssa_call_metadata(
                 runtime_view_fact is not None
                 and runtime_view_fact[0] == "unsqueeze"
             )
+            # A folded runtime view (``legalize_aggregate_output_views``)
+            # owns its geometry on the caller's actual; transporting that
+            # storage's own rank/extents onto the callee's view formal, or
+            # onto the declaring occurrence, would erase the view.
+            folded_runtime_view = (
+                _folded_view_occurrence(value) or _folded_view_occurrence(source)
+            )
             retained_view = (
                 retained_runtime_view
+                or folded_runtime_view
                 or (isinstance(declared_view, Mapping)
                     and bool(declared_view_shape)
                     and bool(source_shape)
@@ -5117,7 +6177,10 @@ def propagate_repository_ssa_call_metadata(
                     int(source.id), book=view_book,
                 ) is not None
             )
-            retained_axis_view = retained_runtime_view or static_view_rank_proved
+            retained_axis_view = (
+                retained_runtime_view or static_view_rank_proved
+                or folded_runtime_view
+            )
             local_shape_writer = tuple(
                 (value.accounting or {}).get(
                     "shape_settlement_provenance", ()
@@ -5231,6 +6294,20 @@ def propagate_repository_ssa_call_metadata(
                 ):
                     continue
                 old_contract_value = (value.accounting or {}).get(key)
+                if not authoritative and key in {"program_abi_storage", "program_abi_rank"}:
+                    # An occurrence can have an empty cache while its result
+                    # frame already owns a posted physical storage or rank.
+                    # The reverse call edge fills only missing fields.
+                    target_fact = posted_ssa_value_fact(
+                        function, int(value.id), book=identity_book(module),
+                    )
+                    if target_fact is not None:
+                        posted = target_fact.storage if key == "program_abi_storage" else target_fact.rank
+                        if posted is not None:
+                            if old_contract_value != posted:
+                                value.accounting = {**dict(value.accounting or {}), key: posted}
+                                changed = True
+                            continue
                 if old_contract_value is not None and not authoritative:
                     continue
                 if old_contract_value == source_contract_value:
@@ -5401,6 +6478,12 @@ def propagate_repository_ssa_call_metadata(
             source_rank = int(live_source_accounting.get(
                 "program_abi_rank", len(live_source_shape),
             ) or len(live_source_shape))
+            if _folded_view_occurrence(source):
+                # The occurrence presents the folded view, whose rank its
+                # declaration states (the storage's physical rank is not it).
+                source_rank = int(
+                    live_source_accounting["ssa_storage_view"]["view_rank"]
+                )
             target_shape = tuple(value.shape or ())
             target_accounting = dict(value.accounting or {})
             target_rank = int(target_accounting.get(
@@ -5557,6 +6640,21 @@ def propagate_repository_ssa_call_metadata(
                         # the override carried: when the transported contract
                         # turns dynamic through it, it is that change's cause.
                         contract_cause,
+                        # A folded runtime view's occurrence reads the
+                        # storage under the view's geometry; its fold
+                        # (``aggregate_passthrough_rebinding`` of the view id)
+                        # is the cause of the source state it now presents.
+                        *((identity_book(module).latest_ref(
+                            _AGGREGATE_PASSTHROUGH_REBINDING_PAGE, (
+                                function_scope_of(
+                                    source_function
+                                    if source_function is not None
+                                    else function
+                                ),
+                                int(((source.accounting or {}).get(
+                                    "ssa_storage_view") or {})["folded_view_id"]),
+                            ),
+                        ),) if _folded_view_occurrence(source) else ()),
                         # The state the source was last resolved to: when
                         # that changed, this edge's revision has its cause.
                         _frame_cite(
@@ -5951,6 +7049,11 @@ def propagate_repository_ssa_call_metadata(
             for block in function.blocks.values():
                 for instruction in block.instrs:
                     if instruction.op not in {"Call", "call"}:
+                        continue
+                    if instruction.attributes.get("ssa_deferred_positional_span_row") is not None:
+                        # This Call still holds authored row leaves in place of
+                        # its four native data/extent ports. The settled
+                        # frame writer publishes their exact alignment.
                         continue
                     callee_name = str(instruction.attributes.get("callee") or "")
                     callee = module.functions.get(callee_name)
@@ -6847,8 +7950,18 @@ def lower_tensor_calls_to_repository_ssa(
                             caller_scope, str(caller_name), str(block_name),
                             int(instruction.res.id), str(callee_name),
                         )
+                        pairs = tuple((int(actual.id), int(formal.id))
+                                      for actual, formal in zip(actuals, metadata_formals, strict=True))
+                        selected_sources = tuple(
+                            cell for shape_row in book.page(TENSOR_SHAPE_CONCORDANCE).scope_rows(caller_scope)
+                            if (cell := book.latest_ref(TENSOR_SHAPE_CONCORDANCE, shape_row)) is not None
+                            and _selected_local_geometry_for_call(
+                                module, caller, block, instruction, callee, cell, pairs, book=book,
+                            ) is not None
+                        )
                         sources = tuple(dict.fromkeys(
                             cell for cell in (
+                                *selected_sources,
                                 ssa_value_identity_cell(
                                     caller, int(instruction.res.id), book=book,
                                 ),
@@ -7093,10 +8206,20 @@ def lower_tensor_calls_to_repository_ssa(
             "broadcast_int64": frozenset({0, 1}),
             "create_arange_int64": frozenset({3}),
             "cast_double_to_int64_values": frozenset({1}),
+            "cast_bool_to_int64_values": frozenset({1}),
+        }.get(callee, frozenset())
+        # These formals have one-byte Boolean buffers.
+        bool_buffer_positions = {
+            "broadcast_bool": frozenset({0, 1}),
+            "cast_bool_to_int64_values": frozenset({0}),
         }.get(callee, frozenset())
         for position, value in enumerate((*arguments, result)):
             typed_kernel_physical = (
-                "int64" if position in int64_buffer_positions else None
+                "int64" if position in int64_buffer_positions
+                else "bool" if (
+                    position if position < len(arguments) else output_argument
+                ) in bool_buffer_positions
+                else None
             )
             if (
                 (tuple(value.shape or ()) or (
@@ -7468,15 +8591,33 @@ def lower_tensor_calls_to_repository_ssa(
             # while its booked descriptor carries runtime row geometry.
             # That descriptor controls reduction inputs and output extent;
             # the display tuple cannot turn it into a fixed one-row tensor.
-            existing = tensor_table.by_id(int(value.id))
-            if existing is not None and existing.metadata_state != "static":
-                return True
-            if tuple(value.shape or ()):
-                return False
             from .ssa_record_return_state import posted_ssa_value_fact
             physical = posted_ssa_value_fact(
                 function, int(value.id), book=book,
             )
+            existing = tensor_table.by_id(int(value.id))
+            # Program: GLSL ``bump(h); outv[0] = float(h)`` -- ``h`` is the
+            # value ``bump`` hands back, a region input whose descriptor is
+            # ``unresolved`` (its producer is a control Call).  Wrong record:
+            # every non-static descriptor meant "shape unknown", so the
+            # scalar cast went to the dynamic span-cast kernel and refused.
+            # Rule: an unresolved descriptor states no geometry; the value's
+            # own ``ssa_value`` row that posts it a rank-0 scalar does.  A
+            # dynamic descriptor (runtime geometry) still wins.
+            unresolved_scalar = (
+                existing is not None
+                and existing.metadata_state == "unresolved"
+                and not tuple(existing.shape or ())
+                and physical is not None
+                and physical.storage == "scalar"
+                and physical.rank == 0
+                and value.dtype is not None
+            )
+            if (existing is not None and existing.metadata_state != "static"
+                    and not unresolved_scalar):
+                return True
+            if tuple(value.shape or ()):
+                return False
             if (physical is not None and physical.storage == "span"
                     and isinstance(physical.rank, int)
                     and physical.rank > 0):
@@ -7809,20 +8950,37 @@ def lower_tensor_calls_to_repository_ssa(
                             for arm in abi.physical_alternatives
                         ) for abi in declared_abis
                     )
-                    # Program: ``dt_net_medium_edge`` with ``rollback`` a
-                    # runtime field, ``float(total.item())`` in
-                    # ``run_superstep`` (planned region 7).  Wrong record:
-                    # the formal 97 is a computed scalar (``.item()``) whose
-                    # exact SSA_VALUE is scalar/rank0 but which has no
-                    # VALUE_TYPE_ABI ancestor, so ``declared_abis`` was empty,
-                    # the formal stayed unresolved, ``float()`` took the span
-                    # cast path, minted dynamic extents for a scalar, and the
-                    # cast's span proof refused.  Rule: a rank-zero scalar
-                    # slot has no extent to prove; its own posted SSA_VALUE
-                    # is the full static geometry (as ``sum().item()``'s
-                    # result physical cell decides its descriptor below).
-                    if not full_shape_proved and not declared_abis and scalar_slot:
-                        full_shape_proved = True
+                    if not full_shape_proved and scalar_slot and not declared_abis:
+                        # Program: tests/test_graph_function_splicing.py
+                        # finite sum.  The declared Sum's count is a region
+                        # formal of a SymPy law: no source annotation, so no
+                        # ``value_type_abi`` row; its ``ssa_value`` row
+                        # derives from the graph's resolved shape state
+                        # (static, rank 0).  Wrong record: registered
+                        # ``unresolved``, its ``to_dtype`` was taken for a
+                        # dynamic span cast and refused.  Rule: that
+                        # concorded shape state is the scalar's proof.
+                        from .identity_concordance import (
+                            SHAPE_STATE_PAGE, shape_transformation_state,
+                        )
+
+                        states = [
+                            shape_book.page(SHAPE_STATE_PAGE).cell(
+                                parent.row, parent.column,
+                            )
+                            for cell in visited
+                            for parent, _stage in shape_book.edges_into(cell)
+                            if parent.page == SHAPE_STATE_PAGE
+                        ]
+                        full_shape_proved = bool(states) and all(
+                            isinstance(state, tuple) and state
+                            and state[0] == "resolved"
+                            and (lambda parts: tuple(parts[0]) == ()
+                                 and int(parts[2]) == 0
+                                 and parts[3] == "static")(
+                                shape_transformation_state(state[1]))
+                            for state in states
+                        )
                 if not full_shape_proved:
                     shape_book = identity_book(module)
                     full_shape_proved = any(
@@ -8139,6 +9297,71 @@ def lower_tensor_calls_to_repository_ssa(
                 )
             return minted
 
+        def rank_one_indexed_geometry(
+            source: SSAValue, selector: SSAValue, result: SSAValue,
+            prefix: list[Instr], rewritten: list[Instr],
+        ):
+            from .concordance_declarations import (
+                BindingKind, CONTROL_VALUE_BINDING, ControlBinding,
+                REGION_SIGNATURE, RegionSignature,
+            )
+            from .ssa_record_return_state import function_scope_of, ssa_value_identity_cell
+
+            def geometry():
+                return tuple(_dynamic_tensor_geometry_evidence(
+                    module, function, int(value.id), pending=(*rewritten, *prefix),
+                ) for value in (source, selector))
+
+            exact = geometry()
+            if all(item is not None for item in exact):
+                return exact
+
+            # The source and selector may query only a declared input's
+            # extents. Sectional region formals share the caller's SSA scope;
+            # the current planned Call must carry those very same inputs.
+            scope = function_scope_of(function)
+            calls = tuple(
+                (owner, call) for owner in module.functions.values()
+                for block in owner.blocks.values() for call in block.instrs
+                if call.op == "Call" and call.res is not None
+                and call.attributes.get("callee") == function.name
+            )
+            if len(calls) != 1:
+                return None
+            owner, caller = calls[0]
+            region_index = caller.attributes.get("region_index")
+            declared = {int(value_id) for _, value_id in owner.metadata.get("parameter_names", ())}
+            operands = {int(source.id), int(selector.id)}
+            if (function_scope_of(owner) != scope or type(region_index) is not int
+                    or not operands <= declared):
+                return None
+            signature = book.page(REGION_SIGNATURE).latest((scope, region_index))
+            formals = tuple(int(value.id) for value in function.args)
+            aligned = (
+                isinstance(signature, RegionSignature)
+                and tuple(signature.feeds) == formals
+                and tuple(caller.attributes.get("feed_ids", ())) == formals
+                and tuple(value.id for value in caller.args) == formals
+                and tuple(signature.outputs) == tuple(caller.attributes.get("output_ids", ()))
+                and int(result.id) in signature.outputs
+            )
+            for value_id in operands:
+                seed = book.page(CONTROL_VALUE_BINDING).latest((scope, value_id))
+                if (not aligned or formals.count(value_id) != 1
+                        or sum(int(formal.id) == value_id for formal in owner.args) != 1
+                        or not isinstance(seed, ControlBinding)
+                        or seed.kind is not BindingKind.PARAMETER_SEED
+                        or seed.ssa_value != ssa_value_identity_cell(owner, value_id, book=book)):
+                    raise ValueError("runtime rank-one Indexed lacks exact source or selector geometry")
+            for value in (source, selector):
+                descriptor = register_tensor(value, storage="input")
+                if descriptor.metadata_state == "unresolved":
+                    ensure_dynamic(prefix, value)
+            exact = geometry()
+            if any(item is None for item in exact):
+                raise ValueError("runtime rank-one Indexed lacks exact source or selector geometry")
+            return exact
+
         per_dim_extents: dict[tuple[int, int], SSAValue] = {}
 
         def dim_extent(
@@ -8183,6 +9406,11 @@ def lower_tensor_calls_to_repository_ssa(
             rewritten: list[Instr] = []
             for original in block.instrs:
                 lowering_at[:] = [function, original]
+                if original.attributes.get("binding") == "iterable_extent":
+                    folded = _fold_literal_tuple_iterable_extent(function, block, original, book)
+                    if folded is not None:
+                        rewritten.append(folded)
+                        continue
                 instruction = dataclasses.replace(
                     original, args=[resolve(argument) for argument in original.args]
                 )
@@ -8480,6 +9708,49 @@ def lower_tensor_calls_to_repository_ssa(
                     and fact.storage == "scalar" and fact.rank == 0
                     for fact in scalar_facts
                 ):
+                    scalar_operation = str(
+                        instruction.attributes.get("tensor_operation")
+                        or instruction.op
+                    )
+                    if (
+                        (scalar_operation in _REDUCTION_CODES
+                         or scalar_operation == "mean")
+                        and len(instruction.args) == 1
+                        and instruction.res is not None
+                        and _attribute(instruction.attributes, "axis", "dim") is None
+                    ):
+                        # Program: declared Sum(f(k, x), (k, 1, n)); the
+                        # Domain's runtime size is max(n - 1) over the bound.
+                        # With a scalar bound that is a one-operand max of a
+                        # rank-0 value. Wrong record: this all-scalar exit
+                        # left it the authored reduction, which no scalar
+                        # template on any lane spells. Rule: an all-axis
+                        # reduction of a rank-0 value is that value -- the
+                        # same identity as the rank-zero reduction below.
+                        # Its decision is the book row that owns this
+                        # revision of the block's geometry (as scalar_cast).
+                        _concord_scalar_kernel_operand(
+                            module, function,
+                            (str(function_name), int(instruction.res.id)),
+                            ("scalar_reduction", scalar_operation),
+                            (instruction.res, instruction.args[0]),
+                        )
+                        emitted_identity = Instr(
+                            (
+                                "clone"
+                                if str(instruction.args[0].dtype)
+                                == str(instruction.res.dtype)
+                                else "Cast"
+                            ),
+                            [instruction.args[0]], instruction.res,
+                            attributes={
+                                "lowered_from": scalar_operation,
+                                "scalar_reduction_identity": True,
+                            },
+                            source_span=instruction.source_span,
+                        )
+                        rewritten.append(emitted_identity)
+                        continue
                     rewritten.append(instruction)
                     continue
                 candidate_only = bool(
@@ -9842,6 +11113,51 @@ def lower_tensor_calls_to_repository_ssa(
                             )
                             if (
                                 selector_fact is not None
+                                and selector_fact.storage == "scalar"
+                                and selector_fact.physical_dtype in {"int32", "int64"}
+                                and source_fact is not None
+                                and source_fact.storage == "span"
+                                and source_fact.rank == len(source_shape)
+                                and len(source_shape) > 1
+                                and source_fact.physical_dtype in {"float32", "float64", "int32", "int64"}
+                                and result_fact is not None
+                                and result_fact.storage == "span"
+                                and result_fact.dtype == source_fact.dtype
+                                and tuple(result.shape) == source_shape[1:]
+                            ):
+                                # matrix[runtime_integer] selects one complete
+                                # leading-axis row. Use the existing checked
+                                # index-select law (including negative indices),
+                                # with one integer selector and the retained axes.
+                                register_tensor(source, storage=(
+                                    "input" if int(source.id) in function_argument_ids else "temporary"))
+                                register_tensor(result, storage="temporary")
+                                shape_value, shape_def = int_vector(source_shape)
+                                rank_value, rank_def = constant(len(source_shape), "int32")
+                                axis_value, axis_def = constant(0, "int32")
+                                count_value, count_def = constant(1, "int32")
+                                index_vector = fresh(shape=(1,), dtype="int64")
+                                index_zero, index_zero_def = constant(0, "int64")
+                                index_address = fresh(dtype="ptr")
+                                prefix.extend((shape_def, rank_def, axis_def, count_def,
+                                    Instr(Handler.Const.value, [], index_vector, attributes={"values": (0,)}),
+                                    index_zero_def,
+                                    Instr(Handler.GetElementPtr.value, [index_vector, index_zero], index_address)))
+                                index_value = selector
+                                if selector_fact.physical_dtype != "int64":
+                                    index_value = fresh(dtype="int64")
+                                    prefix.append(Instr(Handler.Cast.value, [selector], index_value,
+                                        attributes={"source_dtype": str(selector.dtype), "target_dtype": "int64"}))
+                                prefix.append(Instr(Handler.Store.value, [index_value, index_address], None))
+                                kernel = ("index_select_int64_indices_int64"
+                                    if source_fact.physical_dtype in {"int32", "int64"}
+                                    else "index_select_double_indices_int64")
+                                emitted.append(call(kernel, [source, result, shape_value, rank_value,
+                                    axis_value, index_vector, count_value], result, instruction, output_argument=1))
+                                rewritten.extend((*prefix, *emitted))
+                                continue
+                            if (
+                                selector_fact is not None
                                 and selector_fact.storage == "span"
                                 and selector_fact.rank == 1
                                 and selector_fact.physical_dtype == "int64"
@@ -10077,7 +11393,6 @@ def lower_tensor_calls_to_repository_ssa(
                                 and source_fact is not None
                                 and source_fact.storage == "span"
                                 and source_fact.rank is not None
-                                and int(source_fact.rank) >= 2
                                 and source_fact.physical_dtype
                                 in {"int64", "float64"}
                                 and result_fact is not None
@@ -10086,13 +11401,22 @@ def lower_tensor_calls_to_repository_ssa(
                                 and result_fact.physical_dtype
                                 == source_fact.physical_dtype
                                 and tuple(result.shape) == ()
+                                and (
+                                    int(source_fact.rank) >= 2
+                                    or (int(source_fact.rank) == 1 and source_shape == ()
+                                        and source_fact.physical_dtype == "int64"
+                                        and (rank_one_geometry := rank_one_indexed_geometry(
+                                            source, selector, result, prefix, rewritten,
+                                        )) is not None)
+                                )
                             ):
                                 # Every trailing source dimension is copied
                                 # for each selected row. The output's first
                                 # extent is the selector's runtime count;
                                 # its remaining extents are the source's
-                                # booked axes. Huffman's membership table is
-                                # the rank-two instance of this same law.
+                                # booked axes. For a rank-one source there
+                                # are no trailing axes, but the kernel still
+                                # needs its runtime extent for bounds.
                                 source_descriptor = register_tensor(source, storage=(
                                     "input" if int(source.id)
                                     in function_argument_ids else "temporary"
@@ -10102,7 +11426,11 @@ def lower_tensor_calls_to_repository_ssa(
                                     in function_argument_ids else "temporary"
                                 ))
                                 source_rank = int(source_fact.rank)
-                                if (
+                                if source_rank == 1:
+                                    source_geometry, selector_geometry = rank_one_geometry
+                                    source_shape_value, source_rank_value, _source_count = source_geometry[0]
+                                    source_axes = []
+                                elif (
                                     source_descriptor.metadata_state == "static"
                                     and len(source_shape) == source_rank
                                 ):
@@ -10136,52 +11464,58 @@ def lower_tensor_calls_to_repository_ssa(
                                         dim_extent(prefix, source, axis)
                                         for axis in range(1, source_rank)
                                     ]
-                                index_extents = ensure_dynamic(prefix, selector)
-                                output_shape, output_shape_def = int_vector(
-                                    (0,) * source_rank, physical={
-                                        "physical_dtype": "int32",
-                                        "storage": "span", "rank": 1,
-                                    },
+                                index_extents = (
+                                    dict(zip(("shape", "rank", "element_count"), selector_geometry[0], strict=True))
+                                    if source_rank == 1 else ensure_dynamic(prefix, selector)
                                 )
-                                output_rank, output_rank_def = constant(
-                                    source_rank, "int32", physical={
-                                        "physical_dtype": "int32",
-                                        "storage": "scalar", "rank": 0,
-                                    },
-                                )
-                                prefix.extend((output_shape_def, output_rank_def))
-                                output_count = index_extents["element_count"]
-                                for axis, extent in enumerate((
-                                    index_extents["element_count"],
-                                    *source_axes,
-                                )):
-                                    axis_value, axis_def = constant(axis, "int64")
-                                    axis_address = fresh(dtype="ptr")
-                                    prefix.extend((
-                                        axis_def,
-                                        Instr(
-                                            Handler.GetElementPtr.value,
-                                            [output_shape, axis_value],
-                                            axis_address,
-                                        ),
-                                        Instr(
-                                            Handler.Store.value,
-                                            [extent, axis_address], None,
-                                        ),
-                                    ))
-                                    if axis:
-                                        multiplied = fresh(
-                                            dtype="int32", physical={
-                                                "physical_dtype": "int32",
-                                                "storage": "scalar",
-                                                "rank": 0,
-                                            },
-                                        )
-                                        prefix.append(Instr(
-                                            Handler.Mul.value,
-                                            [output_count, extent], multiplied,
+                                if source_rank == 1:
+                                    output_shape, output_rank, output_count = selector_geometry[0]
+                                else:
+                                    output_shape, output_shape_def = int_vector(
+                                        (0,) * source_rank, physical={
+                                            "physical_dtype": "int32",
+                                            "storage": "span", "rank": 1,
+                                        },
+                                    )
+                                    output_rank, output_rank_def = constant(
+                                        source_rank, "int32", physical={
+                                            "physical_dtype": "int32",
+                                            "storage": "scalar", "rank": 0,
+                                        },
+                                    )
+                                    prefix.extend((output_shape_def, output_rank_def))
+                                    output_count = index_extents["element_count"]
+                                    for axis, extent in enumerate((
+                                        index_extents["element_count"],
+                                        *source_axes,
+                                    )):
+                                        axis_value, axis_def = constant(axis, "int64")
+                                        axis_address = fresh(dtype="ptr")
+                                        prefix.extend((
+                                            axis_def,
+                                            Instr(
+                                                Handler.GetElementPtr.value,
+                                                [output_shape, axis_value],
+                                                axis_address,
+                                            ),
+                                            Instr(
+                                                Handler.Store.value,
+                                                [extent, axis_address], None,
+                                            ),
                                         ))
-                                        output_count = multiplied
+                                        if axis:
+                                            multiplied = fresh(
+                                                dtype="int32", physical={
+                                                    "physical_dtype": "int32",
+                                                    "storage": "scalar",
+                                                    "rank": 0,
+                                                },
+                                            )
+                                            prefix.append(Instr(
+                                                Handler.Mul.value,
+                                                [output_count, extent], multiplied,
+                                            ))
+                                            output_count = multiplied
                                 result.accounting = {
                                     **dict(result.accounting or {}),
                                     "tensor_metadata_state": "dynamic",
@@ -10748,6 +12082,81 @@ def lower_tensor_calls_to_repository_ssa(
                         )
                         if operation == "basic_index_store" and len(args) >= 2:
                             value = args[-1]
+                            # ``index_assign_double`` is exact for a float64
+                            # span (test_indexed_store_versions_the_same_
+                            # resident_arena_in_place); only an element dtype
+                            # that kernel does not represent takes the
+                            # scalar address below.
+                            scalar_store = (
+                                str(instruction.op) == "IndexedStore"
+                                and str(source.dtype or "") not in {
+                                    "", "unknown", "float64", "double",
+                                }
+                                and len(axes) == len(source_shape)
+                                and all(
+                                    bool(drop_axis) and len(indices) == 1
+                                    for indices, drop_axis in axes
+                                )
+                            )
+                            if scalar_store:
+                                # Program: ``words[1] = i`` on a uint32
+                                # span (a GLSL ``atomicOr(words[1], ..)``
+                                # through ``AbstractTensor.atomic_or``).
+                                # Wrong record: a literal scalar index took
+                                # ``index_assign_double``; its in-place output
+                                # formal then revised the span's ssa_value to
+                                # physical float64 beside its uint32 dtype,
+                                # and ir_indexing refused the disagreement.
+                                # Rule: the store's every axis is removed by
+                                # one integer, so it addresses one element,
+                                # exactly as the ``basic_index`` load's
+                                # scalar_selection below.  It is the same
+                                # address + Store that ir_indexing gives a
+                                # runtime scalar index, in the element's own
+                                # dtype, and its version aliases the base.
+                                linear_index = 0
+                                for axis, (indices, _drop_axis) in enumerate(
+                                    axes
+                                ):
+                                    linear_index = (
+                                        linear_index * source_shape[axis]
+                                        + int(indices[0])
+                                    )
+                                index_value, index_definition = constant(
+                                    linear_index, "int64"
+                                )
+                                address = fresh(dtype="ptr")
+                                result.shape = source_shape
+                                register_tensor(
+                                    result,
+                                    storage="view",
+                                    alias_of=int(source_descriptor.tensor_id),
+                                    data_value_id=int(
+                                        source_descriptor.data_value_id
+                                    ),
+                                )
+                                aliases[int(result.id)] = source
+                                store_attributes = {
+                                    "basic_index_linearized": True,
+                                    "lowered_from": "IndexedStore",
+                                    "source_effect_value_id": int(result.id),
+                                }
+                                rewritten.extend((
+                                    index_definition,
+                                    Instr(
+                                        "GetElementPtr",
+                                        [source, index_value],
+                                        address,
+                                        attributes=dict(store_attributes),
+                                        source_span=instruction.source_span,
+                                    ),
+                                    Instr(
+                                        "Store", [value, address], None,
+                                        attributes=dict(store_attributes),
+                                        source_span=instruction.source_span,
+                                    ),
+                                ))
+                                continue
                             register_tensor(
                                 value,
                                 storage=(
@@ -10981,6 +12390,47 @@ def lower_tensor_calls_to_repository_ssa(
                             rewritten.extend((*prefix, *emitted))
                             continue
 
+                # Program: a declared Integral's quadrature rule,
+                # ``get_tensor((n0, ..., n4))`` (owner, 2026-11-25).  Wrong
+                # record: the constructor reached every backend as an
+                # operation none spells ("no repository LLVM emission").
+                # Rule: ``AbstractTensor.get_tensor(data)`` of a static
+                # constant span of the result's own shape and dtype IS that
+                # data -- an identity, lowered as the copy every lane spells;
+                # the decision is its book row.
+                if (
+                    operation == "get_tensor" and len(args) == 1
+                    and result is not None
+                    and tuple(args[0].shape or ())
+                    and tuple(args[0].shape) == tuple(result.shape or ())
+                    and str(args[0].dtype) == str(result.dtype)
+                    # Only an immutable literal: a live tensor's get_tensor
+                    # keeps its storage identity (a copy would sever the
+                    # aliasing a training update relies on).
+                    and any(
+                        candidate.op == "Const" and candidate.res is not None
+                        and int(candidate.res.id) == int(args[0].id)
+                        for candidate_block in function.blocks.values()
+                        for candidate in candidate_block.instrs
+                    )
+                ):
+                    _concord_scalar_kernel_operand(
+                        module, function,
+                        (str(function_name), int(result.id)),
+                        ("tensor_identity", "get_tensor"),
+                        (result, args[0]),
+                    )
+                    # The copy is a static tensor of the literal's own shape;
+                    # its descriptor is what a consuming region's formal is
+                    # proven from (Fortran refused it as unresolved).
+                    register_tensor(result, storage="temporary")
+                    rewritten.append(Instr(
+                        "clone", [args[0]], result,
+                        attributes={"lowered_from": "get_tensor"},
+                        source_span=instruction.source_span,
+                    ))
+                    continue
+
                 # Shape-only operations do not exist at runtime. Preserve the
                 # result's shape/dtype annotation while aliasing its storage.
                 if operation in _VIEW_OPERATIONS and args:
@@ -11059,10 +12509,20 @@ def lower_tensor_calls_to_repository_ssa(
                                     function, int(args[1].id), book=book,
                                 ) if len(args) == 2 else None
                             )
+                            # A SymPy law's axis literal is an
+                            # ``ingestion_value`` identity (no canonical
+                            # relabel); ``literal_from_identity`` reads both.
+                            from .concordance_declarations import (
+                                INGESTION_VALUE as _AXIS_INGESTION_VALUE,
+                            )
+
                             axis_origins = (
                                 tuple(parent for parent, _stage in
                                       book.edges_into(axis_cell)
-                                      if parent.page == CANONICAL_VALUE)
+                                      if parent.page in (
+                                          CANONICAL_VALUE,
+                                          _AXIS_INGESTION_VALUE,
+                                      ))
                                 if axis_cell is not None else ()
                             )
                             axis_literal, literal_cells = (
@@ -11667,7 +13127,24 @@ def lower_tensor_calls_to_repository_ssa(
                         "program_abi_storage"
                     ) == "span"
                 )
-                if operation == "where" and unsettled_span_operands:
+                # A span whose runtime geometry is already booked is not
+                # waiting on call linking even when the arms' geometries
+                # differ: the selection broadcasts them below (region 7 of a
+                # declared Sum over a tensor: mask (count, 1), term
+                # (count, 3)). Only a span with no geometry evidence waits.
+                if (operation == "where" and unsettled_span_operands
+                        and _shared_select_geometry(
+                            module, function, data_args,
+                        ) is None
+                        and any(
+                            _dynamic_tensor_geometry_evidence(
+                                module, function, int(operand.id),
+                            ) is None
+                            for operand in unsettled_span_operands
+                        )):
+                    # (A runtime span whose exact geometry evidence is
+                    # already booked is not waiting on call linking: it
+                    # lowers below over that shared runtime count.)
                     # A linked multi-result call publishes each result's
                     # extents only after whole-program call linking has paired
                     # its output_ids/output_positions with the native result
@@ -12031,9 +13508,66 @@ def lower_tensor_calls_to_repository_ssa(
                                 return False, None
                             return True, value.value
 
-                        has_end, default_end = _arange_default("end")
-                        has_step, default_step = _arange_default("step")
-                        has_dtype, default_dtype = _arange_default("dtype")
+                        # Program: tests/test_graph_function_splicing.py
+                        # finite sum.  A declared Sum's index axis has no
+                        # authored call, so no omitted-argument rows; its
+                        # parameters are its declaration's, read from the
+                        # ``symbolic_transform`` row the Sum lowering posted
+                        # (``REDUCTION_INDEX_AXIS``: end None, step 1, no
+                        # dtype).  An authored call is read as before.
+                        from .concordance_declarations import SYMBOLIC_TRANSFORM
+                        from .symbolic_process_graph import REDUCTION_INDEX_AXIS
+
+                        declared_cell = instruction.attributes.get(
+                            "declared_lowering_cell"
+                        )
+                        declared_fact = (
+                            book.page(SYMBOLIC_TRANSFORM).cell(
+                                declared_cell.row, declared_cell.column,
+                            )
+                            if getattr(declared_cell, "page", None)
+                            == SYMBOLIC_TRANSFORM else None
+                        )
+                        if getattr(declared_fact, "transform", None) == (
+                            REDUCTION_INDEX_AXIS
+                        ):
+                            has_end, default_end = True, None
+                            has_step, default_step = True, 1
+                            has_dtype, default_dtype = True, None
+                            parameter_causes = (declared_cell,)
+                        else:
+                            has_end, default_end = _arange_default("end")
+                            has_step, default_step = _arange_default("step")
+                            has_dtype, default_dtype = _arange_default("dtype")
+                            parameter_causes = tuple(
+                                defaults[name] for name in ("end", "step", "dtype")
+                                if defaults.get(name) is not None
+                            )
+                        if (
+                            has_end and default_end is None
+                            and has_step and default_step == 1
+                            and has_dtype and default_dtype is None
+                        ):
+                            # The parameters this arange runs with, and the
+                            # cells that proved them: one row per result.
+                            from .concordance_declarations import (
+                                RUNTIME_ARANGE_PARAMETERS,
+                                TENSOR_SSA_LOWERING as _ARANGE_STAGE,
+                            )
+                            from .identity_concordance import Derived as _Derived
+                            from .identity_concordance import Mode as _Mode
+                            from .ssa_record_return_state import (
+                                function_scope_of as _arange_scope,
+                            )
+
+                            book.post(
+                                RUNTIME_ARANGE_PARAMETERS,
+                                (_arange_scope(function), function.name,
+                                 int(result.id)),
+                                (None, 1, None), stage=_ARANGE_STAGE,
+                                provenance=_Derived(parameter_causes),
+                                mode=_Mode.CONCORD,
+                            )
                         if (
                             has_end and default_end is None
                             and has_step and default_step == 1
@@ -12124,6 +13658,49 @@ def lower_tensor_calls_to_repository_ssa(
                                 [zero64, one64, count32, carrier],
                                 result, instruction, output_argument=3,
                             ))
+                            # Program: tests/test_graph_function_splicing.py
+                            # finite sum.  Wrong record: the logical arange
+                            # span's ``ssa_value`` row had storage/rank from
+                            # its dynamic shape state but no physical element
+                            # class, so the next region's runtime unsqueeze
+                            # refused its source.  Rule: the lanes are the
+                            # selected kernel's output formal's: DERIVED from
+                            # that formal's cell (as a dynamic cast's are).
+                            from .ssa_record_return_state import (
+                                posted_ssa_value_fact as _arange_formal_fact,
+                                revise_ssa_value as _revise_arange,
+                                ssa_value_identity_cell as _arange_cell,
+                            )
+                            from .concordance_declarations import (
+                                TENSOR_SSA_LOWERING as _ARANGE_LANE_STAGE,
+                            )
+
+                            arange_kernel = reference.module.functions.get(
+                                "create_arange_int64"
+                            )
+                            if arange_kernel is not None and len(arange_kernel.args) > 3:
+                                link_repository_function(
+                                    "create_arange_int64", arange_kernel,
+                                )
+                                lane_formal = arange_kernel.args[3]
+                                lane_cell = _arange_cell(
+                                    arange_kernel, int(lane_formal.id), book=book,
+                                )
+                                lane_fact = _arange_formal_fact(
+                                    arange_kernel, int(lane_formal.id), book=book,
+                                )
+                                if (lane_cell is not None and lane_fact is not None
+                                        and lane_fact.physical_dtype == "int64"):
+                                    _revise_arange(
+                                        function, result.id, dtype="int64",
+                                        shape=tuple(result.shape or ()),
+                                        stage=_ARANGE_LANE_STAGE,
+                                        sources=(lane_cell,), book=book,
+                                        physical={
+                                            "physical_dtype": "int64",
+                                            "storage": "span", "rank": 1,
+                                        },
+                                    )
                 elif operation == "gather" and len(data_args) >= 2:
                     indices = data_args[1]
                     if not tuple(source.shape or ()):
@@ -12911,6 +14488,61 @@ def lower_tensor_calls_to_repository_ssa(
                                         metadata, strict=True,
                                     ))
                     source_descriptor = tensor_table.by_id(int(source.id)) if source is not None else None
+                select_geometry = None
+                if operation == "where" and len(data_args) == 3 and instruction.res is not None:
+                    select_geometry = _shared_select_geometry(
+                        module, function, data_args, pending=prefix,
+                    )
+                    if select_geometry is not None:
+                        # Program: declared Sum; region 7 is
+                        # ``where(mask, term, 0)`` over the runtime span both
+                        # mask and term share. The selection keeps that one
+                        # geometry: the existing elementwise extent receipt,
+                        # spelled for three operands
+                        # ``("where", condition, if_true, if_false, shape,
+                        # rank, count)``, DERIVED from the operands' geometry
+                        # evidence and the SSA cells of every value it names.
+                        from .concordance_declarations import (
+                            TENSOR_ELEMENTWISE_EXTENT_BINDING, TENSOR_SSA_LOWERING,
+                        )
+                        from .identity_concordance import Derived, Mode
+                        from .ssa_record_return_state import (
+                            function_scope_of, ssa_value_identity_cell,
+                        )
+                        select_metadata, select_causes = select_geometry
+                        select_cells = tuple(dict.fromkeys((
+                            *select_causes,
+                            *(ssa_value_identity_cell(
+                                function, int(value.id), book=book,
+                            ) for value in (*data_args, result, *select_metadata)),
+                        )))
+                        if any(cell is None for cell in select_cells):
+                            select_geometry = None
+                        else:
+                            book.post(
+                                TENSOR_ELEMENTWISE_EXTENT_BINDING,
+                                (function_scope_of(function), function.name,
+                                 int(result.id)),
+                                ("where", *(int(value.id) for value in data_args),
+                                 *(int(value.id) for value in select_metadata)),
+                                stage=TENSOR_SSA_LOWERING,
+                                provenance=Derived(select_cells),
+                                mode=Mode.CONCORD,
+                            )
+                            result.accounting = {
+                                **dict(result.accounting or {}),
+                                "tensor_metadata_state": "dynamic",
+                                **dict(zip((
+                                    "tensor_shape_value_id",
+                                    "tensor_rank_value_id",
+                                    "tensor_element_count_value_id",
+                                ), (int(value.id) for value in select_metadata),
+                                    strict=True)),
+                            }
+                            dynamic_extents[int(result.id)] = dict(zip(
+                                ("shape", "rank", "element_count"),
+                                select_metadata, strict=True,
+                            ))
                 if (
                     ((opcode_contract is not None
                       and opcode_contract[0] == "binary"
@@ -12937,15 +14569,62 @@ def lower_tensor_calls_to_repository_ssa(
                     rewritten.extend(prefix)
                     rewritten.append(instruction)
                     continue
+                # Program: declared Sum(k*x) over a tensor x; region 7 is
+                # ``where(mask, term, 0)`` with mask (count, 1) and term
+                # (count, 3). A selection broadcasts its operands as an
+                # elementwise binary does: its two spans are the wide/narrow
+                # pair of the runtime broadcast below (the rank-0 arm needs
+                # none), and each span is then conformed to the result's
+                # runtime geometry before the selection runs over it.
+                broadcast_pair = tuple(data_args)
+                checked_float_equal = False
+                if (operation == "where" and len(data_args) == 3
+                        and select_geometry is None
+                        and instruction.res is not None):
+                    from .ssa_record_return_state import (
+                        posted_ssa_value_fact as _select_fact,
+                    )
+                    _select_facts = tuple(
+                        (value, _select_fact(function, int(value.id), book=book))
+                        for value in data_args
+                    )
+                    _select_spans = tuple(
+                        value for value, fact in _select_facts
+                        if fact is not None and fact.storage == "span"
+                        and type(fact.rank) is int and fact.rank > 0
+                    )
+                    _select_scalars = tuple(
+                        value for value, fact in _select_facts
+                        if fact is not None and fact.storage == "scalar"
+                        and fact.rank == 0
+                    )
+                    if len(_select_spans) == 2 and len(_select_scalars) == 1:
+                        broadcast_pair = _select_spans
+                        # The runtime broadcast's result takes the output
+                        # geometry it computes; a display shape that does
+                        # not state its rank (region 7's (3,) for a
+                        # (count, 3) selection) is not its shape. Every
+                        # backend's selection spells a runtime span by its
+                        # empty static shape and declared rank. Cleared
+                        # before any descriptor or row records it.
+                        _select_rank = max(
+                            int(fact.rank) for value, fact in _select_facts
+                            if any(value is span for span in _select_spans)
+                        )
+                        if len(tuple(instruction.res.shape or ())) != _select_rank:
+                            instruction.res.shape = ()
                 if (
-                    opcode_contract is not None
-                    and opcode_contract[0] == "binary"
-                    and len(data_args) == 2
+                    (
+                        (opcode_contract is not None
+                         and opcode_contract[0] == "binary"
+                         and len(data_args) == 2)
+                        or (operation == "where" and len(broadcast_pair) == 2)
+                    )
                     and any(
                         (tensor_table.by_id(int(value.id)) is not None
                          and tensor_table.by_id(int(value.id)).metadata_state
                          == "dynamic")
-                        for value in data_args
+                        for value in broadcast_pair
                     )
                 ):
                     from .ssa_record_return_state import (
@@ -12954,7 +14633,7 @@ def lower_tensor_calls_to_repository_ssa(
 
                     operand_facts = tuple(
                         posted_ssa_value_fact(function, int(value.id), book=book)
-                        for value in data_args
+                        for value in broadcast_pair
                     )
                     mixed_ranks = tuple(
                         int(fact.rank) if fact is not None
@@ -12965,8 +14644,8 @@ def lower_tensor_calls_to_repository_ssa(
                     if all(type(rank) is int and rank > 0 for rank in mixed_ranks):
                         broadcast_rank = max(mixed_ranks)
                         wide_position = mixed_ranks.index(broadcast_rank)
-                        wide = data_args[wide_position]
-                        narrow = data_args[1 - wide_position]
+                        wide = broadcast_pair[wide_position]
+                        narrow = broadcast_pair[1 - wide_position]
                         narrow_rank = mixed_ranks[1 - wide_position]
                         wide_descriptor = tensor_table.by_id(int(wide.id))
                         narrow_descriptor = tensor_table.by_id(int(narrow.id))
@@ -12991,9 +14670,9 @@ def lower_tensor_calls_to_repository_ssa(
                             (value, descriptor, fact)
                             for value, descriptor, fact in (
                                 (wide, wide_descriptor,
-                                 operand_facts[data_args.index(wide)]),
+                                 operand_facts[broadcast_pair.index(wide)]),
                                 (narrow, narrow_descriptor,
-                                 operand_facts[data_args.index(narrow)]),
+                                 operand_facts[broadcast_pair.index(narrow)]),
                             )
                             if descriptor is not None
                             and descriptor.metadata_state == "static"
@@ -13287,6 +14966,132 @@ def lower_tensor_calls_to_repository_ssa(
                             (*axis_indices, *alignment_values,
                              *dimensions, *count_values),
                         ))
+                        result_fact = posted_ssa_value_fact(function, int(result.id), book=book)
+                        checked_float_equal = (
+                            operation == "equal"
+                            and result_fact is not None
+                            and result_fact.dtype == result_fact.physical_dtype == "bool"
+                            and result_fact.storage == "span" and result_fact.rank == broadcast_rank
+                            and all(fact.dtype == fact.physical_dtype == "float64"
+                                    for fact in operand_facts)
+                            and private_dynamic_result(result)
+                        )
+                        if checked_float_equal or (operation == "where" and len(broadcast_pair) == 2):
+                            # Raw equality and selection both consume conformed
+                            # spans. Each operand retains its physical element
+                            # type while its data takes the checked output shape.
+                            from .concordance_declarations import (
+                                TENSOR_ELEMENTWISE_EXTENT_BINDING as _CONFORM_EXTENT,
+                                TENSOR_SSA_LOWERING as _CONFORM_STAGE,
+                            )
+                            from .identity_concordance import (
+                                Derived as _ConformDerived, Mode as _ConformMode,
+                            )
+                            from .ssa_record_return_state import (
+                                function_scope_of as _conform_scope,
+                            )
+                            pair_ids = {int(value.id) for value in broadcast_pair}
+                            conformed_operands = []
+                            for operand in data_args:
+                                if int(operand.id) not in pair_ids:
+                                    conformed_operands.append(operand)
+                                    continue
+                                operand_fact = posted_ssa_value_fact(
+                                    function, int(operand.id), book=book,
+                                )
+                                element = str(
+                                    (operand_fact.physical_dtype
+                                     if operand_fact is not None else None)
+                                    or recorded_dtype(operand, "where operand")
+                                ).casefold()
+                                element = {"i1": "bool", "double": "float64"}.get(
+                                    element, element,
+                                )
+                                kernel_name = {
+                                    "bool": "broadcast_bool",
+                                    "int64": "broadcast_int64",
+                                    "float64": "broadcast_double",
+                                }.get(element)
+                                if kernel_name is None:
+                                    raise ValueError(
+                                        "where operand has no typed broadcast "
+                                        f"kernel for element {element!r}"
+                                    )
+                                operand_extents = dynamic_extents[int(operand.id)]
+                                conformed = fresh(
+                                    shape=tuple(result.shape or ()),
+                                    dtype=str(operand.dtype),
+                                    physical={
+                                        "physical_dtype": element,
+                                        "storage": "span",
+                                        "rank": int(broadcast_rank),
+                                    },
+                                )
+                                # Program: declared Sum over a tensor (LLVM).
+                                # Wrong record: only the Boolean arm passed
+                                # the typed-kernel stamp, so the float64 arm
+                                # kept no span rank in its accounting and the
+                                # selection loop read its element 0 for every
+                                # element (each term k*x read as 1*1; the sum
+                                # was 4, not 10*x).  Rule: each conformed arm's
+                                # accounting is the view of its own posted
+                                # row (span, the selection's rank).
+                                conformed.accounting = _accounting_view(
+                                    function, conformed, module, labels={
+                                        "tensor_metadata_state": "dynamic",
+                                        "tensor_shape_value_id": int(output_shape.id),
+                                        "tensor_rank_value_id": int(rank.id),
+                                        "tensor_element_count_value_id": int(count.id),
+                                    },
+                                )
+                                carrier = own_dynamic_tensor(
+                                    conformed, count, element, prefix,
+                                )
+                                prefix.append(call(
+                                    kernel_name,
+                                    [operand, carrier,
+                                     operand_extents["shape"],
+                                     operand_extents["rank"],
+                                     output_shape, rank],
+                                    conformed, instruction, output_argument=1,
+                                ))
+                                register_tensor(
+                                    conformed, storage="temporary",
+                                    metadata_state="dynamic",
+                                    extent_values=(output_shape, rank, count),
+                                )
+                                dynamic_extents[int(conformed.id)] = {
+                                    "shape": output_shape, "rank": rank,
+                                    "element_count": count,
+                                }
+                                conformed_operands.append(conformed)
+                            data_args = conformed_operands
+                            instruction.args = list(conformed_operands)
+                            if operation == "where":
+                                select_cells = tuple(dict.fromkeys((
+                                    *geometry_cells, *static_cells,
+                                    *(ssa_value_identity_cell(
+                                        function, int(value.id), book=book,
+                                    ) for value in (
+                                        *conformed_operands, result,
+                                        output_shape, rank, count,
+                                    )),
+                                )))
+                                if any(cell is None for cell in select_cells):
+                                    raise ValueError(
+                                        "broadcast selection lost its exact SSA cells"
+                                    )
+                                book.post(
+                                    _CONFORM_EXTENT,
+                                    (_conform_scope(function), function.name,
+                                     int(result.id)),
+                                    ("where", *(int(value.id) for value in conformed_operands),
+                                     int(output_shape.id), int(rank.id), int(count.id)),
+                                    stage=_CONFORM_STAGE,
+                                    provenance=_ConformDerived(select_cells),
+                                    mode=_ConformMode.CONCORD,
+                                )
+                                select_geometry = ((output_shape, rank, count), select_cells)
                 from .ssa_record_return_state import posted_ssa_value_fact
                 result_physical = posted_ssa_value_fact(
                     function, int(result.id), book=book,
@@ -13305,14 +15110,23 @@ def lower_tensor_calls_to_repository_ssa(
                     result,
                     storage="temporary",
                     metadata_state=(
-                        "static" if scalar_result else "dynamic" if scalar_geometry is not None
+                        "static" if scalar_result
+                        else "dynamic" if scalar_geometry is not None
+                        or select_geometry is not None
                         else source_descriptor.metadata_state
                         if source_descriptor is not None
                         and not tuple(result.shape)
                         else None
                     ),
-                    extent_ids_from=(None if scalar_result else source_descriptor),
-                    extent_values=(None if scalar_geometry is None else scalar_geometry[2][0]),
+                    extent_ids_from=(
+                        None if scalar_result or select_geometry is not None
+                        else source_descriptor
+                    ),
+                    extent_values=(
+                        tuple(select_geometry[0]) if select_geometry is not None
+                        else None if scalar_geometry is None
+                        else scalar_geometry[2][0]
+                    ),
                 )
                 unary_geometry = (
                     _dynamic_tensor_geometry_evidence(module, function, int(source.id), pending=prefix)
@@ -13351,6 +15165,14 @@ def lower_tensor_calls_to_repository_ssa(
                         mixed_count = mixed_runtime_geometry.get(int(result.id))
                         if mixed_count is not None:
                             return mixed_count
+                        if select_geometry is not None:
+                            from .concordance_declarations import TENSOR_ELEMENTWISE_EXTENT_BINDING
+                            if book.latest_ref(
+                                TENSOR_ELEMENTWISE_EXTENT_BINDING,
+                                (function_scope_of(function), function.name,
+                                 int(result.id)),
+                            ) is not None:
+                                return select_geometry[0][2]
                         if scalar_geometry is not None:
                             from .concordance_declarations import TENSOR_ELEMENTWISE_EXTENT_BINDING
                             span, scalar, evidence = scalar_geometry
@@ -13537,9 +15359,21 @@ def lower_tensor_calls_to_repository_ssa(
                         rewritten.extend(prefix)
                         rewritten.append(instruction)
                         continue
+                    native_bool_cast = (
+                        operation == "to_dtype"
+                        and dtype_hint in {"int64", "long"}
+                        and copy_source_fact is not None
+                        and copy_source_fact.dtype == "bool"
+                        and copy_source_fact.physical_dtype == "bool"
+                        and copy_source_fact.storage == "span"
+                        and copy_source_fact.rank == 1
+                        and source_descriptor is not None
+                        and source_descriptor.metadata_state == "dynamic"
+                    )
                     if (
                         operation == "to_dtype"
                         and dtype_hint in {"int64", "long"}
+                        and not native_bool_cast
                         and (
                             (source_descriptor is not None
                              and (source_descriptor.metadata_state == "dynamic"
@@ -13582,8 +15416,11 @@ def lower_tensor_calls_to_repository_ssa(
                         and type(copy_source_fact.rank) is int
                         and copy_source_fact.rank > 0
                     )
-                    if genuine_integer_cast:
-                        callee = "cast_double_to_int64_values"
+                    if genuine_integer_cast or native_bool_cast:
+                        callee = (
+                            "cast_bool_to_int64_values" if native_bool_cast
+                            else "cast_double_to_int64_values"
+                        )
                         selected_cast = reference.module.functions.get(callee)
                         if (
                             selected_cast is None
@@ -13616,13 +15453,23 @@ def lower_tensor_calls_to_repository_ssa(
                         pointer_origins = tuple(imported_origins.get(
                             int(formal.id),
                         ) for formal in typed_formals)
+                        count_formal = selected_cast.args[2]
+                        count_origin = imported_origins.get(int(count_formal.id))
                         if (
-                            any(fact is None or cell is None for fact, cell
+                            (native_bool_cast and (
+                                count_formal.dtype != "int32"
+                                or count_origin is None
+                                or count_origin[1] != "argument"
+                                or not str(count_origin[2]).startswith("i32 ")
+                            ))
+                            or any(fact is None or cell is None for fact, cell
                                 in zip(typed_facts, typed_cells, strict=True))
                             or any(origin is None or origin[1] != "argument"
                                    or not str(origin[2]).startswith("ptr ")
                                    for origin in pointer_origins)
-                            or typed_facts[0].physical_dtype != "float64"
+                            or typed_facts[0].physical_dtype != (
+                                "bool" if native_bool_cast else "float64"
+                            )
                             or typed_facts[1].physical_dtype != "int64"
                         ):
                             raise ValueError(
@@ -13736,6 +15583,29 @@ def lower_tensor_calls_to_repository_ssa(
                         ))
                     else:
                         count = need_count(source, source_count)
+                        if native_bool_cast:
+                            geometry = _dynamic_tensor_geometry_evidence(
+                                module, function, int(source.id), pending=prefix,
+                            )
+                            if (
+                                count is None or geometry is None
+                                or str(count.dtype) != "int32"
+                                or tuple(int(value.id) for value in geometry[0]) != (
+                                    source_descriptor.shape_value_id,
+                                    source_descriptor.rank_value_id,
+                                    source_descriptor.element_count_value_id,
+                                )
+                                or int(count.id) != source_descriptor.element_count_value_id
+                                or tensor_table.by_id(int(result.id)) is None
+                                or not has_private_region_result(result)
+                            ):
+                                shortfalls.append(TensorSSALoweringShortfall(
+                                    function_name, block_name, operation,
+                                    "Boolean to int64 cast requires exact input geometry "
+                                    "and a private result lifetime",
+                                ))
+                                rewritten.append(instruction)
+                                continue
                         if count is not None:
                             # Program: dynamic arange -> to_dtype(float64) ->
                             # sum.  The cast kernel writes one output element
@@ -13878,7 +15748,7 @@ def lower_tensor_calls_to_repository_ssa(
                                            for origin in typed_origins)
                                     or input_fact.physical_dtype !=
                                     live_source_fact.physical_dtype
-                                    or (callee == "cast_double_to_int64_values"
+                                    or ((genuine_integer_cast or native_bool_cast)
                                         and output_physical != "int64")
                                 ):
                                     raise ValueError(
@@ -14011,6 +15881,39 @@ def lower_tensor_calls_to_repository_ssa(
                     axis_sequence = _as_sequence(axis)
                     if axis_sequence is not None and len(axis_sequence) == 1:
                         axis = axis_sequence[0]
+                    # Program: ``def root(n: float, x: float): return
+                    # fsum(n, x)``, ``fsum = Sum(k*x, (k, 1, n))`` once its
+                    # batch axis folds away (owner, 2026-11-25).  Wrong
+                    # record: ``sum(term, 0)`` over the rank-1 runtime span
+                    # took the axis kernel, whose rank-0 float result has no
+                    # output geometry.  Rule: reducing a rank-1 span over its
+                    # only axis IS the all-axis reduction (an identity), so
+                    # it lowers as that one; the decision is its book row.
+                    if (
+                        isinstance(axis, int) and not isinstance(axis, bool)
+                        and axis in {0, -1}
+                        and not bool(_attribute(
+                            instruction.attributes, "keepdim",
+                        ) or False)
+                    ):
+                        from .ssa_record_return_state import (
+                            posted_ssa_value_fact as _axis_source_fact,
+                        )
+                        sole_axis_source = _axis_source_fact(
+                            function, int(source.id), book=book,
+                        )
+                        if (
+                            sole_axis_source is not None
+                            and sole_axis_source.storage == "span"
+                            and sole_axis_source.rank == 1
+                        ):
+                            _concord_scalar_kernel_operand(
+                                module, function,
+                                (str(function_name), int(result.id)),
+                                ("sole_axis_reduction", str(operation)),
+                                (result, source),
+                            )
+                            axis = None
                     if (
                         axis is None
                         and not shape_unknown(source)
@@ -14479,7 +16382,55 @@ def lower_tensor_calls_to_repository_ssa(
                             )
                             prefix.append(output_count_def)
                             geometry_values.append(output_count)
-                        if output_rank:
+                        # Program: declared Sum(k*x) over x[3]: the (count, 3)
+                        # term summed over its runtime axis is (3,), a shape
+                        # the planner proves (only the reduced axis was
+                        # unknown). Static when static is possible: the
+                        # kernel still reads the source's runtime shape, but
+                        # the result is the static tensor its settled SSA
+                        # fact states, so its consumers (and the root's
+                        # public result) are sized when compiling.
+                        result_fact = posted_ssa_value_fact(
+                            function, int(result.id), book=book,
+                        )
+                        # The authority is the result's posted SSA fact: the
+                        # planner states every extent of a static result (one
+                        # per axis); a runtime result states fewer (its
+                        # leading row form, or none). The provisional
+                        # descriptor the region registered before settling is
+                        # not the authority.
+                        static_result = bool(
+                            output_rank
+                            and result_fact is not None
+                            and result_fact.storage == "span"
+                            and result_fact.rank == output_rank
+                            and len(tuple(result_fact.shape or ())) == output_rank
+                            and all(int(extent) > 0
+                                    for extent in result_fact.shape)
+                            and tuple(result.shape or ()) in {
+                                (), tuple(result_fact.shape),
+                            }
+                        )
+                        if static_result:
+                            # The occurrence is a view of the posted fact.
+                            result.shape = tuple(map(int, result_fact.shape))
+                            incumbent = tensor_table.by_id(int(result.id))
+                            if incumbent is None:
+                                register_tensor(
+                                    result, storage="temporary",
+                                    metadata_state="static",
+                                )
+                            elif incumbent.metadata_state != "static":
+                                tensor_table.tensors[int(result.id)] = (
+                                    dataclasses.replace(
+                                        incumbent, metadata_state="static",
+                                        shape=tuple(map(int, result.shape)),
+                                        shape_value_id=None,
+                                        rank_value_id=None,
+                                        element_count_value_id=None,
+                                    )
+                                )
+                        if output_rank and not static_result:
                             result.accounting = {
                                 **dict(result.accounting or {}),
                                 "tensor_metadata_state": "dynamic",
@@ -15114,7 +17065,7 @@ def lower_tensor_calls_to_repository_ssa(
                         }
                         and binding.ssa_value.row == (scope, int(source.id))
                     )
-                    if (
+                    scan_admitted = not (
                         source_fact is None or result_fact is None
                         or source_fact.physical_dtype not in {
                             "float64", "int64",
@@ -15135,18 +17086,19 @@ def lower_tensor_calls_to_repository_ssa(
                         or normalized_axis is None
                         or not 0 <= normalized_axis < source_rank
                         or not private_dynamic_result(result)
-                        or (not can_mint_input and not (
-                            source_descriptor is not None
-                            and source_descriptor.metadata_state == "dynamic"
-                            and len(booked_ids) == 3
-                            and all(type(identity) is int
-                                    for identity in booked_ids)
-                        ))
-                    ):
+                    )
+                    has_input_geometry = can_mint_input or (
+                        source_descriptor is not None
+                        and source_descriptor.metadata_state == "dynamic"
+                        and len(booked_ids) == 3
+                        and all(type(identity) is int for identity in booked_ids)
+                    )
+                    if not scan_admitted or not has_input_geometry:
                         shortfalls.append(TensorSSALoweringShortfall(
                             function_name, block_name, operation,
                             "runtime cumsum lacks exact physical span, axis, "
                             "input geometry or private output proof",
+                            pending_scan_result=int(result.id) if scan_admitted else None,
                         ))
                         rewritten.append(instruction)
                         continue
@@ -15345,6 +17297,42 @@ def lower_tensor_calls_to_repository_ssa(
                             data_args = list(stacked)
                             source = data_args[0]
                     operand_shape = tuple(source.shape or ())
+                    # Program: ``rows = [f(v1, v2) for v1, v2 in active_edges]``
+                    # then ``AbstractTensor.mean(AbstractTensor.stack(rows),
+                    # dim=0)``.  The one operand is the comprehension's
+                    # resident arena (its ``sequence_id`` is its own value id;
+                    # rows (3,) float64; dynamic; live length in the region's
+                    # ``sequence_length_for`` formal).  Wrong
+                    # record: it was read below as ONE member of shape (3,),
+                    # so the result was one row and the mean returned row 0
+                    # for every length (silent; LLVM).  Rule: a resident
+                    # arena operand is the whole member list.  Until this law
+                    # reads the live length, refuses the empty list and
+                    # copies the dense rows, the stack is refused by name.
+                    #
+                    # Program: ``values = [x[i, 0] * 2.0 for i in range(n)]``
+                    # then ``AbstractTensor.stack(values, dim=0)``.  The rows
+                    # are 0-d, so the stated ``dim`` (a trailing 0-d integer)
+                    # is not stripped above and two operands arrive.  Wrong
+                    # record: the rule asked for exactly one operand, so the
+                    # arena and the axis were stacked as two scalar members
+                    # (``stack_double`` count 2, result (2,); issue
+                    # 2a9058c4).  Rule: the first operand being a resident
+                    # arena decides, whatever trails it.
+                    arena_accounting = dict(source.accounting or {})
+                    resident_rows = bool(
+                        arena_accounting.get("sequence_id") is not None
+                        and int(arena_accounting["sequence_id"]) == int(source.id)
+                        and str(
+                            arena_accounting.get("tensor_metadata_state") or ""
+                        ) == "dynamic"
+                    )
+                    if resident_rows:
+                        shortfalls.append(TensorSSALoweringShortfall(
+                            function_name, block_name, operation,
+                            "stack over a resident sequence has no physical "
+                            "law: its live length and dense rows are not read",
+                        ))
                     statically_known = (
                         bool(operand_shape)
                         or all(
@@ -15352,7 +17340,7 @@ def lower_tensor_calls_to_repository_ssa(
                             for operand in data_args
                         )
                     )
-                    if statically_known and all(
+                    if not resident_rows and statically_known and all(
                         tuple(operand.shape or ()) == operand_shape
                         for operand in data_args
                     ):
@@ -15581,10 +17569,165 @@ def lower_tensor_calls_to_repository_ssa(
                             joined = target
                             position += part_extent
 
+                elif (
+                    operation == "where" and len(data_args) == 3
+                    and select_geometry is not None
+                    and not all(
+                        (operand_fact := posted_ssa_value_fact(
+                            function, int(operand.id), book=book,
+                        )) is not None
+                        and str(operand_fact.physical_dtype or "").casefold()
+                        in _FLOAT_KERNEL_DTYPES
+                        for operand in (*data_args, result)
+                    )
+                ):
+                    # The kernel's dtype is part of its identity
+                    # (``_reference_kernel_lacks_dtype``): ``where_double``
+                    # stands for the selection only when its condition, both
+                    # arms and its result are float. Region 7's mask is the
+                    # bool span region 6's ``Le`` wrote; the selection stays
+                    # the instruction, over its booked shared runtime
+                    # geometry, which each backend's span loop spells.
+                    select_physical = posted_ssa_value_fact(
+                        function, int(result.id), book=book,
+                    )
+                    # Its element class is the promotion of the two value
+                    # arms (the selection law), settled on its dtype before
+                    # any physical storage exists; the carrier posts that.
+                    select_dtype = (
+                        str(select_physical.physical_dtype)
+                        if select_physical is not None
+                        and select_physical.physical_dtype
+                        else recorded_dtype(result, "where result")
+                    )
+                    if private_dynamic_result(result):
+                        own_dynamic_tensor(
+                            result, select_geometry[0][2], select_dtype, prefix,
+                        )
+                    # Program: declared Sum; region 8 reduces this selection
+                    # along its runtime axis. Wrong record: a declared tensor
+                    # operation's stamp leaves its element class to its law,
+                    # and nothing posted the selection's physical row, so the
+                    # reduction saw an untyped span. Rule: the selection's
+                    # booked extent row (and its owned carrier, if any) state
+                    # its physical span: its element class over the operands'
+                    # rank.
+                    from .concordance_declarations import (
+                        TENSOR_ELEMENTWISE_EXTENT_BINDING as _SELECT_EXTENT,
+                        TENSOR_OWNED_HEAP_BINDING as _SELECT_HEAP,
+                        TENSOR_SSA_LOWERING as _SELECT_STAGE,
+                    )
+                    from .ssa_record_return_state import (
+                        function_scope_of as _select_scope,
+                        revise_ssa_value as _revise_select,
+                    )
+                    select_row = (
+                        _select_scope(function), function.name, int(result.id),
+                    )
+                    select_sources = tuple(
+                        cell for cell in (
+                            book.latest_ref(_SELECT_EXTENT, select_row),
+                            book.latest_ref(_SELECT_HEAP, select_row),
+                        ) if cell is not None
+                    )
+                    select_rank = next((
+                        fact.rank for operand in data_args
+                        if (fact := posted_ssa_value_fact(
+                            function, int(operand.id), book=book,
+                        )) is not None and fact.storage == "span"
+                    ), None)
+                    if (select_sources and type(select_rank) is int
+                            and (select_physical is None
+                                 or not select_physical.physical_dtype)):
+                        _revise_select(
+                            function, result.id, dtype=select_dtype,
+                            shape=tuple(result.shape or ()),
+                            stage=_SELECT_STAGE, sources=select_sources,
+                            book=book, physical={
+                                "physical_dtype": select_dtype,
+                                "storage": "span", "rank": select_rank,
+                            },
+                        )
+                    # The extent row was posted before the selection's own
+                    # physical revision above; concord that same geometry
+                    # again citing the result's current cell, as the binary
+                    # path re-concords its extent row from the final Call.
+                    from .ssa_record_return_state import (
+                        ssa_value_identity_cell as _select_cell_of,
+                    )
+                    select_extent = book.latest_ref(_SELECT_EXTENT, select_row)
+                    select_cell = _select_cell_of(
+                        function, int(result.id), book=book,
+                    )
+                    if (select_extent is not None and select_cell is not None
+                            and select_cell not in {
+                                cause for cause, _stage
+                                in book.edges_into(select_extent)
+                            }):
+                        from .identity_concordance import (
+                            Derived as _SelectDerived, Mode as _SelectMode,
+                        )
+                        book.post(
+                            _SELECT_EXTENT, select_row,
+                            book.page(_SELECT_EXTENT).cell(
+                                select_extent.row, select_extent.column,
+                            ),
+                            stage=_SELECT_STAGE,
+                            provenance=_SelectDerived(tuple(dict.fromkeys((
+                                select_extent,
+                                *(cause for cause, _stage
+                                  in book.edges_into(select_extent)),
+                                select_cell,
+                            )))),
+                            mode=_SelectMode.CONCORD,
+                        )
+                    rewritten.extend(prefix)
+                    rewritten.append(instruction)
+                    continue
                 elif operation == "where" and len(data_args) == 3:
                     count = need_count(result, result_count)
                     conformed = []
                     for operand in data_args:
+                        if select_geometry is not None:
+                            # The shared runtime geometry: a span operand is
+                            # already that extent; a rank-0 operand is filled
+                            # into a temporary of the same runtime geometry.
+                            operand_fact = posted_ssa_value_fact(
+                                function, int(operand.id), book=book,
+                            )
+                            if count is None or operand_fact is None:
+                                conformed = []
+                                break
+                            if operand_fact.storage == "span":
+                                conformed.append(operand)
+                                continue
+                            scalar = operand
+                            payload = constants.get(int(operand.id))
+                            if (
+                                isinstance(payload, (int, float))
+                                and not isinstance(payload, bool)
+                                and str(operand.dtype or "").casefold()
+                                != "float64"
+                            ):
+                                scalar, scalar_def = constant(
+                                    float(payload), "float64"
+                                )
+                                prefix.append(scalar_def)
+                            temporary = fresh(
+                                dtype=recorded_dtype(result, "where result"),
+                                shape=(),
+                            )
+                            register_tensor(
+                                temporary, storage="temporary",
+                                metadata_state="dynamic",
+                                extent_values=tuple(select_geometry[0]),
+                            )
+                            emitted.append(call(
+                                "fill_double", [temporary, scalar, count],
+                                temporary, instruction, output_argument=0,
+                            ))
+                            conformed.append(temporary)
+                            continue
                         if tuple(operand.shape or ()) == tuple(result.shape or ()):
                             # ``where_double`` reads DOUBLE buffers.  A
                             # shape-matched scalar literal of another dtype
@@ -16052,6 +18195,42 @@ def lower_tensor_calls_to_repository_ssa(
                     # has its dtype (``_reference_kernel_lacks_dtype``).
                     if unary_geometry is not None:
                         post_unary_geometry(operation, source, result, unary_geometry)
+                    # Program: declared Sum; region 6's ``Le(k_axis, n - 1)``
+                    # is a bool span over the index axis's runtime geometry,
+                    # consumed by region 7. Wrong record: the kept
+                    # instruction's result had no storage of its own, so the
+                    # caller sized a frame slot it cannot measure. Rule: as
+                    # for the kept int64 lane above, a private runtime-sized
+                    # result is bound to its caller-owned heap carrier over
+                    # its booked count, in its own physical element class.
+                    from .concordance_declarations import (
+                        TENSOR_ELEMENTWISE_EXTENT_BINDING,
+                    )
+                    from .ssa_record_return_state import (
+                        function_scope_of, posted_ssa_value_fact,
+                    )
+                    kept_count = (
+                        mixed_runtime_geometry[int(result.id)] if checked_float_equal
+                        else unary_geometry[0][2] if unary_geometry is not None
+                        else scalar_geometry[2][0][2]
+                        if scalar_geometry is not None
+                        and book.latest_ref(
+                            TENSOR_ELEMENTWISE_EXTENT_BINDING,
+                            (function_scope_of(function), function.name,
+                             int(result.id)),
+                        ) is not None
+                        else None
+                    )
+                    kept_physical = posted_ssa_value_fact(
+                        function, int(result.id), book=book,
+                    )
+                    if (kept_count is not None and kept_physical is not None
+                            and kept_physical.physical_dtype
+                            and private_dynamic_result(result)):
+                        own_dynamic_tensor(
+                            result, kept_count, str(kept_physical.physical_dtype),
+                            prefix,
+                        )
                     rewritten.extend(prefix)
                     rewritten.append(instruction)
                     continue

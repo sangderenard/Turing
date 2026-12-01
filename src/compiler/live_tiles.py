@@ -2234,7 +2234,33 @@ def tile_identity_page(page, arena):
     """
     if page.__dict__.get("_live_tile_owner") is arena:
         return
+    state = page.__dict__
+    if state.get("_packed") and "kind" in state:
+        # Packed edge records (``packed_edges``): their tables are views of
+        # ctypes chunks, not dictionaries a tile map could adopt.
+        return
     from .identity_spill import SPILLABLE_ATTRS
+    if state.get("_packed"):
+        # A packed page (``packed_pages``) under memory pressure joins the
+        # writable tiles as every page does: each table is adopted from its
+        # view, one table at a time, and the page reads and writes through
+        # the tiled tables as a dictionary-form page.
+        from .identity_concordance import unpack_cell_page
+
+        tables = {}
+        for name in SPILLABLE_ATTRS:
+            view = state[name]
+            plain = (list(view) if name == "columns"
+                     else {key: value for key, value in view.items()})
+            tables[name] = arena.manage(plain, progress=(
+                "adopt-identity-table-entries",
+                f"Identity page {page.name}: {name} entries",
+            ))
+            del plain
+        state["_live_tile_owner"] = arena
+        unpack_cell_page(page, tables)
+        arena.categories.add("IdentityBook.writable-tables")
+        return
     page.__dict__["_live_tile_owner"] = arena
     for name in SPILLABLE_ATTRS:
         # A page is only the outer unit.  Its tables can contain millions of

@@ -229,6 +229,9 @@ _C_MATH_INTRINSICS = {
     "asin": "asin", "acos": "acos", "atan": "atan",
     "sinh": "sinh", "cosh": "cosh",
     "asinh": "asinh", "acosh": "acosh", "atanh": "atanh",
+    # ``binary_value``'s atan2 arm (repository kernel, the LLVM lane's
+    # ``@atan2``): C spells the same libm call.
+    "atan2": "atan2",
 }
 
 #: Python's ``%`` and ``//`` are FLOORED -- the remainder carries the
@@ -1026,9 +1029,19 @@ def _scalar_c_type(dtype) -> str:
         # Conceptual None's existing inert scalar carrier; not a numeric dtype.
         return "double"
     layout = dtype_layout(name)
-    # Scalar float32 arithmetic deliberately uses the native lane's double
-    # register contract. Its span storage remains float below.
-    return "double" if layout.name == "float32" else layout.c_storage_type
+    # A float32 scalar's register is the work contract's
+    # ``float32_scalar_register``: ``float32`` (the default) computes it as
+    # float; ``float64`` keeps the earlier double register.  A float16
+    # scalar uses the lane's double register (as the LLVM lane does).  Span
+    # storage stays float / _Float16 under both.
+    if layout.name == "float16":
+        return "double"
+    if layout.name == "float32":
+        from .work_contract import active_contract
+
+        if active_contract().float32_scalar_register == "float64":
+            return "double"
+    return layout.c_storage_type
 
 
 def _unsigned_c_type(dtype) -> str:
@@ -1062,7 +1075,7 @@ def supported_scalar_operations() -> frozenset[str]:
         | {"Copysign"}
         | {
             "Cast", "CastLike", "cast_like", "Select", "Not", "LNot",
-            "SExt", "ZExt", "Trunc", "UiToFp", "SiToFp", "FpToSi",
+            "SExt", "ZExt", "Trunc", "UiToFp", "SiToFp", "FpToSi", "BitCast",
             "SIToFP", "FPToSI", "FpToUi", "ULt", "ULe", "UGt", "UGe", "Invert", "Max",
             "Min", "Pow", "Exp", "Log", "Sin", "Cos",
         }
@@ -1305,13 +1318,12 @@ class CModuleExecution:
         try:
             self.artifact.reset_validation_error()
             self.artifact.entry()(self._pointers, self._extents)
-            validation_error = self.artifact.take_validation_error()
-            if validation_error:
-                from .native_faults import validation_fault
+            if self.artifact.needs_validation_runtime:
+                from .native_faults import check_native_validation
 
-                raise validation_fault(
-                    validation_error,
-                    f"native tile runtime validation failed with code {validation_error}",
+                check_native_validation(
+                    self.artifact._library, self.artifact.take_validation_error,
+                    "native tile runtime",
                 )
             if self.artifact.external_slots:
                 from .external_functions import check_external_faults
@@ -1415,6 +1427,10 @@ class CModuleArtifact:
     linked_libraries: tuple[tuple[str, str], ...] = ()
     linked_objects: tuple[tuple[str, str], ...] = ()
     needs_validation_runtime: bool = False
+    #: Root formals this artifact allocates as its own frame storage (zeroed
+    #: or relocated, never a public buffer).  A caller value fed for one of
+    #: them would be silently discarded, so ``prepare_execution`` refuses it.
+    private_root_formals: tuple[int, ...] = ()
     #: Declared externals this module calls through its exported slot table
     #: (``external_functions.external_slot_rows``); the host fills them at
     #: load with ``external_functions.bind_external_slots``.
@@ -1722,6 +1738,21 @@ class CModuleArtifact:
         import numpy as np
 
         feed_values = {int(key): value for key, value in dict(feeds or {}).items()}
+        # Program: ``def root(a: int64)`` while ``a`` was misjoined to a
+        # record view.  Wrong record: ``a`` became zero-filled private frame
+        # storage, the fed 5 was dropped without a word, and root returned
+        # 1.  Rule: zero-filling a formal nobody passes is the frame's own
+        # business; a value the caller hands is never discarded for it.
+        discarded = sorted(
+            value_id for value_id in feed_values
+            if value_id in set(self.private_root_formals)
+        )
+        if discarded:
+            raise ValueError(
+                f"root formal(s) {discarded} of {self.name} are private frame "
+                "storage of this artifact, not public buffers; the fed "
+                "value(s) would be discarded and the frame zero-filled"
+            )
         shape_overrides = {
             int(key): tuple(map(int, value))
             for key, value in dict(shapes or {}).items()
@@ -2282,29 +2313,9 @@ def _linked_frame_sequences(module: Any, function_name: str) -> tuple[Any, ...]:
 
     from dataclasses import replace as _replace
 
-    functions = getattr(module, "functions", {})
     tables = getattr(module, "sequence_tables", {})
-    entry = functions.get(function_name)
-    if entry is None:
-        return ()
-    # Program: ``f(n) * 1000 + f(n + 1)`` where ``f`` appends to its own
-    # list (A6 probe c983).  Wrong record: the bindings were one map keyed
-    # by (callee, formal), first call wins, so the second call's hoisted
-    # capacity cell was never published and its append reported full
-    # (validation 75).  Rule: each call is its own binding context; a
-    # callee's sequence is respelled once per call path that reaches it.
-    # (function, {value id -> entry value id}) per call path.
-    contexts = [(function_name, {int(value.id): int(value.id) for value in entry.args})]
-    seen = set()
     linked = []
-    position = 0
-    while position < len(contexts):
-        name, aliases = contexts[position]
-        position += 1
-        key = (name, tuple(sorted(aliases.items())))
-        if key in seen or name not in functions:
-            continue
-        seen.add(key)
+    for name, aliases in _entry_call_contexts(module, function_name):
         if name != function_name:
             table = tables.get(name)
             for sequence in (table.sequences.values() if table is not None else ()):
@@ -2337,6 +2348,39 @@ def _linked_frame_sequences(module: Any, function_name: str) -> tuple[Any, ...]:
                         None if owner is None else aliases.get(int(owner))
                     ),
                 ))
+    return tuple(linked)
+
+
+def _entry_call_contexts(module: Any, function_name: str):
+    """Yield ``(function, {value id -> entry value id})`` per call path.
+
+    The entry function comes first with every formal bound to itself; each
+    reached callee follows with the exact argument-to-formal bindings
+    (``callee_input_ids``) that carry entry storage into it.
+    """
+
+    functions = getattr(module, "functions", {})
+    entry = functions.get(function_name)
+    if entry is None:
+        return
+    # Program: ``f(n) * 1000 + f(n + 1)`` where ``f`` appends to its own
+    # list (A6 probe c983).  Wrong record: the bindings were one map keyed
+    # by (callee, formal), first call wins, so the second call's hoisted
+    # capacity cell was never published and its append reported full
+    # (validation 75).  Rule: each call is its own binding context; a
+    # callee's sequence is respelled once per call path that reaches it.
+    # (function, {value id -> entry value id}) per call path.
+    contexts = [(function_name, {int(value.id): int(value.id) for value in entry.args})]
+    seen = set()
+    position = 0
+    while position < len(contexts):
+        name, aliases = contexts[position]
+        position += 1
+        key = (name, tuple(sorted(aliases.items())))
+        if key in seen or name not in functions:
+            continue
+        seen.add(key)
+        yield name, aliases
         for block in functions[name].blocks.values():
             for instruction in block.instrs:
                 attributes = getattr(instruction, "attributes", None) or {}
@@ -2355,7 +2399,50 @@ def _linked_frame_sequences(module: Any, function_name: str) -> tuple[Any, ...]:
                         callee_aliases.setdefault(int(formal), entry_id)
                 if callee_aliases:
                     contexts.append((str(callee), callee_aliases))
-    return tuple(linked)
+
+
+def _linked_sequence_pointer_cell(module: Any, function_name: str, value_id: int):
+    """Prove a hoisted callee sequence pointer slot in entry storage.
+
+    Program: ``def mk(data): out = bytearray(); for x in data:
+    out.append(x); i = len(out) - 1; return out[i] + 1`` called from
+    ``root`` (issue 773b094f).  Wrong record: ``out``'s column pointer is
+    hoisted into a root formal (``linked_call_frame_storage``), but its
+    pointer-cell proof was looked up only in ``root``'s own sequence table,
+    which never declares ``out``.  A literal index happened to size the arena
+    from the constant address (``out[0]`` -> 1, ``out[2]`` -> 3 pointer
+    cells); a computed index left it unproven
+    (private-root-storage-unproven).  Rule: the callee that declares the
+    sequence proves its pointer slot; the exact call bindings say which
+    entry value is that slot.  Only the pointer cell is sized, never the
+    dynamic payload.
+    """
+
+    from .source_sequence_pointer_cells import (
+        SequencePointerCell, sequence_child_pointer_cell, sequence_pointer_cell,
+    )
+
+    value_id = int(value_id)
+    proofs = []
+    for name, aliases in _entry_call_contexts(module, function_name):
+        if name == function_name:
+            continue
+        for callee_value_id, entry_id in aliases.items():
+            if entry_id != value_id:
+                continue
+            proof = (
+                sequence_pointer_cell(module, name, callee_value_id)
+                or sequence_child_pointer_cell(module, name, callee_value_id)
+            )
+            if proof is not None:
+                proofs.append(proof)
+    if not proofs or len({proof.element_count for proof in proofs}) != 1:
+        return None
+    return SequencePointerCell(
+        value_id,
+        tuple(dict.fromkeys(cell for proof in proofs for cell in proof.proof_cells)),
+        proofs[0].element_count,
+    )
 
 
 def emit_ssa_module_to_c(
@@ -3150,6 +3237,12 @@ def emit_ssa_module_to_c(
 
     precision_present = False
     prototypes: list[str] = []
+    # A fault exit leaves the whole SSA call chain (ssa_fault_exits).
+    from .ssa_fault_exits import (
+        fault_exit_functions as _fault_exit_functions,
+        propagates_fault_after_call as _propagates_fault_after_call,
+    )
+    fault_exits = _fault_exit_functions(module)
     definitions: list[str] = []
     # Outlined deployment lanes (deployment_outlining.py) become native span
     # deploys on the persistent turing_pool. Support text is collected here:
@@ -3818,10 +3911,13 @@ def emit_ssa_module_to_c(
                             from .concordance_declarations import (
                                 TENSOR_SOURCE_OWNED_RETURN,
                             )
-                            from .ssa_record_return_state import function_scope_of
+                            from .ssa_record_return_state import function_scope_of, source_owned_result_position
 
                             source_owned = owned_carrier
                             caller_owned = inherited_callers[0]
+                            authored_position = source_owned_result_position(
+                                record.call, source_owned.tensor_id, caller_owned.tensor_id,
+                            )
                             semantic_projections = tuple(
                                 projection for projection in projections
                                 if int(projection.value.id) == caller_owned.tensor_id
@@ -3857,7 +3953,7 @@ def emit_ssa_module_to_c(
                                     and len(semantic_projections)
                                         == len(carrier_projections) == 1
                                     and semantic_projections[0].position
-                                        == carrier_projections[0].position == 0
+                                        == carrier_projections[0].position == authored_position
                                     and semantic_projections[0].address
                                         is carrier_projections[0].address
                                 ):
@@ -4372,7 +4468,7 @@ def emit_ssa_module_to_c(
                                 ).cell(geometry_cell.row, geometry_cell.column)
                                 geometry_ids = (
                                     tuple(map(int, geometry_fact[-3:]))
-                                    if isinstance(geometry_fact, tuple) and len(geometry_fact) in (5, 6)
+                                    if isinstance(geometry_fact, tuple) and len(geometry_fact) in (5, 6, 7)
                                     else ()
                                 )
                                 descriptor_ids = (
@@ -4651,6 +4747,14 @@ def emit_ssa_module_to_c(
                 expression = (
                     f"{_BINARY_MATH[op.casefold()]}"
                     f"({elements[0]}, {elements[1]})"
+                )
+            elif op in {"where", "Select"} and len(elements) == 3:
+                # A kept selection (its Boolean mask is not a double
+                # kernel's operand, rule of 2026-11-18) is one select per
+                # element, as the LLVM lane's span loop spells it.
+                expression = (
+                    f"(({elements[0]}) ? ({result_type})({elements[1]}) "
+                    f": ({result_type})({elements[2]}))"
                 )
             elif op == "Neg" and len(elements) == 1 and integral:
                 # Negation through the unsigned type, as Add/Sub/Mul above:
@@ -5209,6 +5313,22 @@ def emit_ssa_module_to_c(
                 if source is None:
                     source = addresses.get(output_id)
                 if (
+                    source_id in formal_ids
+                    and destination == f"v{source_id}"
+                    and source == destination
+                ):
+                    # Program: free ``use(s: S, hi)`` stores ``s.check`` then
+                    # ``return s.check`` (issue 8a534b86, case 8ff71a32).
+                    # Ret names the resident in/out field formal 2 itself,
+                    # and its output port is that same caller-owned cell.
+                    # Wrong record: the scalar-proof branch below rendered
+                    # the formal's expression -- a span pointer under its
+                    # call rank -- into its own cell, storing the address
+                    # over the written value.  Rule: a formal that still
+                    # lives at its incoming address and is published into
+                    # that address is already published.
+                    continue
+                if (
                     (source is None or source == destination)
                     and destination is not None
                     and physical_book is not None
@@ -5514,6 +5634,26 @@ def emit_ssa_module_to_c(
                     instruction.attributes.get("tensor_operation")
                     or instruction.op
                 )
+                if op == "ExceptionPending":
+                    # A protected failure site's exit test: read the native
+                    # error slot the site's operator reports to.  The source
+                    # contract is the reducer's ``source_failure_site`` row.
+                    from .concordance_declarations import C_FAILURE_EXIT
+                    from .identity_concordance import Derived, Mode
+                    site = instruction.attributes.get("failure_site_cell")
+                    if site is None:
+                        shortfalls.append(CEmissionShortfall(op, "failure exit has no failure-site contract"))
+                        continue
+                    result_id = int(instruction.res.id)
+                    body.append(f"        uint8_t t{result_id} = turing_validation_error_pending() != 0u;")
+                    expressions[result_id] = f"t{result_id}"
+                    policy_cell = emission.post(C_FAILURE_EXIT, (site, fn, result_id),
+                        (op, (), "native_error_slot"), stage=EMISSION_C,
+                        provenance=Derived((site,)), mode=Mode.CONCORD)
+                    span.take(UnitKind.STATEMENT, result=instruction.res, args=instruction.args,
+                              instruction=instruction, extra_cells=(policy_cell,))
+                    span.pending = None
+                    continue
                 if op.startswith("Exception"):
                     from .concordance_declarations import SOURCE_EXCEPTION_OPERATION, C_EXCEPTION_OPERATION
                     from .identity_concordance import Derived, Mode
@@ -7598,6 +7738,17 @@ def emit_ssa_module_to_c(
                             f"call to {callee!r} has an unbound native formal",
                         ))
                         continue
+                    from .ssa_call_operand_extents import (
+                        undersized_call_message, undersized_call_operands,
+                    )
+                    undersized = undersized_call_operands(
+                        module, fn, callee, instruction.args,
+                    )
+                    if undersized:
+                        shortfalls.append(CEmissionShortfall(
+                            "Call", undersized_call_message(callee, undersized),
+                        ))
+                        continue
                     if callee in extent_users:
                         rendered_args.append("extents")
                     invocation = (
@@ -7605,17 +7756,34 @@ def emit_ssa_module_to_c(
                         + ", ".join(rendered_args) + ")"
                     )
                     callee_return_type = function_return_types[callee]
+                    # A fault exit leaves the whole SSA call chain
+                    # (ssa_fault_exits): the callee may have left without
+                    # writing its outputs.
+                    fault_check = ()
+                    if _propagates_fault_after_call(
+                        module, fn, callee, fault_exits,
+                    ):
+                        prototype = "uint32_t turing_validation_error_pending(void);"
+                        if prototype not in prototypes:
+                            prototypes.append(prototype)
+                        needs_validation_runtime = True
+                        fault_check = (
+                            "        if (turing_validation_error_pending()) "
+                            f"goto cleanup_{_c_symbol(fn)};",
+                        )
                     if callee_return_type != "void" and instruction.res is not None:
                         result_id = int(instruction.res.id)
                         body.append(
                             f"        const {callee_return_type} t{result_id} = "
                             f"{invocation};"
                         )
+                        body.extend(fault_check)
                         expressions[result_id] = f"t{result_id}"
                         if _is_integer_dtype(instruction.res.dtype):
                             integer_ids.add(result_id)
                     else:
                         body.append(f"        {invocation};")
+                        body.extend(fault_check)
                         if instruction.res is not None:
                             output_position = instruction.attributes.get(
                                 "ssa_output_argument"
@@ -7950,7 +8118,9 @@ def emit_ssa_module_to_c(
                     op.casefold(), op,
                 )
                 if (
-                    scalar_likeness(span_op) is not None
+                    (scalar_likeness(span_op) is not None
+                     or (op in {"where", "Select"}
+                         and len(instruction.args) == 3))
                     and (
                         _declared_span_rank(instruction.res) > 0
                         or tuple(instruction.res.shape or ())
@@ -8252,6 +8422,31 @@ def emit_ssa_module_to_c(
                     declared = (
                         f"const {result_type} t{result_id} = "
                         f"({result_type})(({unsigned_type})({args[0]}));"
+                    )
+                elif op == "BitCast" and len(args) == 1:
+                    # Same-width reinterpretation.  The operand is held at its
+                    # dtype's own width (a float32 scalar's double register
+                    # narrows exactly) and its bytes are copied into the
+                    # target type, which is C's defined spelling of a bitcast
+                    # (``memcpy``, never pointer punning).
+                    source_layout = dtype_layout(str(instruction.args[0].dtype).casefold())
+                    bits_layout = dtype_layout(str(instruction.res.dtype).casefold())
+                    if source_layout.byte_size != bits_layout.byte_size:
+                        shortfalls.append(CEmissionShortfall(
+                            op, f"bitcast {instruction.args[0].dtype} to "
+                            f"{instruction.res.dtype} changes width in {fn}"))
+                        continue
+                    result_type = _scalar_c_type(instruction.res.dtype)
+                    if _is_integer_dtype(instruction.res.dtype):
+                        integer_ids.add(result_id)
+                    held, bits = source_layout.c_storage_type, bits_layout.c_storage_type
+                    declared = (
+                        f"{held} t{result_id}_held = ({held})({args[0]}); "
+                        f"{bits} t{result_id}_bits; "
+                        f"(void)memcpy(&t{result_id}_bits, &t{result_id}_held, "
+                        f"sizeof t{result_id}_bits); "
+                        f"const {result_type} t{result_id} = "
+                        f"({result_type})t{result_id}_bits;"
                     )
                 elif op in {
                     "UiToFp", "SiToFp", "SIToFP", "FpToSi", "FPToSI",
@@ -9087,6 +9282,10 @@ def emit_ssa_module_to_c(
                     pointer_cell = sequence_pointer_cell(module, function_name, value_id)
                     if pointer_cell is None:
                         pointer_cell = sequence_child_pointer_cell(module, function_name, value_id)
+                    if pointer_cell is None:
+                        pointer_cell = _linked_sequence_pointer_cell(
+                            module, function_name, value_id,
+                        )
                     if pointer_cell is not None:
                         # The dynamic payload keeps its unknown extent. Only
                         # its exact descriptor's native pointer CELL is sized.
@@ -9187,7 +9386,18 @@ def emit_ssa_module_to_c(
             continue
         if output_id in root_formal_ids and output_id not in owned_storage_names:
             continue
-        if output_id in root_formal_ids and output_id not in set(map(int, watch)):
+        # Program: ``s = S(); return use(s, n)`` where ``use`` writes and
+        # returns ``s.check``.  Wrong record: root returned its private
+        # record-slot formal, the wrapper skipped it as unwatched frame
+        # storage, freed it, and the artifact reported complete with no
+        # buffer carrying the answer.  Rule: a private frame formal that
+        # root RETURNS is a public result; it is copied out like a watched
+        # one.  Other unwatched private formals stay frame business.
+        if (
+            output_id in root_formal_ids
+            and output_id not in set(map(int, watch))
+            and output_id not in returned_values
+        ):
             continue
         if output_id in buffer_order:
             rendered_actuals.append(f"b{buffer_order.index(output_id)}")
@@ -9683,6 +9893,11 @@ def emit_ssa_module_to_c(
             )), stage=EMISSION_C,
         )
     return CModuleArtifact(
+        private_root_formals=tuple(
+            int(formal.id) for formal in root.args
+            if int(formal.id) in owned_storage_names
+            and int(formal.id) not in buffer_order
+        ),
         external_slots=external_slot_rows(module, slot_functions),
         linked_llvm=tuple(linked_llvm),
         linked_libraries=tuple(linked_libraries),

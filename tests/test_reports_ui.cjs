@@ -35,6 +35,7 @@ class Node {
   await settle();
   assert(requests.some(([url])=>url==='/api/reports/public?offset=0'));
   assert.equal(get('scope').value,'public');
+  assert.equal(get('signin-link').hidden,true,'a signed-in visitor is not offered Sign in');
   assert.equal(get('title').textContent,'<script>untrusted</script>');
   assert.equal(get('body').textContent,'<img onerror=bad>');
   get('visibility').value='public'; get('visibility').handlers.change();
@@ -57,3 +58,23 @@ class Node {
   assert(requests.some(([url])=>url==='/api/reports/'+id));
   console.log('Report UI request/state checks passed: public default, inert text, sign-off, cancel, repeated click, navigation race, readback.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
+// Signed-out controls: "Sign in" stays visible when /api/account/me has no
+// account, and when the lookup itself fails. An unconditional hide fails here.
+for (const [label, me] of [['no account', {ok:true, value:{account:null}}],
+                           ['failed lookup', {ok:false, status:401, value:{error:'signed out'}}]]) {
+  (async () => {
+    const nodes = new Map(), get = id => { if (!nodes.has(id)) nodes.set(id,new Node()); return nodes.get(id); };
+    get('scope').value='public';
+    const context = {document:{getElementById:get,createElement:()=>new Node()},
+      location:{hash:''}, window:{addEventListener(){}},
+      fetch:async url => {
+        if (url==='/api/account/me') return {ok:me.ok,status:me.status||200,json:async()=>me.value};
+        if (url==='/api/whoami') return {ok:true,json:async()=>({role:'guest'})};
+        return {ok:true,json:async()=>({reports:[],next_offset:null})};
+      }};
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../examples/meowdoku/web/reports.js'),'utf8'),context);
+    for (let i=0;i<8;i++) await new Promise(setImmediate);
+    assert.equal(get('signin-link').hidden,false,`a signed-out visitor keeps Sign in (${label})`);
+    console.log(`Report UI signed-out check passed: Sign in stays visible (${label}).`);
+  })().catch(error=>{console.error(error);process.exitCode=1;});
+}

@@ -427,7 +427,7 @@ class AbstractTensor:
     def sign(self):
         return self._apply_operator("sign", self, None)
 
-    def abs(self):
+    def abs(self) -> "AbstractTensor":
         return self._apply_operator("abs", self, None)
 
     def __abs__(self):
@@ -3303,6 +3303,8 @@ from .abstraction_methods.indexing import (
     unravel_index as indexing_unravel_index,
     gather,
     scatter,
+    atomic_add,
+    atomic_or,
 )
 
 
@@ -3451,6 +3453,8 @@ AbstractTensor.unravel_index = staticmethod(indexing_unravel_index)
 AbstractTensor.gather = gather
 AbstractTensor.scatter = scatter
 AbstractTensor.scatter_row = scatter_row
+AbstractTensor.atomic_add = atomic_add
+AbstractTensor.atomic_or = atomic_or
 AbstractTensor.random_tensor = staticmethod(random_tensor)
 
 # --- Creation helpers: tape + requires_grad + record ------------------------
@@ -3588,9 +3592,17 @@ try:
     AbstractTensor.randoms = staticmethod(_wrap_creation_fn("randoms", AbstractTensor.randoms))
 except Exception:
     pass
+_ARANGE_CREATION_INSTALLATION = None
 try:
-    # Ensure arange/range also support requires_grad + tape and force global tape when requested
-    AbstractTensor.arange = staticmethod(_wrap_creation_fn("arange", AbstractTensor.arange))
+    # Ensure arange/range also support requires_grad + tape and force global tape when requested.
+    _arange_original = AbstractTensor.arange
+    _arange_descriptor = staticmethod(_wrap_creation_fn("arange", _arange_original))
+    AbstractTensor.arange = _arange_descriptor
+    _ARANGE_CREATION_INSTALLATION = (
+        _arange_descriptor, _arange_original, _arange_descriptor.__func__.__code__,
+        _arange_original.__code__, _attach_requires_and_record,
+        _attach_requires_and_record.__code__,
+    )
 except Exception:
     pass
 try:

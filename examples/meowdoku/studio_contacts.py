@@ -95,6 +95,26 @@ def closest_triangle(p, a, b, c):
     return distance, normal, point, valid
 
 
+def closest_triangle_batch(p, a, b, c, ordinal, lane_count):
+    """Nearest authored triangle per particle from a bounded lane batch.
+
+    Positions are (lane_count, 1); triangle vertices and ordinal are (1, M).
+    Equal distances retain the first source triangle, as the scalar walk does.
+    The result is still fed to the fountain wall force by its caller.
+    """
+    distance, normal, _, valid = closest_triangle(p, a, b, c)
+    eligible = valid > 0.0
+    masked = AbstractTensor.where(eligible, distance, distance * 0.0 + 1.0e30)
+    nearest = masked.min(dim=1)
+    nearest_row = nearest.reshape((lane_count, 1))
+    tied = eligible & (masked == nearest_row)
+    first = AbstractTensor.where(tied, ordinal, ordinal * 0.0 + 1.0e30).min(dim=1)
+    chosen = tied & (ordinal == first.reshape((lane_count, 1)))
+    selected = tuple(AbstractTensor.where(chosen, axis, axis * 0.0).sum(dim=1)
+                     for axis in normal)
+    return nearest, selected, as_float(nearest < 1.0e29)
+
+
 def room_planes(p, low, high):
     """Six (signed inward distance, inward normal) pairs for an exact AABB room.
 

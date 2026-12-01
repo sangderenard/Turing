@@ -144,7 +144,7 @@ operator_signatures = {
         'min_outputs': 1, 'max_outputs': 1,
         'concurrency': None, 'allows_inplace': False,
     } for name, count in {
-        'ExceptionNone': 0, 'ExceptionTake': 0,
+        'ExceptionNone': 0, 'ExceptionTake': 0, 'ExceptionPending': 0,
         'ExceptionActive': 1, 'ExceptionMatch': 1, 'ExceptionRaise': 1,
         'ExceptionIndexType': 1, 'ExceptionLength': 1,
     }.items()},
@@ -474,6 +474,15 @@ role_schemas.update({
     'UnaryOp':     {'up': {'op': 1, 'operand': 1}, 'down': {}},
     'Lambda':      {'up': {'args': 1, 'body': 1}, 'down': {}},
     'IfExp':       {'up': {'test': 1, 'body': 1, 'orelse': 1}, 'down': {}},
+    # Program: ``if a < (t := b * 2) and t < c:``.  Wrong record: with no
+    # schema, ``build_graph`` expanded no child of a NamedExpr, so ``b * 2``
+    # had no node, the reducer's NamedExpr branch bound ``t`` to None, and
+    # the read of ``t`` became a free Input (no settled dtype at deployment).
+    # A walrus the hoister moves to an Assign never met this; one inside
+    # ``and``/``or``, a ternary or a comprehension, which it must leave in
+    # place, did.  Rule: a NamedExpr's operands are its target and value,
+    # as an assignment's are.
+    'NamedExpr':   {'up': {'target': 1, 'value': 1}, 'down': {}},
     'Dict':        {'up': {'keys': 'many', 'values': 'many'}, 'down': {}},
     'Set':         {'up': {'elts': 'many'}, 'down': {}},
     'ListComp':    {'up': {'elt': 1, 'generators': 'many'}, 'down': {}},

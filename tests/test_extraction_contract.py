@@ -3,6 +3,8 @@ import contextlib
 import io
 import json
 import math
+import os
+import re
 import time
 from pathlib import Path
 
@@ -342,6 +344,79 @@ def test_clock_readings_return_an_inline_float64_scalar(target, rule_id):
     assert decision.parameters["runtime_owner"] == "shell"
 
 
+def test_frozen_stdlib_definition_is_stdlib_not_repository_source():
+    # os.path.exists is genericpath.exists, whose origin is the pseudo-file
+    # "<frozen genericpath>". Resolved as a path it fell inside the
+    # repository root (ticket b043a7c9, case 6b7d429f).
+    import genericpath
+    from importlib.machinery import FrozenImporter
+
+    spec = genericpath.__spec__
+    if spec.origin != "frozen" or spec.loader is not FrozenImporter:
+        pytest.skip("this interpreter does not freeze genericpath")
+    # genericpath.exists now has its own rule; isfile is from the same
+    # frozen module and still falls to the stdlib default.
+    decision = ExtractionContract(CONTRACT).decide(genericpath.isfile)
+
+    assert decision.subject.classification == "stdlib_python"
+    assert decision.rule_id == "default:stdlib_python"
+    assert decision.action is ExtractionAction.USE_NATIVE
+
+
+def test_path_exists_returns_an_inline_bool_scalar():
+    decision = ExtractionContract(CONTRACT).decide(os.path.exists)
+
+    assert decision.subject.classification == "stdlib_python"
+    assert decision.action is ExtractionAction.USE_NATIVE
+    assert decision.rule_id == "native-genericpath-exists-bool-result"
+    assert decision.parameters["result_dtype"] == "bool"
+    assert decision.parameters["native_abi"] == "cpython-c-api"
+
+
+@pytest.mark.parametrize(
+    ("source", "consumer"),
+    (
+        ("import os\ndef entry():\n    return os.path.exists('x.bin')\n",
+         "Ret"),
+        ("import os\ndef entry():\n"
+         "    if os.path.exists('x.bin'):\n        return 1\n    return 0\n",
+         "CondBr"),
+    ),
+    ids=("returned", "branch_condition"),
+)
+def test_path_exists_lowers_through_the_native_callsite_as_bool(source, consumer):
+    # Ticket b043a7c9 / case 6b7d429f: `return os.path.exists(p)` gave
+    # "Ret returns none", then plan A's "no recorded result_dtype".
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        module, outputs, exports = lower_ast_source_to_ssa(
+            source, "entry", name="path_exists",
+            extraction_contract=ExtractionContract(CONTRACT),
+            progress=lambda _message: None, progress_bars=False,
+        )
+
+    assert exports == ("path_exists__entry",)
+    operations = tuple(
+        instruction
+        for block in module.functions["path_exists__entry"].blocks.values()
+        for instruction in block.instrs
+    )
+    native, = (
+        instruction for instruction in operations
+        if (instruction.attributes or {}).get("external_reference")
+    )
+    assert native.attributes["external_identity"] == "genericpath.exists"
+    assert native.attributes["native_abi"] == "cpython-c-api"
+    assert native.res.dtype == "bool"
+    # The native bool itself is the returned value or the branch condition
+    # (review c6ab461c comments 576 and 578).
+    used, = (
+        instruction for instruction in operations if instruction.op == consumer
+    )
+    assert [value.id for value in used.args] == [native.res.id]
+
+
 def test_wall_clock_return_is_supplied_by_the_native_callsite_as_float64():
     # Ticket b043a7c9 / case 6b7d429f: the contract's result_dtype must reach
     # the lowered program, not stop at ExtractionContract.decide().
@@ -373,6 +448,270 @@ def test_wall_clock_return_is_supplied_by_the_native_callsite_as_float64():
     assert native.res.dtype == "float64"
     ret, = (instruction for instruction in operations if instruction.op == "Ret")
     assert [value.id for value in ret.args] == [returned.id]
+
+
+@pytest.mark.parametrize(
+    "source,expected_identity,expected_count",
+    (
+        ("import time\ndef entry():\n    t = time.time()\n    return t + 1.0\n",
+         "time.time", 1),
+        ("import time\ndef entry():\n"
+         "    t0 = time.perf_counter()\n    return time.perf_counter() - t0\n",
+         "time.perf_counter", 2),
+    ),
+    ids=("wall_clock_plus_constant", "performance_counter_difference"),
+)
+def test_clock_reading_used_in_arithmetic_is_a_float64_host_scalar(
+    source, expected_identity, expected_count,
+):
+    # Ticket b043a7c9 / case 6b7d429f: a use_native float64 result consumed
+    # by arithmetic was refused by _refuse_unsettled_host_scalars as
+    # missing_source_value_class.  The contract's result_dtype now publishes
+    # the call's class, so the arithmetic lowers to a float64 return.  Each
+    # clock read stays its own native call: two perf_counter reads must not
+    # collapse into one (review 753568f5, comment 508).  The whole sequence
+    # of external calls is pinned by identity, so a missing clock read, an
+    # extra unrelated external call or a wrong identity all fail (review
+    # f7b4f6ca, comments 520-523).
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        module, outputs, exports = lower_ast_source_to_ssa(
+            source, "entry", name="clock_arithmetic",
+            extraction_contract=ExtractionContract(CONTRACT),
+            progress=lambda _message: None, progress_bars=False,
+        )
+
+    assert exports == ("clock_arithmetic__entry",)
+    returned, = outputs["clock_arithmetic__entry"]
+    assert returned.dtype == "float64"
+    natives = tuple(
+        instruction
+        for block in module.functions["clock_arithmetic__entry"].blocks.values()
+        for instruction in block.instrs
+        if (instruction.attributes or {}).get("external_reference")
+    )
+    assert tuple(
+        native.attributes["external_identity"] for native in natives
+    ) == (expected_identity,) * expected_count
+    assert all(native.res.dtype == "float64" for native in natives)
+
+
+def test_returned_file_broker_result_is_refused_with_a_named_shortfall():
+    # Ticket b043a7c9 / case 6b7d429f, plan C: the shell runs the file-broker
+    # plan after the entry, so a returned f.write() count has no producer in
+    # the entry.  The refusal must name that cause, not the hidden symptom
+    # "Ret returns none" from final concordance.
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.precompile_to_ssa import SSALoweringIncompleteError
+
+    source = (
+        "def entry(p):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        n = f.write(b'ab')\n"
+        "    return n\n"
+    )
+    with contextlib.redirect_stdout(io.StringIO()), pytest.raises(
+        SSALoweringIncompleteError
+    ) as refused:
+        lower_ast_source_to_ssa(
+            source, "entry", name="file_result",
+            extraction_contract=ExtractionContract(CONTRACT),
+            progress=lambda _message: None, progress_bars=False,
+        )
+
+    message = str(refused.value)
+    assert "shell-file-result" in message
+    assert "file-broker operation 'write'" in message
+    # The callsite is part of the diagnostic contract (review 87abc6dc,
+    # comments 544 and 546): dropping it from the message must fail here.
+    assert re.search(r"file-broker operation 'write' at callsite \d+", message)
+    assert "returns none" not in message
+
+
+def _lower_file_fixture(source, name):
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        return lower_ast_source_to_ssa(
+            source, "entry", name=name,
+            extraction_contract=ExtractionContract(CONTRACT),
+            progress=lambda _message: None, progress_bars=False,
+        )
+
+
+def test_pre_entry_broker_result_consumed_by_arithmetic_is_an_entry_input():
+    # Ticket b043a7c9, case 6b7d429f, piece P2 (invariants 10 to 13).  The
+    # with-scope is the entry's body[0] and reads only a parameter and a
+    # literal, so its plan is pre_entry (P1).  Its consumed write count is
+    # then an int64 entry input named by the plan result `n`, so the `Add`
+    # reads a formal.  Before P2 this fixture was refused as
+    # consumed-file-broker-result (job e74ff1de; fail-before receipt on the
+    # review).  The shell refuses to run such a plan until P3 emits it before
+    # the entry (test_native_shell_refuses_pre_entry_result_promoted_...).
+    source = (
+        "def entry(p):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        n: int = f.write(b'ab')\n"
+        "    return n + 1\n"
+    )
+    module, _outputs, _exports = _lower_file_fixture(
+        source, "file_result_arithmetic",
+    )
+
+    (entry,) = (
+        function for function in module.functions.values()
+        if function.metadata.get("shell_pre_entry_inputs")
+    )
+    (record,) = entry.metadata["shell_pre_entry_inputs"]
+    assert (record["operation"], record["result"]) == ("write", "n")
+    names = dict(entry.metadata["parameter_names"])
+    formal = {int(arg.id): arg for arg in entry.args}[names["n"]]
+    assert formal.dtype == "int64"
+    assert formal.accounting["shell_pre_entry_result"] == "n"
+    (plan,) = module.metadata["shell_io"]["boundary_plans"]
+    assert (plan["function"], plan["phase"]) == ("entry", "pre_entry")
+    # codex, review 2262238a, comment 656: the source `Add` must read the
+    # promoted formal (the consumer operand rewrite in
+    # _lower_shell_pre_entry_results_graph).  The planner moves the Add into a
+    # region the entry calls (job 3a872a2e), so the entry's call must feed
+    # exactly the formal's value id and the region's Add must take that id
+    # as its lhs.
+    (call,) = (
+        instruction for block in entry.blocks.values()
+        for instruction in block.instrs if instruction.op == "Call"
+    )
+    assert tuple(call.attributes["feed_ids"]) == (int(formal.id),)
+    region = module.functions[call.attributes["callee"]]
+    (add,) = (
+        instruction for block in region.blocks.values()
+        for instruction in block.instrs if instruction.op == "Add"
+    )
+    assert int(add.args[add.arg_roles.index("lhs")].id) == int(formal.id)
+
+
+def test_lowered_pre_entry_input_reaches_the_shell_and_is_refused_by_name():
+    # codex, review 0514bd27, comment 644: the shell refusal must be proved on
+    # the real lowered fixture, not on a hand-built ABI.  Job 2d0a56f4 showed
+    # the formal does reach the API as input source_name 'n', but the shell
+    # skipped the plan (plan function 'entry', entry symbol 'fra__entry') and
+    # emitted without refusing.  The published plan now carries the entry's
+    # qualified symbol, and the shell matches on it.
+    from src.compiler.fortran_c_shell import emit_fortran_c_shell_source
+    from src.compiler.ssa_fortran_backend import emit_module
+
+    source = (
+        "def entry(p):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        n: int = f.write(b'ab')\n"
+        "    return n + 1\n"
+    )
+    module, _outputs, exports = _lower_file_fixture(
+        source, "file_result_shell",
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        artifact = emit_module(
+            module, name="file_result_shell", progress=lambda _event: None,
+        )
+    assert artifact.complete, artifact.shortfalls
+    entry = artifact.api.entry_point(exports[0])
+    assert [
+        parameter.source_name for parameter in entry.parameters
+        if parameter.role == "input"
+    ].count("n") == 1
+    (plan,) = artifact.api.metadata["shell_io"]["boundary_plans"]
+    assert (plan["function"], plan["symbol"]) == ("entry", exports[0])
+
+    with pytest.raises(ValueError, match=r"pre-entry boundary plan.*'n'"):
+        emit_fortran_c_shell_source(artifact, entrypoint=exports[0])
+
+
+def test_pre_entry_result_named_like_an_authored_parameter_is_refused():
+    # operator-gpt, review 0514bd27, comment 647; codex comment 649.  The
+    # authored `n` is overwritten before any read, so lowering drops it as
+    # dead (job 2d0a56f4: the only API input named `n` was the promoted
+    # result), so the guard keys on authored names, not on formals.  The shell
+    # feeds caller inputs by source name, so the promoted result must not
+    # take an authored parameter's name either way.
+    control = (
+        "def entry(n, p):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        m: int = f.write(b'ab')\n"
+        "    return m + 1\n"
+    )
+    module, _outputs, _exports = _lower_file_fixture(
+        control, "file_result_authored_control",
+    )
+    (entry,) = (
+        function for function in module.functions.values()
+        if function.metadata.get("shell_pre_entry_inputs")
+    )
+    assert "n" in entry.metadata["authored_parameters"]
+    assert dict(entry.metadata["parameter_names"]).keys() == {"m"}
+
+    source = control.replace("m: int", "n: int").replace("m + 1", "n + 1")
+    with pytest.raises(Exception) as refused:
+        _lower_file_fixture(source, "file_result_authored_collision")
+
+    message = str(refused.value)
+    assert re.search(
+        r"pre-entry shell result 'n' of '\w*entry' has the name of an "
+        r"authored entry parameter",
+        message,
+    )
+
+
+def test_only_the_entry_plan_is_promoted_to_an_entry_input():
+    # Required by codex (review 301e340f, comment 615): a called helper whose
+    # body[0] is its own file scope also records a pre_entry plan, but that
+    # plan never runs before the entry.  Only the entry's plan is promoted;
+    # the helper's consumed count keeps the consumed-file-broker-result
+    # shortfall, and the entry's does not appear in it.
+    from src.compiler.precompile_to_ssa import SSALoweringIncompleteError
+
+    source = (
+        "def helper(q):\n"
+        "    with open(q, 'wb') as g:\n"
+        "        m: int = g.write(b'xyz')\n"
+        "    return m + 2\n"
+        "\n"
+        "\n"
+        "def entry(p, q):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        n: int = f.write(b'ab')\n"
+        "    return n + 1 + helper(q)\n"
+    )
+    with pytest.raises(SSALoweringIncompleteError) as refused:
+        _lower_file_fixture(source, "file_result_helper")
+
+    message = str(refused.value)
+    assert message.count("consumed-file-broker-result") == 1
+    assert "__helper::consumed-file-broker-result" in message
+    assert "__entry::consumed-file-broker-result" not in message
+
+
+def test_effect_only_file_broker_write_is_not_a_consumed_result():
+    # Control for the consumed-file-broker-result rule: a write whose value
+    # nothing reads, and the write reading open's handle, stay inside the
+    # broker plan and must not be classified as consumed.  Job ecd255a6
+    # showed this fixture lowers at c4e06679, so the control requires
+    # successful lowering (review d2344047, comments 563 and 565): any
+    # refusal, whatever it names, fails here.
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    source = (
+        "def entry(p):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        f.write(b'ab')\n"
+        "    return 1\n"
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        lowered = lower_ast_source_to_ssa(
+            source, "entry", name="file_write_effect_only",
+            extraction_contract=ExtractionContract(CONTRACT),
+            progress=lambda _message: None, progress_bars=False,
+        )
+    assert lowered is not None
 
 
 def test_process_graph_retains_filesystem_call_as_a_shell_boundary():

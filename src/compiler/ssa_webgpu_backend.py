@@ -2524,6 +2524,7 @@ class WGSLPassProgram:
     bindings: int = 1                        # lane bindings ``lane0``..; the uniform ``head`` is binding ``bindings``
     slots_per_binding: int = 1               # slot s is in lane binding s // slots_per_binding at element (s % slots_per_binding) * count
     slot_report: tuple = ()                  # (slot, value id, producing op, dispatch defined, dispatch last read): the arena's occupancy
+    entry_sources: tuple[str, ...] = ()      # identical dispatch bodies with their shared binding declarations
 
     @property
     def arena_elements(self) -> int:
@@ -2554,6 +2555,8 @@ def emit_tensor_program_passes(
     iota_args: Sequence[int] = (),
     binding_bytes: int = 256 * 1024 * 1024,
     max_storage_bindings: int = MAX_STORAGE_BINDINGS_PER_STAGE,
+    max_dispatch_instructions: int | None = None,
+    emit_entry_modules: bool = False,
 ) -> WGSLPassProgram:
     """Compute dispatches for a tensor law in the elementwise + gather kernel-call
     form.  Rank-zero formals are uniforms (element 0 of their slot).  Anything
@@ -2561,6 +2564,11 @@ def emit_tensor_program_passes(
     shortfall.  The caller sets the work contract (``fast``: f64 -> f32)."""
 
     from .backend_identities import apply_backend_identities
+
+    if max_dispatch_instructions is not None and (
+        type(max_dispatch_instructions) is not int or max_dispatch_instructions < 1
+    ):
+        raise ValueError("max_dispatch_instructions must be a positive integer or None")
 
     function, lowered_outputs, shortfalls = lower_elementwise_kernel_calls(
         module, function_name, outputs, count=count, allow_gather=True,
@@ -2589,12 +2597,21 @@ def emit_tensor_program_passes(
     seg_of: dict[int, int] = {}              # instr index -> dispatch
     def_seg: dict[int, int] = {i: -1 for i in lane_ids if i in formal_set}
     seg = 0
+    segment_size = 0
     for index, item in enumerate(instrs):
+        # Bound driver-local SSA growth using the existing dispatch/arena
+        # lifetime machinery. This adds a storage boundary, not a different
+        # law or a new evaluator. Gather dependencies retain their barriers.
+        if max_dispatch_instructions is not None and segment_size >= max_dispatch_instructions:
+            seg += 1
+            segment_size = 0
         if str(item.op) == "gather":
             source_id = int(item.args[0].id)
             if def_seg.get(source_id, -1) == seg:
                 seg += 1
+                segment_size = 0
         seg_of[index] = seg
+        segment_size += 1
         if item.res is not None and int(item.res.id) in lane_ids:
             def_seg[int(item.res.id)] = seg
     dispatches = seg + 1
@@ -2785,6 +2802,7 @@ def emit_tensor_program_passes(
             "backend_identities": [d.as_record() for d in identity.decisions],
             "count": n,
             "dispatches": len(entries),
+            "max_dispatch_instructions": max_dispatch_instructions,
             "slots": slots,
             "bindings": bindings,
             "slots_per_binding": spb,
@@ -2803,6 +2821,7 @@ def emit_tensor_program_passes(
         identity.decisions, plan, api, uniform_index, lane_base, tuple(sorted(iota_set & formal_set)),
         bindings, spb,
         slot_report=report,
+        entry_sources=tuple("\n".join([*declarations,"",body]) for body in bodies) if emit_entry_modules else (),
     )
 
 class _CFGFunctionEmitter(_FunctionEmitter):

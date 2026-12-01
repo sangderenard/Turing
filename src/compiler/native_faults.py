@@ -1,11 +1,44 @@
 """Python exceptions a native module reports through ``turing_validation_error``.
 
-The native entry points record one integer code.  A code that stands for a
-Python exception is raised as that exception (still a ``RuntimeError``, so
-callers that caught the generic failure keep catching it).
+The host decodes authored raise packets before interpreting numeric validation
+codes. Prepared calls retain RuntimeError compatibility and carry the source
+exception identity when the native runtime supplied it.
 """
 
 from __future__ import annotations
+
+import ctypes
+from functools import lru_cache
+
+
+# Source raises and the legacy unnamed broadcast-shape fault share this
+# number. Only an authored raise carries an exception identity at this code.
+SOURCE_RAISE = 100
+
+
+class NativeErrorPacket(ctypes.Structure):
+    """The turing_error_packet layout from turing_validation_runtime.h."""
+
+    _fields_ = [
+        ("code", ctypes.c_uint32),
+        ("worker_token", ctypes.c_uint64),
+        ("worker_function", ctypes.c_char_p),
+        ("exception_type", ctypes.c_char_p),
+        ("message", ctypes.c_char_p),
+        ("suppress_context", ctypes.c_uint8),
+    ]
+
+
+@lru_cache(maxsize=32)
+def _packet_reader(library):
+    # Bind independently of consumers that configure the CDLL attribute.
+    try:
+        return ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.POINTER(NativeErrorPacket)
+        )(("turing_validation_error_take_packet", library))
+    except AttributeError:
+        # Older published libraries may only export the numeric ABI.
+        return None
 
 #: ``pop`` from an empty list, or a list read/write outside ``-len <= i < len``.
 LIST_INDEX_OUT_OF_RANGE = 71
@@ -113,6 +146,50 @@ class NativeKeyError(RuntimeError, KeyError):
 
     def __str__(self) -> str:
         return RuntimeError.__str__(self)
+
+
+class NativeTypeError(RuntimeError, TypeError):
+    """TypeError raised by the authored program."""
+
+
+def check_native_validation(library, take_code, runtime_name):
+    """Consume one fault, retaining the authored fields when the DLL has them."""
+    read = _packet_reader(library)
+    packet = NativeErrorPacket()
+    if read is None:
+        code = take_code()
+    else:
+        if not read(ctypes.byref(packet)):
+            return
+        code = packet.code
+    if not code:
+        return
+
+    context = f"{runtime_name} validation failed with code {code}"
+    if code != SOURCE_RAISE or packet.exception_type is None:
+        raise validation_fault(code, context)
+
+    identity = packet.exception_type.decode("utf-8", errors="replace")
+    message = packet.message
+    error_type = {
+        "builtins.ValueError": NativeValueError,
+        "builtins.IndexError": NativeIndexError,
+        "builtins.KeyError": NativeKeyError,
+        "builtins.TypeError": NativeTypeError,
+        "builtins.ZeroDivisionError": NativeZeroDivisionError,
+    }.get(identity, RuntimeError)
+    error = (error_type() if message is None else
+             error_type(message.decode("utf-8", errors="replace")))
+    error.native_exception_type = identity
+    error.native_validation_code = code
+    error.native_worker_token = packet.worker_token
+    error.native_worker_function = (
+        None if packet.worker_function is None else
+        packet.worker_function.decode("utf-8", errors="replace")
+    )
+    error.__suppress_context__ = bool(packet.suppress_context)
+    error.add_note(f"{context} ({identity})")
+    raise error
 
 
 def validation_fault(code: int, runtime_message: str) -> RuntimeError:

@@ -82,7 +82,10 @@ def test_external_table_holder_and_unserializable_fact_are_refused():
               provenance=Novel(root, ()), mode=Mode.CONCORD)
     result = book.compress_pages((declared.name,))
     assert result.refused and not result.compressed
-    assert isinstance(book.page(declared).cells, dict)
+    # The page keeps its uncompressed, writable form (packed records: see
+    # ``packed_pages``; a dictionary page keeps its dict).
+    assert declared.name not in book.compressed_pages()
+    assert not book.page(declared).__dict__.get("_compressed_ram")
 
 
 def test_budget_and_work_contract_wiring(monkeypatch):
@@ -112,8 +115,11 @@ def test_private_provenance_remains_compressed_and_registry_refs_are_exact():
     minted = book.mint_of(source)
     book.compress_pages((declared.name, *PARTITIONED), tile_rows=32)
     compressed = book.compressed_pages()
-    assert "concordance_edge" in compressed
-    assert "concordance_dependents" in compressed
+    # The edge pages are packed records (``packed_edges``), already the
+    # compact form: they are not re-encoded as tiles and stay readable.
+    assert "concordance_edge" not in compressed
+    assert "concordance_dependents" not in compressed
+    assert dict.get(book.pages, "concordance_edge").__dict__.get("_packed")
     assert "concordance_mint" in compressed
     assert book.edges_into(target) == incoming
     assert book.mint_of(source) == minted

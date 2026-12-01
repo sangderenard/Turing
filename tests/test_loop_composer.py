@@ -149,6 +149,63 @@ def test_loop_composer_unrolls_small_static_range():
     assert plan.loop.body_nodes
 
 
+@pytest.mark.parametrize("damage", [None, "missing", "sibling", "unreachable"])
+def test_unrolling_retains_an_early_return_call_and_its_operand(damage):
+    from src.compiler.concordance_declarations import CANONICAL_VALUE, RETURN_SITE_SLOT, RETURN_SITE_UNREACHABLE
+    from src.compiler.identity_concordance import Unresolved, current_identity_book
+    from src.compiler.process_graph_fusion import extract_clean_process_subgraph
+    from src.compiler.ssa_record_return_state import return_site_cells
+
+    graph = _function_graph(
+        "def header(x):\n"
+        "    return x + 1\n"
+        "def kernel(n):\n"
+        "    if n == 0:\n"
+        "        return header(0)\n"
+        "    result = n\n"
+        "    for index in range(2):\n"
+        "        result = result + index\n"
+        "    return result\n",
+        "kernel",
+    )
+    original = graph
+    graph = extract_clean_process_subgraph(original, original.G)
+    call, = (
+        node for node, data in graph.G.nodes(data=True)
+        if isinstance(expr := data.get("expr_obj"), ast.Call)
+        and ast.unparse(expr.func) == "header"
+    )
+    assert call not in graph.roots
+    slots = graph.G.graph["return_slot_values"]
+    site, = (site for site, values in slots.items() if tuple(values) == (call,))
+    if damage:
+        # Preserve the numeric projection as a worker would. It cannot
+        # establish liveness if this exact copy's evidence is damaged.
+        graph.G.graph["return_slot_values"] = dict(slots)
+        book = current_identity_book()
+        scope = graph.G.graph["lexical_read_scope"]
+        row = (scope, return_site_cells(graph.G.graph)[site], 0)
+        slot = book.latest_ref(RETURN_SITE_SLOT, row)
+        broken = None
+        if damage == "sibling":
+            sibling = extract_clean_process_subgraph(original, original.G)
+            broken = book.latest_ref(CANONICAL_VALUE, (sibling.G.graph["lexical_read_scope"], call))
+        elif damage == "unreachable":
+            broken = Unresolved(RETURN_SITE_UNREACHABLE, (slot,))
+        book.page(RETURN_SITE_SLOT)._stamp(row, slot.column, broken)
+    operands = tuple(graph.G.nodes[call]["parents"])
+    callee = graph.G.nodes[call]["attributes"]["callee_ref"]
+    plans = _glsl_composer().discover(graph)
+    assert plans and evaporate_unrolled_loops(graph, plans) == plans
+    if damage:
+        assert call not in graph.G
+        return
+    assert tuple(graph.G.graph["return_slot_values"][site]) == (call,)
+    assert graph.G.nodes[call]["attributes"]["callee_ref"] == callee
+    assert tuple(graph.G.nodes[call]["parents"]) == operands
+    assert all(graph.G.has_edge(parent, call) for parent, _role in operands)
+
+
 def test_static_unroll_clones_authored_calls_with_exact_argument_edges():
     graph = _function_graph(
         "def selected(parts, index):\n"
@@ -188,6 +245,53 @@ def test_static_unroll_clones_authored_calls_with_exact_argument_edges():
         if role == "arg:1"
     )
     assert graph.G.nodes[index_id]["constant"] == 1
+
+
+def test_unroll_copies_each_call_return_projection_with_its_call():
+    from src.common.tensors.topological_reducer import node_identity_cell
+    from src.compiler.concordance_declarations import CALLSITE_RETURN_MEMBER
+    from src.compiler.glsl_deployment_strategy import _publish_callsite_return_members
+    from src.compiler.identity_concordance import current_identity_book
+
+    graph = _function_graph(
+        "def pair(x, modulus):\n"
+        "    return x + modulus, x * modulus\n"
+        "def kernel(x):\n"
+        "    return [pair(x, modulus) for modulus in (3, 5)]\n",
+        "kernel",
+    )
+    call_id, = (
+        i for i, data in graph.G.nodes(data=True)
+        if isinstance(data.get("expr_obj"), ast.Call)
+        and ast.unparse(data["expr_obj"].func) == "pair"
+    )
+    descriptor = {"shape": (), "dtype": "int64", "rank": 0}
+    call_cell = node_identity_cell(graph, call_id)
+    _publish_callsite_return_members(
+        graph, call_id, (descriptor, descriptor), "tuple",
+        return_cells=((call_cell,), (call_cell,)),
+    )
+    plans = _glsl_composer().discover(graph)
+    assert plans and evaporate_unrolled_loops(graph, plans) == plans
+
+    copies = [
+        i for i, data in graph.G.nodes(data=True)
+        if (data.get("attributes") or {}).get("unrolled_from") == call_id
+    ]
+    assert len(copies) == 2
+    scope = graph.G.graph["lexical_read_scope"]
+    book = current_identity_book()
+    all_members = set()
+    for copy_id in copies:
+        leaves = graph.G.nodes[copy_id]["attributes"]["aggregate_leaf_value_ids"]
+        assert len(leaves) == 2
+        assert all_members.isdisjoint(leaves)
+        all_members.update(leaves)
+        for index, leaf in enumerate(leaves):
+            assert leaf in graph.G
+            parents = graph.G.nodes[leaf]["parents"]
+            assert [parent for parent, role in parents if role == "base"] == [copy_id]
+            assert book.latest_ref(CALLSITE_RETURN_MEMBER, (scope, copy_id, index, leaf))
 
 
 def test_unrolled_literal_keeps_its_exact_copy_local_concordance_fact():
@@ -1788,6 +1892,114 @@ def test_nested_zip_target_type_derives_from_exact_call_member_cell():
     assert _tensor_descriptor(graph, tag_id) == {
         "shape": (), "dtype": "int64", "rank": 0,
     }
+
+
+@pytest.mark.parametrize("case", (
+    "pair", "mixed_append", "scalar_append", "extra_write", "hidden_use",
+))
+def test_authored_zip_pair_layout_requires_every_live_use(monkeypatch, case):
+    from pathlib import Path
+
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.compiler import glsl_deployment_strategy as planner
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.identity_concordance import (
+        committed_sequence_row_layout,
+        concordant_shape_transformation_state,
+        shape_scope_of,
+    )
+    from src.compiler.loop_composer import exact_zip_projected_iterable_bindings
+    from src.compiler.process_graph_facts import operands
+
+    source = """
+def root(edge_pairs: AbstractTensor, edge_midpoints: AbstractTensor):
+    active_edges = []
+    for edge_idx, (v1, v2) in enumerate(edge_pairs):
+        v1 = int(v1)
+        v2 = int(v2)
+        if v1 != v2:
+            active_edges.append((v1, v2))
+    total = 0
+    for midpoint, edge in zip(edge_midpoints, active_edges):
+        total = total + edge[0] + edge[1]
+    return total
+"""
+    after_appends = {
+        "mixed_append": "        else:\n            active_edges.append((float(v1), v2))\n    total = 0",
+        "scalar_append": "        else:\n            active_edges.append(v1)\n    total = 0",
+        "extra_write": "    active_edges.insert(0, (5, 6))\n    total = 0",
+        "hidden_use": "    total = len(active_edges)",
+    }
+    if case in after_appends:
+        source = source.replace("    total = 0", after_appends[case])
+
+    class Observed(Exception):
+        pass
+
+    original = planner._publish_exact_zip_loop_target_descriptors
+
+    def observe(graph):
+        G = graph.G
+        for loop, data in G.nodes(data=True):
+            expression = data.get("expr_obj")
+            if not isinstance(expression, ast.For) or not (
+                isinstance(expression.iter, ast.Call)
+                and isinstance(expression.iter.func, ast.Name)
+                and expression.iter.func.id == "zip"
+            ):
+                continue
+            iterable, = (parent for parent, role in data["parents"] if role == "iterable")
+            bindings = exact_zip_projected_iterable_bindings(
+                graph, loop, iterable, data["attributes"]["loop_target_bindings"].items(),
+                f"iteration_{loop}",
+            )
+            sequence, target, _, projection = bindings[1]
+            assert projection is None
+            if case == "hidden_use":
+                (consumer, role), = (
+                    (child, role) for child, role in G.nodes[sequence]["children"]
+                    if G.nodes[child].get("attributes", {}).get("extraction_identity") == "builtins.len"
+                )
+                operand_fact, _ = operands(graph, consumer)
+                assert any(cell.row[-1] == sequence and edge == role for cell, edge in operand_fact)
+                G.nodes[sequence]["children"].remove((consumer, role))
+                G.nodes[consumer]["parents"].remove((sequence, role))
+                assert operands(graph, consumer)[0] == operand_fact
+            original(graph)
+            scope = shape_scope_of(graph)
+            layout = committed_sequence_row_layout(scope, sequence)
+            if case == "pair":
+                assert layout is not None
+                assert layout.column_dtypes == ("int64", "int64")
+                assert layout.column_shapes == ((), ())
+                assert concordant_shape_transformation_state(scope, target) is None
+            else:
+                assert layout is None
+            raise Observed()
+        return original(graph)
+
+    monkeypatch.setattr(planner, "_publish_exact_zip_loop_target_descriptors", observe)
+    contract = ExtractionContract(
+        Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {
+                "function": "root", "parameter": name, "storage": "span",
+                "dtype": dtype, "rank": 2, "shape": shape,
+                "python_type": "src.common.tensors.abstraction.AbstractTensor",
+            }
+            for name, dtype, shape in (
+                ("edge_pairs", "int64", [6, 2]), ("edge_midpoints", "float64", [6, 3]),
+            )
+        ],
+    })
+    with pytest.raises(Observed):
+        lower_ast_source_to_ssa(
+            source, "root", name=f"authored_zip_pair_{case}", extraction_contract=contract,
+            python_bindings={"AbstractTensor": AbstractTensor},
+            progress=lambda _: None, progress_bars=False,
+        )
 
 
 def test_structural_fold_refreshes_retained_loop_order_after_removing_constants():

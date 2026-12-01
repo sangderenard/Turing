@@ -48,7 +48,9 @@ from ...common.tensors.operator_catalog import (
 )
 import colorsys
 import random
+import sys
 import time
+from src.compiled_regions import compiled_region
 import threading
 from collections import deque
 from contextlib import contextmanager
@@ -1600,6 +1602,40 @@ def resolve_source_definition(item):
     )
 
 
+def stamp_generated_source_cells(tree, source_cells):
+    """Stamp generated source with the declarations it was generated from.
+
+    ``source_cells``: top-level definition name -> its ``SourceDefinition``.
+    Every node of that definition carries its declaration, the module all of
+    them, and ``post_source_span`` derives the spans from them.  ``None`` or
+    empty: authored source, whose spans are roots.
+
+    Program: ``_build_backward_rule_process_graph`` ran
+    ``ingest_exception_syntax`` before ``build_from_ast`` stamped these, and
+    that pass posts every definition's own span.  Wrong record: the
+    ``unbroadcast`` definition span ``('<string:...>', 'unbroadcast', ())``
+    was minted NOVEL(INGEST_SOURCE) while its body spans derived from the
+    ``backward_rule_definition`` root, so the definition's declaration was
+    unreachable from its identity.  Rule: a caller that posts spans before
+    ``build_from_ast`` stamps the tree first, with this one function.
+    """
+
+    if source_cells:
+        for statement in getattr(tree, "body", ()):
+            cell = source_cells.get(getattr(statement, "name", None))
+            if cell is None:
+                continue
+            for descendant in ast.walk(statement):
+                descendant._turing_source_cells = (cell,)
+        tree._turing_source_cells = tuple(dict.fromkeys(
+            source_cells.values()
+        ))
+        tree._turing_source_cells_by_name = dict(source_cells)
+    else:
+        tree._turing_source_cells = ()
+        tree._turing_source_cells_by_name = None
+
+
 def post_source_span(owner_definition, node, *, stage=None, source_cells=None):
     """Post ``node``'s ``source_span`` root and return its cell (plan 60, 1.5).
 
@@ -1744,7 +1780,9 @@ def ingest_callable_signature_by_reference(target):
     code digest so one equal module/qualname never substitutes for another.
     """
 
-    if not inspect.isfunction(target):
+    bound_class_method = inspect.ismethod(target) and isinstance(target.__self__, type)
+    function = target.__func__ if bound_class_method else target
+    if not inspect.isfunction(function):
         return None
     from ...common.tensors.topological_reducer import (
         _static_symbol_definition_cell,
@@ -1760,7 +1798,7 @@ def ingest_callable_signature_by_reference(target):
 
     chain = []
     seen = set()
-    current = target
+    current = function
     while True:
         if not inspect.isfunction(current) or id(current) in seen:
             return None
@@ -1814,6 +1852,12 @@ def ingest_callable_signature_by_reference(target):
     )
     if definition.args.kwarg is not None:
         arguments.append((definition.args.kwarg, "VAR_KEYWORD"))
+    if bound_class_method and arguments and arguments[0][1] in {
+        "POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD",
+    }:
+        # The static symbol records the class receiver. Its bound signature
+        # starts with the first caller-supplied argument.
+        arguments = arguments[1:]
     try:
         public_parameters = tuple(inspect.signature(target).parameters.values())
     except (TypeError, ValueError):
@@ -3037,6 +3081,12 @@ def _import_ast_bindings(tree, bindings, package=None):
             for imported in statement.names:
                 try:
                     value = importlib.import_module(imported.name)
+                    if imported.asname is None and "." in imported.name:
+                        # ``import a.b`` binds the top package ``a``
+                        # (issue fe9ac0db); ``import a.b as c`` binds ``b``.
+                        value = importlib.import_module(
+                            imported.name.split(".")[0]
+                        )
                 except Exception:
                     continue
                 resolved[imported.asname or imported.name.split(".")[0]] = value
@@ -5011,6 +5061,62 @@ def _expand_unresolved_ast_parents(
                     source_target
                 )
         source_definition = _filter_discovered_definition(source_definition, module)
+        # The source normalizers read declaration markers by what the
+        # defining module binds their names to (``_read_compiled_region_
+        # markers``); a discovered definition carries no imports of its own,
+        # so it carries the names its module binds to the marker objects
+        # (plain strings: the AST is copied and pickled later).
+        defining_module = sys.modules.get(str(getattr(source_target, "__module__", "") or ""))
+        if defining_module is not None:
+            from src import compiled_regions as _regions
+
+            marker_names = {
+                str(name): spelling
+                for name, value in vars(defining_module).items()
+                for target, spelling in (
+                    (_regions.compiled_region, _regions.MARKER),
+                    (_regions.compiled_module, _regions.MODULE_MARKER),
+                )
+                if value is target
+            }
+            if marker_names:
+                source_definition._turing_marker_names = marker_names
+        # Program: the bootstrap pursues ``OctetCodebook.train`` from the call
+        # ``OctetCodebook.train(...)`` (the method alone, line 2 of its own
+        # source), then the class from ``cls(...)`` inside it.  Wrong record:
+        # the class arrived with its own copy of ``train``; both copies were
+        # normalized and registered under one identity, the standalone stayed
+        # in the module body, and the class copy's destructuring receipt named
+        # a statement in no body of the owner the reader found ("assignment
+        # projection statement is in no body of its owner").  Rule: one
+        # identity, one definition.  A class whose method was already
+        # discovered holds THAT definition: the class's own copy is neither
+        # normalized nor registered, and the discovered method moves from the
+        # module body into the class, keeping its bindings and receipts.
+        adopted_members: dict[int, ast.AST] = {}
+        if isinstance(source_definition, ast.ClassDef):
+            for index, member in enumerate(source_definition.body):
+                if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                member_target = getattr(source_target, member.name, None)
+                if inspect.ismethod(member_target):
+                    member_target = member_target.__func__
+                if not callable(member_target):
+                    continue
+                member_identity = (
+                    str(getattr(member_target, "__module__", "")),
+                    str(getattr(
+                        member_target, "__qualname__",
+                        getattr(member_target, "__name__", ""),
+                    )),
+                )
+                existing = target_definitions.get(member_identity)
+                if (existing is None or existing is member
+                        or not any(item is existing for item in module.body)):
+                    continue
+                placeholder = ast.copy_location(ast.Pass(), member)
+                adopted_members[id(placeholder)] = existing
+                source_definition.body[index] = placeholder
         if source_ast_normalizers:
             discovered_module = ast.Module(
                 body=[source_definition], type_ignores=[]
@@ -5019,6 +5125,22 @@ def _expand_unresolved_ast_parents(
                 normalize(discovered_module)
             ast.fix_missing_locations(discovered_module)
             source_definition = discovered_module.body[0]
+        if adopted_members:
+            body = source_definition.body
+            placed = 0
+            for index, item in enumerate(body):
+                existing = adopted_members.get(id(item))
+                if existing is not None and type(item) is ast.Pass:
+                    body[index] = existing
+                    placed += 1
+                    module.body[:] = [
+                        statement for statement in module.body
+                        if statement is not existing
+                    ]
+            if placed != len(adopted_members):
+                raise RuntimeError(
+                    "class admission lost an adopted method placeholder"
+                )
         source_depth = call_depth + 1
         if max_dependency_depth and source_depth > max_dependency_depth:
             raise RuntimeError(
@@ -5057,7 +5179,17 @@ def _expand_unresolved_ast_parents(
             # tracked depth -- it is the node the upward search just found,
             # already logged above, not a downward descent in its own right.
         new_definitions = [source_definition]
+        adopted = {id(existing) for existing in adopted_members.values()}
         for member, member_depth in _walk_definitions_with_depth(source_definition):
+                if id(member) in adopted or (
+                    adopted and any(
+                        node is member for existing in adopted_members.values()
+                        for node in ast.walk(existing)
+                    )
+                ):
+                    # (An adopted method and its nested definitions are
+                    # already discovered: indexed once, not again.)
+                    continue
                 new_definitions.append(member)
                 emit(
                     f"[ast-parent] nested {type(member).__name__} {getattr(member, 'name', '?')!r} "
@@ -5192,6 +5324,10 @@ def _expand_unresolved_ast_parents(
                     )),
                 )
                 member_definition._python_source_identity = member_identity
+                if id(member_definition) in adopted:
+                    # The method was discovered first: it keeps its own
+                    # registration and the bindings its calls merged.
+                    continue
                 target_definitions[member_identity] = member_definition
                 target_bindings[member_identity] = definition_bindings
                 if member_definition.name in {"__new__", "__init__"}:
@@ -6060,6 +6196,20 @@ class ProcessGraph(TiledObject):
             from ...compiler.concordance_declarations import SOURCE_EXCEPTION_NODE
             book.post(SOURCE_EXCEPTION_NODE, (identity,), conversion, stage=INGESTION,
                       provenance=Derived((identity, conversion)), mode=Mode.CONCORD)
+            guard = getattr(node, "_turing_exception_guard", None)
+            if guard is not None:
+                # Exception ingestion's FailureArms.guard declared this If
+                # the guard of one exception record's activity. The reducer
+                # reads the declaration by the If's occurrence (the key its
+                # SOURCE_ACTIVITY_NODE owners carry) to find the protected
+                # body a failing operator leaves.
+                from ...compiler.concordance_declarations import SOURCE_EXCEPTION_GUARD
+                error, protected, return_flag = guard
+                book.post(SOURCE_EXCEPTION_GUARD, (span,), (
+                    str(error), bool(protected),
+                    None if return_flag is None else str(return_flag),
+                ), stage=INGESTION, provenance=Derived((identity, span, conversion)),
+                    mode=Mode.CONCORD)
         authored_raise = getattr(node, "_turing_authored_raise_cell", None)
         if authored_raise is not None:
             from ...compiler.concordance_declarations import (
@@ -6617,6 +6767,13 @@ class ProcessGraph(TiledObject):
         return nid
 
 
+    @compiled_region(
+        "python-ast-ingestion", "compiler.frontend.python_ast_ingestion",
+        kind="frontend-partition",
+        consumes="one complete Python AST and extraction policy",
+        produces="one built ProcessGraph",
+        disposition="candidate-after-process-graph-lowering",
+    )
     def build_from_ast(
         self,
         node_or_path,
@@ -6762,20 +6919,7 @@ class ProcessGraph(TiledObject):
         # them, and ``post_source_span`` derives the spans from them.
         # The values are ``SourceDefinition`` identities, never book cells:
         # the stamps outlive this book (see ``SourceDefinition``).
-        if source_cells:
-            for statement in getattr(tree, "body", ()):
-                cell = source_cells.get(getattr(statement, "name", None))
-                if cell is None:
-                    continue
-                for descendant in ast.walk(statement):
-                    descendant._turing_source_cells = (cell,)
-            tree._turing_source_cells = tuple(dict.fromkeys(
-                source_cells.values()
-            ))
-            tree._turing_source_cells_by_name = dict(source_cells)
-        else:
-            tree._turing_source_cells = ()
-            tree._turing_source_cells_by_name = None
+        stamp_generated_source_cells(tree, source_cells)
 
         retained = () if retain is None else (
             (retain,) if inspect.isclass(retain) else tuple(retain)
@@ -7211,6 +7355,24 @@ class ProcessGraph(TiledObject):
                     returns_span = post_source_span(function, function.returns)
                     if returns_span is not None:
                         return_sources = [returns_span]
+                        # A lifted helper can import a class already declared
+                        # on this book. Resolve its own annotation binding
+                        # before joining that declaration to the return span.
+                        annotation = function.returns
+                        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+                            try:
+                                annotation = ast.parse(annotation.value, mode="eval").body
+                            except SyntaxError:
+                                annotation = None
+                        result_type = _resolve_ast_parent_reference(
+                            annotation, getattr(function, "_python_bindings", None) or {},
+                        )
+                        if inspect.isclass(result_type):
+                            declared = book.latest_ref(CLASS_DECLARATION, (
+                                result_type.__module__, result_type.__qualname__,
+                            ))
+                            if declared is not None:
+                                return_sources.append(declared)
                         for name in dict.fromkeys(
                             node.id for node in ast.walk(function.returns)
                             if isinstance(node, ast.Name)

@@ -668,7 +668,10 @@ class ProjectCompilationProduct:
             "ignored_source_parameters": list(omitted_source_parameters),
             "native_result_codec": native_result_codec,
             "probe_count": len(probe_records),
-            "verification_oracle": "supplied-results" if expected_probe_results is not None else "authored-callable",
+            "verification_oracle": (
+                "authored-callable" if expected_probe_results is None
+                or probe_factory == "authored-contract-scalar-v1" else "supplied-results"
+            ),
             "native_probe_count": int(route_counts["native"]),
             "fallback_probe_count": int(route_counts["fallback"]),
             "probes": probe_records,
@@ -777,6 +780,7 @@ class ProjectCompilationProduct:
             raise ValueError(
                 "returned bytes/list materialization requires one resident column"
             )
+        owned_result = (metadata.get("owned_sequence_results") or {}).get(entry_name)
         materialization = str(surface.get("materialization_identity") or "")
         factories: dict[str, Callable[[Iterable[Any]], Any]] = {
             "builtins.bytes": bytes,
@@ -824,9 +828,20 @@ class ProjectCompilationProduct:
         if authored is None:
             raise ValueError("native verifier requires a property getter")
         signature = inspect.signature(authored)
+        variadic = (metadata.get("variadic_spans") or {}).get(entry_name)
+        variadic_name = variadic.get("parameter") if variadic else None
+        if variadic is not None:
+            arg = signature.parameters.get(variadic_name)
+            binding = bindings_by_id.get(variadic.get("sequence_id")) or {}
+            columns = binding.get("column_parameters") or ()
+            if (arg is None or arg.kind is not inspect.Parameter.VAR_POSITIONAL or len(columns) != 1
+                    or parameter_by_name[columns[0]].get("source_name") != variadic_name
+                    or parameter_by_name[columns[0]].get("ctypes") != "c_int64"
+                    or descriptors_by_id[variadic["sequence_id"]].get("column_dtypes") != ["int64"]):
+                raise ValueError("variadic argument does not match its declared native element span")
         authored_parameters = tuple(
             parameter.name for parameter in signature.parameters.values()
-            if parameter.kind in {
+            if parameter.name == variadic_name or parameter.kind in {
                 inspect.Parameter.POSITIONAL_ONLY,
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 inspect.Parameter.KEYWORD_ONLY,
@@ -871,6 +886,8 @@ class ProjectCompilationProduct:
                 f"native={native_source_parameters!r}"
             )
         ctypes_types = _native_scalar_ctypes()
+        if owned_result:
+            ctypes_types["c_void_p"] = ctypes.c_void_p
         try:
             native_types = {
                 parameter_name: ctypes_types[str(parameter["ctypes"])]
@@ -919,6 +936,13 @@ class ProjectCompilationProduct:
                 for parameter in parameters
             ]
             native.restype = None
+
+        if owned_result:
+            from .fortran_owned_result import bind_release, validate_slot_indices
+            if not packed_contract:
+                raise ValueError("owned sequence result requires its published packed frame")
+            owned_slots = validate_slot_indices(parameters, owned_result, sequence_id)
+            release_owned = bind_release(library, owned_result)
 
         sequence_runtime: dict[int, dict[str, Any]] = {}
         parameter_sequence_ids: dict[str, int] = {}
@@ -1106,7 +1130,8 @@ class ProjectCompilationProduct:
             materialized_sources: dict[str, list[Any]] = {}
             for parameter in source_inputs:
                 parameter_name = str(parameter["name"])
-                if parameter_name in sequence_source_parameter_names:
+                if (parameter_name in sequence_source_parameter_names
+                        or (owned_result and parameter_name in parameter_sequence_ids)):
                     continue
                 source_name = str(parameter["source_name"])
                 try:
@@ -1242,23 +1267,31 @@ class ProjectCompilationProduct:
                         source_items = list(source_sequence)
                     except TypeError:
                         return fallback()
-                    if len(source_items) > int(capacity):
+                    if (variadic is None or resident_id != variadic["sequence_id"]) and len(source_items) > int(capacity):
                         return fallback()
                 else:
                     source_items = []
+                variadic_input = variadic is not None and resident_id == variadic["sequence_id"]
+                resident_capacity = max(1, len(source_items)) if variadic_input else int(capacity)
                 columns = []
                 for column_index, column_name in enumerate(column_names):
                     column_type = native_types[str(column_name)]
-                    column = (column_type * int(capacity))()
+                    is_heap = column_type is ctypes.c_void_p
+                    if is_heap and source_items:
+                        raise ValueError("owned heap cell cannot receive authored input elements")
+                    column = (column_type * (1 if is_heap else resident_capacity))()
+                    if variadic_input and any(
+                        type(item) is not int or column_type(item).value != item
+                        for item in source_items
+                    ):
+                        return fallback("variadic item is outside the native integer domain")
                     try:
                         for item_index, item in enumerate(source_items):
                             cell = (
                                 item[column_index]
                                 if len(column_names) > 1 else item
                             )
-                            column[item_index] = native_sequence_cell(
-                                cell, column_type,
-                            )
+                            column[item_index] = native_sequence_cell(cell, column_type)
                     except (IndexError, TypeError, ValueError, OverflowError):
                         return fallback(
                             "source sequence "
@@ -1271,6 +1304,9 @@ class ProjectCompilationProduct:
                 residents[resident_id] = {
                     "columns": tuple(columns),
                     "length": native_types[length_name](len(source_items)),
+                    "capacity": native_types[runtime["capacity_name"]](
+                        0 if any(native_types[col] is ctypes.c_void_p for col in column_names) else resident_capacity
+                    ),
                     "status": (
                         native_types[str(status_name)](0)
                         if status_name is not None else None
@@ -1309,7 +1345,8 @@ class ProjectCompilationProduct:
                     elif parameter_name == runtime["length_name"]:
                         call_arguments.append(ctypes.byref(resident["length"]))
                     elif parameter_name == runtime["capacity_name"]:
-                        call_arguments.append(native_type(int(capacity)).value)
+                        cap = resident["capacity"]
+                        call_arguments.append(ctypes.byref(cap) if parameter["passing"] == "reference" else cap.value)
                     elif parameter_name == runtime.get("status_name"):
                         call_arguments.append(ctypes.byref(resident["status"]))
                     else:  # pragma: no cover - exact map built above
@@ -1358,11 +1395,17 @@ class ProjectCompilationProduct:
             else:
                 native(*call_arguments)
             route_counts["invoked"] += 1
+            owned_values = None
+            if owned_result:
+                from .fortran_owned_result import copy_packed_result
+                owned_values = copy_packed_result(owned_result, owned_slots, packed_arguments, release_owned)
             route_counts["last_sequence_lengths"] = {
                 int(resident_id): int(resident["length"].value)
                 for resident_id, resident in residents.items()
                 if int(resident["length"].value) != 0
             }
+            if owned_values is not None:
+                route_counts["last_sequence_lengths"][sequence_id] = len(owned_values)
             for resident_id, runtime in sequence_runtime.items():
                 status = residents[resident_id]["status"]
                 if (
@@ -1379,8 +1422,10 @@ class ProjectCompilationProduct:
             if len(columns) != 1:
                 return fallback("returned sequence does not have one column")
             column = columns[0]
-            logical_length = int(returned["length"].value)
-            if logical_length < 0 or logical_length > int(capacity):
+            if owned_values is not None:
+                column = owned_values
+            logical_length = len(owned_values) if owned_values is not None else int(returned["length"].value)
+            if logical_length < 0 or (owned_values is None and logical_length > int(capacity)):
                 return fallback(
                     f"returned sequence length {logical_length} is outside "
                     f"capacity {int(capacity)}"
@@ -2384,6 +2429,72 @@ def _resolve_product_callable(
     return owner, callable_value
 
 
+def _verify_bytes_product_automatically(
+    product: ProjectCompilationProduct, name: str, authored: Callable[..., Any],
+    *, variadic_span: Mapping[str, Any] | None = None,
+) -> Callable[..., Any]:
+    """Exercise declared octet inputs and keep exact, replayable native results."""
+    import inspect
+
+    source = getattr(authored, "__turing_authored_source_callable__", authored)
+    signature = inspect.signature(source)
+    variadic = None
+    if variadic_span is not None:
+        variadic = signature.parameters.get(variadic_span.get("parameter"))
+        if variadic is None or variadic.kind is not inspect.Parameter.VAR_POSITIONAL:
+            raise ValueError("published variadic span has no matching authored positional collector")
+
+    samples_by_name = [{}, {}, {}]
+    for index, parameter in enumerate(signature.parameters.values()):
+        if parameter is variadic:
+            # Small nonnegative integers exercise empty, single and ordered
+            # multi-element spans without requiring a size-dependent allocation.
+            samples = ((), (1,), (0, 127, 128, 5))
+        elif variadic is not None and parameter.kind is inspect.Parameter.KEYWORD_ONLY:
+            if parameter.default is inspect.Parameter.empty:
+                raise ValueError("automatic variadic probes require defaults for keyword-only inputs")
+            continue
+        elif parameter.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
+            raise ValueError("automatic bytes probes require a published positional span for variadic inputs")
+        elif variadic is None and parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
+            raise ValueError("automatic bytes probes require named parameters")
+        elif parameter.annotation in (bytes, "bytes", "builtins.bytes"):
+            marker = bytes((index % 256,))
+            samples = (b"", bytes((0, 128, 255)) + marker, (b"ABCD" + marker) * 3)
+        elif parameter.default is inspect.Parameter.empty:
+            raise ValueError(f"no automatic bytes probe domain for {parameter.name!r}")
+        else:
+            continue
+        for probe, sample in zip(samples_by_name, samples):
+            probe[parameter.name] = sample
+    if not samples_by_name[0]:
+        raise ValueError("automatic bytes probes require a declared bytes input")
+
+    if variadic is None:
+        probes = samples_by_name
+        expected = [source(**probe) for probe in probes]
+    else:
+        # Include every fixed positional slot before expanding the collector.
+        fixed = [
+            p for p in signature.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        probes = [
+            tuple(values.get(p.name, p.default) for p in fixed) + values[variadic.name]
+            for values in samples_by_name
+        ]
+        expected = [source(*probe) for probe in probes]
+    if any(type(value) is not bytes for value in expected):
+        raise ValueError("authored result does not match the emitted bytes surface")
+    callables = {}
+    result, = verify_project_product_cases(product, {
+        name: {"probes": probes, "expected_probe_results": expected},
+    }, _verified_callables=callables)
+    if not result.get("verified") or result.get("replay_status") != "available":
+        raise ValueError(result.get("reason") or "native bytes probes have no replay")
+    return callables[name]
+
+
 def verify_project_unit_automatically(
     product: ProjectCompilationProduct,
     qualified_name: str,
@@ -2400,7 +2511,15 @@ def verify_project_unit_automatically(
     if not source_module:
         raise ValueError("unit receipt has no importable source module")
     _owner, authored = _resolve_product_callable(source_module, name)
-    api_path = product.root / str(link.get("native_api") or "")
+    # A unit whose native emission did not complete links no API; joining
+    # the empty name made the product root itself the "API" and the read
+    # failed as PermissionError on a directory, hiding the real refusal.
+    if not link.get("native_api"):
+        raise ValueError(
+            "unit has no native API: its native emission did not complete "
+            "(see the unit's native-failure.json)"
+        )
+    api_path = product.root / str(link["native_api"])
     descriptor = load_api(api_path)
     entry_name = str(link.get("native_entrypoint") or "")
     entry = next((
@@ -2409,6 +2528,10 @@ def verify_project_unit_automatically(
     ), None)
     if entry is None:
         raise ValueError("native entrypoint is absent from its API")
+    surfaces = (descriptor.get("metadata", {}).get("sequence_output_surfaces") or {}).get(entry_name, ())
+    if len(surfaces) == 1 and surfaces[0].get("materialization_identity") == "builtins.bytes":
+        variadic = (descriptor.get("metadata", {}).get("variadic_spans") or {}).get(entry_name)
+        return _verify_bytes_product_automatically(product, name, authored, variadic_span=variadic)
     parameters = tuple(entry.get("parameters") or ())
     inputs = tuple(
         parameter for parameter in parameters
@@ -3439,7 +3562,9 @@ def authored_closure_contract(
     }
 
 
-def authored_control_contract(source: str, qualified_name: str) -> dict[str, int]:
+def authored_control_contract(
+    source: str, qualified_name: str, *, guarded_raise_sites: dict | None = None,
+) -> dict[str, int]:
     """Count control owned by one callable without borrowing child bodies."""
 
     definition = _authored_definitions(source).get(str(qualified_name))
@@ -3478,6 +3603,12 @@ def authored_control_contract(source: str, qualified_name: str) -> dict[str, int
                 and not node.orelse
             ):
                 counts["raise_guard_count"] += 1
+                if guarded_raise_sites is not None:
+                    from ..transmogrifier.graph.graph_express2 import _source_span_path, _span_fact
+
+                    guard_path = _source_span_path(definition.node, node)
+                    for index, statement in enumerate(node.body):
+                        guarded_raise_sites[(*guard_path, ("body", index))] = _span_fact(statement)
             self.generic_visit(node)
 
         def visit_For(self, node: ast.For) -> None:
@@ -3507,6 +3638,42 @@ def authored_control_contract(source: str, qualified_name: str) -> dict[str, int
 
     ControlVisitor().visit(definition.node)
     return counts
+
+
+def _native_validation_guard_count(module, function, guarded_raise_sites) -> int:
+    """Count authored guards whose exact Raise reaches the native exception exit."""
+    if not guarded_raise_sites or function is None:
+        return 0
+    from .concordance_declarations import SOURCE_EXCEPTION_OPERATION, SOURCE_SPAN
+
+    book = module.metadata.get("identity_book")
+    owner = function.metadata.get("authored_function_identity")
+    if book is None or not owner:
+        return 0
+    guards = set()
+    for block in function.blocks.values():
+        if len(block.instrs) < 2:
+            continue
+        raised, branch = block.instrs[-2:]
+        if raised.op != "ExceptionRaise" or branch.op != "Br":
+            continue
+        exit_block = function.blocks.get(branch.attributes.get("target"))
+        if exit_block is None or not exit_block.instrs:
+            continue
+        terminal = exit_block.instrs[-1]
+        if terminal.op != "Trap" or not terminal.attributes.get("fault_exit"):
+            continue
+        operation = raised.attributes.get("exception_operation_cell")
+        if operation is None or operation.page != SOURCE_EXCEPTION_OPERATION:
+            continue
+        for source, _stage in book.edges_into(operation):
+            if source.page != SOURCE_SPAN or source.row[:2] != tuple(owner):
+                continue
+            path = source.row[2]
+            fact = guarded_raise_sites.get(path)
+            if fact is not None and book.page(SOURCE_SPAN).cell(source.row, source.column) == fact:
+                guards.add(path[:-1])
+    return len(guards)
 
 
 def _authored_dependency_graph(source: str) -> dict[str, set[str]]:
@@ -4365,11 +4532,16 @@ def source_region_integral_accounting(
 def _source_region_module(module: Any, function_name: str) -> Any:
     """Detach one audited source region and its function-scoped ABI tables."""
 
+    from dataclasses import fields
     from ..transmogrifier.ssa import IRModule
+    from .concordance_declarations import REGION_SIGNATURE
+    from .ssa_record_return_state import accepted_ssa_component, function_scope_of, ssa_value_identity_cell
+    from .structural_concordance import function_value_structure
 
     name = str(function_name)
-    return IRModule(
-        {name: module.functions[name]},
+    function = module.functions[name]
+    region = IRModule(
+        {name: function},
         recursion_table={
             name: module.recursion_table[name]
             for _ in (0,) if name in module.recursion_table
@@ -4400,10 +4572,46 @@ def _source_region_module(module: Any, function_name: str) -> Any:
         },
         metadata={
             "source_region_integral": dict(
-                module.functions[name].metadata["source_region_integral"]
+                function.metadata["source_region_integral"]
             ),
         },
     )
+    book = (function.metadata["accepted_ssa_component"]["identity_book"]
+            if accepted_ssa_component(function) else module.metadata.get("identity_book"))
+    receipt = region.metadata["source_region_integral"]
+    parent = module.functions.get(receipt.get("owner"))
+    scope = function_scope_of(function)
+    if (book is None or parent is None or function_scope_of(parent) != scope
+            or receipt.get("region_index") is None
+            or "capture_value_ids" not in receipt or "output_value_ids" not in receipt):
+        return region
+    signature = book.latest_ref(REGION_SIGNATURE, (scope, int(receipt["region_index"])))
+    if signature is None:
+        return region
+    boundary = book.page(REGION_SIGNATURE).cell(signature.row, signature.column)
+    if (tuple(boundary.feeds) != tuple(receipt["capture_value_ids"])
+            or tuple(boundary.feeds) != tuple(int(value.id) for value in function.args)
+            or tuple(boundary.outputs) != tuple(receipt["output_value_ids"])):
+        return region
+
+    roots, visit = _concordance_ref_collector()
+    roots.add(signature)
+    for field in fields(region):
+        visit(getattr(region, field.name))
+    value_ids = {int(value.id) for value in function.args}
+    value_ids.update(
+        int(instruction.res.id) for block in function.blocks.values()
+        for instruction in block.instrs if instruction.res is not None
+    )
+    for value_id in sorted(value_ids):
+        if ssa_value_identity_cell(function, value_id, book=book) is None:
+            return region
+        roots.add(function_value_structure(function, value_id, book=book)[1])
+    # The exact region signatures and live value decisions carry their owner
+    # through detachment. Instruction receipts also own independent decisions,
+    # such as the division safety policy on _compression_effort's shift count.
+    region.metadata["identity_book"] = book.project_cells(roots)
+    return region
 
 
 def verify_structural_resident_table_integral(
@@ -5328,10 +5536,10 @@ def _resolved_unit_references(
                          for ref in units[index].get("function_references") or ()}))
 
 
-def project_process_graph_acceptance(graph, references, book=None):
-    """The source records' exact Ref roots, projected through existing edges."""
+def _concordance_ref_collector():
+    """Collect exact Ref roots carried by source records, without crossing linked modules."""
     from dataclasses import fields, is_dataclass
-    from .identity_concordance import Ref, current_identity_book
+    from .identity_concordance import Ref
     from ..transmogrifier.ssa import IRModule
     roots, seen = set(), set()
 
@@ -5364,6 +5572,14 @@ def project_process_graph_acceptance(graph, references, book=None):
             for declared in fields(value):
                 visit(getattr(value, declared.name))
 
+    return roots, visit
+
+
+def project_process_graph_acceptance(graph, references, book=None):
+    """The source records' exact Ref roots, projected through existing edges."""
+    from .identity_concordance import current_identity_book
+
+    roots, visit = _concordance_ref_collector()
     owner = book or graph.G.graph.get("compilation_unit_identity_book") or current_identity_book()
     from .concordance_declarations import (
         CANONICAL_VALUE, CLASS_DECLARATION, CLASS_FIELD_DECLARATION,
@@ -6878,7 +7094,10 @@ def compile_project_call(
         _atomic_json(root / "plan-unit.json", receipt)
         return receipt
     return_contract = authored_return_contract(source, qualified_name)
-    control_contract = authored_control_contract(source, qualified_name)
+    guarded_raise_sites = {}
+    control_contract = authored_control_contract(
+        source, qualified_name, guarded_raise_sites=guarded_raise_sites,
+    )
     parameter_contract = authored_parameter_contract(source, qualified_name)
     closure_contract = authored_closure_contract(source, qualified_name)
     export_names = tuple(map(str, exports))
@@ -6975,6 +7194,12 @@ def compile_project_call(
     validation_count = sum(
         1 for instruction in root_instructions
         if instruction.attributes.get("callee") == "turing_validation_error"
+    )
+    # Exception ingestion can implement the whole guard via native records.
+    # Keep the legacy validation-call receipt and avoid crediting one guard
+    # twice when both representations survive in a unit.
+    validation_count = max(
+        validation_count, _native_validation_guard_count(module, root_function, guarded_raise_sites),
     )
     lowered_loop_ids = {
         int(instruction.attributes["source_loop_node_id"])
@@ -8810,6 +9035,20 @@ def compile_resolved_process_graph_plan(
     effective_worker_environment["TURING_MEMORY_SYSTEM_RESERVE_BYTES"] = str(
         int(system_reserve_bytes)
     )
+    # The coordinator's expansion policy is a scoped context variable, which
+    # a subprocess does not inherit. tools/bootstrap_compiler_concordance.py
+    # scopes unroll/inline/custom-version depth 0, but its unit workers read
+    # active_contract() from the environment alone, so every unit compiled
+    # with unlimited depth (callsite custom versions included). Export the
+    # active policy through EXPANSION_ENV, as compile_project_product does for
+    # its workers; an unlimited axis removes an inherited variable.
+    from .work_contract import EXPANSION_ENV, expansion_policy
+    for field, value in expansion_policy().items():
+        variable = EXPANSION_ENV[field]
+        if value is None:
+            effective_worker_environment.pop(variable, None)
+        else:
+            effective_worker_environment[variable] = str(int(value))
     repository_root = Path(__file__).resolve().parents[2]
     records: list[dict[str, Any] | None] = [None] * len(units)
     for index, scoped_input in enumerate(plan.get("scoped_inputs") or ()):

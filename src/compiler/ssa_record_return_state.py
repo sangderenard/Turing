@@ -30,6 +30,69 @@ def function_scope_of(function):
     return str(metadata.get("tensor_shape_concordance_scope") or function.name)
 
 
+
+def exact_source_owned_result_members(book, record_ref, call, record):
+    """Ordered logical pairs and source cells for one eligible owned-return call."""
+    from .concordance_declarations import (
+        CALL_BINDING, CALL_RECORD, CALL_RESULT_PROJECTION, CALLSITE_RETURN_MEMBER,
+    )
+
+    pairs = tuple((int(source), int(caller)) for source, caller in record.result_bindings)
+    if len(pairs) == 1:
+        return ((*pairs[0], ()),)
+    if len(pairs) != 2 or any(len(set(values)) != 2 for values in zip(*pairs)):
+        return ()
+    if (book.latest_ref(CALL_RECORD, record_ref.row) != record_ref
+            or record not in book.page(CALL_RECORD).cell(record_ref.row, record_ref.column)
+            or call.attributes.get("plan_callsite_id") != record.callsite_id):
+        return ()
+    pending, seen, owners = [record_ref], set(), set()
+    while pending:
+        cell = pending.pop()
+        if cell in seen:
+            continue
+        seen.add(cell)
+        for parent, _stage in book.edges_into(cell):
+            if parent.page == CALL_RECORD:
+                pending.append(parent)
+            elif parent.page == CALL_BINDING and parent.row[1] == record.callsite_id:
+                owners.add(parent)
+    if len(owners) != 1:
+        return ()
+    owner, = owners
+    if book.latest_ref(CALL_BINDING, owner.row) != owner:
+        return ()
+    scope, callsite = owner.row
+    result = []
+    for ordinal, (source, caller) in enumerate(pairs):
+        member = book.latest_ref(CALLSITE_RETURN_MEMBER, (scope, callsite, ordinal, caller))
+        projection = book.latest_ref(CALL_RESULT_PROJECTION, (scope, callsite, caller))
+        if (member is None or projection is None
+                or book.page(CALL_RESULT_PROJECTION).cell(
+                    projection.row, projection.column,
+                ) != (ordinal,)):
+            return ()
+        layout = book.page(CALLSITE_RETURN_MEMBER).cell(member.row, member.column)
+        if not isinstance(layout, tuple) or layout[2:4] != (1, "dynamic") or not layout[1]:
+            return ()
+        result.append((source, caller, (owner, member, projection)))
+    return tuple(result)
+
+
+def source_owned_result_position(call, source_id, caller_id):
+    """Read one physical aggregate position from exact live Call ports."""
+    source_outputs = tuple(call.attributes.get("callee_output_ids", ()))
+    caller_outputs = tuple(call.attributes.get("output_ids", ()))
+    positions = tuple(call.attributes.get("output_positions", ()))
+    if len(source_outputs) != len(caller_outputs) or len(positions) != len(caller_outputs):
+        return None
+    found = tuple(
+        position for callee, caller, position in zip(source_outputs, caller_outputs, positions)
+        if (callee, caller) == (source_id, caller_id)
+    )
+    return found[0] if len(found) == 1 and type(found[0]) is int and found[0] >= 0 else None
+
+
 def metadata_result_caller_value(module, caller, call, result_ref, *, book=None):
     """Project one booked result's callee data identity to this Call's caller.
 
@@ -94,14 +157,30 @@ def metadata_result_caller_value(module, caller, call, result_ref, *, book=None)
         view_row = (
             function_scope_of(callee), callee.name, callee_id,
         ) if callee is not None else None
-        view_refs = tuple(
-            parent for parent, _stage in book.edges_into(result_ref)
+        # Program: declared Sum; region 5's unsqueeze result row 11 was
+        # revised by the element-count passthrough fold. Its latest column
+        # cites its prior column and the rebinding, not the view receipt the
+        # first column cites. The row's own revision chain is one identity.
+        result_chain, pending_chain = [], [result_ref]
+        while pending_chain:
+            revision = pending_chain.pop()
+            if revision in result_chain:
+                continue
+            result_chain.append(revision)
+            pending_chain.extend(
+                parent for parent, _stage in book.edges_into(revision)
+                if parent.page == TENSOR_METADATA_RESULT_BINDING
+                and parent.row == result_ref.row
+            )
+        view_refs = tuple(dict.fromkeys(
+            parent for revision in result_chain
+            for parent, _stage in book.edges_into(revision)
             if parent.page in {
                 TENSOR_RUNTIME_RESHAPE_VALIDITY,
                 TENSOR_RUNTIME_VIEW_GEOMETRY,
                 TENSOR_RUNTIME_PREFIX_SLICE_GEOMETRY,
             } and parent.row == view_row
-        )
+        ))
         if len(view_refs) == 1 and descriptor is not None:
             view_ref = view_refs[0]
             view_page = book.page(view_ref.page)
@@ -186,6 +265,31 @@ def metadata_result_caller_value(module, caller, call, result_ref, *, book=None)
                     ):
                         matches = (int(caller_outputs[position]),)
                         carrier_proofs = (view_ref,)
+    if not matches:
+        # Program: declared Sum over a tensor; region 5's runtime unsqueeze
+        # view 11 was folded onto the caller's arange storage 8
+        # (``legalize_aggregate_output_views``): the semantic output left the
+        # Call's outputs and its consumers read the caller's actual as that
+        # declared view. The fold's passthrough binding and its rebinding
+        # receipt name the caller value that now carries the view.
+        from .concordance_declarations import AGGREGATE_PASSTHROUGH_REBINDING
+
+        for binding in tuple(call.attributes.get(
+            "aggregate_output_passthrough_bindings", (),
+        )):
+            if (len(binding) == 6 and int(binding[1]) == callee_id
+                    and binding[4] == "runtime_view_storage"):
+                rebinding = book.latest_ref(
+                    AGGREGATE_PASSTHROUGH_REBINDING,
+                    (function_scope_of(caller), int(binding[1])),
+                )
+                if rebinding is not None and not call.attributes.get("source_linked"):
+                    # Consumers read the caller's actual as the view (the
+                    # in-region view spelling); it is a different id from
+                    # the callee's semantic output by construction, and the
+                    # rebinding receipt is the identity proof.
+                    return int(binding[3]), (rebinding,)
+                break
     if not matches:
         # A source function can return a region-allocated tensor. Its outer
         # Call publishes the source's loaded pointer carrier, while the
@@ -545,6 +649,39 @@ def return_site_cells(metadata):
     return found
 
 
+def live_return_slot_values(graph):
+    """Resident operands of live return slots in this exact graph copy."""
+    from .concordance_declarations import CANONICAL_VALUE, READ_SCOPE_FORK, RETURN_SITE_SLOT
+    from .identity_concordance import Ref, current_identity_book
+
+    metadata = graph.G.graph
+    scope = metadata.get("lexical_read_scope")
+    if scope is None:
+        return
+    book = current_identity_book()
+    page = book.page(RETURN_SITE_SLOT)
+    sites = return_site_cells(metadata)
+    for span, slots in (metadata.get("return_slot_values") or {}).items():
+        site = sites.get(span)
+        if site is None:
+            continue
+        for position, value in enumerate(slots):
+            if value is None or value not in graph.G:
+                continue
+            source = page.latest((scope, site, position))
+            if not isinstance(source, Ref) or source.page != CANONICAL_VALUE:
+                continue
+            # A copy-on-read slot can still name its parent's canonical
+            # value. Only this operand's actual fork lineage can prove it.
+            cell = book.latest_ref(CANONICAL_VALUE, (scope, int(value)))
+            while cell is not None and cell != source:
+                parents = tuple(parent for parent, stage in book.edges_into(cell)
+                                if parent.page == CANONICAL_VALUE and stage == READ_SCOPE_FORK)
+                cell = parents[0] if len(parents) == 1 else None
+            if cell == source:
+                yield int(value)
+
+
 def return_site_cell_for(graph, expression):
     """The return-site cell of the return whose returned expression is
     ``expression`` in ``graph`` (a ProcessGraph or its networkx graph)."""
@@ -793,6 +930,15 @@ def assign_record_descriptor(table, record_id, descriptor, sources, *, stage):
     )
 
 
+#: Fixed-width native spellings a scalar record field may declare as its
+#: physical dtype.  Python spellings (``int``/``float``) and structural labels
+#: (``row``, identity text) are not physical evidence.
+_NATIVE_SCALAR_FIELD_DTYPES = frozenset({
+    "bool", "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64", "float32", "float64",
+})
+
+
 def normalize_declared_scalar_record_shapes(module):
     """Enforce the physical shape promised by scalar record descriptors.
 
@@ -829,7 +975,7 @@ def normalize_declared_scalar_record_shapes(module):
                 for value_id in field.value_ids:
                     fields_by_value.setdefault(int(value_id), []).append((
                         int(record_id), str(field.name),
-                        str(field.storage_identity),
+                        str(field.storage_identity), field.dtype,
                     ))
         for value_id, owners in fields_by_value.items():
             values = tuple(occurrences.get(value_id, {}).values())
@@ -840,18 +986,37 @@ def normalize_declared_scalar_record_shapes(module):
             book = table.book
             cells = tuple(dict.fromkeys(
                 book.current_ref(RECORD_DESCRIPTOR, (table.owner, record_id))
-                for record_id, _field_name, _identity in owners
+                for record_id, _field_name, _identity, _dtype in owners
             ))
             scalar_cell = book.post(
                 RECORD_SCALAR_SHAPE, (str(symbol), value_id), (prior_shape, ()),
                 stage=RECORD_RETURN_REPAIR, provenance=Derived(cells), mode=Mode.REVISE,
             )
             value_cell = book.current_ref(SSA_VALUE, (function_scope_of(function), value_id))
-            dtype = book.page(SSA_VALUE).cell(value_cell.row, value_cell.column).dtype
+            recorded = book.page(SSA_VALUE).cell(value_cell.row, value_cell.column)
+            dtype = recorded.dtype
+            # Program: ``class S: __init__ sets self.check = 0``; ``root``
+            # reads ``S().check``.  Wrong record: the (1,) self slot became a
+            # scalar with KEEP_PHYSICAL, its row had no physical dtype, and
+            # the reader refused it (missing_physical_dtype).  Rule: the
+            # scalar record field's declared native dtype is the physical
+            # ABI evidence for its slot; it fills an absent physical dtype
+            # only when every owning field states the same fixed-width
+            # spelling.  The semantic dtype never fills it.
+            declared = {_dtype for _r, _n, _i, _dtype in owners}
+            physical = KEEP_PHYSICAL
+            if (getattr(recorded, "physical_dtype", None) is None
+                    and len(declared) == 1
+                    and next(iter(declared)) in _NATIVE_SCALAR_FIELD_DTYPES):
+                physical = {
+                    "physical_dtype": next(iter(declared)),
+                    "storage": "scalar", "rank": 0,
+                }
             for occurrence in values:
                 publish_ssa_value_type(
                     function, occurrence, dtype=dtype, shape=(),
                     sources=(scalar_cell,), stage=RECORD_RETURN_REPAIR, book=book,
+                    physical=physical,
                 )
             value.accounting = {
                 **dict(value.accounting or {}),
@@ -864,7 +1029,7 @@ def normalize_declared_scalar_record_shapes(module):
                 "function": str(symbol),
                 "value_id": int(value_id),
                 "prior_shape": prior_shape,
-                "record_fields": tuple(owners),
+                "record_fields": tuple(owner[:3] for owner in owners),
                 "priority": "declared_record_storage",
                 "tie_policy": "incumbent",
             })
@@ -3140,6 +3305,9 @@ def map_sequence_descriptor(
         live_flags_value_id=mapped(descriptor.live_flags_value_id),
         heap_owner_value_id=mapped(descriptor.heap_owner_value_id),
         child_table_pool=child_table_pool,
+        positional_child_pools=tuple(
+            map_child_pool(pool, remap) for pool in descriptor.positional_child_pools
+        ),
     )
 
 

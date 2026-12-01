@@ -1516,6 +1516,35 @@ def combine(left, right):
     ) == 11
 
 
+def test_extracted_lexical_functions_allocate_their_own_graph_size(monkeypatch):
+    graph = ProcessGraph(materialize_memory=False)
+    graph_type = type(graph.G)
+    original = graph_type._induced_copy
+    sizes = []
+
+    def observe_cut(parent, selected, **options):
+        result = original(parent, selected, **options)
+        assert set(result) == set(selected)
+        assert {(u, v): attrs for u, v, attrs in result.edges(data=True)} == {
+            (u, v): attrs for u, v, attrs in parent.edges(data=True)
+            if u in selected and v in selected
+        }
+        sizes.append((parent.bit_tensor_memory_graph.hard_memory.size,
+                      result.bit_tensor_memory_graph.hard_memory.size))
+        return result
+
+    monkeypatch.setattr(graph_type, "_induced_copy", observe_cut)
+    source = "\n\n".join(
+        f"def lane_{index}(value):\n    return (value + {index}) * 2"
+        for index in range(8)
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        graph.build_from_ast(ast.parse(source))
+        reduce_abstract_tensor_topology(graph)
+    assert len(sizes) == 8
+    assert all(result < parent for parent, result in sizes)
+
+
 def test_calls_reference_separate_local_function_subgraphs():
     graph = ProcessGraph(materialize_memory=False)
     module = ast.parse(
@@ -1664,6 +1693,74 @@ def run(value):
     assert result_identity in {
         source for source, _stage in book.edges_into(value_class)
     }
+
+
+def test_lexical_method_result_uses_its_receiver_binding(monkeypatch):
+    from src.common.tensors import topological_reducer
+    from src.common.tensors.topological_reducer import _source_numeric_scope
+    from src.compiler.concordance_declarations import (
+        CALLABLE_IDENTITY, CANONICAL_VALUE, CLASS_METHOD_DECLARATION,
+        FUNCTION_ADDRESS, SOURCE_CALL_RESULT_IDENTITY, SOURCE_VALUE_CLASS,
+    )
+    premature_results = []
+    normalize = topological_reducer._normalize_lexical_values
+
+    def observe_cut(graph, definition, *args, **kwargs):
+        if definition.name == "derive":
+            call = definition.body[0].value
+            row = (_source_numeric_scope(graph), id(call))
+            book = current_identity_book()
+            result = book.latest_ref(SOURCE_CALL_RESULT_IDENTITY, row)
+            callable_cell = book.latest_ref(CALLABLE_IDENTITY, row)
+            if result is not None and callable_cell is None:
+                premature_results.append(result)
+        return normalize(graph, definition, *args, **kwargs)
+
+    monkeypatch.setattr(topological_reducer, "_normalize_lexical_values", observe_cut)
+
+    source = '''
+class LeftResult:
+    pass
+class RightResult:
+    pass
+class Left:
+    def page(self) -> LeftResult:
+        return LeftResult()
+    def derive(self):
+        return self.page()
+class Right:
+    def page(self) -> RightResult:
+        return RightResult()
+    def derive(self):
+        return self.page()
+'''
+    graph = ProcessGraph(materialize_memory=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        graph.build_from_ast(ast.parse(source))
+        reduce_abstract_tensor_topology(graph)
+
+    assert not premature_results
+    book = current_identity_book()
+    for owner, result in (("Left", "LeftResult"), ("Right", "RightResult")):
+        body = graph.function_table.entry(f"{owner}.derive").graph
+        call_id, = (
+            node for node, data in body.G.nodes(data=True)
+            if isinstance(data.get("expr_obj"), ast.Call)
+        )
+        row = (_source_numeric_scope(body), call_id)
+        address = graph.function_table.entry(f"{owner}.page").reference.address
+        assert book.page(CALLABLE_IDENTITY).latest(row) == address
+        assert book.page(SOURCE_CALL_RESULT_IDENTITY).latest(row) == (address, result, 1)
+        assert book.page(SOURCE_VALUE_CLASS).latest(row)[:2] == (result, 1)
+        result_cell = book.latest_ref(SOURCE_CALL_RESULT_IDENTITY, row)
+        callable_cell = book.latest_ref(CALLABLE_IDENTITY, row)
+        result_sources = {cell for cell, _ in book.edges_into(result_cell)}
+        callable_sources = {cell for cell, _ in book.edges_into(callable_cell)}
+        shared = result_sources & callable_sources
+        assert {cell.page for cell in shared} >= {CANONICAL_VALUE, FUNCTION_ADDRESS}
+        method = book.page(CLASS_METHOD_DECLARATION).latest((row[0][0], owner, "page"))
+        assert method.graph_identity == f"{owner}.page"
+        assert method.return_annotation == result
 
 
 def test_call_formal_class_projection_is_predecessor_closed():

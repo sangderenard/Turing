@@ -473,6 +473,15 @@ NAME_BINDING_CAPTURE = declare_page("name_binding_capture", (
     RowField("read_scope", K.SCOPE), RowField("name", K.NAME),
     RowField("version", K.INDEX),
 ), tuple)  # (source binding, source version, owning loop or None); CONCORD
+#: The loop whose body executes one name binding: ``(read scope, name,
+#: version)`` -> the loop's node id, or None for a binding no loop owns.
+#: CONCORD, DERIVED(the binding's ``name_binding`` cell, the loop's node
+#: cell).  A record a loop's own body binds is a fresh object each
+#: iteration of that loop (``record_built_in_loop``).
+NAME_BINDING_LOOP_OWNER = declare_page("name_binding_loop_owner", (
+    RowField("read_scope", K.SCOPE), RowField("name", K.NAME),
+    RowField("version", K.INDEX),
+), object)
 SOURCE_CLOSURE_FREE_NAMES = declare_page("source_closure_free_names", (
     RowField("owner_scope", K.SCOPE), RowField("function_ref", K.INDEX),
 ), tuple)  # (definition span, function address, direct names, transported names)
@@ -676,6 +685,16 @@ SOURCE_EXCEPTION_INGESTION = declare_page("source_exception_ingestion", (
 SOURCE_GRADIENT_TRACKING_MARK = declare_page("source_gradient_tracking_mark", (
     RowField("call", K.PAGE_REF),
 ), tuple)
+#: A compiled-region declaration (``src.compiled_regions``): the
+#: ``@compiled_region(...)`` marker on a definition, or a module's
+#: ``compiled_module(__name__, ...)``.  Row: the marked definition's
+#: SOURCE_SPAN cell (the module's own cell for a module compartment).  Fact:
+#: ``(name, semantic, kind, consumes, produces, disposition)``, DERIVED from
+#: the definition's and the marker's spans.  The marker is a declaration,
+#: not code: ingestion records it here and removes it from what is lowered.
+SOURCE_COMPILED_REGION = declare_page("source_compiled_region", (
+    RowField("definition", K.PAGE_REF),
+), tuple)
 #: A source identity wash: an authored construct rewritten into an exactly
 #: equal one the compiler lowers.  Row: the rewritten construct's SOURCE_SPAN
 #: cell.  Fact: (identity name, SOURCE_SPAN cells the identity reads), DERIVED
@@ -695,7 +714,8 @@ SOURCE_EXCEPTION_NORMAL_BINDING = declare_page(
         RowField("producer", K.VALUE_ID),
     ), tuple,
 )  # (name, NAME_BINDING, producer, Try, terminating handlers, barrier,
-   #  exception_raise, ingestion, wrapper/producer/barrier/terminal activity)
+   #  exception_raise, ingestion, wrapper/producer/barrier/terminal activity,
+   #  optional returning-handler guard activity, terminal return and flow)
 SOURCE_EXCEPTION_NODE = declare_page("source_exception_node", (
     RowField("source", K.PAGE_REF),
 ), object)  # exact generated ingestion node -> exception conversion
@@ -707,6 +727,15 @@ SOURCE_EXCEPTION_OPERATION = declare_page("source_exception_operation", (
             #  (role "arg:i"/"kw:name", operand position, operand identity)
             #  per actual of a raised class called with more than one actual
             #  or with a keyword; () otherwise)
+SOURCE_EXCEPTION_GUARD = declare_page("source_exception_guard", (
+    RowField("source", K.PAGE_REF),
+), tuple)  # (record name, protected, return-flag name or None): exception
+            #  ingestion's declared guard If, keyed by its source occurrence
+SOURCE_FAILURE_SITE = declare_page("source_failure_site", (
+    RowField("source", K.PAGE_REF),
+), tuple)  # (operator occurrences, exact lexical (name, value cell) bindings
+            #  before the statement, loop occurrences inside the guard,
+            #  innermost first, protected guard occurrence)
 C_EXCEPTION_OPERATION = declare_page("c_exception_operation", (
     RowField("source", K.PAGE_REF), RowField("function", K.NAME), RowField("result", K.VALUE_ID),
 ), tuple)  # (semantic operator, input ids, materialization policy)
@@ -715,6 +744,9 @@ C_EXCEPTION_OPERATION = declare_page("c_exception_operation", (
 # turing_validation_runtime packet ABI, so the policy vocabulary is shared.
 LLVM_EXCEPTION_OPERATION = declare_page("llvm_exception_operation", (
     RowField("source", K.PAGE_REF), RowField("function", K.NAME), RowField("result", K.VALUE_ID),
+), tuple)  # (semantic operator, input ids, materialization policy)
+C_FAILURE_EXIT = declare_page("c_failure_exit", (
+    RowField("site", K.PAGE_REF), RowField("function", K.NAME), RowField("result", K.VALUE_ID),
 ), tuple)  # (semantic operator, input ids, materialization policy)
 C_OPERATOR_SAFETY = declare_page("c_operator_safety", (
     RowField("result", K.PAGE_REF), RowField("function", K.NAME),
@@ -878,6 +910,14 @@ CALL_EDGE_INT_RANGE = declare_page("call_edge_int_range", (
 CALLED_INVENTORY = declare_page("called_inventory", (
     RowField("function_identity", K.NAME), RowField("formal", K.NAME),
 ), CalledInventoryFact)
+#: Past the custom-version limit: the class of the first call edge that
+#: reached the formal, for which the callee's one generic body is built
+#: (``called_inventory.post_call_edge_actual(claim_generic=True)``).  DERIVED
+#: from that edge's ``call_edge_actual`` cell; posted once (CONCORD).  An
+#: edge of another class gets a fanned copy.
+CALLED_GENERIC_CLAIM = declare_page("called_generic_claim", (
+    RowField("function_identity", K.NAME), RowField("formal", K.NAME),
+), str)
 SCALAR_PARAMETER = declare_page("scalar_parameter", (
     RowField("scope", K.SCOPE), RowField("input_id", K.VALUE_ID),
 ), ValueKind)
@@ -1215,6 +1255,15 @@ class SpecializationFact:
 
     value: Any
     source: SpecializationSource
+    #: The scalar dtype the argument was DECLARED with at its callsite
+    #: (``one: 'uint32' = 1``), or None when the argument is an undeclared
+    #: Python literal.  Program: ``AbstractTensor.atomic_add(words, i, one)``
+    #: with ``one: 'uint32' = 1``.  Wrong record: the fact held the value 1
+    #: alone, so the callee's folded formal was typed by its Python class
+    #: (int64), ``old`` was widened to int64 before the add, and the uint32
+    #: store of 0xffffffff + 1 faulted instead of wrapping to 0.  Rule: a
+    #: declared literal is two facts about one value; both cross the call.
+    dtype: str | None = None
 
     def __eq__(self, other: object) -> bool:
         # A bound tensor literal (an array, an AbstractTensor) answers ``==``
@@ -1224,12 +1273,12 @@ class SpecializationFact:
         # element bytes agree.
         if not isinstance(other, SpecializationFact):
             return NotImplemented
-        return self.source == other.source and (
+        return self.source == other.source and self.dtype == other.dtype and (
             literal_identity(self.value) == literal_identity(other.value)
         )
 
     def __hash__(self) -> int:
-        return hash((self.source, literal_identity(self.value)))
+        return hash((self.source, self.dtype, literal_identity(self.value)))
 
 
 def is_array_literal(value: Any) -> bool:
@@ -1736,6 +1785,44 @@ SOURCE_OWNED_SEQUENCE_RETURN = declare_page(
         RowField("source_scope", K.SCOPE),
         RowField("result_value_id", K.VALUE_ID),
     ), SourceOwnedSequenceReturn,
+)
+
+
+@dataclass(frozen=True)
+class LocalBytearrayReturn:
+    """A sole exported bytes(local) result over an append-only, newly owned bytearray."""
+    entry_cell: Ref
+    lifetime_cell: Ref
+    descriptor_cell: Ref
+    owner_cell: Ref
+    return_slot: Ref
+    materialization: Ref
+    source_uses: tuple[Ref, ...]
+    writer_cells: tuple[Ref, ...]
+
+
+LOCAL_BYTEARRAY_RETURN = declare_page(
+    "local_bytearray_return", (RowField("function", K.NAME), RowField("sequence_id", K.VALUE_ID)),
+    LocalBytearrayReturn,
+)
+
+
+@dataclass(frozen=True)
+class ForwardedLocalBytesReturn:
+    """An authored caller returns its child's complete owned bytes frame."""
+    entry_cell: Ref
+    call_record: Ref
+    call_identity: Ref
+    return_slot: Ref
+    callee_evidence: tuple[Ref, ...]
+    frame_members: tuple[Ref, ...]
+    descriptor_cell: Ref
+    owner_cell: Ref
+
+
+FORWARDED_LOCAL_BYTES_RETURN = declare_page(
+    "forwarded_local_bytes_return", (RowField("function", K.NAME), RowField("sequence_id", K.VALUE_ID)),
+    ForwardedLocalBytesReturn,
 )
 
 
@@ -2412,6 +2499,28 @@ AGGREGATE_PASSTHROUGH_REBINDING = declare_page("aggregate_passthrough_rebinding"
 DEAD_STRUCTURAL_RETIREMENT = declare_page("dead_structural_retirement", (
     RowField("function", K.SCOPE), RowField("value_id", K.VALUE_ID),
 ), tuple)
+#: ``ir_identities.drop_dead_pure_region_calls``: a pure call whose results
+#: nothing reads is removed from its block.  One row per removed call
+#: ``((function scope, function), block, call site)`` -> ``(callee, operand
+#: ids, result id or None)``.  CONCORD, DERIVED(the block's prior
+#: ``ssa_block_geometry`` cell and the call's operand ``ssa_value`` cells).
+#: The block's next geometry derives from this row: the removal is the
+#: changed cause of the shorter instruction list.
+PURE_CALL_RETIREMENT = declare_page("pure_call_retirement", (
+    RowField("function", K.SCOPE), RowField("block", K.NAME),
+    RowField("call_site", K.NAME),
+), tuple)
+#: ``ssa_aggregate_abi.retire_passthrough_aggregate_outputs``: a callee Ret
+#: slot every caller rebound to its own actual leaves the Ret.  One row per
+#: retired slot ``((function scope, function), block, position)`` -> the
+#: retired member's value id.  CONCORD, DERIVED(every call's
+#: ``aggregate_passthrough_rebinding`` cell for the slot, the member's
+#: identity cells, the Ret block's prior ``ssa_block_geometry`` cell).  The
+#: block's next geometry derives from these rows.
+PASSTHROUGH_OUTPUT_RETIREMENT = declare_page("passthrough_output_retirement", (
+    RowField("function", K.SCOPE), RowField("block", K.NAME),
+    RowField("position", K.INDEX),
+), object)
 #: ``precompile_to_ssa._phi_initial_binding``: the version that stood before a
 #: merge or a loop, as the lowering holds it.  The graph names that version by
 #: its planning spelling (a graph id, a planning alias, a literal's node); the
@@ -3683,6 +3792,9 @@ class SSABlockKind(Enum):
     RESOURCE_EXIT_NEXT = "resource_exit_next"
     VALIDATION_PASS = "validation_pass"
     VALIDATION_FAIL = "validation_fail"
+    FAILURE_EXIT = "failure_exit"
+    FAILURE_CONTINUE = "failure_continue"
+    FAILURE_JOIN = "failure_join"
     STATE_CASE = "state_case"
     STATE_NEXT = "state_next"
     STATE_MERGE = "state_merge"
@@ -4184,6 +4296,17 @@ CALLSITE_ARGUMENT_ROLE = declare_page("callsite_argument_role", (
 ABSTRACT_TENSOR_PROGRAM_VALUE = declare_page("abstract_tensor_program_value", (
     RowField("ingestion_scope", K.SCOPE), RowField("value", K.VALUE_ID),
 ), AbstractTensorValueFact)            # NOVEL(INGEST_SOURCE) root; CONCORD
+#: The tensor descriptor ``process_graph_autograd._annotate_numeric_metadata``
+#: states for one graph-native value (forward bridge, adjoint, fused training
+#: graph): ``(ingestion scope, value)`` -> ``(shape, dtype)``.  DERIVED from
+#: the value's identity cell, the ``abstract_tensor_program_value`` cell its
+#: ingestion lineage reaches (the recorded program's own declaration), and
+#: the descriptor rows of its parents.  REVISE when a later stamping states
+#: another shape for the same value.
+GRAPH_TENSOR_DESCRIPTOR = declare_page("graph_tensor_descriptor", (
+    RowField("ingestion_scope", K.SCOPE), RowField("value", K.VALUE_ID),
+), tuple)
+GRAPH_TENSOR_DESCRIPTOR_STAGE = declare_stage("graph_tensor_descriptor")
 
 # The compiled BACKWARD_RULES graph is built from source the compiler writes
 # itself (``_build_backward_rule_process_graph``).  Its source constructs are
@@ -4212,6 +4335,19 @@ class BackwardRuleDefinitionFact:
 BACKWARD_RULE_DEFINITION = declare_page("backward_rule_definition", (
     RowField("registry", K.SCOPE), RowField("name", K.NAME),
 ), BackwardRuleDefinitionFact)         # NOVEL(INGEST_SOURCE) root; CONCORD
+
+#: A helper formal whose VALUE decides the helper's result type: its length
+#: is the result rank and its entries decide which axes are reduced
+#: (``backward_registry.unbroadcast``'s ``target_shape``).  Such a helper has
+#: no single fixed-rank signature; it exists only as callsite copies in which
+#: the formal is a literal.  ``(registry, helper, parameter)`` -> True,
+#: DERIVED from the helper's ``backward_rule_definition`` cell (generated
+#: rule source) or its definition ``source_span`` (authored file), read from
+#: ``backward_registry.HELPER_STATIC_SHAPE_PARAMETERS``.  CONCORD.
+STATIC_SHAPE_PARAMETER = declare_page("static_shape_parameter", (
+    RowField("registry", K.SCOPE), RowField("name", K.NAME),
+    RowField("parameter", K.NAME),
+), bool)
 
 # ----------------------------------------------------------------------------
 # Edges lane A (2026-10-03): three decisions made without an edge.
@@ -4528,6 +4664,13 @@ class ConstantRoleFact:
 
 
 @dataclass(frozen=True)
+class LawValueAxesFact:
+    #: True: no declared reduction axis (a Sum/Integral ``tensor_operation``)
+    #: is among the value's causes, so it is one rank-zero value of the law.
+    axis_free: bool
+
+
+@dataclass(frozen=True)
 class SymbolicTransformFact:
     #: ``resolve_external_derivative`` / ``integral_quadrature``.
     transform: str
@@ -4540,6 +4683,16 @@ TENSOR_OPERATION_PARAMETER = declare_page("tensor_operation_parameter", (
 CONSTANT_ROLE = declare_page("constant_role", (
     RowField("ingestion_scope", K.SCOPE), RowField("constant", K.VALUE_ID),
 ), ConstantRoleFact)                   # DERIVED(constant, consumers, parameter cells); CONCORD
+LAW_VALUE_AXES = declare_page("law_value_axes", (
+    RowField("ingestion_scope", K.SCOPE), RowField("value", K.VALUE_ID),
+), LawValueAxesFact)                   # DERIVED(value, operand graph, operand rows); CONCORD
+RUNTIME_ARANGE_PARAMETERS = declare_page("runtime_arange_parameters", (
+    RowField("function_scope", K.SCOPE), RowField("function", K.NAME),
+    RowField("result", K.VALUE_ID),
+), tuple)                              # (end, step, dtype); DERIVED(default cells | declared transform)
+DECLARED_TENSOR_OPERATION = declare_page("declared_tensor_operation", (
+    RowField("ingestion_scope", K.SCOPE), RowField("value", K.VALUE_ID),
+), str)                                # DERIVED(value cell); the operator whose law states the result
 SYMBOLIC_TRANSFORM = declare_page("symbolic_transform", (
     RowField("ingestion_scope", K.SCOPE), RowField("result", K.VALUE_ID),
 ), SymbolicTransformFact)              # DERIVED(authored, declaration, result cells); CONCORD
@@ -5331,6 +5484,17 @@ SOURCE_PRECISION_OPERATOR = declare_page(
 #: boundary cells they were grouped from).
 SOURCE_PRECISION_REGION = declare_page(
     "source_precision_region_concordance", (
+        RowField("numeric_scope", K.SCOPE), RowField("value_id", K.VALUE_ID),
+    ), tuple,
+)
+#: ``_atomic_indivisible_node_groups``: one declared atomic update (the
+#: pursued body of an ``indexing.ATOMIC_UPDATE_OPERATIONS`` method),
+#: ``(numeric scope, store value)`` -> ``(operation, members, observed,
+#: store, ordering)``, CONCORD, DERIVED(the members' node identity cells).
+#: The read, combine and store it names are one non-separable region; a
+#: concurrent target emits them as one atomic read-modify-write.
+SOURCE_ATOMIC_SITE = declare_page(
+    "source_atomic_site_concordance", (
         RowField("numeric_scope", K.SCOPE), RowField("value_id", K.VALUE_ID),
     ), tuple,
 )

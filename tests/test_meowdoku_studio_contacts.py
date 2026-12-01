@@ -116,3 +116,40 @@ def test_triangle_slice_uses_existing_named_input_ssa_webgpu_translator():
     assert all(int(bindings[name].data.value.id) in product.uniform_index for name in S.triangle_input_names(0))
     assert product.dispatches == 1
     assert "sqrt(" in product.source
+
+
+def test_triangle_batch_keeps_first_exact_tie_and_compiles_to_tensor_lane():
+    from src.common.tensors.accelerator_backends.ssa_backend import SSATensorOperations, SSATensorProgram
+    from src.compiler import ssa_webgpu_backend as webgpu
+    from src.compiler.work_contract import PRESETS, scoped_work_contract
+
+    points=np.asarray([[.2,.2,0.],[.2,.2,1.],[2.2,.2,0.],[9.,9.,9.]])
+    triangles=np.asarray([[[0,0,0],[1,0,0],[0,1,0]],
+                          [[0,1,0],[1,0,0],[0,0,0]],
+                          [[2,0,0],[3,0,0],[2,1,0]]],dtype=float)
+    p=tuple(T.get_tensor(points[:,k].reshape((4,1))) for k in range(3))
+    vertices=tuple(tuple(T.get_tensor(triangles[:,i,k].reshape((1,3))) for k in range(3)) for i in range(3))
+    batch=S.closest_triangle_batch(p,*vertices,T.get_tensor(np.arange(3.).reshape((1,3))),4)
+    direct=[S.closest_triangle(vec(points.T),*(vec(vertex) for vertex in face))
+            for face in triangles]
+    expected=np.stack([array(item[0]) for item in direct],axis=1)
+    chosen=np.argmin(expected,axis=1)
+    np.testing.assert_allclose(array(batch[0]),expected[np.arange(4),chosen])
+    np.testing.assert_allclose(np.stack([array(v) for v in batch[1]],axis=1),
+        np.stack([[array(direct[j][1][k])[i] for k in range(3)] for i,j in enumerate(chosen)]))
+    np.testing.assert_array_equal(array(batch[2]),np.ones(4))
+    np.testing.assert_allclose(np.stack([array(v) for v in batch[1]],axis=1)[0],[0,0,1])
+
+    with scoped_work_contract(PRESETS["fast"]):
+        program=SSATensorProgram("studio_triangle_batch")
+        particle=tuple(SSATensorOperations.input(program,(4,)) for _ in range(3))
+        coordinates=tuple(SSATensorOperations.input(program,(3,)) for _ in range(9))
+        ordinal=SSATensorOperations.input(program,(3,))
+        with program.activate():
+            rows=tuple(value.reshape((4,1)) for value in particle)
+            columns=tuple(tuple(coordinates[3*i+k].reshape((1,3)) for k in range(3)) for i in range(3))
+            result=S.closest_triangle_batch(rows,*columns,ordinal.reshape((1,3)),4)
+        outputs=[value.data.value for value in (result[0],*result[1],result[2])]
+        product=webgpu.emit_tensor_lane_module(program.module,"studio_triangle_batch",outputs,count=4)
+    assert product.complete,[shortfall.format() for shortfall in product.shortfalls]
+    assert "sqrt(" in product.source

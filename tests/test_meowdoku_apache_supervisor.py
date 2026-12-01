@@ -36,7 +36,8 @@ def test_hosted_task_follows_supervisor_start_and_stop(tmp_path, monkeypatch):
     supervisor.task_action("start")
     supervisor.task_action("stop")
     if os.name == "nt":
-        assert calls == [["schtasks.exe", "/Run", "/TN", "SpeakToMe hosted llama"],
+        assert calls == [["schtasks.exe", "/Query", "/XML", "/TN", "SpeakToMe hosted llama"],
+                         ["schtasks.exe", "/Run", "/TN", "SpeakToMe hosted llama"],
                          ["schtasks.exe", "/End", "/TN", "SpeakToMe hosted llama"]]
     else:
         assert calls == []
@@ -65,8 +66,77 @@ def test_hosted_task_timeout_is_logged_and_the_next_task_still_runs(tmp_path, mo
     monkeypatch.setattr(module.subprocess, "run", command)
     monkeypatch.setattr(supervisor, "log", logged.append)
     supervisor.task_action("start", quiet=True)
-    assert [argv[-1] for argv in calls] == ["first task", "second task"]
+    assert [argv[-1] for argv in calls if "/Run" in argv] == ["first task", "second task"]
     assert any("'first task'" in line and "start" in line and "TimeoutExpired" in line for line in logged)
+
+
+def test_disabled_hosted_task_is_a_state_logged_once(tmp_path, monkeypatch):
+    """2026-11-27: a disabled "SpeakToMe gemma" was started and its refusal logged every 30 s all day."""
+    import pytest
+    if os.name != "nt":
+        pytest.skip("hosted tasks are Windows scheduled tasks")
+    spec = importlib.util.spec_from_file_location("hosted_task_disabled_supervisor", SUP)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    config = tmp_path / "instances.json"
+    config.write_text(json.dumps({"hosted_tasks": ["off task", "broken task"], "instances": []}))
+    supervisor = module.Supervisor(tmp_path / "accounts.db", config, tmp_path / "state")
+    supervisor.hosted_tasks = module.instances_hosted_tasks(config)
+    enabled = {"off task": "false"}
+    calls, logged = [], []
+
+    def definition(state):
+        return ('<?xml version="1.0" encoding="UTF-16"?><Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/'
+                f'task"><Settings><Enabled>{state}</Enabled></Settings></Task>').encode("utf-16")
+
+    def command(argv, **kwargs):
+        calls.append(argv)
+        name = argv[-1]
+        if "/Query" in argv:
+            state = enabled.get(name)
+            return type("Result", (), {"returncode": 0, "stdout": definition(state) if state else b"", "stderr": b""})()
+        if name == "broken task":
+            return type("Result", (), {"returncode": 1, "stdout": "", "stderr": "ERROR: refused"})()
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(module.subprocess, "run", command)
+    monkeypatch.setattr(supervisor, "log", logged.append)
+    for _ in range(3):
+        supervisor.task_action("start", quiet=True)
+    assert not any("/Run" in argv and argv[-1] == "off task" for argv in calls)
+    assert sum("'off task' is disabled" in line for line in logged) == 1
+    assert sum("'broken task' start failed" in line for line in logged) == 1
+    enabled["off task"] = "true"
+    supervisor.task_action("start", quiet=True)
+    assert sum("'off task' is enabled again" in line for line in logged) == 1
+    assert ["schtasks.exe", "/Run", "/TN", "off task"] in calls
+
+
+def test_undecodable_task_definition_falls_back_to_the_start(tmp_path, monkeypatch):
+    """Review 9e08e955 comment 925: a BOM-prefixed definition with a truncated UTF-16 code unit raised
+    UnicodeDecodeError out of task_action, so the next hosted task was never started."""
+    import pytest
+    if os.name != "nt":
+        pytest.skip("hosted tasks are Windows scheduled tasks")
+    spec = importlib.util.spec_from_file_location("hosted_task_undecodable_supervisor", SUP)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    config = tmp_path / "instances.json"
+    config.write_text(json.dumps({"hosted_tasks": ["garbled task", "next task"], "instances": []}))
+    supervisor = module.Supervisor(tmp_path / "accounts.db", config, tmp_path / "state")
+    supervisor.hosted_tasks = module.instances_hosted_tasks(config)
+    calls = []
+
+    def command(argv, **kwargs):
+        calls.append(argv)
+        if "/Query" in argv and argv[-1] == "garbled task":
+            return type("Result", (), {"returncode": 0, "stdout": b"\xff\xfe<\x00T", "stderr": b""})()
+        return type("Result", (), {"returncode": 0, "stdout": b"" if "/Query" in argv else "", "stderr": ""})()
+
+    monkeypatch.setattr(module.subprocess, "run", command)
+    monkeypatch.setattr(supervisor, "log", lambda line: None)
+    supervisor.task_action("start", quiet=True)
+    assert [argv[-1] for argv in calls if "/Run" in argv] == ["garbled task", "next task"]
 
 
 def _tail_supervisor(tmp_path, monkeypatch, cipher_class, lines):
@@ -289,7 +359,7 @@ def test_shipped_instances_dry_run_lists_all():
     out = subprocess.run([sys.executable, str(SUP), "--once", "--dry-run"], capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     names = [i["name"] for i in json.loads(out.stdout)["instances"]]
-    assert names == ["meowdoku-a", "meowdoku-dev", "nodus-messenger", "nodus-ui-mirror", "nodus-training", "nodus-training-ui-mirror", "task-worker", "udp-router", "udp-router-radio", "relay", "link-broker"]
+    assert names == ["meowdoku-a", "meowdoku-dev", "nodus-messenger", "nodus-ui-mirror", "nodus-training", "nodus-training-ui-mirror", "task-worker", "udp-router", "udp-router-radio", "mail", "relay", "link-broker"]
 
 
 def test_lifecycle_account_lease_stdin_eof(tmp_path):
@@ -466,6 +536,31 @@ def test_nodus_console_token_port_and_cleanup(tmp_path):
     assert _rows(db, "SELECT console_port, state FROM service_instances")[0] == {"console_port": None, "state": "stopped"}
 
 
+def test_nodus_native_host_command(tmp_path):
+    """"native": true runs the native Nodus host directly (no Python), offscreen unless "window": true, with run_canvas's
+    arguments (nodus docs/NODUS_NATIVE_HOST_PLAN_2026-11-23.md, stage D)."""
+    tool = tmp_path / "frontend_shell.exe"
+    tool.write_bytes(b"")
+    canvas = tmp_path / "x.canvas"
+    canvas.write_text("canvas", encoding="utf-8")
+    spec = {"name": "nodus-native", "kind": "nodus", "port": None, "route": "", "bind": "127.0.0.1", "account": "svc-nodus-native",
+            "args": ["--cron", "cron:7201:jobs"], "leases": [], "python": sys.executable,
+            "nodus": {"tool": str(tool), "native": True, "canvas": str(canvas), "acquire": ["cron:4:36000"], "rate": 60,
+                      "console_port": 0, "link_route_map": "C:/routes/link.map"}}
+    db, state, inst = _setup(tmp_path, spec)
+    plan = subprocess.run(_cmd(db, state, inst, "--once", "--dry-run"), capture_output=True, text=True, timeout=60)
+    command = json.loads(plan.stdout)["instances"][0]["command"]
+    assert command[0] == str(tool) and sys.executable not in command
+    assert command[1:5] == ["--canvas", str(canvas), "--rate", "60"]
+    assert "--offscreen" in command and command[command.index("--link-route-map") + 1] == "C:/routes/link.map"
+    assert command[command.index("--acquire") + 1] == "cron:4:36000" and command[-2:] == ["--cron", "cron:7201:jobs"]
+    assert "--console-port" in command and "--console-token-file" in command
+    spec["nodus"]["window"] = True
+    inst.write_text(json.dumps([spec]), encoding="utf-8")
+    plan = subprocess.run(_cmd(db, state, inst, "--once", "--dry-run"), capture_output=True, text=True, timeout=60)
+    assert "--offscreen" not in json.loads(plan.stdout)["instances"][0]["command"]
+
+
 def test_console_port_column_added_to_old_table(tmp_path):
     db = tmp_path / "accounts.db"
     conn = sqlite3.connect(db)
@@ -499,7 +594,8 @@ def test_federation_from_hands_contract_port_and_canvas_to_dependent(tmp_path):
              "args": [], "leases": [], "python": sys.executable,
              "nodus": {"tool": str(tool), "canvas": str(canvas), "acquire": [], "rate": 1}}
     dependent = {"name": "meow-stub", "kind": "command", "port": None, "route": "", "bind": "127.0.0.1", "account": "svc-meow-stub",
-                 "args": [sys.executable, str(recorder), str(record)], "leases": [], "federation_from": "nodus-stub"}
+                 "args": [sys.executable, str(recorder), str(record)], "leases": [], "federation_from": "nodus-stub",
+                 "mail_prefix": "py.stub"}
     db, state, inst = tmp_path / "accounts.db", tmp_path / "state", tmp_path / "instances.json"
     inst.write_text(json.dumps([dependent, nodus]), encoding="utf-8")      # dependent listed first: the supervisor starts the source first
     proc = subprocess.Popen(_cmd(db, state, inst), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -508,6 +604,7 @@ def test_federation_from_hands_contract_port_and_canvas_to_dependent(tmp_path):
         argv = json.loads(record.read_text(encoding="utf-8"))
         assert argv[argv.index("--federation-port") + 1] == "47777"
         assert argv[argv.index("--federation-canvas") + 1] == str(canvas)
+        assert argv[argv.index("--mail-port") + 1] == "47777"            # [MAIL] the declared mail table's port
         row = _rows(db, "SELECT contract_prefix, contract_port FROM service_instances WHERE name = 'nodus-stub'")[0]
         assert row == {"contract_prefix": "py.stub", "contract_port": 47777}
         status = subprocess.run(_cmd(db, state, inst, "--status"), capture_output=True, text=True, timeout=60)

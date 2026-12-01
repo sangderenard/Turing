@@ -7,13 +7,43 @@ Geometry/sign/feature failures enter the existing n_out diagnostic rather
 than silently dropping a contact and declaring a hidden first frame ready.
 """
 from meowdoku import fountain3d as F
-from meowdoku.studio_contacts import room_planes
+from meowdoku.studio_contacts import room_planes,closest_triangle
 from meowdoku.studio_environment import StudioEnvironment,Part,ROOM_NAMES,SCHEMA,_points
 from meowdoku.studio_mesh_manifold import NativeMeshBoundary
+from meowdoku.studio_cuboid_union import native_feature_capacity
 import copy
 
 CONTACT_MODEL="native-local-features-v1"
+SOUP_CONTACT_MODEL="nearest-source-triangle-v1"
 BODY_BOUNDARY_PAIR_BUDGET=50000
+
+
+def coplanar_internal_edges(parts):
+    """Mark only paired, exactly coplanar native edges of the same body.
+
+    This changes contact feature ownership, never vertices or the collision
+    surface. Open edges, folds, different bodies and ambiguous multi-face
+    edges retain their ordinary finite-edge contacts.
+    """
+    import numpy as np
+    rows={};count=0
+    for part in parts:
+        for triangle in part.triangles:
+            p=tuple(tuple(float(np.float32(x)) for x in part.vertices[i]) for i in triangle)
+            for edge in range(3):
+                a,b=p[edge],p[(edge+1)%3]
+                rows.setdefault((part.body_id,tuple(sorted((a,b)))),[]).append((count,edge,p))
+            count+=1
+    flags=np.zeros(count,np.float32)
+    for neighbors in rows.values():
+        if len(neighbors)!=2:continue
+        (left,le,a),(right,re,b)=neighbors
+        if a[le]!=b[(re+1)%3] or a[(le+1)%3]!=b[re]:continue
+        a,b=np.asarray(a,np.float64),np.asarray(b,np.float64)
+        n=np.cross(a[1]-a[0],a[2]-a[0]);other=np.cross(b[1]-b[0],b[2]-b[0])
+        if np.dot(n,other)>0 and np.all(np.cross(n,other)==0) and np.all((b-a[0])@n==0):
+            flags[left]+=1<<le;flags[right]+=1<<re
+    return flags
 
 
 def disjoint_body_boundaries(parts,boundaries):
@@ -79,7 +109,8 @@ class StudioMeshEnvironment(StudioEnvironment):
                 raise ValueError("a feature boundary needs a stable part identity")
             boundary=NativeMeshBoundary(record.get("vertices"),record.get("triangles"),record.get("sourceTriangleIds",()),
                 closed=record.get("closed"),body_id=body,
-                embedded_boundary_evidence=record.get("embeddedBoundaryEvidence"))
+                embedded_boundary_evidence=record.get("embeddedBoundaryEvidence"),
+                max_features=native_feature_capacity(record))
             materials=record.get("materialIds")
             if not isinstance(materials,(list,tuple)) or len(materials)!=len(boundary.triangles) or any(type(m) is not int or m<0 for m in materials):
                 raise ValueError("every feature triangle must retain its source material identity")
@@ -124,3 +155,234 @@ class StudioMeshEnvironment(StudioEnvironment):
             inside=inside*F.as_float(diag["sign_ambiguous"]==0.0)*F.as_float(diag["singular_features"]==0.0)
             inside=inside*F.as_float(diag["nearest_distance"]>=-radius)
         return inside
+
+
+class StudioTriangleSoupEnvironment(StudioEnvironment):
+    """One nearest two-sided source surface for arbitrary Studio mesh parts.
+
+    Outside a union of overlapping source solids, the nearest source triangle
+    is necessarily exterior: a segment to an interior triangle crosses the
+    union boundary first. This exact unsigned surface rule also accepts open,
+    disconnected and nonmanifold imported meshes. It does not infer enclosed
+    volume or resolve a body already started inside a solid. Rigid captures
+    use finite convex/triangle manifolds and one pose solve. The legacy sphere
+    environment remains available only to its existing non-Studio callers.
+    """
+    def __init__(self,packet):
+        import numpy as np
+        from meowdoku.studio_environment import Part
+
+        if packet.get("schema")!=SCHEMA or packet.get("contact_model")!=SOUP_CONTACT_MODEL:
+            raise ValueError("explicit source-triangle Studio contact contract required")
+        room=packet.get("room")
+        if room is None:
+            self.bounds=None
+        else:
+            bounds=_points([room["low"],room["high"]],"room bounds")
+            if np.any(bounds[0]>=bounds[1]):raise ValueError("room bounds must strictly increase")
+            self.bounds=tuple(map(tuple,bounds))
+        parts=[];provenance=[]
+        for record in packet.get("parts",()):
+            ident=record.get("id");body=record.get("bodyId",ident)
+            group=record.get("contactGroup","environment")
+            vertices=_points(record.get("vertices"),ident or "source part")
+            triangles=record.get("triangles");materials=record.get("materialIds")
+            sources=record.get("sourceTriangleIds")
+            if (not isinstance(ident,str) or not ident or not isinstance(body,str) or not body or
+                not isinstance(group,str) or not group or
+                not isinstance(triangles,list) or not triangles or
+                not isinstance(materials,list) or len(materials)!=len(triangles) or
+                not isinstance(sources,list) or len(sources)!=len(triangles) or len(set(sources))!=len(sources)):
+                raise ValueError("source triangle part needs complete identity, materials and faces")
+            if any(len(t)!=3 or any(type(i) is not int or not 0<=i<len(vertices) for i in t)
+                   for t in triangles):
+                raise ValueError(f"{ident}: invalid native source triangle indices")
+            if any(type(m) is not int or m<0 for m in materials) or any(not isinstance(s,str) or not s for s in sources):
+                raise ValueError(f"{ident}: invalid source material or triangle identity")
+            parts.append(Part(ident,body,False,tuple(map(tuple,vertices)),tuple(map(tuple,triangles)),tuple(materials)))
+            provenance.append({"id":ident,"bodyId":body,"contactGroup":group,"sourceTriangleIds":list(sources),
+                "sourceProvenance":copy.deepcopy(record.get("sourceProvenance"))})
+        if not parts or len({p.id for p in parts})!=len(parts):
+            raise ValueError("source-triangle scene needs distinct nonempty parts")
+        self.parts=tuple(parts)
+        self.input_names=(ROOM_NAMES if self.bounds is not None else ())+tuple(
+            self.vertex_name(i,j,k) for i,p in enumerate(parts) for j in range(len(p.vertices)) for k in range(3))
+        self.geometry_contract={"contact_model":SOUP_CONTACT_MODEL,"snapshot_vertices":"immutable-native-f32",
+            "surface_rule":"nearest-two-sided-source-triangle","enclosed_volume_sign":False,
+            "room_contacts":self.bounds is not None,
+            "boundaries":provenance}
+        self.rigid_body=copy.deepcopy(packet.get("rigid_body"))
+        if self.rigid_body is not None:
+            from meowdoku.studio_rigid_dynamics import RigidContactProgram
+            self.triangle_count=sum(len(p.triangles) for p in self.parts)
+            self.internal_edge_flags=coplanar_internal_edges(self.parts)
+            self.dynamic_input_names=tuple(f"scene_triangle_{v}{k}" for v in range(3) for k in range(3))+("scene_triangle_seams",)
+            self.input_names=(ROOM_NAMES if self.bounds is not None else ())+self.dynamic_input_names
+            self.geometry_contract.update(surface_rule="finite-convex-triangle-manifold",
+                triangle_lanes=self.triangle_count,manifold_slots=8,room_contact_side="authored-inward",
+                contact_coordinates="world-oriented-com-relative")
+            self.geometry_contract["internal_edge_rule"]="paired-exact-coplanar-native-body"
+            self.room_triangle_ranges=[]
+            offset=0
+            for part,source in zip(self.parts,provenance,strict=True):
+                end=offset+len(part.triangles)
+                if self.bounds is not None and (source.get("sourceProvenance") or {}).get("authoredConstruction")=="inward-room-plane":
+                    self.room_triangle_ranges.append((offset,end))
+                offset=end
+            self.state_names=RigidContactProgram.state_names
+            self.constant_names=("pid",)
+            self.uniform_names=("grav_x","grav_y","grav_z","inverse_mass","friction","restitution","body_radius","contact_frequency","rolling_resistance")+tuple(
+                f"inverse_inertia_{i}{j}" for i in range(3) for j in range(3))
+            self.runtime_input_names=("grav_x","grav_y","grav_z")
+            self.iota_names=("pid",)
+            self.diagnostic_names=F.DIAGNOSTICS
+            self.output_names=tuple(f"{name}_next" for name in self.state_names)+("cr","cg","cb","rad","shown")+F.DIAGNOSTICS
+
+    @property
+    def arguments(self):
+        if self.rigid_body is not None:
+            return self.state_names+self.constant_names+self.uniform_names+self.input_names
+        return super().arguments
+
+    def law(self,pad,active=None,*,dt=F.DT):
+        if self.rigid_body is None:
+            return super().law(pad,active,dt=dt)
+        if pad!=max(2,self.triangle_count) or active!=1:
+            raise ValueError("the displayed Studio subject owns exactly one rigid state")
+        from src.common.tensors import AbstractTensor as T
+        from meowdoku.studio_rigid_collision import convex_triangle_contacts,contact_triangle_covers
+        from meowdoku.studio_rigid_dynamics import _dot,_rotation,_matvec,_world_inverse_inertia,rigid_contact_step
+        hull=self.rigid_body["hull"]
+        def step(*values):
+            a=dict(zip(self.arguments,values,strict=True))
+            # One authoritative body in lane zero; lanes are finite scene
+            # triangles, not particles. The existing gather/pass compiler
+            # broadcasts its pose before the parallel narrow phase.
+            original=dict(a)
+            zero=a["pid"]*0.0;one=zero+1.0
+            for name in self.state_names:a[name]=a[name].index_select(0,zero)
+            p=tuple(a[k] for k in ("x","y","z"));q=tuple(a[k] for k in ("qx","qy","qz","qw"))
+            live=F.as_float(a["pid"]<active)
+            # Geometry and mechanics are uniform inputs to a body-lane law.
+            # Lift them onto that lane before the finite-feature comparisons.
+            for name in self.uniform_names+self.input_names:a[name]=zero+a[name]
+            rotation=_rotation(q)
+            # Translation-invariant contact math stays near the body COM.
+            # Adding a millimetre hull to metre-scale scene coordinates before
+            # SAT/clipping loses plane/lever-arm precision in the f32 contract.
+            vertices=tuple(tuple(_dot(rotation[k],vertex) for k in range(3)) for vertex in hull["vertices"])
+            triangle=tuple(tuple(a[f"scene_triangle_{v}{k}"]-p[k] for k in range(3)) for v in range(3))
+            inward=zero>1
+            for first,last in self.room_triangle_ranges:
+                inward=inward|((a["pid"]>=first)&(a["pid"]<last))
+            seams=a["scene_triangle_seams"]
+            internal=tuple(((seams/(2**k)).floor()-2*(seams/(2**(k+1))).floor())>0.5 for k in range(3))
+            pool=convex_triangle_contacts(vertices,hull.get("contactFaces",hull["triangles"]),
+                hull.get("contactEdges",hull["edges"]),triangle,inward=inward,internal_edges=internal)
+            available=[(row[3]>0.5)&(a["pid"]<self.triangle_count) for row in pool]
+            distances=[zero for row in pool]
+            contacts=[]
+            # The fountain's existing fixed-order gather reduction selects
+            # contacts across ALL source triangle lanes. No truncation of
+            # scene candidates and no copy of the solver per triangle.
+            for slot in range(8):
+                best_score=zero-1e30
+                best=(zero,)*8
+                for j,row in enumerate(pool):
+                    score=row[2] if slot==0 else distances[j]
+                    take=available[j]&(score>best_score)
+                    best_score=T.where(take,score,best_score)
+                    flat=row[0]+row[1]+(row[2],row[3])
+                    best=tuple(T.where(take,value,old) for value,old in zip(flat,best))
+                for shift in F.reduction_shifts(pad):
+                    partner=(a["pid"]+float(shift)).clamp(0.0,float(pad-1))
+                    other=best_score.index_select(0,partner)
+                    take=(a["pid"]+shift<pad)&(other>best_score)
+                    best_score=T.where(take,other,best_score)
+                    best=tuple(T.where(take,value.index_select(0,partner),value) for value in best)
+                best=tuple(value.index_select(0,zero) for value in best)
+                contacts.append((best[:3],best[3:6],best[6],best[7]))
+                for j,row in enumerate(pool):
+                    delta=tuple(row[0][k]-best[k] for k in range(3))
+                    normals=tuple(row[1][k]-best[k+3] for k in range(3))
+                    d=_dot(delta,delta)+a["body_radius"]**2*_dot(normals,normals)
+                    available[j]=available[j]&(d>1e-14)
+                    distances[j]=d if slot==0 else T.where(d<distances[j],d,distances[j])
+                    # Once extreme contacts span a face footprint, its mesh
+                    # seams/interior points add no independent support. Do not
+                    # change stiffness merely by triangulating the table.
+                    for first in range(slot):
+                        for second in range(first+1,slot):
+                            covered=contact_triangle_covers(row[0],row[1],contacts[first],contacts[second],contacts[-1])
+                            available[j]=available[j]&(covered==False)
+            result=rigid_contact_step(p,q,tuple(a[k] for k in ("vx","vy","vz")),
+                tuple(a[k] for k in ("wx","wy","wz")),a["inverse_mass"],
+                tuple(tuple(a[f"inverse_inertia_{i}{j}"] for j in range(3)) for i in range(3)),contacts,
+                dt=dt,gravity=tuple(a[k] for k in self.runtime_input_names),friction=a["friction"],
+                restitution=a["restitution"],iterations=8,contact_frequency=a["contact_frequency"],
+                rolling_resistance=a["rolling_resistance"],contact_radius=a["body_radius"],
+                body_inertia=self.rigid_body["inertiaKgM2"],contact_points_relative=True)
+            state=tuple(T.where(live>0.5,c,original[name]) for name,c in zip(self.state_names,
+                (c for row in result for c in row),strict=True))
+            finite=one
+            for c in state:finite=finite*F.as_float((c==c)&(c.abs()/2.0**127<2.0))
+            inside=one
+            if self.bounds is not None:
+                for k in range(3):
+                    inside=inside*F.as_float(result[0][k]>=a[ROOM_NAMES[k]]-a["body_radius"])
+                    inside=inside*F.as_float(result[0][k]<=a[ROOM_NAMES[k+3]]+a["body_radius"])
+            speed2=_dot(result[2],result[2])
+            inertia=_world_inverse_inertia(result[1],self.rigid_body["inertiaKgM2"])
+            energy=.5*(speed2/a["inverse_mass"]+_dot(result[3],_matvec(inertia,result[3])))
+            diagnostics={name:zero for name in F.DIAGNOSTICS}
+            diagnostics.update(ke=energy,vmax2=speed2,n_nan=one-finite,
+                               n_out=finite*(one-inside),n_live=finite*inside,n_parked=zero+pad-active)
+            return state+(one,one,one,zero+a["body_radius"],live)+tuple(diagnostics[k] for k in F.DIAGNOSTICS)
+        return step
+
+    def contacts(self,p,radius,live,a,wall):
+        from src.common.tensors import AbstractTensor as T
+        if self.bounds is not None:
+            low,high=tuple(a[k] for k in ROOM_NAMES[:3]),tuple(a[k] for k in ROOM_NAMES[3:])
+            for distance,normal in room_planes(p,low,high):
+                wall(F._cap(radius-distance,6.0*radius),live,normal)
+        zero=p[0]*0.0;distance=zero+1.0e30;valid=zero;normal=(zero,zero,zero)
+        for i,part in enumerate(self.parts):
+            for triangle in self._triangles(i,a):
+                candidate,candidate_normal,_,okay=closest_triangle(p,*triangle)
+                take=(okay>0.0)&((valid<0.5)|(candidate<distance))
+                distance=T.where(take,candidate,distance)
+                normal=tuple(T.where(take,candidate_normal[k],normal[k]) for k in range(3))
+                valid=valid+F.as_float(take)*(1.0-valid)
+        wall(F._cap(radius-distance,6.0*radius),live*valid,normal)
+
+    def uniforms(self):
+        values={}
+        if self.bounds is not None:
+            values.update(zip(ROOM_NAMES,(v for side in self.bounds for v in side)))
+        if self.rigid_body is None:
+            values.update({self.vertex_name(i,j,k): vertex[k]
+                           for i,part in enumerate(self.parts)
+                           for j,vertex in enumerate(part.vertices) for k in range(3)})
+        if self.rigid_body is not None:
+            body=self.rigid_body
+            values.update(inverse_mass=body["inverseMass"],friction=body["contact"]["friction"],
+                          restitution=body["contact"]["restitution"],body_radius=body["radiusM"],
+                          contact_frequency=body["contact"]["frequency"],rolling_resistance=body["contact"]["rollingResistance"])
+            values.update({f"inverse_inertia_{i}{j}":body["inverseInertia"][i][j] for i in range(3) for j in range(3)})
+        return {name:F._f32(value) for name,value in values.items()}
+
+    def static_feeds(self,pad):
+        import numpy as np
+        triangles=np.zeros((pad,3,3),dtype=np.float32)
+        triangles[:self.triangle_count]=[tuple(part.vertices[i] for i in tri)
+            for part in self.parts for tri in part.triangles]
+        feeds={f"scene_triangle_{v}{k}":triangles[:,v,k].copy() for v in range(3) for k in range(3)}
+        feeds["scene_triangle_seams"]=np.zeros(pad,np.float32)
+        feeds["scene_triangle_seams"][:self.triangle_count]=self.internal_edge_flags
+        return feeds
+
+    def contains(self,p,radius,a):
+        if self.bounds is None:
+            return p[0]*0.0+1.0
+        return super().contains(p,radius,a)

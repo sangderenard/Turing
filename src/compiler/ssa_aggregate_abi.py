@@ -255,7 +255,7 @@ def analyze_aggregate_abi(
                 callee_output_ids = caller_output_ids
             # An ordinary source Call keeps semantic output ids in its Call
             # and RESULT_BINDING. A source-owned return publishes its arena
-            # through a distinct loaded ptr carrier at aggregate position 0.
+            # through a distinct loaded ptr carrier at its authored position.
             # The audited page joins those views; canonicalize only the native
             # output ID read by the aggregate ABI, never the semantic Call.
             source_owned = identity_book(module).page(
@@ -279,8 +279,14 @@ def analyze_aggregate_abi(
                 )
                 source_binding = owned_outputs.get(callee, {}).get(callee_id)
                 caller_binding = owned_outputs.get(caller_name, {}).get(caller_id)
+                from .concordance_declarations import CALLSITE_RETURN_MEMBER
+                ordinals = tuple(
+                    parent.row[2] for parent, _stage in identity_book(module).edges_into(relation_ref)
+                    if parent.page == CALLSITE_RETURN_MEMBER
+                )
                 if (
-                    position != 0
+                    (ordinals and ordinals != (position,))
+                    or (not ordinals and position != 0)
                     or source_binding is None or caller_binding is None
                     or not source_binding.inherited
                     or not caller_binding.inherited
@@ -1025,6 +1031,7 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
             for _position, original, callee_id, actual, *_ in bindings
         }
         page = book.page(TENSOR_METADATA_RESULT_BINDING)
+        folded_rows = []
         for row in tuple(page.rows()):
             if row[0] != function_scope_of(function):
                 continue
@@ -1033,18 +1040,30 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
             output_id, formal_ids, caller_ids = page.cell(prior.row, prior.column)
             if not any(int(value_id) in replacements for value_id in caller_ids):
                 continue
+            # Program: tests/test_graph_function_splicing.py finite sum.  A
+            # region returning ``arange(count).unsqueeze(-1)`` returns the
+            # view's own shape and rank (minted in the region) with the
+            # source's count (its input formal, passed through).  Wrong
+            # record: the fold required all three IDs to be passthroughs and
+            # refused.  Rule: fold exactly the IDs that are passthroughs (each
+            # by its own rebinding); a minted ID stays the region's output.
             if not all(
-                int(value_id) in replacements
-                and (not direct or replacements[int(value_id)][1] == int(formal_id))
+                int(value_id) not in replacements
+                or not direct
+                or replacements[int(value_id)][1] == int(formal_id)
                 for value_id, formal_id in zip(caller_ids, formal_ids, strict=True)
             ):
                 raise ValueError("computed metadata has an incomplete aggregate fold")
-            current_ids = tuple(replacements[int(value_id)][0]
-                                for value_id in caller_ids)
+            current_ids = tuple(
+                replacements[int(value_id)][0]
+                if int(value_id) in replacements else int(value_id)
+                for value_id in caller_ids
+            )
             rebinding_cells = tuple(
                 book.latest_ref(AGGREGATE_PASSTHROUGH_REBINDING,
                                 (function_scope_of(function), int(value_id)))
                 for value_id in caller_ids
+                if int(value_id) in replacements
             )
             if any(cell is None for cell in rebinding_cells):
                 raise ValueError("computed metadata fold lacks its exact rebinding")
@@ -1069,7 +1088,13 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                     if instruction.res is not None:
                         occurrences.append(instruction.res)
             for value in occurrences:
-                if int(value.id) != int(output_id):
+                # A runtime view folded onto its storage carries the view's
+                # geometry under the storage's id (``folded_view_id``).
+                folded_view = (value.accounting or {}).get("ssa_storage_view")
+                if int(value.id) != int(output_id) and not (
+                    isinstance(folded_view, Mapping)
+                    and folded_view.get("folded_view_id") == int(output_id)
+                ):
                     continue
                 accounting = dict(value.accounting or {})
                 for key, old_id, new_id in zip(
@@ -1091,51 +1116,66 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                                     *((incoming,) if incoming is not None else ()))),
                 mode=Mode.REVISE,
             )
-            # The same projected values can already be actuals of a later
-            # planned Call. The fold rewrites its live operands; revise the
-            # one booked Call binding through the same exact three rebindings.
-            call_page = book.page(TENSOR_METADATA_CALL_BINDING)
-            for call_row in tuple(call_page.rows()):
-                if call_row[0] != function_scope_of(function) or call_row[1] != function.name:
-                    continue
-                previous_call = book.latest_ref(TENSOR_METADATA_CALL_BINDING, call_row)
-                actual_ids, formal_input_ids = call_page.cell(
-                    previous_call.row, previous_call.column,
-                )
-                if not any(int(value_id) in caller_ids for value_id in actual_ids):
-                    continue
-                if not all(any(int(actual_id) == int(old_id)
-                               for actual_id in actual_ids)
-                           for old_id in caller_ids):
-                    raise ValueError("computed metadata Call fold is incomplete")
-                consumers = tuple(instruction for block in function.blocks.values()
-                                  for instruction in block.instrs
-                                  if instruction.op == "Call" and instruction.res is not None
-                                  and int(instruction.res.id) == call_row[3]
-                                  and instruction.attributes.get("callee") == call_row[4])
-                if len(consumers) != 1:
-                    continue
-                # two_cast_shared_geometry and _varints return several
-                # tensors with one input geometry. The row being folded owns
-                # these exact metadata IDs; searching all results by equal
-                # geometry made the second tensor ambiguous and left its
-                # booked actuals stale after the live operands were rebound.
-                source_result = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, row)
-                revised_actuals = tuple(
-                    replacements[int(value_id)][0]
-                    if int(value_id) in caller_ids else int(value_id)
-                    for value_id in actual_ids
-                )
-                book.post(
-                    TENSOR_METADATA_CALL_BINDING, call_row,
-                    (revised_actuals, tuple(map(int, formal_input_ids))),
-                    stage=AGGREGATE_ABI_LEGALIZATION,
-                    provenance=Derived((previous_call, *rebinding_cells,
-                                        source_result,
-                                        *(source for source, _ in book.edges_into(previous_call)
-                                          if source.page == TENSOR_METADATA_RESULT_BINDING))),
-                    mode=Mode.REVISE,
-                )
+            folded_rows.append((row, tuple(map(int, caller_ids)), rebinding_cells))
+        # The same projected values can already be actuals of a later planned
+        # Call. The fold rewrites its live operands; revise each booked Call
+        # binding once, after every folded result row is revised. Program:
+        # declared Sum; region 6 returns two tensors (12, 21) sharing one
+        # metadata triple, both feeding region 7. Wrong record: revising per
+        # row left the binding citing row 21's stale column (row 12's fold had
+        # already rewritten the shared actuals, so row 21's fold skipped it).
+        # Rule: one revision, through every exact rebinding, citing the latest
+        # column of every result row the binding names.
+        call_page = book.page(TENSOR_METADATA_CALL_BINDING)
+        for call_row in tuple(call_page.rows()):
+            if call_row[0] != function_scope_of(function) or call_row[1] != function.name:
+                continue
+            previous_call = book.latest_ref(TENSOR_METADATA_CALL_BINDING, call_row)
+            actual_ids, formal_input_ids = call_page.cell(
+                previous_call.row, previous_call.column,
+            )
+            hits = tuple(
+                folded for folded in folded_rows
+                if any(int(value_id) in folded[1] for value_id in actual_ids)
+            )
+            if not hits:
+                continue
+            if not all(any(int(actual_id) == int(old_id)
+                           for actual_id in actual_ids)
+                       for folded in hits for old_id in folded[1]):
+                raise ValueError("computed metadata Call fold is incomplete")
+            consumers = tuple(instruction for block in function.blocks.values()
+                              for instruction in block.instrs
+                              if instruction.op == "Call" and instruction.res is not None
+                              and int(instruction.res.id) == call_row[3]
+                              and instruction.attributes.get("callee") == call_row[4])
+            if len(consumers) != 1:
+                continue
+            # two_cast_shared_geometry and _varints return several tensors
+            # with one input geometry. Each folded row owns its exact metadata
+            # IDs; no search by equal geometry chooses between them.
+            folded_ids = {value_id for folded in hits for value_id in folded[1]}
+            revised_actuals = tuple(
+                replacements[int(value_id)][0]
+                if int(value_id) in folded_ids
+                and int(value_id) in replacements else int(value_id)
+                for value_id in actual_ids
+            )
+            book.post(
+                TENSOR_METADATA_CALL_BINDING, call_row,
+                (revised_actuals, tuple(map(int, formal_input_ids))),
+                stage=AGGREGATE_ABI_LEGALIZATION,
+                provenance=Derived(tuple(dict.fromkeys((
+                    previous_call,
+                    *(cell for folded in hits for cell in folded[2]),
+                    *(book.latest_ref(TENSOR_METADATA_RESULT_BINDING, folded[0])
+                      for folded in hits),
+                    *(book.latest_ref(TENSOR_METADATA_RESULT_BINDING, source.row)
+                      for source, _ in book.edges_into(previous_call)
+                      if source.page == TENSOR_METADATA_RESULT_BINDING),
+                )))),
+                mode=Mode.REVISE,
+            )
 
     def returned_formal_cells(function, call, callee_id, caller_id, actual):
         """The exact callsite's incumbent formal/result/storage relation."""
@@ -1432,7 +1472,48 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                                 == callee_id)
                         )
                     )
-                    if runtime_view:
+                    # Program: declared Sum(k*x) over a tensor x; region 5
+                    # returns ``arange(count).unsqueeze(-1)``, a runtime view
+                    # of the arange storage its caller owns and passes in.
+                    # Wrong record: the view stayed a region output, and no
+                    # native lane can return a view of its input's storage
+                    # (LLVM copied one element, C found no count origin,
+                    # Fortran mismatched ranks). Rule: an unsqueeze view's
+                    # data IS the caller's actual; its runtime geometry is
+                    # the Call's own metadata outputs, which stay projected.
+                    # The consumer reads the caller's storage as that view
+                    # (``ssa_storage_view`` with the runtime geometry ids).
+                    # Reshape and prefix-slice views keep their refusal.
+                    runtime_unsqueeze_geometry = None
+                    if (runtime_view and unsqueeze_proof is not None
+                            and reshape_proof is None and prefix_proof is None
+                            and call.res is not None):
+                        geometry_fact = book.page(
+                            TENSOR_METADATA_RESULT_BINDING,
+                        ).latest((
+                            function_scope_of(function), int(call.res.id),
+                            str(callee_name), int(caller_id),
+                        ))
+                        live_caller_ids = {
+                            int(value.id)
+                            for value in (
+                                *function.args,
+                                *(instruction.res
+                                  for live_block in function.blocks.values()
+                                  for instruction in live_block.instrs
+                                  if instruction.res is not None),
+                            )
+                        }
+                        if (isinstance(geometry_fact, tuple)
+                                and len(geometry_fact) == 3
+                                and int(geometry_fact[0]) == int(caller_id)
+                                and len(tuple(geometry_fact[2])) == 3
+                                and all(int(value_id) in live_caller_ids
+                                        for value_id in geometry_fact[2])):
+                            runtime_unsqueeze_geometry = tuple(
+                                map(int, geometry_fact[2]),
+                            )
+                    if runtime_view and runtime_unsqueeze_geometry is None:
                         # The exact reshape validity receipt gives this view
                         # runtime geometry distinct from its input storage.
                         # Folding its aggregate slot to that storage would
@@ -1461,6 +1542,102 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                     binding_cells = returned_formal_cells(
                         function, call, callee_id, caller_id, actual,
                     )
+                    if runtime_unsqueeze_geometry is not None:
+                        # The view keeps its own caller identity and uses;
+                        # only its data projection goes. The caller's tensor
+                        # table states that its data is the actual (as the
+                        # callee's table states it of the formal), with the
+                        # runtime geometry the Call still projects.
+                        from ..transmogrifier.ssa import (
+                            SSATensorDescriptor, SSATensorTable,
+                        )
+
+                        caller_table = module.tensor_tables.setdefault(
+                            function.name, SSATensorTable(),
+                        )
+                        caller_table.tensors.pop(int(caller_id), None)
+                        caller_table.register(SSATensorDescriptor(
+                            tensor_id=int(caller_id),
+                            data_value_id=int(actual.id),
+                            dtype=str(output_descriptor.dtype),
+                            shape=(),
+                            shape_value_id=runtime_unsqueeze_geometry[0],
+                            rank_value_id=runtime_unsqueeze_geometry[1],
+                            element_count_value_id=runtime_unsqueeze_geometry[2],
+                            storage="view", metadata_state="dynamic",
+                            arena_id=int(actual.id),
+                            allocation_owner=int(actual.id),
+                            owns_allocation=False,
+                            alias_of=int(actual.id), writable=False,
+                        ))
+                        # As an in-region runtime view is spelled (the
+                        # unsqueeze lowering's alias): every consumer reads
+                        # the storage's id with the view's accounting --
+                        # its runtime geometry, rank and ``ssa_storage_view``
+                        # -- and the table names the view id an alias of it.
+                        replacement = SSAValue(
+                            int(actual.id),
+                            dtype=projection.value.dtype or actual.dtype,
+                            shape=(),
+                            device=projection.value.device or actual.device,
+                            accounting={
+                                # The physical fields under this id are the
+                                # storage's posted fact (rank 1 here); the
+                                # view's rank is its runtime geometry below.
+                                **{
+                                    key: value
+                                    for key, value in dict(
+                                        projection.value.accounting or {},
+                                    ).items()
+                                    if key not in {
+                                        "physical_dtype", "program_abi_storage",
+                                        "program_abi_rank", "sequence_arena",
+                                        "device",
+                                    }
+                                },
+                                "tensor_metadata_state": "dynamic",
+                                "tensor_shape_value_id": runtime_unsqueeze_geometry[0],
+                                "tensor_rank_value_id": runtime_unsqueeze_geometry[1],
+                                "tensor_element_count_value_id": runtime_unsqueeze_geometry[2],
+                                "ssa_storage_alias": int(actual.id),
+                                "ssa_aggregate_passthrough": (
+                                    callee_name, int(caller_id),
+                                ),
+                                "ssa_storage_view": {
+                                    "storage_value_id": int(actual.id),
+                                    "view_shape": (),
+                                    "operation": "unsqueeze",
+                                    "folded_view_id": int(caller_id),
+                                    "view_rank": int(
+                                        (projection.value.accounting or {}).get(
+                                            "program_abi_rank",
+                                        ) or posted_ssa_value_fact(
+                                            target, int(callee_id), book=book,
+                                        ).rank + 1
+                                    ),
+                                },
+                            },
+                        )
+                        _replace_exact_uses(
+                            function, projection.value, replacement,
+                            via=(callee_name, int(caller_id)),
+                            sources=binding_cells,
+                        )
+                        passthrough_bindings.append((
+                            int(output_position), int(caller_id),
+                            int(callee_id), int(actual.id),
+                            "runtime_view_storage",
+                            "incumbent_on_equal_priority",
+                        ))
+                        removed.update((
+                            id(projection.address), id(projection.load),
+                        ))
+                        if len(projection.address.args) > 1:
+                            constant_candidates.append(
+                                projection.address.args[1]
+                            )
+                        changed = True
+                        continue
                     # Posted occurrences can share the projection's identity
                     # only across this exact recorded caller/callee binding.
                     # Raw standalone SSA retains the incumbent object path.
@@ -1588,6 +1765,17 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                             call.attributes[key] = tuple(
                                 values[index] for index in retained
                             )
+                        elif not values:
+                            # Program: declared Sum over a tensor; region 5's
+                            # view slot 0 and region 6's mask geometry slots
+                            # were folded out of the middle of the Ret. With
+                            # no recorded slots, a lane reading slots took
+                            # the default 0..n-1 and published the folded
+                            # slots into the retained outputs. The retained
+                            # Ret positions ARE the slots.
+                            call.attributes[key] = tuple(
+                                output_positions[index] for index in retained
+                            )
                     if not retained and not any(
                         argument is call.res
                         for consumer_block in function.blocks.values()
@@ -1665,8 +1853,269 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
     return changed
 
 
+def retire_passthrough_aggregate_outputs(functions: Mapping[str, Function]) -> int:
+    """Retire a returned tuple member that every caller rebound to its actual.
+
+    Program: GLSL ``vec3 recorded; int hits; void begin(vec3 d){ recorded =
+    d; hits += 1; }`` becomes ``def begin(d, recorded, hits): recorded = d;
+    hits += 1; return (recorded, hits)``.  Wrong record: the caller's member 0
+    was folded to its own actual (``aggregate_output_passthrough_bindings``,
+    ``exact_callee_output_formal``, booked on AGGREGATE_PASSTHROUGH_REBINDING),
+    yet the callee still returned formal ``d`` at position 0, so ``d`` stayed
+    live and main passed its fields-only ``vec3(...)`` construction as an
+    opaque handle no instruction defines.  Rule: when every call into a callee
+    folded Ret position ``k`` as the callee's own formal and no call selects
+    ``k``, that member is no output of the callee: it leaves every Ret, and
+    every call's selected positions, slots and result contract are re-indexed
+    in the same transaction.  The formal is then judged by the ordinary
+    unused-formal prune.  Returns the number of retired members.
+    """
+
+    from .concordance_declarations import (
+        AGGREGATE_ABI_LEGALIZATION, AGGREGATE_PASSTHROUGH_REBINDING,
+        PASSTHROUGH_OUTPUT_RETIREMENT, SSA_BLOCK_GEOMETRY,
+    )
+    from .identity_concordance import Mode, current_identity_book
+    from .precompile_to_ssa import _post_derived_or_raw
+    from .ssa_record_return_state import function_scope_of, identity_cells
+
+    book = current_identity_book()
+    returns = {"Ret", "ret", "Return", "return"}
+    retired_total = 0
+    for callee_name, callee in functions.items():
+        if callee.metadata.get("native_interface") or callee.metadata.get(
+            "linked_piece_interface"
+        ):
+            continue
+        rets = [
+            instruction
+            for block in callee.blocks.values()
+            for instruction in block.instrs
+            if instruction.op in returns
+        ]
+        if not rets or len({len(ret.args) for ret in rets}) != 1:
+            continue
+        arity = len(rets[0].args)
+        if arity < 2:
+            continue
+        calls = [
+            (caller, instruction)
+            for caller in functions.values()
+            for block in caller.blocks.values()
+            for instruction in block.instrs
+            if instruction.op in {"Call", "call"}
+            and str(instruction.attributes.get("callee") or "") == str(callee_name)
+        ]
+        if not calls:
+            continue
+        formal_ids = {int(formal.id) for formal in callee.args}
+        retire: list[int] = []
+        rebinding_cells: dict[int, list] = {}
+        for position in range(arity):
+            member_ids = {int(ret.args[position].id) for ret in rets}
+            if len(member_ids) != 1:
+                continue
+            member_id = next(iter(member_ids))
+            if member_id not in formal_ids:
+                continue
+            folded_everywhere = True
+            for caller, call in calls:
+                attributes = call.attributes
+                if attributes.get("result_convention") != "ssa.aggregate":
+                    folded_everywhere = False
+                    break
+                selected = {
+                    *map(int, attributes.get("output_positions", ())),
+                    *map(int, attributes.get("output_slots", ())),
+                }
+                bindings = tuple(
+                    binding
+                    for binding in attributes.get(
+                        "aggregate_output_passthrough_bindings", ()
+                    )
+                    if int(binding[0]) == position
+                    and int(binding[2]) == member_id
+                    and str(binding[4]) == "exact_callee_output_formal"
+                )
+                rebinding = None if position in selected or len(bindings) != 1 else (
+                    book.latest_ref(
+                        AGGREGATE_PASSTHROUGH_REBINDING,
+                        (function_scope_of(caller), int(bindings[0][1])),
+                    )
+                )
+                if rebinding is None:
+                    folded_everywhere = False
+                    break
+                rebinding_cells.setdefault(position, []).append(rebinding)
+            if folded_everywhere:
+                retire.append(position)
+        if not retire:
+            continue
+        retired = set(retire)
+        # The retirement is this pass's decision: one book row per retired
+        # Ret slot, DERIVED from every call's passthrough rebinding of it,
+        # the member's identity and the Ret block's prior geometry.  The
+        # block's next geometry derives from these rows
+        # (``_post_ssa_block_geometry``), as it does from a removed pure call.
+        callee_scope = function_scope_of(callee)
+        for label, block in callee.blocks.items():
+            if not any(instruction.op in returns for instruction in block.instrs):
+                continue
+            prior_geometry = book.latest_ref(
+                SSA_BLOCK_GEOMETRY, (callee_scope, str(callee.name), str(label)),
+            )
+            for position in sorted(retire):
+                member = rets[0].args[position]
+                _post_derived_or_raw(
+                    book, PASSTHROUGH_OUTPUT_RETIREMENT,
+                    ((callee_scope, str(callee.name)), str(label), int(position)),
+                    int(member.id),
+                    tuple(dict.fromkeys((
+                        *rebinding_cells.get(position, ()),
+                        *identity_cells(callee, member),
+                        *(() if prior_geometry is None else (prior_geometry,)),
+                    ))),
+                    stage=AGGREGATE_ABI_LEGALIZATION, mode=Mode.CONCORD,
+                )
+        retired_ids = {int(rets[0].args[position].id) for position in retire}
+        retired_members = tuple(
+            (int(position), int(rets[0].args[position].id))
+            for position in sorted(retire)
+        )
+
+        def shift(position: int) -> int:
+            return int(position) - sum(1 for k in retired if k < int(position))
+
+        for ret in rets:
+            ret.args = [
+                value for index, value in enumerate(ret.args)
+                if index not in retired
+            ]
+        # Program: GLSL ``begin(vec3 d){ recorded = d; hits += 1; }`` read
+        # with value copies returns ``(vec3(d.x, d.y, d.z), hits)``: ONE
+        # source output (the copied record) spread over three Ret slots by
+        # its record return layout, every one of them a retired formal.
+        # Wrong record: the source outputs were trimmed only when they
+        # matched the Ret one to one, so the copy stayed a source output
+        # with no Ret slot ("source-output-arity-short").  Rule: each source
+        # output occupies its record layout's slots (one slot otherwise); an
+        # output all of whose slots retired leaves with them.
+        from .ssa_record_return_state import record_return_layouts
+
+        layouts = record_return_layouts(callee)
+        for key in ("semantic_output_ids", "source_output_value_ids", "ssa_aggregate_outputs"):
+            values = tuple(callee.metadata.get(key, ()) or ())
+            if len(values) == arity:
+                callee.metadata[key] = tuple(
+                    value for index, value in enumerate(values)
+                    if index not in retired
+                )
+                continue
+            try:
+                widths = [len(layouts.get(int(value), ())) or 1 for value in values]
+            except (TypeError, ValueError):
+                continue
+            if not values or sum(widths) != arity:
+                continue
+            kept, start = [], 0
+            for value, width in zip(values, widths):
+                if not all(slot in retired for slot in range(start, start + width)):
+                    kept.append(value)
+                start += width
+            callee.metadata[key] = tuple(kept)
+        if callee.metadata.get("named_outputs"):
+            callee.metadata["named_outputs"] = tuple(
+                (name, value_id)
+                for name, value_id in callee.metadata["named_outputs"]
+                if int(value_id) not in retired_ids
+            )
+        callee.metadata["retired_passthrough_outputs"] = (
+            *callee.metadata.get("retired_passthrough_outputs", ()),
+            *retired_members,
+        )
+        for caller, call in calls:
+            attributes = call.attributes
+            for key in ("output_positions", "output_slots"):
+                if key in attributes:
+                    attributes[key] = tuple(
+                        shift(position) for position in attributes[key]
+                    )
+            contract = tuple(attributes.get("native_result_contract", ()) or ())
+            if len(contract) == arity:
+                attributes["native_result_contract"] = tuple(
+                    entry for index, entry in enumerate(contract)
+                    if index not in retired
+                )
+            if attributes.get("physical_result_bindings"):
+                attributes["physical_result_bindings"] = tuple(
+                    pair for pair in attributes["physical_result_bindings"]
+                    if int(pair[0]) not in retired_ids
+                )
+            # The caller's projections address the result by member index
+            # (the GEP's ``aggregate_index`` and its constant operand).
+            if call.res is not None:
+                instructions = [
+                    instruction
+                    for block in caller.blocks.values()
+                    for instruction in block.instrs
+                ]
+                constants = {
+                    int(instruction.res.id): instruction
+                    for instruction in instructions
+                    if instruction.op in {"Const", "const"}
+                    and instruction.res is not None
+                }
+                projections = [
+                    instruction for instruction in instructions
+                    if instruction.op in {"GetElementPtr", "getelementptr"}
+                    and instruction.args
+                    and int(instruction.args[0].id) == int(call.res.id)
+                    and instruction.attributes.get("aggregate_index") is not None
+                ]
+                for projection in projections:
+                    old = int(projection.attributes["aggregate_index"])
+                    new = shift(old)
+                    if new == old:
+                        continue
+                    projection.attributes["aggregate_index"] = new
+                    if len(projection.args) < 2:
+                        continue
+                    index_id = int(projection.args[1].id)
+                    constant = constants.get(index_id)
+                    if constant is None or int(
+                        constant.attributes.get("value", -1)
+                    ) != old:
+                        raise ValueError(
+                            "retired passthrough member: projection index "
+                            f"{index_id} of call {int(call.res.id)} in "
+                            f"{caller.name!r} is not the constant {old}"
+                        )
+                    if any(
+                        instruction is not projection
+                        and any(int(arg.id) == index_id for arg in instruction.args)
+                        for instruction in instructions
+                    ):
+                        raise ValueError(
+                            "retired passthrough member: projection index "
+                            f"constant {index_id} in {caller.name!r} is shared"
+                        )
+                    constant.attributes["value"] = new
+            attributes["retired_passthrough_outputs"] = tuple(
+                book.latest_ref(
+                    AGGREGATE_PASSTHROUGH_REBINDING,
+                    (function_scope_of(caller), int(binding[1])),
+                )
+                for binding in attributes.get(
+                    "aggregate_output_passthrough_bindings", ()
+                )
+                if int(binding[0]) in retired
+            )
+        retired_total += len(retire)
+    return retired_total
+
+
 __all__ = [
     "AggregateABIAnalysis", "AggregateCallRecord", "AggregateProjection",
     "analyze_aggregate_abi", "is_storage_view", "legalize_aggregate_adapters",
-    "legalize_aggregate_output_views",
+    "legalize_aggregate_output_views", "retire_passthrough_aggregate_outputs",
 ]

@@ -518,6 +518,71 @@ def test_a_policy_written_for_a_newer_version_is_still_read(world):
     assert read["unknown"] == ["a_key_from_the_future"] and read["repositories"] and "a_key_from_the_future" not in read
 
 
+def test_branches_closed_out_of_a_bundle_are_removed_by_the_cleaner_as_their_closer_decided(world):
+    from meowdoku import review_bundles
+    work, db, policy = world["work"], world["db"], world["policy"]
+    trees = work.parent / "trees"
+    heads = {}
+    for name in ("dead", "gone", "kept"):
+        run(work, "worktree", "add", "-q", "-b", name, str(trees / name), "main")
+        heads[name] = commit(trees / name, f"{name}.txt")
+        run(work, "push", "-q", "origin", name)
+        branch_review.register(db, user_id=ANN, username="ann", repository="work", branch=name, known=["work"], now=10.0)
+    unpushed = commit(trees / "dead", "unpushed.txt")                 # a commit only this computer has
+    (trees / "dead" / "scratch.txt").write_text("uncommitted in dead", encoding="utf-8")
+    (trees / "gone" / "scratch.txt").write_text("uncommitted in gone", encoding="utf-8")
+    db.execute("CREATE TABLE checkouts (repository TEXT, branch TEXT, username TEXT, base TEXT, created_at REAL)")
+    db.execute("INSERT INTO checkouts VALUES ('work', 'dead', 'ann', 'main', 10.0)")
+    made = review_bundles.flag(db, user_id=ADMIN, username="admin", repository="work", branches=["dead", "gone", "kept"],
+                               reason="old work", known=["work"], now=20.0)["bundle"]
+    review_bundles.close(db, made["id"], "dead", user_id=ADMIN, username="admin", reason="abandoned on purpose",
+                         remove=True, work="archive", now=30.0)
+    review_bundles.close(db, made["id"], "gone", user_id=ADMIN, username="admin", reason="a dead end",
+                         remove=True, work="discard", now=30.0)
+    review_bundles.close(db, made["id"], "kept", user_id=ADMIN, username="admin", reason="needs a continuation report",
+                         now=30.0)
+    dry = {e["branch"]: e for e in branch_gate.carry_closures(policy, db, apply=False, log=lambda line: None)}
+    assert set(dry) == {"dead", "gone"} and dry["dead"]["action"] == "would remove"
+    assert (trees / "dead").exists()
+    with pytest.raises(branch_gate.GateError, match="only"):
+        branch_gate.carry_closures(policy, db, apply=True, actor="ann", log=lambda line: None)
+    done = {e["branch"]: e for e in branch_gate.carry_closures(policy, db, apply=True, actor=CLEANER, log=lambda line: None)}
+    assert done["dead"]["action"] == "removed" and done["gone"]["action"] == "removed"
+    assert not (trees / "dead").exists() and not (trees / "gone").exists() and (trees / "kept").exists()
+    assert remote_has(world, "dead") is None and remote_has(world, "gone") is None and remote_has(world, "kept")
+    assert not run(work, "branch", "--list", "dead") and not run(work, "branch", "--list", "gone")
+    archived = remote_has(world, "archive/dead")
+    assert archived and run(world["remote"], "merge-base", "--is-ancestor", unpushed, archived) == ""
+    assert "scratch.txt" in run(world["remote"], "show", "--stat", "--format=", archived)
+    assert remote_has(world, "archive/gone") is None
+    assert "discarded" in done["gone"]["reason"] and "central checkout closed" in done["dead"]["reason"]
+    assert db.execute("SELECT COUNT(*) FROM checkouts").fetchone()[0] == 0
+    notices = {n["branch"]: n for n in branch_review.removed(db)}
+    assert notices["dead"]["removed_by"] == CLEANER and "abandoned on purpose" in notices["dead"]["reason"]
+    assert notices["dead"]["head"] == archived
+    assert branch_review.owner(db, "work", "dead") is None and branch_review.owner(db, "work", "kept") is not None
+    assert review_bundles.removals_pending(db) == []
+    assert branch_gate.carry_closures(policy, db, apply=True, actor=CLEANER, log=lambda line: None) == []
+
+
+def test_a_branch_deleted_outside_any_bundle_is_removed_by_the_cleaner(world):
+    from meowdoku import review_bundles
+    work, db, policy = world["work"], world["db"], world["policy"]
+    trees = work.parent / "trees"
+    run(work, "worktree", "add", "-q", "-b", "stale", str(trees / "stale"), "main")
+    head = commit(trees / "stale", "stale.txt")
+    run(work, "push", "-q", "origin", "stale")
+    branch_review.register(db, user_id=ANN, username="ann", repository="work", branch="stale", known=["work"], now=10.0)
+    review_bundles.delete_branch(db, user_id=ADMIN, username="admin", repository="work", branch="stale",
+                                 reason="already landed", work="archive", known=["work"], now=20.0)
+    done = {e["branch"]: e for e in branch_gate.carry_closures(policy, db, apply=True, actor=CLEANER, log=lambda line: None)}
+    assert done["stale"]["action"] == "removed" and "deleted by admin: already landed" in done["stale"]["reason"]
+    assert not (trees / "stale").exists() and remote_has(world, "stale") is None
+    assert remote_has(world, "archive/stale") == head
+    assert review_bundles.removals_pending(db) == []
+    assert "already landed" in {n["branch"]: n for n in branch_review.removed(db)}["stale"]["reason"]
+
+
 def test_a_dirty_worktree_waits_for_a_reviewers_verdict(world):
     import time
     work, db, policy = world["work"], world["db"], world["policy"]
@@ -1100,3 +1165,72 @@ def test_the_push_check_accepts_the_landers_merge_and_nothing_dressed_as_one(wor
     unreviewed = run(work, "commit-tree", run(work, "rev-parse", f"{stray}^{{tree}}"), "-p", merged, "-p", stray, "-m", "x")
     assert branch_gate.check_push(policy, db, "work", lines(unreviewed), 1000.0, path=work), "a second parent nobody accepted"
     branch_gate.install_hooks(policy, world["policy_file"], world["db_file"], remove=True, log=lambda line: None)
+
+
+def submit_with(world, name, head, together, *, user=ANN, username="ann", timeout_s=DAY, now=1000.0):
+    return branch_review.submit(world["db"], user_id=user, username=username, repository="work", branch=name, base="main",
+                                head=head, timeout_s=timeout_s, delete_branch=True, known=["work"], now=now,
+                                together_with=together)
+
+
+def test_reviews_put_together_land_only_together(world):
+    db, policy = world["db"], world["policy"]
+    a, b = branch(world, "set-a"), branch(world, "set-b")
+    one = submit(world, "set-a", a, timeout_s=0)
+    two = submit_with(world, "set-b", b, [one["id"]])
+    assert [t["id"] for t in two["together"]] == [one["id"]] and two["together_ready"], "its companion is accepted"
+    first = branch_review.get(db, one["id"], 1000.0)
+    assert [t["id"] for t in first["together"]] == [two["id"]] and not first["together_ready"], "it waits for set-b"
+    assert branch_review.queue(db, now=1000.0) == [], "one is accepted, but its companion still waits"
+    line = f"refs/heads/main {a} refs/heads/main {remote_has(world, 'main')}"
+    assert branch_gate.check_push(policy, db, "work", [line], 1000.0), "its head is not accepted alone"
+    assert branch_gate.land(policy, db, apply=True, now=1000.0, log=lambda line: None) == []
+    done = branch_gate.land(policy, db, apply=True, now=1000.0 + DAY, log=lambda line: None, only=[one["id"]])
+    assert actions(done) == {"set-a": "landed", "set-b": "landed"}, "asking for one lands its whole set"
+
+
+def test_a_ready_sets_member_passes_the_push_check_alone(world):
+    """Landing together is the lander's coordination: once every member is ready, the push check (one repository, one
+    push) accepts each member's head by itself. This is the documented limit, held here so it cannot change unseen."""
+    db, policy = world["db"], world["policy"]
+    a, b = branch(world, "solo-a"), branch(world, "solo-b")
+    one = submit(world, "solo-a", a, timeout_s=0)
+    two = submit_with(world, "solo-b", b, [one["id"]], timeout_s=0)
+    assert branch_review.get(db, one["id"], 1000.0)["together_ready"] and two["together_ready"]
+    line = f"refs/heads/main {a} refs/heads/main {remote_has(world, 'main')}"
+    assert branch_gate.check_push(policy, db, "work", [line], 1000.0) == [], "a ready member's head is accepted alone"
+
+
+def test_a_set_holds_whole_when_one_member_would_not_land(world):
+    work, db, policy = world["work"], world["db"], world["policy"]
+    good = branch(world, "good")
+    clash = branch(world, "clash", file="shared.txt")
+    commit(work, "shared.txt", "main's own text")
+    run(work, "push", "-q", "origin", "main")
+    tip = remote_has(world, "main")
+    one = submit(world, "good", good, timeout_s=0)
+    submit_with(world, "clash", clash, [one["id"]], timeout_s=0)
+    done = {e["branch"]: e for e in branch_gate.land(policy, db, apply=True, now=1000.0, log=lambda line: None)}
+    assert done["good"]["action"] == "held" and "held with its set: work clash" in done["good"]["reason"]
+    assert done["clash"]["action"] == "held" and remote_has(world, "main") == tip, "nothing of the set landed"
+
+
+def test_a_resubmitted_branch_keeps_its_place_and_a_withdrawn_one_leaves(world):
+    work, db = world["work"], world["db"]
+    x, y = branch(world, "x"), branch(world, "y")
+    one = submit(world, "x", x)
+    submit_with(world, "y", y, [one["id"]])
+    run(work, "checkout", "-q", "y")
+    moved = commit(work, "y2.txt")
+    run(work, "push", "-q", "origin", "y")
+    run(work, "checkout", "-q", "main")
+    again = submit(world, "y", moved, now=1001.0)
+    assert [t["id"] for t in again["together"]] == [one["id"]], "the new review takes the old one's place"
+    assert [t["id"] for t in branch_review.get(db, one["id"], 1001.0)["together"]] == [again["id"]]
+    branch_review.withdraw(db, again["id"], user_id=ANN)
+    assert branch_review.get(db, one["id"], 1001.0)["together"] == [] and branch_review.get(db, one["id"], 1001.0)["together_ready"]
+    bobs = submit(world, "z", branch(world, "z"), user=BOB, username="bob")
+    with pytest.raises(branch_review.ReviewError):
+        submit_with(world, "w", "e" * 40, [bobs["id"]])
+    with pytest.raises(branch_review.ReviewError):
+        submit_with(world, "w", "e" * 40, ["no-such-review"])

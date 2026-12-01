@@ -186,16 +186,17 @@ def test_spill_drops_the_cold_page_and_the_edges_it_owns_from_ram():
     rows = populated()
     book = rows.book
     before = book.resident_cell_count()
+    # Its mint rows leave RAM with it.  Its provenance edges do not: they are
+    # packed records (``packed_edges``), resident whole, never cut by owner.
     owned = (
         book.page(COLD).cell_count()
-        + sum(1 for key in book.pages["concordance_dependents"].cells
-              if key[0][0][0] == COLD)
         + sum(1 for key in book.pages["concordance_mint"].cells
               if key[0][0][0] == COLD)
-        + sum(1 for key in book.pages["concordance_edge"].cells
-              if key[0][0][0] == COLD)
     )
-    assert owned > book.page(COLD).cell_count()      # it owns edge rows too
+    assert owned > book.page(COLD).cell_count()      # it owns mint rows too
+    edges = list(book.pages["concordance_edge"].cells)
+    assert sum(1 for key in book.pages["concordance_edge"].cells
+               if key[0][0][0] == COLD) > 0
 
     result = book.spill_pages([COLD], trigger="explicit")
 
@@ -218,6 +219,10 @@ def test_spill_drops_the_cold_page_and_the_edges_it_owns_from_ram():
     assert page.cell_count() == page.__dict__["spill"].cells > 0
     assert page.row_count() == page.__dict__["spill"].rows > 0
     assert page.spilled and book.spilled_pages() == (COLD,)
+    # Every edge is still a resident record (the spill receipt adds its own).
+    resident = dict.get(book.pages, "concordance_edge").cells
+    assert all(key in resident for key in edges)
+    assert not dict.get(book.pages, "concordance_edge").__dict__.get("_detached")
 
 
 def test_reads_reload_byte_identical_facts_stamps_and_edges():
@@ -346,11 +351,17 @@ def test_edge_reads_load_only_the_partition_they_need():
     assert [s.key for s, _ in book.edges_into(b1)] == [a1.key]
     assert dict.get(book.pages, COLD).spilled
     assert spill.reloads == reloads
-    # a's dependents are a's: that partition comes back, the page does not
+    # a's dependents are packed records: read without any reload, and the
+    # spilled page stays away
     assert {t.page.name for t, _ in book.edges_out_of(a1)} == {HOT, COLD2}
     assert dict.get(book.pages, COLD).spilled
     assert PAGE in spill.detached[COLD]
     assert "concordance_dependents" not in spill.detached[COLD]
+    assert "concordance_edge" not in spill.detached[COLD]
+    assert spill.reloads == reloads
+    # a's mint rows were a partition: reading them brings that part back only
+    assert book.mint_of(a1) is not None
+    assert dict.get(book.pages, COLD).spilled
     assert spill.reloads == reloads + 1
 
 
@@ -842,27 +853,33 @@ def test_a_partial_edge_page_is_never_handed_out_incomplete():
     rows = populated()
     book = rows.book
 
-    def owned(page):                # edge rows whose target cell is on cold_c
-        return sum(1 for key in page.cells if key[0][0][0] == COLD2)
+    # The partitioned private page here is the mint page (the edge pages are
+    # packed records and never partial: checked at the end).
+    def owned(page):                # mint rows whose target cell is on cold_a
+        return sum(1 for key in page.cells if key[0][0][0] == COLD)
 
-    live = dict.get(book.pages, "concordance_edge")
+    live = dict.get(book.pages, "concordance_mint")
     held = owned(live)
-    assert held == 12 and type(book.pages).__name__ == "_PageTable"
+    assert held == 8 and type(book.pages).__name__ == "_PageTable"
+    edges = dict.get(book.pages, "concordance_edge")
+    edge_rows = sum(1 for key in edges.cells if key[0][0][0] == COLD)
+    assert edge_rows > 0
     # every route a caller has to the page hands it whole
     for route in (
-        lambda: book.pages["concordance_edge"],
-        lambda: book.pages.get("concordance_edge"),
-        lambda: book.page("concordance_edge"),
-        lambda: dict(book.pages.items())["concordance_edge"],
-        lambda: {p.name: p for p in book.pages.values()}["concordance_edge"],
+        lambda: book.pages["concordance_mint"],
+        lambda: book.pages.get("concordance_mint"),
+        lambda: book.page("concordance_mint"),
+        lambda: dict(book.pages.items())["concordance_mint"],
+        lambda: {p.name: p for p in book.pages.values()}["concordance_mint"],
     ):
-        book.spill_pages([COLD2], trigger="explicit")
+        book.spill_pages([COLD], trigger="explicit")
         assert type(book.pages).__name__ == "_PartialPageTable"
-        assert owned(dict.get(book.pages, "concordance_edge")) == 0
+        assert owned(dict.get(book.pages, "concordance_mint")) == 0
+        assert sum(1 for key in edges.cells if key[0][0][0] == COLD) == edge_rows
         handed = route()
         assert handed is live and owned(handed) == held
         assert type(book.pages).__name__ == "_PageTable"      # whole again
-        book.page(COLD2).latest(("s", 0))                     # (and the page)
+        book.page(COLD).latest(("s", 0))                      # (and the page)
 
 
 def test_the_build_hook_spills_what_no_stage_reads_after_it(monkeypatch):
@@ -1063,3 +1080,80 @@ def test_the_unsourced_detector_scans_a_spilled_book_without_reading_it_back():
         fact = receipts.latest(row)
         assert fact.action == "reload" and PAGE not in fact.parts, fact
         assert set(fact.parts) <= set(PARTITIONED)
+
+
+# ---------------------------------- the live recipes cool after emission
+def _registry_with_test_pages():
+    """A registry holding every declared page plus two test pages, so the
+    test pages never enter the global REGISTRY (which the classification
+    test above requires to be fully classified)."""
+    import src.compiler.concordance_declarations  # noqa: F401  (declares)
+    from src.compiler.identity_concordance import REGISTRY
+
+    registry = Registry()
+    registry.pages.update(REGISTRY.pages)
+    registry.stages.update(REGISTRY.stages)
+    registry.transforms.update(REGISTRY.transforms)
+    registry.reasons.update(REGISTRY.reasons)
+    registry.private_pages.update(REGISTRY.private_pages)
+    owned = registry.declare_page(
+        "spill_test_owned", (RowField("name", RowFieldKind.NAME),), str)
+    view = registry.declare_page(
+        "spill_test_imported_view", (RowField("name", RowFieldKind.NAME),), tuple)
+    return registry, owned, view
+
+
+def _read_imported(read, row):
+    """An import-owned live recipe reading one verified import receipt."""
+    from src.compiler.identity_concordance import IMPORTED_CELL
+
+    return ("seen", read(IMPORTED_CELL, row).fact)
+
+
+def test_the_live_recipes_survive_the_emission_boundary_cold():
+    """Review 7429db70 (issue 1a6f0c9e) gave concordance_imported_cell and
+    live_derivation cold_after=emission.  At completed_through=emission the
+    stage policy selects both pages as candidates; it spills live_derivation
+    and keeps the private import receipt (and its owner book) resident.  Then
+    read the accepted component's view: the recipe snapshot and the imported
+    owner must come back as they were."""
+    from src.compiler.concordance_declarations import INGESTION, INGEST_SOURCE
+    from src.compiler.identity_concordance import IMPORTED_CELL, LIVE_DERIVATION
+
+    registry, owned, view_page = _registry_with_test_pages()
+    owner = IdentityBook(registry=registry)            # the accepted leaf's book
+    source = owner.post(owned, ("leaf",), "leaf-fact", stage=INGESTION,
+                        provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD)
+    book = IdentityBook(registry=registry)             # the caller's emission book
+    imported = book.import_cell(owner, source, "a" * 64)
+    view = book.derive_current(view_page, ("view",), _read_imported,
+                               (imported.row,), stage=INGESTION)
+    snapshot0 = book.page(LIVE_DERIVATION).latest(("spill_test_imported_view", ("view",)))
+    receipt0 = book.page(IMPORTED_CELL).cell(imported.row, imported.column)
+    assert receipt0.owner is owner
+
+    for name in (IMPORTED_CELL.name, LIVE_DERIVATION.name):
+        assert page_lifecycle.PAGE_LIFECYCLE[name].cold_after == page_lifecycle.EMISSION
+    assert set(page_lifecycle.cold_pages(
+        (IMPORTED_CELL.name, LIVE_DERIVATION.name), page_lifecycle.EMISSION,
+    )) == {IMPORTED_CELL.name, LIVE_DERIVATION.name}
+    result = page_lifecycle.spill_cold_pages(book, page_lifecycle.EMISSION, trigger="policy")
+
+    # live_derivation leaves RAM; concordance_imported_cell is a private page,
+    # so never_spilled keeps it (and the owner book it holds) resident.
+    assert LIVE_DERIVATION.name in result.spilled
+    assert IMPORTED_CELL.name not in result.spilled
+    assert IMPORTED_CELL.name not in result.refused
+    assert never_spilled(book, IMPORTED_CELL.name)
+    assert dict.get(book.pages, LIVE_DERIVATION.name).spilled
+
+    # The accepted-component read after the boundary.
+    assert book.current_ref(view_page, ("view",)) == view
+    assert book.page(view_page).latest(("view",)) == ("seen", "leaf-fact")
+    assert not book.stale_derivations()
+    snapshot1 = book.page(LIVE_DERIVATION).latest(("spill_test_imported_view", ("view",)))
+    assert snapshot1 == snapshot0 and snapshot1.recipe is _read_imported
+    receipt1 = book.page(IMPORTED_CELL).cell(imported.row, imported.column)
+    assert receipt1 == receipt0 and receipt1.owner is owner
+    assert book._source_stamp(imported) == book.page(IMPORTED_CELL).stamp_at(
+        imported.row, imported.column)

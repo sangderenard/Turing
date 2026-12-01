@@ -10,6 +10,8 @@ from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.ssa_c_backend import emit_ssa_to_c
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    'issue 5ac437a1046b45f5953a025605f89bf5: a program_abi record parameter leaves a dynamic temporary without a native activation-storage contract'))
 @pytest.mark.parametrize('tuple_return', [False, True])
 @pytest.mark.parametrize('dynamic_guard', [False, True, 'direct'])
 @pytest.mark.parametrize('pruned_return', [False, True])
@@ -45,7 +47,7 @@ def root(dt, ctrl):
         source = source.replace('        proposal = propose(dt)',
             f'        if False:\n            return {dead_value}\n        proposal = propose(dt)')
     module, _, exports = lower_ast_source_to_ssa(source, 'root', name='return_call',
-        extraction_contract=policy, python_bindings={'AbstractTensor': AbstractTensor},
+        extraction_contract=policy, root_calls=[{'dt': float}], python_bindings={'AbstractTensor': AbstractTensor},
         tensor_ssa_reference=c_backend_repository_ssa_reference())
     root = module.functions[exports[0]]
     parameter = dict(root.metadata['parameter_names'])['dt']

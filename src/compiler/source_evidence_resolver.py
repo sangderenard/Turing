@@ -20,6 +20,7 @@ from .concordance_declarations import (
     SOURCE_INT_RANGE, SOURCE_PYTHON_IDENTITY,
     SOURCE_RESOURCE_ADMISSION_DEMAND, SOURCE_VALUE_CLASS, SSA_VALUE,
     VALUE_TYPE_ABI, SSAValueFact, ValueTypeABIFact,
+    SEQUENCE_STORAGE_LIFETIME, SequenceStorageLifetime,
     SourceAggregateLayout, SourceAggregateMember, SourceClosedAggregateLengths,
     SourceClosedClassAlternatives,
 )
@@ -185,8 +186,7 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
     minted = book.page(SSA_VALUE).cell(previous[0].row, previous[0].column)
     mint = book.mint_of(previous[0])
     if (not isinstance(minted, SSAValueFact)
-            or minted.physical_dtype != fact.physical_dtype
-            or tuple(minted.shape) != (1,)
+            or minted.physical_dtype != fact.physical_dtype or tuple(minted.shape) != (1,)
             or mint is None or mint[0] != DESCRIPTOR_CELL
             or len(mint[1]) != 1 or mint[1][0].page != CELL_SET):
         return ()
@@ -198,12 +198,53 @@ def _descriptor_span_proof(book: Any, subject: Ref, fact: SSAValueFact) -> tuple
             or sequence[0] not in causes
             or sequence[0].row[-1] != owner[0].row[-1]):
         return ()
-    return tuple(dict.fromkeys((previous[0], sequence[0], cell_set, *causes)))
+    proof = (previous[0], sequence[0], cell_set, *causes)
+    if fact.physical_dtype == "ptr":
+        # The append helper receives the heap owner by address. Its lifetime
+        # records the precise owner and data revisions of this descriptor.
+        lifetime = book.latest_ref(SEQUENCE_STORAGE_LIFETIME, (subject.row[0], sequence[0].row[-1]))
+        if lifetime is None:
+            return ()
+        role = book.page(lifetime.page).cell(lifetime.row, lifetime.column)
+        if (not isinstance(role, SequenceStorageLifetime) or role.owner_cell != subject
+                or role.contract_cell != sequence[0] or not role.column_cells):
+            return ()
+        data = role.column_cells[0]
+        data_revisions = tuple(source for source in revision_sources
+                               if source.page == SSA_VALUE and source.row == owner[0].row)
+        if (data_revisions != (data,)
+                or not {subject, sequence[0], data}.issubset(_source_cells(book, lifetime))):
+            return ()
+        proof += (lifetime, data)
+    return tuple(dict.fromkeys(proof))
 
 
-def _bound_formal_span_layout(book, subject, fact, seen):
+def _sequence_mutation_span_source(book, value, block):
+    """Read a generated helper's exact control and physical registration."""
+    from .concordance_declarations import (
+        CONTROL_BLOCK, CONTROL_SSA, CONTROL_SSA_CONDITIONAL, ControlBlockKind, SSABlockKind,
+    )
+
+    if block is None or book.page(block.page).cell(block.row, block.column) != SSABlockKind.SEQUENCE_HELPER:
+        return None
+    edges = book.edges_into(value)
+    # The mutation posts both edges in one control stage: CONTROL_SSA for an
+    # unconditional append (corpus c376), CONTROL_SSA_CONDITIONAL inside a
+    # branch or loop arm. The stage records where it was posted, not a
+    # different registration, so both admit the same exact (control, source).
+    stages = {stage for _, stage in edges}
+    if len(edges) != 2 or len(stages) != 1 or not stages <= {CONTROL_SSA, CONTROL_SSA_CONDITIONAL}:
+        return None
+    parents = {ref.page: ref for ref, _ in edges}
+    control, source = parents.get(CONTROL_BLOCK), parents.get(SSA_VALUE)
+    if control is None or control.row[1] != ControlBlockKind.SEQUENCE_MUTATION or source is None:
+        return None
+    return control, source
+
+
+def _bound_formal_span_layout(book, subject, fact, seen, function_block):
     """Follow exact call occurrences for a registered borrowed helper formal."""
-    from .concordance_declarations import FORMAL_ACTUAL_OCCURRENCE
+    from .concordance_declarations import FORMAL_ACTUAL_OCCURRENCE, SSA_BLOCK, SSABlockKind
 
     page = book.pages.get(FORMAL_ACTUAL_OCCURRENCE.name)
     if page is None:
@@ -222,7 +263,19 @@ def _bound_formal_span_layout(book, subject, fact, seen):
                     pending.append(source)
                 else:
                     copied.add(source)
-    rows = tuple(row for row in page.scope_rows(subject.row[0])
+    # Occurrences name the physical function. A specialized function's values
+    # live in its control scope; the block row records both identities.
+    symbol = subject.row[0]
+    proof = []
+    if function_block is not None:
+        if (not isinstance(function_block, Ref) or function_block.page != SSA_BLOCK
+                or function_block.row[0] != subject.row[0]
+                or book.latest_ref(SSA_BLOCK, function_block.row) != function_block
+                or not isinstance(book.page(SSA_BLOCK).cell(function_block.row, function_block.column), SSABlockKind)):
+            return None
+        symbol = function_block.row[1]
+        proof.append(function_block)
+    rows = tuple(row for row in page.scope_rows(symbol)
                  if len(row) == 7 and int(row[1]) == int(subject.row[1]))
     from .source_formal_occurrence_pruning import live_occurrence_rows
     try:
@@ -231,15 +284,21 @@ def _bound_formal_span_layout(book, subject, fact, seen):
         return None
     if not rows:
         return None
-    proof = []
     for row in rows:
         occurrence = book.latest_ref(FORMAL_ACTUAL_OCCURRENCE, row)
         actual_id = page.latest(row)
         actual = book.latest_ref(SSA_VALUE, (row[6], actual_id))
-        if (actual is None or actual not in copied
-                or actual not in _source_cells(book, occurrence)):
+        if actual is None or actual not in _source_cells(book, occurrence):
             return None
-        layout = require_physical_layout(row[6], actual_id, book=book, _seen=seen)
+        caller_block = book.latest_ref(SSA_BLOCK, (row[6], row[2], row[3]))
+        registration = None
+        if actual not in copied:
+            # Reserve and append can both register the original descriptor
+            # directly, while the live call still passes append's own formal.
+            registration = _sequence_mutation_span_source(book, subject, function_block)
+            if registration is None or registration != _sequence_mutation_span_source(book, actual, caller_block):
+                return None
+        layout = require_physical_layout(row[6], actual_id, book=book, function_block=caller_block, _seen=seen)
         if not isinstance(layout, PhysicalLayoutEvidence):
             return None
         if (layout.physical_dtype, layout.storage, layout.rank, layout.shape,
@@ -247,6 +306,11 @@ def _bound_formal_span_layout(book, subject, fact, seen):
                 fact.physical_dtype, fact.storage, fact.rank, tuple(fact.shape),
                 fact.arena, fact.device):
             return None
+        if registration is not None:
+            control, source = registration
+            if source not in layout.proof_cells:
+                return None
+            proof.extend((caller_block, control, source))
         proof.extend((occurrence, actual, *layout.proof_cells))
     return PhysicalLayoutEvidence(
         subject.row[0], int(subject.row[1]), fact.physical_dtype, fact.storage,
@@ -255,7 +319,8 @@ def _bound_formal_span_layout(book, subject, fact, seen):
     )
 
 
-def require_physical_layout(scope: Any, value_id: int, *, book: Any = None, _seen=frozenset()):
+def require_physical_layout(scope: Any, value_id: int, *, book: Any = None,
+                            function_block: Ref | None = None, _seen=frozenset()):
     """Read a posted scalar or exact ABI-backed span physical layout.
 
     The SSA_VALUE row owns the physical fields. A span additionally requires
@@ -336,7 +401,7 @@ def require_physical_layout(scope: Any, value_id: int, *, book: Any = None, _see
                 descriptor_proof, scope,
             )
     if not abi_cells:
-        bound = _bound_formal_span_layout(book, subject, fact, _seen)
+        bound = _bound_formal_span_layout(book, subject, fact, _seen, function_block)
         if bound is not None:
             return bound
     if len(set(abi_cells)) != 1:

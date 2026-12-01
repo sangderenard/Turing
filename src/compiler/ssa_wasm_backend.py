@@ -921,9 +921,8 @@ _MATH_IMPORTS = {
     "asin": 1, "acos": 1, "atan": 1, "atan2": 2, "sinh": 1, "cosh": 1, "tanh": 1,
     "asinh": 1, "acosh": 1, "atanh": 1,
 }
-#: SSA binary ops with no Wasm instruction that the LLVM lane spells as a libm
-#: call (``ssa_llvm_backend``: ``Atan2`` -> ``@atan2``): here the host import.
-_SSA_MATH_IMPORT_OPS = {"Atan2": "atan2", "atan2": "atan2"}
+#: Scalar trigonometric SSA operations implemented by the existing libm imports.
+_SSA_MATH_IMPORT_OPS = {"Atan2": "atan2", "atan2": "atan2", "Sin": "sin", "sin": "sin", "Cos": "cos", "cos": "cos"}
 _PTR_DTYPES = frozenset({"ptr", "pointer"})
 _OP_DROP = 0x1A
 _OP_LOCAL_TEE = 0x22
@@ -988,8 +987,7 @@ def emit_ssa_module_to_wasm_core(
             continue
         for block in owner.blocks.values():
             for instruction in block.instrs:
-                if str(instruction.op) in _SSA_MATH_IMPORT_OPS and len(instruction.args) == 2:
-                    # an SSA ``atan2`` op: spelled as the host's import
+                if str(instruction.op) in _SSA_MATH_IMPORT_OPS:
                     externs.add(_SSA_MATH_IMPORT_OPS[str(instruction.op)])
                 if instruction.op in ("Call", "call"):
                     callee_name = str(instruction.attributes.get("callee") or "")
@@ -1747,6 +1745,53 @@ def emit_ssa_module_to_wasm_core(
             builder.raw(0x8B if kind == "f32" else _OP_F64_ABS)
             builder.local_set(slot_for(env, instruction.res, kind))
             return
+        if operation == "argmax" and instruction.args:
+            # A row-wise AbstractTensor reduction. Use strict comparison so
+            # ties select the first index, including the first NaN.
+            from math import prod
+            source = instruction.args[0]
+            shape = tuple(source.shape or ())
+            axis = instruction.attributes.get("dim")
+            result_shape = tuple(instruction.res.shape or ())
+            keep = instruction.attributes.get("keepdim", False)
+            if (not shape or any(type(n) is not int or n < 1 for n in shape)
+                    or axis not in (-1, len(shape) - 1)
+                    or result_shape != shape[:-1] + ((1,) if keep else ())
+                    or not result_shape or value_kind(source) != "f64"
+                    or (env.pointer_element_kind.get(int(source.id)) or physical_kind(env, source)) != "f64"
+                    or env.kinds.get(int(source.id)) != "i32"
+                    or value_kind(instruction.res) != "i64"):
+                shortfalls.append(WasmEmissionShortfall(operation,
+                    f"{env.function.name}: requires float64 rows and a static trailing-axis int64 span"))
+                return
+            rows, width = prod(shape[:-1]), shape[-1]
+            start = (aggregate_end + 7) // 8 * 8
+            aggregate_end = start + 8 * rows
+            target = slot_for(env, instruction.res, "i32")
+            builder.i32_const(start).local_set(target)
+            env.pointer_element_kind[int(instruction.res.id)] = "i64"
+            row, col, best, address = [builder.declare_local("i32") for _ in range(4)]
+            maximum, value = [builder.declare_local("f64") for _ in range(2)]
+            builder.i32_const(0).local_set(row).loop()
+            builder.local_get(env.slots[int(source.id)]).local_get(row)
+            builder.i32_const(width * 8).raw(_OP_I32_MUL).raw(OP_I32_ADD).local_set(address)
+            builder.local_get(address).load().local_set(maximum)
+            builder.i32_const(0).local_set(best)
+            builder.i32_const(1).local_set(col).block().loop()
+            builder.local_get(col).i32_const(width).raw(OP_I32_GE_S).br_if(1)
+            builder.local_get(address).local_get(col).i32_const(3).raw(_OP_I32_SHL).raw(OP_I32_ADD)
+            builder.load().local_set(value)
+            builder.local_get(value).local_get(maximum).raw(0x64)  # f64.gt
+            builder.local_get(value).local_get(value).raw(_OP_F64_NE)
+            builder.local_get(maximum).local_get(maximum).raw(0x61)  # f64.eq
+            builder.raw(OP_I32_AND).raw(OP_I32_OR).if_()
+            builder.local_get(value).local_set(maximum).local_get(col).local_set(best).end()
+            builder.local_get(col).i32_const(1).raw(OP_I32_ADD).local_set(col).br(0).end().end()
+            builder.local_get(target).local_get(row).i32_const(3).raw(_OP_I32_SHL).raw(OP_I32_ADD)
+            builder.local_get(best).raw(0xAD).i64_store()  # i64.extend_i32_u
+            builder.local_get(row).i32_const(1).raw(OP_I32_ADD).local_set(row)
+            builder.local_get(row).i32_const(rows).raw(OP_I32_GE_S).raw(0x45).br_if(0).end()
+            return
         if operation in {"Cast", "CastLike"} and instruction.args:
             result_shape = tuple(getattr(instruction.res, "shape", ()) or ())
             if result_shape:
@@ -2031,11 +2076,13 @@ def emit_ssa_module_to_wasm_core(
                 builder.raw(_WASM_BINARY_OPS[operation])
                 builder.local_set(slot_for(env, instruction.res, "f64"))
             return
-        if operation in _SSA_MATH_IMPORT_OPS and len(instruction.args) == 2 and instruction.res is not None:
+        if operation in _SSA_MATH_IMPORT_OPS and instruction.res is not None:
             symbol = _SSA_MATH_IMPORT_OPS[operation]
-            if (value_kind(instruction.res) or "f64") != "f64" or symbol not in import_index:
+            if (value_kind(instruction.res) != "f64" or symbol not in import_index
+                    or len(instruction.args) != _MATH_IMPORTS[symbol]
+                    or instruction.res.shape or any(arg.shape for arg in instruction.args)):
                 shortfalls.append(WasmEmissionShortfall(
-                    operation, f"{env.function.name}: {operation} lacks its f64 x2 -> f64 import"))
+                    operation, f"{env.function.name}: {operation} lacks its scalar f64 import"))
                 return
             if all(push_as(env, argument, "f64", operation) for argument in instruction.args):
                 builder.call(import_index[symbol])

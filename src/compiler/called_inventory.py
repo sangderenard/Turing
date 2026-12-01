@@ -41,6 +41,23 @@ class TensorClass:
         return f"AbstractTensor[{self.dtype}]"
 
 
+class ScalarClass:
+    """The class of a fixed-width scalar argument, by its dtype-layout name
+    (``int8``, ``float32``, ``bool``...).  Its spelling is the annotation
+    ``source_annotation_dtype`` reads, so the formal is typed exactly."""
+
+    def __init__(self, dtype: str) -> None:
+        from ..transmogrifier.dtype_layout import resolve
+
+        layout = resolve(str(dtype))
+        if layout is None or layout.kind not in {"bool", "int", "uint", "float"}:
+            raise ValueError(f"no scalar dtype layout declared for {dtype!r}")
+        self.dtype = layout.name
+
+    def __str__(self) -> str:
+        return self.dtype
+
+
 class MappingClass:
     """``Mapping[key, value]`` where the value class is a class record."""
 
@@ -66,7 +83,7 @@ class RecordClass:
 def class_spelling(value: Any) -> str:
     """The exact Python class of a call argument (a value or a class)."""
 
-    if isinstance(value, (TensorClass, MappingClass, RecordClass)):
+    if isinstance(value, (TensorClass, ScalarClass, MappingClass, RecordClass)):
         return str(value)
     cls = value if isinstance(value, type) else type(value)
     # A list call record names its element class: ``list[int]`` types the
@@ -235,19 +252,57 @@ def annotate_from_inventory(tree: Any, function_identity: str, book: Any) -> Non
                     ast.parse(got[0], mode="eval").body, arg)
 
 
+def tensor_actual_class_spelling(class_identity: str, descriptor: Any) -> str:
+    """The class one call edge's actual is spelled with in the inventory.
+
+    A tensor actual is its class with its element dtype, as
+    :class:`TensorClass` spells a root-call tensor (``AbstractTensor[uint32]``
+    against ``AbstractTensor[int32]``): the element dtype is part of the
+    physical signature a body is built for.  The dtype is the actual's own
+    descriptor's, for a rank-0 actual (a scalar) too: an int32 and a uint32
+    scalar are different physical inputs (``int[int32]``, ``int[uint32]``).
+    """
+
+    cls = str(class_identity)
+    if cls.startswith("builtins."):
+        cls = cls[len("builtins."):]
+    if not isinstance(descriptor, Mapping):
+        return cls
+    dtype = str(descriptor.get("dtype") or "")
+    if not dtype:
+        return cls
+    return f"{cls}[{dtype}]"
+
+
+def claimed_generic_class(book: Any, callee_identity: str, formal: str):
+    """The class the callee's one generic body was claimed for, or ``None``."""
+
+    from .concordance_declarations import CALLED_GENERIC_CLAIM
+
+    return book.page(CALLED_GENERIC_CLAIM).latest(
+        (str(callee_identity), str(formal))
+    )
+
+
 def post_call_edge_actual(
     book: Any, callee_identity: str, formal: str, caller_scope: Any,
     call_id: int, class_spelling_: str, class_cell: Any,
+    *, claim_generic: bool = False,
 ) -> None:
     """Record one internal call edge's actual and fold it into the callee
     formal's inventory.  The edge cell is Derived from the caller's
     SOURCE_VALUE_CLASS cell; the inventory cell is Derived from every edge
     cell (and root-call record) that reaches the formal, so its provenance
-    cites each call edge.  The set grows to exactly the classes found."""
+    cites each call edge.  The set grows to exactly the classes found.
+
+    ``claim_generic`` (a call planned past the expansion limit): when no
+    class holds the formal's generic body yet, this edge's class does
+    (``CALLED_GENERIC_CLAIM``).  A later edge with another class is fanned
+    to its own copy (``glsl_deployment_strategy._callsite_literal_shell_type``)."""
 
     from .concordance_declarations import (
-        CALL_EDGE_ACTUAL, CALLED_INVENTORY, CalledInventoryFact,
-        PLANNER_TENSOR_SPECIALIZATION,
+        CALL_EDGE_ACTUAL, CALLED_GENERIC_CLAIM, CALLED_INVENTORY,
+        CalledInventoryFact, PLANNER_TENSOR_SPECIALIZATION,
     )
     from .identity_concordance import Derived, Mode
 
@@ -274,20 +329,28 @@ def post_call_edge_actual(
     cell = book.latest_ref(CALLED_INVENTORY, row) if incumbent is not None else None
     cited = [ref for ref, _stage in book.edges_into(cell)] if cell is not None else []
     classes = set(incumbent.classes) if incumbent is not None else set()
-    if incumbent is not None and cls in classes and edge in cited:
-        return
-    classes.add(cls)
-    cited.append(edge)
-    book.post(
-        CALLED_INVENTORY, row,
-        CalledInventoryFact(
-            tuple(sorted(classes)),
-            None if incumbent is None else incumbent.selected,
-            False if incumbent is None else incumbent.root,
-        ),
-        stage=PLANNER_TENSOR_SPECIALIZATION,
-        provenance=Derived(tuple(dict.fromkeys(cited))), mode=Mode.REVISE,
-    )
+    if not (incumbent is not None and cls in classes and edge in cited):
+        classes.add(cls)
+        cited.append(edge)
+        book.post(
+            CALLED_INVENTORY, row,
+            CalledInventoryFact(
+                tuple(sorted(classes)),
+                None if incumbent is None else incumbent.selected,
+                False if incumbent is None else incumbent.root,
+            ),
+            stage=PLANNER_TENSOR_SPECIALIZATION,
+            provenance=Derived(tuple(dict.fromkeys(cited))), mode=Mode.REVISE,
+        )
+    if claim_generic and book.page(CALLED_GENERIC_CLAIM).latest(row) is None:
+        # The claim is its own fact, DERIVED from the claiming edge's cell:
+        # posted once, never revised (a later edge of another class is
+        # fanned, not re-claimed).
+        book.post(
+            CALLED_GENERIC_CLAIM, row, cls,
+            stage=PLANNER_TENSOR_SPECIALIZATION,
+            provenance=Derived((edge,)), mode=Mode.CONCORD,
+        )
 
 
 def post_call_edge_range(

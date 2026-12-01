@@ -1,0 +1,5 @@
+# 2026-11-30 — Physical span formals use the callee's registered symbol
+
+On main `56927526`, measured against the retained encoder receipt `concat_return.20261129T200729.failed.log.xz`. Specialized encode formal 2305843010213693980 is the borrowed input sequence's length. Its span revision and the exact formal occurrence both cite the same caller extent. The resolver looked up occurrences using the SSA control scope. The occurrence publisher uses the function symbol, recorded beside that scope on the SSA block identity.
+
+Case `530c0e10a4814654bfc0e68c52cbf14b` passes the caller and callee block identities into the physical-layout reader. The reader validates the actual's own physical contract and retains exact occurrence/provenance checks. Missing, wrong-scope and sibling block evidence, and an equally shaped unrelated actual, all refuse. The focused span-scope and formal occurrence rebinding tests passed (13 tests in 1.64 seconds). The compiler's separate serialized encoder lane owns the public wrapper and native measurements.

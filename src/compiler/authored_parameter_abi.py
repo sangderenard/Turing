@@ -26,6 +26,15 @@ def _current_authored_parameter_annotations(
     return {}
 
 
+def _authored_parameter_value_annotations(graph_obj: Any) -> dict[str, str]:
+    """Physical value annotations: an annotated positional tail is tuple[T, ...]."""
+    annotations = _current_authored_parameter_annotations(graph_obj)
+    tail = graph_obj.graph.get("variadic_positional_parameter")
+    if tail in annotations:
+        annotations[tail] = f"tuple[{annotations[tail]}, ...]"
+    return annotations
+
+
 def _authored_tensor_parameter_value_abi(
     graph_obj: Any,
 ) -> dict[str, dict[str, Any]]:

@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import {fieldCategoryRuns,fieldCategoryEnabled,withSceneCategory} from '../examples/meowdoku/web/marble_field_categories.js';
 import {transparentTriangleOrder} from '../examples/meowdoku/web/marble_glass_preview.js';
 import {STUDIO_SCENE_PART_GROUP} from '../examples/meowdoku/web/studio_scene_builder.js';
-assert.deepEqual(STUDIO_SCENE_PART_GROUP,{fixture:'stage',room:'room',backdrop:'room',backdropHolder:'room',table:'stage',gobo:'room',lightStand:'stage',shopLight:'room'});
+assert.deepEqual(STUDIO_SCENE_PART_GROUP,{fixture:'stage',room:'room',backdrop:'room',backdropHolder:'room',table:'stage',programmer:'stage',gobo:'room',lightStand:'stage',shopLight:'room'});
 const face=[[0,0,0],[1,0,0],[0,1,0],7,[[0,0,1],[0,0,1],[0,0,1]]];
 const faces=[...withSceneCategory([face],'subject'),...withSceneCategory([face],'stage'),...withSceneCategory([face],'room')];
 assert.deepEqual(faces.map(f=>f[3]),[7,7,7]); // Exact same material in all owners.

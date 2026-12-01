@@ -59,6 +59,24 @@ from src.transmogrifier.ssa import BasicBlock, Function, IRModule, Instr, SSAVal
 from src.transmogrifier.ssa_registry import Handler
 
 
+def test_imported_memcpy_marks_only_its_destination_writable():
+    from src.compiler.ssa_call_input_adapters import _read_only_feed
+    imported=import_llvm_to_repository_ssa("""
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+define void @copy_rows(ptr %destination, ptr %source) {
+entry:
+  call void @llvm.memcpy.p0.p0.i64(ptr %destination, ptr %source, i64 24, i1 false)
+  ret void
+}
+""",include_declarations=False)
+    assert imported.complete,imported.shortfall_report()
+    function=imported.module.functions["copy_rows"]
+    copy,=(i for block in function.blocks.values() for i in block.instrs if i.op=="Call")
+    assert copy.attributes["ssa_output_argument"]==0
+    assert not _read_only_feed(function,function.args[0].id,imported.module.functions)
+    assert _read_only_feed(function,function.args[1].id,imported.module.functions)
+
+
 @pytest.fixture(autouse=True)
 def _isolated_repository_ssa_book():
     """Each test's book is its own: a hand-built module's seeded roots and

@@ -6,11 +6,14 @@ answered and what was done. Nothing here changes Git: ``branch_gate.py`` is the 
 change and removes branches, and it does only what these rows allow. The one Git read here is ``diff``: the change a
 review names, for any reviewer (GET /api/reviews/diff), through ``branch_gate.git``.
 
-    submit(db, user_id=, username=, repository=, branch=, base=, head=, timeout_s=, delete_branch=, known=[...])
+    submit(db, user_id=, username=, repository=, branch=, base=, head=, timeout_s=, delete_branch=, known=[...],
+           together_with=[review ids])                     the lander lands it only with those reviews
     remark(db, review_id, user_id=, username=, verdict="agree" | "object", note="")     a peer; never the author
     decide(db, review_id, user_id=, username=, head=, decision="approved" | "rejected", note="")   an admin
     withdraw(db, review_id, user_id=)                                                   the author
     standing(row, now)        waiting | objected | accepted | approved | rejected | withdrawn | landed
+                              | held | revoked | consolidating | redelegated (the last two only when flagged by hand:
+                              review_bundles.py)
     landable(db, now)         the rows that may land now
     mark_landed(db, review_id, detail)
 
@@ -33,6 +36,18 @@ it was at, so a removal can be undone while Git still holds the commit.
 A revoked change is hidden from the default listing a week after its revoke, or as soon as its author or an admin marks
 it read (``mark_read``; the ``branch_review_read`` table). Nothing is deleted: ``listing`` marks each record ``hidden``
 and GET /api/reviews?all=1 still returns every record.
+
+A change may span several branches, in one repository or several (ticket d6f30e0a, case ece4dcf1). Each branch is
+still its own review, decided on its own; ``submit(..., together_with=[review ids])`` puts them in one set
+(``branch_review_sets``). A member is ready only when every companion is approved, accepted or landed (``together``):
+until then the lander leaves all of them in the queue and the push check accepts none of their heads. A companion its
+author withdrew leaves the set; a resubmitted branch takes its old review's place in it.
+
+Landing together is the lander's coordination, not a guarantee the push check can give. Once a set is ready, the push
+check accepts each member's head alone: each repository's push is checked by itself, and the lander's own pushes come
+one member at a time. The lander lands every member of a ready set in one run, and checks them all before pushing any.
+A push made by hand can still move one member alone, and a failed push after another member's leaves the set partly
+landed; each member's record says what happened.
 
 ``advice`` is the one text that says how a change is made here. The lock prints it, in mock and in earnest.
 
@@ -84,7 +99,34 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS branch_review_read (review_id TEXT PRIMARY KEY, read_by TEXT NOT NULL, read_at REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS branch_review_hold_events (review_id TEXT NOT NULL, at REAL NOT NULL, "
     "actor TEXT NOT NULL, action TEXT NOT NULL CHECK(action IN ('hold','release')), reason TEXT NOT NULL)",
+    # Reviews that land together: one row per member (together(), submit(together_with=)).
+    "CREATE TABLE IF NOT EXISTS branch_review_sets (review_id TEXT PRIMARY KEY, set_id TEXT NOT NULL)",
+    # The consolidation and redelegation queues: only work an operator or admin flagged (review_bundles.py).
+    "CREATE TABLE IF NOT EXISTS review_bundles (id TEXT PRIMARY KEY, repository TEXT NOT NULL, created_at REAL NOT NULL, "
+    "created_by TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN "
+    "('consolidating','merged','dissolved','redelegated')), meta_review_id TEXT, settled_at REAL, settled_by TEXT, "
+    "settle_note TEXT)",
+    "CREATE TABLE IF NOT EXISTS review_bundle_members (bundle_id TEXT NOT NULL, repository TEXT NOT NULL, "
+    "branch TEXT NOT NULL, owner_name TEXT, flagged_at REAL NOT NULL, PRIMARY KEY(bundle_id, branch))",
+    "CREATE TABLE IF NOT EXISTS review_redelegations (id TEXT PRIMARY KEY, source_kind TEXT NOT NULL CHECK(source_kind "
+    "IN ('review','bundle')), source_id TEXT NOT NULL, repository TEXT NOT NULL, created_at REAL NOT NULL, "
+    "created_by TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', paths TEXT NOT NULL, ticket_id TEXT NOT NULL)",
+    # A bundled branch closed item by item, with its reason (review_bundles.close): it leaves the consolidation; with
+    # remove=1 the cleanup account removes it at its next run (branch_gate.carry_closures), keeping or discarding its
+    # unlanded work as ``work`` says, and records when (carried_at) and what it did (carried).
+    "CREATE TABLE IF NOT EXISTS review_bundle_closures (bundle_id TEXT NOT NULL, repository TEXT NOT NULL, "
+    "branch TEXT NOT NULL, closed_at REAL NOT NULL, closed_by TEXT NOT NULL, reason TEXT NOT NULL, "
+    "remove INTEGER NOT NULL CHECK(remove IN (0,1)), work TEXT CHECK(work IN ('archive','discard')), "
+    "carried_at REAL, carried TEXT, PRIMARY KEY(bundle_id, branch))",
+    # A branch outside any bundle asked to be deleted, with its reason (review_bundles.delete_branch): the cleanup account
+    # removes it at its next run as it removes a closed bundled branch (branch_gate.carry_closures).
+    "CREATE TABLE IF NOT EXISTS branch_deletions (repository TEXT NOT NULL, branch TEXT NOT NULL, "
+    "requested_at REAL NOT NULL, requested_by TEXT NOT NULL, reason TEXT NOT NULL, "
+    "work TEXT NOT NULL CHECK(work IN ('archive','discard')), carried_at REAL, carried TEXT, "
+    "PRIMARY KEY(repository, branch, requested_at))",
 )
+READY = ("approved", "accepted", "landed")     # a companion in one of these lets its set land
+MAX_TOGETHER = 20
 _COLUMNS = ("id", "repository", "branch", "base", "head", "owner_id", "owner_name", "created_at", "accept_after",
             "delete_branch", "status", "reviewed_at", "reviewer_id", "reviewer_name", "note", "landed_at", "landed_detail",
             "land_tried_at", "land_result", "revoked_at", "revoked_by", "revoke_reason",
@@ -185,6 +227,19 @@ def _record(db, row) -> dict:
         (record["id"],))]
     record["remarks"] = [{"username": r[0], "verdict": r[1], "note": r[2], "at": r[3]} for r in db.execute(
         "SELECT username, verdict, note, at FROM branch_review_remarks WHERE review_id = ? ORDER BY at", (record["id"],))]
+    # Flagged by hand only (review_bundles.py): a branch in a bundle still consolidating, and a review redelegated
+    # itself or through its bundle (a review of that branch made before the redelegation).
+    bundle = db.execute("SELECT b.id FROM review_bundles b JOIN review_bundle_members m ON m.bundle_id = b.id "
+                        "WHERE b.status = 'consolidating' AND m.repository = ? AND m.branch = ? AND NOT EXISTS "
+                        "(SELECT 1 FROM review_bundle_closures c WHERE c.bundle_id = b.id AND c.branch = m.branch)",
+                        (record["repository"], record["branch"])).fetchone()
+    record["consolidating"] = None if bundle is None else bundle[0]
+    redelegated = db.execute(
+        "SELECT r.id, r.ticket_id FROM review_redelegations r WHERE (r.source_kind = 'review' AND r.source_id = ?) "
+        "OR (r.source_kind = 'bundle' AND r.created_at >= ? AND EXISTS (SELECT 1 FROM review_bundle_members m "
+        "WHERE m.bundle_id = r.source_id AND m.repository = ? AND m.branch = ?)) ORDER BY r.created_at LIMIT 1",
+        (record["id"], record["created_at"], record["repository"], record["branch"])).fetchone()
+    record["redelegated"] = None if redelegated is None else {"id": redelegated[0], "ticket_id": redelegated[1]}
     return record
 
 
@@ -193,8 +248,33 @@ def get(db, review_id, now=None) -> dict:
     row = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM branch_reviews WHERE id = ?", (str(review_id),)).fetchone()
     if row is None:
         raise ReviewError("review not found", 404)
+    now = time.time() if now is None else now
     record = _record(db, row)
-    record["standing"] = standing(record, time.time() if now is None else now)
+    record["standing"] = standing(record, now)
+    _with_set(db, record, now)
+    return record
+
+
+def together(db, review_id, now) -> list:
+    """The other members of this review's set, each with its standing; a member its author withdrew has left the set."""
+    row = db.execute("SELECT set_id FROM branch_review_sets WHERE review_id = ?", (str(review_id),)).fetchone()
+    if row is None:
+        return []
+    out = []
+    for other in db.execute(f"SELECT {', '.join(_COLUMNS)} FROM branch_reviews WHERE id IN "
+                            "(SELECT review_id FROM branch_review_sets WHERE set_id = ? AND review_id <> ?) ORDER BY created_at",
+                            (row[0], str(review_id))).fetchall():
+        record = _record(db, other)
+        state = standing(record, now)
+        if state != "withdrawn":
+            out.append({"id": record["id"], "repository": record["repository"], "branch": record["branch"],
+                        "head": record["head"], "standing": state})
+    return out
+
+
+def _with_set(db, record, now) -> dict:
+    record["together"] = together(db, record["id"], now)
+    record["together_ready"] = all(other["standing"] in READY for other in record["together"])
     return record
 
 
@@ -210,6 +290,7 @@ def listing(db, now=None, *, limit: int = 100) -> list:
     for row in rows:
         record = _record(db, row)
         record["standing"] = standing(record, now)
+        _with_set(db, record, now)
         record["hidden"] = record["standing"] == "revoked" and (
             record["id"] in read or now - record["revoked_at"] >= REVOKED_SHOWN_S)
         out.append(record)
@@ -265,6 +346,12 @@ def standing(record: dict, now: float) -> str:
     """Where one change stands. The one rule everything else reads."""
     if record["landed_at"] is not None:
         return "landed"
+    if record["status"] in ("withdrawn", "rejected"):
+        return record["status"]
+    if record.get("redelegated") is not None:
+        return "redelegated"                     # turned into a ticket's separate paths: never accepted, never landed
+    if record.get("consolidating") is not None:
+        return "consolidating"                   # its branch is bundled: it waits for the bundle's one meta review
     if record["status"] != "open":
         return record["status"]
     if record.get("held_at") is not None:
@@ -276,7 +363,26 @@ def standing(record: dict, now: float) -> str:
     return "accepted" if now >= record["accept_after"] else "waiting"
 
 
-def submit(db, *, user_id, username, repository, branch, base, head, timeout_s, delete_branch, known, now=None) -> dict:
+def _join(db, review_id, companions, superseded) -> None:
+    """Puts ``review_id`` and ``companions`` in one set, merging any sets they were already in, and gives a resubmitted
+    branch its superseded review's place. Inside submit's transaction."""
+    looked = [review_id, *companions, *superseded]
+    marks = ",".join("?" * len(looked))
+    sets = [row[0] for row in db.execute(f"SELECT DISTINCT set_id FROM branch_review_sets WHERE review_id IN ({marks})", looked)]
+    if not sets and not companions:
+        return                                   # a branch in no set, submitted alone
+    set_id = sets[0] if sets else uuid.uuid4().hex
+    for other in sets[1:]:
+        db.execute("UPDATE branch_review_sets SET set_id = ? WHERE set_id = ?", (set_id, other))
+    for old in superseded:
+        db.execute("DELETE FROM branch_review_sets WHERE review_id = ?", (old,))
+    for member in (review_id, *companions):
+        db.execute("INSERT INTO branch_review_sets (review_id, set_id) VALUES (?,?) "
+                   "ON CONFLICT(review_id) DO UPDATE SET set_id = excluded.set_id", (member, set_id))
+
+
+def submit(db, *, user_id, username, repository, branch, base, head, timeout_s, delete_branch, known, now=None,
+           together_with=None) -> dict:
     ensure(db)
     _account(user_id)
     if repository not in known:
@@ -292,24 +398,42 @@ def submit(db, *, user_id, username, repository, branch, base, head, timeout_s, 
         raise ReviewError(f"timeout must be between 0 and {int(MAX_TIMEOUT_S)} seconds")
     if not isinstance(delete_branch, bool):
         raise ReviewError("delete_branch must be true or false")
+    if together_with is None:
+        together_with = []
+    if (not isinstance(together_with, list) or len(together_with) > MAX_TOGETHER
+            or not all(isinstance(other, str) for other in together_with)):
+        raise ReviewError(f"together_with must be a list of at most {MAX_TOGETHER} review ids")
     now = time.time() if now is None else now
+    companions = list(dict.fromkeys(together_with))
+    for other_id in companions:
+        other = get(db, other_id, now)
+        if other["owner_id"] != user_id and not is_admin(db, user_id):
+            raise ReviewError("a change is put together only with its author's own reviews", 403)
+        if other["standing"] in ("landed", "withdrawn", "rejected"):
+            raise ReviewError(f"review {other_id[:8]} is {other['standing']}; only a review still in play joins a set", 409)
+        if other["repository"] == repository and other["branch"] == branch:
+            raise ReviewError("a branch is not put together with its own earlier review")
     db.execute("BEGIN IMMEDIATE")
     try:
         old = db.execute("SELECT id, owner_id FROM branch_reviews WHERE repository = ? AND branch = ? AND head = ?",
                          (repository, branch, head)).fetchone()
         if old is not None:                      # the same change again: the same row, whoever asks
+            _join(db, old[0], companions, [])
             db.execute("COMMIT")
             return get(db, old[0], now)
         if db.execute("SELECT 1 FROM branch_reviews WHERE repository = ? AND branch = ? "
                       "AND held_at IS NOT NULL AND landed_at IS NULL", (repository, branch)).fetchone():
             raise ReviewError("an admin has held this branch for further review", 409)
         review_id = uuid.uuid4().hex
+        superseded = [row[0] for row in db.execute("SELECT id FROM branch_reviews WHERE repository = ? AND branch = ? "
+                                                   "AND status = 'open' AND landed_at IS NULL", (repository, branch))]
         db.execute("UPDATE branch_reviews SET status = 'withdrawn', reviewed_at = ?, note = ? WHERE repository = ? AND branch = ? "
                    "AND status = 'open' AND landed_at IS NULL", (now, f"superseded by {review_id}", repository, branch))
         db.execute("INSERT INTO branch_reviews (id, repository, branch, base, head, owner_id, owner_name, created_at, "
                    "accept_after, delete_branch) VALUES (?,?,?,?,?,?,?,?,?,?)",
                    (review_id, repository, branch, base, head, user_id, username, now, now + float(timeout_s), int(delete_branch)))
         db.execute("INSERT OR IGNORE INTO branch_owners VALUES (?,?,?,?,?)", (repository, branch, user_id, username, now))
+        _join(db, review_id, companions, superseded)
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")
@@ -345,6 +469,9 @@ def decide(db, review_id, *, user_id, username, head, decision, note="", now=Non
     if not is_admin(db, user_id):
         raise ReviewError("an admin decides a review", 403)
     now = time.time() if now is None else now
+    flagged = get(db, review_id, now)["standing"]
+    if flagged in ("consolidating", "redelegated"):
+        raise ReviewError(f"this change is {flagged}: its bundle or redelegation settles it first", 409)
     done = db.execute("UPDATE branch_reviews SET status = ?, reviewed_at = ?, reviewer_id = ?, reviewer_name = ?, note = ? "
                       "WHERE id = ? AND status = 'open' AND landed_at IS NULL AND held_at IS NULL AND head = ?",
                       (decision, now, user_id, username, note, str(review_id), head))
@@ -422,18 +549,72 @@ def withdraw(db, review_id, *, user_id, now=None) -> dict:
     return get(db, review_id, now)
 
 
+def removal_pending(db, repository, branch) -> bool:
+    """The cleanup account is still to remove this branch: closed out of a bundle for removal, or asked to be deleted."""
+    ensure(db)
+    return db.execute("SELECT 1 FROM review_bundle_closures WHERE repository = ? AND branch = ? AND remove = 1 "
+                      "AND carried_at IS NULL UNION ALL SELECT 1 FROM branch_deletions WHERE repository = ? "
+                      "AND branch = ? AND carried_at IS NULL", (repository, branch, repository, branch)).fetchone() is not None
+
+
+def reopen(db, review_id, *, user_id, username, timeout_s, tip, now=None) -> dict:
+    """Put a withdrawn review back up: the same change, in a fresh review window of ``timeout_s``. Its author, or an
+    operator or admin, reopens it. Only the branch's latest review is reopened, and only while the branch is still at
+    the reviewed commit (``tip(repository, branch)``), no other review of it is in play and no removal of it is pending;
+    a branch that moved on is submitted again at its new tip instead. A bundled branch's reopened review stands
+    consolidating, like any other review of it."""
+    _account(user_id)
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not 0 <= timeout_s <= MAX_TIMEOUT_S:
+        raise ReviewError(f"timeout must be between 0 and {int(MAX_TIMEOUT_S)} seconds")
+    now = time.time() if now is None else now
+    record = get(db, review_id, now)
+    label = f"review {record['id'][:8]}"
+    if record["standing"] != "withdrawn":
+        raise ReviewError(f"{label} is {record['standing']}; only a withdrawn review is reopened", 409)
+    if record["owner_id"] != user_id and not may_moderate(db, user_id):
+        raise ReviewError("its author, or an operator or admin, reopens a review", 403)
+    repository, branch = record["repository"], record["branch"]
+    latest = db.execute("SELECT id FROM branch_reviews WHERE repository = ? AND branch = ? ORDER BY created_at DESC "
+                        "LIMIT 1", (repository, branch)).fetchone()[0]
+    if latest != record["id"]:
+        raise ReviewError(f"{branch} has a newer review, {latest[:8]}; only the latest review of a branch is reopened", 409)
+    if in_review(db, repository, branch):
+        raise ReviewError(f"a review of {branch} is already in play", 409)
+    if removal_pending(db, repository, branch):
+        raise ReviewError(f"{branch} is to be removed by the cleanup account; its review is not reopened", 409)
+    current = tip(repository, branch)
+    if current != record["head"]:
+        where = f"at {current[:12]}" if current else "gone"
+        raise ReviewError(f"{branch} is {where} now, not at the reviewed {record['head'][:12]}: submit it again at its tip",
+                          409)
+    done = db.execute("UPDATE branch_reviews SET status = 'open', reviewed_at = NULL, reviewer_id = NULL, "
+                      "reviewer_name = NULL, accept_after = ?, note = ? WHERE id = ? AND status = 'withdrawn' "
+                      "AND landed_at IS NULL", (now + float(timeout_s), f"reopened by {username}", record["id"]))
+    if done.rowcount != 1:
+        raise ReviewError(f"{label} changed while it was reopened; read it again", 409)
+    return get(db, record["id"], now)
+
+
 def landable(db, now=None) -> list:
     now = time.time() if now is None else now
-    return [record for record in listing(db, now, limit=1000) if record["standing"] in ("approved", "accepted")]
+    return [record for record in listing(db, now, limit=1000)
+            if record["standing"] in ("approved", "accepted") and record["together_ready"]]
 
 
 def accepted_head(db, repository, base, head, now=None) -> bool:
-    """True when ``head`` may be the tip of ``base``: a change at that commit is accepted, approved or already landed."""
+    """True when ``head`` may be the tip of ``base``: a change at that commit is already landed, or is accepted or
+    approved and every companion in its set is too. It does not ask that the companions land in the same push: a set
+    can span repositories, and the lander pushes its members one at a time (see the module's note on sets)."""
     now = time.time() if now is None else now
     ensure(db)
     rows = db.execute(f"SELECT {', '.join(_COLUMNS)} FROM branch_reviews WHERE repository = ? AND base = ? AND head = ?",
                       (repository, base, head)).fetchall()
-    return any(standing(_record(db, row), now) in ("approved", "accepted", "landed") for row in rows)
+    for row in rows:
+        record = _record(db, row)
+        state = standing(record, now)
+        if state == "landed" or (state in ("approved", "accepted") and _with_set(db, record, now)["together_ready"]):
+            return True
+    return False
 
 
 def mark_landed(db, review_id, detail, now=None) -> dict:
@@ -792,8 +973,35 @@ def advice(policy, repository, head=None) -> str:
     ])
 
 
+def _contains(policy):
+    """``contains(repository, branch, head)``: ``head`` contains the current tip of ``branch`` (Git, read-only)."""
+    import subprocess
+
+    def contains(repository, branch, head) -> bool:
+        from meowdoku import branch_gate
+        repo = policy["repositories"][repository]["path"]
+        tip = branch_gate.git(repo, "rev-parse", "-q", "--verify", f"refs/heads/{branch}", check=False)
+        if not tip:
+            tip = branch_gate.git(repo, "rev-parse", "-q", "--verify",
+                                  f"refs/remotes/{policy.get('remote', 'origin')}/{branch}", check=False)
+        return bool(tip) and subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", tip, head],
+                                            capture_output=True).returncode == 0
+    return contains
+
+
+def _tip(policy):
+    """``tip(repository, branch)``: the branch's current commit here, local first, else the remote's; None if gone."""
+    def tip(repository, branch):
+        from meowdoku import branch_gate
+        repo = policy["repositories"][repository]["path"]
+        return (branch_gate.git(repo, "rev-parse", "-q", "--verify", f"refs/heads/{branch}", check=False)
+                or branch_gate.git(repo, "rev-parse", "-q", "--verify",
+                                   f"refs/remotes/{policy.get('remote', 'origin')}/{branch}", check=False) or None)
+    return tip
+
+
 def http_route(self, path, method, *, policy, accounts_db, land_request=None, landing_schedule_path=None,
-               notify=None):
+               notify=None, notify_bundle=None, open_ticket=None):
     """The reviews over REST. ``self`` is the host's request handler; ``policy`` the loaded branch policy.
 
         GET  /api/reviews                 the changes in play and the recent settled ones (dev_ui, signed in), and the
@@ -816,11 +1024,27 @@ def http_route(self, path, method, *, policy, accounts_db, land_request=None, la
         POST /api/reviews/hold            {id, reason}                                        an admin pauses
         POST /api/reviews/release         {id, note?}                                         an admin resumes
         POST /api/reviews/withdraw        {id}                                                the author
+        POST /api/reviews/reopen          {id, timeout_hours?}      the author, an operator or admin puts a
+                                          withdrawn review back up, while its branch is still at its commit
         POST /api/reviews/checkout        {repository, branch}      register a branch to yourself; answers the steps
         GET  /api/reviews/identity        the Git author identity this account declared
         POST /api/reviews/identity        {name, email}             declare it (each account its own)
         GET  /api/reviews/removed         the notices of removal: what left this computer, at which commit, by whom
         GET  /api/reviews/standing?repository=NAME&head=COMMIT      open: {"accepted", "lock", "advice"}
+
+    The consolidation and redelegation queues (review_bundles.py; only work flagged by hand is held by them):
+        GET  /api/reviews/bundles         the bundles, every branch checked out, the redelegations
+        POST /api/reviews/bundles         {repository, branches: [...], reason}   an operator or admin bundles branches
+        POST /api/reviews/bundles/consolidate  {bundle, id}     the meta review (id) resolves its bundle
+        POST /api/reviews/bundles/dissolve     {bundle, reason} an operator or admin releases a bundle
+        POST /api/reviews/bundles/close        {bundle, branch, reason, remove?, work?}   close one branch of a
+                                          bundle (its owner, an operator or admin); remove=true with work archive|discard
+                                          has the cleanup account remove it at its next run
+        POST /api/reviews/redelegate      {kind: review|bundle, id, paths: [{title, detail}], note?}   into one ticket
+        POST /api/reviews/branches/delete {repository, branch, reason, work}   delete one branch outside any bundle:
+                                          the cleanup account removes it at its next run (archive or discard its work)
+    ``notify_bundle(usernames, text, bundle_id)`` tells a bundle's owners; ``open_ticket(title, description,
+    diagnostics)`` opens the redelegation's issue ticket as the caller and answers its id.
 
     ``standing`` is what the required check on GitHub asks. It answers one yes or no about one commit and nothing
     else, so it needs no account. Everything else takes the caller from the authenticated session.
@@ -859,6 +1083,12 @@ def http_route(self, path, method, *, policy, accounts_db, land_request=None, la
             except comments.CommentError as error:
                 return self._json({"error": error.message}, error.status)
             return self._json({"threads": threads(db, tail), "tail": tail})
+        if method == "GET" and path == "/api/reviews/bundles":
+            from meowdoku import review_bundles
+            return self._json({"bundles": review_bundles.listing(db), "checked_out": review_bundles.checked_out(db),
+                               "redelegations": review_bundles.redelegations(db),
+                               "may_flag": may_moderate(db, principal.user_id),
+                               "repositories": sorted(known)})
         if method == "GET" and path == "/api/reviews/attention":
             return self._json({"attention": attention(db, username=principal.username)})
         if method == "GET" and path == "/api/reviews/diff":
@@ -879,11 +1109,51 @@ def http_route(self, path, method, *, policy, accounts_db, land_request=None, la
             return self._json({"error": "not found"}, 404)
         if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
             return self._json({"error": "JSON only"}, 415)
-        body = self._body_json(8192)
+        body = self._body_json(65536 if path == "/api/reviews/redelegate" else 8192)   # a ticket's paths
         if body is None:
             return
         if not isinstance(body, dict):
             return self._json({"error": "a JSON object is required"}, 400)
+        if path in ("/api/reviews/bundles", "/api/reviews/bundles/consolidate", "/api/reviews/bundles/dissolve",
+                    "/api/reviews/bundles/close", "/api/reviews/redelegate", "/api/reviews/branches/delete"):
+            from meowdoku import review_bundles
+            if path == "/api/reviews/bundles":
+                told = review_bundles.flag(db, **who, repository=body.get("repository"), branches=body.get("branches"),
+                                           reason=body.get("reason"), known=list(known))
+                text = told["bundle"]["notice"]
+            elif path == "/api/reviews/bundles/consolidate":
+                told = review_bundles.consolidate(db, body.get("bundle"), body.get("id"), **who,
+                                                  contains=_contains(policy))
+                text = told["bundle"]["notice"]
+            elif path == "/api/reviews/bundles/dissolve":
+                told = review_bundles.dissolve(db, body.get("bundle"), **who, reason=body.get("reason"))
+                text = told["bundle"]["notice"]
+            elif path == "/api/reviews/bundles/close":
+                told = review_bundles.close(db, body.get("bundle"), body.get("branch"), **who, reason=body.get("reason"),
+                                            remove=body.get("remove", False), work=body.get("work"))
+                text = told["bundle"]["notice"]
+            elif path == "/api/reviews/branches/delete":
+                told = review_bundles.delete_branch(db, **who, repository=body.get("repository"),
+                                                    branch=body.get("branch"), reason=body.get("reason"),
+                                                    work=body.get("work"), known=list(known))
+                made = told["deletion"]
+                text = (f"{principal.username} asked for {made['repository']} {made['branch']} to be deleted "
+                        f"(work {made['work']}d): {made['reason']}. The cleanup account removes it at its next run.")
+            else:
+                told = review_bundles.redelegate(db, kind=body.get("kind"), source_id=body.get("id"),
+                                                 paths=body.get("paths"), note=body.get("note", ""), **who,
+                                                 open_ticket=open_ticket)
+                made = told["redelegation"]
+                text = (f"{principal.username} redelegated {made['source_kind']} {made['source_id'][:8]} into ticket "
+                        f"{made['ticket_id']}: " + "; ".join(path_["title"] for path_ in made["paths"])
+                        + ". It does not land; the work comes back as one branch and review per path.")
+            subject = (told["bundle"]["id"] if "bundle" in told else told["deletion"]["branch"] if "deletion" in told
+                       else told["redelegation"]["source_id"])
+            if notify_bundle is not None and told["tell"]:
+                notify_bundle(told["tell"], text, subject)
+            print(f"[reviews] {principal.username} {path.rsplit('/', 1)[1]} {subject[:12]} -> told "
+                  f"{len(told['tell'])}", flush=True)
+            return self._json(told)
         if path == "/api/reviews":
             repository = body.get("repository")
             hours = body.get("timeout_hours", policy["review_timeout_hours"])
@@ -894,7 +1164,8 @@ def http_route(self, path, method, *, policy, accounts_db, land_request=None, la
                 raise ReviewError("keep must be true or false")
             base = known[repository]["default"] if isinstance(repository, str) and repository in known else ""
             made = submit(db, **who, repository=repository, branch=body.get("branch"), base=base, head=body.get("head"),
-                          timeout_s=hours * 3600.0, delete_branch=not keep, known=list(known))
+                          timeout_s=hours * 3600.0, delete_branch=not keep, known=list(known),
+                          together_with=body.get("together_with"))
         elif path == "/api/reviews/identity":
             return self._json({"identity": set_identity(db, user_id=principal.user_id, name=body.get("name"),
                                                         email=body.get("email"))})
@@ -913,6 +1184,11 @@ def http_route(self, path, method, *, policy, accounts_db, land_request=None, la
             made = release(db, body.get("id"), **who, note=body.get("note", ""))
         elif path == "/api/reviews/withdraw":
             made = withdraw(db, body.get("id"), user_id=principal.user_id)
+        elif path == "/api/reviews/reopen":
+            hours = body.get("timeout_hours", policy["review_timeout_hours"])
+            if isinstance(hours, bool) or not isinstance(hours, (int, float)):
+                raise ReviewError("timeout_hours must be a number")
+            made = reopen(db, body.get("id"), **who, timeout_s=hours * 3600.0, tip=_tip(policy))
         elif path == "/api/reviews/read":
             made = mark_read(db, body.get("id"), **who)
         elif path == "/api/reviews/revoke":

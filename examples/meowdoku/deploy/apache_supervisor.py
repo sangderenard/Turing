@@ -310,9 +310,22 @@ class Instance:
                 argv += ["--route", self.route]
             argv += self.sup.route_args()               # [ROUTE] --routes / --stable-route / --dev-route from the enabled instances
             return argv + ["--instance", self.name, *self.federation_args]
+        if self.kind == "page-projection":
+            return [py, "examples/meowdoku/publication_projection.py",
+                    "--state-dir", str(self.paths.root), "--accounts-db", str(self.accounts_db),
+                    "--supervisor-state", str(self.sup.paths.root), "--supervisor-db", str(self.sup.db_path),
+                    *self.spec.get("args", [])]
         if self.kind == "nodus":
             n = self.spec["nodus"]
-            argv = [py, n["tool"], "--canvas", str(_abs(n["canvas"])), "--rate", str(n.get("rate", 60))]
+            # "native": true -- the tool is the native Nodus host (nodus frontend_shell --canvas,
+            # docs/NODUS_NATIVE_HOST_PLAN_2026-11-23.md), run directly with run_canvas.py's arguments and the same ready
+            # line, Ctrl+Break and exit codes; "--offscreen" unless "window": true (a service has no display of its own).
+            native = bool(n.get("native"))
+            argv = ([n["tool"]] if native else [py, n["tool"]]) + ["--canvas", str(_abs(n["canvas"])), "--rate", str(n.get("rate", 60))]
+            if native and not n.get("window"):
+                argv += ["--offscreen"]
+            if native and n.get("link_route_map"):
+                argv += ["--link-route-map", str(n["link_route_map"])]
             for a in n.get("acquire", []):
                 argv += ["--acquire", a]
             if self.console_requested():
@@ -348,7 +361,7 @@ class Instance:
         """A reason this instance cannot run, or None."""
         if self.spec.get("enabled", True) is False:       # [ROUTE] rollback switch: "enabled": false
             return "disabled (enabled: false)"
-        if self.kind not in ("meowdoku", "nodus", "command"):
+        if self.kind not in ("meowdoku", "nodus", "command", "page-projection"):
             return f"unknown kind {self.kind!r}"
         if self.kind == "meowdoku" and self.spec.get("site") in ("dev", "loan") and self.accounts_db.resolve() == self.sup.db_path.resolve():
             return "Development and loan accounts_db must differ from the live supervisor database"
@@ -442,6 +455,8 @@ class Instance:
                                            if isinstance(p, dict) and p.get("prefix") and p.get("listen_port")}
                     if ports and isinstance(ports[0], dict) and ports[0].get("listen_port"):
                         self.contract_prefix, self.contract_port = ports[0].get("prefix"), int(ports[0]["listen_port"])
+                    return True
+                if self.kind == "page-projection" and line.strip() == "public page projection ready":
                     return True
                 if self.kind == "command" and line.strip():
                     return True
@@ -544,6 +559,14 @@ class Instance:
             else:
                 self.sup.log(f"{self.name}: system_events: {source_name!r} declares no {events.get('prefix')!r} port for it; "
                              "the landing queue cannot land now")
+        mail = self.spec.get("mail_prefix")          # [MAIL] the email manager table: its host, or an engine that queues mail
+        if mail:
+            port = getattr(source, "contract_ports", {}).get(mail)
+            if port:
+                self.sup.log(f"{self.name}: the mail table is {source_name!r} contract port {port} ({mail})")
+                flags += ["--mail-port", str(port)]
+            else:
+                self.sup.log(f"{self.name}: mail_prefix {mail!r}: the host declares no such contract port; mail waits for the sweep")
         return flags
 
     def poll(self):
@@ -795,20 +818,67 @@ class Supervisor:
         self.secrets_restricted = False
         self._lock_file = None
         self.hosted_tasks = []
+        self._disabled_tasks = set()    # hosted tasks last read as disabled (a valid state, logged once)
+        self._task_failures = {}        # hosted task -> the start failure last logged for it
+
+    def _task_enabled(self, name):
+        """A hosted task's own Enabled setting, read from its definition (schtasks /Query /XML), not from a
+        localized message.  None when the definition cannot be read: the caller then tries the start as before."""
+        import xml.etree.ElementTree as ET
+        try:
+            result = subprocess.run(["schtasks.exe", "/Query", "/XML", "/TN", name], capture_output=True, timeout=35)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode or not result.stdout:
+            return None
+        raw = result.stdout if isinstance(result.stdout, bytes) else str(result.stdout).encode("utf-8")
+        try:
+            # A truncated UTF-16 definition raised UnicodeDecodeError here and ended task_action before the next
+            # task (codex, review 9e08e955 comment 925): an undecodable definition is one that cannot be read.
+            text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8", "replace")
+            root = ET.fromstring(text.lstrip("﻿").strip())
+        except (UnicodeError, ET.ParseError):
+            return None
+        enabled = root.find("{http://schemas.microsoft.com/windows/2004/02/mit/task}Settings/"
+                            "{http://schemas.microsoft.com/windows/2004/02/mit/task}Enabled")
+        return True if enabled is None or enabled.text is None else enabled.text.strip().lower() == "true"
 
     def task_action(self, action, *, quiet=False):
-        """Use the registered agent account task; never launch its model under Apache's identity."""
+        """Use the registered agent account task; never launch its model under Apache's identity.
+
+        Program: "SpeakToMe gemma" disabled by the owner (2026-11-27).  Wrong record: every HOSTED_CHECK_S the start
+        failed and was logged ("could not run because it is disabled"), twice a minute all day, though a disabled task
+        is a state the owner chose.  Rule: a task whose definition says it is disabled is not started; that is logged
+        once, and once more when it is enabled again.  Any other start failure is logged when it differs from the one
+        last logged for that task, and the start that follows a failure is logged.
+        """
         if os.name != "nt":
             return
         flag = "/Run" if action == "start" else "/End"
         for name in self.hosted_tasks:
+            if action == "start":
+                enabled = self._task_enabled(name)
+                if enabled is False:
+                    if name not in self._disabled_tasks:
+                        self._disabled_tasks.add(name)
+                        self.log(f"hosted task {name!r} is disabled: it is not started while it stays disabled")
+                    continue
+                if enabled and name in self._disabled_tasks:
+                    self._disabled_tasks.discard(name)
+                    self.log(f"hosted task {name!r} is enabled again")
             try:
                 result = subprocess.run(["schtasks.exe", flag, "/TN", name], capture_output=True, text=True, timeout=35)
             except (subprocess.TimeoutExpired, OSError) as error:  # a slow Task Scheduler must never end the supervisor
                 self.log(f"hosted task {name!r} {action} did not answer: {error!r}")
                 continue
             if result.returncode:
-                self.log(f"hosted task {name!r} {action} failed: {(result.stderr or result.stdout).strip()}")
+                failure = f"hosted task {name!r} {action} failed: {(result.stderr or result.stdout).strip()}"
+                if self._task_failures.get((name, action)) != failure:
+                    self._task_failures[(name, action)] = failure
+                    self.log(failure)
+                continue
+            if self._task_failures.pop((name, action), None) is not None:
+                self.log(f"hosted task {name!r} {action} requested (it failed before)")
             elif not quiet:
                 self.log(f"hosted task {name!r} {action} requested")
 
