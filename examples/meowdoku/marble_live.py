@@ -9,7 +9,9 @@ from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN
 
 from .marble_camera_back import apply_camera_back
 
-LEASE_SECONDS = 30
+# Physical lens setup and large scene validation can outlast short network
+# interruptions. Keep an owned live worker long enough for client reconnects.
+LEASE_SECONDS = 15 * 60
 MAX_HISTORY_BYTES = 2 * 1024 * 1024 * 1024
 DEFAULT_RAY_BATCH_SIZE = 8192
 MIN_RAY_BATCH_SIZE = 128
