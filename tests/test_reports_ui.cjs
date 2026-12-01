@@ -35,6 +35,7 @@ class Node {
   await settle();
   assert(requests.some(([url])=>url==='/api/reports/public?offset=0'));
   assert.equal(get('scope').value,'public');
+  assert.equal(get('signin-link').hidden,true,'a signed-in visitor is not offered Sign in');
   assert.equal(get('title').textContent,'<script>untrusted</script>');
   assert.equal(get('body').textContent,'<img onerror=bad>');
   get('visibility').value='public'; get('visibility').handlers.change();
