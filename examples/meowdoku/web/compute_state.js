@@ -42,7 +42,16 @@ export function decodeStateStart(start, pad, stateNames) {
 // integrates xyzw orientation. Keep that orientation alongside the law columns
 // instead of restarting the visible marble at the identity quaternion.
 export function decodeStateOrientations(start, count, columns) {
-  const values = start?.orientations_xyzw;
+  const native = ["qx","qy","qz","qw"].every(name => columns?.[name]?.length >= count);
+  if (!native && ["qx","qy","qz","qw"].some(name => columns?.[name] !== undefined))
+    throw new RangeError("Compiled rigid orientation needs all four quaternion columns");
+  const values = native ? Array.from({length:count}, (_,id) =>
+    ["qx","qy","qz","qw"].map(name => columns[name][id])) : start?.orientations_xyzw;
+  if (native && start?.orientations_xyzw !== undefined &&
+      (start.orientations_xyzw.length !== count || values.some((q,id) =>
+        !Array.isArray(start.orientations_xyzw[id]) || start.orientations_xyzw[id].length !== 4 ||
+        q.some((v,k) => !Number.isFinite(start.orientations_xyzw[id][k]) || Math.abs(v-start.orientations_xyzw[id][k])>1e-6))))
+    throw new RangeError("Display orientation differs from compiled rigid state");
   if (values === undefined) return [];
   if (!Array.isArray(values) || values.length !== count ||
       !["wx", "wy", "wz"].every(name => columns?.[name]?.length >= count))

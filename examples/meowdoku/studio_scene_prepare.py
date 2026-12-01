@@ -171,65 +171,6 @@ class StudioVisibleBake:
                    (native(low),native(high)) if low is not None else None,
                    radius*unit,center,subject_kind,subject_mesh,tuple(parts),mesh)
 
-    def spring_graph_state(self, contact_radius_m):
-        """Seed every exact exterior graph node from the displayed rigid pose.
-
-        Contact radius is supplied by the authored material contract. The
-        source faces and their graph indices remain separate and unchanged.
-        """
-        import numpy as np
-        from meowdoku import fountain3d as F
-
-        if not math.isfinite(contact_radius_m) or not 0 < contact_radius_m <= self.radius_m:
-            raise ValueError("an authored positive exterior-node contact radius is required")
-        subject=json.loads(self.capture_json)["state"]["subject"]
-        model=subject["model"]
-        radius=subject["radius"]
-        motion=subject.get("motion")
-        if not isinstance(motion,dict) or motion.get("mode")!="off":
-            raise ValueError("the spring graph requires the displayed motion-off seed")
-        velocity=_vector(motion.get("velocityM"),3,"displayed velocity")
-        angular=_vector(motion.get("angularVelocity"),3,"displayed angular velocity")
-        age=motion.get("age")
-        if type(age) not in (int,float) or not math.isfinite(age) or age<0:
-            raise ValueError("displayed graph age is missing")
-        if self.subject_kind == "d20":
-            # The displayed D20's last Phong partition is its closed exterior.
-            # Raised marks and dye inclusions precede it and have open edges;
-            # they are render geometry, not contact nodes. Keep their original
-            # faces in the capture and let the display adapter carry them with
-            # the graph's measured body motion.
-            layout=subject.get("phong", {})
-            start,outer=layout.get("interiorCount"),layout.get("glassCount")
-            if (type(start) is not int or type(outer) is not int or start<0 or outer<1
-                    or start+outer!=len(self.subject_mesh.triangles)):
-                raise ValueError("D20 exterior partition differs from the displayed subject")
-            shell=StudioMeshBake.from_faces(
-                [[*triangle, material] for triangle,material in zip(
-                    self.subject_mesh.triangles[start:],self.subject_mesh.material_ids[start:])],
-                source_ids=self.subject_mesh.source_ids[start:],
-                frame_id=self.subject_mesh.frame_id+":exterior",max_triangles=outer)
-            graph=shell.indexed_surface(identity_scale=self.radius_m).with_diametral_struts()
-        else:
-            graph=self.subject_mesh.indexed_surface(identity_scale=self.radius_m)
-        count=len(graph.vertices)
-        columns={name:np.zeros(count,dtype=np.float32) for name in F.STATE}
-        for i,local in enumerate(graph.vertices):
-            offset=tuple(sum(model[4*j+k]/radius*local[j] for j in range(3)) for k in range(3))
-            position=tuple(self.subject_center_m[k]+offset[k] for k in range(3))
-            spin=(angular[1]*offset[2]-angular[2]*offset[1],
-                  angular[2]*offset[0]-angular[0]*offset[2],
-                  angular[0]*offset[1]-angular[1]*offset[0])
-            for k,name in enumerate("xyz"):
-                columns[name][i]=position[k]
-                columns["v"+name][i]=velocity[k]+spin[k]
-                columns["w"+name][i]=angular[k]
-            columns["age"][i]=age
-            columns["rs"][i]=contact_radius_m
-        if any(not np.all(np.isfinite(values)) for values in columns.values()):
-            raise ValueError("displayed spring state exceeds finite native float32")
-        return graph,columns
-
     def convex_packet(self):
         """Real existing native product input; refuses any omitted component.
 
@@ -264,6 +205,52 @@ class StudioVisibleBake:
                 "room":{"low":list(self.room[0]),"high":list(self.room[1])},"parts":admissions}
         StudioEnvironment(packet)
         return packet
+
+    def rigid_body_properties(self):
+        """Carry Studio's calculated mass tensor into the rigid native frame.
+
+        The legacy ``validForRoll`` flag certifies only the sphere rolling
+        preview and must not reject a die's already calculated mass tensor.
+        Finite positive estimated properties remain explicitly estimated.
+        No homogeneous substitute or second volume integrator is used here.
+        """
+        import numpy as np
+        subject=json.loads(self.capture_json)["state"]["subject"]
+        mechanics=subject.get("mechanics",{})
+        mass=mechanics.get("mass",{})
+        value=mass.get("massKg")
+        if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
+            raise ValueError("Studio subject has no positive calculated mass")
+        center=np.asarray(_vector(mass.get("centerM"),3,"Studio centre of mass"))
+        rows=mass.get("inertiaKgM2")
+        if not isinstance(rows,list) or len(rows)!=3:
+            raise ValueError("Studio full inertia tensor is missing")
+        inertia=np.asarray([_vector(row,3,"Studio inertia row") for row in rows])
+        if not np.allclose(inertia,inertia.T,rtol=1e-12,atol=0):
+            raise ValueError("Studio inertia tensor must be symmetric")
+        try:
+            np.linalg.cholesky(inertia)
+        except np.linalg.LinAlgError as error:
+            raise ValueError("Studio inertia tensor must be positive definite") from error
+        inverse=np.linalg.inv(inertia)
+        rotation=np.asarray(subject["model"]).reshape((4,4),order="F")[:3,:3]/subject["radius"]
+        world_offset=rotation@center
+        motion=subject.get("motion",{})
+        velocity=np.asarray(_vector(motion.get("velocityM"),3,"Studio origin velocity"))
+        spin=np.asarray(_vector(motion.get("angularVelocity"),3,"Studio spin"))
+        contact=mechanics.get("contact",{})
+        limits={"friction":(0,1),"restitution":(0,1),"frequency":(0,math.inf),"rollingResistance":(0,1)}
+        for name,(low,high) in limits.items():
+            v=contact.get(name)
+            if type(v) not in (int,float) or not math.isfinite(v) or not low<=v<=high or (name=="frequency" and v==0):
+                raise ValueError(f"invalid Studio contact {name}")
+        return {"massKg":value,"massExact":mass.get("massExact") is True,
+            "centerM":center.tolist(),"inertiaKgM2":inertia.tolist(),
+            "inverseMass":1/value,"inverseInertia":inverse.tolist(),
+            "positionM":(np.asarray(self.subject_center_m)+world_offset).tolist(),
+            "velocityM":(velocity+np.cross(spin,world_offset)).tolist(),
+            "angularVelocity":spin.tolist(),"rotation":rotation.tolist(),
+            "contact":contact}
 
     def feature_packet(self):
         """Spherical-law packet; never pass a die through the marble product."""
@@ -428,7 +415,7 @@ class StudioVisibleBake:
                 raise ValueError("the rendered room does not cover every declared wall exactly once")
 
 
-def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
+def build_visible_scene(capture,root,*,wasm=False):
     """Explicit isolated capture -> whole bake -> admitted native product.
 
     This does not execute physics, install renderers, publish files, or report
@@ -440,37 +427,22 @@ def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
     """
     from meowdoku.studio_physics_build import build
     snapshot=StudioVisibleBake.from_capture(capture)
-    if snapshot.subject_kind=="marble":
-        packet=snapshot.scene_triangle_packet()
-        radius,pad,active=snapshot.radius_m,2,1
-        spring_args={}
-    else:
-        if not isinstance(spring_material,dict) or set(spring_material)!={"node_radius_m","density","stiffness","damping"}:
-            raise ValueError("non-spherical Studio motion requires an explicit spring material contract")
-        radius=spring_material["node_radius_m"]
-        graph,state=snapshot.spring_graph_state(radius)
-        packet=snapshot.scene_triangle_packet()
-        pad=active=len(graph.vertices)
-        spring_args={"spring_surface":graph,"initial_state":state,
-                     "spring_stiffness":spring_material["stiffness"],
-                     "spring_damping":spring_material["damping"],
-                     "spring_density":spring_material["density"],
-                     "spring_exterior_start":len(snapshot.subject_mesh.triangles)-len(graph.triangles),
-                     "indexed_contact":True}
+    if snapshot.subject_kind!="marble":
+        raise ValueError("non-spherical Studio physics requires a rigid hull solver")
+    packet=snapshot.scene_triangle_packet()
+    radius,pad,active=snapshot.radius_m,2,1
     # Complete scene admission precedes the expensive compiler and any output.
-    material_digest=("-"+hashlib.sha256(json.dumps(spring_material,sort_keys=True,allow_nan=False).encode()).hexdigest()[:20]
-                     if spring_args else "")
-    directory=Path(root)/(snapshot.capture_digest+material_digest)
+    directory=Path(root)/snapshot.capture_digest
     directory.mkdir(parents=True,exist_ok=False)
     try:
-        manifest=build(packet,directory,radius=radius,pad=pad,active=active,wasm=wasm,**spring_args)
+        manifest=build(packet,directory,radius=radius,pad=pad,active=active,wasm=wasm)
         (directory/"scene.capture.json").write_bytes(snapshot.capture_json)
         (directory/"scene.mesh.json").write_text(json.dumps(snapshot.mesh.to_data(),allow_nan=False),encoding="utf-8")
         (directory/"scene.rigid.json").write_text(json.dumps(packet,allow_nan=False),encoding="utf-8")
         record=manifest["sizes"]["studio"]
         receipt={"schema":"turing.studio-compiled-candidate.v1","stage":"compiled-not-executed",
             "sourceRevision":snapshot.revision,"captureDigest":snapshot.capture_digest,"meshDigest":snapshot.mesh.digest,
-            "subjectMotionModel":"spring-graph-v1" if spring_args else "single-marble-v1",
+            "subjectMotionModel":"single-marble-v1",
             "manifest":f"studio_physics_{record['source_digest']}.manifest.json",
             "rigidScene":"scene.rigid.json","capture":"scene.capture.json","wholeMesh":"scene.mesh.json",
             "nativeStepRequired":True,"rendererStagingRequired":True,"revisionCheckRequired":True}
@@ -478,7 +450,6 @@ def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
         # in the browser. A stale HTTP response or mutated local artifact must
         # not pair one capture with another product during hidden preparation.
         names=[receipt[key] for key in ("manifest","rigidScene","capture","wholeMesh")]+[record["wgsl"]]
-        if manifest.get("indexed_contact"):names.append(manifest["indexed_contact"]["wgsl"])
         if wasm:names.extend([record["wasm"],record["wasm_abi"]])
         receipt["files"]={name:{"sha256":hashlib.sha256((directory/name).read_bytes()).hexdigest(),
                                 "bytes":(directory/name).stat().st_size} for name in names}

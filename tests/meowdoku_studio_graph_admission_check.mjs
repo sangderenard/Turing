@@ -53,26 +53,9 @@ async function bundle() {
     capture:'scene.capture.json',rigidScene:'scene.rigid.json',wholeMesh:'scene.mesh.json',
     manifest:'graph.manifest.json',files:receipts}};
 }
-const admitted=await admitStudioCompiledCandidate(capture,await bundle());
-assert.equal(admitted.spec.studio_count,4);
-assert.deepEqual(admitted.spec.start.state_f32,start.state_f32);
-manifest.spring_graph.triangles=[[0,1,4]];
-await assert.rejects(admitStudioCompiledCandidate(capture,await bundle()),/topology/);
-manifest.spring_graph.triangles=[[0,1,2]];
-const points=new Float32Array(20);
-for(let i=0;i<4;i++){
-  points.set([state.x[i],state.y[i],state.z[i]],5*i);points[5*i+4]=210;
-}
-const candidate=await prepareStudioNativeCandidate({capture,compiled:await bundle(),createRuntime:()=>({
-  spec:null,product:null,ready:false,preparing:false,retiring:false,
-  async preparePausedFirstFrame(spec,{validateManifest}){
-    validateManifest(manifest,spec);
-    this.spec=spec;this.ready=true;this.running=false;this.handoffPaused=true;
-    this.shown=1;this.steps=6;
-    return {frame:1,step:6,seconds:1/60,uniforms};
-  },points:()=>points,async disposeAfterIdle(){throw Error('Unexpected cleanup');}
-})});
-assert.equal(candidate.dynamic.poseSource,'compiled-spring-graph-sample');
-assert.equal(candidate.dynamic.subject.faces.length,1);
-assert.equal(candidate.dynamic.step,6);
-console.log('Compiled graph admission: exact capture, full graph state, material and topology passed');
+// Previously compiled vertex-particle products must not reactivate the removed mode.
+await assert.rejects(admitStudioCompiledCandidate(capture,await bundle()),/exact Studio native ABI/);
+await assert.rejects(prepareStudioNativeCandidate({capture,compiled:await bundle(),createRuntime:()=>{
+  throw Error('A retired vertex-particle product must fail before allocating a runtime');
+}}),/exact Studio native ABI/);
+console.log('Studio admission rejects retired vertex-particle products before activation');

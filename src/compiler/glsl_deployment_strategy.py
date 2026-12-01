@@ -36211,6 +36211,12 @@ def _fold_callsite_structural_values(
         # retaining the original AST. Consume that exact graph constant first.
         indices = [int(parent) for parent, role in data.get("parents", ())
                    if str(role) == "index" and int(parent) in graph.G]
+        # ``i = 0; while i < n: value = table[i]; i += 1`` retains
+        # the initial literal as the index parent until loop ports are
+        # materialized.  It is the entry arm of a Phi, not a static index.
+        # The structural-known table excludes it for the same reason.
+        if any(index in loop_carried_initial_ids for index in indices):
+            raise ValueError("loop-carried subscript is not a basic literal index")
         if len(indices) == 1:
             index = graph.G.nodes[indices[0]]
             if str(index.get("type")) in {"Constant", "Const", "const"}:
