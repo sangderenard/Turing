@@ -554,6 +554,12 @@ def _target_declaration(module: _IRModule, symbol: str, declaration: str) -> str
     target = build_target_from_metadata(module.metadata)
     if target is None or target.architecture != "wasm32":
         return declaration
+    if symbol == "turing_validation_error":
+        # The scalar Wasm emitter already publishes this runtime import.
+        # Whole-source LLVM products need the same fault channel, including
+        # checked integer arithmetic used by native traversal loops.
+        return (f'{declaration} "wasm-import-module"="turing" '
+                f'"wasm-import-name"="{symbol}"')
     from .ssa_wasm_backend import _MATH_IMPORTS
 
     if symbol not in _MATH_IMPORTS:

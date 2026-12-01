@@ -153,6 +153,60 @@ class ContactTriangleIndex:
         values["leaf_id"][:len(self.leaf_ids)] = self.leaf_ids
         return values
 
+    def source_tables(self):
+        """The same BVH/leaf ordering as flat AbstractTensor source operands."""
+        nodes = np.asarray([(*node.low, *node.high, node.escape, node.first, node.count)
+                            for node in self.nodes], dtype=np.float64).reshape(-1)
+        bounds = np.asarray([(*low, *high) for low, high in self.bounds],
+                            dtype=np.float64).reshape(-1)
+        return nodes, np.asarray(self.leaf_ids, dtype=np.int64), bounds
+
+
+def contact_candidates_source(queries, nodes, leaf_ids, bounds, candidates, counts,
+                              body_count: int, node_count: int, triangle_count: int):
+    """Complete nearby-scene traversal, compiled from source control flow.
+
+    AbstractTensor spans hold xyz/radius queries, the existing nine-column BVH,
+    six-column triangle bounds, and caller-owned output storage. Each body has
+    ``triangle_count`` candidate slots, so a dense scene never truncates contact
+    candidates. Counts delimit live entries; stale slots are never consumed.
+    All table lookups and loop continuations execute inside the native kernel.
+    Group/owner selection is applied when constructing the environment packet.
+    """
+    body = 0
+    while body < body_count:
+        x = queries[body * 4]
+        y = queries[body * 4 + 1]
+        z = queries[body * 4 + 2]
+        radius = queries[body * 4 + 3]
+        at = 0
+        found = 0
+        while at < node_count:
+            base = at * 9
+            within = (x >= nodes[base] - radius and x <= nodes[base + 3] + radius
+                      and y >= nodes[base + 1] - radius and y <= nodes[base + 4] + radius
+                      and z >= nodes[base + 2] - radius and z <= nodes[base + 5] + radius)
+            if within:
+                first = int(nodes[base + 7])
+                end = first + int(nodes[base + 8])
+                slot = first
+                while slot < end:
+                    triangle = leaf_ids[slot]
+                    tri = triangle * 6
+                    near = (x >= bounds[tri] - radius and x <= bounds[tri + 3] + radius
+                            and y >= bounds[tri + 1] - radius and y <= bounds[tri + 4] + radius
+                            and z >= bounds[tri + 2] - radius and z <= bounds[tri + 5] + radius)
+                    if near:
+                        candidates[body * triangle_count + found] = triangle
+                        found += 1
+                    slot += 1
+                at += 1
+            else:
+                at = int(nodes[base + 6])
+        counts[body] = found
+        body += 1
+    return candidates, counts
+
 
 def first_contact_leaf_tensor(point, radius, start, columns, node_count, steps):
     """Compiled stackless BVH walk: one nearby leaf and its continuation.

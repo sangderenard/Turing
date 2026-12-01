@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -10,6 +11,83 @@ sys.path.insert(0,str(ROOT/'examples'))
 from meowdoku.studio_contact_index import ContactTriangleIndex,first_contact_leaf_tensor,contact_leaf_step_tensor
 from src.common.tensors import AbstractTensor as T
 from src.common.tensors import numpy_backend as _numpy_backend  # register numeric reference backend
+
+
+@pytest.mark.parametrize('target', ['native', 'wasm'])
+def test_source_traversal_matches_bvh_without_truncated_candidates(tmp_path, target):
+    import inspect
+    from meowdoku.studio_contact_index import contact_candidates_source
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import emit_ssa_function_to_llvm, compile_artifact, prepare_artifact_execution
+    from src.compiler.work_contract import PRESETS, scoped_work_contract
+
+    triangles = [[[x, 0, z], [x+.8, 0, z], [x, 0, z+.8]]
+                 for x in range(20) for z in range(20)]
+    index = ContactTriangleIndex.from_packet(_packet(triangles))
+    queries = np.array([[10.2, .01, 10.2, .04], [1000, 1000, 1000, .04],
+                        [10, 0, 10, 100], [0, 0, 0, 0]], dtype=np.float64)
+    nodes, leaf_ids, bounds = index.source_tables()
+    arrays = dict(queries=queries.reshape(-1), nodes=nodes, leaf_ids=leaf_ids, bounds=bounds,
+                  candidates=np.full(len(queries)*len(triangles), -1, np.int64),
+                  counts=np.zeros(len(queries), np.int64))
+    scalars = dict(body_count=len(queries), node_count=len(index.nodes), triangle_count=len(triangles))
+    expected = [index.candidates(row[:3], row[3]) for row in queries]
+    eager = contact_candidates_source(*(T.tensor(a.copy()) for a in arrays.values()), **scalars)
+    for body, want in enumerate(expected):
+        count = int(eager[1].numpy()[body])
+        assert count == len(want)
+        assert tuple(sorted(eager[0].numpy()[body*len(triangles):body*len(triangles)+count])) == want
+    entry = 'contact_candidates_source'
+    rows = [{"function": entry, "parameter": name, "storage": "span",
+             "dtype": str(value.dtype), "rank": 1, "shape": list(value.shape),
+             "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+            for name, value in arrays.items()]
+    rows.extend({"function": entry, "parameter": name, "storage": "scalar",
+                 "dtype": "int64", "rank": 0, "python_type": "builtins.int"} for name in scalars)
+    contract = ExtractionContract(ROOT/'extraction_contracts/program_extraction.yaml').with_program_abi(
+        {"records": {}, "bindings": [], "values": rows})
+    with scoped_work_contract(PRESETS['fast']):
+        module, _, exports = lower_ast_source_to_ssa(inspect.getsource(contact_candidates_source), entry,
+            name='studio_contact_candidates', extraction_contract=contract,
+            runtime_closure_only=True, progress=lambda _: None, progress_bars=False,
+            build_target='wasm32-freestanding' if target == 'wasm' else None)
+        artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, '\n'.join(str(s) for s in artifact.shortfalls)
+    ids = dict(module.functions[exports[0]].metadata['parameter_names'])
+    if target == 'native':
+        native = compile_artifact(artifact, directory=tmp_path)
+        execution = prepare_artifact_execution(native, {ids[name]: value for name, value in {**arrays, **scalars}.items()})
+        execution.run()
+        candidates, counts = [execution.buffers[ident].reshape(-1) for ident in (ids['candidates'],ids['counts'])]
+    else:
+        import json, subprocess
+        from src.compiler.llvm_training_runtime import _compile_artifact_to_wasm
+        wasm = _compile_artifact_to_wasm(artifact, directory=tmp_path, what='Studio contact traversal')
+        abi = {'entry': artifact.name, 'order': list(artifact.buffer_order),
+               'shapes': [list(s) for s in artifact.buffer_shapes], 'dtypes': list(artifact.buffer_dtypes),
+               'extents': [list(e) for e in artifact.extent_order], 'inputs': ids,
+               'outputs': [{'name': n, 'id': ids[n]} for n in ('candidates', 'counts')]}
+        payload = tmp_path/'inputs.json'
+        payload.write_text(json.dumps({'abi': abi, 'values': {**{n: v.tolist() for n,v in arrays.items()}, **scalars}}))
+        shell = (ROOT/'examples/mobile_reference_app/web/turing-wasm-shell.js').as_uri()
+        runner = tmp_path/'run.mjs'
+        runner.write_text('import {readFileSync} from "node:fs";\n'
+            f'import {{TuringGraphProgram}} from {json.dumps(shell)};\n'
+            'const data=JSON.parse(readFileSync(process.argv[3],"utf8"));\n'
+            'const p=await TuringGraphProgram.fromBytes(readFileSync(process.argv[2]),data.abi);\n'
+            'for(const [n,v] of Object.entries(data.values))p.setInput(n,v);\n'
+            'p.run(); console.log(JSON.stringify(["candidates","counts"].map(n=>Array.from(p.output(n),Number))));\n'
+            'p.setInput("triangle_count",4611686018427387904n);\n'
+            'let fault;try{p.run();}catch(error){fault=error.code;}\n'
+            'if(fault!==86)throw Error(`checked integer overflow was not reported: ${fault}`);\n')
+        run = subprocess.run(['node', str(runner), str(wasm), str(payload)], capture_output=True, text=True)
+        assert run.returncode == 0, run.stderr
+        candidates, counts = map(np.asarray, json.loads(run.stdout))
+    for body, want in enumerate(expected):
+        count = int(counts[body])
+        assert count == len(want)
+        assert tuple(sorted(candidates[body*len(triangles):body*len(triangles)+count])) == want
 
 
 def _packet(triangles):
