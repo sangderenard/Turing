@@ -4,8 +4,8 @@ import math
 import os
 import time
 
-from .marble_photo import PhotoError, _number, _finite_vectors, _DIGEST, _camera_movements
-from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, apply_lens_selection
+from .marble_photo import PhotoError, _number, _finite_vectors, _DIGEST, _camera_movements, _camera_field
+from .marble_lens_contract import PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, apply_lens_selection
 
 from .marble_camera_back import apply_camera_back
 
@@ -128,7 +128,10 @@ def update_live(jobs, digest, value):
             for key in ("eye_m", "target_m"):
                 if key in updates:
                     camera[key] = _finite_vectors(updates[key], 3, "camera." + key)
-            for key, bounds in {"fov_degrees": (.001 if updates.get("camera_back", camera.get("camera_back")) is not None else FOV_MIN_DEGREES,100), "focus_distance_m": (FOCUS_MIN_M,FOCUS_MAX_M),
+            if "fov_degrees" in updates:
+                camera["fov_degrees"] = _camera_field(updates["fov_degrees"],
+                    updates.get("camera_back", camera.get("camera_back")) is not None, "camera.fov_degrees")
+            for key, bounds in {"focus_distance_m": (FOCUS_MIN_M,FOCUS_MAX_M),
                                 "aperture_radius_m": (1e-5,PUPIL_RADIUS_MAX_M)}.items():
                 if key in updates:
                     camera[key] = _number(updates[key], *bounds, "camera." + key)

@@ -24,6 +24,19 @@ def _number(value, name, low, high):
     return float(value)
 
 
+def rectilinear_field(value, name):
+    """A full field angle, in degrees, that the rectilinear analytical camera can form.
+
+    Its ray slope is tan(field / 2) = gate / (2 * focal length), finite for
+    every positive finite focal length and divergent at 180 degrees. The
+    housing sits behind the pupil and clips no ray, so the camera's geometry
+    gives no narrower limit.
+    """
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value < 180:
+        raise ValueError(f"{name} must be above 0 and below 180 degrees, the range of a rectilinear projection")
+    return float(value)
+
+
 def camera_back(value):
     if value is None:
         return None
@@ -71,8 +84,6 @@ def apply_camera_back(camera, back, aspect=1., reference_fov=None):
         reference = _number(reference, "back reference field of view", .001, 100.)
         focal = .024 / (2 * math.tan(math.radians(reference) / 2))
     gate = sensor_gate(back, aspect)
-    fov = math.degrees(2 * math.atan(gate["height_m"] / (2 * focal)))
-    if not .001 <= fov <= 100:
-        raise ValueError("camera back exceeds the 100 degree analytical field; increase focal length or reduce the back")
+    fov = rectilinear_field(math.degrees(2 * math.atan(gate["height_m"] / (2 * focal))), "back field of view")
     result.update(camera_back=back, sensor_gate=gate, back_reference_fov_degrees=reference, fov_degrees=fov)
     return result

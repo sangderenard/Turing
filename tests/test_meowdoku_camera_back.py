@@ -82,8 +82,12 @@ def test_malformed_or_spoofed_back_rejected(change):
 def test_custom_and_wide_field_bounds():
     custom = {**back(), "key":"custom", "width_m":.3, "height_m":.001}
     assert sensor_gate(custom)["height_m"] == .001
-    with pytest.raises(ValueError, match="100 degree"):
-        apply_camera_back(camera(.012), back("large_4x5"))
+    # No housing or projection limit lies at 100 degrees: the gate's slope is finite.
+    wide = apply_camera_back(camera(.012), back("large_4x5"))
+    assert math.tan(math.radians(wide["fov_degrees"]) / 2) == pytest.approx(.095 / .024)
+    six = apply_camera_back(camera(.015), back("film_6x6"))
+    assert 100 < six["fov_degrees"] < 180
+    assert math.tan(math.radians(six["fov_degrees"]) / 2) == pytest.approx(.028 / .015)
 
 
 def test_still_wire_preserves_back_and_original_pixel_choices(photo_payload):
