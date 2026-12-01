@@ -18,7 +18,7 @@ const check = async (name, fn) => { await fn(); checks++; console.log(`PASS ${na
 try {
   // Match server.py's existing shell publication, in an isolated test folder.
   for (const name of ["compute.js", "compute_state.js", "case_vibration.js", "recording.js", "particle_styles.js",
-    "world_curve.js", "world_zoom.js", "noise_filter.js", "mobroad.js", "case_motion.js", "marble_rotation.js", "emoji_tumble.js", "marble_sim_preview.js"])
+    "world_curve.js", "world_zoom.js", "noise_filter.js", "mobroad.js", "case_motion.js", "marble_rotation.js", "emoji_tumble.js", "marble_sim_preview.js", "studio_indexed_contact_gpu.js"])
     await fs.copyFile(path.join(web, name), path.join(temp, name));
   await fs.copyFile(path.join(root, "examples/mobile_reference_app/web/turing-wasm-shell.js"), path.join(temp, "turing-wasm-shell.js"));
   await fs.writeFile(path.join(temp, "package.json"), '{"type":"module"}');
