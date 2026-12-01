@@ -23543,6 +23543,7 @@ def committed_sequence_row_layout(
 
 def invalidate_sequence_row_layout(
     scope: Any, sequence_id: int, source_id: Any, reason: Any,
+    *, source_cells: tuple[Ref, ...] = (),
 ) -> None:
     """Withdraw a row layout whose deriving shape state was superseded.
 
@@ -23564,7 +23565,7 @@ def invalidate_sequence_row_layout(
         _post_or_unsourced(
             book, book.registry.page("sequence_row_layout_concordance"),
             row, fact, book.registry.declare_stage(str(reason)),
-            () if state_ref is None else (state_ref,),
+            tuple(dict.fromkeys((*source_cells, *(() if state_ref is None else (state_ref,))))),
             SEQUENCE_ROW_LAYOUT_SOURCE_NOT_ON_BOOK,
         )
 
