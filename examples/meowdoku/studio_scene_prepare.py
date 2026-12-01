@@ -459,6 +459,10 @@ def build_visible_scene(capture,root,*,wasm=False):
     body["hull"]={"vertices":[[hull.vertices[i][k]-body["centerM"][k] for k in range(3)] for i in source_vertices],
         "triangles":facets,"edges":[list(e) for e in edges],"contactSurface":"convex-envelope",
         "sourceVertexIds":source_vertices,"sourceSurfaceTriangleIds":list(hull.source_ids),"meshDigest":exterior.digest}
+    from meowdoku.studio_rigid_collision import convex_contact_features
+    contact_faces,contact_edges=convex_contact_features(body["hull"]["vertices"],facets)
+    body["hull"].update(contactFaces=contact_faces,contactEdges=contact_edges,
+                        contactFeatureRule="exact-native-f32-coplanar-planes")
     packet=snapshot.scene_triangle_packet(include_room=True)
     packet["rigid_body"]=body
     radius,pad,active=snapshot.radius_m,max(2,sum(len(p["triangles"]) for p in packet["parts"])),1

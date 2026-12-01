@@ -9,6 +9,38 @@ from src.common.tensors import AbstractTensor as T
 from meowdoku.studio_rigid_dynamics import _dot, _cross
 
 
+def convex_contact_features(vertices, triangles):
+    """Remove only exact coplanar tessellation features from a static hull.
+
+    The contact kernel needs one halfspace per face and real ridge edges;
+    triangulation diagonals add neither. Prove equality on the native-f32
+    constants with rational arithmetic before compiling. Keep all source
+    geometry and every noncoplanar edge, however small its dihedral angle.
+    """
+    from fractions import Fraction
+    import numpy as np
+
+    points = [tuple(Fraction(float(np.float32(x))) for x in p) for p in vertices]
+    planes = []
+    representatives = {}
+    adjacent = {}
+    for index, triangle in enumerate(triangles):
+        a, b, c = (points[i] for i in triangle)
+        u, v = tuple(b[k]-a[k] for k in range(3)), tuple(c[k]-a[k] for k in range(3))
+        normal = (u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
+        pivot = next((x for x in normal if x), None)
+        if pivot is None:
+            raise ValueError("native convex contact face is degenerate")
+        plane = tuple(x/pivot for x in normal) + (sum(normal[k]*a[k] for k in range(3))/pivot,)
+        planes.append(plane)
+        representatives.setdefault(plane, tuple(triangle))
+        for a, b in zip(triangle, (*triangle[1:], triangle[0])):
+            adjacent.setdefault(tuple(sorted((a,b))), []).append(index)
+    edges = tuple(edge for edge, owners in sorted(adjacent.items())
+                  if len(owners) != 2 or planes[owners[0]] != planes[owners[1]])
+    return tuple(representatives.values()), edges
+
+
 def _sub(a, b):
     return tuple(a[k] - b[k] for k in range(3))
 

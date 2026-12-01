@@ -200,6 +200,10 @@ def test_studio_request_builds_rigid_die_product_in_existing_pipeline(tmp_path,w
     assert manifest["law"]["pair_contacts"] is False
     assert manifest['sizes']['studio']['memory']['display_ids']==1
     assert len(manifest["rigid_body"]["hull"]["vertices"])==8
+    assert len(manifest["rigid_body"]["hull"]["triangles"])==12
+    assert len(manifest["rigid_body"]["hull"]["contactFaces"])==6
+    assert len(manifest["rigid_body"]["hull"]["contactEdges"])==12
+    assert manifest["rigid_body"]["hull"]["contactFeatureRule"]=="exact-native-f32-coplanar-planes"
     assert manifest["rigid_body"]["massKg"]==source["state"]["subject"]["mechanics"]["mass"]["massKg"]
     expected=[f"{part['id']}:{i}" for part in source['state']['parts'] for i in range(len(part['faces']))]
     assert [ident for part in product['rigid_scene']['parts'] for ident in part['sourceTriangleIds']]==expected

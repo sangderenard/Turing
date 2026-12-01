@@ -13,6 +13,44 @@ FACES=((0,1,2),(4,7,6),(0,4,5),(3,2,6),(0,3,7),(1,5,6))
 EDGES=((0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7))
 
 
+def test_convex_feature_reduction_preserves_exact_faces_and_real_ridges():
+    from scipy.spatial import ConvexHull
+    from meowdoku.studio_rigid_collision import convex_contact_features
+    points=np.asarray(VERTICES,np.float32)
+    triangles=ConvexHull(points).simplices.tolist()
+    faces,edges=convex_contact_features(points,triangles)
+    assert len(triangles)==12 and len(faces)==6 and len(edges)==12
+    assert set(edges)=={tuple(sorted(edge)) for edge in EDGES}
+    # A one-ULP fold is a real feature. No angle/tolerance threshold may
+    # silently flatten it to make a detailed hull cheaper to compile.
+    points[6,1]=np.nextafter(points[6,1],np.float32(np.inf))
+    folded=ConvexHull(points).simplices.tolist()
+    fold_faces,fold_edges=convex_contact_features(points,folded)
+    assert len(fold_faces)>6 and len(fold_edges)>12
+
+
+def test_reduced_hull_keeps_finite_triangle_sat_and_contact_footprints():
+    from scipy.spatial import ConvexHull
+    from meowdoku.studio_rigid_collision import convex_contact_features
+    faces,edges=convex_contact_features(VERTICES,ConvexHull(VERTICES).simplices.tolist())
+    triangles=np.asarray([[[-4,.9,-4],[4,.9,-4],[0,.9,4]],
+                          [[2,.9,2],[3,.9,2],[2,.9,3]],
+                          [[-.2,.9,-.2],[.2,.9,-.2],[0,.9,.2]],
+                          [[2.2,0,0],[0,2.2,0],[2.2,2.2,0]]],np.float32)
+    vertices=tuple(tuple(T.get_tensor(np.full(4,x,np.float32)) for x in p) for p in VERTICES)
+    triangle=tuple(tuple(T.get_tensor(triangles[:,i,k]) for k in range(3)) for i in range(3))
+    hit,_,_=convex_triangle_sat(vertices,faces,edges,triangle)
+    np.testing.assert_array_equal(hit.data,[True,False,True,False])
+    contacts=convex_triangle_contacts(vertices,faces,edges,triangle)
+    active=np.asarray([row[3].data for row in contacts])
+    np.testing.assert_array_equal(active.sum(axis=0),[4,0,3,0])
+    for point,normal,depth,on in contacts:
+        for lane in (0,2):
+            if on.data[lane]:
+                assert abs(point[1].data[lane]-1)<1e-6
+                assert abs(depth.data[lane]-.1)<1e-6
+
+
 def _contacts(triangle):
     tensor=lambda p:tuple(T.get_tensor(np.asarray([v],dtype=np.float32)) for v in p)
     result=convex_triangle_contacts(tuple(map(tensor,VERTICES)),FACES,EDGES,tuple(map(tensor,triangle)),tolerance=1e-5)

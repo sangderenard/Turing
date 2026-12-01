@@ -277,7 +277,8 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
                 inward=inward|((a["pid"]>=first)&(a["pid"]<last))
             seams=a["scene_triangle_seams"]
             internal=tuple(((seams/(2**k)).floor()-2*(seams/(2**(k+1))).floor())>0.5 for k in range(3))
-            pool=convex_triangle_contacts(vertices,hull["triangles"],hull["edges"],triangle,inward=inward,internal_edges=internal)
+            pool=convex_triangle_contacts(vertices,hull.get("contactFaces",hull["triangles"]),
+                hull.get("contactEdges",hull["edges"]),triangle,inward=inward,internal_edges=internal)
             available=[(row[3]>0.5)&(a["pid"]<self.triangle_count) for row in pool]
             distances=[zero for row in pool]
             contacts=[]
