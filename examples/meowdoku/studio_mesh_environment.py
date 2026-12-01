@@ -190,7 +190,8 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             self.dynamic_input_names=tuple(f"scene_triangle_{v}{k}" for v in range(3) for k in range(3))
             self.input_names=(ROOM_NAMES if self.bounds is not None else ())+self.dynamic_input_names
             self.geometry_contract.update(surface_rule="finite-convex-triangle-manifold",
-                triangle_lanes=self.triangle_count,manifold_slots=8,room_contact_side="authored-inward")
+                triangle_lanes=self.triangle_count,manifold_slots=8,room_contact_side="authored-inward",
+                contact_coordinates="world-oriented-com-relative")
             self.room_triangle_ranges=[]
             offset=0
             for part,source in zip(self.parts,provenance,strict=True):
@@ -236,8 +237,11 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             # Lift them onto that lane before the finite-feature comparisons.
             for name in self.uniform_names+self.input_names:a[name]=zero+a[name]
             rotation=_rotation(q)
-            vertices=tuple(tuple(p[k]+_dot(rotation[k],vertex) for k in range(3)) for vertex in hull["vertices"])
-            triangle=tuple(tuple(a[f"scene_triangle_{v}{k}"] for k in range(3)) for v in range(3))
+            # Translation-invariant contact math stays near the body COM.
+            # Adding a millimetre hull to metre-scale scene coordinates before
+            # SAT/clipping loses plane/lever-arm precision in the f32 contract.
+            vertices=tuple(tuple(_dot(rotation[k],vertex) for k in range(3)) for vertex in hull["vertices"])
+            triangle=tuple(tuple(a[f"scene_triangle_{v}{k}"]-p[k] for k in range(3)) for v in range(3))
             inward=zero>1
             for first,last in self.room_triangle_ranges:
                 inward=inward|((a["pid"]>=first)&(a["pid"]<last))
@@ -277,7 +281,7 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
                 dt=dt,gravity=tuple(a[k] for k in self.runtime_input_names),friction=a["friction"],
                 restitution=a["restitution"],iterations=8,contact_frequency=a["contact_frequency"],
                 rolling_resistance=a["rolling_resistance"],contact_radius=a["body_radius"],
-                body_inertia=self.rigid_body["inertiaKgM2"])
+                body_inertia=self.rigid_body["inertiaKgM2"],contact_points_relative=True)
             state=tuple(T.where(live>0.5,c,original[name]) for name,c in zip(self.state_names,
                 (c for row in result for c in row),strict=True))
             finite=one

@@ -481,6 +481,7 @@ def build_visible_scene(capture,root,*,wasm=False):
         # in the browser. A stale HTTP response or mutated local artifact must
         # not pair one capture with another product during hidden preparation.
         names=[receipt[key] for key in ("manifest","rigidScene","capture","wholeMesh")]+[record["wgsl"]]
+        if record.get("wgsl_modules"):names.append(record["wgsl_modules"])
         if wasm:names.extend([record["wasm"],record["wasm_abi"]])
         receipt["files"]={name:{"sha256":hashlib.sha256((directory/name).read_bytes()).hexdigest(),
                                 "bytes":(directory/name).stat().st_size} for name in names}

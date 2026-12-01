@@ -143,13 +143,16 @@ def hull_plane_contacts(position, orientation, vertices, normal, offset, *, marg
 def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
                        inverse_body_inertia, contacts, *, dt, gravity, friction,
                        restitution, iterations=4, contact_frequency=None,
-                       rolling_resistance=0.0, contact_radius=None, body_inertia=None):
+                       rolling_resistance=0.0, contact_radius=None, body_inertia=None,
+                       contact_points_relative=False):
     """Sequential impulses for one rigid body against a fixed contact manifold.
 
     Each contact is ``(point, normal, penetration, active)``, with scalar
     AbstractTensor coordinates and a normal pointing into the moving body.
     Contact generation may be batched separately; this small ordered manifold
     solves without a cross-lane reduction or one particle per hull vertex.
+    ``contact_points_relative`` accepts world-oriented COM-relative points,
+    avoiding cancellation when millimetre contacts sit metres from the origin.
     """
     if not 0 < dt <= 1.0 or not 1 <= iterations <= 32 or not 1 <= len(contacts) <= 8:
         raise ValueError("rigid step needs a bounded timestep and contact manifold")
@@ -157,7 +160,7 @@ def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
     velocity = tuple(velocity[i] + gravity[i] * dt for i in range(3))
     prepared = []
     for point, normal, penetration, active in contacts:
-        arm = tuple(point[i] - position[i] for i in range(3))
+        arm = point if contact_points_relative else tuple(point[i] - position[i] for i in range(3))
         normal_arm = _cross(arm, normal)
         normal_mass = (inverse_mass + _dot(normal, _cross(
             _matvec(inverse_inertia, normal_arm), arm))).clamp(1.0e-15, 1.0e30)

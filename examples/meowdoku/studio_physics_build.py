@@ -95,7 +95,9 @@ def passes(environment, pad=2, active=1, *, dt=F.DT):
         product = webgpu.emit_tensor_program_passes(
             program.module, "fountain_step", outputs, count=pad,
             name="studio_fountain", iota_args=[ids[name] for name in law_contract(environment)["iota_names"]],
-            binding_bytes=F.BINDING_SPLIT_BYTES)
+            binding_bytes=F.BINDING_SPLIT_BYTES,
+            max_dispatch_instructions=1024 if getattr(environment,"rigid_body",None) is not None else None,
+            emit_entry_modules=getattr(environment,"rigid_body",None) is not None)
     if not product.complete:
         raise RuntimeError("incomplete Studio native product: " + "; ".join(s.format() for s in product.shortfalls))
     return product, program, outputs, ids
@@ -182,6 +184,14 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     (destination / record["wgsl"]).write_text(product.source, encoding="utf-8", newline="\n")
+    if rigid:
+        # Publish the compiler's exact per-entry modules, avoiding repeated
+        # driver optimization of every unrelated entry in the full module.
+        modules=json.dumps([{"entry":entry,"source":source} for entry,source in
+            zip(product.entries,product.entry_sources,strict=True)],separators=(",",":"))
+        record["wgsl_modules"]=prefix+".wgsl-modules.json"
+        record["wgsl_modules_sha256"]=hashlib.sha256(modules.encode("utf-8")).hexdigest()
+        (destination/record["wgsl_modules"]).write_text(modules,encoding="utf-8",newline="\n")
     if wasm:
         from meowdoku import graph_wasm
         dynamic=set(getattr(environment,"dynamic_input_names",()))

@@ -59,13 +59,24 @@ def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7
         hit=T.where(inward,(signed_depth>=0)&(tri_length>0),hit)
         normal=tuple(T.where(inward,u,n) for u,n in zip(unit,normal))
         depth=T.where(inward,signed_depth,depth)
+    face_contact=_dot(normal,unit).abs()>1.0-1e-6
+    # A face manifold clips against the triangle's actual plane. A nearly
+    # parallel SAT edge axis defines a different supporting plane; using it
+    # here drops incident corners at a coplanar tessellation seam. Keep the
+    # chosen side, but use the face normal/depth for the face clipping path.
+    facing=T.where(_dot(normal,unit)<0,zero-1,zero+1)
+    normal=tuple(T.where(face_contact,facing*u,n) for u,n in zip(unit,normal))
+    face_depth=_dot(triangle[0],normal)-_dot(vertices[0],normal)
+    for vertex in vertices[1:]:
+        candidate=_dot(triangle[0],normal)-_dot(vertex,normal)
+        face_depth=T.where(candidate>face_depth,candidate,face_depth)
+    depth=T.where(face_contact,face_depth,depth)
     shifted=tuple(tuple(v[k]+normal[k]*depth for k in range(3)) for v in vertices)
     support=_dot(triangle[0],normal)
     for v in triangle[1:]:
         projection=_dot(v,normal)
         support=T.where(projection>support,projection,support)
     on_support=lambda v: (_dot(v,normal)-support).abs()<=tolerance
-    face_contact=_dot(normal,unit).abs()>1.0-1e-6
     sides=[]
     for i in range(3):
         side=_cross(unit,_sub(triangle[(i+1)%3],triangle[i]))

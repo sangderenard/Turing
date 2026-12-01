@@ -118,6 +118,9 @@ export async function admitStudioCompiledCandidate(capture,compiled,{signal}={})
       !filename(rec.wgsl)||!digestPattern.test(rec.wgsl_sha256)||receipt.files[rec.wgsl]?.sha256!==rec.wgsl_sha256||
       !Number.isSafeInteger(receipt.files[rec.wgsl]?.bytes)||receipt.files[rec.wgsl].bytes<1)
     throw new Error("Compiled product does not contain this exact Studio native ABI");
+  if(rec.wgsl_modules&&(!filename(rec.wgsl_modules)||!digestPattern.test(rec.wgsl_modules_sha256)||
+    receipt.files[rec.wgsl_modules]?.sha256!==rec.wgsl_modules_sha256))
+    throw new Error("Compiled entry modules differ from their Studio receipt");
   if(!same(manifest.rigid_body,rigidScene.rigid_body)||
       !same(manifest.rigid_body?.centerM,saved.state.subject.mechanics?.mass?.centerM)||
       manifest.rigid_body?.massKg!==saved.state.subject.mechanics?.mass?.massKg||manifest.law.pair_contacts!==false)

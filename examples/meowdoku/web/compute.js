@@ -171,16 +171,27 @@ class GpuProduct {
     this.byteAt = (slot) => (slot % spb) * pad * 4;                     // byte offset of a lane slot in its buffer
     this.ref = (slot) => `lane${Math.floor(slot / spb)}[${(slot % spb) * pad}u + i]`;
     const lanes = (access) => Array.from({ length: B }, (_, b) => `@group(0) @binding(${b}) var<storage, ${access}> lane${b}: array<f32>;`).join("\n");
-    const code = await fetchComputeText(rec.wgsl, rec.wgsl_sha256);
-    const module = this.device.createShaderModule({ code });
-    this.#check(await module.getCompilationInfo(), "generated WGSL");
+    let module=null,modules=null;
+    if(rec.wgsl_modules){
+      modules=JSON.parse(await fetchComputeText(rec.wgsl_modules,rec.wgsl_modules_sha256));
+      if(!Array.isArray(modules)||modules.length!==A.entries.length||modules.some((m,i)=>
+        m.entry!==A.entries[i]||typeof m.source!=='string'))throw Error('Compiled WGSL module entries differ from their ABI');
+    }else{
+      const code = await fetchComputeText(rec.wgsl, rec.wgsl_sha256);
+      module = this.device.createShaderModule({ code });
+      this.#check(await module.getCompilationInfo(), "generated WGSL");
+    }
     const entries = Array.from({ length: B + 1 }, (_, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }));
     const layout = this.device.createBindGroupLayout({ entries });
     const pipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [layout] });
     this.pipelines = [];
-    for (let k = 0; k < A.entries.length; k += 64) {                 // in batches: hundreds of entry points at the largest sizes
-      this.pipelines.push(...await Promise.all(A.entries.slice(k, k + 64).map((entryPoint) =>
-        this.device.createComputePipelineAsync({ layout: pipelineLayout, compute: { module, entryPoint } }))));
+    const compileBatch=modules?8:64;
+    for (let k = 0; k < A.entries.length; k += compileBatch) {
+      this.pipelines.push(...await Promise.all(A.entries.slice(k, k + compileBatch).map(async(entryPoint,j) =>{
+        const entryModule=modules?this.device.createShaderModule({code:modules[k+j].source}):module;
+        if(modules)this.#check(await entryModule.getCompilationInfo(),`generated WGSL ${entryPoint}`);
+        return this.device.createComputePipelineAsync({ layout: pipelineLayout, compute: { module:entryModule, entryPoint } });
+      })));
     }
     const slot = (name) => A.feed_slots[name], oslot = (name) => A.output_slots[name], p = manifest.points;
     const stride = rec.display_stride, ndisp = rec.memory.display_ids;
@@ -757,7 +768,7 @@ export class ComputeRuntime {
     // source manifest that the admission callback and checkpoint identify.
     const rec = spec.relativeProductAssets ? {...sourceRec} : sourceRec;
     if (spec.relativeProductAssets) {
-      for (const name of ["wgsl", "wasm", "wasm_abi"])
+      for (const name of ["wgsl", "wgsl_modules", "wasm", "wasm_abi"])
         if (rec[name]) rec[name] = new URL(rec[name], spec.manifest).href;
     }
     // The compiler decides (rec.route, from its verdict); the browser can only veto.
