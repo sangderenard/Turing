@@ -11080,6 +11080,51 @@ def lower_tensor_calls_to_repository_ssa(
                             )
                             if (
                                 selector_fact is not None
+                                and selector_fact.storage == "scalar"
+                                and selector_fact.physical_dtype in {"int32", "int64"}
+                                and source_fact is not None
+                                and source_fact.storage == "span"
+                                and source_fact.rank == len(source_shape)
+                                and len(source_shape) > 1
+                                and source_fact.physical_dtype in {"float32", "float64", "int32", "int64"}
+                                and result_fact is not None
+                                and result_fact.storage == "span"
+                                and result_fact.dtype == source_fact.dtype
+                                and tuple(result.shape) == source_shape[1:]
+                            ):
+                                # matrix[runtime_integer] selects one complete
+                                # leading-axis row. Use the existing checked
+                                # index-select law (including negative indices),
+                                # with one integer selector and the retained axes.
+                                register_tensor(source, storage=(
+                                    "input" if int(source.id) in function_argument_ids else "temporary"))
+                                register_tensor(result, storage="temporary")
+                                shape_value, shape_def = int_vector(source_shape)
+                                rank_value, rank_def = constant(len(source_shape), "int32")
+                                axis_value, axis_def = constant(0, "int32")
+                                count_value, count_def = constant(1, "int32")
+                                index_vector = fresh(shape=(1,), dtype="int64")
+                                index_zero, index_zero_def = constant(0, "int64")
+                                index_address = fresh(dtype="ptr")
+                                prefix.extend((shape_def, rank_def, axis_def, count_def,
+                                    Instr(Handler.Const.value, [], index_vector, attributes={"values": (0,)}),
+                                    index_zero_def,
+                                    Instr(Handler.GetElementPtr.value, [index_vector, index_zero], index_address)))
+                                index_value = selector
+                                if selector_fact.physical_dtype != "int64":
+                                    index_value = fresh(dtype="int64")
+                                    prefix.append(Instr(Handler.Cast.value, [selector], index_value,
+                                        attributes={"source_dtype": str(selector.dtype), "target_dtype": "int64"}))
+                                prefix.append(Instr(Handler.Store.value, [index_value, index_address], None))
+                                kernel = ("index_select_int64_indices_int64"
+                                    if source_fact.physical_dtype in {"int32", "int64"}
+                                    else "index_select_double_indices_int64")
+                                emitted.append(call(kernel, [source, result, shape_value, rank_value,
+                                    axis_value, index_vector, count_value], result, instruction, output_argument=1))
+                                rewritten.extend((*prefix, *emitted))
+                                continue
+                            if (
+                                selector_fact is not None
                                 and selector_fact.storage == "span"
                                 and selector_fact.rank == 1
                                 and selector_fact.physical_dtype == "int64"

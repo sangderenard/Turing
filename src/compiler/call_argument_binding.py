@@ -134,7 +134,10 @@ def _callsite_parameter_name(
         return str(positional[position])
     if str(role) == "operand" and receiver is not None:
         return str(receiver)
-    if str(role).startswith(("kw:", "variadic:")):
+    # Captured values are authored call edges too. Return-shape inference
+    # must bind them just as the final call binder does; otherwise a tuple
+    # return computed from a captured tensor has no member descriptors.
+    if str(role).startswith(("kw:", "variadic:", "closure:")):
         return str(role).split(":", 1)[1]
     return None
 

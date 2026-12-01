@@ -825,6 +825,13 @@ def _repository_bool_byte_witnesses(formal, instructions):
     return (zeroes[0].res, compare.res)
 
 
+def _imported_pointer_formal(function, formal):
+    origin = ((function.metadata.get('llvm_repository_kernel') or (None, {}))[1]
+              .get(int(formal.id)))
+    return (origin is not None and origin[1] == 'argument'
+            and str(origin[2]).startswith('ptr '))
+
+
 def _infer_pointer_storage(functions, native_storage=None):
     """Recover typed LLVM load/store contracts without changing pointer types.
 
@@ -839,15 +846,7 @@ def _infer_pointer_storage(functions, native_storage=None):
         instructions = [instruction for block in function.blocks.values() for instruction in block.instrs]
         for formal in function.args:
             posted_formal = posted_ssa_value_fact(function, formal.id)
-            repository_origin = (
-                (function.metadata.get('llvm_repository_kernel') or (None, {}))[1]
-                .get(int(formal.id))
-            )
-            imported_pointer = (
-                repository_origin is not None
-                and repository_origin[1] == 'argument'
-                and str(repository_origin[2]).startswith('ptr ')
-            )
+            imported_pointer = _imported_pointer_formal(function, formal)
             if (formal.dtype != 'ptr' and not imported_pointer) or (
                 posted_formal is not None
                 and posted_formal.physical_dtype is not None
@@ -1821,13 +1820,14 @@ def _adapt_physical_call_inputs_round(
                             tuple(actual.shape or ())
                             and source_numeric_dtype == 'float32'
                         )
+                        pointer_formal = formal.dtype == 'ptr' or _imported_pointer_formal(callee, formal)
                         physical_conversion = not (
                             not (accounting.get('program_abi_storage') or accounting.get('physical_dtype')
                                  or int(actual.id) in caller_formals or float32_span)
                             or (source_numeric_dtype == target_numeric_dtype
                                 if source_numeric_dtype is not None and target_numeric_dtype is not None
                                 else source_dtype == target_dtype)
-                            or (not scalar_region and formal.dtype != 'ptr' and actual.dtype != formal.dtype)
+                            or (not scalar_region and not pointer_formal and actual.dtype != formal.dtype)
                             or (scalar_region and actual.shape)
                             or (not actual.shape and (accounting.get('program_abi_storage') == 'span'
                                 or int(accounting.get('program_abi_rank') or 0) > 0))

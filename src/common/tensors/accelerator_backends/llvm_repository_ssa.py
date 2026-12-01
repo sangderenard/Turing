@@ -325,6 +325,11 @@ class _FunctionImporter:
             handler = Handler.Call
             callee = operands.pop()
             attributes["callee"] = str(callee.name)
+            if str(callee.name) == "llvm.memcpy.p0.p0.i64":
+                # LLVM's copy intrinsic writes its destination, not its source.
+                # Preserve that positional effect for the existing read-only
+                # call analysis and physical input conversion machinery.
+                attributes["ssa_output_argument"] = 0
         else:
             handler = _DIRECT_HANDLERS.get(opcode)
         if opcode == "getelementptr":

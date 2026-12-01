@@ -242,9 +242,7 @@ def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None
     if len(vertices) < 4 or len(triangle) != 3 or not faces or not edges:
         raise ValueError("convex hull topology and one scene triangle are required")
     zero = vertices[0][0] * 0.0
-    triangle_edges = (_sub(triangle[1],triangle[0]),_sub(triangle[2],triangle[1]),
-                      _sub(triangle[0],triangle[2]))
-    triangle_normal = _cross(triangle_edges[0], _sub(triangle[2], triangle[0]))
+    triangle_normal = _cross(_sub(triangle[1],triangle[0]), _sub(triangle[2], triangle[0]))
     intersects = _dot(triangle_normal, triangle_normal) > 0.0
     internal_axis=zero>1
     edge_start=1+len(faces)
@@ -260,7 +258,9 @@ def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None
             axis_x,axis_y,axis_z=_cross(_sub(vertices[b],vertices[a]),_sub(vertices[c],vertices[a]))
         else:
             a,b=edges[(axis_index-edge_start)//3]
-            axis_x,axis_y,axis_z=_cross(_sub(vertices[b],vertices[a]),triangle_edges[(axis_index-edge_start)%3])
+            triangle_edge=(axis_index-edge_start)%3
+            axis_x,axis_y,axis_z=_cross(_sub(vertices[b],vertices[a]),
+                _sub(triangle[(triangle_edge+1)%3],triangle[triangle_edge]))
         axis=(axis_x,axis_y,axis_z)
         length2 = _dot(axis, axis)
         valid = length2 > 0.0
@@ -268,8 +268,8 @@ def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None
         unit = (axis[0]/length, axis[1]/length, axis[2]/length)
         def interval(points):
             low = high = _dot(points[0], unit)
-            for point in points[1:]:
-                projection = _dot(point, unit)
+            for point_index in range(1,len(points)):
+                projection = _dot(points[point_index], unit)
                 low = T.where(projection < low, projection, low)
                 high = T.where(projection > high, projection, high)
             return low, high
