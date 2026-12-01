@@ -77,15 +77,31 @@ def root(vertex_offsets: AbstractTensor, n: int):
             "python_type": "src.common.tensors.abstraction.AbstractTensor",
         }],
     })
-    if expected_shape is None:
-        refusal = pytest.raises(ValueError, match=r"no settled dtype.*occurrences=.*stack")
-    else:
-        refusal = pytest.raises(ObservedStaticStack)
-    with refusal:
-        lower_ast_source_to_ssa(
+    def lower():
+        return lower_ast_source_to_ssa(
             source, "root", name="youngman_stack_shape",
             extraction_contract=contract, python_bindings={"AbstractTensor": AbstractTensor},
             progress=lambda _: None, progress_bars=False,
         )
-    if expected_shape is None:
-        assert observed == {"ListComp", "LoopResult"}
+
+    if expected_shape is not None:
+        with pytest.raises(ObservedStaticStack):
+            lower()
+        return
+    # The static fold still declines the resident list.  The descriptor law
+    # states the collection's own geometry instead (dynamic rank 2 over rows
+    # (3,)), so the lowering reaches SSA and the mean is a static (3,).
+    module, outputs, exports = lower()
+    assert observed == {"ListComp", "LoopResult"}
+    (name,) = exports
+    assert tuple(outputs[name][0].shape) == (3,)
+    (stack,) = (
+        instruction
+        for function in module.functions.values()
+        for block in function.blocks.values()
+        for instruction in block.instrs
+        if str(instruction.op) == "stack"
+    )
+    (rows,) = stack.args
+    assert tuple(dict(rows.accounting)["sequence_row_shape"]) == (3,)
+    assert dict(stack.res.accounting)["program_abi_rank"] == 2
