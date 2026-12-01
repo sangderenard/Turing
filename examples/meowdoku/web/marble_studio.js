@@ -1697,7 +1697,7 @@ function controls() {
       const focusM = Math.hypot(...camera.eye_m.map((v,i)=>v-camera.target_m[i]));
       photo.focusLensAt(focusM,{camera,custom:true});
       $("photo-camera").value = "studio";
-      photo.status(`Custom analytical focus set to the camera target at ${(focusM*1000).toFixed(2)} mm; camera and aperture are unchanged. This does not certify a real lens or autofocus through glass.`);
+      photo.status(`${camera.optical_mode==="compound-four-group"?"Physical four-group":"Custom analytical"} focus set to the camera target at ${(focusM*1000).toFixed(2)} mm; camera and aperture are unchanged. This does not certify focus through glass.`);
       liveRay?.cameraChanged();
     } catch (error) {photo.status(error.message);}
   });

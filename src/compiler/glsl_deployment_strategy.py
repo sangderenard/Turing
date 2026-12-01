@@ -8782,6 +8782,18 @@ def _build_shell_hierarchy_plan(
             _fixed_width_row_width(int(value_id))
             record = _value_shape_dtype(value_id)
             node = graph.G.nodes.get(int(value_id), {})
+            if node.get("type") == "Input" and (
+                node.get("attributes") or {}
+            ).get("binding_kind") == "loop":
+                from .resident_sequence_materialization import appended_pair_target_reads
+
+                pair_target = appended_pair_target_reads(graph, int(value_id))
+                if pair_target:
+                    _sequence, _loop, _induction, member_reads = pair_target
+                    return (record[0], (), "opaque_ref"), _dtype_producer_cells(
+                        graph, int(value_id),
+                        *(cell for _result, _ordinal, sources in member_reads for cell in sources),
+                    )
             local_declaration = (node.get("attributes") or {}).get("local_scalar_annotation")
             if local_declaration is not None:
                 # The lexical annotation's settled physical receipt owns the
@@ -25278,9 +25290,10 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     )
     from .loop_composer import exact_zip_projected_iterable_bindings
     from .resident_sequence_materialization import (
-        appended_pair_comprehension_targets, commit_appended_pair_layout,
+        appended_pair_comprehension_targets, appended_pair_member_reads, commit_appended_pair_layout,
         committed_appended_pair_sequences,
     )
+    from .process_graph_facts import operands
 
     G = graph.G
     scope = shape_scope_of(graph)
@@ -25470,6 +25483,21 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
                 if int(source_id) in pair_sequences or (
                     row_layout is None and commit_appended_pair_layout(graph, int(source_id)) is not None
                 ):
+                    reads = appended_pair_member_reads(
+                        graph, int(source_id), int(target_id), int(loop_id),
+                    )
+                    if reads:
+                        loop_operands = operands(graph, int(loop_id))[1]
+                        zip_operands = operands(graph, iterable_nodes[0])[1]
+                        for result, ordinal, sources in reads:
+                            state = {"shape": (), "dtype": "int64", "rank": 0}
+                            record_shape_transformation(
+                                scope, ("yield_row", int(source_id), ordinal), scope, result,
+                                stage="projected_iterable_type", operation="projected_iterable_member",
+                                source_state=None, target_state=state, role=f"column:{ordinal}",
+                                source_cells=(*sources, loop_operands, zip_operands),
+                            )
+                            posted += 1
                     continue
                 source_descriptor = _tensor_descriptor(graph, int(source_id))
                 if not isinstance(source_descriptor, Mapping):

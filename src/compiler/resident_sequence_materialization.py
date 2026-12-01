@@ -3258,20 +3258,46 @@ def committed_appended_pair_sequences(graph: Any, scope: Any) -> frozenset[int]:
     )
 
 
-def commit_appended_pair_layout(graph: Any, sequence: int):
+def _live_process_uses(graph, value):
+    """Require both graph projections to agree with the current operand ledger."""
+    from ..common.tensors.topological_reducer import _operand_position_scope, node_identity_cell
+    from .concordance_declarations import PROCESS_GRAPH_OPERANDS
+    from .identity_concordance import _canonical_identity_base, current_identity_book
+
+    G = getattr(graph, "G", graph)
+    if value not in G or (scope := _operand_position_scope(graph)) is None:
+        return None
+    book = current_identity_book()
+    page = book.page(PROCESS_GRAPH_OPERANDS)
+    root = _canonical_identity_base(book, node_identity_cell(graph, value))
+    recorded = {
+        (int(row[1]), role) for row in page.scope_rows(scope) if int(row[1]) in G
+        for parent, role in page.latest(row) or () if int(parent.row[-1]) == value
+        and _canonical_identity_base(book, parent) == root
+    }
+    graph_uses = {
+        (int(child), str(role)) for child, role in G.nodes[value].get("children") or ()
+    } | {
+        (int(child), str(role)) for child, data in G.nodes(data=True)
+        for parent, role in data.get("parents") or () if int(parent) == value
+    }
+    return tuple(sorted(graph_uses)) if recorded == graph_uses else None
+
+
+def _appended_pair_layout_sources(graph: Any, sequence: int):
     """Prove the ordered scalar columns of a fresh list of appended int pairs."""
     from .process_graph_facts import operands
     from ..common.tensors.topological_reducer import (
-        _operand_position_scope, _source_numeric_scope, node_identity_cell,
+        _source_numeric_scope, node_identity_cell,
     )
     from .concordance_declarations import (
-        CANONICAL_RELABEL, INGESTION_VALUE, PROCESS_GRAPH_OPERANDS, SOURCE_AGGREGATE_LAYOUT,
+        CANONICAL_RELABEL, INGESTION_VALUE, SOURCE_AGGREGATE_LAYOUT,
         SOURCE_PYTHON_IDENTITY, SOURCE_SEQUENCE_MUTATION, SOURCE_VALUE_CLASS,
         STATIC_REFERENCE_USE, STATIC_SYMBOL_DEFINITION,
         SourceAggregateLayout,
     )
     from .identity_concordance import (
-        SHAPE_STATE_PAGE, _canonical_identity_base, _identity_bases_of, commit_sequence_row_layout,
+        SHAPE_STATE_PAGE, _canonical_identity_base, _identity_bases_of,
         concordant_shape_transformation_state, current_identity_book,
         shape_scope_of,
     )
@@ -3284,10 +3310,9 @@ def commit_appended_pair_layout(graph: Any, sequence: int):
         return None
     book = current_identity_book()
     shape_scope = shape_scope_of(graph)
-    source_scope = _source_numeric_scope(G)
+    source_scope = G.graph.get("authored_function_identity") or _source_numeric_scope(G)
     aggregate_scope = G.graph.get("source_aggregate_layout_scope")
-    operand_scope = _operand_position_scope(graph)
-    if aggregate_scope is None or operand_scope is None:
+    if aggregate_scope is None:
         return None
     aggregates = book.page(SOURCE_AGGREGATE_LAYOUT)
     mutations = book.page(SOURCE_SEQUENCE_MUTATION)
@@ -3368,31 +3393,8 @@ def commit_appended_pair_layout(graph: Any, sequence: int):
     if not writes or writes != scoped_writes:
         return None
 
-    # A withdrawn operand in this fork no longer counts. A live operand
-    # cannot disappear from both graph indices and thereby evade the census.
-    operand_page = book.page(PROCESS_GRAPH_OPERANDS)
-    live_operands = tuple(
-        (int(row[1]), operand_page.latest(row)) for row in operand_page.scope_rows(operand_scope)
-        if int(row[1]) in G
-    )
-
-    def all_uses(value):
-        graph_uses = {
-            (int(child), str(role)) for child, role in G.nodes[value].get("children") or ()
-        } | {
-            (int(child), str(role)) for child, data in G.nodes(data=True)
-            for parent, role in data.get("parents") or () if int(parent) == value
-        }
-        root = base(value)
-        recorded = {
-            (consumer, role) for consumer, edges in live_operands
-            for parent, role in edges or ()
-            if int(parent.row[-1]) == value and _canonical_identity_base(book, parent) == root
-        }
-        return graph_uses if recorded == graph_uses else None
-
-    uses = all_uses(sequence)
-    if uses is None or not {(call, "operand") for call in writes} <= uses:
+    uses = _live_process_uses(graph, sequence)
+    if uses is None or not {(call, "operand") for call in writes}.issubset(uses):
         return None
     sources = [birth_cell, node_identity_cell(graph, sequence)]
     for child, role in uses:
@@ -3415,7 +3417,7 @@ def commit_appended_pair_layout(graph: Any, sequence: int):
             sources.extend(receipts)
             continue
         if isinstance(data.get("expr_obj"), ast.comprehension) and role == "iter":
-            owners = all_uses(child)
+            owners = _live_process_uses(graph, child)
             if owners and all(
                 edge == "generators"
                 and isinstance(G.nodes.get(owner, {}).get("expr_obj"), ast.ListComp)
@@ -3425,7 +3427,7 @@ def commit_appended_pair_layout(graph: Any, sequence: int):
                 continue
             return None
         if identity == "builtins.zip" and role.startswith("arg:") and (
-            (zip_uses := all_uses(child)) and all(
+            (zip_uses := _live_process_uses(graph, child)) and all(
                 str(edge) in {"iter", "iterable"}
                 and isinstance(G.nodes.get(consumer, {}).get("expr_obj"), ast.For)
                 for consumer, edge in zip_uses
@@ -3501,9 +3503,91 @@ def commit_appended_pair_layout(graph: Any, sequence: int):
             if class_source is None:
                 return None
             sources.extend((node_identity_cell(graph, value), evidence.class_cell, class_source, shape_cell))
-    return commit_sequence_row_layout(
-        shape_scope, sequence, ((), ()), ("int64", "int64"),
-        source=APPENDED_PAIR_LAYOUT_SOURCE, sources=tuple(dict.fromkeys(sources)),
+    return tuple(dict.fromkeys(sources))
+
+
+def commit_appended_pair_layout(graph: Any, sequence: int):
+    from .identity_concordance import commit_sequence_row_layout, shape_scope_of
+
+    if sources := _appended_pair_layout_sources(graph, sequence):
+        return commit_sequence_row_layout(
+            shape_scope_of(graph), sequence, ((), ()), ("int64", "int64"),
+            source=APPENDED_PAIR_LAYOUT_SOURCE, sources=sources,
+        )
+    return None
+
+
+def appended_pair_member_reads(graph: Any, sequence: int, target: int, loop: int):
+    """Allow an exact whole-row target to feed only fixed member reads."""
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import SEQUENCE_ROW_LAYOUT, SOURCE_ACTIVITY_NODE
+    from .concorded_literals import literal_from_identity
+    from .control_activity import binding as activity_binding
+    from .identity_concordance import _canonical_identity_base, current_identity_book, shape_scope_of
+    from .process_graph_facts import operands
+
+    scope = shape_scope_of(graph)
+    if sequence not in committed_appended_pair_sequences(graph, scope):
+        return ()
+    uses = _live_process_uses(graph, target)
+    if not uses:
+        return ()
+    G = getattr(graph, "G", graph)
+    book = current_identity_book()
+    target_cell = node_identity_cell(graph, target)
+    target_base = _canonical_identity_base(book, target_cell)
+    layout = book.latest_ref(SEQUENCE_ROW_LAYOUT, (scope, sequence))
+    points, loop_activity = activity_binding(graph, loop, book=book)
+    if not points or loop_activity is None or any(
+        book.latest_ref(SOURCE_ACTIVITY_NODE, point.row) != point for point in points
+    ):
+        return ()
+    activity_page = book.page(SOURCE_ACTIVITY_NODE)
+    loop_occurrence = points[0].row[1]
+    activity_sources = [loop_activity, *points]
+    mutations = G.graph.get("source_sequence_mutation_records") or {}
+    for call, record in mutations.items():
+        if record.get("sequence_value_id") != sequence:
+            continue
+        points, activity = activity_binding(graph, call, book=book)
+        if not points or activity is None or any(
+            book.latest_ref(SOURCE_ACTIVITY_NODE, point.row) != point
+            or (loop_occurrence, "body") in activity_page.cell(point.row, point.column)[1]
+            for point in points
+        ):
+            return ()
+        activity_sources.extend((activity, *points))
+    readers = []
+    for reader, role in uses:
+        expression = G.nodes[reader].get("expr_obj")
+        if role != "base" or not isinstance(expression, ast.Subscript) or not isinstance(
+            expression.slice, ast.Constant,
+        ) or type(expression.slice.value) is not int:
+            return ()
+        edges, operand_cell = operands(graph, reader)
+        if (len(edges) != 2 or tuple(role for _, role in edges) != ("base", "index")
+                or _canonical_identity_base(book, edges[0][0]) != target_base):
+            return ()
+        ordinal, literal_cells = literal_from_identity(book, edges[1][0])
+        if type(ordinal) is not int or ordinal not in (0, 1) or ordinal != expression.slice.value:
+            return ()
+        points, activity = activity_binding(graph, reader, book=book)
+        if not points or activity is None or any(
+            book.latest_ref(SOURCE_ACTIVITY_NODE, point.row) != point
+            or (loop_occurrence, "body") not in activity_page.cell(point.row, point.column)[1]
+            for point in points
+        ):
+            return ()
+        readers.append((reader, ordinal, (
+            target_cell, layout, operand_cell, activity, *points, *literal_cells,
+        )))
+    # The resident list must still prove the same layout. At a later fork
+    # the original receipt can name earlier cells, so cite the live proofs too.
+    if not (sources := _appended_pair_layout_sources(graph, sequence)):
+        return ()
+    return tuple(
+        (reader, ordinal, tuple(dict.fromkeys((*cells, *activity_sources, *sources))))
+        for reader, ordinal, cells in readers
     )
 
 
@@ -3607,6 +3691,168 @@ def appended_pair_comprehension_targets(graph: Any, comprehension: int):
         (value, (layout, comp_cell, gen_cell, target_cell, target_occurrence, *cells))
         for value, cells in members
     )
+
+
+def appended_pair_target_reads(graph: Any, target: int):
+    """Find the authored zip source of a conceptual, nonescaping tuple row."""
+    from .loop_composer import exact_zip_projected_iterable_bindings
+
+    G = getattr(graph, "G", graph)
+    pairs = committed_appended_pair_sequences(graph, G.graph.get("shape_scope"))
+    if not pairs:
+        return ()
+    selected = []
+    for loop, data in G.nodes(data=True):
+        expression = data.get("expr_obj")
+        targets = (data.get("attributes") or {}).get("loop_target_bindings") or {}
+        if not isinstance(expression, ast.For) or target not in targets.values():
+            continue
+        iterables = tuple(parent for parent, role in data.get("parents") or ()
+                          if role in {"iter", "iterable"})
+        if len(iterables) != 1:
+            return ()
+        selected.extend(
+            (source, loop, induction) for source, bound, induction, projection in exact_zip_projected_iterable_bindings(
+                graph, loop, iterables[0], targets.items(), f"iteration_{loop}",
+            ) if bound == target and projection is None and source in pairs
+        )
+    if len(selected) != 1:
+        return ()
+    sequence, loop, induction = selected[0]
+    reads = appended_pair_member_reads(graph, sequence, target, loop)
+    return (sequence, loop, induction, reads) if reads else ()
+
+
+def project_appended_pair_member_reads(graph, control, dispatch_subgraphs, remove_regions):
+    """Replace dead whole-row transport with exact live column bindings."""
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import (
+        CONTROL_BLOCK, CONTROL_PROGRAM, DEPLOYMENT_REGION, DEPLOYMENT_REGION_MEMBER,
+        SHELL, ControlBlockFact, ControlProgramFact, MemberRole,
+    )
+    from .control_source import (
+        LoopBlock, StatementBlock, _control_block_arms, _flatten_control_sequence,
+        _markers_within, _region_marker, control_block_cell, post_control_rewrite,
+    )
+    from .identity_concordance import current_identity_book
+    from .process_graph_facts import operands
+
+    G = graph.G
+    pairs = committed_appended_pair_sequences(graph, G.graph.get("shape_scope"))
+    old_bindings = control.projected_iterable_bindings
+    candidates = tuple(binding for binding in old_bindings if (
+        binding[0] in pairs and binding[3] is None
+    ))
+    if not candidates:
+        return control
+    scope = G.graph.get("lexical_read_scope")
+    book = current_identity_book()
+    row = (scope, SHELL)
+    program = book.latest_ref(CONTROL_PROGRAM, row)
+    held = book.page(CONTROL_PROGRAM).latest(row)
+    if program is None or not isinstance(held, ControlProgramFact):
+        raise ValueError("projected integer pair lacks its current control program")
+    stack = list(_flatten_control_sequence(control.root))
+    loops = []
+    markers = []
+    while stack:
+        block = stack.pop()
+        if isinstance(block, LoopBlock):
+            loops.append(block)
+        if isinstance(block, StatementBlock) and (marker := _region_marker(block)) is not None:
+            markers.append(marker)
+        for _arm, _ordinal, children in _control_block_arms(block):
+            stack.extend(children)
+    overwritten = set()
+    new_bindings = []
+    retired_regions = set()
+    causes = [program]
+    region_nodes = {
+        index: frozenset(map(int, region.G.graph.get("deployment_nodes", ())))
+        for index, region in enumerate(dispatch_subgraphs)
+    }
+    planning_scope = G.graph.get("planning_scope")
+    members = book.page(DEPLOYMENT_REGION_MEMBER)
+    member_cells = {}
+    for member in members.scope_rows(planning_scope):
+        _scope, region, node = member
+        if region in control.region_indices and members.latest(member) in {MemberRole.NODE, MemberRole.OUTPUT}:
+            member_cells.setdefault(region, {})[node] = book.latest_ref(DEPLOYMENT_REGION_MEMBER, member)
+    bound = {int(target) for _source, target, _induction, _projection in old_bindings}
+    for binding in candidates:
+        source, target, induction, projection = binding
+        exact = appended_pair_target_reads(graph, target)
+        if not exact:
+            raise ValueError("projected integer pair requires only fixed reads in the current loop body")
+        saved_source, loop, saved_induction, reads = exact
+        matches = tuple(block for block in loops if block.induction == induction)
+        receipt = (node_identity_cell(graph, source), node_identity_cell(graph, target), induction, None)
+        if ((source, induction) != (saved_source, saved_induction) or len(matches) != 1
+                or matches[0].source_loop_node_id != loop
+                or held.projected_iterable_bindings.count(receipt) != 1
+                or any(result in bound for result, _ordinal, _cells in reads)):
+            raise ValueError("projected integer pair has no unique control binding and induction")
+        loop_cell = control_block_cell(book, scope, matches[0])
+        if loop_cell is None:
+            raise ValueError("projected integer pair lacks its live control loop")
+        block = matches[0]
+        control_fact = book.page(CONTROL_BLOCK).cell(loop_cell.row, loop_cell.column)
+        if not isinstance(control_fact, ControlBlockFact) or control_fact.extra[:5] != (
+            block.induction, block.start, block.stop, block.step, block.comparison,
+        ):
+            raise ValueError("projected integer pair requires the current control loop bounds")
+        loop_edges, loop_operands = operands(graph, loop)
+        iterable = tuple(parent for parent, role in loop_edges if role in {"iter", "iterable"})
+        if len(iterable) != 1 or (block.start, block.step, block.comparison) != ("0", "1", "lt"):
+            raise ValueError("projected integer pair requires its authored forward zip loop")
+        zip_edges, zip_operands = operands(graph, int(iterable[0].row[-1]))
+        zip_sources = tuple(
+            int(parent.row[-1]) for parent, role in sorted(
+                ((parent, role) for parent, role in zip_edges if role.startswith("arg:")),
+                key=lambda edge: int(edge[1][4:]),
+            )
+        )
+        if len(zip_sources) < 2 or source not in zip_sources or block.stop != (
+            "min(" + ", ".join(f"__iterable_extent_{value}__" for value in zip_sources) + ")"
+        ):
+            raise ValueError("projected integer pair requires the exact zip extent")
+        reader_ids = {result for result, _ordinal, _sources in reads}
+        regions = {
+            index: nodes for index, nodes in member_cells.items()
+            if not reader_ids.isdisjoint(nodes)
+        }
+        body_markers = _markers_within(matches[0].body)
+        if ({node for nodes in regions.values() for node in nodes} != reader_ids
+                or any(markers.count(index) != 1 or body_markers.count(index) != 1
+                       or region_nodes.get(index) != frozenset(regions[index])
+                       for index in regions)):
+            raise ValueError("projected integer pair reads require isolated regions in their loop body")
+        region_cells = tuple(book.latest_ref(
+            DEPLOYMENT_REGION, (planning_scope, index),
+        ) for index in sorted(regions))
+        if any(cell is None or cell not in held.regions for cell in region_cells):
+            raise ValueError("projected integer pair lacks its exact read regions")
+        overwritten.add(binding)
+        retired_regions.update(regions)
+        causes.extend((loop_cell, loop_operands, zip_operands, *region_cells))
+        causes.extend(cell for nodes in regions.values() for cell in nodes.values())
+        for result, ordinal, sources in reads:
+            bound.add(result)
+            causes.extend(sources)
+            new_bindings.append((source, result, induction, ordinal))
+    previous = control
+    root = remove_regions(control.root, retired_regions)
+    if any(marker in retired_regions for marker in _markers_within(root)):
+        raise ValueError("projected integer pair could not retire its old read regions")
+    control = replace(
+        control, root=root,
+        region_indices=tuple(index for index in control.region_indices if index not in retired_regions),
+        projected_iterable_bindings=(
+            *(binding for binding in old_bindings if binding not in overwritten), *new_bindings,
+        ),
+    )
+    post_control_rewrite(graph, control, previous=previous, cause=tuple(dict.fromkeys(causes)))
+    return control
 
 
 def _sequence_append_call_mutations(graph_obj: Any):

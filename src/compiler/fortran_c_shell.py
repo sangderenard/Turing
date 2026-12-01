@@ -18099,6 +18099,22 @@ def _install_lexical_sequence_queries(
         if nodes and nodes.issubset(query_call_ids)
     }
 
+    root = _remove_replaced_control_regions(root, replaced_region_indices)
+    root = _schedule_sequence_query_dependencies(root)
+    return replace(
+        control,
+        root=root,
+        region_indices=tuple(
+            int(index) for index in control.region_indices
+            if int(index) not in replaced_region_indices
+        ),
+    ), tuple(unplaced)
+
+
+def _remove_replaced_control_regions(root, replaced_region_indices):
+    """Retire only the scheduled regions named by the exact replacement."""
+    from .control_source import CallBlock, ConditionalBlock, LoopBlock, SequenceBlock, StatementBlock, WhileBlock
+
     def remove_replaced_regions(block):
         if isinstance(block, StatementBlock) and len(block.lines) == 1:
             match = re.fullmatch(r"__scheduled_region_(\d+)__", block.lines[0])
@@ -18138,16 +18154,7 @@ def _install_lexical_sequence_queries(
             return replace(block, callee=remove_replaced_regions(block.callee))
         return block
 
-    root = remove_replaced_regions(root)
-    root = _schedule_sequence_query_dependencies(root)
-    return replace(
-        control,
-        root=root,
-        region_indices=tuple(
-            int(index) for index in control.region_indices
-            if int(index) not in replaced_region_indices
-        ),
-    ), tuple(unplaced)
+    return remove_replaced_regions(root)
 
 
 def _utf8_encode_aliases(
@@ -30542,6 +30549,10 @@ def _class_surface_ssa_program(
         from .control_source import post_control_rewrite as _post_control_rewrite; _post_control_rewrite(graph, control)
         control = _consume_resident_control_values(control, resident_value_ids)
         from .control_source import post_control_rewrite as _post_control_rewrite; _post_control_rewrite(graph, control)
+        from .resident_sequence_materialization import project_appended_pair_member_reads
+        control = project_appended_pair_member_reads(
+            graph, control, getattr(shell, "dispatch_subgraphs", ()), _remove_replaced_control_regions,
+        )
         control = _stamp_conditional_callsite_ownership(
             control, graph, hierarchy_plan,
         )
