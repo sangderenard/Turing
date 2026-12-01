@@ -9365,7 +9365,18 @@ def emit_ssa_module_to_c(
             continue
         if output_id in root_formal_ids and output_id not in owned_storage_names:
             continue
-        if output_id in root_formal_ids and output_id not in set(map(int, watch)):
+        # Program: ``s = S(); return use(s, n)`` where ``use`` writes and
+        # returns ``s.check``.  Wrong record: root returned its private
+        # record-slot formal, the wrapper skipped it as unwatched frame
+        # storage, freed it, and the artifact reported complete with no
+        # buffer carrying the answer.  Rule: a private frame formal that
+        # root RETURNS is a public result; it is copied out like a watched
+        # one.  Other unwatched private formals stay frame business.
+        if (
+            output_id in root_formal_ids
+            and output_id not in set(map(int, watch))
+            and output_id not in returned_values
+        ):
             continue
         if output_id in buffer_order:
             rendered_actuals.append(f"b{buffer_order.index(output_id)}")

@@ -7,6 +7,11 @@ opaque ``reference`` view of ``s``.  The caller bound its int64 record value to
 that dead handle and lowering refused with "incompatible physical call inputs".
 Once lowered, the callee's ``return s.check`` published the field formal's
 address over the written value in C.
+
+Cause 2c: with one field, root returns its private record-slot formal
+(``Ret [slot]``).  The C wrapper skipped that formal as unwatched frame
+storage and freed it, so no public buffer carried the answer; a returned
+private formal is now copied out like a watched one.
 """
 
 from pathlib import Path
@@ -68,17 +73,7 @@ def _use_formals(module):
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        pytest.param(
-            SOURCE, lambda n: n % 1000003,
-            marks=pytest.mark.xfail(
-                strict=True, raises=KeyError,
-                reason=(
-                    "cause 2c: root returns its hidden record slot formal "
-                    "(Ret [2]) instead of the call result, so no public "
-                    "buffer carries the answer"
-                ),
-            ),
-        ),
+        (SOURCE, lambda n: n % 1000003),
         (TWO_FIELDS, lambda n: (n % 1000003) * 10 + 5),
     ],
     ids=["one_field", "two_fields"],
