@@ -1,5 +1,6 @@
 import {cameraMovements} from './marble_camera_movements.js';
 import {CAMERA_BACK_PRESETS, cameraBack, cameraWithBack, sensorGate} from "./marble_camera_back.js";
+import {gateFields} from "./marble_projection.js";
 // The exact four-group mode uses Spectral's solved conic prescription.
 export const FOCUS_MIN_M = .001;
 export const FOCUS_MAX_M = 10;
@@ -14,6 +15,13 @@ const finite = (x, lo, hi, name) => {
 };
 export const focalFromFov = degrees => SENSOR_HEIGHT_M / (2 * Math.tan(degrees * Math.PI / 360));
 export const fovFromFocal = metres => (2 * Math.atan(SENSOR_HEIGHT_M / (2 * metres))) * (180 / Math.PI);
+// The analytical camera is the rectilinear family. Its horizontal, vertical and diagonal
+// fields are three numbers; fov_degrees on the request is the vertical one.
+export function rectilinearFieldText(camera, aspect = 1) {
+  const gate = sensorGate(camera.camera_back ?? null, aspect);
+  const fields = gateFields("rectilinear", gate.width_m, gate.height_m, gate.height_m / (2 * Math.tan(camera.fov_degrees * Math.PI / 360)));
+  return `Rectilinear field ${fields.horizontal_degrees.toFixed(2)}° horizontal, ${fields.vertical_degrees.toFixed(2)}° vertical, ${fields.diagonal_degrees.toFixed(2)}° diagonal`;
+}
 // The focus number field steps by one hundredth of its decade, so close focus
 // moves in 0.01 mm and 10 m focus in 10 mm. Typed values are not rounded to it.
 export const focusStepMm = mm => !(mm >= 10) ? .01 : mm < 100 ? .1 : mm < 1000 ? 1 : 10;
@@ -157,7 +165,7 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
           "Original 24 mm reference height; width follows output aspect. Pixel sizes and render quality are unchanged.";
       }
       status.textContent = thick ? `Exact spectral conic traversal through the ${manifestCompound()?"original manifest":"scaled legacy"} four-group lens at nominal ${(+focal.value).toFixed(1)} mm. ${manifestCompound()?`Glass: ${compoundGlass?.value??"BK7"}. `:""}Physical film plane focuses at ${(+focus.value).toFixed(1)} mm each frame; internal stop radius ${(result.aperture_radius_m*1000).toFixed(2)} mm (f/${(+aperture.value).toFixed(2)}). RGB camera rays carry per-band refraction and Fresnel transmission. The analytical camera housing is excluded from this photo because its front pupil would block the physical lens.` : off ? (result.camera_back ? "Original lens focus and pupil; framing uses the selected back. Choose Custom analytical or a source profile to change lens settings." : "Original framing, focus and pupil are unchanged. Choose Custom analytical or a source profile to enable controls.") :
-        `${contract ? "Authored profile approximation" : "Custom analytical camera"}: ${(+focal.value).toFixed(2)} mm, f/${(+aperture.value).toFixed(2)}, axial focus ${(+focus.value).toFixed(2)} mm. FOV ${result.fov_degrees.toFixed(2)}°; entrance-pupil radius ${(result.aperture_radius_m * 1000).toFixed(2)} mm. ` +
+        `${contract ? "Authored profile approximation" : "Custom analytical camera"}: ${(+focal.value).toFixed(2)} mm, f/${(+aperture.value).toFixed(2)}, axial focus ${(+focus.value).toFixed(2)} mm. ${rectilinearFieldText(result)} for square output; entrance-pupil radius ${(result.aperture_radius_m * 1000).toFixed(2)} mm. ` +
         (contract?.controls.focus_distance.minimum != null ? `Source minimum focus ${focusMin} mm; its original distance datum is unspecified. ` : "1 mm is a numerical limit, not a real lens close-focus promise. ") +
         (result.camera_back ? "Selected physical back is center-cropped to the output aspect. " : "24 mm reference sensor height; width follows image aspect. ") + "No calibrated distortion, vignetting or lens spectral transmission is applied. " +
         (contract && nMin > contract.controls.aperture.minimum ? `The source opens to f/${contract.controls.aperture.minimum}; this renderer's 31.25 mm pupil-radius limit requires f/${nMin.toFixed(2)} or higher. ` : "") +
