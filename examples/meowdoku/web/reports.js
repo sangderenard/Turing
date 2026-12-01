@@ -96,6 +96,7 @@
   (async () => {
     try {
       const who = await call('/api/account/me'); account = Boolean(who.account);
+      $('signin-link').hidden = account;
       const identity = await call('/api/whoami');
       $('scope').querySelector('[value="all"]').hidden = identity.role !== 'admin';
     } catch (error) { status(error.message); }
