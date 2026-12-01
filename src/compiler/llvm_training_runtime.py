@@ -211,14 +211,28 @@ def _compile_artifact_to_wasm(artifact: Any, *, directory: Path, what: str) -> P
     configured_clang = os.environ.get("TURING_WASM_CLANG")
     if configured_clang and not Path(configured_clang).is_file():
         raise ValueError("TURING_WASM_CLANG must name an existing clang executable")
-    driver = [configured_clang] if configured_clang else [sys.executable, "-m", "ziglang", "cc"]
-    target = "wasm32-unknown-unknown" if configured_clang else "wasm32-freestanding"
+    driver = [sys.executable, "-m", "ziglang", "cc"]
     command = driver + [
-        f"--target={target}", "-nostdlib", "-O2",
+        "--target=wasm32-freestanding", "-nostdlib", "-O2",
         "-Wl,--no-entry", f"-Wl,--export={artifact.name}",
         "-Wl,--export=__heap_base", "-Wl,--export-memory",
         "-o", str(wasm), str(source),
     ]
+    if configured_clang:
+        # Clang consumes LLVM IR; Zig still links its own target compiler-rt.
+        # Linking directly with a bare Windows clang installation left
+        # checked i64 multiply's __multi3 unresolved on wasm32. Do not drop
+        # the overflow check or change the source integer contract to wrap.
+        object_path = directory / f"{artifact.name}.o"
+        compiled = subprocess.run([
+            configured_clang, "--target=wasm32-unknown-unknown", "-O2", "-c",
+            str(source), "-o", str(object_path),
+        ], capture_output=True, text=True, check=False)
+        if compiled.returncode != 0 or not object_path.is_file():
+            raise RuntimeError(f"{what} WASM object compile failed ({compiled.returncode}):\n" + compiled.stderr[-2000:])
+        command = [sys.executable, "-m", "ziglang", "build-exe", str(object_path),
+                   "-target", "wasm32-freestanding", "-O", "ReleaseFast", "-fno-entry", "-fcompiler-rt",
+                   f"--export={artifact.name}", "--export=__heap_base", "--export-memory", f"-femit-bin={wasm}"]
     completed = subprocess.run(
         command, capture_output=True, text=True, check=False,
     )

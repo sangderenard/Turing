@@ -151,14 +151,14 @@ class NodusComputeRequests:
     @staticmethod
     def _physics_request(arguments):
         if (not isinstance(arguments, dict) or
-                set(arguments) not in ({"capture", "spring_material"},
-                                       {"capture_gzip_b64", "capture_sha256", "spring_material"})
+                set(arguments) not in ({"capture"},
+                                       {"capture_gzip_b64", "capture_sha256"})
                 or ("capture" in arguments and not isinstance(arguments["capture"], dict))
                 or ("capture_gzip_b64" in arguments and
                     (not isinstance(arguments["capture_gzip_b64"], str)
                      or not isinstance(arguments["capture_sha256"], str)))
-                or arguments["spring_material"] is not None and not isinstance(arguments["spring_material"], dict)):
-            raise PictureError("scene physics needs an exact capture and spring material")
+                ):
+            raise PictureError("scene physics needs an exact capture")
         return {"schema": studio_scene_operation.SCHEMA, **arguments}
 
     def capability(self, operation):

@@ -50,85 +50,13 @@ class RegionAdmissionError(ValueError):
 
 @dataclass(frozen=True)
 class IndexedMeshSurface:
-    """Exact source faces with a separately certified spring-node identity."""
+    """Exact closed source surface with stable vertices and face identities."""
     vertices: tuple
     triangles: tuple
     edges: tuple
-    neighbors: tuple
     source_ids: tuple
     material_ids: tuple
     max_identification_offset: float
-    interior_edges: tuple = ()
-
-    def with_diametral_struts(self):
-        """Tie symmetric exterior nodes across the volume without adding grains.
-
-        The rendered/collision mesh remains the exact authored surface. This
-        construction is admitted only when every mirrored node has one exact
-        counterpart, so an arbitrary asymmetric OBJ cannot silently acquire
-        guessed interior structure.
-        """
-        center = tuple(sum(point[axis] for point in self.vertices) / len(self.vertices)
-                       for axis in range(3))
-        scale = max(math.dist(point, center) for point in self.vertices)
-        quantum = scale * 1e-9
-        lookup = {tuple(round((point[axis] - center[axis]) / quantum) for axis in range(3)): i
-                  for i, point in enumerate(self.vertices)}
-        if len(lookup) != len(self.vertices):
-            raise ValueError("diametral struts require unique exterior nodes")
-        neighbors = [set(row) for row in self.neighbors]
-        struts = set()
-        for i, point in enumerate(self.vertices):
-            key = tuple(round((center[axis] - point[axis]) / quantum) for axis in range(3))
-            j = lookup.get(key)
-            if j is None or j == i or math.dist(self.vertices[j],
-                    tuple(2 * center[axis] - point[axis] for axis in range(3))) > scale * 1e-9:
-                raise ValueError("diametral struts require exact mirrored exterior nodes")
-            neighbors[i].add(j)
-            struts.add((min(i, j), max(i, j)))
-        return IndexedMeshSurface(self.vertices, self.triangles, self.edges,
-                                  tuple(tuple(sorted(row)) for row in neighbors),
-                                  self.source_ids, self.material_ids,
-                                  self.max_identification_offset, tuple(sorted(struts)))
-
-    def fountain_spring_columns(self, *, stiffness, damping, group=0):
-        """Paired exact-surface edges for fountain3d's optional spring inputs.
-
-        Stiffness and damping are explicit material values. Unused neighbor
-        slots have zero enable, and cross-grain bonding is off by default.
-        """
-        stiffness, damping = float(stiffness), float(damping)
-        if not math.isfinite(stiffness) or stiffness <= 0 or not math.isfinite(damping) or damping < 0:
-            raise ValueError("finite positive stiffness and nonnegative damping are required")
-        if type(group) is not int or group < 0:
-            raise ValueError("grain group must be a nonnegative integer")
-        count = len(self.vertices)
-        if not count or len(self.neighbors) != count:
-            raise ValueError("surface needs one neighbor row per node")
-        slots = max(map(len, self.neighbors))
-        if not slots:
-            raise ValueError("surface spring graph has no edges")
-        columns = {"spring_group": np.full(count, group, dtype=np.float64),
-                   "spring_intergrain": 0.0}
-        for slot in range(slots):
-            neighbor = np.empty(count, dtype=np.float64)
-            rest = np.empty(count, dtype=np.float64)
-            enabled = np.zeros(count, dtype=np.float64)
-            for i, row in enumerate(self.neighbors):
-                j = row[slot] if slot < len(row) else i
-                if slot < len(row) and (j < 0 or j >= count or i not in self.neighbors[j]):
-                    raise ValueError("spring edge must have a reciprocal neighbor")
-                neighbor[i] = j
-                rest[i] = math.dist(self.vertices[i], self.vertices[j])
-                enabled[i] = float(slot < len(row))
-                if enabled[i] and rest[i] <= 0:
-                    raise ValueError("spring edge has zero source length")
-            columns.update({f"spring_j{slot}": neighbor,
-                            f"spring_rest{slot}": rest,
-                            f"spring_k{slot}": np.full(count, stiffness),
-                            f"spring_damp{slot}": np.full(count, damping),
-                            f"spring_on{slot}": enabled})
-        return slots, columns
 
 
 @dataclass(frozen=True)
@@ -192,7 +120,7 @@ class StudioMeshBake:
             raise ValueError("Studio mesh changed since this bake snapshot")
 
     def indexed_surface(self, *, identity_scale):
-        """Index source triangle corners for a spring graph without moving them.
+        """Index source triangle corners for a closed surface without moving them.
 
         The die generator repeats numerically equivalent edge positions on
         neighboring faces. An explicit 1e-12-relative identity bin joins those
@@ -226,12 +154,8 @@ class StudioMeshBake:
             for a,b in zip(triangle,triangle[1:]+triangle[:1]):
                 edges.setdefault((min(a,b),max(a,b)),[]).append((a,b))
         if any(len(fan)!=2 or fan[0]!=tuple(reversed(fan[1])) for fan in edges.values()):
-            raise ValueError("surface spring graph requires paired outward triangle edges")
-        neighbors=[set() for _ in vertices]
-        for a,b in edges:
-            neighbors[a].add(b);neighbors[b].add(a)
+            raise ValueError("closed surface requires paired outward triangle edges")
         return IndexedMeshSurface(tuple(vertices),tuple(triangles),tuple(sorted(edges)),
-                                  tuple(tuple(sorted(row)) for row in neighbors),
                                   self.source_ids,self.material_ids,offset)
 
     def to_data(self):

@@ -13,10 +13,10 @@ for(const radiusMm of [.1,1,10,40]) {
   assert.equal(frame.unitM,visual.unitM);
   near(frame.toStudio(frame.toNative(visual.subjectCenter)),visual.subjectCenter,1e-12);
   assert.ok(frame.room.low[1]>0);
-  // The exact same table contact in preview, physical/photo metres and law.
+  // Retain the authored one-percent table clearance in the native frame.
   const base=frame.toNative([0,-1,0]);
   const centre=frame.toNative(visual.subjectCenter);
-  assert.ok(Math.abs(centre[1]-frame.radiusM-base[1])<1e-15);
+  assert.ok(Math.abs(centre[1]-frame.radiusM-base[1]-frame.radiusM*.01)<1e-15);
   const q=[0,Math.sin(.35),0,Math.cos(.35)],v=[.01,-.02,.03],w=[.4,.5,-.6];
   const start=studioNativeStart(frame,{quaternion:q,velocityM:v,angularVelocity:w,age:4},2);
   const state=decodeStateStart(start,2,STUDIO_NATIVE_STATE);

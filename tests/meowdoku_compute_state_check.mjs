@@ -18,7 +18,7 @@ const check = async (name, fn) => { await fn(); checks++; console.log(`PASS ${na
 try {
   // Match server.py's existing shell publication, in an isolated test folder.
   for (const name of ["compute.js", "compute_state.js", "case_vibration.js", "recording.js", "particle_styles.js",
-    "world_curve.js", "world_zoom.js", "noise_filter.js", "mobroad.js", "case_motion.js", "marble_rotation.js", "emoji_tumble.js", "marble_sim_preview.js", "studio_indexed_contact_gpu.js"])
+    "world_curve.js", "world_zoom.js", "noise_filter.js", "mobroad.js", "case_motion.js", "marble_rotation.js", "emoji_tumble.js", "marble_sim_preview.js"])
     await fs.copyFile(path.join(web, name), path.join(temp, name));
   await fs.copyFile(path.join(root, "examples/mobile_reference_app/web/turing-wasm-shell.js"), path.join(temp, "turing-wasm-shell.js"));
   await fs.writeFile(path.join(temp, "package.json"), '{"type":"module"}');
@@ -181,6 +181,44 @@ try {
     const replaced=runtime.beginLockstep();
     runtime.token++;
     await assert.rejects(replaced,/changed before frame recording/);
+  });
+
+  await check("compiled rigid pose survives lockstep without display reintegration", async () => {
+    const {runtime}=fixture();
+    runtime.manifest.law.state=[...names,"qx","qy","qz","qw"];
+    const native=[[0,0,1,0],[0,0,0,1]];
+    runtime.product.batch=async () => ({frames:[new Float32Array(10)],
+      spins:[[[1,2,3],[4,5,6]]],quaternions:[native],diags:[null],keys:[null],emojiSpins:[null]});
+    await runtime.beginLockstep();
+    await runtime.stepLockstep();
+    assert.deepEqual(runtime.rotations.get(6).map(row=>row.quaternion),native);
+    assert.equal(runtime.rotationFor(0).frame,6);
+    runtime.endLockstep();
+  });
+
+  await check("compiled initial pose owns orientation and rejects conflicting display metadata", () => {
+    const columns={...initial,qx:[0,0],qy:[0,0],qz:[1,0],qw:[0,1]};
+    assert.deepEqual(decodeStateOrientations({},2,columns).map(row=>row.quaternion),[[0,0,1,0],[0,0,0,1]]);
+    assert.throws(()=>decodeStateOrientations({orientations_xyzw:orientations},2,columns),/differs from compiled/);
+    const incomplete={...columns};delete incomplete.qw;
+    assert.throws(()=>decodeStateOrientations({},2,incomplete),/four quaternion/);
+  });
+
+  await check("WASM batch records compiled quaternion columns with the matching position frame", async () => {
+    const product=new WasmProduct();
+    product.n=n;product.pad=pad;product.angularCount=n;product.pool=[];
+    product.state=[...names,"qx","qy","qz","qw"];
+    product.inputs={...initial,qx:new Float32Array(pad),qy:new Float32Array(pad),
+      qz:Float32Array.from([1,0,0,0]),qw:Float32Array.from([0,1,1,1])};
+    product.nexts={shown:new Float32Array(pad).fill(1),cr:new Float32Array(pad),
+      cg:new Float32Array(pad),cb:new Float32Array(pad),rad:new Float32Array(pad).fill(.01)};
+    product.rec={display_stride:1};product.manifest={law:{diagnostics:[]},
+      points:{x:'x',y:'y',z:'z',vx:'vx',vy:'vy',vz:'vz',live:'shown',rgb:['cr','cg','cb'],radius:'rad',rest_speed:.15}};
+    product.step=()=>{};
+    const result=await product.batch({frames:1,snapEvery:1,keyAt:[0]});
+    assert.deepEqual(result.quaternions,[[[0,0,1,0],[0,0,0,1]]]);
+    assert.equal(result.frames[0][0],initial.x[0]);
+    assert.deepEqual(result.keys[0].payload.qz,product.inputs.qz);
   });
 
   await check("handoff reconstructs shown frame using existing input log, not queued future", async () => {

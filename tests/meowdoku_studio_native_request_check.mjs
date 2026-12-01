@@ -18,7 +18,7 @@ const fetcher=async(url,options)=>{
   if(url===`${base}/product`)return Response.json(product);
   throw Error(`unexpected URL ${url}`);
 };
-assert.deepEqual(await requestStudioCompiledProduct({revision:3,state:{}},null,{fetcher,pollMs:1}),product);
+assert.deepEqual(await requestStudioCompiledProduct({revision:3,state:{}},{fetcher,pollMs:1}),product);
 assert.deepEqual(calls.map(([url])=>url),['/api/compute/requests',base,`${base}/product`]);
 const large={revision:3,state:{mesh:'x'.repeat(33*1024*1024)}};
 const packed=await packStudioCaptureForRequest(large);
@@ -28,5 +28,5 @@ const inflated=await new Response(new Blob([zipped]).stream().pipeThrough(new De
 assert.deepEqual(JSON.parse(inflated),large);
 assert.equal(packed.capture_sha256,[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(inflated)))]
   .map(value=>value.toString(16).padStart(2,'0')).join(''));
-assert.ok(JSON.stringify({request_id:id,operation:'studio.scene-physics',arguments:{...packed,spring_material:null}}).length<32*1024*1024);
+assert.ok(JSON.stringify({request_id:id,operation:'studio.scene-physics',arguments:packed}).length<32*1024*1024);
 console.log('Studio native request: owned Nodus request, committed product and manifest URL passed');

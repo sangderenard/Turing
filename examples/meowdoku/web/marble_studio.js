@@ -55,7 +55,7 @@ import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
 import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
-import {studioGraphDynamicGeometry,studioDisplayedDynamicGeometry} from "./marble_studio_dynamic.js";
+import {studioDisplayedDynamicGeometry} from "./marble_studio_dynamic.js";
 import {createStudioDof,dofCameraFromView,focusLensOnPoint} from "./marble_studio_dof.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
@@ -416,17 +416,6 @@ async function stopScenePhysics() {
   const active=scenePhysics.active;scenePhysics.active=null;
   if(active){active.phong.release();await active.runtime.disposeAfterIdle();}
 }
-function studioSpringMaterial() {
-  const value=id=>Number($(id).value);
-  const result={node_radius_m:value("physics-node-radius-mm")/1000,
-    density:value("physics-density"),stiffness:value("physics-stiffness"),damping:value("physics-damping")};
-  if(!Number.isFinite(result.node_radius_m)||result.node_radius_m<=0||
-      !Number.isFinite(result.density)||result.density<=0||
-      !Number.isFinite(result.stiffness)||result.stiffness<=0||
-      !Number.isFinite(result.damping)||result.damping<0)
-    throw new Error("The spring graph needs finite positive radius, density and stiffness, and nonnegative damping");
-  return result;
-}
 async function startScenePhysics() {
   const serial=++scenePhysics.serial,controller=new AbortController();
   scenePhysics.controller=controller;
@@ -434,7 +423,7 @@ async function startScenePhysics() {
   try {
     const capture=captureCurrentStudioScene();
     scenePhysics.status="Compiling the exact displayed Studio scene through Nodus…";simStatus();
-    const product=await requestStudioCompiledProduct(capture,studioSpringMaterial(),{signal:controller.signal});
+    const product=await requestStudioCompiledProduct(capture,{signal:controller.signal});
     scenePhysics.status="Starting the compiled native D20 and checking its first frame…";simStatus();
     prepared=await prepareStudioNativeCandidate({capture,compiled:product,signal:controller.signal,maxNativeSteps:256,
       createRuntime:()=>new ComputeRuntime({onStatus:simStatus,onSamples:()=>{},onSupport:()=>{}})});
@@ -1435,6 +1424,9 @@ function captureCurrentStudioScene() {
     rayOriginM:OBJECT_CENTER,room:replacing?null:displayed.room,parts,pbr:{data,stride},
     subject:{id:"subject",faces:[...lastGeometry.interior,...lastGeometry.glass],model:displayed.model,
       radius:displayed.subject.subjectRadius,motion:displayed.motion,
+      mechanics:{mass:structuredClone(lastMass),contact:{
+        friction:+$("sim-mu").value,restitution:+$("sim-e").value,
+        frequency:+$("sim-omega").value,rollingResistance:+$("sim-roll").value}},
       phong:{interiorCount:lastGeometry.interior.length,glassCount:lastGeometry.glass.length,bubbles:structuredClone(lastGeometry.bubbles??[])}},
     camera:{view:displayed.view,fovDegrees:displayed.fovDegrees,aspect:displayed.aspect,tilt_shift:displayed.tilt_shift},
     authoring:{object:captureObjectSnapshot(),lighting:displayed.lighting}})};
@@ -1601,10 +1593,6 @@ function controls() {
       startSim().catch((error)=>{sim.status=`Particle simulation unavailable: ${error.message||error}`;simStatus();});
     } else {drive.direction="neutral";drive.input?.clear();driveGravity();stopScenePhysics().catch(console.error);sim.runtime?.sync(null);sim.status="Visual preview: object motion only";simStatus();}
   });
-  for(const id of ["physics-node-radius-mm","physics-density","physics-stiffness","physics-damping"])
-    $(id).addEventListener("change",()=>{if($("preview-engine").value==="scene-physics"){
-      stopScenePhysics().then(()=>{$("preview-engine").value="visual";scenePhysics.status="Spring contract changed; select compiled physics to build the new scene";simStatus();}).catch(console.error);
-    }});
   $("preview-camera").addEventListener("change",()=>{
     chaseCamera.clear();driveGravity();
     $("preview-camera").title=$("preview-camera").value==="case"?"Shows the whole containing course":
@@ -1877,10 +1865,7 @@ async function frame(now=0) {
     runtime.frame(sceneNow/1000);
     if(runtime.shown!==active.shown){
       const step=runtime.shown*runtime.snap,seconds=step*active.manifest.law.dt;
-      const dynamic=active.manifest.spring_graph?
-        studioGraphDynamicGeometry(active.capture,active.frame,active.manifest.spring_graph,
-          runtime.points(),{step,seconds}):
-        studioDisplayedDynamicGeometry(active.capture,active.frame,runtime);
+      const dynamic=studioDisplayedDynamicGeometry(active.capture,active.frame,runtime);
       const staged=await stageCurrentStudioPhong(active.capture,dynamic);
       if(scenePhysics.active!==active||$("preview-engine").value!=="scene-physics")staged.release();
       else {active.phong.release();active.phong=staged;active.shown=runtime.shown;

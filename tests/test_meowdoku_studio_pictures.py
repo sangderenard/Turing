@@ -113,8 +113,7 @@ def test_a_receipt_is_read_only_by_its_account_and_the_queue_is_bounded(service)
 def test_compiled_studio_files_keep_their_receipt_and_account_gate(service):
     request = service.submit_compute(7, ["account:7"], lambda: True, {
         "request_id": "studio-d20", "operation": "studio.scene-physics",
-        "arguments": {"capture": {"revision": 7, "state": {}},
-                      "spring_material": {"node_radius_m": .001, "density": 1., "stiffness": 1e-5, "damping": 0.}}})
+        "arguments": {"capture": {"revision": 7, "state": {}}}})
     entry = service.entries[request["compute_id"]]
     files = {"scene.capture.json": '{"revision":7}',
              "studio.manifest.json": '{"schema":"compiled"}',
@@ -143,8 +142,7 @@ def test_large_studio_capture_crosses_the_bounded_nodus_queue_without_changing_i
     capture = {"revision": 7, "state": {"mesh": "a" * (33 * 1024 * 1024)}}
     raw = json.dumps(capture, separators=(",", ":")).encode()
     compressed = base64.b64encode(gzip.compress(raw)).decode("ascii")
-    arguments = {"capture_gzip_b64": compressed, "capture_sha256": hashlib.sha256(raw).hexdigest(),
-                 "spring_material": {"node_radius_m": .0005, "density": 1200., "stiffness": 1., "damping": .0002}}
+    arguments = {"capture_gzip_b64": compressed, "capture_sha256": hashlib.sha256(raw).hexdigest()}
     receipt = service.submit_compute(7, ["account:7"], lambda: True, {
         "request_id": "large-studio", "operation": "studio.scene-physics", "arguments": arguments})
     request = service.entries[receipt["compute_id"]].request
