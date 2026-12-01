@@ -17178,10 +17178,19 @@ def lower_tensor_calls_to_repository_ssa(
                     # arena operand is the whole member list.  Until this law
                     # reads the live length, refuses the empty list and
                     # copies the dense rows, the stack is refused by name.
+                    #
+                    # Program: ``values = [x[i, 0] * 2.0 for i in range(n)]``
+                    # then ``AbstractTensor.stack(values, dim=0)``.  The rows
+                    # are 0-d, so the stated ``dim`` (a trailing 0-d integer)
+                    # is not stripped above and two operands arrive.  Wrong
+                    # record: the rule asked for exactly one operand, so the
+                    # arena and the axis were stacked as two scalar members
+                    # (``stack_double`` count 2, result (2,); issue
+                    # 2a9058c4).  Rule: the first operand being a resident
+                    # arena decides, whatever trails it.
                     arena_accounting = dict(source.accounting or {})
                     resident_rows = bool(
-                        len(data_args) == 1
-                        and arena_accounting.get("sequence_id") is not None
+                        arena_accounting.get("sequence_id") is not None
                         and int(arena_accounting["sequence_id"]) == int(source.id)
                         and str(
                             arena_accounting.get("tensor_metadata_state") or ""

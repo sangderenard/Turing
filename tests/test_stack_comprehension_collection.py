@@ -37,6 +37,13 @@ PAIR_ROWS = HEAD + (
     "    rows = [vertex_offsets[0] * (v1 + 1.0) + vertex_offsets[1] * v2 for v1, v2 in active_edges]\n"
     "    return AbstractTensor.mean(AbstractTensor.stack(rows), dim=0)\n"
 )
+# Scalar rows: a stated ``dim=0`` stays beside the arena as a second 0-d
+# operand (issue 2a9058c4).
+PAIR_SCALARS = PAIR_ROWS.replace(
+    "rows = [vertex_offsets[0] * (v1 + 1.0) + vertex_offsets[1] * v2",
+    "rows = [vertex_offsets[0, 0] * (v1 + 1.0) + vertex_offsets[1, 0] * v2",
+).replace("AbstractTensor.mean(AbstractTensor.stack(rows), dim=0)", "AbstractTensor.sum(AbstractTensor.stack(rows))")
+PAIR_SCALARS_AXIS_ZERO = PAIR_SCALARS.replace("stack(rows)", "stack(rows, dim=0)")
 DISPLAY = HEAD + (
     "    rows = [vertex_offsets[0] * 2.0, vertex_offsets[1] * (1.0 + n)]\n"
     "    return AbstractTensor.mean(AbstractTensor.stack(rows), dim=0)\n"
@@ -108,14 +115,20 @@ def test_stack_with_another_stated_axis_is_not_this_rule():
         lower(ROWS_AXIS_ONE)
 
 
-def test_native_lowering_refuses_the_resident_stack_by_name():
+@pytest.mark.parametrize("source", (
+    PAIR_ROWS, PAIR_SCALARS, PAIR_SCALARS_AXIS_ZERO,
+), ids=("pair-rows", "pair-scalars", "pair-scalars-dim0"))
+def test_native_lowering_refuses_the_resident_stack_by_name(source):
     # The arena is the whole member list.  Read as one member it gave one
-    # row, and the mean returned row 0 for every length.
+    # row, and the mean returned row 0 for every length.  With scalar rows
+    # and a stated ``dim=0`` the arena and the axis were stacked as two
+    # members (``stack_double`` count 2).
+    assert source.count("vertex_offsets[") == 2 and "stack(rows" in source
     with pytest.raises(
         SSALoweringIncompleteError,
         match=r"stack over a resident sequence has no physical law",
     ):
-        lower(PAIR_ROWS, native=True)
+        lower(source, native=True)
 
 
 def test_display_stack_still_lowers_and_matches(tmp_path):
