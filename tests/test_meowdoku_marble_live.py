@@ -8,7 +8,7 @@ import pytest
 from pathlib import Path
 import sys
 sys.path[:0]=[str(Path(__file__).resolve().parents[1]/"examples")]
-from meowdoku.marble_live import live_settings, update_live
+from meowdoku.marble_live import LEASE_SECONDS, live_settings, update_live
 from meowdoku.marble_photo import PhotoError
 
 
@@ -70,7 +70,7 @@ def test_updates_are_latest_revision_only_and_heartbeats_do_not_reset(tmp_path):
     control=json.loads((directory/"live-control.json").read_text())
     assert control["camera"]["eye_m"]==[.1,0,.07]
     assert control["live"]["history_samples"]==8
-    assert time.time()+28<control["expires_at"]<=time.time()+30
+    assert time.time()+LEASE_SECONDS-2<control["expires_at"]<=time.time()+LEASE_SECONDS
     with pytest.raises(PhotoError,match="stale"):update_live(jobs,digest,{"revision":1})
     update_live(jobs,digest,{"revision":2,"camera":{"eye_m":[99,99,99]}})
     again=json.loads((directory/"live-control.json").read_text())

@@ -512,8 +512,16 @@ console.log("Live exposure/WB/color/firefly controls preserve rays and reject in
 
 {
  const h=harness();try {
-  h.hook=r=>r.url==="/api/marble_photo"?{ok:false,status:503,json:async()=>{throw new Error("not JSON");}}:null;
-  await h.enable();assert.equal(h.api.enabled,false);assert.match(h.$("live-status").textContent,/HTTP 503.*unreadable/);
+  h.hook=r=>r.url==="/api/marble_photo"?{ok:false,status:400,json:async()=>{throw new Error("not JSON");}}:null;
+  await h.enable();assert.equal(h.api.enabled,false);assert.match(h.$("live-status").textContent,/HTTP 400.*unreadable/);
+ }finally{await h.close();}
+}
+{
+ const h=harness();let attempts=0;try {
+  h.hook=r=>r.url==="/api/marble_photo"&&++attempts===1?reply({error:"gateway is warming"},502):null;
+  await h.enable();assert.equal(h.api.enabled,true);assert.equal(attempts,1);
+  assert.match(h.$("live-status").textContent,/retrying/);
+  await h.tick();assert.equal(attempts,2);assert.match(h.$("live-status").textContent,/Live rays/);
  }finally{await h.close();}
 }
 {

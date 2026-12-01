@@ -49,7 +49,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
   let deviceBlock=MAX_LIVE_HISTORY_BYTES,lastWhite=1,displayNormalization=normalization.value;
   const state={enabled:false,generation:0,digest:null,objectDigest:null,timer:null,busy:false,
     revision:0,poseKey:"",imageKey:"",heartbeat:0,restart:false,notBefore:0,sceneVersion:0,disposed:false,stopping:Promise.resolve(),
-    clientIntersections:false,receivesField:false,emitterSamplingKey:'',geometryPolicy:null,geometryError:null,controlError:null,displayError:null,cameraError:null,pendingSave:false,pendingMessage:""};
+    clientIntersections:false,receivesField:false,emitterSamplingKey:'',geometryPolicy:null,geometryError:null,controlError:null,displayError:null,cameraError:null,pendingSave:false,pendingMessage:"",requestAbort:null};
   let session=crypto.randomUUID().replaceAll("-","");
   const text=value=>{output.textContent=value;};
   const present=on=>{on=on&&!fieldFeed();screen.style.opacity=on?"1":"0";screen.setAttribute("aria-hidden",on?"false":"true");};
@@ -102,16 +102,38 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     liveDimensions(+resolution.value,settings().aspect,+length.value,checkpoint.checked);
     photoBounceCount(doc);
   };
-  const request=async(url,options={})=>{
-    const response=await fetch(url,{cache:"no-store",...options,signal:AbortSignal.timeout(15000)});
-    let value;
-    try {value=await response.json();}
-    catch {throw Object.assign(new Error(`Live rays HTTP ${response.status}: the server returned an unreadable response. Check that the server is running, then retry.`),{status:response.status});}
-    if(!response.ok)throw Object.assign(new Error(value.error||`Live rays HTTP ${response.status}`),{status:response.status});
-    return value;
+  const request=async(url,options={}, {patienceMs=600000,retry=true,interruptible=true,abortable=true}={})=>{
+    const generation=state.generation,deadline=Date.now()+patienceMs;
+    let attempt=0;
+    for(;;){
+      if(interruptible&&(!state.enabled||state.generation!==generation))throw new DOMException("Live ray request was superseded","AbortError");
+      const controller=new AbortController(),abort=()=>controller.abort();
+      if(interruptible&&abortable)state.requestAbort=abort;
+      const timer=setTimeout(abort,Math.min(300000,Math.max(1,deadline-Date.now())));
+      try {
+        const response=await fetch(url,{cache:"no-store",...options,signal:controller.signal});
+        let value;
+        try {value=await response.json();}
+        catch {throw Object.assign(new Error(`Live rays HTTP ${response.status}: the server returned an unreadable response.`),{status:response.status});}
+        if(!response.ok)throw Object.assign(new Error(value.error||`Live rays HTTP ${response.status}`),{status:response.status});
+        return value;
+      } catch(error) {
+        clearTimeout(timer);
+        if(state.requestAbort===abort)state.requestAbort=null;
+        if(interruptible&&(!state.enabled||state.generation!==generation))throw error;
+        if(!retry||Date.now()>=deadline||![502,503,504].includes(error.status)&&
+            !(error instanceof TypeError)&&error.name!=="AbortError")throw error;
+        const delay=Math.min(8000,1000*2**Math.min(attempt++,3),Math.max(1,deadline-Date.now()));
+        text(`Live ray connection is taking longer than expected; retrying in ${Math.ceil(delay/1000)} s. The scene is still being prepared.`);
+        await new Promise(resolve=>setTimeout(resolve,delay));
+      } finally {
+        clearTimeout(timer);
+        if(state.requestAbort===abort)state.requestAbort=null;
+      }
+    }
   };
   const post=(url,body)=>request(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-  const cancel=async digest=>{if(digest)await post("/api/marble_photo/live",{digest,stop:true});};
+  const cancel=async digest=>{if(digest)await request("/api/marble_photo/live",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({digest,stop:true})},{patienceMs:30000,retry:false,interruptible:false});};
   // One asynchronous pump owns start, control, polling and image delivery.
   // A later toggle/scene revision invalidates every earlier await boundary.
   const current=g=>state.enabled&&state.generation===g&&!state.disposed;
@@ -161,7 +183,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         // The server validates the entire replacement scene before replacing
         // this session's worker. Do not pre-cancel and defeat that transaction.
         let job;
-        try{job=await request("/api/marble_photo",{method:"POST",headers:{"Content-Type":"application/octet-stream"},body});}
+        try{job=await request("/api/marble_photo",{method:"POST",headers:{"Content-Type":"application/octet-stream"},body},{abortable:false});}
         catch(error){
           if(previousDigest&&current(generation)&&error.status===400){
             state.restart=false;state.geometryError=error.message;blank();
@@ -220,8 +242,11 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
       if(Number.isFinite(displayWhite)&&displayWhite>0)lastWhite=displayWhite;
       const key=`${digest}/${status.image}/${state.revision}`;
       if(!fieldFeed()&&status.image&&key!==state.imageKey){
-        const response=await fetch(`/api/marble_photo/image?digest=${digest}&name=${encodeURIComponent(status.image)}`,{cache:"no-store",signal:AbortSignal.timeout(10000)});
+        let response;
+        try{response=await fetch(`/api/marble_photo/image?digest=${digest}&name=${encodeURIComponent(status.image)}`,{cache:"no-store",signal:AbortSignal.timeout(120000)});}
+        catch(error){if(error.name==="TimeoutError"||error.name==="AbortError"||error instanceof TypeError){text("Waiting for the live ray image connection; retrying.");return;}throw error;}
         if(response.status===404)return; // superseded between status and image; next poll catches up
+        if([502,503,504].includes(response.status)){text(`Live ray image HTTP ${response.status}; retrying.`);return;}
         if(!response.ok)throw new Error(`Ray image HTTP ${response.status}`);
         const blob=await response.blob(),bitmap=await createImageBitmap(blob);
         try {
@@ -251,6 +276,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
   }
   async function stop(message="Live rays off. Phong camera restored.") {
     startIntent++;
+    state.requestAbort?.();
     participation.stop();
     state.enabled=false;state.generation++;toggle.checked=false;
     if(state.timer)clearTimeout(state.timer);state.timer=null;
@@ -259,7 +285,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     const generation=state.generation;
     const stopping=state.stopping.then(()=>cancel(digest));
     state.stopping=stopping.catch(()=>{});
-    try{await stopping;}catch(error){if(!state.enabled&&state.generation===generation)text(`${message} Worker cleanup was not confirmed; its client lease expires within 30 seconds. ${error.message||error}`);}
+    try{await stopping;}catch(error){if(!state.enabled&&state.generation===generation)text(`${message} Worker cleanup was not confirmed; its client lease expires within 15 minutes. ${error.message||error}`);}
   }
   async function start() {
     const intent=++startIntent;
@@ -286,7 +312,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     if(state.pendingSave){state.restart=true;return;}
     try{photoGeometryPolicy(doc);state.geometryError=null;}
     catch(error){state.restart=false;state.geometryError=error.message;text(`Live scene unchanged: ${error.message}`);return;}
-    state.generation++;state.restart=true;state.notBefore=Date.now()+350;blank();
+    state.requestAbort?.();state.generation++;state.restart=true;state.notBefore=Date.now()+350;blank();
     if(!state.busy){if(state.timer)clearTimeout(state.timer);schedule();}
   };
   const modeChange=()=>{
