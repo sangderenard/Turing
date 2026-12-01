@@ -521,17 +521,17 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <p class="wide">Closed triangle volume integrals provide the first and second mass moments, center of mass, and moment of inertia tensor. Separate inclusions displace shell material. Enamel uses a thin-film area estimate. Dice marking material uses Pluck optics; raised and recessed relief currently retains body density, so a differing mark density is unresolved. Dice rolling needs polyhedron contact dynamics.</p>
   </div>
   <h2>Preview motion</h2><div class="grid">
-    <label>Engine<select id="preview-engine"><option value="visual">Visual preview</option><option value="scene-physics">Compiled marble scene physics</option></select></label>
+    <label>Engine<select id="preview-engine"><option value="visual">Visual preview</option><option value="scene-physics">Studio rigid-body physics</option></select></label>
     <label>Camera<select id="preview-camera"><option value="marble">Auto chase marble</option><option value="marble-fixed">Chase with fixed heading</option><option value="case">Case view</option></select></label>
     <button type="button" id="chase-recenter" disabled>Recenter chase (R)</button>
-    <label>Concurrent marbles<input id="preview-count" type="number" min="1" max="16" step="1" value="1"></label>
-    <label>Other marbles<select id="preview-others"><option value="identical">Identical current design</option><option value="random" disabled>Random saved designs (future four-species mapping)</option></select></label>
+    <label hidden>Concurrent marbles<input id="preview-count" type="number" min="1" max="16" step="1" value="1"></label>
+    <label hidden>Other marbles<select id="preview-others"><option value="identical">Identical current design</option><option value="random" disabled>Random saved designs (future four-species mapping)</option></select></label>
     <label>Motion<select id="preview-motion"><option value="off">Off</option><option value="rotate">Rotate</option><option value="rock">Rock</option><option value="flip">Flip</option></select></label>
     <label>Object axis<select id="preview-axis"><option value="x">X</option><option value="y" selected>Y</option><option value="z">Z</option></select></label>
     <label>Cycles per second<input id="preview-hz" type="range" min="0.05" max="2" step="0.05" value="0.5"><output id="preview-hz-out">0.50 Hz</output></label>
     <label>Phase offset<input id="preview-phase" type="range" min="0" max="360" step="1" value="0"><output id="preview-phase-out">0°</output></label>
     <label>Rock arc<input id="preview-arc" type="range" min="5" max="180" step="1" value="60"><output id="preview-arc-out">60°</output></label>
-    <p class="wide">Compiled physics uses the displayed Studio geometry and authored physical settings. Shape-aware rigid contact for non-spherical subjects is still being connected; until then, compiled preview accepts authored marbles. Selecting this engine compiles the current scene and begins from its displayed pose; returning to Visual preview stops that run.</p>
+    <p class="wide">Studio physics moves the current subject against this scene using its convex hull, mass, inertia, friction and contact settings. Set Motion to Off before starting. Hold the D-pad or arrow keys to tilt gravity; release to return to vertical gravity. Returning to Visual preview stops the run. Detailed hulls take longer to prepare.</p>
     <output id="preview-sim-status" class="wide">Select compiled physics to prepare this Studio scene.</output>
   </div>
   </div>

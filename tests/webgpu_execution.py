@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-def execute_tensor_product(product,feeds,outputs,values,*,steps=1,feedback=()):
+def execute_tensor_product(product,feeds,outputs,values,*,steps=1,feedback=(),uniforms=None):
     wgpu=pytest.importorskip('wgpu')
     adapter=wgpu.gpu.request_adapter_sync(power_preference='high-performance')
     device=adapter.request_device_sync()
@@ -18,7 +18,10 @@ def execute_tensor_product(product,feeds,outputs,values,*,steps=1,feedback=()):
         b,at=divmod(slot,product.slots_per_binding)
         arrays[b][at*product.count:at*product.count+product.count]=values_
     buffers=[device.create_buffer_with_data(data=a,usage=usage) for a in arrays]
-    buffers.append(device.create_buffer_with_data(data=np.zeros(4,np.float32),usage=usage))
+    head=np.zeros(max(4,len(getattr(product,'uniform_index',{}))),np.float32)
+    for name,value in (uniforms or {}).items():
+        if name in product.uniform_index:head[product.uniform_index[name]]=value
+    buffers.append(device.create_buffer_with_data(data=head,usage=usage))
     group=device.create_bind_group(layout=layout,entries=[
         {'binding':i,'resource':{'buffer':b,'offset':0,'size':b.size}} for i,b in enumerate(buffers)])
     feedback=tuple(feedback)

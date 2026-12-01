@@ -136,8 +136,9 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
     is necessarily exterior: a segment to an interior triangle crosses the
     union boundary first. This exact unsigned surface rule also accepts open,
     disconnected and nonmanifold imported meshes. It does not infer enclosed
-    volume or resolve a particle already started inside a solid; the incumbent
-    fountain wall force remains the only integrator/contact law.
+    volume or resolve a body already started inside a solid. Rigid captures
+    use finite convex/triangle manifolds and one pose solve. The legacy sphere
+    environment remains available only to its existing non-Studio callers.
     """
     def __init__(self,packet):
         import numpy as np
@@ -182,6 +183,108 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             "surface_rule":"nearest-two-sided-source-triangle","enclosed_volume_sign":False,
             "room_contacts":self.bounds is not None,
             "boundaries":provenance}
+        self.rigid_body=copy.deepcopy(packet.get("rigid_body"))
+        if self.rigid_body is not None:
+            from meowdoku.studio_rigid_dynamics import RigidContactProgram
+            self.triangle_count=sum(len(p.triangles) for p in self.parts)
+            self.dynamic_input_names=tuple(f"scene_triangle_{v}{k}" for v in range(3) for k in range(3))
+            self.input_names=(ROOM_NAMES if self.bounds is not None else ())+self.dynamic_input_names
+            self.geometry_contract.update(surface_rule="finite-convex-triangle-manifold",
+                triangle_lanes=self.triangle_count,manifold_slots=8)
+            self.state_names=RigidContactProgram.state_names
+            self.constant_names=("pid",)
+            self.uniform_names=("grav_x","grav_y","grav_z","inverse_mass","friction","restitution","body_radius","contact_frequency","rolling_resistance")+tuple(
+                f"inverse_inertia_{i}{j}" for i in range(3) for j in range(3))
+            self.runtime_input_names=("grav_x","grav_y","grav_z")
+            self.iota_names=("pid",)
+            self.diagnostic_names=F.DIAGNOSTICS
+            self.output_names=tuple(f"{name}_next" for name in self.state_names)+("cr","cg","cb","rad","shown")+F.DIAGNOSTICS
+
+    @property
+    def arguments(self):
+        if self.rigid_body is not None:
+            return self.state_names+self.constant_names+self.uniform_names+self.input_names
+        return super().arguments
+
+    def law(self,pad,active=None,*,dt=F.DT):
+        if self.rigid_body is None:
+            return super().law(pad,active,dt=dt)
+        if pad!=max(2,self.triangle_count) or active!=1:
+            raise ValueError("the displayed Studio subject owns exactly one rigid state")
+        from src.common.tensors import AbstractTensor as T
+        from meowdoku.studio_rigid_collision import convex_triangle_contacts
+        from meowdoku.studio_rigid_dynamics import _dot,_rotation,_matvec,_world_inverse_inertia,rigid_contact_step
+        hull=self.rigid_body["hull"]
+        def step(*values):
+            a=dict(zip(self.arguments,values,strict=True))
+            # One authoritative body in lane zero; lanes are finite scene
+            # triangles, not particles. The existing gather/pass compiler
+            # broadcasts its pose before the parallel narrow phase.
+            original=dict(a)
+            zero=a["pid"]*0.0;one=zero+1.0
+            for name in self.state_names:a[name]=a[name].index_select(0,zero)
+            p=tuple(a[k] for k in ("x","y","z"));q=tuple(a[k] for k in ("qx","qy","qz","qw"))
+            live=F.as_float(a["pid"]<active)
+            # Geometry and mechanics are uniform inputs to a body-lane law.
+            # Lift them onto that lane before the finite-feature comparisons.
+            for name in self.uniform_names+self.input_names:a[name]=zero+a[name]
+            rotation=_rotation(q)
+            vertices=tuple(tuple(p[k]+_dot(rotation[k],vertex) for k in range(3)) for vertex in hull["vertices"])
+            triangle=tuple(tuple(a[f"scene_triangle_{v}{k}"] for k in range(3)) for v in range(3))
+            pool=convex_triangle_contacts(vertices,hull["triangles"],hull["edges"],triangle)
+            available=[(row[3]>0.5)&(a["pid"]<self.triangle_count) for row in pool]
+            distances=[zero for row in pool]
+            contacts=[]
+            # The fountain's existing fixed-order gather reduction selects
+            # contacts across ALL source triangle lanes. No truncation of
+            # scene candidates and no copy of the solver per triangle.
+            for slot in range(8):
+                best_score=zero-1e30
+                best=(zero,)*8
+                for j,row in enumerate(pool):
+                    score=row[2] if slot==0 else distances[j]
+                    take=available[j]&(score>best_score)
+                    best_score=T.where(take,score,best_score)
+                    flat=row[0]+row[1]+(row[2],row[3])
+                    best=tuple(T.where(take,value,old) for value,old in zip(flat,best))
+                for shift in F.reduction_shifts(pad):
+                    partner=(a["pid"]+float(shift)).clamp(0.0,float(pad-1))
+                    other=best_score.index_select(0,partner)
+                    take=(a["pid"]+shift<pad)&(other>best_score)
+                    best_score=T.where(take,other,best_score)
+                    best=tuple(T.where(take,value.index_select(0,partner),value) for value in best)
+                best=tuple(value.index_select(0,zero) for value in best)
+                contacts.append((best[:3],best[3:6],best[6],best[7]))
+                for j,row in enumerate(pool):
+                    delta=tuple(row[0][k]-best[k] for k in range(3))
+                    normals=tuple(row[1][k]-best[k+3] for k in range(3))
+                    d=_dot(delta,delta)+a["body_radius"]**2*_dot(normals,normals)
+                    available[j]=available[j]&(d>1e-14)
+                    distances[j]=d if slot==0 else T.where(d<distances[j],d,distances[j])
+            result=rigid_contact_step(p,q,tuple(a[k] for k in ("vx","vy","vz")),
+                tuple(a[k] for k in ("wx","wy","wz")),a["inverse_mass"],
+                tuple(tuple(a[f"inverse_inertia_{i}{j}"] for j in range(3)) for i in range(3)),contacts,
+                dt=dt,gravity=tuple(a[k] for k in self.runtime_input_names),friction=a["friction"],
+                restitution=a["restitution"],iterations=8,contact_frequency=a["contact_frequency"],
+                rolling_resistance=a["rolling_resistance"],contact_radius=a["body_radius"],
+                body_inertia=self.rigid_body["inertiaKgM2"])
+            state=tuple(T.where(live>0.5,c,original[name]) for name,c in zip(self.state_names,
+                (c for row in result for c in row),strict=True))
+            finite=one
+            for c in state:finite=finite*F.as_float((c==c)&(c.abs()/2.0**127<2.0))
+            inside=one
+            if self.bounds is not None:
+                for k in range(3):
+                    inside=inside*F.as_float(result[0][k]>=a[ROOM_NAMES[k]]-a["body_radius"])
+                    inside=inside*F.as_float(result[0][k]<=a[ROOM_NAMES[k+3]]+a["body_radius"])
+            speed2=_dot(result[2],result[2])
+            inertia=_world_inverse_inertia(result[1],self.rigid_body["inertiaKgM2"])
+            energy=.5*(speed2/a["inverse_mass"]+_dot(result[3],_matvec(inertia,result[3])))
+            diagnostics={name:zero for name in F.DIAGNOSTICS}
+            diagnostics.update(ke=energy,vmax2=speed2,n_nan=one-finite,
+                               n_out=finite*(one-inside),n_live=finite*inside,n_parked=zero+pad-active)
+            return state+(one,one,one,zero+a["body_radius"],live)+tuple(diagnostics[k] for k in F.DIAGNOSTICS)
+        return step
 
     def contacts(self,p,radius,live,a,wall):
         from src.common.tensors import AbstractTensor as T
@@ -203,10 +306,24 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
         values={}
         if self.bounds is not None:
             values.update(zip(ROOM_NAMES,(v for side in self.bounds for v in side)))
-        values.update({self.vertex_name(i,j,k): vertex[k]
-                       for i,part in enumerate(self.parts)
-                       for j,vertex in enumerate(part.vertices) for k in range(3)})
+        if self.rigid_body is None:
+            values.update({self.vertex_name(i,j,k): vertex[k]
+                           for i,part in enumerate(self.parts)
+                           for j,vertex in enumerate(part.vertices) for k in range(3)})
+        if self.rigid_body is not None:
+            body=self.rigid_body
+            values.update(inverse_mass=body["inverseMass"],friction=body["contact"]["friction"],
+                          restitution=body["contact"]["restitution"],body_radius=body["radiusM"],
+                          contact_frequency=body["contact"]["frequency"],rolling_resistance=body["contact"]["rollingResistance"])
+            values.update({f"inverse_inertia_{i}{j}":body["inverseInertia"][i][j] for i in range(3) for j in range(3)})
         return {name:F._f32(value) for name,value in values.items()}
+
+    def static_feeds(self,pad):
+        import numpy as np
+        triangles=np.zeros((pad,3,3),dtype=np.float32)
+        triangles[:self.triangle_count]=[tuple(part.vertices[i] for i in tri)
+            for part in self.parts for tri in part.triangles]
+        return {f"scene_triangle_{v}{k}":triangles[:,v,k].copy() for v in range(3) for k in range(3)}
 
     def contains(self,p,radius,a):
         if self.bounds is None:

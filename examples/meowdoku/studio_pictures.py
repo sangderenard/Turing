@@ -240,7 +240,7 @@ class NodusComputeRequests:
         return product["files"][name].encode("utf-8")
 
     def _physics_commit(self, entry, product):
-        studio_scene_operation.validate_compiled_bundle(product)
+        product = studio_scene_operation.unpack_compiled_bundle(product)
         receipt = product["receipt"]
         manifest = receipt["manifest"]
         value = {**product, "manifestUrl": f"/api/compute/requests/{entry.id}/files/{manifest}"}

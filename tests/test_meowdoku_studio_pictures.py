@@ -204,3 +204,21 @@ def test_the_real_nodus_round_trip_when_the_library_is_named(tmp_path):
     finally:
         host.kill()
         host.wait(timeout=10)
+
+
+def test_compiled_scene_transport_compresses_without_losing_artifact_bytes(monkeypatch):
+    files={"scene.capture.json":'{"mesh":"'+"1234567890"*10000+'"}',
+           "scene.manifest.json":'{"schema":"compiled"}'}
+    receipt={"schema":"turing.studio-compiled-candidate.v1","stage":"compiled-not-executed",
+             "capture":"scene.capture.json","manifest":"scene.manifest.json",
+             "files":{name:{"bytes":len(text.encode()),"sha256":hashlib.sha256(text.encode()).hexdigest()}
+                      for name,text in files.items()}}
+    product={"schema":studio_scene_operation.PRODUCT_SCHEMA,"receipt":receipt,"files":files}
+    monkeypatch.setattr(studio_scene_operation,"MAX_RESULT_BYTES",4096)
+    packed=studio_scene_operation.pack_compiled_bundle(product)
+    assert packed['schema']==studio_scene_operation.COMPRESSED_PRODUCT_SCHEMA
+    assert len(json.dumps(packed).encode())<4096
+    assert studio_scene_operation.unpack_compiled_bundle(packed)==product
+    for bad in ({**packed,'bytes':packed['bytes']-1},{**packed,'sha256':'0'*64},
+                {**packed,'gzip_base64':packed['gzip_base64'][:-8]}):
+        with pytest.raises(ValueError):studio_scene_operation.unpack_compiled_bundle(bad)

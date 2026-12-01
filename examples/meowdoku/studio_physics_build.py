@@ -2,10 +2,11 @@
 
 No startup hook, default rebuild, endpoint, or publication is added. Callers
 must supply a validated scene and an isolated output directory. Topology is
-compile-time; the exact authored coordinates remain runtime uniforms.
+compile-time; rigid scene triangles occupy immutable native data columns.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import inspect
 import json
@@ -43,6 +44,10 @@ def digest(environment, pad, active, dt=F.DT):
                          inspect.getsource(studio_environment), inspect.getsource(sys.modules[__name__]),
                          json.dumps(topology(environment), sort_keys=True), str(pad), str(active), repr(dt)))
     source += "\0" + json.dumps(law_contract(environment), sort_keys=True)
+    if getattr(environment,"rigid_body",None) is not None:
+        from meowdoku import studio_rigid_dynamics,studio_rigid_collision
+        source += "\0" + json.dumps(environment.rigid_body,sort_keys=True)
+        source += "\0" + inspect.getsource(studio_rigid_dynamics) + inspect.getsource(studio_rigid_collision)
     if hasattr(environment, "geometry_contract"):
         from meowdoku import studio_mesh_environment, studio_mesh_manifold
         source += "\0" + "\0".join((inspect.getsource(studio_mesh_environment), inspect.getsource(studio_mesh_manifold),
@@ -123,12 +128,13 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
     from src.compiler import ssa_webgpu_backend as webgpu
     from src.compiler.deployment_classification import WebGPUComputeCostModel, webgpu_compute_payoff
     environment = environment_for(packet)
+    rigid=getattr(environment,"rigid_body",None) is not None
     contract_names = law_contract(environment)
     resolution = physical_step(radius)
     if active > F.K_RUN_MAX:
         raise ValueError("Studio active count exceeds the exact native neighbor-walk bound")
     uniforms = F.uniforms(n=active, gravity=(0, -9.81, 0))
-    uniforms.update(environment.grid_uniforms(radius, active))
+    if not rigid:uniforms.update(environment.grid_uniforms(radius, active))
     uniforms.update(environment.uniforms())
     # The single physical radius must reach the species, emitter and swelling
     # paths as well as rs. Never pass it through the toy slider's 5..20mm clamp.
@@ -188,9 +194,9 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
         "initial_state_f32":{},
         "law": {"arguments": list(names), "state": list(contract_names["state_names"]), "constants": list(contract_names["constant_names"]),
                 "uniforms": list(uniform_names), "outputs": list(contract_names["output_names"]), "diagnostics": list(contract_names["diagnostic_names"]),
-                "dt": resolution["dt"], "runtime_inputs": list(contract_names["runtime_input_names"] + environment.input_names),
+                "dt": resolution["dt"], "runtime_inputs": list(contract_names["runtime_input_names"] + (() if rigid else environment.input_names)),
                 "gravity": 9.81, "k_run_max": F.K_RUN_MAX, "depth_max": F.DEPTH_MAX,
-                "static_feeds":[],"pair_contacts":True},
+                "static_feeds":list(environment.dynamic_input_names) if rigid else [],"pair_contacts":not rigid},
         "points": {"x": "x", "y": "y", "z": "z", "vx": "vx", "vy": "vy", "vz": "vz",
                    "rgb": ["cr", "cg", "cb"], "live": "shown", "radius": "rad", "rest_speed": .15, "bytes": 20},
         "settle": {**F.SETTLE, "sample": F.SETTLE["sample"] * resolution["substeps"]},
@@ -202,6 +208,10 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
     }
     if hasattr(environment, "geometry_contract"):
         manifest["geometry_contract"] = environment.geometry_contract
+    if rigid:
+        manifest["rigid_body"]=environment.rigid_body
+        manifest["initial_named_f32"]={name:base64.b64encode(column.astype("<f4").tobytes()).decode("ascii")
+            for name,column in environment.static_feeds(pad).items()}
     if "sourceCaptureDigest" in packet:
         manifest["source_capture"] = {"capture_digest":packet["sourceCaptureDigest"],
             "mesh_digest":packet.get("sourceMeshDigest"),"revision":packet.get("sourceRevision")}

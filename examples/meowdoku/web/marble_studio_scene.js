@@ -6,6 +6,16 @@ const vec=(v,n,name)=>{
     throw new TypeError(`${name} needs ${n} finite values`);
   return Array.from(v);
 };
+// Camera matrices enter from WebGL as typed arrays. Capture numeric arrays at
+// this boundary, just as for the model and triangles: JSON must preserve them
+// as arrays, and the immutable native-frame snapshot must compare identically
+// with the captured camera. Every represented float (including -0) is retained.
+function cameraSnapshot(value) {
+  if(ArrayBuffer.isView(value)&&!(value instanceof DataView))return Array.from(value);
+  if(Array.isArray(value))return value.map(cameraSnapshot);
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,v])=>[key,cameraSnapshot(v)]));
+  return value;
+}
 
 // The same PBR writes used by the actual Phong frame and a detached capture.
 export function writeStudioFixtureRows(data,stride,base,colors,strengths) {
@@ -66,6 +76,6 @@ export function packStudioScene({channel,unitM,rayOriginM,parts,pbr,subject,came
   }
   return {schema:"turing.studio-visible-scene.v1",channel,frame:{unitM,rayOriginM:origin},parts:captured,
     ray:{vertices,normals:rayNormals,material_ids:materialIds,pbr:rows},triangleSources:sources,subject:capturedSubject,
-    camera:structuredClone(camera),authoring:structuredClone(authoring),room:structuredClone(room),
+    camera:cameraSnapshot(camera),authoring:structuredClone(authoring),room:structuredClone(room),
     collisionReady:false,admissionRequired:"exact-source-topology-and-contact-ownership"};
 }

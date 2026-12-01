@@ -987,3 +987,22 @@ justify a second loop interface. I removed the emitter change and its tests.
 The concrete cost was an unnecessary experiment and delayed Studio integration.
 The native WebGPU execution helper remains for testing the actual physics
 products. Source control flow must use the sanctioned compiler entry.
+
+
+## 2026-12-01 — continued detached physics proofs before Studio integration
+
+The owner required rigid physics inside the actual Marble Studio scene. I
+continued separate whole-source solver probes and helper-level tests while
+`build_visible_scene` still rejected every non-marble subject and browser
+admission still required the spherical state. The source operand-record repair
+and numerical tests were real, but they did not make Studio run the requested
+physics. The owner had to interrupt with "do the work inside studio" and "now".
+The concrete cost was additional compilation runs and another correction from
+the owner without a visible Studio result.
+
+The correction wires Studio's existing capture/build, environment law, product
+admission and render adapter to rigid pose state. A request-path die product now
+passes browser admission and native GPU steps. Full-scene compilation scale and
+an actual Studio frame still need verification; this entry is not a completion
+claim. Following the active product call path first would have exposed the
+unconnected gate before further detached proof work.

@@ -38544,6 +38544,12 @@ def _apply_callsite_aggregate_descriptors(
                     graph, leaf_id, (aggregate_source_cell,),
                     stage=PLANNER_TENSOR_SPECIALIZATION,
                 )
+                # The member is a new formal with no incoming operands. Its
+                # empty edge record still belongs to the concordance: loop
+                # exit analysis reads these inputs just as it reads nodes
+                # with parents. Publish at the member's creation, not later
+                # at a consumer that happens to need the missing record.
+                _set_operands(graph, leaf_id, [], cause=_AGGREGATE_FORMAL_MEMBERS)
                 leaves.append(leaf_id)
                 # Program: Token Orchard's ``hi, lo = fingerprint`` in the
                 # specialization whose ``fingerprint`` is the preflight pair
