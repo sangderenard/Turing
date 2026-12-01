@@ -1,5 +1,12 @@
 2026-12-01 STUDIO CAMERA BACK FIELD: 100 DEGREE CAP REMOVED (MEASURED, Windows, base 14a1649b)
 
+Article item: newsletter 262a5e39da9d4d759d4e93c7f2c1b364, section 2 "Current
+development status", remaining work 1 to 6 ("Diagnose the pytest collection
+failure and execute the revised Python tests", "Confirm agreement between
+JavaScript, Python, live rendering and photographic rendering", "Record the
+hazard", "Update STUDIO_CAMERA_BACKS_2026-11-11.md", "Obtain the final commit
+identity", "Submit the branch"). Item 7, landing and deployment, is the owner's.
+
 Owner report: live rays refused a 6 x 6 back on the widest lens with "Live rays
 stopped: Back field of view; increase focal length or reduce back if too wide
 must be between 0.001 and 100." The 15 mm profile on the 56 mm gate is a
