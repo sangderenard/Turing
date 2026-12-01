@@ -36875,7 +36875,14 @@ def _fold_callsite_structural_values(
                 }
             ):
                 operand_descriptors = tensor_data_descriptors(data)
-                if tensor_candidate == "stack" and operand_descriptors:
+                if (
+                    tensor_candidate == "stack"
+                    and operand_descriptors
+                    and all(
+                        descriptor_states_a_shape(descriptor)
+                        for descriptor in operand_descriptors
+                    )
+                ):
                     operand_shape = tuple(operand_descriptors[0]["shape"])
                     if all(
                         tuple(descriptor["shape"]) == operand_shape
