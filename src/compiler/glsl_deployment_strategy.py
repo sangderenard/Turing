@@ -1472,6 +1472,48 @@ def _formal_storage_is_mutated(callee_graph: Any, parameter: str) -> bool:
     )
 
 
+def _aggregate_is_tuple_value(caller_graph: Any, actual_id: int) -> bool:
+    """Whether an aggregate is a tuple at every level of its member ledger.
+
+    Read from each level's concorded ``SOURCE_VALUE_CLASS`` cell, never from
+    ``aggregate_kind``: a member-split formal is stamped ``"tuple"`` whatever
+    its actual was (``_apply_callsite_aggregate_descriptors``), while its
+    class cell is the actual's own, carried over the call or capture edge
+    (``call actual ...`` / ``closure capture from exact parent binding``).
+    A level with no class cell, or any other class, proves nothing.  A member
+    that is not itself an aggregate is bound by its own identity and is not
+    judged here.
+    """
+
+    from ..common.tensors.topological_reducer import _source_numeric_scope
+    from .concordance_declarations import SOURCE_VALUE_CLASS
+    from .identity_concordance import current_identity_book
+
+    page = current_identity_book().page(SOURCE_VALUE_CLASS)
+    scope = _source_numeric_scope(caller_graph)
+    pending = [int(actual_id)]
+    seen: set[int] = set()
+    while pending:
+        value_id = pending.pop()
+        if value_id in seen:
+            continue
+        seen.add(value_id)
+        fact = page.latest((scope, value_id))
+        if not (
+            isinstance(fact, tuple) and fact
+            and str(fact[0]) == "builtins.tuple"
+        ):
+            return False
+        attributes = caller_graph.nodes.get(value_id, {}).get("attributes") or {}
+        for leaf in map(int, attributes.get("aggregate_leaf_value_ids", ())):
+            member = caller_graph.nodes.get(leaf, {}).get("attributes") or {}
+            if member.get("aggregate_kind") or member.get(
+                "aggregate_leaf_value_ids"
+            ):
+                pending.append(leaf)
+    return True
+
+
 def _aggregate_binds_by_member(
     caller_graph: Any, actual_id: int, callee_graph: Any, parameter: str,
     call_id: int | None = None,
@@ -1518,6 +1560,22 @@ def _aggregate_binds_by_member(
         and (call_id is None or int(call) != int(call_id))
         for call, argument in _call_escaped_argument_edges(caller_graph)
     )
+    # Program: Studio ``convex_triangle_sat``'s ``def interval(points)``,
+    # which captures ``unit = (x, y, z)`` and passes it to ``_dot`` at two
+    # call sites (``low = high = _dot(points[0], unit)`` and, in the loop,
+    # ``_dot(points[point_index], unit)``).  Wrong record: each ``_dot`` call
+    # saw ``unit`` escape into the other one, so ``b`` was bound whole, with
+    # no member descriptors; ``_dot`` then stated no return, ``interval``
+    # returned ``(None, None)`` and the caller's ``low, high = interval(...)``
+    # projection was refused as an unresolved host scalar (value 185).  The
+    # escape rule above exists because another callee may CHANGE a list; the
+    # mutation survey already states that only a mutable collection can be
+    # changed by a call (``_mutated_sequence_node_ids``).  Rule: an aggregate
+    # whose concorded source class is ``builtins.tuple`` at every level of
+    # its member ledger is a value no callee can change, so its leaves are
+    # its contents at this call and after it wherever else it is passed.
+    if escapes_elsewhere and _aggregate_is_tuple_value(caller_graph, actual_id):
+        escapes_elsewhere = False
     return not (
         escapes_elsewhere
         or int(actual_id) in _mutated_sequence_node_ids(
