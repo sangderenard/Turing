@@ -57,6 +57,25 @@ def test_batched_triangle_extent_and_plane_penetration():
     np.testing.assert_allclose(depth.data[0],.1,atol=1e-6)
     np.testing.assert_allclose([c.data[0] for c in normal],[0,-1,0],atol=1e-6)
 
+
+def test_inward_room_contact_keeps_its_side_after_crossing_and_finite_extent():
+    # A 11.54 mm cube can cross a thin floor within one discrete contact
+    # interval. The actual room floor owns an inward side even then.
+    centers=np.array([[0,.004,0],[0,-.004,0],[0,-.012,0],[10,-.012,0]],np.float32)
+    vertices=tuple(tuple(T.get_tensor(centers[:,k]+p[k]*.00577) for k in range(3)) for p in VERTICES)
+    triangle=tuple(tuple(T.get_tensor(np.full(4,x,np.float32)) for x in p)
+                   for p in ((-4,0,-4),(0,0,4),(4,0,-4)))
+    inward=T.get_tensor(np.ones(4,dtype=np.bool_))
+    ordinary=convex_triangle_contacts(vertices,FACES,EDGES,triangle)
+    np.testing.assert_array_equal(ordinary[0][1][1].data[:2],[1,-1])
+    assert ordinary[0][3].data[2]==0
+    contacts=convex_triangle_contacts(vertices,FACES,EDGES,triangle,inward=inward)
+    for _,normal,_,active in contacts:
+        np.testing.assert_array_equal(normal[1].data[:3],1)
+        np.testing.assert_array_equal(active.data[:3],1)
+        assert active.data[3]==0, 'finite room triangle must not invent lateral contact'
+    np.testing.assert_allclose(contacts[0][2].data[:3],[.00177,.00977,.01777],atol=1e-7)
+
 def _compile_manifold():
     from src.common.tensors.accelerator_backends.ssa_backend import SSATensorOperations, SSATensorProgram
     from src.compiler import ssa_webgpu_backend as webgpu

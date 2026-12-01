@@ -198,6 +198,7 @@ def test_studio_request_builds_rigid_die_product_in_existing_pipeline(tmp_path,w
     assert manifest["sizes"]["studio"]["n"]==1 and manifest["sizes"]["studio"]["pad"]==max(2,len(source["state"]["ray"]["material_ids"]))
     assert manifest["law"]["state"]==["x","y","z","qx","qy","qz","qw","vx","vy","vz","wx","wy","wz"]
     assert manifest["law"]["pair_contacts"] is False
+    assert manifest['sizes']['studio']['memory']['display_ids']==1
     assert len(manifest["rigid_body"]["hull"]["vertices"])==8
     assert manifest["rigid_body"]["massKg"]==source["state"]["subject"]["mechanics"]["mass"]["massKg"]
     expected=[f"{part['id']}:{i}" for part in source['state']['parts'] for i in range(len(part['faces']))]
@@ -240,6 +241,16 @@ def test_studio_request_builds_rigid_die_product_in_existing_pipeline(tmp_path,w
     assert abs(np.linalg.norm([observed[name][0] for name in ('qx','qy','qz','qw')])-1)<1e-5
     assert all(np.all(column[1:]==0) for column in result)
     print({"triangles":len(expected),"shader_bytes":len(gpu.source),"dispatches":len(gpu.entries),"final_y":float(observed["y"][0])})
+    if whole_studio:
+        # The rendered room is an admitted inward boundary. Crossing its
+        # floor must not flip the contact normal or make the wall disappear.
+        for column in state.values():column.fill(0)
+        floor=product['rigid_scene']['room']['low'][1]
+        state['y'][0]=floor-.012;state['qw'][0]=1;state['vy'][0]=-6
+        recovered=execute_tensor_product(gpu,names+list(static),outputs,list(state.values())+list(static.values()),steps=240,
+            feedback=tuple(zip(outputs,names)),uniforms=record['uniforms'])
+        assert floor+.004<float(recovered[1][0])<floor+.02
+        assert all(np.isfinite(column).all() for column in recovered)
 
 
 def test_d20_open_interior_stays_rendered_while_closed_exterior_owns_contacts(capture):

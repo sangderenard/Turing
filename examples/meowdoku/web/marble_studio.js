@@ -2006,7 +2006,12 @@ async function frame(now=0) {
     // move with the camera. Positions/colours shared with studioLightRig()
     // via computeFixtureRoles()/ROOM_FIXTURES so the ray-traced photo
     // bridge renders the identical rig, not an independently-guessed one.
-    const {fixtureRoles, roleColor, roleStrength}=computeFixtureRoles(simOn&&particleWorld?particleWorld:[object[12],object[13],object[14]]);
+    // Rigid physics moves the subject inside the captured static Studio.
+    // Re-aiming the fixtures at its moving COM also rebuilds their housings
+    // and stands, silently changing the rendered collision environment.
+    const lightTarget=scenePhysics.active?.capture.state.subject.position??
+      (simOn&&particleWorld?particleWorld:[object[12],object[13],object[14]]);
+    const {fixtureRoles, roleColor, roleStrength}=computeFixtureRoles(lightTarget);
     const manualFlash=triggerGrid?.levels(performance.now());
     if(manualFlash)for(let i=0;i<roleStrength.length;i++)if(manualFlash.active.has(`studio:${i}`))
       roleStrength[i]*=manualFlash.gains[`studio:${i}`]??0;
@@ -2215,7 +2220,7 @@ async function frame(now=0) {
     if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);
   }
     // Copies the finished primary/secondary/DOF output, never the ray overlay.
-    if(P&&interior)phongCapture.frame(recordingSample);
+    if(P&&interior)await phongCapture.frame(recordingSample);
     if(message.textContent.startsWith('Studio preview unavailable: '))message.textContent='';
   } catch(error) {
     autofocus.cancel(`Autofocus stopped: ${error.message}`);

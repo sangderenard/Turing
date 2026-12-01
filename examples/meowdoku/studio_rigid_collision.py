@@ -30,7 +30,7 @@ def _segment_pair(p, q, r, s):
     return tuple(p[k]+along*u[k] for k in range(3)),tuple(r[k]+other*v[k] for k in range(3))
 
 
-def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7, margin=1e-5):
+def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7, margin=1e-5, inward=None):
     """Clip finite support features and reduce to four body contact points.
 
     Candidates come from hull vertices, triangle vertices and edge crossings.
@@ -43,15 +43,28 @@ def convex_triangle_contacts(vertices, faces, edges, triangle, *, tolerance=1e-7
         raise ValueError("positive geometric tolerance and nonnegative contact margin required")
     hit,normal,depth=convex_triangle_sat(vertices,faces,edges,triangle)
     zero=depth*0
+    tri_normal=_cross(_sub(triangle[1],triangle[0]),_sub(triangle[2],triangle[0]))
+    tri_length=_dot(tri_normal,tri_normal).sqrt()
+    unit=tuple(v/_safe(tri_length) for v in tri_normal)
+    if inward is not None:
+        # An admitted inward room wall bounds a halfspace, not a two-sided
+        # sheet. SAT's shortest exit flips after the COM crosses the plane
+        # and disappears once the hull is wholly outside. Preserve the
+        # authored inward side through penetration; finite triangle clipping
+        # below still determines the actual contact footprint.
+        signed_depth=_dot(triangle[0],unit)-_dot(vertices[0],unit)
+        for vertex in vertices[1:]:
+            candidate=_dot(triangle[0],unit)-_dot(vertex,unit)
+            signed_depth=T.where(candidate>signed_depth,candidate,signed_depth)
+        hit=T.where(inward,(signed_depth>=0)&(tri_length>0),hit)
+        normal=tuple(T.where(inward,u,n) for u,n in zip(unit,normal))
+        depth=T.where(inward,signed_depth,depth)
     shifted=tuple(tuple(v[k]+normal[k]*depth for k in range(3)) for v in vertices)
     support=_dot(triangle[0],normal)
     for v in triangle[1:]:
         projection=_dot(v,normal)
         support=T.where(projection>support,projection,support)
     on_support=lambda v: (_dot(v,normal)-support).abs()<=tolerance
-    tri_normal=_cross(_sub(triangle[1],triangle[0]),_sub(triangle[2],triangle[0]))
-    tri_length=_dot(tri_normal,tri_normal).sqrt()
-    unit=tuple(v/_safe(tri_length) for v in tri_normal)
     face_contact=_dot(normal,unit).abs()>1.0-1e-6
     sides=[]
     for i in range(3):

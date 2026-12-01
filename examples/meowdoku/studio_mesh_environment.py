@@ -190,7 +190,14 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             self.dynamic_input_names=tuple(f"scene_triangle_{v}{k}" for v in range(3) for k in range(3))
             self.input_names=(ROOM_NAMES if self.bounds is not None else ())+self.dynamic_input_names
             self.geometry_contract.update(surface_rule="finite-convex-triangle-manifold",
-                triangle_lanes=self.triangle_count,manifold_slots=8)
+                triangle_lanes=self.triangle_count,manifold_slots=8,room_contact_side="authored-inward")
+            self.room_triangle_ranges=[]
+            offset=0
+            for part,source in zip(self.parts,provenance,strict=True):
+                end=offset+len(part.triangles)
+                if self.bounds is not None and (source.get("sourceProvenance") or {}).get("authoredConstruction")=="inward-room-plane":
+                    self.room_triangle_ranges.append((offset,end))
+                offset=end
             self.state_names=RigidContactProgram.state_names
             self.constant_names=("pid",)
             self.uniform_names=("grav_x","grav_y","grav_z","inverse_mass","friction","restitution","body_radius","contact_frequency","rolling_resistance")+tuple(
@@ -231,7 +238,10 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             rotation=_rotation(q)
             vertices=tuple(tuple(p[k]+_dot(rotation[k],vertex) for k in range(3)) for vertex in hull["vertices"])
             triangle=tuple(tuple(a[f"scene_triangle_{v}{k}"] for k in range(3)) for v in range(3))
-            pool=convex_triangle_contacts(vertices,hull["triangles"],hull["edges"],triangle)
+            inward=zero>1
+            for first,last in self.room_triangle_ranges:
+                inward=inward|((a["pid"]>=first)&(a["pid"]<last))
+            pool=convex_triangle_contacts(vertices,hull["triangles"],hull["edges"],triangle,inward=inward)
             available=[(row[3]>0.5)&(a["pid"]<self.triangle_count) for row in pool]
             distances=[zero for row in pool]
             contacts=[]

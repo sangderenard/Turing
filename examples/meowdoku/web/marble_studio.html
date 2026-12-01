@@ -276,7 +276,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <button type="button" id="phong-capture-photo" disabled>Take Phong PNG</button>
     <label>Phong exposure compensation <output id="phong-exposure-out" for="phong-exposure">0 EV</output><input id="phong-exposure" type="range" min="-12" max="6" step="0.25" value="0" aria-describedby="phong-exposure-help"></label>
     <p class="wide" id="phong-exposure-help">Lower exposure to retain highlight detail. Each stop halves or doubles linear light before the ACES display curve. Applies to the Phong preview, PNG and video.</p>
-    <label>Video frame rate<select id="phong-capture-fps"><option value="24">24 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></label>
+    <label>Video playback frame rate<select id="phong-capture-fps"><option value="24">24 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></label>
     <button type="button" id="phong-capture-start" disabled>Record Phong video</button><button type="button" id="phong-capture-stop" disabled>Stop recording</button>
     <output class="wide" id="phong-capture-status" role="status" aria-live="polite">Waiting for the first completed Phong frame.</output>
     <a class="wide" id="phong-capture-png" hidden download>Download PNG</a><a class="wide" id="phong-capture-video" hidden download>Download video</a><a class="wide" id="phong-capture-frames" hidden download>Download frame requests and physics steps</a>
@@ -511,14 +511,14 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <label>Radius irregularity<input id="sim-irr" type="number" min="0" max="0.3" step="0.01" value="0"></label>
     <label>Effective contact stiffness<select id="sim-contact-preset"><option value="150">Glass-like</option><option value="180">Metal-like</option><option value="195">Hard ceramic-like</option><option value="custom">Custom</option></select></label>
     <label>Contact frequency (solver units)<input id="sim-omega" type="number" min="40" max="200" step="5" value="150"></label>
-    <p class="wide">Contact frequency controls the soft-sphere spring: wall stiffness is particle mass × frequency², and particle-pair stiffness uses reduced mass. These are relative effective DEM presets, not measured Young moduli. The 1/360 s explicit solver caps frequency at 200; literal glass, metal and ceramic contact stiffness would require a much smaller step or another contact model. Changing contact settings restarts the particle preview.</p>
+    <p class="wide">Studio rigid-body contacts use this frequency for compliant normal impulses, with restitution controlling damping. Friction and rolling resistance act through the subject's mass and inertia. These are effective contact settings, not measured Young moduli. Changing them prepares a new compiled Studio run.</p>
     <output id="mass-report" class="wide"></output>
     <label class="wide"><input id="inertia-lock" type="checkbox" checked> Lock inertia preview</label>
     <label>Roll force X (mN)<input id="roll-force-x" type="range" min="-10" max="10" step="0.1" value="0.1"></label>
     <label>Roll force Z (mN)<input id="roll-force-z" type="range" min="-10" max="10" step="0.1" value="0"></label>
     <button id="reset-roll" class="wide">Reset roll</button>
     <output id="roll-status" class="wide">Locked</output>
-    <p class="wide">Closed triangle volume integrals provide the first and second mass moments, center of mass, and moment of inertia tensor. Separate inclusions displace shell material. Enamel uses a thin-film area estimate. Dice marking material uses Pluck optics; raised and recessed relief currently retains body density, so a differing mark density is unresolved. Dice rolling needs polyhedron contact dynamics.</p>
+    <p class="wide">Closed triangle volume integrals provide the first and second mass moments, center of mass, and moment of inertia tensor. Separate inclusions displace shell material. Enamel uses a thin-film area estimate. Dice marking material uses Pluck optics; raised and recessed relief currently retains body density, so a differing mark density is unresolved. Studio rigid-body physics uses these mass properties and the subject's convex hull for contacts.</p>
   </div>
   <h2>Preview motion</h2><div class="grid">
     <label>Engine<select id="preview-engine"><option value="visual">Visual preview</option><option value="scene-physics">Studio rigid-body physics</option></select></label>

@@ -174,7 +174,10 @@ def build(packet, destination, *, radius, pad=2, active=1, wasm=False):
             "backend_identities": [d.as_record() for d in product.backend_identity_decisions],
         },
         "memory": {"arena_bytes": product.arena_elements * 4, "bytes_per_id": product.arena_elements * 4 / pad,
-                   "display_ids": pad, "display_bytes": 3 * 20 * pad},
+                   # Triangle lanes are geometry, not additional bodies.
+                   # Preserve the complete native state for checkpoints, but
+                   # pack/read back only the displayed body's point record.
+                   "display_ids": active if rigid else pad, "display_bytes": 3 * 20 * (active if rigid else pad)},
     }
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
