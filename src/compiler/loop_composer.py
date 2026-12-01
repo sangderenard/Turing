@@ -4949,9 +4949,13 @@ class LoopComposer:
                     # A return from an unconditional loop whose value is the
                     # callable's sole public root is a terminal loop exit. It
                     # may branch to the function epilogue without executing a
-                    # distinct post-loop authored path.
+                    # distinct post-loop authored path.  A return that already
+                    # has its return control (``slot_values``) leaves through
+                    # function_exit on that control; a loop exit beside it
+                    # would make while_exit reachable with no return value.
                     if (
                         condition_is_true
+                        and slot_values is None
                         and id(statement) in terminal_return_ids
                         and return_value_id is not None
                         and tuple(map(int, graph.roots)) == (int(return_value_id),)
