@@ -129,6 +129,26 @@ def test_live_back_edits_clear_and_invalid_edit_preserve_prior_control(tmp_path)
     assert "sensor_gate" not in cleared and "camera_back" not in cleared
 
 
+def test_six_by_six_on_fifteen_mm_reaches_still_and_live(photo_payload, tmp_path):
+    """The field the page sends for a 6 x 6 back on a 15 mm lens passes both request paths unchanged."""
+    store, digest, vertices, normals, ids = photo_payload
+    wide = math.degrees(2 * math.atan(.056 / .03))
+    assert wide > 123
+    c = {**camera(.015), "resolution": 256, "camera_back": back("film_6x6"), "fov_degrees": wide}
+    still = decode_upload(_wire(digest, vertices, normals, ids, camera=c), store)[3]["camera"]
+    assert still["fov_degrees"] == pytest.approx(wide)
+    assert math.tan(math.radians(still["fov_degrees"]) / 2) == pytest.approx(still["sensor_gate"]["height_m"] / .03)
+    jobs, live_digest, directory = fake_jobs(tmp_path)
+    jobs.spectral_root = SPECTRAL_ROOT
+    update_live(jobs, live_digest, {"revision": 1, "camera": {
+        "lens_selection": lens(.015), "camera_back": back("film_6x6"), "fov_degrees": wide}})
+    live = json.loads((directory / "live-control.json").read_text(encoding="utf-8"))["camera"]
+    assert math.tan(math.radians(live["fov_degrees"]) / 2) == pytest.approx(live["sensor_gate"]["height_m"] / .03)
+    assert live["sensor_gate"]["width_m"] <= .056 + 1e-15 and live["fov_degrees"] < 180
+    with pytest.raises(PhotoError, match="below 180 degrees"):
+        update_live(jobs, live_digest, {"revision": 2, "camera": {"fov_degrees": 180}})
+
+
 def test_fresh_export_contains_back_module():
     source = (Path(__file__).resolve().parents[1]/"examples/meowdoku/web_export.py").read_text(encoding="utf-8")
     assert '"marble_camera_back.js"' in source

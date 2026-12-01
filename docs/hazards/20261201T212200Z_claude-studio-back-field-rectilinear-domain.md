@@ -37,12 +37,19 @@ Measured:
   123.6428 degrees with slope 1.866667 = 28/15; 4 x 5 gives 144.9489 degrees;
   180, 0 and NaN are refused.
 
+- `tests/test_meowdoku_camera_back.py`: 47 passed in 2.66 s, run as
+  `SPEAKTOME_REPO=C:/dev/Powershell/speaktome C:/dev/Powershell/srv/python/python.exe -m pytest tests/test_meowdoku_camera_back.py -q`
+  with `MEOWDOKU_STATE_DIR` pointed at a scratch folder. The file imports
+  `meowdoku.server`; the system Python 3.11 and the repository venv lack
+  `cryptography` and fail at collection, and the service interpreter needs
+  `SPEAKTOME_REPO` because the checkout has no sibling speaktome. The run
+  includes the rewritten `test_custom_and_wide_field_bounds` (it asserted the
+  old refusal) and the new
+  `test_six_by_six_on_fifteen_mm_reaches_still_and_live`: the 123.64 degree
+  field passes `decode_upload` and `update_live` with slope gate/(2f), and a
+  live edit to 180 degrees is refused.
+
 Not green / not run:
-- `tests/test_meowdoku_camera_back.py` could not be collected here: it imports
-  `meowdoku.server`, which needs `cryptography`, absent from both the system
-  Python 3.11 and the repository venv on this machine. Its
-  `test_custom_and_wide_field_bounds` was rewritten (it asserted the old
-  refusal) and has not executed.
 - No GPU exposure was made. The change is a validator change; no shader was
   rebuilt and none needs to be.
 
