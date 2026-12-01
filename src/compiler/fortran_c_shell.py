@@ -38699,16 +38699,67 @@ def _class_surface_ssa_program(
                     )
                 return fact, cell
 
+            from .concordance_declarations import (
+                LOOP_CONTINUATION_REWIRE_PAGE,
+            )
+            rewire_page = aggregate_book.pages.get(
+                LOOP_CONTINUATION_REWIRE_PAGE.name
+            )
+            rewire_scope = graph.graph.get("lexical_read_scope")
+
+            def continued_member(
+                aggregate_id: int, position: int, member_id: int,
+            ) -> int:
+                """The value member ``position`` of an aggregate reads now.
+
+                Program: ``for index in range(8): b0 = T.where(take, x,
+                b0)`` (and ``b1``, ``b2``) then ``return best_depth, (b0,
+                b1, b2)``.  Wrong record: the display's immutable layout
+                names each member as the reducer saw it -- the loop body's
+                value -- and the return surface published those, so the
+                root ``Ret`` read values defined in the loop body (final
+                concordance: "Ret reads a value defined at loop_body").
+                The loop's result port continues that member after the
+                loop; port materialization moved the display's ``elts``
+                edge onto it and recorded the move on
+                ``loop_continuation_rewire_concordance`` (consumer, role,
+                ordinal) -> (old, new, binding).  Rule: the layout keeps
+                the member's order and authored identity; the value that
+                position holds is the layout's member followed through
+                every recorded continuation of that exact position.
+                """
+
+                data = graph.nodes.get(int(aggregate_id), {})
+                roles = tuple(
+                    str(role) for _parent, role in data.get("parents") or ()
+                )
+                if (
+                    rewire_page is None or rewire_scope is None
+                    or not roles or set(roles) != {"elts"}
+                ):
+                    return int(member_id)
+                current = int(member_id)
+                for _column, fact in rewire_page.history((
+                    tuple(rewire_scope), int(aggregate_id), "elts",
+                    int(position),
+                )):
+                    if (
+                        isinstance(fact, tuple) and len(fact) >= 2
+                        and int(fact[0]) == current
+                    ):
+                        current = int(fact[1])
+                return current
+
             def aggregate_output_leaves(value_id: int) -> tuple[int, ...]:
                 layout, _cell = source_aggregate_layout(int(value_id))
                 if layout is None:
                     return (int(value_id),)
                 return tuple(
                     leaf
-                    for member in layout.members
-                    for leaf in aggregate_output_leaves(
-                        int(member.value_id)
-                    )
+                    for position, member in enumerate(layout.members)
+                    for leaf in aggregate_output_leaves(continued_member(
+                        int(value_id), position, int(member.value_id),
+                    ))
                 )
 
             output_layout, output_layout_cell = source_aggregate_layout(
