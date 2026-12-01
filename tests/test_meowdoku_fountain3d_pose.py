@@ -48,6 +48,72 @@ def test_an_inertia_shape_must_be_a_symmetric_positive_definite_tensor_per_speci
         F.make_law(4, sdf=False, spring_slots=1, pair_contacts=False, pose=True)
 
 
+CUBE = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], dtype=np.float64) / np.sqrt(3.0)   # circumradius 1
+CUBE_SHAPE = np.eye(3) * (2.0 / 9.0)                                           # a cube's I / (m R^2), R its circumradius
+
+
+def test_a_hull_per_species_needs_the_pose_and_the_flat_walls():
+    hulls = [CUBE, None, CUBE, None]
+    table = F.hull_table(hulls)
+    assert table[1] is None and table[3] is None and len(table[0]) == 8 and table[0] == table[2]
+    with pytest.raises(ValueError, match="per species"):
+        F.hull_table([CUBE])
+    with pytest.raises(ValueError, match="at least four finite vertices"):
+        F.hull_table([CUBE[:3], None, None, None])
+    with pytest.raises(ValueError, match="pose=True"):
+        F.make_law(4, sdf=False, hulls=hulls)
+    with pytest.raises(ValueError, match="flat walls only"):
+        F.make_law(4, pose=True, hulls=hulls)                                  # sdf=True: a curved wall is not a plane
+    with pytest.raises(ValueError, match="flat walls only"):
+        F.make_law(4, sdf=False, body=True, pose=True, hulls=hulls)
+    assert F.make_piece(4, pose=True, hulls=hulls).entry != F.make_piece(4, pose=True).entry      # the vertices are constants of the law
+
+
+def _one_cube_on_the_floor(tilt_degrees: float, hulls, **overrides) -> tuple[dict, float]:
+    """One live grain of radius ``r0`` (every species made that size) turned ``tilt_degrees`` about z, its lowest hull vertices just in the floor."""
+    columns = dict(F.initial_columns(2, mix=1.0, pose=True, inertia_shapes=[CUBE_SHAPE] * len(F.SPECIES)))
+    for s in range(len(F.SPECIES)):
+        columns[f"r{s}"], columns[f"irr{s}"] = columns["r0"], np.float64(0.0)
+    for name in ("spin_drag", "fl_mu", "fl_rho", "temp", "hertz", "coh"):
+        columns[name] = np.float64(0.0)
+    columns.update({name: np.float64(value) for name, value in overrides.items()})
+    radius = float(columns["r0"])
+    half = np.radians(tilt_degrees) / 2.0
+    quaternion = (0.0, 0.0, np.sin(half), np.cos(half))
+    rotation = np.array([[float(c) for c in row] for row in _rotation(quaternion)])
+    depth = float(-columns["grav_y"]) / float(columns["omega"]) ** 2              # where ONE wall's spring (omega^2 m) carries the weight
+    height = -min((rotation @ vertex)[1] for vertex in CUBE) * radius - depth
+    columns.update(x=np.array([0.0, 0.0]), y=np.array([height, 0.0]), z=np.array([0.0, 0.0]), age=np.array([100.0, 0.0]),
+                   qz=np.array([quaternion[2], 0.0]), qw=np.array([quaternion[3], 0.0]))
+    return columns, radius
+
+
+def test_a_hull_on_its_edge_is_turned_by_the_walls_normal_force_and_a_sphere_is_not():
+    """A cube tilted 20 degrees about z with its lower edge on the floor: the floor pushes up at the edge, off the line through the centre.
+    That NORMAL force is a torque on a hull (friction off here, so nothing else can turn it); on a sphere it passes through the centre."""
+    hulls = [CUBE] * len(F.SPECIES)
+    frictionless = {f"mu{s}": 0.0 for s in range(len(F.SPECIES))}
+    columns, _radius = _one_cube_on_the_floor(20.0, hulls, **frictionless)
+    cube = F.run_frames(F.make_piece(2, active=1, pose=True, hulls=hulls), columns, 8)
+    assert float(cube["wz"][0]) < -1.0 and abs(float(cube["wx"][0])) < 1.0e-9 and abs(float(cube["wy"][0])) < 1.0e-9
+    turned = 2.0 * np.degrees(np.arctan2(float(cube["qz"][0]), float(cube["qw"][0])))
+    assert 15.0 < turned < 19.9                                                # it is falling onto its face
+    assert abs(float(cube["x"][0])) < 1.0e-12 and float(cube["n_nan"][0]) == 0   # no friction: nothing pushes it sideways
+    sphere = F.run_frames(F.make_piece(2, active=1, pose=True), columns, 8)     # the same state under the sphere contact
+    assert all(float(sphere[name][0]) == 0.0 for name in ("wx", "wy", "wz"))
+
+
+def test_a_hull_flat_on_the_floor_rests_as_one_wall_contact():
+    """Face down, four corners in the floor.  Each corner's spring is ``omega^2`` x the corner's own effective mass (m / 4 here: the body can
+    also turn about its centre), so together they are ONE wall's spring and dashpot: the cube rests at the depth a sphere would, ``g / omega^2``,
+    and stays there.  (With the whole mass at every corner the four dashpots pass the explicit step's bound and the cube is thrown off the floor.)"""
+    hulls = [CUBE] * len(F.SPECIES)
+    columns, radius = _one_cube_on_the_floor(0.0, hulls)
+    out = F.run_frames(F.make_piece(2, active=1, pose=True, hulls=hulls), columns, 8)
+    assert all(float(out[name][0]) == 0.0 for name in ("wx", "wy", "wz", "qx", "qy", "qz")) and float(out["qw"][0]) == 1.0
+    assert abs(float(out["y"][0]) - float(columns["y"][0])) < 1.0e-6 * radius and abs(float(out["vy"][0])) < 1.0e-7
+
+
 def _row_on_the_floor(columns: dict, n: int) -> dict:
     """``n`` live grains in a staggered row on the floor, overlapping it and each other, each spinning: contacts with friction from step one."""
     columns = dict(columns)

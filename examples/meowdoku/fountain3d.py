@@ -340,6 +340,25 @@ def law_layout(body: bool = False, pose: bool = False) -> tuple[tuple[str, ...],
     return state, arguments, outputs
 
 
+def hull_table(hulls) -> tuple:
+    """ONE HULL PER SPECIES for the pose variant: per species ``None`` (the species stays a sphere) or the vertices of its convex hull in body
+    coordinates about the centre of mass, divided by the body's radius (a saved Studio object's ``hull["vertices"] / radiusM``: the same radius
+    its inertia shape is divided by, so the law's grain radius stands for the saved radius in both).  The vertices are constants of the traced
+    law, as Studio's are.  Returned as float32-representable tuples."""
+    if len(hulls) != len(SPECIES):
+        raise ValueError(f"one hull (or None) per species is required ({len(SPECIES)})")
+    table = []
+    for s, hull in enumerate(hulls):
+        if hull is None:
+            table.append(None)
+            continue
+        points = np.asarray(hull, dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] != 3 or len(points) < 4 or not np.all(np.isfinite(points)):
+            raise ValueError(f"species {s}: a hull is at least four finite vertices (x, y, z)")
+        table.append(tuple(tuple(float(c) for c in row) for row in _f32(points)))
+    return tuple(table)
+
+
 def pose_uniforms(shapes=None) -> dict[str, float]:
     """The pose variant's inertia columns as float32-representable values.  ``shapes``: per species one symmetric positive definite 3x3 tensor in
     body coordinates about the centre of mass, divided by the body's mass and its radius squared (a saved Studio object's ``inertiaKgM2 / (massKg *
@@ -1154,11 +1173,13 @@ def sdf_field(x, y, z, q):
 
 
 def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = False, *, environment=None, dt=DT, spring_slots=0, pair_contacts=True,
-             pose: bool = False):
+             pose: bool = False, hulls=None):
     """The fountain law over ``n`` ids; ``active`` of them (default all) are ever emitted, the rest stay parked.
     The chamber, inlet, species table and every tunable are runtime uniforms: see ``uniforms``.  ``sdf`` = False compiles the SDF walls out
     (the law as it was before them; the reference the tests hold ``sdf_on = 0`` bit-identical to).  ``pose`` = True is the POSE VARIANT (see
-    ``POSE_STATE``): each grain carries an orientation and turns under its own inertia tensor."""
+    ``POSE_STATE``): each grain carries an orientation and turns under its own inertia tensor.  ``hulls`` (pose variant only): ONE HULL PER
+    SPECIES, see ``hull_table``; a species with a hull meets the flat walls with its hull's vertices, each through ``_contact`` at its own
+    lever arm."""
     # An authored environment replaces, rather than overlays, the toy chamber.
     # It contributes named scalar inputs, contacts through the SAME wall law,
     # and containment diagnostics. The default ABI and operation order stay
@@ -1173,6 +1194,14 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
     if pose and spring_slots:
         # A spring-graph grain is many point nodes; its rotation is its graph's.
         raise ValueError("a spring graph carries its rotation in its nodes: pose=True needs spring_slots=0")
+    if hulls is not None:
+        if not pose:
+            raise ValueError("a hull turns with its grain: hulls need pose=True")
+        if sdf or body or environment is not None:
+            # A hull vertex's overlap is taken from the wall's plane through the grain: exact for the polygon outline, the plexiglass and the
+            # lid.  A curved SDF, a scene triangle's finite extent and the hinged body's paddles are not planes; their hull contact is not built.
+            raise ValueError("hull contact is built for the flat walls only: hulls need sdf=False, body=False and no environment")
+        hulls = hull_table(hulls)
     if type(pair_contacts) is not bool or (not pair_contacts and not spring_slots):
         raise ValueError("pair contacts may be disabled only for a spring graph")
     if spring_slots:
@@ -1192,7 +1221,7 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
     nsp = len(SPECIES)
     if pose:
         # Studio's rigid pose arithmetic, used as it is (one writer of a quaternion step and of a rotated tensor).
-        from meowdoku.studio_rigid_dynamics import _inverse3, _matvec, _world_inverse_inertia, advance_orientation
+        from meowdoku.studio_rigid_dynamics import _inverse3, _matvec, _rotation, _world_inverse_inertia, advance_orientation
 
     def fountain_step(*args):
         """One fixed step of every particle (see the module docstring)."""
@@ -1425,12 +1454,55 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         # through the depth: the contact is with the nearest point of the segment, in the x-y plane); a segment's two
         # ends carry half a wall each where it meets the next segment (or is a free end), so a vertex is one wall
         kw = omega * omega * mass
+        hull_arms = []                      # (the WORLD lever arm of one hull vertex, the weight of its species), for the species that carry a hull
+        sphere_share = None                 # with hulls: 1 for an id whose species stays a sphere, 0 for one that carries a hull
+        if hulls is not None:
+            rotation = _rotation(quat)
+            turn_inverse = _world_inverse_inertia(quat, inverse_body)          # inverse(I_world): what a force at a lever arm turns the body by
+            h1, h2, h3 = masks(_mix(pid, 1237.0, 5.0))
+            of_species = (1.0 - h1 - h2 - h3, h1, h2, h3)
+            carried_any = zero
+            for s, hull in enumerate(hulls):
+                if hull is None:
+                    continue
+                carried_any = carried_any + of_species[s]
+                for vertex in hull:          # body coordinates in grain radii -> the world arm at this id's orientation and CURRENT radius
+                    hull_arms.append((tuple(_dot(rotation[k], vertex) * radius for k in range(3)), of_species[s]))
+            sphere_share = 1.0 - carried_any
 
         def wall(dl, valid, n_vec, vel=None, spin=None, split=False):
             """The contact against a wall at rest -- or, with ``vel`` (the wall's surface velocity at the grain, subtracted) and ``spin`` (the grain's spin
             relative to the wall), against a moving one; ``split`` also returns the rolling couple."""
             vr = (vx, vy, vz) if vel is None else (vx - vel[0], vy - vel[1], vz - vel[2])
             sp = w_self if spin is None else spin
+            if sphere_share is not None:
+                # ---- a species with a HULL meets this wall with its hull's vertices (below), not with its sphere
+                for arm, carried in hull_arms:
+                    # The wall is the plane through the grain that ``dl`` and ``n_vec`` describe: the centre is ``radius - dl`` from it, so
+                    # the vertex at lever arm ``arm`` overlaps it by ``dl - radius - n . arm``.  Its contact is the SAME law with the
+                    # vertex's own velocity (the centre's plus spin x arm; so no separate spin slip and no radius arm inside the law), and
+                    # its force acts at the vertex: the torque is ``arm x force``, the NORMAL force's part included (a sphere has none; it
+                    # is what turns a hull that lands on a corner), plus the law's rolling couple.  Forces sum; the integrator integrates.
+                    #
+                    # The law's spring is ``omega^2 m_eff`` with ``m_eff`` the mass the contact moves (a pair's reduced mass; a sphere on a
+                    # wall, its own).  A hull's vertex moves less: the body also turns about its centre, so along ``n`` the vertex has the
+                    # effective mass ``1 / (1/m + (arm x n) . inverse(I_world) (arm x n))`` (Studio's ``normal_mass``).  With the whole mass
+                    # instead, the four corners of a cube lying on a face are four full springs and four full dashpots (2 zeta omega dt x 4
+                    # = 2.33 > 2 at the defaults): measured, a cube falling onto its face left the floor with 8x its kinetic energy.  With
+                    # the vertex's own effective mass those four corners are m/4 each and together carry exactly one wall.
+                    reach = dl - radius - _dot(n_vec, arm)
+                    swing = _cross(sp, arm)
+                    lean = _cross(arm, n_vec)
+                    point_mass = 1.0 / (1.0 / mass + _dot(lean, _matvec(turn_inverse, lean)))
+                    force_v, couple_v = _contact(reach, valid * carried, n_vec, (vr[0] + swing[0], vr[1] + swing[1], vr[2] + swing[2]),
+                                                 (zero, zero, zero), sp, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
+                                                 radius, radius, hertz, coh, dt=dt)
+                    lever = _cross(arm, force_v)
+                    blk[2] = blk[2] + as_float(reach.clamp(0.0, 1.0e9) * valid * carried > 0.0)
+                    for k in range(3):
+                        f_[k] = f_[k] + force_v[k]
+                        q_[k] = q_[k] + lever[k] + couple_v[k]
+                valid = valid * sphere_share
             res = _contact(dl, valid, n_vec, vr, _cross((radius * sp[0], radius * sp[1], radius * sp[2]), n_vec),
                            sp, kw, mass, mu, zeta, roll, radius, radius, radius, hertz, coh, split, dt=dt)
             force, torque = res[0], res[1]
@@ -1849,13 +1921,14 @@ class FountainPiece(LawPiece):
         self.entry = f"fountain_step_{int(batch)}_{int(active or batch)}"
 
 
-def make_piece(n: int, active: int | None = None, body: bool = False, pose: bool = False) -> FountainPiece:
+def make_piece(n: int, active: int | None = None, body: bool = False, pose: bool = False, hulls=None) -> FountainPiece:
     """A ``FountainPiece`` whose law is ``make_law(n, active)`` (``body``: the hinged-body variant; ``pose``: the pose variant; each with its own
-    argument list)."""
+    argument list).  ``hulls``: the pose variant's hull per species; they need the flat law (no SDF walls)."""
     _state, arguments, outputs = law_layout(body, pose)
 
     class Sized(FountainPiece):
-        law = staticmethod(make_law(n, active, body=body, pose=pose))
+        law = staticmethod(make_law(n, active, body=body, pose=pose) if hulls is None
+                           else make_law(n, active, sdf=False, pose=pose, hulls=hulls))
         argument_names = arguments
         output_names = outputs
     piece = Sized(n, active)
@@ -1863,6 +1936,8 @@ def make_piece(n: int, active: int | None = None, body: bool = False, pose: bool
         piece.entry += "_body"
     if pose:
         piece.entry += "_pose"
+    if hulls is not None:                                        # the vertices are constants of the law: a product is filed under them
+        piece.entry += "_hull" + hashlib.sha256(repr(hull_table(hulls)).encode("utf-8")).hexdigest()[:8]
     return piece
 
 
