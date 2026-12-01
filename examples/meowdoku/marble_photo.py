@@ -34,7 +34,7 @@ from PIL.PngImagePlugin import PngInfo
 
 from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, FOCUS_SEMANTICS, SPECTRAL_ROOT, apply_lens_selection
 
-from .marble_camera_back import apply_camera_back
+from .marble_camera_back import apply_camera_back, rectilinear_field
 
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_WITH_FIXTURES = 8 * 1024 * 1024
@@ -413,6 +413,22 @@ def _camera_movements(camera_in):
     return result
 
 
+def _camera_field(value: object, back_selected: bool, name: str) -> float:
+    """The field of view a camera record carries before its lens and back are resolved.
+
+    Without a back it is the 24 mm reference framing and keeps the Studio
+    range. With a back it is the gate's field, which only the rectilinear
+    projection bounds; apply_camera_back then derives it again from the gate.
+    """
+    if not back_selected:
+        return _number(value, FOV_MIN_DEGREES, 100, name)
+    result = _number(value, 0, 180, name)
+    try:
+        return rectilinear_field(result, name)
+    except ValueError as error:
+        raise PhotoError(str(error)) from None
+
+
 def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dict:
     """Use the same bounded analytical controls for a still or every pose."""
     optical_mode = camera_in.get("optical_mode", "analytical")
@@ -424,7 +440,7 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
         **_camera_movements(camera_in),
         "eye_m": _finite_vectors(camera_in.get("eye_m", [0, 0, .07]), 3, "camera.eye_m"),
         "target_m": _finite_vectors(camera_in.get("target_m", [0, 0, .18]), 3, "camera.target_m"),
-        "fov_degrees": _number(camera_in.get("fov_degrees", 36), .001 if camera_in.get("camera_back") is not None else FOV_MIN_DEGREES, 100, "camera.fov_degrees"),
+        "fov_degrees": _camera_field(camera_in.get("fov_degrees", 36), camera_in.get("camera_back") is not None, "camera.fov_degrees"),
         "aperture_radius_m": _number(camera_in.get("aperture_radius_m", .002), 1e-5, PUPIL_RADIUS_MAX_M, "camera.aperture_radius_m"),
         "focus_distance_m": _number(camera_in.get("focus_distance_m", .11), FOCUS_MIN_M, FOCUS_MAX_M, "camera.focus_distance_m"),
         "aperture_blades": int(_number(camera_in.get("aperture_blades", 0), 0, 16, "camera.aperture_blades")),

@@ -38,6 +38,9 @@ export function cameraWithBack(camera, back, aspect=1) {
   const f=camera.lens_selection?.focal_length_m ?? .024/(2*Math.tan(number(reference,.001,100,"Reference field of view")*Math.PI/360));
   reference=2*Math.atan(.024/(2*f))*180/Math.PI;
   const gate=sensorGate(back,aspect),fov=2*Math.atan(gate.height_m/(2*f))*180/Math.PI;
-  number(fov,.001,100,"Back field of view; increase focal length or reduce back if too wide");
+  // The analytical camera is rectilinear: its ray slope is tan(field/2) = gate/(2f),
+  // finite for every positive finite focal length. Its housing sits behind the pupil
+  // and clips no ray, so the projection's own 180 degrees is the only limit here.
+  if(!(fov>0&&fov<180))throw new RangeError("This back and focal length give no rectilinear field of view; the focal length must be positive and finite.");
   return {...result,camera_back:{...back},sensor_gate:gate,back_reference_fov_degrees:reference,fov_degrees:fov};
 }

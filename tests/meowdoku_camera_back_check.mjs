@@ -22,6 +22,13 @@ assert.deepEqual(cameraWithLens(original,{key:'unchanged',back:aps}),original);
 assert.equal(cameraWithLens(original,{key:'unchanged'}).fov_degrees,18);
 const narrow=cameraWithLens(base,{...custom,focalMm:500,fNumber:8,back:cameraBack('micro_four_thirds')});
 assert(narrow.fov_degrees<2.75);
+// 6 x 6 on the shortest focal lengths offered (15 mm profile, custom floor): wider than 100 degrees, still rectilinear.
+for(const focalMm of [15,10.07]){
+  const six=cameraWithLens(base,{...custom,focalMm,back:cameraBack('film_6x6')});
+  nearly(Math.tan(six.fov_degrees*Math.PI/360),.028/(focalMm/1000));assert(six.fov_degrees>100&&six.fov_degrees<180);
+  assert.deepEqual(cameraWithBack(six,cameraBack('film_6x6')),six);
+}
+assert.throws(()=>cameraWithBack({...base,lens_selection:{focal_length_m:0}},cameraBack('film_6x6')),/positive and finite\.$/);
 const decode=buffer=>JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,16,new DataView(buffer).getUint32(4,true))));
 for(const resolution of [128,256,512,768,1024,2048,4096]){
   const config=decode(packMarblePhoto({interior:[],glass:[]},'a'.repeat(64),{resolution,camera:narrow}));
