@@ -25280,16 +25280,17 @@ def _descriptor_from_callsite_receipt(receipt: Any) -> dict[str, Any] | None:
 
 
 def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
-    """Derive nested-zip target descriptors from exact return-member cells."""
+    """Derive exact eager comprehension and zip target descriptors."""
 
-    from .concordance_declarations import CALLSITE_RETURN_MEMBER
+    from .concordance_declarations import CALLSITE_RETURN_MEMBER, SEQUENCE_ROW_LAYOUT
     from .identity_concordance import (
-        committed_sequence_row_layout, current_identity_book,
+        SHAPE_STATE_PAGE, committed_sequence_row_layout, concordant_shape_transformation_state,
+        current_identity_book, invalidate_sequence_row_layout,
         record_shape_transformation, shape_scope_of,
     )
     from .loop_composer import exact_zip_projected_iterable_bindings
     from .resident_sequence_materialization import (
-        appended_pair_member_reads, commit_appended_pair_layout,
+        appended_pair_comprehension_targets, appended_pair_member_reads, commit_appended_pair_layout,
         committed_appended_pair_sequences,
     )
     from .process_graph_facts import operands
@@ -25302,8 +25303,61 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     )
     book = current_identity_book()
     page = book.page(CALLSITE_RETURN_MEMBER)
-    pair_sequences = committed_appended_pair_sequences(graph, scope)
+    layout_page = book.page(SEQUENCE_ROW_LAYOUT)
+    shape_page = book.page(SHAPE_STATE_PAGE)
     posted = 0
+    for node, data in G.nodes(data=True):
+        if not isinstance(data.get("expr_obj"), ast.ListComp):
+            continue
+        selected = appended_pair_comprehension_targets(graph, int(node))
+        if not selected:
+            continue
+        source, members = selected
+        owner = int(data.get("value_id", node))
+        layout_row = (scope, owner)
+        layout = book.latest_ref(SEQUENCE_ROW_LAYOUT, layout_row)
+        previous_layout = layout_page.latest(layout_row)
+        former_owner_state = book.latest_ref(SHAPE_STATE_PAGE, layout_row)
+        descriptor_owned_layout = (
+            layout is not None and former_owner_state is not None
+            and isinstance(previous_layout, tuple)
+            and len(previous_layout) == 3
+            and previous_layout[2] == "tensor descriptor transformation path"
+            and former_owner_state in {cause for cause, _stage in book.edges_into(layout)}
+        )
+        changed = []
+        for ordinal, (target, sources) in enumerate(members):
+            previous = concordant_shape_transformation_state(scope, target)
+            state = {"shape": (), "dtype": "int64", "rank": 0}
+            if previous != ((), "int64", 0, "static", None):
+                _invalidate_tensor_descriptor_dependents(
+                    graph, (target,), "appended_pair_comprehension_target", source_cells=sources,
+                )
+                changed.append(target)
+            record_shape_transformation(
+                scope, ("yield_row", source, ordinal), scope, target,
+                stage="projected_iterable_type", operation="projected_iterable_member",
+                source_state=state, target_state=state, role=f"column:{ordinal}", source_cells=sources,
+            )
+            posted += 1
+        owner_withdrawal = shape_page.latest(layout_row)
+        if (
+            changed and descriptor_owned_layout
+            and book.latest_ref(SHAPE_STATE_PAGE, layout_row) != former_owner_state
+            and isinstance(owner_withdrawal, tuple)
+            and owner_withdrawal[:1] == ("invalidated",)
+            and owner_withdrawal[-1] == "appended_pair_comprehension_target"
+        ):
+            # The former element geometry may have committed a scalar row
+            # before the selected indices were typed. Its descriptor was
+            # withdrawn above, so withdraw that same resident layout too.
+            invalidate_sequence_row_layout(
+                scope, owner, changed[0], "appended_pair_comprehension_target",
+                source_cells=(layout, *(
+                    book.latest_ref(SHAPE_STATE_PAGE, (scope, target)) for target in changed
+                )),
+            )
+    pair_sequences = committed_appended_pair_sequences(graph, scope)
 
     def parents(node_id: int, *roles: str) -> tuple[int, ...]:
         return tuple(

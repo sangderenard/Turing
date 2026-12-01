@@ -3591,6 +3591,108 @@ def appended_pair_member_reads(graph: Any, sequence: int, target: int, loop: int
     )
 
 
+def appended_pair_comprehension_targets(graph: Any, comprehension: int):
+    """Read the exact two selected names of an authored resident pair list."""
+    from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell
+    from .concordance_declarations import (
+        CANONICAL_RELABEL, INGESTION_VALUE, NAME_BINDING, REDUCTION,
+        SEQUENCE_ROW_LAYOUT, BindingFact,
+    )
+    from .identity_concordance import (
+        _canonical_identity_base, _identity_bases_of, current_identity_book, shape_scope_of,
+    )
+    from .process_graph_facts import operands
+
+    G = graph.G
+    data = G.nodes[comprehension]
+    expression = data.get("expr_obj")
+    if not isinstance(expression, ast.ListComp) or len(expression.generators) != 1:
+        return ()
+    authored, = expression.generators
+    target = authored.target
+    if (authored.is_async or authored.ifs or not isinstance(target, ast.Tuple)
+            or len(target.elts) != 2 or not all(
+                isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                for item in target.elts
+            ) or target.elts[0].id == target.elts[1].id):
+        return ()
+    generators = tuple(int(node) for node, role in data.get("parents") or ()
+                       if role == "generators" and node in G)
+    if len(generators) != 1:
+        return ()
+    generator, = generators
+    gen_data = G.nodes[generator]
+    if gen_data.get("expr_obj") is not authored:
+        return ()
+    iterators = tuple(int(node) for node, role in gen_data.get("parents") or ()
+                      if role == "iter" and node in G)
+    target_nodes = tuple(int(node) for node, role in gen_data.get("parents") or ()
+                         if role == "target" and node in G)
+    if len(iterators) != 1 or len(target_nodes) != 1:
+        return ()
+    source, = iterators
+    (target_node,) = target_nodes
+    source_expression = G.nodes[source].get("expr_obj")
+    if not isinstance(source_expression, ast.List) or source_expression.elts:
+        return ()
+    book = current_identity_book()
+    comp_edges, comp_cell = operands(graph, comprehension)
+    gen_edges, gen_cell = operands(graph, generator)
+    generator_cell = node_identity_cell(graph, generator)
+    source_cell = node_identity_cell(graph, source)
+    target_cell = node_identity_cell(graph, target_node)
+    target_occurrence = _occurrence_cell(graph, target)
+    if (tuple(parent for parent, role in comp_edges if role == "generators") != (generator_cell,)
+            or tuple(parent for parent, role in gen_edges if role == "iter") != (source_cell,)
+            or tuple(parent for parent, role in gen_edges if role == "target") != (target_cell,)
+            or target_occurrence is None or (target_occurrence, CANONICAL_RELABEL) not in book.edges_into(
+                _canonical_identity_base(book, target_cell),
+            )):
+        return ()
+    declared = (gen_data.get("attributes") or {}).get("loop_target_bindings") or {}
+    if set(declared) != {item.id for item in target.elts}:
+        return ()
+    scope = G.graph.get("lexical_read_scope")
+    histories = G.graph.get("identity_table") or {}
+    binding_page = book.page(NAME_BINDING)
+    members = []
+    for name in target.elts:
+        value = declared[name.id]
+        if value not in G or G.nodes[value].get("type") != "Input" or (
+            G.nodes[value].get("attributes") or {}
+        ).get("binding_kind") != "loop":
+            return ()
+        occurrence = _occurrence_cell(graph, name)
+        member = node_identity_cell(graph, value)
+        canonical = _canonical_identity_base(book, member)
+        sources = tuple(
+            origin for origin, stage in book.edges_into(canonical)
+            if origin.page == INGESTION_VALUE and stage == CANONICAL_RELABEL
+        )
+        if occurrence is None or len(sources) != 1 or (occurrence, REDUCTION) not in book.edges_into(sources[0]):
+            return ()
+        versions = tuple(index for index, held in enumerate(histories.get(name.id, ())) if held == value)
+        if len(versions) != 1:
+            return ()
+        row = (scope, name.id, versions[0])
+        binding = book.latest_ref(NAME_BINDING, row)
+        fact = binding_page.latest(row)
+        if (binding is None or not isinstance(fact, BindingFact) or fact.value_id != value
+                or fact.authored or _identity_bases_of(book, binding, value) != {canonical}):
+            return ()
+        members.append((value, (member, binding, occurrence)))
+    if members[0][0] == members[1][0] or commit_appended_pair_layout(graph, source) is None:
+        return ()
+    shape_scope = shape_scope_of(graph)
+    if source not in committed_appended_pair_sequences(graph, shape_scope):
+        return ()
+    layout = book.latest_ref(SEQUENCE_ROW_LAYOUT, (shape_scope, source))
+    return source, tuple(
+        (value, (layout, comp_cell, gen_cell, target_cell, target_occurrence, *cells))
+        for value, cells in members
+    )
+
+
 def appended_pair_target_reads(graph: Any, target: int):
     """Find the authored zip source of a conceptual, nonescaping tuple row."""
     from .loop_composer import exact_zip_projected_iterable_bindings
