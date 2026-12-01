@@ -60684,6 +60684,19 @@ def _class_surface_ssa_program(
     )
     physical_conflicts = physical_call_input_conflicts(all_functions)
     if physical_conflicts:
+        # Program: free ``use(s: S, hi)`` writes ``s.check``. Its specialized
+        # frame carries ``s.check`` as a field formal and also the unused
+        # opaque ``reference`` view of ``s`` itself, which the caller binds
+        # to its int64 record value.  Wrong record: the dead handle formal
+        # reported as an int64/opaque_ref conflict.  Rule: a dead conceptual
+        # formal is not a physical input; retire it (formal and actual as
+        # one transaction) with the same pruning pass the module runs later,
+        # then refuse only what remains in conflict.
+        _prune_unused_callee_formals(
+            all_functions, call_records, all_sequence_tables,
+        )
+        physical_conflicts = physical_call_input_conflicts(all_functions)
+    if physical_conflicts:
         conflict_provenance = []
         for (
             caller_name, actual_id, actual_type,

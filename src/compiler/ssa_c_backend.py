@@ -5298,6 +5298,22 @@ def emit_ssa_module_to_c(
                 if source is None:
                     source = addresses.get(output_id)
                 if (
+                    source_id in formal_ids
+                    and destination == f"v{source_id}"
+                    and source == destination
+                ):
+                    # Program: free ``use(s: S, hi)`` stores ``s.check`` then
+                    # ``return s.check`` (issue 8a534b86, case 8ff71a32).
+                    # Ret names the resident in/out field formal 2 itself,
+                    # and its output port is that same caller-owned cell.
+                    # Wrong record: the scalar-proof branch below rendered
+                    # the formal's expression -- a span pointer under its
+                    # call rank -- into its own cell, storing the address
+                    # over the written value.  Rule: a formal that still
+                    # lives at its incoming address and is published into
+                    # that address is already published.
+                    continue
+                if (
                     (source is None or source == destination)
                     and destination is not None
                     and physical_book is not None
