@@ -318,6 +318,48 @@ BODY_DIAGNOSTICS = ("body_th", "body_om", "body_tq")
 BODY_SHAPES = ("waterwheel", "sdf_toy")
 BODY_ARGUMENTS = STATE + BODY_STATE + CONSTANTS + UNIFORMS + BODY_UNIFORMS
 BODY_OUTPUTS = tuple(f"{s}_next" for s in STATE + BODY_STATE) + ("cr", "cg", "cb", "rad", "shown") + DIAGNOSTICS + BODY_DIAGNOSTICS
+#: The GRAIN POSE: present only in the POSE VARIANT of the law (``make_law(.., pose=True)``), whose argument list adds each grain's orientation, the unit
+#: quaternion ``qx qy qz qw`` (Studio's: ``studio_rigid_dynamics.RigidContactProgram.state_names``; a grain is placed unrotated, (0, 0, 0, 1)), and per
+#: species its INERTIA TENSOR in body coordinates (the law takes its inverse itself, from the tensor it multiplies, so the pair agrees to the working
+#: precision); the default law has none of it (its signature, products and sizes are unchanged).
+#: The tensor is carried as a SHAPE, ``I / (m r^2)``: the pure number the sphere law holds as the constant ``SPHERE_INERTIA`` (``0.4 * mass * radius *
+#: radius``).  A grain's own tensor is the shape times its own mass and current radius squared, so it follows the size jitter and a swelling grain as
+#: the sphere's does, and needs no length or mass scale between a saved object's units and the law's.  The torque update is
+#: ``w += R inverse(I_body) R^T torque dt`` and the quaternion is turned by ``studio_rigid_dynamics.advance_orientation``, which keeps the world angular
+#: momentum as the body frame rotates.  CONTACTS ARE STILL THE SPHERE'S in this variant: the hull's faces and edges do not enter ``_contact`` yet.
+POSE_STATE = ("qx", "qy", "qz", "qw")
+POSE_UNIFORMS = tuple(f"inertia_{i}{j}_{s}" for s in range(len(SPECIES)) for i in range(3) for j in range(3))
+SPHERE_INERTIA = 0.4
+
+
+def law_layout(body: bool = False, pose: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """(state, arguments, outputs) of a law variant.  With neither it is (``STATE``, ``ARGUMENTS``, ``OUTPUTS``); with ``body`` alone the BODY lists."""
+    state = STATE + (POSE_STATE if pose else ()) + (BODY_STATE if body else ())
+    arguments = state + CONSTANTS + UNIFORMS + (BODY_UNIFORMS if body else ()) + (POSE_UNIFORMS if pose else ())
+    outputs = tuple(f"{s}_next" for s in state) + ("cr", "cg", "cb", "rad", "shown") + DIAGNOSTICS + (BODY_DIAGNOSTICS if body else ())
+    return state, arguments, outputs
+
+
+def pose_uniforms(shapes=None) -> dict[str, float]:
+    """The pose variant's inertia columns as float32-representable values.  ``shapes``: per species one symmetric positive definite 3x3 tensor in
+    body coordinates about the centre of mass, divided by the body's mass and its radius squared (a saved Studio object's ``inertiaKgM2 / (massKg *
+    radiusM ** 2)``).  ``None`` is the sphere's ``SPHERE_INERTIA`` x identity for every species."""
+    if shapes is None:
+        shapes = [np.eye(3) * SPHERE_INERTIA] * len(SPECIES)
+    if len(shapes) != len(SPECIES):
+        raise ValueError(f"one inertia shape per species is required ({len(SPECIES)})")
+    out: dict[str, float] = {}
+    for s, shape in enumerate(shapes):
+        tensor = np.asarray(shape, dtype=np.float64)
+        if tensor.shape != (3, 3) or not np.all(np.isfinite(tensor)):
+            raise ValueError(f"species {s}: the inertia shape is a finite 3x3 tensor")
+        tensor = _f32(tensor)
+        if not np.array_equal(tensor, tensor.T) or float(np.linalg.eigvalsh(tensor)[0]) <= 0.0:
+            raise ValueError(f"species {s}: the inertia shape must be symmetric and positive definite")
+        for i in range(3):
+            for j in range(3):
+                out[f"inertia_{i}{j}_{s}"] = float(tensor[i, j])
+    return out
 
 
 def spring_graph_arguments(slots: int) -> tuple[str, ...]:
@@ -1111,19 +1153,26 @@ def sdf_field(x, y, z, q):
     return (AbstractTensor.where(pick > 0.5, d_s, d_f),) + tuple(f_n[i] + pick * (s_n[i] - f_n[i]) for i in range(3))
 
 
-def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = False, *, environment=None, dt=DT, spring_slots=0, pair_contacts=True):
+def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = False, *, environment=None, dt=DT, spring_slots=0, pair_contacts=True,
+             pose: bool = False):
     """The fountain law over ``n`` ids; ``active`` of them (default all) are ever emitted, the rest stay parked.
     The chamber, inlet, species table and every tunable are runtime uniforms: see ``uniforms``.  ``sdf`` = False compiles the SDF walls out
-    (the law as it was before them; the reference the tests hold ``sdf_on = 0`` bit-identical to)."""
+    (the law as it was before them; the reference the tests hold ``sdf_on = 0`` bit-identical to).  ``pose`` = True is the POSE VARIANT (see
+    ``POSE_STATE``): each grain carries an orientation and turns under its own inertia tensor."""
     # An authored environment replaces, rather than overlays, the toy chamber.
     # It contributes named scalar inputs, contacts through the SAME wall law,
     # and containment diagnostics. The default ABI and operation order stay
     # unchanged. Compilers trace this branch once; there is no runtime dispatch.
     if not math.isfinite(dt) or not 0 < dt <= DT:
         raise ValueError("native timestep must be positive and no larger than the default")
-    names = BODY_ARGUMENTS if body else ARGUMENTS
+    if type(pose) is not bool:
+        raise ValueError("pose selects a law variant: True or False")
+    _state_names, names, _output_names = law_layout(body, pose)
     if type(spring_slots) is not int or spring_slots < 0:
         raise ValueError("spring_slots must be a nonnegative fixed capacity")
+    if pose and spring_slots:
+        # A spring-graph grain is many point nodes; its rotation is its graph's.
+        raise ValueError("a spring graph carries its rotation in its nodes: pose=True needs spring_slots=0")
     if type(pair_contacts) is not bool or (not pair_contacts and not spring_slots):
         raise ValueError("pair contacts may be disabled only for a spring graph")
     if spring_slots:
@@ -1141,11 +1190,16 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
     scan_shifts = reduction_shifts(n)
     queue = max(1, int(active * QUEUE_STEPS * dt / EMIT_SPAN))        # the armed queue's length, in ids
     nsp = len(SPECIES)
+    if pose:
+        # Studio's rigid pose arithmetic, used as it is (one writer of a quaternion step and of a rotated tensor).
+        from meowdoku.studio_rigid_dynamics import _inverse3, _matvec, _world_inverse_inertia, advance_orientation
 
     def fountain_step(*args):
         """One fixed step of every particle (see the module docstring)."""
         a = dict(zip(names, args))
         x, y, z, vx, vy, vz, wx, wy, wz, age, rs = (a[k] for k in STATE)
+        if pose:
+            quat = tuple(a[k] for k in POSE_STATE)
         pid, ir, ig, ib = (a[k] for k in CONSTANTS)
         half, nozzle_y, bar_half, cols, rows, lays, cell, dh, bar_z = (a[k] for k in ("half", "nozzle_y", "bar_half", "cols", "rows", "lays", "cell", "dh", "bar_z"))
         emit_rate, k_run, spread, nozzle_speed = a["emit_rate"], a["k_run"], a["spread"], a["nozzle_speed"]
@@ -1353,7 +1407,18 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                     walk(ends[0], ends[1], ok)
         blocked, dropped, _contacts = blk
         radius, density, mass, mu, zeta, roll, radius0 = own[0]
-        inertia = 0.4 * mass * radius * radius
+        if pose:
+            # this id's own tensor: its species' shape (I / (m r^2)) times its own mass and CURRENT radius squared, in body coordinates
+            s1, s2, s3 = masks(_mix(pid, 1237.0, 5.0))
+            mr2 = mass * radius * radius
+            inertia_shape = tuple(tuple(pick(table(f"inertia_{i}{j}_"), s1, s2, s3) for j in range(3)) for i in range(3))
+            body_inertia = tuple(tuple(value * mr2 for value in row) for row in inertia_shape)
+            inverse_body = tuple(tuple(value / mr2 for value in row) for row in _inverse3(inertia_shape))
+            # the ONE scalar left: the rotational thermostat's noise amplitude takes the mean principal moment (exact for a body whose
+            # tensor is isotropic: a sphere, a cube, a regular tetrahedron; for unequal moments the spin's temperature is not per axis)
+            inertia = (body_inertia[0][0] + body_inertia[1][1] + body_inertia[2][2]) * (1.0 / 3.0)
+        else:
+            inertia = SPHERE_INERTIA * mass * radius * radius
         w_self = (wx, wy, wz)
 
         # ---- walls: the same contact against a body of infinite mass.  The basin outline is a polyline (each segment a wall
@@ -1564,9 +1629,26 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         vz_c = AbstractTensor.where(vector_on, AbstractTensor.where(live > 0.5, rotated[2], vz_a), vz_a)
         vzn = AbstractTensor.where(just > 0.5, vz0, vz_c)
         sdamp = (1.0 - just) / (1.0 + live * gamma_r * dt)
-        wxn = (wx + live * (q_[0] / inertia - AbstractTensor.where(vector_on, al[0], zero)) * dt) * sdamp
-        wyn = (wy + live * (q_[1] / inertia - AbstractTensor.where(vector_on, al[1], zero)) * dt) * sdamp
-        wzn = (wz + live * (q_[2] / inertia - AbstractTensor.where(vector_on, al[2], case_domega)) * dt) * sdamp
+        if pose:
+            # ---- the POSE VARIANT's torque update: the summed contact torque through the grain's own tensor in the world frame,
+            # ``R inverse(I_body) R^T``, where the sphere law divides by its one scalar.  Then the quaternion turns by the new spin and the
+            # world angular momentum is kept across that turn (``advance_orientation``, Studio's).  Only a live grain turns; a grain placed
+            # this step (or armed) is unrotated, as its spin is zero.
+            spin_rate = _matvec(_world_inverse_inertia(quat, inverse_body), (q_[0], q_[1], q_[2]))
+            wxn = (wx + live * (spin_rate[0] - AbstractTensor.where(vector_on, al[0], zero)) * dt) * sdamp
+            wyn = (wy + live * (spin_rate[1] - AbstractTensor.where(vector_on, al[1], zero)) * dt) * sdamp
+            wzn = (wz + live * (spin_rate[2] - AbstractTensor.where(vector_on, al[2], case_domega)) * dt) * sdamp
+            turned, kept = advance_orientation(quat, (wxn, wyn, wzn), inverse_body, dt=dt, body_inertia=body_inertia)
+            unrotated = (zero, zero, zero, zero + 1.0)
+            quat_next = tuple(AbstractTensor.where(place > 0.5, unrotated[k], AbstractTensor.where(live > 0.5, turned[k], quat[k]))
+                              for k in range(4))
+            wxn = AbstractTensor.where(live > 0.5, kept[0], wxn)
+            wyn = AbstractTensor.where(live > 0.5, kept[1], wyn)
+            wzn = AbstractTensor.where(live > 0.5, kept[2], wzn)
+        else:
+            wxn = (wx + live * (q_[0] / inertia - AbstractTensor.where(vector_on, al[0], zero)) * dt) * sdamp
+            wyn = (wy + live * (q_[1] / inertia - AbstractTensor.where(vector_on, al[1], zero)) * dt) * sdamp
+            wzn = (wz + live * (q_[2] / inertia - AbstractTensor.where(vector_on, al[2], case_domega)) * dt) * sdamp
         xn = AbstractTensor.where(place > 0.5, x0, x + live * vxn * dt)
         yn = AbstractTensor.where(place > 0.5, y0, y + live * vyn * dt)
         zn = AbstractTensor.where(place > 0.5, z0, z + live * vzn * dt)
@@ -1617,6 +1699,9 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         finite = as_float(xn.abs() < 1.0e30) * as_float(yn.abs() < 1.0e30) * as_float(zn.abs() < 1.0e30) \
             * as_float(vxn.abs() < 1.0e30) * as_float(vyn.abs() < 1.0e30) * as_float(vzn.abs() < 1.0e30) \
             * as_float(wxn.abs() < 1.0e30) * as_float(wyn.abs() < 1.0e30) * as_float(wzn.abs() < 1.0e30)
+        if pose:
+            for component in quat_next:
+                finite = finite * as_float(component.abs() < 1.0e30)
         placed = finite * as_float((xn.abs() + yn.abs() + zn.abs()) >= 1.0e-30) * as_float(vyn >= ARMED * 0.5)
         if environment is None:
             past_x, past_y, past_z = as_float(xn.abs() > half + radius), as_float(yn < -radius), as_float(zn.abs() > dh + radius)
@@ -1631,7 +1716,13 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         c_out = outside
         c_live = placed - outside
         v2 = AbstractTensor.where(placed > 0.5, vxn * vxn + vyn * vyn + vzn * vzn, vxn * 0.0)
-        ke = 0.5 * mass * v2 + AbstractTensor.where(placed > 0.5, 0.5 * inertia * (wxn * wxn + wyn * wyn + wzn * wzn), vxn * 0.0)
+        if pose:
+            # rotational energy through the tensor in the world frame of the NEW orientation: w . (R I_body R^T) w / 2
+            spin_n = (wxn, wyn, wzn)
+            turned_inertia = _world_inverse_inertia(quat_next, body_inertia)          # (the helper rotates any body tensor)
+            ke = 0.5 * mass * v2 + AbstractTensor.where(placed > 0.5, 0.5 * _dot(spin_n, _matvec(turned_inertia, spin_n)), vxn * 0.0)
+        else:
+            ke = 0.5 * mass * v2 + AbstractTensor.where(placed > 0.5, 0.5 * inertia * (wxn * wxn + wyn * wyn + wzn * wzn), vxn * 0.0)
         c_drop = dropped
         # ---- fixed-order reduction (Hillis-Steele): after the shifts 1, 2, 4 .. element 0 holds the total,
         # always as the same tree of additions, so native, wasm and WebGPU add in one order
@@ -1663,10 +1754,12 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             om2 = om1 - _sgn(om1) * mag * (1.0 / inertia_b)
             th1 = a["bth"] + om2 * dt
             th2 = th1 - TAU * (th1 * (1.0 / TAU) + 0.5).floor()
-            return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next, th2, om2, cr, cg, cb, radius, act,
-                    ke, v2, c_nan, c_out, c_parked, c_live, c_drop, c_out_x, c_out_y, c_out_z, c_sdf, th2, om2, tau_c)
-        return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next, cr, cg, cb, radius, act,
-                ke, v2, c_nan, c_out, c_parked, c_live, c_drop, c_out_x, c_out_y, c_out_z, c_sdf)
+            return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next if pose else ()) + (
+                th2, om2, cr, cg, cb, radius, act,
+                ke, v2, c_nan, c_out, c_parked, c_live, c_drop, c_out_x, c_out_y, c_out_z, c_sdf, th2, om2, tau_c)
+        return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next if pose else ()) + (
+            cr, cg, cb, radius, act,
+            ke, v2, c_nan, c_out, c_parked, c_live, c_drop, c_out_x, c_out_y, c_out_z, c_sdf)
 
     return fountain_step
 
@@ -1679,11 +1772,16 @@ def _f32(a) -> np.ndarray:
 
 def initial_columns(n: int, *, mix: float = 0.5, mode: int = 0, use_image: float = 0.0, active: int | None = None,
                     aspect: float | None = None, strata: float = STRATA, params: dict | None = None,
-                    shape: str = "box", inlet: str = "fountain") -> dict[str, np.ndarray]:
+                    shape: str = "box", inlet: str = "fountain", pose: bool = False, inertia_shapes=None) -> dict[str, np.ndarray]:
     """Round zero for ``n`` ids: the state is zero, ``pid`` is the iota and the image colours are zero.
-    Nothing else is per-id.  The chamber is that of ``active`` ids (default ``n``) at ``aspect``."""
+    Nothing else is per-id.  The chamber is that of ``active`` ids (default ``n``) at ``aspect``.  ``pose``: the pose variant's
+    columns too (the quaternions zero, as every parked column is; ``inertia_shapes`` as ``pose_uniforms`` takes them)."""
     zeros = np.zeros(n)
-    columns = {name: zeros.copy() for name in STATE + (BODY_STATE if shape in BODY_SHAPES else ()) + ("ir", "ig", "ib")}
+    columns = {name: zeros.copy() for name in STATE + (POSE_STATE if pose else ()) + (BODY_STATE if shape in BODY_SHAPES else ()) + ("ir", "ig", "ib")}
+    if pose:
+        columns.update({name: np.float64(value) for name, value in pose_uniforms(inertia_shapes).items()})
+    elif inertia_shapes is not None:
+        raise ValueError("inertia shapes belong to the pose variant (pose=True)")
     columns["pid"] = np.arange(n, dtype=np.float64)
     columns.update(uniforms(n=int(active or n), mode=mode, use_image=use_image, mix=mix, aspect=aspect, strata=strata,
                             params=params, shape=shape, inlet=inlet))
@@ -1751,15 +1849,20 @@ class FountainPiece(LawPiece):
         self.entry = f"fountain_step_{int(batch)}_{int(active or batch)}"
 
 
-def make_piece(n: int, active: int | None = None, body: bool = False) -> FountainPiece:
-    """A ``FountainPiece`` whose law is ``make_law(n, active)`` (``body``: the hinged-body variant, with its own argument list)."""
+def make_piece(n: int, active: int | None = None, body: bool = False, pose: bool = False) -> FountainPiece:
+    """A ``FountainPiece`` whose law is ``make_law(n, active)`` (``body``: the hinged-body variant; ``pose``: the pose variant; each with its own
+    argument list)."""
+    _state, arguments, outputs = law_layout(body, pose)
+
     class Sized(FountainPiece):
-        law = staticmethod(make_law(n, active, body=body))
-        argument_names = BODY_ARGUMENTS if body else ARGUMENTS
-        output_names = BODY_OUTPUTS if body else OUTPUTS
+        law = staticmethod(make_law(n, active, body=body, pose=pose))
+        argument_names = arguments
+        output_names = outputs
     piece = Sized(n, active)
     if body:
         piece.entry += "_body"
+    if pose:
+        piece.entry += "_pose"
     return piece
 
 
@@ -1768,7 +1871,8 @@ def run_frames(piece: LawPiece, columns: dict[str, np.ndarray], steps: int) -> d
     when compiled, otherwise the AbstractTensor law); returns the final state,
     the colour columns and ``rad``."""
     body = "bth" in columns                                      # the hinged-body variant carries its two state columns
-    names, args, outs = (STATE + BODY_STATE, BODY_ARGUMENTS, BODY_OUTPUTS) if body else (STATE, ARGUMENTS, OUTPUTS)
+    pose = "qw" in columns                                       # the pose variant carries each grain's quaternion
+    names, args, outs = law_layout(body, pose)
     state = {name: np.array(columns[name], dtype=np.float64) for name in names}
     extra = {}
     for _ in range(int(steps)):

@@ -84,6 +84,25 @@ def _matmul3(a, b):
             (_dot(a[2], columns[0]), _dot(a[2], columns[1]), _dot(a[2], columns[2])))
 
 
+def _inverse3(m):
+    """Inverse of a 3x3 tensor: its cofactors transposed, over its determinant.
+
+    Taken in the law from the tensor it multiplies, so the pair agrees to the
+    working precision. A tensor and an inverse rounded separately to f32
+    differ from a true pair by a fixed factor (1.5e-8 for the sphere's 0.4
+    and 2.5), and a pose step that multiplies by one and then the other gains
+    that much angular momentum every step.
+    """
+    (a, b, c), (d, e, f), (g, h, i) = m
+    row0 = (e*i - f*h, c*h - b*i, b*f - c*e)
+    row1 = (f*g - d*i, a*i - c*g, c*d - a*f)
+    row2 = (d*h - e*g, b*g - a*h, a*e - b*d)
+    determinant = a*row0[0] + b*row1[0] + c*row2[0]
+    return (tuple(value / determinant for value in row0),
+            tuple(value / determinant for value in row1),
+            tuple(value / determinant for value in row2))
+
+
 def _rotation(q):
     x, y, z, w = q
     two = 2.0
@@ -234,6 +253,20 @@ def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
         angular=_matvec(inverse_inertia,tuple(-amount*component for component in axis))
         omega=tuple(omega[i]+angular[i] for i in range(3))
     position = tuple(position[i] + velocity[i] * dt for i in range(3))
+    orientation, omega = advance_orientation(orientation, omega, inverse_body_inertia,
+                                             dt=dt, body_inertia=body_inertia)
+    return position, orientation, velocity, omega
+
+
+def advance_orientation(orientation, omega, inverse_body_inertia, *, dt, body_inertia=None):
+    """Turn one pose by its world angular velocity for ``dt``: (orientation, omega).
+
+    The one writer of a rigid pose's quaternion. ``rigid_contact_step`` ends
+    with it, and the fountain law's pose variant (``fountain3d.make_law(...,
+    pose=True)``) calls it after its own integrator has updated ``omega`` from
+    the summed contact torques. The operations and their order are the ones
+    ``rigid_contact_step`` held inline, so a traced Studio law is unchanged.
+    """
     qx, qy, qz, qw = orientation
     wx, wy, wz = omega
     derivative = (wx*qw + wy*qz - wz*qy,
@@ -250,4 +283,4 @@ def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
         world_inertia=_world_inverse_inertia((qx,qy,qz,qw),body_inertia)
         momentum=_matvec(world_inertia,omega)
         omega=_matvec(_world_inverse_inertia(orientation,inverse_body_inertia),momentum)
-    return position, orientation, velocity, omega
+    return orientation, omega
