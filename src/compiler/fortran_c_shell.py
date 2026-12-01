@@ -5427,6 +5427,63 @@ def _record_receipts_for_function(
     return selected
 
 
+def _retain_authored_field_writes(
+    selected: Mapping[str, Mapping[str, Any]],
+    authored_views: Mapping[str, Mapping[str, Any]],
+    *,
+    receiver: str | None = None,
+) -> dict[str, Mapping[str, Any]]:
+    """Keep a field this function's own source writes mutable in its view.
+
+    Program: ``def use(s: S, hi): s.check = ...; return s.check`` called as
+    ``use(s, n)`` (issue 8a534b86).  Wrong record: the authored view of
+    ``use`` marks ``s.check`` mutable (the source stores to it), but the
+    typed ProgramABI receipt for ``S`` then replaced the whole view with
+    the class schema, whose ``check`` is not mutable.  The control handoff
+    skips the write of a field that is not mutable, so the store never
+    reached the field's slot and ``use`` returned the incoming value.
+    Rule: a schema that replaces a
+    parameter's view keeps the view's per-field mutability where the
+    function's source writes the field; a schema never makes a field that
+    the function writes read-only.  Nothing is lowered: only False becomes
+    True, and only for fields both views name.  A method receiver is
+    left as selected: its writes go through the class field-slot arena
+    (``field_ops``), not the parameter-record write handoff, and a
+    mutable ``self`` view changed constructor lowering
+    (test_authored_add_method_is_not_dead_tensor_metadata).
+    """
+
+    retained: dict[str, Mapping[str, Any]] = {}
+    for parameter, record in selected.items():
+        if receiver is not None and str(parameter) == str(receiver):
+            retained[parameter] = record
+            continue
+        authored = dict(authored_views.get(str(parameter)) or {})
+        authored_fields = dict(authored.get("fields") or {})
+        fields = dict(record.get("fields") or {})
+        written = {
+            str(name)
+            for name, field in authored_fields.items()
+            if bool(dict(field or {}).get("mutable", False))
+            and str(name) in fields
+            and not bool(dict(fields[str(name)] or {}).get("mutable", False))
+        }
+        if not written:
+            retained[parameter] = record
+            continue
+        retained[parameter] = {
+            **dict(record),
+            "fields": {
+                name: (
+                    {**dict(field), "mutable": True}
+                    if str(name) in written else field
+                )
+                for name, field in fields.items()
+            },
+        }
+    return retained
+
+
 def _typed_parameter_record_receipts(
     program_abi: Mapping[str, Any], graph_obj: Any,
 ) -> dict[str, Mapping[str, Any]]:
@@ -68596,6 +68653,10 @@ def _lower_ast_source_to_ssa_impl(
                 ).items()
                 if parameter in parameters
             })
+            selected = _retain_authored_field_writes(
+                selected, inferred_record_views.get(qualified_function_name, {}),
+                receiver=_graph_receiver_formal(function_graph),
+            )
             if selected:
                 function_graph.graph["parameter_record_abi"] = selected
             selected_sequence_records = copy.deepcopy(dict(
@@ -68818,6 +68879,10 @@ def _lower_ast_source_to_ssa_impl(
                 ).items()
                 if parameter in parameters
             })
+            selected = _retain_authored_field_writes(
+                selected, inferred_record_views.get(qualified_function_name, {}),
+                receiver=_graph_receiver_formal(function_graph),
+            )
             if selected:
                 function_graph.graph["parameter_record_abi"] = selected
             selected_sequence_records = copy.deepcopy(dict(
