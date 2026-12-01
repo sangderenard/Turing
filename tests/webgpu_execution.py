@@ -43,5 +43,3 @@ def execute_tensor_product(product,feeds,outputs,values,*,steps=1,feedback=()):
         result.append(np.frombuffer(device.queue.read_buffer(buffers[b],at*product.count*4,product.count*4),np.float32).copy())
     device.destroy()
     return result
-
-
