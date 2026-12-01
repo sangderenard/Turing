@@ -32,7 +32,7 @@ class Element{
 function harness(fetcher){
  const values={'photo-lens':'unchanged','photo-focus-mm':'110','photo-focal-mm':'75.76501818','photo-f-number':'18.94125455'};
  const elements=new Map(),events=[];
- for(const name of ['photo-lens-controls','photo-lens','photo-optical-mode','photo-lens-status','photo-focus-mm','photo-focal-mm','photo-f-number',
+ for(const name of ['photo-lens-controls','photo-lens','photo-optical-mode','photo-compound-glass','photo-lens-status','photo-focus-mm','photo-focal-mm','photo-f-number',
   'photo-focus-slider','photo-focal-slider','photo-aperture-slider','photo-lens-inventory','photo-focus-diagnostic'])elements.set(name,new Element(values[name]));
  const doc={getElementById:id=>elements.get(id),createElement:()=>new Element(),defaultView:{Event},dispatchEvent:e=>events.push(e.type)};
  const controls=createStudioLensControls(doc,{fetcher});
@@ -100,4 +100,22 @@ assert.equal(compound.focus_distance_m,.23);
 assert(Math.abs(compound.aperture_radius_m-.0493781064/(2*4.94))<1e-12);
 assert.equal(h.controls.minimumFocus(),.1);
 assert(h.$('photo-lens').disabled);
-console.log('PASS exact compound lens mode clears analytical provenance and uses physical stop');
+assert(!h.$('photo-focal-mm').disabled);
+h.$('photo-focal-mm').value='85';h.$('photo-focal-mm').fire('input');
+const longLens=h.controls.applyCamera(base);
+assert.equal(longLens.compound_focal_length_m,.085);
+assert(Math.abs(longLens.aperture_radius_m-.085/(2*4.94))<1e-12);
+assert(longLens.fov_degrees<compound.fov_degrees);
+assert.throws(()=>{h.$('photo-focal-mm').value='90';h.controls.applyCamera(base)},/Scaled four-group effective focal length/);
+console.log('PASS exact compound lens mode controls physical focal scale, film focus and stop');
+h.$('photo-optical-mode').value='compound-manifest-four-group';h.$('photo-optical-mode').fire('change');
+assert.equal(h.$('photo-focal-mm').value,'82.5');
+h.$('photo-compound-glass').value='SiO2';h.$('photo-compound-glass').fire('change');
+h.$('photo-focal-mm').value='110';h.$('photo-focal-mm').fire('input');
+const original=h.controls.applyCamera(base);
+assert.equal(original.optical_mode,'compound-manifest-four-group');
+assert.equal(original.compound_zoom,1);
+assert.equal(original.compound_glass,'SiO2');
+assert.equal(original.compound_focal_length_m,.11);
+assert.equal(original.aperture_radius_m,.11/(2*4.94));
+console.log('PASS original Spectral four-group zoom and glass reach the camera contract');

@@ -86,7 +86,8 @@ def collation_manifest(digest, config, *, tile_contract=None):
             raise ValueError('Invalid camera sequence size')
         kind, source = 'camera_pose_sequence', 'explicit' if poses is not None else 'orbit'
         camera_fields = ('eye_m', 'target_m', 'fov_degrees', 'aperture_radius_m',
-                         'focus_distance_m', 'aperture_blades', 'aperture_rotation_radians', 'optical_mode')
+                         'focus_distance_m', 'aperture_blades', 'aperture_rotation_radians', 'optical_mode',
+                         'compound_focal_length_m', 'compound_zoom', 'compound_glass')
         for i in range(count):
             pose = ({k: poses[i][k] for k in camera_fields if k in poses[i]} if poses is not None else
                     {'path': 'orbit', 'frame_index': i, 'frame_count': count})
