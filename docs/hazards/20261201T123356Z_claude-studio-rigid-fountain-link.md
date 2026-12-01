@@ -85,7 +85,21 @@ The real program, after the repair, 12m51s:
 studio_convex_pair__convex_triangle_sat__specialized_63be166c42fe::
 root.sequence[19].body::loop_carried (carried update value 213 has no
 producer inside the loop body; alias_source=None; declared_region_outputs=())`.
-Value 213 has not been identified yet.
+(12m51s was with a `sys.setprofile` trace attached; without it the same stop
+is reached in 3m09s to 3m47s.)
+
+Value 213, printed from the function's graph (228 nodes): the authored tuple
+`best_normal = (T.where(take, T.where(forward, unit[0], -unit[0]),
+best_normal[0]), ..., ...)`, type Tuple, member leaves (202, 207, 212), each a
+`where`. Its initial is value 41, `(zero, zero, zero)`, leaves (21, 21, 21).
+The loop over `axis_index` (source loop node 214) carries four pairs
+(updated, initial): (197, 40) `best_depth`, (213, 41) `best_normal`,
+(196, 37) `internal_axis`, (193, 35) `intersects`. Three are single `where` /
+`bitand` instructions and have producers. The tuple is carried as ONE value,
+and a tuple display is no instruction, so the body has no producer for it.
+The members read `best_normal[0..2]` as values 103, 107, 111. Which pass
+should have carried the three members instead (202, 207, 212 against 21) has
+not been found; that is the next thing to observe.
 
 The small slice stops somewhere else and may be a separate fault:
 `ConcordanceRefusal: ... studio_interval__interval__specialized_df81254b1e3d
