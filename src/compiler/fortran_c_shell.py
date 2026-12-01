@@ -58409,8 +58409,15 @@ def _class_surface_ssa_program(
                             )
                         changed_return = True
                     if changed_return:
+                        # A one-field record whose record id is its own field
+                        # value expands to the identical argument list; that
+                        # is no change, or the fixed point never converges.
+                        if len(expanded) != len(instruction.args) or any(
+                            new is not old
+                            for new, old in zip(expanded, instruction.args)
+                        ):
+                            changed = True
                         instruction.args = expanded
-                        changed = True
             if layouts:
                 function.metadata["record_return_layouts"] = tuple(
                     layouts.items()
