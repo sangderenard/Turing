@@ -14,6 +14,9 @@ const finite = (x, lo, hi, name) => {
 };
 export const focalFromFov = degrees => SENSOR_HEIGHT_M / (2 * Math.tan(degrees * Math.PI / 360));
 export const fovFromFocal = metres => (2 * Math.atan(SENSOR_HEIGHT_M / (2 * metres))) * (180 / Math.PI);
+// The focus number field steps by one hundredth of its decade, so close focus
+// moves in 0.01 mm and 10 m focus in 10 mm. Typed values are not rounded to it.
+export const focusStepMm = mm => !(mm >= 10) ? .01 : mm < 100 ? .1 : mm < 1000 ? 1 : 10;
 
 // This compares the selected focal plane with the camera's aim point, not a
 // measured surface or the apparent image of an object behind refracting glass.
@@ -129,6 +132,16 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
     focal.min = focalSlider.min = String(thick ? manifestCompound()?82.5:35 : fMin);
     focal.max = focalSlider.max = String(thick ? manifestCompound()?110:85 : fMax);
     focus.min = String(focusMin); focusSlider.min = String(Math.log10(focusMin));
+    focus.step = String(focusStepMm(+focus.value));
+    const advancedState = $("photo-lens-advanced-state");
+    if (advancedState) {
+      const moved = (ids, unit) => {const v = ids.map(id => Number($(id)?.value ?? 0));
+        return v.some(x => x !== 0) ? v.map(x => `${x}${unit}`).join(" × ") : null;};
+      const shift = moved(["photo-shift-x", "photo-shift-y"], ""), tilt = thick ? null : moved(["photo-tilt-x", "photo-tilt-y"], "°");
+      const text = [thick ? "thick lens" : "thin lens", shift ? `shift ${shift}` : null, tilt ? `tilt ${tilt}` : null,
+        shift || tilt ? null : "no shift or tilt"].filter(Boolean).join(", ");
+      if (advancedState.textContent !== text) advancedState.textContent = text;
+    }
     aperture.min = String(nMin); apertureSlider.min = String(Math.log2(nMin));
     focusSlider.value = String(Math.log10(+focus.value)); focalSlider.value = focal.value;
     apertureSlider.value = String(Math.log2(+aperture.value));

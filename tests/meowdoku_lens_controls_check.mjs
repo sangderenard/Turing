@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {cameraWithLens,cameraFocusDiagnostic,createStudioLensControls,fovFromFocal,focalFromFov} from '../examples/meowdoku/web/marble_lens_controls.js';
+import {cameraWithLens,cameraFocusDiagnostic,createStudioLensControls,fovFromFocal,focalFromFov,focusStepMm} from '../examples/meowdoku/web/marble_lens_controls.js';
 import {validatePhotoFocus,packMarblePhoto} from '../examples/meowdoku/web/marble_photo.js';
 const all=JSON.parse(fs.readFileSync(new URL('../examples/meowdoku/lens_contract_catalog.json',import.meta.url)));
 const profiles=all.contracts.filter(c=>c.kind==='authored-thin-profile');
@@ -119,3 +119,46 @@ assert.equal(original.compound_glass,'SiO2');
 assert.equal(original.compound_focal_length_m,.11);
 assert.equal(original.aperture_radius_m,.11/(2*4.94));
 console.log('PASS original Spectral four-group zoom and glass reach the camera contract');
+
+// Advanced lens configuration: one nested section holds the thin/thick lens choice, shift and tilt.
+const html=fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.html',import.meta.url),'utf8');
+const lensStart=html.indexOf('<details id="photo-lens-controls"'),advancedStart=html.indexOf('<details id="photo-lens-advanced"');
+const advancedEnd=html.indexOf('</details>',advancedStart),lensEnd=html.indexOf('</details>',advancedEnd+1);
+assert(lensStart>=0&&advancedStart>lensStart&&advancedEnd>advancedStart&&lensEnd>advancedEnd);
+const advanced=html.slice(advancedStart,advancedEnd);
+assert(!advanced.slice(1).includes('<details'));
+for(const id of ['photo-optical-mode','photo-optical-control-info','photo-compound-glass','photo-shift-x','photo-shift-y','photo-tilt-x','photo-tilt-y','photo-lens-advanced-state']){
+  assert.equal(html.split(`id="${id}"`).length,2,`${id} appears once`);
+  assert(advanced.includes(`id="${id}"`),`${id} sits in the advanced lens configuration`);
+}
+for(const id of ['photo-lens','photo-camera-back','photo-focus-mm','photo-focal-mm','photo-f-number'])assert(!advanced.includes(`id="${id}"`));
+// The request keeps its fields: optical_mode, tilt_shift (sensor half-size) and lens_tilt (radians).
+function advancedHarness(){
+  const values={'photo-lens':'custom','photo-focus-mm':'110','photo-focal-mm':'50','photo-f-number':'8','photo-optical-mode':'analytical',
+    'photo-shift-x':'0','photo-shift-y':'0','photo-tilt-x':'0','photo-tilt-y':'0'};
+  const elements=new Map();
+  for(const name of [...Object.keys(values),'photo-lens-controls','photo-compound-glass','photo-lens-status','photo-focus-slider','photo-focal-slider',
+    'photo-aperture-slider','photo-lens-inventory','photo-focus-diagnostic','photo-lens-advanced-state'])elements.set(name,new Element(values[name]));
+  const doc={getElementById:id=>elements.get(id),createElement:()=>new Element(),defaultView:{Event},dispatchEvent(){}};
+  return {controls:createStudioLensControls(doc,{fetcher:async()=>({ok:true,json:async()=>catalog})}),$:id=>elements.get(id)};
+}
+const a=advancedHarness();await a.controls.ready;
+assert.equal(a.$('photo-lens-advanced-state').textContent,'thin lens, no shift or tilt');
+a.$('photo-shift-x').value='0.2';a.$('photo-tilt-y').value='5';a.$('photo-shift-x').fire('input');
+assert.equal(a.$('photo-lens-advanced-state').textContent,'thin lens, shift 0.2 × 0, tilt 0° × 5°');
+const movedCamera=a.controls.applyCamera(base);
+assert.deepEqual(movedCamera.tilt_shift,[.2,0]);assert.deepEqual(movedCamera.lens_tilt,[0,5*Math.PI/180]);assert.equal(movedCamera.optical_mode,'analytical');
+a.$('photo-optical-mode').value='compound-manifest-four-group';a.$('photo-optical-mode').fire('change');
+assert.equal(a.$('photo-lens-advanced-state').textContent,'thick lens, shift 0.2 × 0');
+assert.equal(a.controls.applyCamera(base).optical_mode,'compound-manifest-four-group');assert(a.$('photo-tilt-y').disabled);
+// Focus steps are a hundredth of the distance's decade; typed values pass through unrounded.
+assert.deepEqual([1,5,9.99,10,23.126,99.9,100,230,999,1000,10000].map(focusStepMm),[.01,.01,.01,.1,.1,.1,1,1,1,10,10]);
+a.$('photo-optical-mode').value='analytical';a.$('photo-optical-mode').fire('change');
+a.$('photo-lens').value='custom';a.$('photo-lens').fire('change');
+for(const [value,step] of [['1','0.01'],['5.123456','0.01'],['23.126041588','0.1'],['110','1'],['2500','10']]){
+  a.$('photo-focus-mm').value=value;a.$('photo-focus-mm').fire('input');
+  assert.equal(a.$('photo-focus-mm').step,step);assert.equal(a.$('photo-focus-mm').value,value);
+  assert.equal(a.controls.applyCamera(base).focus_distance_m,+value/1000);
+}
+assert.match(html,/id="photo-focus-mm" type="number" min="1" max="10000" step="1" aria-describedby="photo-focus-step-help"/);
+console.log('PASS advanced lens configuration holds thin/thick, shift and tilt with unchanged request fields; focus steps by decade');
