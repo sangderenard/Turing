@@ -1,6 +1,6 @@
 import {cameraMovements} from './marble_camera_movements.js';
 import {CAMERA_BACK_PRESETS, cameraBack, cameraWithBack, sensorGate} from "./marble_camera_back.js";
-// Controls for the existing analytical camera, never a compound-renderer switch.
+// The exact four-group mode uses Spectral's solved conic prescription.
 export const FOCUS_MIN_M = .001;
 export const FOCUS_MAX_M = 10;
 export const SENSOR_HEIGHT_M = .024;
@@ -57,6 +57,7 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
   if (!panel) return {applyCamera: camera => camera, fov: value => value, minimumFocus:()=>FOCUS_MIN_M,
     focusAt:()=>{}, ready: Promise.resolve()};
   const select = $("photo-lens"), status = $("photo-lens-status");
+  const opticalSelect = $("photo-optical-mode");
   const focus = $("photo-focus-mm"), focal = $("photo-focal-mm"), aperture = $("photo-f-number");
   const focusSlider = $("photo-focus-slider"), focalSlider = $("photo-focal-slider"), apertureSlider = $("photo-aperture-slider");
   const backMm = metres => Number((metres*1000).toFixed(3));
@@ -66,13 +67,25 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
   const selectedBack=()=>cameraBack(backSelect?.value??"reference",+backWidth?.value,+backHeight?.value);
   let profiles = [], failure = "", lastValidFov = null;
   const settings = () => ({key: select.value, focusMm: +focus.value, focalMm: +focal.value, fNumber: +aperture.value, back:selectedBack()});
-  const minimumFocus = () => profiles.find(p=>p.key===select.value)?.controls.focus_distance.minimum ?? FOCUS_MIN_M;
+  const compound = () => opticalSelect?.value === "compound-four-group";
+  const minimumFocus = () => compound() ? .1 : profiles.find(p=>p.key===select.value)?.controls.focus_distance.minimum ?? FOCUS_MIN_M;
   const applyCamera = (camera, aspect=1) => {
-    const result = cameraMovements(cameraWithLens(camera, settings(), profiles, aspect), {shift:['x','y'].map(a=>Number($(`photo-shift-${a}`)?.value??0)),tiltDegrees:['x','y'].map(a=>Number($(`photo-tilt-${a}`)?.value??0))}), diagnostic = $("photo-focus-diagnostic");
+    const selected = compound() ? {...camera, lens_selection:null, camera_back:null,
+      back_reference_fov_degrees:null} : cameraWithLens(camera, settings(), profiles, aspect);
+    if (compound()) {
+      const f = .0493781064, n = finite(+aperture.value, 4.01, 64, "Four-group f-number");
+      selected.lens_selection = null;
+      selected.optical_mode = "compound-four-group";
+      selected.focus_distance_m = finite(+focus.value / 1000, .1, FOCUS_MAX_M, "Compound axial focus");
+      selected.aperture_radius_m = f / (2*n);
+      selected.fov_degrees = 2*Math.atan(.0336/(2*f))*180/Math.PI;
+    } else selected.optical_mode = "analytical";
+    const result = cameraMovements(selected, {shift:['x','y'].map(a=>Number($(`photo-shift-${a}`)?.value??0)),
+      tiltDegrees:compound()?[0,0]:['x','y'].map(a=>Number($(`photo-tilt-${a}`)?.value??0))}), diagnostic = $("photo-focus-diagnostic");
     const d = cameraFocusDiagnostic(result);
     if (diagnostic && d) {
       const text = `Camera target ${(d.distanceM*1000).toFixed(2)} mm away; axial focus ${(d.focusM*1000).toFixed(2)} mm. ` +
-        (d.warning ? "Focus differs substantially from the camera target. A source lens may not focus this close: use Custom analytical explicitly for a mathematical close-up. " : "") +
+        (d.warning ? (compound() ? "Focus differs substantially from the camera target. " : "Focus differs substantially from the camera target. A source lens may not focus this close: use Custom analytical explicitly for a mathematical close-up. ") : "") +
         "Target distance is not a surface measurement or a refractive autofocus result. Glass interiors may need a different focus.";
       if (diagnostic.textContent !== text) diagnostic.textContent = text;
       if (diagnostic.dataset.warning !== String(d.warning)) diagnostic.dataset.warning = String(d.warning);
@@ -81,17 +94,21 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
     return result;
   };
   const sync = () => {
-    const off = select.value === "unchanged", contract = profiles.find(p => p.key === select.value);
+    const thick = compound(), off = select.value === "unchanged" && !thick, contract = profiles.find(p => p.key === select.value);
+    const transport=$("photo-transport");if(transport){if(thick)transport.value="fixed:3";transport.disabled=thick;}
+    if(backSelect)backSelect.disabled=thick;
+    for(const id of ['photo-tilt-x','photo-tilt-y']){const control=$(id);if(control)control.disabled=thick;}
     const fMin = contract?.controls.focal_length.minimum * 1000 || focalFromFov(100) * 1000;
     const fMax = contract?.controls.focal_length.maximum * 1000 || FOCAL_MAX_M * 1000;
-    const focusMin = contract?.controls.focus_distance.minimum * 1000 || 1;
-    const nMin = Math.max(contract?.controls.aperture.minimum || 1, +focal.value / (2 * PUPIL_RADIUS_MAX_M * 1000));
+    const focusMin = thick ? 100 : contract?.controls.focus_distance.minimum * 1000 || 1;
+    const nMin = thick ? 4.01 : Math.max(contract?.controls.aperture.minimum || 1, +focal.value / (2 * PUPIL_RADIUS_MAX_M * 1000));
+    select.disabled = thick;
     for (const el of [focus, focal, aperture, focusSlider, focalSlider, apertureSlider]) el.disabled = off;
-    focal.disabled = focalSlider.disabled = off || fMin === fMax;
-    const nMax = contract?.controls.aperture.maximum ?? 64;
+    focal.disabled = focalSlider.disabled = thick || off || fMin === fMax;
+    const nMax = thick ? 64 : contract?.controls.aperture.maximum ?? 64;
     aperture.disabled = apertureSlider.disabled = off || nMin === nMax;
     aperture.max = String(nMax); apertureSlider.max = String(Math.log2(nMax));
-    focal.min = focalSlider.min = String(fMin); focal.max = focalSlider.max = String(fMax);
+    focal.min = focalSlider.min = String(thick ? 49.3781064 : fMin); focal.max = focalSlider.max = String(thick ? 49.3781064 : fMax);
     focus.min = String(focusMin); focusSlider.min = String(Math.log10(focusMin));
     aperture.min = String(nMin); apertureSlider.min = String(Math.log2(nMin));
     focusSlider.value = String(Math.log10(+focus.value)); focalSlider.value = focal.value;
@@ -107,7 +124,7 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
           `${(back.width_m*1000).toFixed(2)} × ${(back.height_m*1000).toFixed(2)} mm back. Square output uses a centered ${(gate.width_m*1000).toFixed(2)} × ${(gate.height_m*1000).toFixed(2)} mm crop; other output aspects crop to fit without stretching. Pixel sizes, oversampling and tiling are independent.` :
           "Original 24 mm reference height; width follows output aspect. Pixel sizes and render quality are unchanged.";
       }
-      status.textContent = off ? (result.camera_back ? "Original lens focus and pupil; framing uses the selected back. Choose Custom analytical or a source profile to change lens settings." : "Original framing, focus and pupil are unchanged. Choose Custom analytical or a source profile to enable controls.") :
+      status.textContent = thick ? `Exact spectral conic traversal through the solved 49.4 mm four-group lens. Physical film plane focuses at ${(+focus.value).toFixed(1)} mm each frame; pupil radius ${(result.aperture_radius_m*1000).toFixed(2)} mm. RGB camera rays carry per-band refraction and Fresnel transmission. The analytical camera housing is excluded from this photo because its front pupil would block the physical lens.` : off ? (result.camera_back ? "Original lens focus and pupil; framing uses the selected back. Choose Custom analytical or a source profile to change lens settings." : "Original framing, focus and pupil are unchanged. Choose Custom analytical or a source profile to enable controls.") :
         `${contract ? "Authored profile approximation" : "Custom analytical camera"}: ${(+focal.value).toFixed(2)} mm, f/${(+aperture.value).toFixed(2)}, axial focus ${(+focus.value).toFixed(2)} mm. FOV ${result.fov_degrees.toFixed(2)}°; entrance-pupil radius ${(result.aperture_radius_m * 1000).toFixed(2)} mm. ` +
         (contract?.controls.focus_distance.minimum != null ? `Source minimum focus ${focusMin} mm; its original distance datum is unspecified. ` : "1 mm is a numerical limit, not a real lens close-focus promise. ") +
         (result.camera_back ? "Selected physical back is center-cropped to the output aspect. " : "24 mm reference sensor height; width follows image aspect. ") + "No calibrated distortion, vignetting or lens spectral transmission is applied. " +
@@ -120,6 +137,10 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
     doc.dispatchEvent?.(new (doc.defaultView?.Event ?? Event)("studio-lens-change"));
   };
   for(const id of ['photo-shift-x','photo-shift-y','photo-tilt-x','photo-tilt-y'])$(id)?.addEventListener('input',sync);
+  opticalSelect?.addEventListener('change', () => {if(compound()){
+    select.value="unchanged";if(backSelect)backSelect.value="reference";
+    focal.value="49.3781064";aperture.value="4.94";focus.value=String(Math.max(230,+focus.value||0));
+  }sync();});
   for(const el of [backSelect,backWidth,backHeight])el?.addEventListener(el===backSelect?"change":"input",sync);
   select.addEventListener("change", () => {
     const c = profiles.find(p => p.key === select.value);
@@ -153,6 +174,10 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
   // live camera writes still fail explicitly through applyCamera.
   return {applyCamera, ready, minimumFocus, fov: value => lastValidFov ?? value,
     focusAt(distanceM, {camera, custom = false} = {}) {
+      if (compound()) {
+        finite(distanceM, .1, FOCUS_MAX_M, "Compound axial focus (m)");
+        focus.value=String(distanceM*1000);sync();return;
+      }
       if (custom) {
         finite(distanceM, FOCUS_MIN_M, FOCUS_MAX_M, "Axial focus (m)");
         if (!camera) throw new Error("The actual camera is required to preserve framing and pupil.");
