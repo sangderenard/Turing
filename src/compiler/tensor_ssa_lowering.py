@@ -8523,9 +8523,37 @@ def lower_tensor_calls_to_repository_ssa(
                     )
                     if operation is None or str(operation) in constructor_operations:
                         continue
+                    # Program: ``AbstractTensor.maximum(dt, ctrl.dt_min)``
+                    # with ``ctrl`` a ProgramABI record (issue 5ac437a1).
+                    # The planner spells it scalar ``Max`` and keeps
+                    # ``tensor_candidate``; the field formal's ``ssa_value``
+                    # row has no storage or rank until linked ABI settlement.
+                    # Wrong record: only the leading operand deferred the
+                    # region, so with the field SECOND the candidate was
+                    # lifted into ``broadcast_double`` + ``binary_double`` on
+                    # a guess and its broadcast temporary had no storage
+                    # contract at C emission; with the field first the same
+                    # program stayed ``Max``.  Rule: both operands of a
+                    # shapeless binary candidate are its data operands.
+                    binary_candidate = bool(
+                        len(instruction.args) == 2
+                        and instruction.attributes.get("tensor_candidate")
+                        is not None
+                        and instruction.attributes.get("tensor_operation")
+                        is None
+                        and instruction.attributes.get("tensor") is None
+                        and (c_tensor_opcode(str(operation)) or (None,))[0]
+                        == "binary"
+                        and not any(
+                            tuple(value.shape or ())
+                            for value in (*instruction.args, instruction.res)
+                            if value is not None
+                        )
+                    )
                     data_positions = (
                         range(min(3, len(instruction.args)))
                         if str(operation) in {"scatter", "where"}
+                        else range(2) if binary_candidate
                         else range(min(1, len(instruction.args)))
                     )
                     unresolved_data_formals.update(

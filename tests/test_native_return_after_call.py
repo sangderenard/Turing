@@ -10,12 +10,13 @@ from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.ssa_c_backend import emit_ssa_to_c
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'issue 5ac437a1046b45f5953a025605f89bf5: a program_abi record parameter leaves a dynamic temporary without a native activation-storage contract'))
 @pytest.mark.parametrize('tuple_return', [False, True])
 @pytest.mark.parametrize('dynamic_guard', [False, True, 'direct'])
 @pytest.mark.parametrize('pruned_return', [False, True])
-def test_return_after_conditional_and_source_call_uses_produced_value(tmp_path, tuple_return, dynamic_guard, pruned_return):
+def test_return_after_conditional_and_source_call_uses_produced_value(request, tmp_path, tuple_return, dynamic_guard, pruned_return):
+    if dynamic_guard and not tuple_return:
+        request.applymarker(pytest.mark.xfail(strict=True, reason=(
+            'issue fdcf45db272a47a99b9c4a74df5cd6b2: a record field used as a runtime guard before a source call leaves the specialized callee formal without a physical dtype')))
     policy = ExtractionContract('extraction_contracts/program_extraction.yaml').with_execution_file(
         'extraction_contracts/vehicle_full_native_execution.yaml').with_program_abi({
             'records': {'Limits': {'identity': 'Limits', 'fields': {
