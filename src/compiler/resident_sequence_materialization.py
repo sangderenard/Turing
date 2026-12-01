@@ -3591,6 +3591,74 @@ def appended_pair_member_reads(graph: Any, sequence: int, target: int, loop: int
     )
 
 
+def tensor_row_iteration_targets(graph: Any, loop: int):
+    """Exact flat row destructuring of a tensor iteration, before lowering.
+
+    This establishes the source/target relationship only. The caller must
+    additionally prove that the source tensor's second extent is the tuple
+    width; a name match or a collection's scalar dtype is insufficient.
+    """
+    from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell
+    from .concordance_declarations import (
+        CANONICAL_RELABEL, INGESTION_VALUE, NAME_BINDING, REDUCTION, BindingFact,
+    )
+    from .identity_concordance import (
+        _canonical_identity_base, _identity_bases_of, current_identity_book,
+    )
+    from .process_graph_facts import operands
+
+    G=graph.G
+    data=G.nodes[loop]
+    expression=data.get("expr_obj")
+    if not isinstance(expression,(ast.For,ast.comprehension)):
+        return ()
+    target=expression.target
+    if (not isinstance(target,(ast.Tuple,ast.List)) or not target.elts or
+            not all(isinstance(item,ast.Name) and isinstance(item.ctx,ast.Store) for item in target.elts) or
+            len({item.id for item in target.elts})!=len(target.elts)):
+        return ()
+    sources=tuple(int(parent) for parent,role in data.get("parents") or ()
+                  if role in {"iter","iterable"} and parent in G)
+    declared=(data.get("attributes") or {}).get("loop_target_bindings") or {}
+    if len(sources)!=1 or set(declared)!={item.id for item in target.elts}:
+        return ()
+    source,=sources
+    book=current_identity_book()
+    loop_edges,loop_cell=operands(graph,loop)
+    source_cell=node_identity_cell(graph,source)
+    if tuple(parent for parent,role in loop_edges if role in {"iter","iterable"})!=(source_cell,):
+        return ()
+    scope=G.graph.get("lexical_read_scope")
+    histories=G.graph.get("identity_table") or {}
+    members=[]
+    for name in target.elts:
+        value=declared[name.id]
+        node=G.nodes.get(value,{})
+        attributes=node.get("attributes") or {}
+        if node.get("type")!="Input" or attributes.get("binding_kind")!="loop":
+            return ()
+        occurrence=_occurrence_cell(graph,name)
+        member=node_identity_cell(graph,value)
+        canonical=_canonical_identity_base(book,member)
+        origins=tuple(origin for origin,stage in book.edges_into(canonical)
+                      if origin.page==INGESTION_VALUE and stage==CANONICAL_RELABEL)
+        if occurrence is None or len(origins)!=1 or (occurrence,REDUCTION) not in book.edges_into(origins[0]):
+            return ()
+        versions=tuple(i for i,held in enumerate(histories.get(name.id,())) if held==value)
+        if len(versions)!=1:
+            return ()
+        row=(scope,name.id,versions[0])
+        binding=book.latest_ref(NAME_BINDING,row)
+        fact=book.page(NAME_BINDING).latest(row)
+        if (binding is None or not isinstance(fact,BindingFact) or fact.value_id!=value or
+                fact.authored or _identity_bases_of(book,binding,value)!={canonical}):
+            return ()
+        members.append((value,(source_cell,loop_cell,member,binding,occurrence)))
+    if len({value for value,_ in members})!=len(members):
+        return ()
+    return source,tuple(members)
+
+
 def appended_pair_comprehension_targets(graph: Any, comprehension: int):
     """Read the exact two selected names of an authored resident pair list."""
     from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell

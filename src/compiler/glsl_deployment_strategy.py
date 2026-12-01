@@ -25291,7 +25291,7 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     from .loop_composer import exact_zip_projected_iterable_bindings
     from .resident_sequence_materialization import (
         appended_pair_comprehension_targets, appended_pair_member_reads, commit_appended_pair_layout,
-        committed_appended_pair_sequences,
+        committed_appended_pair_sequences, tensor_row_iteration_targets,
     )
     from .process_graph_facts import operands
 
@@ -25306,6 +25306,37 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     layout_page = book.page(SEQUENCE_ROW_LAYOUT)
     shape_page = book.page(SHAPE_STATE_PAGE)
     posted = 0
+    # A resident rank-two tensor already declares each row's scalar storage.
+    # Preserve that exact width through authored ``for a,b,c in faces`` and
+    # comprehension targets; no provisional Python-int/float widening.
+    for node,data in G.nodes(data=True):
+        selected=tensor_row_iteration_targets(graph,int(node))
+        if not selected:
+            continue
+        source,members=selected
+        descriptor=_tensor_descriptor(graph,source)
+        if not isinstance(descriptor,Mapping):
+            continue
+        shape=tuple(descriptor.get("shape") or ())
+        dtype=str(descriptor.get("dtype") or "")
+        if (int(descriptor.get("rank",len(shape)))!=2 or len(shape)!=2 or
+                shape[1]!=len(members) or dtype in {"","None","unknown"}):
+            continue
+        source_value=int(G.nodes[source].get("value_id",source))
+        source_state=book.latest_ref(SHAPE_STATE_PAGE,(scope,source_value))
+        if source_state is None:
+            continue
+        state={"shape":(),"dtype":dtype,"rank":0}
+        for ordinal,(target,sources) in enumerate(members):
+            causes=(source_state,*sources)
+            if concordant_shape_transformation_state(scope,target)!=((),dtype,0,"static",None):
+                _invalidate_tensor_descriptor_dependents(
+                    graph,(target,),"tensor_row_iteration_target",source_cells=causes)
+            record_shape_transformation(
+                scope,source_value,scope,target,stage="projected_iterable_type",
+                operation="tensor_row_member",source_state=descriptor,target_state=state,
+                role=f"column:{ordinal}",source_cells=causes)
+            posted+=1
     for node, data in G.nodes(data=True):
         if not isinstance(data.get("expr_obj"), ast.ListComp):
             continue
@@ -34893,8 +34924,14 @@ def _fold_callsite_structural_values(
                         "shape": tuple(base_fact.shape or ()),
                         "dtype": str(base_fact.dtype or "unknown"),
                         "rank": int(source_rank),
-                        "metadata_state": "dynamic",
                     })
+                    # Indexing does not make a caller-declared extent dynamic.
+                    # Marking an exact (3,) vector dynamic here alternated with
+                    # its callsite descriptor on every structural fold round.
+                    if base_fact.shape is None:
+                        base_tensor["metadata_state"] = "dynamic"
+                    else:
+                        base_tensor.pop("metadata_state", None)
                     base_data["tensor"] = base_tensor
                 if result_rank == 0:
                     # c629: offsets[index] from list[int] feeds count's

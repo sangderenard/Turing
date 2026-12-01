@@ -3624,6 +3624,12 @@ def _emit_repository_call_module(
             span.open(instruction)
             current_instruction[0] = instruction
             operation = str(instruction.op)
+            # Source loop bounds and shape projections carry the existing
+            # extent semantic on a callee-less Call. Fortran/C already read
+            # that metadata; do not mistake this query for a missing function.
+            if (operation == "Call" and instruction.attributes.get("tensor_operation") == "extent"
+                    and not instruction.attributes.get("callee")):
+                operation = "extent"
             if operation not in {"Phi", "phi"}:
                 capture_phi_values()
             if pending_shadow and operation not in {"Phi", "phi"}:
@@ -9388,6 +9394,9 @@ def emit_ssa_function_to_llvm(
             # instruction appends are posted when the next one opens.
             span.open(instruction)
             operation = instruction.op
+            if (operation == "Call" and instruction.attributes.get("tensor_operation") == "extent"
+                    and not instruction.attributes.get("callee")):
+                operation = "extent"
             result_id = int(instruction.res.id) if instruction.res is not None else None
 
             if operation == "extent":

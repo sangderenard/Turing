@@ -1,0 +1,109 @@
+"""Resident tensor row indices retain their declared storage in source loops."""
+import ast
+from pathlib import Path
+
+import pytest
+
+from src.compiler import glsl_deployment_strategy as planner
+from src.compiler.extraction_contract import ExtractionContract
+from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+from src.compiler.identity_concordance import concordant_shape_transformation_state,shape_scope_of
+
+
+class Observed(Exception):
+    pass
+
+
+@pytest.mark.parametrize("case",["comprehension","for","wrong-width","crossed","duplicate"])
+def test_declared_matrix_row_projection_has_exact_scalar_width(monkeypatch,case):
+    source="""def root(faces):
+    selected = [b for a,b,c in faces]
+    return selected[0]
+"""
+    if case=="for":
+        source="""def root(faces):
+    result = 0
+    for a,b,c in faces:
+        result = result + b
+    return result
+"""
+    contract=ExtractionContract(Path(__file__).resolve().parents[1]/"extraction_contracts/program_extraction.yaml").with_program_abi({
+        "records":{},"bindings":[],"values":[{"function":"root","parameter":"faces","storage":"span",
+            "dtype":"int32","rank":2,"shape":[4,2 if case=="wrong-width" else 3],
+            "python_type":"src.common.tensors.abstraction.AbstractTensor"}]})
+    original=planner._publish_exact_zip_loop_target_descriptors
+    def observe(graph):
+        loops=[data for _,data in graph.G.nodes(data=True)
+               if isinstance(data.get("expr_obj"),(ast.For,ast.comprehension))
+               and isinstance(data["expr_obj"].target,ast.Tuple)]
+        if not loops:return original(graph)
+        loop,=loops
+        bindings=loop["attributes"]["loop_target_bindings"]
+        before=dict(bindings)
+        if case=="crossed":bindings["a"],bindings["b"]=bindings["b"],bindings["a"]
+        if case=="duplicate":bindings["b"]=bindings["a"]
+        original(graph)
+        states=[concordant_shape_transformation_state(shape_scope_of(graph),ident) for ident in before.values()]
+        if case in {"comprehension","for"}:
+            assert states==[((),"int32",0,"static",None)]*3
+        else:
+            assert all(state is None for state in states)
+        raise Observed()
+    monkeypatch.setattr(planner,"_publish_exact_zip_loop_target_descriptors",observe)
+    with pytest.raises(Observed):
+        lower_ast_source_to_ssa(source,"root",name="tensor_row_iteration",extraction_contract=contract,
+            progress=lambda _:None,progress_bars=False)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "float32"])
+def test_native_row_loop_reads_each_column_and_each_row(tmp_path, dtype):
+    import numpy as np
+    from src.compiler.ssa_llvm_backend import emit_ssa_function_to_llvm,compile_artifact,prepare_artifact_execution
+    source="""def sum_rows(faces):
+    total = 0
+    for a,b,c in faces:
+        total = total + a + 10*b + 100*c
+    return total
+
+def root(faces):
+    return sum_rows(faces)
+"""
+    if dtype == "float32":
+        source = source.replace("total = 0", "total = 0.0")
+    contract=ExtractionContract(Path(__file__).resolve().parents[1]/"extraction_contracts/program_extraction.yaml").with_program_abi({
+        "records":{},"bindings":[],"values":[{"function":"root","parameter":"faces","storage":"span",
+            "dtype":dtype,"rank":2,"shape":[4,3],
+            "python_type":"src.common.tensors.abstraction.AbstractTensor"}]})
+    module,_,exports=lower_ast_source_to_ssa(source,"root",name="native_tensor_rows",extraction_contract=contract,
+        progress=lambda _:None,progress_bars=False)
+    artifact=emit_ssa_function_to_llvm(module,exports[0])
+    assert artifact.complete,[str(s) for s in artifact.shortfalls]
+    native=compile_artifact(artifact,directory=tmp_path)
+    ids=dict(module.functions[exports[0]].metadata["parameter_names"])
+    values=np.asarray([[1,2,3],[-4,5,-6],[7,-8,9],[10,11,12]],dtype)
+    if dtype == "float32":
+        values *= .125
+    execution=prepare_artifact_execution(native,{ids["faces"]:values}).run()
+    output,=(v.id for b in module.functions[exports[0]].blocks.values() for i in b.instrs if str(i.op)=="Ret" for v in i.args)
+    assert np.asarray(execution.buffers[output]).item()==(values@np.array([1,10,100])).sum()
+
+
+def test_static_vector_callsite_indexing_retains_shape():
+    source="""def dot(a, b):
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+
+def root(vertices):
+    return dot(vertices[0], vertices[1])
+"""
+    contract=ExtractionContract(Path(__file__).resolve().parents[1]/"extraction_contracts/program_extraction.yaml").with_program_abi({
+        "records":{},"bindings":[],"values":[{"function":"root","parameter":"vertices","storage":"span",
+            "dtype":"float32","rank":2,"shape":[2,3],
+            "python_type":"src.common.tensors.abstraction.AbstractTensor"}]})
+    module,_,exports=lower_ast_source_to_ssa(source,"root",name="native_vector_projection",extraction_contract=contract,
+        progress=lambda _:None,progress_bars=False)
+    callees=[function for name,function in module.functions.items()
+             if "__dot__specialized_" in name and "__planned_region_" not in name]
+    assert callees
+    for function in callees:
+        assert [(tuple(value.shape),str(value.dtype)) for value in function.args]==[
+            ((3,),"float32"),((3,),"float32")]

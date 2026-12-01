@@ -42,7 +42,7 @@ def convex_contact_features(vertices, triangles):
 
 
 def _sub(a, b):
-    return tuple(a[k] - b[k] for k in range(3))
+    return (a[0]-b[0],a[1]-b[1],a[2]-b[2])
 
 
 def _safe(value):
@@ -242,7 +242,8 @@ def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None
     if len(vertices) < 4 or len(triangle) != 3 or not faces or not edges:
         raise ValueError("convex hull topology and one scene triangle are required")
     zero = vertices[0][0] * 0.0
-    triangle_edges = tuple(_sub(triangle[(i+1) % 3], triangle[i]) for i in range(3))
+    triangle_edges = (_sub(triangle[1],triangle[0]),_sub(triangle[2],triangle[1]),
+                      _sub(triangle[0],triangle[2]))
     triangle_normal = _cross(triangle_edges[0], _sub(triangle[2], triangle[0]))
     intersects = _dot(triangle_normal, triangle_normal) > 0.0
     axes = [triangle_normal]
@@ -256,7 +257,7 @@ def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None
         length2 = _dot(axis, axis)
         valid = length2 > 0.0
         length = T.where(valid, length2, zero + 1.0).sqrt()
-        unit = tuple(component / length for component in axis)
+        unit = (axis[0]/length, axis[1]/length, axis[2]/length)
         def interval(points):
             low = high = _dot(points[0], unit)
             for point in points[1:]:
@@ -274,6 +275,9 @@ def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None
         feature=internal_edges[(axis_index-edge_start)%3] if internal_edges is not None and axis_index>=edge_start else zero>1
         internal_axis=T.where(take,feature,internal_axis)
         best_depth = T.where(take, depth, best_depth)
-        best_normal = tuple(T.where(take, T.where(forward, u, -u), old) for u,old in zip(unit,best_normal))
+        best_normal = (
+            T.where(take,T.where(forward,unit[0],-unit[0]),best_normal[0]),
+            T.where(take,T.where(forward,unit[1],-unit[1]),best_normal[1]),
+            T.where(take,T.where(forward,unit[2],-unit[2]),best_normal[2]))
     result=(intersects,best_normal,best_depth)
     return result+(internal_axis,) if return_internal_axis else result

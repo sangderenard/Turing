@@ -22865,6 +22865,26 @@ class _ControlSSABuilder(TiledObject):
                     int(projection[2]), dtype="int"
                 )
             source = self.external_value(iterable_id)
+            if (type(projection) is int and len(tuple(source.shape or ())) == 2
+                    and int(iterable_id) not in self.sequence_descriptors):
+                # A declared matrix is one row-major tensor, not independent
+                # collection columns. Keep both authored indices on its GEP;
+                # manufacturing column formals loses the caller's buffer.
+                width = int(source.shape[1])
+                target_meta = self.region_value_meta.get(int(target_id))
+                if (not 0 <= projection < width or target_meta is None
+                        or tuple(target_meta.shape or ())
+                        or str(target_meta.dtype) != str(source.dtype)):
+                    raise ValueError("tensor row projection disagrees with its declared scalar member")
+                column = self.constant_value(projection, source)
+                self.indexed_load(
+                    source, (projection_index, column), int(target_id),
+                    attributes={"binding": "tensor_row_projection",
+                                "iterable_id": int(iterable_id),
+                                "induction": loop.induction, "projection": projection},
+                    claim_provisional_definition=True,
+                )
+                continue
             if projection is not None:
                 column_key = (int(iterable_id), int(column_projection))
                 source = self.projected_row_columns.get(column_key)
