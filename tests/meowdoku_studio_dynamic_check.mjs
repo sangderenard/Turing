@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {packStudioScene} from '../examples/meowdoku/web/marble_studio_scene.js';
 import {studioPhysicsFrame,studioCapturedPhysicsFrame,studioNativeStart} from '../examples/meowdoku/web/marble_studio_physics.js';
-import {studioDisplayedPose,studioDisplayedStart,studioDynamicGeometry,studioDisplayedDynamicGeometry} from '../examples/meowdoku/web/marble_studio_dynamic.js';
+import {studioDisplayedPose,studioDisplayedStart,studioDynamicGeometry,studioDisplayedDynamicGeometry,studioGraphDynamicGeometry} from '../examples/meowdoku/web/marble_studio_dynamic.js';
 import {rotationMatrix} from '../examples/meowdoku/web/marble_roll.js';
 import {decodeStateStart} from '../examples/meowdoku/web/compute_state.js';
 const names=['x','y','z','vx','vy','vz','wx','wy','wz','age','rs'];
@@ -32,6 +32,11 @@ const capturedFrame=studioCapturedPhysicsFrame(initial);
 assert.equal(capturedFrame.unitM,frame.unitM);assert.equal(capturedFrame.radiusM,frame.radiusM);
 assert.deepEqual(capturedFrame.room,frame.room);assert.deepEqual(capturedFrame.originM,frame.originM);
 assert.deepEqual(capturedFrame.subjectCenter,initial.state.subject.position);
+const roomless=structuredClone(initial);roomless.state.room=null;
+const roomlessFrame=studioCapturedPhysicsFrame(roomless);
+assert.equal(roomlessFrame.room,null);assert.deepEqual(roomlessFrame.originM,[0,0,0]);
+near(roomlessFrame.toNative([2,3,4]),[.02,.03,.04]);
+assert.ok(studioNativeStart(roomlessFrame,{position:[2,3,4]},2).state_f32);
 const {start,pose}=studioDisplayedStart(initial,frame,2),columns=decodeStateStart(start,2,names);
 near([columns.x[0],columns.y[0],columns.z[0]],frame.toNative(pose.position),1e-8);
 near([columns.vx[0],columns.vy[0],columns.vz[0]],[.1,.2,-.3]);
@@ -58,7 +63,44 @@ for(const mutation of [s=>s.model[0]*=-1,s=>s.model[1]+=.1,s=>s.model[3]=1,s=>s.
 const missing=capture();delete missing.state.subject.motion;assert.throws(()=>studioDisplayedStart(missing,frame),/complete/);
 const exposure=capture();exposure.state.channel='exposure';assert.throws(()=>studioDisplayedStart(exposure,frame),/current Studio/);
 assert.throws(()=>studioCapturedPhysicsFrame(exposure),/displayed Studio/);
-const die=capture();die.state.authoring.object.design['base-shape']='d6';assert.throws(()=>studioCapturedPhysicsFrame(die),/authored marble/);
+const die=capture();die.state.authoring.object.design['base-shape']='d6';
+const dieFrame=studioCapturedPhysicsFrame(die);
+assert.deepEqual(dieFrame.room,frame.room);
+assert.throws(()=>studioDisplayedStart(die,dieFrame,2),/authored marble/);
+const graph={nodes:4,triangles:[[0,1,2]],sourceTriangleIds:['subject:0']};
+const graphPoints=new Float32Array(20);
+for(const [i,point] of [[0,[-1,0,0]],[1,[1,0,0]],[2,[0,1,0]],[3,[0,0,1]]]) {
+  graphPoints.set(dieFrame.toNative(point),i*5);graphPoints[i*5+4]=210;
+}
+const graphFrame=studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60});
+assert.equal(graphFrame.poseSource,'compiled-spring-graph-sample');
+// The fourth word is packed RGBA bits, whose float view can legally be NaN.
+new Uint32Array(graphPoints.buffer)[3]=0xffffffff;
+assert.equal(studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60}).poseSource,
+  'compiled-spring-graph-sample');
+assert.equal(graphFrame.subject.model,null);
+assert.deepEqual(graphFrame.subject.ray.material_ids,[0]);
+near(graphFrame.subject.faces[0][0],[-1,0,0]);
+near(graphFrame.subject.ray.vertices.slice(0,3),[-.01,0,.18]);
+assert.deepEqual(graphFrame.staticRay,die.state.ray);
+const decorated=structuredClone(die);
+decorated.state.subject.faces.unshift([[0,0,0],[.1,0,0],[0,.1,0],0,
+  [[0,0,1],[0,0,1],[0,0,1]]]);
+const shellRest=[[-1,0,0],[1,0,0],[0,1,0],[0,0,1]];
+const shellGraph={nodes:4,exteriorStart:1,restVertices:shellRest.map(p=>p.map(x=>x*dieFrame.radiusM)),
+  triangles:[[0,1,2]],sourceTriangleIds:['subject:1']};
+const moving=new Float32Array(20),turn=p=>[1-p[1],2+p[0],3+p[2]];
+for(let i=0;i<4;i++) {moving.set(dieFrame.toNative(turn(shellRest[i])),i*5);moving[i*5+4]=210;}
+const attached=studioGraphDynamicGeometry(decorated,dieFrame,shellGraph,moving,{step:6,seconds:1/60});
+near(attached.subject.faces[0][0],turn([0,0,0]),1e-4);
+near(attached.subject.faces[0][1],turn([.1,0,0]),1e-4);
+near(attached.subject.faces[1][0],turn([-1,0,0]),1e-4);
+assert.deepEqual(attached.subject.ray.material_ids,[0,0]);
+graphPoints[5]=dieFrame.toNative([2,0,0])[0];
+assert.notEqual(graphFrame.subject.faces[0][1][0],2);
+assert.throws(()=>studioGraphDynamicGeometry(die,dieFrame,{...graph,sourceTriangleIds:['wrong']},graphPoints,{step:6,seconds:1/60}),/authored subject/);
+graphPoints[4]=0;
+assert.throws(()=>studioGraphDynamicGeometry(die,dieFrame,graph,graphPoints,{step:6,seconds:1/60}),/invalid position or metadata/);
 assert.throws(()=>studioDynamicGeometry(capture(),frame,handoff,2,{maxTriangles:1}),/capacity/);
 assert.throws(()=>studioDynamicGeometry(capture(),frame,{...handoff,start:{...start,orientations_xyzw:[[0,0,0,1],[0,0,0,1]]}},2),/exactly one/);
 const displayCapture=capture(),displayStart=studioDisplayedStart(displayCapture,frame,2).start;

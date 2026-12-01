@@ -20,9 +20,9 @@ export function studioPhongFaces(capture,dynamic) {
   for(const face of phongInterior({interior:faces.slice(0,layout.interiorCount),bubbles:layout.bubbles}))
     (opaque(face)?insideOpaque:transparent).push(face);
   for(const face of faces.slice(layout.interiorCount))(opaque(face)?outsideOpaque:transparent).push(face);
-  // Subject and furniture glass need one world-space sort, as in Studio's
-  // existing transparentSet. The static opaque furniture remains untouched.
-  for(const part of state.parts)if(part.id.startsWith("table/")||part.id.startsWith("gobo/"))
+  // Subject and every transparent static scene part share one world-space
+  // sort. The existing Studio draw loop owns their opaque counterparts.
+  for(const part of state.parts)
     for(const face of part.faces)if(!opaque(face))transparent.push(face);
   return {insideOpaque,outsideOpaque,transparent};
 }

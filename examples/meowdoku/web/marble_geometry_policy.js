@@ -2,7 +2,7 @@
 // Both tracer directions and nested media have passed the exact-sphere GPU gate.
 // New-page selection is explicit in HTML; omitted legacy options remain mesh.
 export const EXACT_SPHERES_READY = true;
-export const DEFAULT_TRIANGLE_BUDGET = 250000;
+export const DEFAULT_TRIANGLE_BUDGET = 1000000;
 
 export function geometryPolicy({triangleBudget = DEFAULT_TRIANGLE_BUDGET, sphereCoverage = "mesh"} = {}) {
   if (!Number.isInteger(triangleBudget) || triangleBudget < 1000 || triangleBudget > 1000000)

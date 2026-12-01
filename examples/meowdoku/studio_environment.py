@@ -159,6 +159,12 @@ class StudioEnvironment:
     def arguments(self):
         return F.ARGUMENTS + self.input_names
 
+    def arguments_with_springs(self, spring_slots):
+        if type(spring_slots) is not int or spring_slots < 0:
+            raise ValueError("spring_slots must be a nonnegative fixed capacity")
+        return (F.ARGUMENTS + F.spring_graph_arguments(spring_slots) + self.input_names
+                if spring_slots else self.arguments)
+
     def uniforms(self):
         values = dict(zip(ROOM_NAMES, (v for side in self.bounds for v in side)))
         values.update({self.vertex_name(i, j, k): vertex[k]
@@ -191,8 +197,9 @@ class StudioEnvironment:
                 inside = inside * valid * F.as_float(distance >= -radius)
         return inside
 
-    def law(self, pad, active=None, *, dt=F.DT):
-        return F.make_law(pad, active, sdf=False, environment=self, dt=dt)
+    def law(self, pad, active=None, *, dt=F.DT, spring_slots=0, pair_contacts=True):
+        return F.make_law(pad, active, sdf=False, environment=self, dt=dt,
+                          spring_slots=spring_slots, pair_contacts=pair_contacts)
 
     def grid_uniforms(self, radius, active=1):
         """Exact spatial-hash range, independent of render fitting/species clamps.

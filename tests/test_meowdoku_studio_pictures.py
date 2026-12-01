@@ -6,6 +6,9 @@ library, and carries a request through the real scene builder (Node) and the rea
 there: no GPU is used.
 """
 import json
+import base64
+import gzip
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -16,7 +19,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "examples")]
-from meowdoku import studio_agent, studio_pictures  # noqa: E402
+from meowdoku import studio_agent, studio_pictures, studio_scene_operation  # noqa: E402
 
 NODUS = ROOT.parent / "nodus"
 
@@ -105,6 +108,53 @@ def test_a_receipt_is_read_only_by_its_account_and_the_queue_is_bounded(service)
         service.submit(7, ["account:7"], lambda: True, {"request_id": "one-too-many"})
     assert full.value.status == 429
     assert service.photo_jobs.calls == [], "nothing queued ever reached the photo service"
+
+
+def test_compiled_studio_files_keep_their_receipt_and_account_gate(service):
+    request = service.submit_compute(7, ["account:7"], lambda: True, {
+        "request_id": "studio-d20", "operation": "studio.scene-physics",
+        "arguments": {"capture": {"revision": 7, "state": {}},
+                      "spring_material": {"node_radius_m": .001, "density": 1., "stiffness": 1e-5, "damping": 0.}}})
+    entry = service.entries[request["compute_id"]]
+    files = {"scene.capture.json": '{"revision":7}',
+             "studio.manifest.json": '{"schema":"compiled"}',
+             "studio.wgsl": "@compute @workgroup_size(1) fn main() {}\n"}
+    receipt = {"schema": "turing.studio-compiled-candidate.v1", "stage": "compiled-not-executed",
+               "capture": "scene.capture.json", "manifest": "studio.manifest.json",
+               "files": {name: {"bytes": len(value.encode()), "sha256": hashlib.sha256(value.encode()).hexdigest()}
+                         for name, value in files.items()}}
+    product = {"schema": studio_scene_operation.PRODUCT_SCHEMA, "receipt": receipt, "files": files}
+    entry.result = service._physics_commit(entry, product)
+    entry.end("committed")
+    stored = service.product(7, entry.id)
+    assert stored["manifestUrl"] == f"/api/compute/requests/{entry.id}/files/studio.manifest.json"
+    assert service.product_file(7, entry.id, "studio.wgsl") == files["studio.wgsl"].encode()
+    with pytest.raises(studio_pictures.PictureError) as hidden:
+        service.product_file(8, entry.id, "studio.wgsl")
+    assert hidden.value.status == 404
+    with pytest.raises(studio_pictures.PictureError):
+        service.product_file(7, entry.id, "other.wgsl")
+    tampered = {**product, "files": {**files, "studio.wgsl": "changed"}}
+    with pytest.raises(ValueError, match="differs"):
+        studio_scene_operation.validate_compiled_bundle(tampered)
+
+
+def test_large_studio_capture_crosses_the_bounded_nodus_queue_without_changing_its_bytes(service, monkeypatch):
+    capture = {"revision": 7, "state": {"mesh": "a" * (33 * 1024 * 1024)}}
+    raw = json.dumps(capture, separators=(",", ":")).encode()
+    compressed = base64.b64encode(gzip.compress(raw)).decode("ascii")
+    arguments = {"capture_gzip_b64": compressed, "capture_sha256": hashlib.sha256(raw).hexdigest(),
+                 "spring_material": {"node_radius_m": .0005, "density": 1200., "stiffness": 1., "damping": .0002}}
+    receipt = service.submit_compute(7, ["account:7"], lambda: True, {
+        "request_id": "large-studio", "operation": "studio.scene-physics", "arguments": arguments})
+    request = service.entries[receipt["compute_id"]].request
+    assert len(json.dumps(request).encode()) < 1024 * 1024
+    assert studio_scene_operation.decode_capture(request) == capture
+    with pytest.raises(ValueError, match="SHA-256"):
+        studio_scene_operation.decode_capture({**request, "capture_sha256": "0" * 64})
+    monkeypatch.setattr(studio_scene_operation, "MAX_CAPTURE_BYTES", 1024)
+    with pytest.raises(ValueError, match="expanded budget"):
+        studio_scene_operation.decode_capture(request)
 
 
 def test_the_real_nodus_round_trip_when_the_library_is_named(tmp_path):

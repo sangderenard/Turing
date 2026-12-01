@@ -15,7 +15,7 @@ def declared_exports():
     tree = ast.parse((WEB.parent / "web_export.py").read_text(encoding="utf-8"))
     return {item.value for node in ast.walk(tree)
             if isinstance(node, ast.For) and isinstance(node.target, ast.Name)
-            and node.target.id == "name" and isinstance(node.iter, ast.Tuple)
+            and node.target.id in {"name", "asset"} and isinstance(node.iter, ast.Tuple)
             for item in node.iter.elts if isinstance(item, ast.Constant)
             and isinstance(item.value, str)}
 

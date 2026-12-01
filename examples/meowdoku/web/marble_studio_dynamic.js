@@ -66,6 +66,8 @@ export function studioDisplayedPose(subject) {
 
 export function studioDisplayedStart(capture,frame,pad=2) {
   const scene=visible(capture,frame),pose=studioDisplayedPose(scene.subject),motion=scene.subject.motion;
+  if(scene.authoring?.object?.design?.["base-shape"]!=="marble")
+    throw new Error("The native spherical particle law requires an authored marble");
   if(Math.abs(pose.radius*frame.unitM-frame.radiusM)>32*2**-23*frame.radiusM)
     throw new Error("Displayed and native physical radii differ");
   if(!motion||motion.mode!=="off"||!motion.velocityM||!motion.angularVelocity)
@@ -114,6 +116,93 @@ export function studioDisplayedDynamicGeometry(capture,frame,runtime,{maxTriangl
   const pose={position:frame.toStudio(Array.from(points.subarray(0,3))),quaternion,
     radiusM:Math.fround(frame.radiusM),angularVelocity:finiteVector(rotation.omega,3,"Displayed spin"),frame:f,step};
   return geometryForPose(capture,frame,pose,{step,seconds:step*manifest.law.dt},maxTriangles,"display-recording-sample");
+}
+
+// The closed exterior is the contact graph. The D20's open dye/mark meshes
+// retain their exact authored vertices and follow the graph's measured body
+// transform; only exterior triangles deform with their actual graph nodes.
+function graphBodyPose(graph,points,scene,frame) {
+  const rest=graph.restVertices;
+  if(!Array.isArray(rest)||rest.length!==graph.nodes||
+      rest.some(p=>!Array.isArray(p)||p.length!==3||!p.every(Number.isFinite)))
+    throw new Error("Compiled graph needs exact exterior rest positions");
+  const centre=[0,0,0],restCentre=[0,0,0];
+  for(let i=0;i<graph.nodes;i++)for(let k=0;k<3;k++){
+    restCentre[k]+=rest[i][k];centre[k]+=points[i*5+k];
+  }
+  for(let k=0;k<3;k++){restCentre[k]/=graph.nodes;centre[k]/=graph.nodes;}
+  const s=Array.from({length:3},()=>[0,0,0]);
+  for(let i=0;i<graph.nodes;i++)for(let a=0;a<3;a++)for(let b=0;b<3;b++)
+    s[a][b]+=(rest[i][a]-restCentre[a])*(points[i*5+b]-centre[b]);
+  const [[xx,xy,xz],[yx,yy,yz],[zx,zy,zz]]=s;
+  const n=[[xx+yy+zz,yz-zy,zx-xz,xy-yx],
+           [yz-zy,xx-yy-zz,xy+yx,zx+xz],
+           [zx-xz,xy+yx,-xx+yy-zz,yz+zy],
+           [xy-yx,zx+xz,yz+zy,-xx-yy+zz]];
+  const seed=studioDisplayedPose(scene.subject).quaternion;
+  let q=[seed[3],seed[0],seed[1],seed[2]];
+  for(let iteration=0;iteration<32;iteration++){
+    const next=n.map(row=>dot(row,q)),length=Math.hypot(...next);
+    if(!(length>0)||!Number.isFinite(length))throw new Error("Exterior graph lost its measured orientation");
+    q=next.map(v=>v/length);
+  }
+  const rotation=rotationMatrix(q),translation=centre.map((v,k)=>v-dot(rotation[k],restCentre));
+  return {rotation,translation};
+}
+
+export function studioGraphDynamicGeometry(capture,frame,graph,points,{step,seconds},{maxTriangles=100000}={}) {
+  const scene=visible(capture,frame),source=scene.subject.faces;
+  const exteriorStart=graph?.exteriorStart??0;
+  if(!graph||!Number.isSafeInteger(graph.nodes)||graph.nodes<4||
+      !Number.isSafeInteger(exteriorStart)||exteriorStart<0||exteriorStart>=source?.length||
+      !Array.isArray(graph.triangles)||graph.triangles.length!==source.length-exteriorStart||
+      !Array.isArray(graph.sourceTriangleIds)||graph.sourceTriangleIds.length!==graph.triangles.length||
+      !(points instanceof Float32Array)||points.length!==graph.nodes*5||
+      !Number.isSafeInteger(step)||step<1||!Number.isFinite(seconds)||seconds<0||
+      !Number.isSafeInteger(maxTriangles)||maxTriangles<1||source.length+scene.ray.material_ids.length>maxTriangles)
+    throw new Error("Displayed graph needs its complete compiled topology, node sample and bounded scene");
+  const nodes=[];
+  for(let i=0;i<graph.nodes;i++) {
+    const row=points.subarray(i*5,i*5+5);
+    // Word 3 carries packed RGBA bits, so its float interpretation may be NaN.
+    // Only world position and the numeric metadata word are scalar values.
+    if(![0,1,2,4].every(k=>Number.isFinite(row[k]))||row[4]<50)
+      throw new Error(`Compiled graph node ${i} has invalid position or metadata`);
+    nodes.push(frame.toStudio([row[0],row[1],row[2]]));
+  }
+  const faces=[],vertices=[],normals=[],ids=[],origin=scene.frame.rayOriginM;
+  const body=exteriorStart?graphBodyPose(graph,points,scene,frame):null;
+  for(let i=0;i<source.length;i++) {
+    const original=source[i],shellIndex=i-exteriorStart,triangle=shellIndex>=0?graph.triangles[shellIndex]:null;
+    if((shellIndex>=0&&(graph.sourceTriangleIds[shellIndex]!==`subject:${i}`||
+        !Array.isArray(triangle)||triangle.length!==3||new Set(triangle).size!==3||
+        triangle.some(v=>!Number.isSafeInteger(v)||v<0||v>=nodes.length)))||
+        !Number.isInteger(original[3])||original[3]<0||original[3]>=scene.ray.pbr.length/16)
+      throw new Error(`Compiled graph triangle ${i} differs from the authored subject`);
+    let points_,faceNormals;
+    if(triangle){
+      points_=triangle.map(v=>nodes[v]);
+      const [a,b,c]=points_,u=b.map((v,k)=>v-a[k]),v=c.map((x,k)=>x-a[k]);
+      const raw=cross(u,v),length=Math.hypot(...raw);
+      if(!(length>0)||!Number.isFinite(length))throw new Error(`Compiled graph triangle ${i} collapsed`);
+      const normal=raw.map(x=>x/length);faceNormals=[normal,normal,normal];
+    }else {
+      points_=original.slice(0,3).map(p=>frame.toStudio(body.translation.map((v,k)=>v+dot(body.rotation[k],p.map(x=>x*frame.radiusM)))));
+      faceNormals=original[4].map(n=>matvec(body.rotation,finiteVector(n,3,"Interior normal")));
+    }
+    const face=[...points_,original[3],faceNormals,...structuredClone(original.slice(5))];
+    faces.push(face);ids.push(original[3]);
+    for(let j=0;j<3;j++) {
+      const point=points_[j];
+      vertices.push(...point.map((x,k)=>x*frame.unitM+origin[k]));
+      normals.push(...faceNormals[j]);
+    }
+  }
+  return immutable({schema:"turing.studio-dynamic-geometry.v1",revision:capture.revision,step,seconds,
+    poseSource:"compiled-spring-graph-sample",nativeFrame:{unitM:frame.unitM,originM:[...frame.originM]},
+    rayOriginM:[...origin],subject:{id:scene.subject.id,pose:null,model:null,faces,
+      ray:{vertices,normals,material_ids:ids}},staticRay:structuredClone(scene.ray),
+    triangleSources:structuredClone(scene.triangleSources),camera:structuredClone(scene.camera)});
 }
 
 function geometryForPose(capture,frame,pose,handoff,maxTriangles,poseSource) {

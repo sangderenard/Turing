@@ -38,6 +38,7 @@ class StudioSourcePart:
     closed: bool
     convex: bool
     source_indices: tuple
+    contact_group: str = "environment"
 
 
 @dataclass(frozen=True)
@@ -51,11 +52,13 @@ class StudioVisibleBake:
     room: tuple
     radius_m: float
     subject_center_m: tuple
+    subject_kind: str
+    subject_mesh: StudioMeshBake
     parts: tuple
     mesh: StudioMeshBake
 
     @classmethod
-    def from_capture(cls, capture, *, max_triangles=100000):
+    def from_capture(cls, capture, *, max_triangles=None):
         # Canonical detached ownership. Later caller edits cannot mutate a bake.
         raw = json.dumps(capture, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         value = json.loads(raw)
@@ -68,20 +71,25 @@ class StudioVisibleBake:
             raise ValueError("the displayed Studio metre reference is missing")
         ray_origin = _vector(state["frame"].get("rayOriginM"), 3, "ray origin")
         bounds = state.get("room")
-        if not isinstance(bounds, dict):
-            raise ValueError("the rendered containing room is absent")
-        low = _vector([bounds.get(k) for k in ("leftX", "floorY", "backZ")], 3, "room low")
-        high = _vector([bounds.get(k) for k in ("rightX", "ceilingY", "frontZ")], 3, "room high")
-        if any(a >= b for a, b in zip(low, high)):
-            raise ValueError("invalid displayed room bounds")
-        origin = (0., (1-low[1])*unit, 0.)
+        if bounds is None:
+            low = high = None
+            origin = (0., 0., 0.)
+        else:
+            if not isinstance(bounds, dict):
+                raise ValueError("invalid displayed room")
+            low = _vector([bounds.get(k) for k in ("leftX", "floorY", "backZ")], 3, "room low")
+            high = _vector([bounds.get(k) for k in ("rightX", "ceilingY", "frontZ")], 3, "room high")
+            if any(a >= b for a, b in zip(low, high)):
+                raise ValueError("invalid displayed room bounds")
+            origin = (0., (1-low[1])*unit, 0.)
         native = lambda p: tuple(v*unit+origin[k] for k, v in enumerate(p))
         subject = state.get("subject", {})
         radius = subject.get("radius")
         if type(radius) not in (int, float) or not .0001 <= radius*unit <= .2:
             raise ValueError("displayed physical marble radius must be 0.1..200 mm")
-        if state.get("authoring", {}).get("object", {}).get("design", {}).get("base-shape") != "marble":
-            raise ValueError("the native spherical law requires an authored marble")
+        subject_kind = state.get("authoring", {}).get("object", {}).get("design", {}).get("base-shape")
+        if not isinstance(subject_kind, str) or not subject_kind:
+            raise ValueError("the displayed subject needs an authored shape identity")
         center = native(_vector(subject.get("position"), 3, "displayed subject position"))
         model = _vector(subject.get("model"), 16, "displayed subject model")
         if tuple(model[12:15]) != tuple(subject["position"]):
@@ -107,11 +115,14 @@ class StudioVisibleBake:
             seen.add(ident)
             if type(part.get("closed")) is not bool or type(part.get("convex")) is not bool:
                 raise ValueError(f"{ident}: authored topology metadata is missing")
+            contact_group=part.get("contactGroup", "environment")
+            if not isinstance(contact_group,str) or not contact_group:
+                raise ValueError(f"{ident}: contact group must be a nonempty name")
             indices = []
             if not part.get("faces"):
                 raise ValueError(f"{ident}: empty source component")
             for ti, face in enumerate(part["faces"]):
-                if len(faces) >= max_triangles:
+                if max_triangles is not None and len(faces) >= max_triangles:
                     raise ValueError("complete scene exceeds declared triangle capacity")
                 if len(face) < 5 or type(face[3]) is not int or not 0 <= face[3] < len(pbr)//16:
                     raise ValueError(f"{ident}: missing triangle material or normal identity")
@@ -126,18 +137,20 @@ class StudioVisibleBake:
                 expected_ids.append(face[3]);expected_sources.append({"partId":ident,"bodyId":body,"triangle":ti})
             if part.get("firstTriangle") != indices[0] or part.get("triangleCount") != len(indices):
                 raise ValueError(f"{ident}: source triangle ranges differ from displayed order")
-            parts.append(StudioSourcePart(ident,body,part.get("construction",""),part["closed"],part["convex"],tuple(indices)))
+            parts.append(StudioSourcePart(ident,body,part.get("construction",""),part["closed"],part["convex"],tuple(indices),contact_group))
         if ray.get("vertices") != expected_vertices or ray.get("normals") != expected_normals or ray.get("material_ids") != expected_ids or state.get("triangleSources") != expected_sources:
             raise ValueError("ray geometry/material/source identities differ from the captured Studio faces")
         subject_faces=subject.get("faces")
-        if not isinstance(subject_faces,list) or not subject_faces or len(subject_faces)+len(faces)>max_triangles:
+        if not isinstance(subject_faces,list) or not subject_faces or (max_triangles is not None and len(subject_faces)+len(faces)>max_triangles):
             raise ValueError("complete subject geometry is missing or exceeds scene capacity")
-        subject_vertices,subject_ids=[],[]
+        subject_vertices,subject_ids,subject_local_faces=[],[],[]
         for face in subject_faces:
             if len(face)<5 or type(face[3]) is not int or not 0<=face[3]<len(pbr)//16 or len(face[4])!=3:
                 raise ValueError("complete subject triangle material/normal identity is required")
+            local_points=[]
             for point in face[:3]:
                 x,y,z=_vector(point,3,"subject vertex")
+                local_points.append((x*radius*unit,y*radius*unit,z*radius*unit))
                 world=(model[0]*x+model[4]*y+model[8]*z+model[12],
                        model[1]*x+model[5]*y+model[9]*z+model[13],
                        model[2]*x+model[6]*y+model[10]*z+model[14])
@@ -145,13 +158,77 @@ class StudioVisibleBake:
             for normal in face[4]:
                 _vector(normal,3,"subject normal")
             subject_ids.append(face[3])
+            subject_local_faces.append([*local_points,face[3]])
         if subject.get("ray",{}).get("vertices")!=subject_vertices or subject.get("ray",{}).get("material_ids")!=subject_ids:
             raise ValueError("subject ray geometry differs from the displayed source mesh and model")
         frame_data = {"unitM":unit,"originM":origin}
         frame_id = "studio-native:" + hashlib.sha256(json.dumps(frame_data,sort_keys=True).encode()).hexdigest()
-        mesh = StudioMeshBake.from_faces(faces,source_ids=sources,frame_id=frame_id,max_triangles=max_triangles)
+        mesh = StudioMeshBake.from_faces(faces,source_ids=sources,frame_id=frame_id,max_triangles=len(faces))
+        subject_mesh = StudioMeshBake.from_faces(subject_local_faces,
+            source_ids=[f"subject:{i}" for i in range(len(subject_local_faces))],
+            frame_id=frame_id+":subject-local",max_triangles=len(subject_local_faces))
         return cls(revision,raw,hashlib.sha256(raw).hexdigest(),unit,origin,ray_origin,
-                   (native(low),native(high)),radius*unit,center,tuple(parts),mesh)
+                   (native(low),native(high)) if low is not None else None,
+                   radius*unit,center,subject_kind,subject_mesh,tuple(parts),mesh)
+
+    def spring_graph_state(self, contact_radius_m):
+        """Seed every exact exterior graph node from the displayed rigid pose.
+
+        Contact radius is supplied by the authored material contract. The
+        source faces and their graph indices remain separate and unchanged.
+        """
+        import numpy as np
+        from meowdoku import fountain3d as F
+
+        if not math.isfinite(contact_radius_m) or not 0 < contact_radius_m <= self.radius_m:
+            raise ValueError("an authored positive exterior-node contact radius is required")
+        subject=json.loads(self.capture_json)["state"]["subject"]
+        model=subject["model"]
+        radius=subject["radius"]
+        motion=subject.get("motion")
+        if not isinstance(motion,dict) or motion.get("mode")!="off":
+            raise ValueError("the spring graph requires the displayed motion-off seed")
+        velocity=_vector(motion.get("velocityM"),3,"displayed velocity")
+        angular=_vector(motion.get("angularVelocity"),3,"displayed angular velocity")
+        age=motion.get("age")
+        if type(age) not in (int,float) or not math.isfinite(age) or age<0:
+            raise ValueError("displayed graph age is missing")
+        if self.subject_kind == "d20":
+            # The displayed D20's last Phong partition is its closed exterior.
+            # Raised marks and dye inclusions precede it and have open edges;
+            # they are render geometry, not contact nodes. Keep their original
+            # faces in the capture and let the display adapter carry them with
+            # the graph's measured body motion.
+            layout=subject.get("phong", {})
+            start,outer=layout.get("interiorCount"),layout.get("glassCount")
+            if (type(start) is not int or type(outer) is not int or start<0 or outer<1
+                    or start+outer!=len(self.subject_mesh.triangles)):
+                raise ValueError("D20 exterior partition differs from the displayed subject")
+            shell=StudioMeshBake.from_faces(
+                [[*triangle, material] for triangle,material in zip(
+                    self.subject_mesh.triangles[start:],self.subject_mesh.material_ids[start:])],
+                source_ids=self.subject_mesh.source_ids[start:],
+                frame_id=self.subject_mesh.frame_id+":exterior",max_triangles=outer)
+            graph=shell.indexed_surface(identity_scale=self.radius_m).with_diametral_struts()
+        else:
+            graph=self.subject_mesh.indexed_surface(identity_scale=self.radius_m)
+        count=len(graph.vertices)
+        columns={name:np.zeros(count,dtype=np.float32) for name in F.STATE}
+        for i,local in enumerate(graph.vertices):
+            offset=tuple(sum(model[4*j+k]/radius*local[j] for j in range(3)) for k in range(3))
+            position=tuple(self.subject_center_m[k]+offset[k] for k in range(3))
+            spin=(angular[1]*offset[2]-angular[2]*offset[1],
+                  angular[2]*offset[0]-angular[0]*offset[2],
+                  angular[0]*offset[1]-angular[1]*offset[0])
+            for k,name in enumerate("xyz"):
+                columns[name][i]=position[k]
+                columns["v"+name][i]=velocity[k]+spin[k]
+                columns["w"+name][i]=angular[k]
+            columns["age"][i]=age
+            columns["rs"][i]=contact_radius_m
+        if any(not np.all(np.isfinite(values)) for values in columns.values()):
+            raise ValueError("displayed spring state exceeds finite native float32")
+        return graph,columns
 
     def convex_packet(self):
         """Real existing native product input; refuses any omitted component.
@@ -159,6 +236,8 @@ class StudioVisibleBake:
         Feature-manifold and authored compound-union admission can extend this
         boundary later. A BVH bake alone never implies physics is ready.
         """
+        if self.subject_kind != "marble":
+            raise ValueError("the native spherical law requires an authored marble")
         admissions, blockers, bodies = [], [], {}
         room_parts = []
         for part in self.parts:
@@ -187,6 +266,57 @@ class StudioVisibleBake:
         return packet
 
     def feature_packet(self):
+        """Spherical-law packet; never pass a die through the marble product."""
+        if self.subject_kind != "marble":
+            raise ValueError("the native spherical law requires an authored marble")
+        return self.scene_feature_packet()
+
+    def scene_triangle_packet(self):
+        """Retain every displayed source triangle for two-sided nearest contact.
+
+        This mode does not demand a conforming union from overlapping fixtures
+        or an imported mesh. Its unsigned nearest-surface force is exact for a
+        particle outside a union, while inside-solid recovery is not asserted.
+        """
+        import numpy as np
+        from meowdoku.studio_mesh_environment import StudioTriangleSoupEnvironment,SOUP_CONTACT_MODEL
+
+        room_parts=[p for p in self.parts if p.construction=="inward-room-plane"]
+        if self.room is not None:
+            self._verify_room(room_parts)
+        elif room_parts:
+            raise ValueError("room faces require displayed room bounds")
+        records=[]
+        for part in self.parts:
+            if part.construction=="inward-room-plane":continue
+            vertices=[];lookup={};triangles=[];rounding=0.0
+            for index in part.source_indices:
+                tri=[]
+                for point in self.mesh.triangles[index]:
+                    rounded=tuple(float(np.float32(v)) for v in point)
+                    rounding=max(rounding,*(abs(v-w) for v,w in zip(point,rounded)))
+                    if rounded not in lookup:lookup[rounded]=len(vertices);vertices.append(rounded)
+                    tri.append(lookup[rounded])
+                triangles.append(tri)
+            records.append({"id":part.id,"bodyId":part.body_id,"contactGroup":part.contact_group,"closed":False,"convex":False,
+                "vertices":[list(v) for v in vertices],"triangles":triangles,
+                "materialIds":[self.mesh.material_ids[i] for i in part.source_indices],
+                "sourceTriangleIds":[self.mesh.source_ids[i] for i in part.source_indices],
+                "sourceProvenance":{"sourcePartId":part.id,"authoredBodyId":part.body_id,
+                    "authoredClosed":part.closed,"authoredConstruction":part.construction,
+                    "meshDigest":self.mesh.digest,"sourceTriangleIndices":list(part.source_indices),
+                    "contactRule":"nearest-two-sided-source-triangle",
+                    "maxCoordinateRounding":rounding}})
+        packet={"schema":SCHEMA,"contact_model":SOUP_CONTACT_MODEL,
+            "frame":{"unitM":self.unit_m,"originM":list(self.origin_m)},
+            "room":{"low":list(self.room[0]),"high":list(self.room[1])} if self.room is not None else None,
+            "parts":records,
+            "sourceCaptureDigest":self.capture_digest,"sourceMeshDigest":self.mesh.digest,
+            "sourceRevision":self.revision}
+        StudioTriangleSoupEnvironment(packet)
+        return packet
+
+    def scene_feature_packet(self):
         """Admit complete current-source bodies through native local features.
 
         Verified axis-aligned furniture uses its exact exterior union. Other
@@ -298,7 +428,7 @@ class StudioVisibleBake:
                 raise ValueError("the rendered room does not cover every declared wall exactly once")
 
 
-def build_visible_scene(capture,root,*,wasm=False):
+def build_visible_scene(capture,root,*,wasm=False,spring_material=None):
     """Explicit isolated capture -> whole bake -> admitted native product.
 
     This does not execute physics, install renderers, publish files, or report
@@ -310,17 +440,37 @@ def build_visible_scene(capture,root,*,wasm=False):
     """
     from meowdoku.studio_physics_build import build
     snapshot=StudioVisibleBake.from_capture(capture)
-    packet=snapshot.feature_packet()  # complete admission before compilation
-    directory=Path(root)/snapshot.capture_digest
+    if snapshot.subject_kind=="marble":
+        packet=snapshot.scene_triangle_packet()
+        radius,pad,active=snapshot.radius_m,2,1
+        spring_args={}
+    else:
+        if not isinstance(spring_material,dict) or set(spring_material)!={"node_radius_m","density","stiffness","damping"}:
+            raise ValueError("non-spherical Studio motion requires an explicit spring material contract")
+        radius=spring_material["node_radius_m"]
+        graph,state=snapshot.spring_graph_state(radius)
+        packet=snapshot.scene_triangle_packet()
+        pad=active=len(graph.vertices)
+        spring_args={"spring_surface":graph,"initial_state":state,
+                     "spring_stiffness":spring_material["stiffness"],
+                     "spring_damping":spring_material["damping"],
+                     "spring_density":spring_material["density"],
+                     "spring_exterior_start":len(snapshot.subject_mesh.triangles)-len(graph.triangles),
+                     "indexed_contact":True}
+    # Complete scene admission precedes the expensive compiler and any output.
+    material_digest=("-"+hashlib.sha256(json.dumps(spring_material,sort_keys=True,allow_nan=False).encode()).hexdigest()[:20]
+                     if spring_args else "")
+    directory=Path(root)/(snapshot.capture_digest+material_digest)
     directory.mkdir(parents=True,exist_ok=False)
     try:
-        manifest=build(packet,directory,radius=snapshot.radius_m,pad=2,active=1,wasm=wasm)
+        manifest=build(packet,directory,radius=radius,pad=pad,active=active,wasm=wasm,**spring_args)
         (directory/"scene.capture.json").write_bytes(snapshot.capture_json)
         (directory/"scene.mesh.json").write_text(json.dumps(snapshot.mesh.to_data(),allow_nan=False),encoding="utf-8")
         (directory/"scene.rigid.json").write_text(json.dumps(packet,allow_nan=False),encoding="utf-8")
         record=manifest["sizes"]["studio"]
         receipt={"schema":"turing.studio-compiled-candidate.v1","stage":"compiled-not-executed",
             "sourceRevision":snapshot.revision,"captureDigest":snapshot.capture_digest,"meshDigest":snapshot.mesh.digest,
+            "subjectMotionModel":"spring-graph-v1" if spring_args else "single-marble-v1",
             "manifest":f"studio_physics_{record['source_digest']}.manifest.json",
             "rigidScene":"scene.rigid.json","capture":"scene.capture.json","wholeMesh":"scene.mesh.json",
             "nativeStepRequired":True,"rendererStagingRequired":True,"revisionCheckRequired":True}
@@ -328,6 +478,7 @@ def build_visible_scene(capture,root,*,wasm=False):
         # in the browser. A stale HTTP response or mutated local artifact must
         # not pair one capture with another product during hidden preparation.
         names=[receipt[key] for key in ("manifest","rigidScene","capture","wholeMesh")]+[record["wgsl"]]
+        if manifest.get("indexed_contact"):names.append(manifest["indexed_contact"]["wgsl"])
         if wasm:names.extend([record["wasm"],record["wasm_abi"]])
         receipt["files"]={name:{"sha256":hashlib.sha256((directory/name).read_bytes()).hexdigest(),
                                 "bytes":(directory/name).stat().st_size} for name in names}

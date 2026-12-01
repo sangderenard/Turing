@@ -132,8 +132,21 @@ def test_fixture_mesh_uses_selected_budget_above_old_5000_cap(live):
 def test_fixture_config_still_has_independent_byte_bound():
     import struct
     # Header admission precedes JSON parsing or allocations for geometry.
-    raw = b"MRP1" + struct.pack("<III", 2 * 1024 * 1024 + 1, 1, 0)
+    raw = b"MRP1" + struct.pack("<III", photos.MAX_CONFIG_WITH_FIXTURES + 1, 1, 0)
     with pytest.raises(photos.PhotoError, match="invalid MRP1 header"):
+        photos.decode_upload(raw, None)
+    config = b'{"padding":"' + b'x' * photos.MAX_METADATA_BYTES + b'"}'
+    raw = b"MRP1" + struct.pack("<III", len(config), 1, 0) + config + b'\0' * 76
+    with pytest.raises(photos.PhotoError, match="metadata exceeds the size limit"):
+        photos.decode_upload(raw, None)
+
+
+def test_dragon_sized_mesh_reaches_payload_validation():
+    import struct
+    count = 871_306
+    assert photos.MAX_UPLOAD_BYTES >= 16 + 76 * count + photos.MAX_CONFIG_WITH_FIXTURES
+    raw = b"MRP1" + struct.pack("<III", 2, count, 0) + b"{}"
+    with pytest.raises(photos.PhotoError, match="payload length does not match"):
         photos.decode_upload(raw, None)
 
 

@@ -20,7 +20,7 @@ import select
 import threading
 import time
 
-from meowdoku import studio_agent, studio_product_nodus as adapter
+from meowdoku import studio_agent, studio_product_nodus as adapter, studio_scene_operation
 
 SCHEMA = "turing.studio-agent-request.v1"
 RID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -100,6 +100,8 @@ class NodusComputeRequests:
         declared = {
             "studio.ray-photo": ComputeOperation("photo_submit", lambda args: self._studio_request(args, "ray-payload"), products.build, self._photo_commit),
             "studio.scene": ComputeOperation("photo_submit", lambda args: self._studio_request(args, "scene"), products.build, self._product_commit),
+            "studio.scene-physics": ComputeOperation("photo_submit", self._physics_request,
+                                                      studio_scene_operation.build_scene_request, self._physics_commit),
         }
         for name, operation in (operations or {}).items():
             if name in declared or not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", name) or not isinstance(operation, ComputeOperation):
@@ -145,6 +147,19 @@ class NodusComputeRequests:
         if "settings" not in arguments and self.products.defaults is None:
             raise PictureError("settings are required: this host has no baked defaults")
         return {"schema": SCHEMA, "operation": operation, **arguments}
+
+    @staticmethod
+    def _physics_request(arguments):
+        if (not isinstance(arguments, dict) or
+                set(arguments) not in ({"capture", "spring_material"},
+                                       {"capture_gzip_b64", "capture_sha256", "spring_material"})
+                or ("capture" in arguments and not isinstance(arguments["capture"], dict))
+                or ("capture_gzip_b64" in arguments and
+                    (not isinstance(arguments["capture_gzip_b64"], str)
+                     or not isinstance(arguments["capture_sha256"], str)))
+                or arguments["spring_material"] is not None and not isinstance(arguments["spring_material"], dict)):
+            raise PictureError("scene physics needs an exact capture and spring material")
+        return {"schema": studio_scene_operation.SCHEMA, **arguments}
 
     def capability(self, operation):
         declaration = self.operations.get(operation) if isinstance(operation, str) else None
@@ -214,6 +229,31 @@ class NodusComputeRequests:
         except FileNotFoundError as error:
             raise PictureError("compute product has expired", 404) from error
 
+    def product_file(self, account_id, compute_id, name):
+        receipt = self.status(account_id, compute_id)
+        if receipt.get("operation") != "studio.scene-physics":
+            raise PictureError("compiled Studio file not found", 404)
+        product = self.product(account_id, compute_id)
+        if name not in product.get("files", {}):
+            raise PictureError("compiled Studio file not found", 404)
+        studio_scene_operation.validate_compiled_bundle({key: product[key] for key in ("schema", "receipt", "files")})
+        return product["files"][name].encode("utf-8")
+
+    def _physics_commit(self, entry, product):
+        studio_scene_operation.validate_compiled_bundle(product)
+        receipt = product["receipt"]
+        manifest = receipt["manifest"]
+        value = {**product, "manifestUrl": f"/api/compute/requests/{entry.id}/files/{manifest}"}
+        directory = self.product_directory / str(entry.account_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / (entry.id + ".json")
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(value, allow_nan=False), encoding="utf-8")
+        temporary.replace(path)
+        return {"product_url": "/api/compute/requests/" + entry.id + "/product",
+                "sha256": receipt["files"][manifest]["sha256"],
+                "content_type": "application/json"}
+
     def _product_commit(self, entry, product):
         # Reuse Studio's exact bounded blob envelope; no ray job is implied.
         studio_agent.product_bytes(product)
@@ -251,6 +291,10 @@ class NodusComputeRequests:
             return self.operations[context["operation"]].build(request)
         except studio_agent.StudioAgentError as error:
             return {"error": str(error)[:2048]}
+        except Exception as error:
+            if context["operation"] != "studio.scene-physics":
+                raise
+            return {"error": f"{type(error).__name__}: {error}"[:2048]}
 
     def _dispatch(self, loan):
         return self.dispatcher.dispatch(loan)

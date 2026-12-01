@@ -23,28 +23,29 @@ export function studioPhysicsFrame({scale, radiusMm, tableEnabled, room}) {
 // current world pose. Never re-evaluate a saved Exposure profile to seed it.
 export function studioCapturedPhysicsFrame(capture) {
   const state=capture?.state,unitM=state?.frame?.unitM,radius=state?.subject?.radius;
-  if(state?.schema!=="turing.studio-visible-scene.v1"||state.channel!=="studio"||!state.room||
+  if(state?.schema!=="turing.studio-visible-scene.v1"||state.channel!=="studio"||
       !Number.isFinite(unitM)||unitM<=0||!Number.isFinite(radius)||radius<=0)
     throw new Error("A displayed Studio room and subject scale are required");
-  if(state.authoring?.object?.design?.["base-shape"]!=="marble")
-    throw new Error("The native spherical particle law requires an authored marble");
   const center=vector(state.subject.position,3,"Displayed subject position");
   return nativeFrame({unitM,radiusM:radius*unitM,subjectRadius:radius,subjectCenter:center},state.room);
 }
 
 function nativeFrame(transform,room) {
-  const low = [room.leftX,room.floorY,room.backZ], high = [room.rightX,room.ceilingY,room.frontZ];
-  vector(low,3,"Room lower bound"); vector(high,3,"Room upper bound");
-  if (low.some((v,i)=>v >= high[i])) throw new RangeError("Invalid Studio room bounds");
+  const low=room?[room.leftX,room.floorY,room.backZ]:null;
+  const high=room?[room.rightX,room.ceilingY,room.frontZ]:null;
+  if(room) {
+    vector(low,3,"Room lower bound"); vector(high,3,"Room upper bound");
+    if (low.some((v,i)=>v >= high[i])) throw new RangeError("Invalid Studio room bounds");
+  }
   // Translation avoids the existing law's parked (0,0,0) sentinel and fixed
   // Y-grid origin. It is independent of marble size in a fixed Studio rig.
   // Axes are identical Y-up right-handed frames, so quaternion/spin need no
   // reflection, quarter-turn or radius-dependent adaptation.
-  const originM = [0,(1-room.floorY)*transform.unitM,0];
+  const originM = room?[0,(1-room.floorY)*transform.unitM,0]:[0,0,0];
   const toNative = point => vector(point,3,"Studio point").map((v,i)=>v*transform.unitM+originM[i]);
   const toStudio = point => vector(point,3,"Native point").map((v,i)=>(v-originM[i])/transform.unitM);
   return {...transform, originM, toNative, toStudio,
-    room: {low:toNative(low),high:toNative(high)}};
+    room: room?{low:toNative(low),high:toNative(high)}:null};
 }
 
 export function studioRigidPacket(frame, parts) {
@@ -66,7 +67,7 @@ export function studioNativeStart(frame, {position=frame.subjectCenter,
   const q=vector(quaternion,4,"Orientation");
   if (Math.abs(Math.hypot(...q)-1)>1e-6) throw new RangeError("Orientation must be a unit quaternion");
   if (!Number.isFinite(age) || age < 0) throw new RangeError("Invalid native age");
-  if (p.some((value,i)=>value-frame.radiusM < frame.room.low[i]-1e-12 ||
+  if (frame.room && p.some((value,i)=>value-frame.radiusM < frame.room.low[i]-1e-12 ||
       value+frame.radiusM > frame.room.high[i]+1e-12))
     throw new RangeError("The marble does not fit inside this Studio room at its displayed pose");
   const values=[...p,...v,...w,age,frame.radiusM];

@@ -52,7 +52,10 @@ import {validateSceneMaterialEdits} from "./marble_scene_materials.js";
 import {createOpticalMaterialControls} from "./marble_studio_optical.js";
 import {restoreOpticalSurfaceRows,prepareOpticalSnapshot} from "./marble_optical_authoring.js";
 import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
+import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
+import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
+import {studioGraphDynamicGeometry,studioDisplayedDynamicGeometry} from "./marble_studio_dynamic.js";
 import {createStudioDof,dofCameraFromView,focusLensOnPoint} from "./marble_studio_dof.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
@@ -88,7 +91,7 @@ document.addEventListener("studio-lens-change", () => liveRay?.cameraChanged());
 let studioSceneRevision=0,lastStudioFrame=null;
 // Conservative edit revision catches an edit and reversal during a hidden
 // bake. Exact captured data is still compared before ownership transfers.
-for(const event of ["input","change","studio-lens-change"])document.addEventListener(event,e=>{if(!e.target?.closest?.('#camera-toolbox, #phong-capture-controls, #phong-field-categories, #camera-trigger-grid'))studioSceneRevision++;},true);
+for(const event of ["input","change","studio-lens-change"])document.addEventListener(event,e=>{if(e.target?.id!=="preview-engine"&&!e.target?.closest?.('#camera-toolbox, #phong-capture-controls, #phong-field-categories, #camera-trigger-grid'))studioSceneRevision++;},true);
 let suppliedSubjectAsset=null;
 let sceneArchive=null,importedSceneAsset=null,importedSceneMesh=null,importedSceneKey='';
 let importedSceneTransparentFaces=[];
@@ -131,7 +134,8 @@ const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserve
 const studioDof=gl?createStudioDof(gl):null;
 const phongCapture=mountPhongCapture({doc:document,canvas,gl,
   lensForFrame:({camera,view,subjectCenterM})=>focusLensOnPoint(camera,view,subjectCenterM)});
-export function startStudioPhongRecording(options){return phongCapture.start(options);}
+export function startStudioPhongRecording(options){return phongCapture.start({lockstep:true,...options});}
+let phongRecordingClock=null;
 let lastDofOptics=null;
 function dofStatus(text){const out=$("studio-dof-status");if(out&&out.textContent!==text)out.textContent=text;}
 if (!gl) message.textContent = "WebGL 2 is required for this studio";
@@ -341,7 +345,9 @@ function controlledStudioPose(target=studioOrbitTarget) {
 let lastPreviewSubjectTransform=null;
 const sim = { base:null, runtime:null, spec:null, epoch:0, map:null, cageOpaque:null, cageGlass:null,
   status:"Particle simulation loads when selected", nextFlipStep:0, flipSeconds:0, motionKey:"" };
-const simStatus=()=>{$("preview-sim-status").textContent=sim.runtime?.error?`Particle simulation error: ${sim.runtime.error}`:sim.status;};
+const scenePhysics={serial:0,controller:null,active:null,status:"Full Studio scene physics is ready to compile"};
+const simStatus=()=>{$("preview-sim-status").textContent=$("preview-engine").value==="scene-physics"?
+  (scenePhysics.active?.runtime.error??scenePhysics.status):sim.runtime?.error?`Particle simulation error: ${sim.runtime.error}`:sim.status;};
 const drive={direction:"neutral",keyboard:[0,0],active:false,input:null};
 const DRIVE={neutral:[0,0],left:[-1,0],right:[1,0],up:[0,1],down:[0,-1]};
 const chaseCamera=new MarbleChaseCamera();
@@ -403,6 +409,48 @@ function configureSimMotion() {
 }
 async function startSim() {
   throw new Error("The separate sphere course has been removed from Marble Studio; full-scene native physics must use the displayed-scene handoff.");
+}
+async function stopScenePhysics() {
+  scenePhysics.serial++;
+  scenePhysics.controller?.abort();scenePhysics.controller=null;
+  const active=scenePhysics.active;scenePhysics.active=null;
+  if(active){active.phong.release();await active.runtime.disposeAfterIdle();}
+}
+function studioSpringMaterial() {
+  const value=id=>Number($(id).value);
+  const result={node_radius_m:value("physics-node-radius-mm")/1000,
+    density:value("physics-density"),stiffness:value("physics-stiffness"),damping:value("physics-damping")};
+  if(!Number.isFinite(result.node_radius_m)||result.node_radius_m<=0||
+      !Number.isFinite(result.density)||result.density<=0||
+      !Number.isFinite(result.stiffness)||result.stiffness<=0||
+      !Number.isFinite(result.damping)||result.damping<0)
+    throw new Error("The spring graph needs finite positive radius, density and stiffness, and nonnegative damping");
+  return result;
+}
+async function startScenePhysics() {
+  const serial=++scenePhysics.serial,controller=new AbortController();
+  scenePhysics.controller=controller;
+  let prepared=null,staged=null;
+  try {
+    const capture=captureCurrentStudioScene();
+    scenePhysics.status="Compiling the exact displayed Studio scene through Nodus…";simStatus();
+    const product=await requestStudioCompiledProduct(capture,studioSpringMaterial(),{signal:controller.signal});
+    scenePhysics.status="Starting the compiled native D20 and checking its first frame…";simStatus();
+    prepared=await prepareStudioNativeCandidate({capture,compiled:product,signal:controller.signal,maxNativeSteps:256,
+      createRuntime:()=>new ComputeRuntime({onStatus:simStatus,onSamples:()=>{},onSupport:()=>{}})});
+    scenePhysics.status="Checking the native frame in Studio Phong buffers…";simStatus();
+    staged=await stageCurrentStudioPhong(capture,prepared.dynamic,{signal:controller.signal});
+    if(serial!==scenePhysics.serial||$("preview-engine").value!=="scene-physics"||
+        capture.revision!==studioSceneRevision||!staged.ready)
+      throw new Error("The displayed Studio scene changed before physics handoff");
+    scenePhysics.active={...prepared,capture,phong:staged,shown:prepared.checkpoint.frame};
+    prepared.runtime.control("continue");
+    scenePhysics.status=`Compiled full-scene motion · frame ${prepared.checkpoint.frame} · step ${prepared.checkpoint.step}`;
+    simStatus();
+  } catch(error) {
+    staged?.release();if(prepared)await prepared.runtime.disposeAfterIdle();
+    if(serial===scenePhysics.serial){scenePhysics.status=`Full-scene physics unavailable: ${error.message||error}`;simStatus();}
+  } finally {if(scenePhysics.controller===controller)scenePhysics.controller=null;}
 }
 const resetRoll=()=>{rollState={position:[0,0,0],orientation:[1,0,0,0],angularVelocity:[0,0,0]};};
 const objectStatus=(message)=>{$("object-status").textContent=message;};
@@ -1356,9 +1404,10 @@ function refreshResponseSources() {
 // simulation selection, camera change, light edit, GPU work or ray job occurs.
 function captureCurrentStudioScene() {
   const displayed=lastStudioFrame;
-  if(!displayed||displayed.engine!=="visual"||$("preview-engine").value!=="visual")
+  if(!displayed||displayed.engine!=="visual"||!["visual","scene-physics"].includes($("preview-engine").value))
     throw new Error("Current-scene capture needs a displayed Studio scene, not the compiled toy course");
-  if(displayed.revision!==studioSceneRevision||displayed.geometry!==lastGeometry||displayed.lighting!==studioRenderState("studio"))
+  if(displayed.revision!==studioSceneRevision||displayed.geometry!==lastGeometry||
+      !sameStudioTransitionState(displayed.lighting,studioRenderState("studio")))
     throw new Error("Wait for the latest Studio edit to reach its displayed frame before capturing");
   if(yaw!==displayed.orbit?.yaw||pitch!==displayed.orbit?.pitch||distance!==displayed.orbit?.distance||
       studioOrbitTarget.some((v,i)=>v!==displayed.orbit?.target[i]))
@@ -1545,11 +1594,17 @@ function controls() {
     $("chase-recenter").disabled=!isMarbleChase();
     $("preview-camera").disabled=$("preview-engine").value!=="particle";
     $("drive-pad").hidden=$("preview-engine").value!=="particle";
-    if($("preview-engine").value==="particle") {
+    if($("preview-engine").value==="scene-physics") {
+      startScenePhysics();
+    } else if($("preview-engine").value==="particle") {
       sim.status="Loading compiled particle and native containing case…";simStatus();
       startSim().catch((error)=>{sim.status=`Particle simulation unavailable: ${error.message||error}`;simStatus();});
-    } else {drive.direction="neutral";drive.input?.clear();driveGravity();sim.runtime?.sync(null);sim.status="Visual preview (cheap): object motion only";simStatus();}
+    } else {drive.direction="neutral";drive.input?.clear();driveGravity();stopScenePhysics().catch(console.error);sim.runtime?.sync(null);sim.status="Visual preview: object motion only";simStatus();}
   });
+  for(const id of ["physics-node-radius-mm","physics-density","physics-stiffness","physics-damping"])
+    $(id).addEventListener("change",()=>{if($("preview-engine").value==="scene-physics"){
+      stopScenePhysics().then(()=>{$("preview-engine").value="visual";scenePhysics.status="Spring contract changed; select compiled physics to build the new scene";simStatus();}).catch(console.error);
+    }});
   $("preview-camera").addEventListener("change",()=>{
     chaseCamera.clear();driveGravity();
     $("preview-camera").title=$("preview-camera").value==="case"?"Shows the whole containing course":
@@ -1773,12 +1828,38 @@ function controls() {
   for(const eventName of ["input","change"]) $("view").closest("main").querySelector("aside")
     .addEventListener(eventName,designChanged,true);
 }
-function frame(now=0) {
-  const dt=exposureClock.active?exposureClock.dt:(lastFrame?Math.min(0.025,(now-lastFrame)/1000):0);
+async function frame(now=0) {
+  const simOn=$("preview-engine").value==="particle";
+  const recording=phongCapture.lockstep;
+  const recordingRuntime=recording?(simOn&&sim.runtime?.ready?sim.runtime:
+    $("preview-engine").value==="scene-physics"&&scenePhysics.active?.runtime.ready?
+      scenePhysics.active.runtime:null):null;
+  if(phongRecordingClock?.runtime && (!recording||phongRecordingClock.runtime!==recordingRuntime))
+    phongRecordingClock.runtime.endLockstep();
+  if(!recording)phongRecordingClock=null;
+  else if(!phongRecordingClock)phongRecordingClock={modelNow:now/1000,runtime:null};
+  let recordingSample=null;
+  if(recording)try {
+    if(recordingRuntime){
+      if(!recordingRuntime.lockstep)await recordingRuntime.beginLockstep();
+      phongRecordingClock.runtime=recordingRuntime;
+      const sample=await recordingRuntime.stepLockstep();
+      phongRecordingClock.modelNow=sample.modelSeconds;
+      recordingSample={...sample,sourceDigest:recordingRuntime.rec?.source_digest??null};
+    }else {
+      phongRecordingClock.modelNow+=1/phongCapture.state.fps;
+      recordingSample={modelSeconds:phongRecordingClock.modelNow};
+    }
+  }catch(error){
+    phongRecordingClock?.runtime?.endLockstep();phongRecordingClock=null;
+    phongCapture.fail(error);sim.status=`Frame recording stopped: ${error.message||error}`;simStatus();
+  }
+  const dt=exposureClock.active?exposureClock.dt:phongRecordingClock?
+    (recordingRuntime?recordingRuntime.snap*recordingRuntime.manifest.law.dt:1/phongCapture.state.fps):
+    (lastFrame?Math.min(0.025,(now-lastFrame)/1000):0);
   lastFrame=now;
   if(exposureClock.active)exposureClock.modelNow+=dt;
-  const sceneNow=exposureClock.active?exposureClock.modelNow*1000:now;
-  const simOn=$("preview-engine").value==="particle";
+  const sceneNow=exposureClock.active?exposureClock.modelNow*1000:phongRecordingClock?phongRecordingClock.modelNow*1000:now;
   if(simOn&&sim.runtime?.ready) {
     if(drive.active&&drive.yaw!==driveViewYaw())driveGravity();
     sim.runtime.frame(sceneNow/1000);
@@ -1788,6 +1869,26 @@ function frame(now=0) {
       if(turn) {sim.flipSeconds=turn.seconds;sim.nextFlipStep=sim.runtime.steps+Math.ceil(Math.max(turn.seconds,1/hz)/sim.runtime.manifest.law.dt);
         sim.status=`Compiled toy course · physical Flip ${turn.seconds.toFixed(2)} s about ${turn.axis.toUpperCase()} · physical angular mesh pose`;simStatus();}
     }
+  }
+  if($("preview-engine").value==="scene-physics"&&scenePhysics.active)try {
+    const active=scenePhysics.active,runtime=active.runtime;
+    if(active.capture.revision!==studioSceneRevision)throw new Error("Studio geometry or lighting changed during the compiled run");
+    if(!runtime.ready||runtime.error)throw new Error(runtime.error||"Compiled physics stopped");
+    runtime.frame(sceneNow/1000);
+    if(runtime.shown!==active.shown){
+      const step=runtime.shown*runtime.snap,seconds=step*active.manifest.law.dt;
+      const dynamic=active.manifest.spring_graph?
+        studioGraphDynamicGeometry(active.capture,active.frame,active.manifest.spring_graph,
+          runtime.points(),{step,seconds}):
+        studioDisplayedDynamicGeometry(active.capture,active.frame,runtime);
+      const staged=await stageCurrentStudioPhong(active.capture,dynamic);
+      if(scenePhysics.active!==active||$("preview-engine").value!=="scene-physics")staged.release();
+      else {active.phong.release();active.phong=staged;active.shown=runtime.shown;
+        scenePhysics.status=`Compiled full-scene motion · frame ${runtime.shown} · step ${step}`;simStatus();}
+    }
+  }catch(error){
+    scenePhysics.status=`Full-scene physics stopped: ${error.message||error}`;
+    $("preview-engine").value="visual";await stopScenePhysics();simStatus();
   }
   if(!simOn&&dt>0 && rollState && rollProps?.validForRoll && !$("inertia-lock").checked) {
     try {rollState=rollingStep(rollState,rollProps,[+$("roll-force-x").value/1000,0,+$("roll-force-z").value/1000],
@@ -2049,7 +2150,14 @@ function frame(now=0) {
     if(!replacingScene&&shopOpaque?.count)drawOpaqueMesh(shopOpaque,view,true);
     integer(P,"uEnableEmissionDirect",0);
     setTransform(mv);
-    if(haveParticle) for(const model of simOn?particleObjects:[object]) {
+    if($("preview-engine").value==="scene-physics"&&scenePhysics.active?.phong.ready){
+      const bundle=scenePhysics.active.phong.bundle;
+      gl.disable(gl.BLEND);gl.depthMask(true);
+      drawOpaqueMesh(bundle.insideOpaque,view,false,"subject");
+      drawOpaqueMesh(bundle.outsideOpaque,view,false,"subject");
+      gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+      drawGlassMesh(bundle.transparent,view,true,"subject");
+    } else if(haveParticle) for(const model of simOn?particleObjects:[object]) {
       const modelView=simOn?multiply(view,model):mv;
       setTransform(modelView);
       gl.disable(gl.BLEND);gl.depthMask(true);
@@ -2099,7 +2207,8 @@ function frame(now=0) {
     }
     gl.depthMask(true); gl.disable(gl.BLEND); gl.bindVertexArray(null);
     const lighting=studioRenderState("studio");
-    if(lastStudioFrame&&(lastStudioFrame.geometry!==lastGeometry||lastStudioFrame.lighting!==lighting))studioSceneRevision++;
+    if(lastStudioFrame&&(lastStudioFrame.geometry!==lastGeometry||
+        !sameStudioTransitionState(lastStudioFrame.lighting,lighting)))studioSceneRevision++;
     const mode=$("preview-motion").value,rollLocked=$("inertia-lock").checked;
     // Reuse rollingStep's existing no-slip velocity at the displayed angular
     // state. Visual preview motion has no native velocity handoff yet.
@@ -2107,7 +2216,7 @@ function frame(now=0) {
     const motion={mode,axis,angle,roll:rollState?structuredClone(rollState):null,rollLocked,age:0,
       velocityM:mode==="off"?[-r*omega[2],0,r*omega[0]]:null,
       angularVelocity:mode==="off"?[...omega]:null};
-    lastStudioFrame={revision:studioSceneRevision,engine:simOn?"particle":"visual",geometry:lastGeometry,lighting,
+    lastStudioFrame={revision:studioSceneRevision,engine:simOn?"particle":scenePhysics.active?"scene-physics":"visual",geometry:lastGeometry,lighting,
       subject,model:simOn?null:multiply(object,preview),view,fovDegrees:viewFovDegrees,aspect:w/h,tilt_shift:dofCamera.tilt_shift,fixtureRoles,roleColor,roleStrength,
       orbit:{yaw,pitch,distance,target:[...studioOrbitTarget]},
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
@@ -2120,7 +2229,7 @@ function frame(now=0) {
     if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);
   }
     // Copies the finished primary/secondary/DOF output, never the ray overlay.
-    if(P&&interior)phongCapture.frame();
+    if(P&&interior)phongCapture.frame(recordingSample);
     if(message.textContent.startsWith('Studio preview unavailable: '))message.textContent='';
   } catch(error) {
     autofocus.cancel(`Autofocus stopped: ${error.message}`);
