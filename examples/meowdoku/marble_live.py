@@ -131,12 +131,14 @@ def update_live(jobs, digest, value):
                 if key in updates:
                     camera[key] = _number(updates[key], *bounds, "camera." + key)
             if "optical_mode" in updates:
-                if updates["optical_mode"] not in ("analytical", "compound-four-group"):
+                if updates["optical_mode"] not in ("analytical", "compound-four-group", "compound-manifest-four-group"):
                     raise PhotoError("unsupported live camera optical_mode")
                 camera["optical_mode"] = updates["optical_mode"]
             if "compound_focal_length_m" in updates:
-                camera["compound_focal_length_m"] = _number(updates["compound_focal_length_m"], .035, .085,
-                                                              "camera.compound_focal_length_m")
+                camera["compound_focal_length_m"] = updates["compound_focal_length_m"]
+            for key in ("compound_zoom", "compound_glass"):
+                if key in updates:
+                    camera[key] = updates[key]
             if any(key in updates for key in ("tilt_shift", "lens_tilt")):
                 camera.update(_camera_movements({**camera, **updates}))
             try:
@@ -145,9 +147,26 @@ def update_live(jobs, digest, value):
                           else apply_lens_selection(camera, None))
             except (ValueError, OSError) as error:
                 raise PhotoError(str(error)) from None
-            if camera.get("optical_mode") == "compound-four-group":
-                focal = _number(camera.get("compound_focal_length_m", .0493781064), .035, .085,
-                                "camera.compound_focal_length_m")
+            if camera.get("optical_mode") in ("compound-four-group", "compound-manifest-four-group"):
+                if camera["optical_mode"] == "compound-manifest-four-group":
+                    zoom = _number(camera.get("compound_zoom", .5), .5, 1., "camera.compound_zoom")
+                    if "compound_focal_length_m" in updates and "compound_zoom" not in updates:
+                        requested = _number(camera["compound_focal_length_m"], .0825, .11,
+                                            "camera.compound_focal_length_m")
+                        zoom = _number((requested - .055) / .055, .5, 1., "camera.compound_zoom")
+                    focal = .055 + .055 * zoom
+                    if "compound_zoom" in updates and "compound_focal_length_m" not in updates:
+                        camera["compound_focal_length_m"] = focal
+                    if abs(_number(camera.get("compound_focal_length_m", focal), .0825, .11,
+                                   "camera.compound_focal_length_m") - focal) > 1e-7:
+                        raise PhotoError("live compound focal length and original zoom disagree")
+                    glass = camera.get("compound_glass", "BK7")
+                    if glass not in ("BK7", "SiO2"):
+                        raise PhotoError("live camera.compound_glass must be BK7 or SiO2")
+                    camera.update(compound_zoom=zoom, compound_glass=glass)
+                else:
+                    focal = _number(camera.get("compound_focal_length_m", .0493781064), .035, .085,
+                                    "camera.compound_focal_length_m")
                 camera["compound_focal_length_m"] = focal
                 camera["fov_degrees"] = math.degrees(2 * math.atan(.0336 / (2 * focal)))
                 if config.get("transport") != "fixed:3" or camera["focus_distance_m"] < .1:
@@ -172,7 +191,7 @@ def update_live(jobs, digest, value):
                                            settings["aspect"], updates.get("back_reference_fov_degrees"))
             except ValueError as error:
                 raise PhotoError(str(error)) from None
-            if camera.get("optical_mode") == "compound-four-group":
+            if camera.get("optical_mode") in ("compound-four-group", "compound-manifest-four-group"):
                 focal = camera["compound_focal_length_m"]
                 camera["fov_degrees"] = math.degrees(2 * math.atan(.0336 / (2 * focal)))
             next_control.update(camera=camera, live=settings, revision=revision)
