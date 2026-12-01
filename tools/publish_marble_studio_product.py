@@ -26,7 +26,7 @@ marble_lighting_rack_override.js marble_lighting_racks.js marble_live.js marble_
 marble_mass.js marble_materials.js marble_mesh.js marble_object.js marble_object_snapshot.js
 marble_optical_authoring.js marble_optical_diagnostic.js marble_phong_capture.js marble_phong_id_pass.js
 marble_phong_visibility.js marble_photo.js marble_photo_participation.js marble_preview_motion.js
-marble_rangefinder.js marble_rangefinder_panel.js marble_response_application.js marble_response_lineage.js
+marble_projection.js marble_rangefinder.js marble_rangefinder_panel.js marble_response_application.js marble_response_lineage.js
 marble_roll.js marble_room.js marble_rotation.js marble_scene_materials.js marble_scene_responses.js
 marble_secondary_field.js marble_shop_light_controls.js marble_shop_lights.js marble_sim_preview.js
 marble_spot_sample.js marble_stage_programmer.js marble_studio.js marble_studio_dof.js
