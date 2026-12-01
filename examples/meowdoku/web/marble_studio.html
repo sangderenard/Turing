@@ -354,13 +354,14 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <div id="photo-client-participation" class="wide"></div>
     <details class="wide" open><summary>My assets and render jobs</summary><p>Finished stills and orbit animations from Studio, REST and MCP appear here for your signed-in account. Loading screen recordings have their own <a href="studio.html">Loading Studio</a>.</p><section id="marble-jobs" data-preview="true"></section></details>
   </div></section>
-  <h2>Thin-lens photograph</h2><div class="grid" id="photo-controls">
+  <h2>Ray photograph</h2><div class="grid" id="photo-controls">
     <strong class="wide">Exposure geometry · photos and live rays</strong>
     <label>Triangle budget<input id="photo-triangle-budget" type="number" min="1000" max="1000000" step="1" value="1000000" required aria-describedby="photo-geometry-help"></label>
     <label>Sphere coverage<select id="photo-sphere-coverage" aria-describedby="photo-geometry-help"><option value="mesh">Saved triangle mesh</option><option id="photo-sphere-exact" value="exact" selected>Exact analytic spheres</option></select></label>
     <p class="wide" id="photo-geometry-help">The budget is a hard limit on actual scene triangles, including interiors and fixtures. An over-budget scene is rejected, never silently simplified. Exact analytic spheres uses continuous boundaries for saved, uniform, nonemissive spherical marbles and their declared bubbles. Save older designs again to record exact sphere metadata. Coatings, painted bands and non-spherical shapes are unsupported: choose Saved triangle mesh explicitly for these designs. There is no automatic fallback. Changes apply to the next photo or restart live rays; an active photograph is unchanged.</p>
     <p class="wide" id="photo-geometry-diagnostic" role="status" aria-live="polite">Geometry counts will be reported by the next photo or live scene.</p>
     <details id="photo-lens-controls" class="wide"><summary>Lens collection · focus, focal length &amp; aperture</summary><div class="grid">
+      <label class="wide">Optical camera<select id="photo-optical-mode"><option value="analytical" selected>Analytical thin lens</option><option value="compound-four-group">Exact four-group thick lens · RGB</option></select></label>
       <label class="wide">Analytical lens<select id="photo-lens"><option value="unchanged" selected>Original camera settings (no overrides)</option><option value="custom">Custom analytical lens</option></select></label>
       <label class="wide">Camera back geometry<select id="photo-camera-back" aria-describedby="photo-back-status"><option value="reference" selected>Original 24 mm reference height</option><option value="custom">Custom physical back</option></select></label>
       <label>Back width (mm)<input id="photo-back-width-mm" type="number" min="1" max="300" step="any" value="36" disabled></label>

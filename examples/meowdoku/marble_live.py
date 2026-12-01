@@ -130,6 +130,10 @@ def update_live(jobs, digest, value):
                                 "aperture_radius_m": (1e-5,PUPIL_RADIUS_MAX_M)}.items():
                 if key in updates:
                     camera[key] = _number(updates[key], *bounds, "camera." + key)
+            if "optical_mode" in updates:
+                if updates["optical_mode"] not in ("analytical", "compound-four-group"):
+                    raise PhotoError("unsupported live camera optical_mode")
+                camera["optical_mode"] = updates["optical_mode"]
             if any(key in updates for key in ("tilt_shift", "lens_tilt")):
                 camera.update(_camera_movements({**camera, **updates}))
             try:
@@ -138,6 +142,11 @@ def update_live(jobs, digest, value):
                           else apply_lens_selection(camera, None))
             except (ValueError, OSError) as error:
                 raise PhotoError(str(error)) from None
+            if camera.get("optical_mode") == "compound-four-group":
+                if config.get("transport") != "fixed:3" or camera["focus_distance_m"] < .1:
+                    raise PhotoError("live compound-four-group requires fixed:3 and focus at least 0.1 m")
+                if camera.get("lens_selection") is not None or camera.get("camera_back") is not None or camera.get("aperture_blades") or any(camera.get("lens_tilt", (0,0))):
+                    raise PhotoError("live compound-four-group uses its physical film and circular stop")
             if sum((a-b)**2 for a,b in zip(camera["eye_m"],camera["target_m"])) < 1e-12:
                 raise PhotoError("live camera eye and target must differ")
             if not isinstance(value.get("live", {}), dict):

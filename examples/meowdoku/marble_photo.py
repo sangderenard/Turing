@@ -396,7 +396,7 @@ def _film_response(value: object) -> dict:
 _CAMERA_POSE_FIELDS = frozenset((
     "eye_m", "target_m", "fov_degrees", "aperture_radius_m", "focus_distance_m",
     "aperture_blades", "aperture_rotation_radians", "lens_selection",
-    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt",
+    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode",
 ))
 
 
@@ -414,8 +414,12 @@ def _camera_movements(camera_in):
 
 def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dict:
     """Use the same bounded analytical controls for a still or every pose."""
+    optical_mode = camera_in.get("optical_mode", "analytical")
+    if optical_mode not in ("analytical", "compound-four-group"):
+        raise PhotoError("camera.optical_mode must be analytical or compound-four-group")
     camera = {
         "resolution": resolution,
+        "optical_mode": optical_mode,
         **_camera_movements(camera_in),
         "eye_m": _finite_vectors(camera_in.get("eye_m", [0, 0, .07]), 3, "camera.eye_m"),
         "target_m": _finite_vectors(camera_in.get("target_m", [0, 0, .18]), 3, "camera.target_m"),
@@ -431,6 +435,13 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
         camera = apply_lens_selection(camera, camera_in.get("lens_selection"), spectral_root)
     except (ValueError, OSError) as error:
         raise PhotoError(str(error)) from None
+    if optical_mode == "compound-four-group":
+        if camera["focus_distance_m"] < .1 or camera_in.get("lens_selection") is not None:
+            raise PhotoError("compound-four-group requires focus at least 0.1 m and no analytical lens profile")
+        if camera["aperture_blades"] or any(camera["lens_tilt"]):
+            raise PhotoError("compound-four-group uses its physical circular stop and untilted film")
+        if camera_in.get("camera_back") is not None:
+            raise PhotoError("compound-four-group uses its fixed 33.6 mm physical film width")
     return camera
 
 
@@ -518,6 +529,8 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     if receive_light_field and (tiled or orbit_frames != 1 or poses_in is not None or lanes_in is not None):
         raise PhotoError("receive_light_field requires one non-tiled camera without camera_poses")
     camera = _camera_config(camera_in, resolution, spectral_root)
+    if camera["optical_mode"] == "compound-four-group" and transport != "fixed:3":
+        raise PhotoError("compound-four-group requires fixed:3 RGB transport")
     checker = {
         "center_m": _finite_vectors(checker_in.get("center_m", [0, 0, .30]), 3, "checker.center_m"),
         "width_m": _number(checker_in.get("width_m", .15), .02, 1, "checker.width_m"),

@@ -32,7 +32,7 @@ class Element{
 function harness(fetcher){
  const values={'photo-lens':'unchanged','photo-focus-mm':'110','photo-focal-mm':'75.76501818','photo-f-number':'18.94125455'};
  const elements=new Map(),events=[];
- for(const name of ['photo-lens-controls','photo-lens','photo-lens-status','photo-focus-mm','photo-focal-mm','photo-f-number',
+ for(const name of ['photo-lens-controls','photo-lens','photo-optical-mode','photo-lens-status','photo-focus-mm','photo-focal-mm','photo-f-number',
   'photo-focus-slider','photo-focal-slider','photo-aperture-slider','photo-lens-inventory','photo-focus-diagnostic'])elements.set(name,new Element(values[name]));
  const doc={getElementById:id=>elements.get(id),createElement:()=>new Element(),defaultView:{Event},dispatchEvent:e=>events.push(e.type)};
  const controls=createStudioLensControls(doc,{fetcher});
@@ -91,3 +91,13 @@ h.$('photo-lens').value='custom';h.$('photo-lens').fire('change');
 assert.equal(h.$('photo-focal-slider').max,'500');assert(!h.$('photo-aperture-slider').disabled);
 assert.equal(h.$('photo-f-number').max,'64');
 console.log('PASS mirror nominal specs, fixed f/8, 500mm bounds and mode recovery');
+h.$('photo-optical-mode').value='compound-four-group';h.$('photo-optical-mode').fire('change');
+const compound=h.controls.applyCamera({...base,lens_selection:mirrorCam.lens_selection,camera_back:{key:'reference'}});
+assert.equal(compound.optical_mode,'compound-four-group');
+assert.equal(compound.lens_selection,null);
+assert.equal(compound.camera_back,null);
+assert.equal(compound.focus_distance_m,.23);
+assert(Math.abs(compound.aperture_radius_m-.0493781064/(2*4.94))<1e-12);
+assert.equal(h.controls.minimumFocus(),.1);
+assert(h.$('photo-lens').disabled);
+console.log('PASS exact compound lens mode clears analytical provenance and uses physical stop');
