@@ -176,3 +176,19 @@ def test_live_native_camera_movements_are_saved(tmp_path):
     update_live(jobs,digest,dict(revision=1,camera=moves))
     camera=json.loads((directory/'live-control.json').read_text())['camera']
     for key,value in moves.items():assert camera[key]==value
+
+
+def test_live_compound_focal_control_reaches_worker_contract(tmp_path):
+    jobs,digest,directory=fake_jobs(tmp_path)
+    config=json.loads((directory/'config.json').read_text());config['transport']='fixed:3'
+    (directory/'config.json').write_text(json.dumps(config))
+    update_live(jobs,digest,dict(revision=1,camera=dict(optical_mode='compound-four-group',
+        compound_focal_length_m=.085,focus_distance_m=.23,aperture_radius_m=.085/(2*4.94))))
+    camera=json.loads((directory/'live-control.json').read_text())['camera']
+    assert camera['compound_focal_length_m']==.085
+    assert camera['aperture_radius_m']==pytest.approx(.085/(2*4.94))
+    assert camera['fov_degrees']==pytest.approx(22.360491106185137)
+    before=(directory/'live-control.json').read_bytes()
+    with pytest.raises(PhotoError,match='compound_focal_length_m'):
+        update_live(jobs,digest,dict(revision=2,camera={'compound_focal_length_m':.09}))
+    assert (directory/'live-control.json').read_bytes()==before

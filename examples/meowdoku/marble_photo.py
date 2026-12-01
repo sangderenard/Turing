@@ -396,7 +396,7 @@ def _film_response(value: object) -> dict:
 _CAMERA_POSE_FIELDS = frozenset((
     "eye_m", "target_m", "fov_degrees", "aperture_radius_m", "focus_distance_m",
     "aperture_blades", "aperture_rotation_radians", "lens_selection",
-    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode",
+    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode", "compound_focal_length_m",
 ))
 
 
@@ -436,8 +436,14 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
     except (ValueError, OSError) as error:
         raise PhotoError(str(error)) from None
     if optical_mode == "compound-four-group":
+        focal = _number(camera_in.get("compound_focal_length_m", .0493781064), .035, .085,
+                        "camera.compound_focal_length_m")
+        camera["compound_focal_length_m"] = focal
+        camera["fov_degrees"] = math.degrees(2 * math.atan(.0336 / (2 * focal)))
         if camera["focus_distance_m"] < .1 or camera_in.get("lens_selection") is not None:
             raise PhotoError("compound-four-group requires focus at least 0.1 m and no analytical lens profile")
+        if camera["aperture_radius_m"] > focal / (2 * 4.01) + 1e-10:
+            raise PhotoError("compound-four-group stop cannot open beyond f/4.01")
         if camera["aperture_blades"] or any(camera["lens_tilt"]):
             raise PhotoError("compound-four-group uses its physical circular stop and untilted film")
         if camera_in.get("camera_back") is not None:
