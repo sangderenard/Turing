@@ -22872,10 +22872,19 @@ class _ControlSSABuilder(TiledObject):
                 # manufacturing column formals loses the caller's buffer.
                 width = int(source.shape[1])
                 target_meta = self.region_value_meta.get(int(target_id))
-                if (not 0 <= projection < width or target_meta is None
-                        or tuple(target_meta.shape or ())
-                        or str(target_meta.dtype) != str(source.dtype)):
-                    raise ValueError("tensor row projection disagrees with its declared scalar member")
+                from .identity_concordance import concordant_shape_transformation_state
+                target_state = concordant_shape_transformation_state(
+                    self.shape_scope, int(target_id), book=self._book())
+                scalar_member = (
+                    tuple(target_meta.shape or ()) == ()
+                    and str(target_meta.dtype) == str(source.dtype)
+                    if target_meta is not None else
+                    target_state == ((), str(source.dtype), 0, "static", None))
+                if not 0 <= projection < width or not scalar_member:
+                    raise ValueError(
+                        "tensor row projection disagrees with its declared scalar member: "
+                        f"source={source.id}/{source.shape}/{source.dtype}, "
+                        f"target={target_id}/{target_meta!r}/{target_state!r}, column={projection}")
                 column = self.constant_value(projection, source)
                 self.indexed_load(
                     source, (projection_index, column), int(target_id),

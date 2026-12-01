@@ -1,9 +1,9 @@
 """Backend-neutral lowering of subscript ops to SSA address primitives.
 
 ``d[i]`` and ``d[i] = v`` arrive as the ops ``Indexed(base, index...) -> res``
-and ``IndexedStore(base, index..., value) -> res``. Once every selector is a
-scalar, both are an *address* into ``base`` followed by a load or a store. This
-module rewrites that proven scalar case to ``GetElementPtr`` plus ``Load`` /
+and ``IndexedStore(base, index..., value) -> res``. When scalar selectors
+consume every tensor axis, both are an *address* into ``base`` followed by a
+load or a store. This module rewrites that proven scalar case to ``GetElementPtr`` plus ``Load`` /
 ``Store`` -- the same address vocabulary the repository SSA and every backend
 already speak. Slice-bearing operations remain semantic until tensor/layout
 settlement can choose a view, gather, or scatter with authoritative extents.
@@ -26,7 +26,7 @@ _SCATTER = ("IndexedStore", "index_set")
 def lower_indexing_to_ssa_addressing(functions) -> None:
     """Rewrite scalar ``Indexed``/``IndexedStore`` ops to address primitives.
 
-    Slice-bearing operations remain intact for tensor/layout settlement.
+    Operations retaining tensor axes remain intact for tensor/layout settlement.
 
     ``functions`` is a mapping of name -> repository SSA ``Function``.
     """
@@ -120,6 +120,25 @@ def lower_indexing_to_ssa_addressing(functions) -> None:
                 return list(tuple_members[int(indices[0].id)])
             return list(indices)
 
+        def retains_tensor_axes(instruction: Instr) -> bool:
+            # matrix[i] has scalar selectors but still denotes a row. Its
+            # implicit trailing slices need the same layout lowering as [:].
+            # A scalar GEP+Load here read only the first element of that row.
+            operation = str(instruction.attributes.get("tensor_operation")
+                            or instruction.attributes.get("tensor") or instruction.op)
+            if operation not in (*_GATHER, *_SCATTER) or not instruction.args:
+                return False
+            axes = instruction.attributes.get("basic_index_axes")
+            if axes is not None and any(not drop for _, drop in axes):
+                return True
+            selectors = instruction.args[1:] if operation in _GATHER else instruction.args[1:-1]
+            selectors = (tuple_members[int(selectors[0].id)]
+                         if len(selectors) == 1 and int(selectors[0].id) in tuple_members else selectors)
+            fact = posted_ssa_value_fact(function, int(instruction.args[0].id),
+                                         book=current_identity_book())
+            return (fact is not None and fact.storage == "span" and fact.rank is not None
+                    and int(fact.rank) > len(selectors))
+
         # base value each store's result aliases, so later uses read the same
         # storage the store mutated in place.
         aliases: dict[int, SSAValue] = {}
@@ -132,7 +151,8 @@ def lower_indexing_to_ssa_addressing(functions) -> None:
                     or instruction.op
                 )
                 if (carries_slice_selector(instruction)
-                        or carries_span_selector(instruction)):
+                        or carries_span_selector(instruction)
+                        or retains_tensor_axes(instruction)):
                     # A Python slice (or ``...``) is not an address operand. Keep the
                     # semantic indexing operation until tensor/layout
                     # settlement can normalize its retained axes into a

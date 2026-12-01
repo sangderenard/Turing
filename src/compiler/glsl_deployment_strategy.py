@@ -38504,6 +38504,8 @@ def _apply_callsite_aggregate_descriptors(
             )
 
             aggregate_source_cell = node_identity_cell(graph, int(input_id))
+            binding_kind = (graph.G.nodes[input_id].get("attributes") or {}).get("binding_kind")
+            member_binding_kind = binding_kind if binding_kind in {"closure", "external"} else "parameter"
             projections: dict[int, list[int]] = {}
             # Program: ``commit([1 + n, 3], 2)`` reading ``fingerprints[i]``
             # in ``while i < count``.  Wrong record: the loop reads its
@@ -38563,7 +38565,7 @@ def _apply_callsite_aggregate_descriptors(
                     parents=[], children=[],
                     attributes={
                         "binding_name": member_path,
-                        "binding_kind": "parameter",
+                        "binding_kind": member_binding_kind,
                         "aggregate_parent_binding": str(root_binding),
                         "aggregate_path": tuple(full_path),
                         "aggregate_index": int(index),

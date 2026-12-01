@@ -65493,6 +65493,12 @@ def _class_surface_ssa_program(
         getattr(compilation, "deployment", None), lowered_module,
     )
 
+    # Callsite-specialized closure graphs are owned by these exact accepted
+    # shells. The outer resolved function catalogue need not contain them.
+    lowered_module.metadata["closure_formal_receipts"] = _record_module_closure_formals(
+        lowered_module, source_graphs_by_symbol,
+    )
+
     return (
         lowered_module,
         {
@@ -69059,9 +69065,10 @@ def _lower_ast_source_to_ssa_impl(
     } for receipt in assignment_receipts)
     module.metadata["compilation_unit_plan"] = compilation_unit_plan.to_mapping()
     compile_substage("publish closure formal receipts")
-    module.metadata["closure_formal_receipts"] = _record_module_closure_formals(
-        module, final_source_graphs_by_symbol,
-    )
+    module.metadata["closure_formal_receipts"] = tuple(dict.fromkeys((
+        *module.metadata.get("closure_formal_receipts", ()),
+        *_record_module_closure_formals(module, final_source_graphs_by_symbol),
+    )))
     _record_unplanned_callable_inputs(module, final_source_graphs_by_symbol)
     if extraction_policy is not None:
         compile_substage("account extraction boundaries and native materializations")
