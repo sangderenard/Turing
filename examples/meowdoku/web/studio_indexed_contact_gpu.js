@@ -79,12 +79,13 @@ var<workgroup> minima: array<f32,64>;
   if(i==0u){let keepGoing=minima[0]<${record.node_count}.0;
     indirect[0]=select(0u,${abi.groups[0]}u,keepGoing);}
 }`});
-    const schedulerErrors=(await schedulerModule.getCompilationInfo()).messages.filter(message=>message.type==="error");
-    if(schedulerErrors.length)throw new Error("Contact scheduler rejected: "+schedulerErrors.map(e=>e.message).join(" | "));
     const schedulerLayout=device.createBindGroupLayout({entries:[
       {binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:"read-only-storage"}},
       {binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:"storage"}}]});
-    this.scheduler=device.createComputePipeline({layout:device.createPipelineLayout({bindGroupLayouts:[schedulerLayout]}),
+    // Pipeline creation also validates WGSL. Asking the driver for separate
+    // compilation info here can stall indefinitely after the contact pipeline
+    // has compiled, leaving the entire Studio candidate stuck at startup.
+    this.scheduler=await device.createComputePipelineAsync({layout:device.createPipelineLayout({bindGroupLayouts:[schedulerLayout]}),
       compute:{module:schedulerModule,entryPoint:"schedule"}});
     this.schedulerGroup=device.createBindGroup({layout:schedulerLayout,entries:[
       {binding:0,resource:{buffer:this.lanes[cursorLane]}},
