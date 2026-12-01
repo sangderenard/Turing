@@ -75,7 +75,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from meowdoku import toy_design as _toy_design
@@ -917,7 +917,49 @@ def _cross(a, b):
     return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
-def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radius, reff, rbar, hertz, coh, split=False, *, dt=DT):
+class ContactScales(NamedTuple):
+    """Every scaling constant ``_contact`` uses, in the caller's own units; none has a default.  ``vref``: the slip speed over which friction
+    saturates.  ``wref``: the relative spin (rad/s) over which rolling resistance saturates.  ``hertz_ref``: the overlap, in mean radii, at
+    which the Hertz and linear springs agree.  ``coh_range``: the gap, in mean radii, to which adhesion acts.  ``friction_share``: the share of
+    a slip (or of a relative spin) one step may remove.  ``gravity``: the acceleration a cohesion of 1 is one pair weight under."""
+    vref: Any
+    wref: Any
+    hertz_ref: Any
+    coh_range: Any
+    friction_share: Any
+    gravity: Any
+
+
+#: The fountain's own (board units): the module constants above, which its law has always used.
+FOUNTAIN_SCALES = ContactScales(vref=VREF, wref=WREF, hertz_ref=HERTZ_REF, coh_range=COH_RANGE, friction_share=FRICTION_SHARE, gravity=G)
+
+
+def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omega, mu, zeta, roll, radius, hertz, coh, *, dt, scales):
+    """Force (3) and torque about the centre (3) on a RIGID BODY from one contact at the point ``arm`` from its centre of mass: ``_contact``,
+    the same law, at a lever arm.  ``reach`` is the point's overlap, ``n`` the unit normal pointing at the body, ``velocity`` and ``spin`` the
+    body's (relative to the other side), ``turn_inverse`` its inverse inertia in the world frame.
+
+    The point's own velocity is the centre's plus ``spin x arm``, so the law takes no separate spin slip and no radius arm.  The law's spring is
+    ``omega^2 m_eff`` with ``m_eff`` the mass the contact moves (a pair's reduced mass; a sphere on a wall, its own).  A point on a rigid body
+    moves less: the body also turns about its centre, so along ``n`` the point has ``1 / (1/m + (arm x n) . turn_inverse (arm x n))``
+    (Studio's ``normal_mass``).  With the whole mass instead, the four corners of a cube lying on a face are four full springs and four full
+    dashpots (2 zeta omega dt x 4 = 2.33 > 2 at the fountain's defaults): measured, a cube falling onto its face left the floor with 8x its
+    kinetic energy.  With the point's own effective mass those corners are m / 4 each and together carry exactly one wall.
+    The force acts AT the point: the torque is ``arm x force``, the NORMAL force's part included (a sphere has none; it is what turns a hull
+    that lands on a corner), plus the law's rolling couple.  The caller sums these and its integrator integrates; nothing here moves state."""
+    zero = reach * 0.0
+    swing = _cross(spin, arm)
+    lean = _cross(arm, n)
+    point_mass = 1.0 / (1.0 / mass + _dot(lean, (_dot(turn_inverse[0], lean), _dot(turn_inverse[1], lean), _dot(turn_inverse[2], lean))))
+    force, couple = _contact(reach, valid, n, (velocity[0] + swing[0], velocity[1] + swing[1], velocity[2] + swing[2]),
+                             (zero, zero, zero), spin, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
+                             radius, radius, hertz, coh, dt=dt, scales=scales)
+    lever = _cross(arm, force)
+    return force, (lever[0] + couple[0], lever[1] + couple[1], lever[2] + couple[2])
+
+
+def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radius, reff, rbar, hertz, coh, split=False, *, dt=DT,
+             scales=FOUNTAIN_SCALES):
     """Force (3-vector) and torque (3-vector) on the particle from one contact.  ``dl`` is the signed overlap (> 0
     touching), ``valid`` the weight of the contact (0 or 1 for a pair; a wall's share), ``n`` the unit normal pointing at
     THIS particle, ``vr`` its velocity relative to the other body, ``spin_slip`` = (r_i w_i + r_j w_j) x n, ``wrel`` =
@@ -926,23 +968,24 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     Normal: spring blended from linear to Hertz by ``hertz`` (the Hertz force equals the linear one at HERTZ_REF mean
     radii of overlap; past 4x that the blend stays linear), dashpot of damping ratio ``zeta``, minus an adhesion of
     ``coh`` weights of the pair within COH_RANGE.  Tangential: Coulomb friction limited to a share of the slip per step.
-    Rolling: a constant torque against the relative spin, limited the same way."""
+    Rolling: a constant torque against the relative spin, limited the same way.  ``scales``: the law's scaling constants (the fountain's
+    unless a caller in other units gives its own: Studio does, every one of them)."""
     vn = _dot(vr, n)
     cn = 2.0 * zeta * (kn * m_eff).sqrt()
     over = dl.clamp(0.0, 1.0e9)
-    xr = (over * (1.0 / (HERTZ_REF * rbar + 1.0e-12))).clamp(0.0, 4.0)
+    xr = (over * (1.0 / (scales.hertz_ref * rbar + 1.0e-12))).clamp(0.0, 4.0)
     elastic = kn * over * ((1.0 - hertz) + hertz * xr.sqrt())
     rep = (elastic - cn * vn).clamp(0.0, 1.0e9) * as_float(dl > 0.0)
-    near = as_float(dl > -COH_RANGE * rbar)
-    fn = (rep - coh * (m_eff * G) * near) * valid
+    near = as_float(dl > -scales.coh_range * rbar)
+    fn = (rep - coh * (m_eff * scales.gravity) * near) * valid
     rep = rep * valid
     # slip of the contact point (tangential): relative velocity less its normal part, less the spin's
     vt = (vr[0] - vn * n[0] - spin_slip[0], vr[1] - vn * n[1] - spin_slip[1], vr[2] - vn * n[2] - spin_slip[2])
     vtn = (_dot(vt, vt) + 1.0e-20).sqrt()
     # tanh of the slip speed over VREF, argument clamped (a tanh built from exp(2x) is inf/inf = NaN past ~44 in f32)
-    tanh = (vtn * (1.0 / VREF)).clamp(0.0, 20.0).tanh()
+    tanh = (vtn * (1.0 / scales.vref)).clamp(0.0, 20.0).tanh()
     coulomb = mu * rep * tanh
-    stick = (FRICTION_SHARE / (3.5 * dt)) * m_eff * vtn          # the most that removes FRICTION_SHARE of the slip in one step
+    stick = (scales.friction_share / (3.5 * dt)) * m_eff * vtn          # the most that removes FRICTION_SHARE of the slip in one step
     ft_mag = coulomb - (coulomb - stick).clamp(0.0, 1.0e30)
     ft = (-(ft_mag / vtn) * vt[0], -(ft_mag / vtn) * vt[1], -(ft_mag / vtn) * vt[2])
     tq_f = _cross(n, ft)
@@ -950,9 +993,9 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     wn = _dot(wrel, n)
     wt = (wrel[0] - wn * n[0], wrel[1] - wn * n[1], wrel[2] - wn * n[2])
     wtn = (_dot(wt, wt) + 1.0e-20).sqrt()
-    tanh_r = (wtn * (1.0 / WREF)).clamp(0.0, 20.0).tanh()
+    tanh_r = (wtn * (1.0 / scales.wref)).clamp(0.0, 20.0).tanh()
     r_max = roll * rep * reff * tanh_r
-    r_stick = (FRICTION_SHARE / dt) * (0.4 * m_eff * rbar * rbar) * wtn
+    r_stick = (scales.friction_share / dt) * (0.4 * m_eff * rbar * rbar) * wtn
     r_mag = r_max - (r_max - r_stick).clamp(0.0, 1.0e30)
     force = (fn * n[0] + ft[0], fn * n[1] + ft[1], fn * n[2] + ft[2])
     torque = (-radius * tq_f[0] - (r_mag / wtn) * wt[0], -radius * tq_f[1] - (r_mag / wtn) * wt[1],
@@ -1479,29 +1522,15 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                 # ---- a species with a HULL meets this wall with its hull's vertices (below), not with its sphere
                 for arm, carried in hull_arms:
                     # The wall is the plane through the grain that ``dl`` and ``n_vec`` describe: the centre is ``radius - dl`` from it, so
-                    # the vertex at lever arm ``arm`` overlaps it by ``dl - radius - n . arm``.  Its contact is the SAME law with the
-                    # vertex's own velocity (the centre's plus spin x arm; so no separate spin slip and no radius arm inside the law), and
-                    # its force acts at the vertex: the torque is ``arm x force``, the NORMAL force's part included (a sphere has none; it
-                    # is what turns a hull that lands on a corner), plus the law's rolling couple.  Forces sum; the integrator integrates.
-                    #
-                    # The law's spring is ``omega^2 m_eff`` with ``m_eff`` the mass the contact moves (a pair's reduced mass; a sphere on a
-                    # wall, its own).  A hull's vertex moves less: the body also turns about its centre, so along ``n`` the vertex has the
-                    # effective mass ``1 / (1/m + (arm x n) . inverse(I_world) (arm x n))`` (Studio's ``normal_mass``).  With the whole mass
-                    # instead, the four corners of a cube lying on a face are four full springs and four full dashpots (2 zeta omega dt x 4
-                    # = 2.33 > 2 at the defaults): measured, a cube falling onto its face left the floor with 8x its kinetic energy.  With
-                    # the vertex's own effective mass those four corners are m/4 each and together carry exactly one wall.
+                    # the vertex at lever arm ``arm`` overlaps it by ``dl - radius - n . arm``.  Its contact is ``point_contact``: the SAME
+                    # law at a lever arm, the one writer Studio's rigid subject uses too.  Forces sum; the integrator integrates.
                     reach = dl - radius - _dot(n_vec, arm)
-                    swing = _cross(sp, arm)
-                    lean = _cross(arm, n_vec)
-                    point_mass = 1.0 / (1.0 / mass + _dot(lean, _matvec(turn_inverse, lean)))
-                    force_v, couple_v = _contact(reach, valid * carried, n_vec, (vr[0] + swing[0], vr[1] + swing[1], vr[2] + swing[2]),
-                                                 (zero, zero, zero), sp, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
-                                                 radius, radius, hertz, coh, dt=dt)
-                    lever = _cross(arm, force_v)
+                    force_v, torque_v = point_contact(reach, valid * carried, n_vec, vr, sp, arm, mass, turn_inverse, omega, mu, zeta, roll,
+                                                      radius, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES)
                     blk[2] = blk[2] + as_float(reach.clamp(0.0, 1.0e9) * valid * carried > 0.0)
                     for k in range(3):
                         f_[k] = f_[k] + force_v[k]
-                        q_[k] = q_[k] + lever[k] + couple_v[k]
+                        q_[k] = q_[k] + torque_v[k]
                 valid = valid * sphere_share
             res = _contact(dl, valid, n_vec, vr, _cross((radius * sp[0], radius * sp[1], radius * sp[2]), n_vec),
                            sp, kw, mass, mu, zeta, roll, radius, radius, radius, hertz, coh, split, dt=dt)

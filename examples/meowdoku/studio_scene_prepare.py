@@ -244,7 +244,12 @@ class StudioVisibleBake:
             v=contact.get(name)
             if type(v) not in (int,float) or not math.isfinite(v) or not low<=v<=high or (name=="frequency" and v==0):
                 raise ValueError(f"invalid Studio contact {name}")
-        return {"massKg":value,"massExact":mass.get("massExact") is True,
+        # OPTIONAL physics scale: the physical world is this many times the displayed Studio lengths (a big world staged in the
+        # small space the lights and camera work in). Absent is 1: the subject's physics is its displayed size.
+        physics_scale=mechanics.get("physicsScale",1.0)
+        if type(physics_scale) not in (int,float) or not math.isfinite(physics_scale) or physics_scale<=0:
+            raise ValueError("invalid Studio physics scale")
+        return {"physicsScale":float(physics_scale),"massKg":value,"massExact":mass.get("massExact") is True,
             "centerM":center.tolist(),"inertiaKgM2":inertia.tolist(),
             "inverseMass":1/value,"inverseInertia":inverse.tolist(),
             "positionM":(np.asarray(self.subject_center_m)+world_offset).tolist(),

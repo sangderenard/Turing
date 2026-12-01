@@ -1427,7 +1427,7 @@ function captureCurrentStudioScene() {
     rayOriginM:OBJECT_CENTER,room:replacing?null:displayed.room,parts,pbr:{data,stride},
     subject:{id:"subject",faces:[...lastGeometry.interior,...lastGeometry.glass],model:displayed.model,
       radius:displayed.subject.subjectRadius,motion:displayed.motion,
-      mechanics:{mass:structuredClone(lastMass),contact:{
+      mechanics:{mass:structuredClone(lastMass),physicsScale:+$("sim-scale").value,contact:{
         friction:+$("sim-mu").value,restitution:+$("sim-e").value,
         frequency:+$("sim-omega").value,rollingResistance:+$("sim-roll").value}},
       phong:{interiorCount:lastGeometry.interior.length,glassCount:lastGeometry.glass.length,bubbles:structuredClone(lastGeometry.bubbles??[])}},
