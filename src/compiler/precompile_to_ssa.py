@@ -5400,6 +5400,7 @@ class _ControlSSABuilder(TiledObject):
     def _emit_sequence_row_load(
         self, result_id: int, sequence_id: int, index_id: int,
         index_literal: int | None, column: int, _row_value_id: int,
+        *, selected_index: SSAValue | None = None,
     ) -> None:
         if (
             int(sequence_id) not in self.sequence_descriptors
@@ -5421,7 +5422,7 @@ class _ControlSSABuilder(TiledObject):
                 f"sequence {sequence_id} has no column {column}",
             ))
             return
-        index = self._sequence_row_index(
+        index = selected_index if selected_index is not None else self._sequence_row_index(
             int(sequence_id), int(index_id), index_literal
         )
         # Program: ``xs = [5] * (n % 4 + 1); xs[0]`` (scratch c_k1).  Wrong
@@ -5445,7 +5446,8 @@ class _ControlSSABuilder(TiledObject):
         source = (
             self.sequence_storage_values[int(sequence_id)][int(column)]
             if (
-                int(sequence_id) in self.child_table_selections
+                selected_index is not None
+                or int(sequence_id) in self.child_table_selections
                 or int(column) > 0
             )
             and int(sequence_id) in self.sequence_storage_values
@@ -22770,6 +22772,25 @@ class _ControlSSABuilder(TiledObject):
             restored_values[int(target_id)] = self.external_values.get(
                 int(target_id)
             )
+            if type(projection) is int:
+                from .concordance_declarations import SEQUENCE_ROW_LAYOUT
+                from .resident_sequence_materialization import APPENDED_PAIR_LAYOUT_SOURCE
+
+                fact = self._book().page(SEQUENCE_ROW_LAYOUT).latest((self.shape_scope, int(iterable_id)))
+                if fact == (((), ()), ("int64", "int64"), APPENDED_PAIR_LAYOUT_SOURCE):
+                    descriptor = self.sequence_descriptors.get(int(iterable_id))
+                    storage = self.sequence_storage_values.get(int(iterable_id), ())
+                    if (projection not in (0, 1) or descriptor is None
+                            or tuple(descriptor.column_dtypes) != ("int64", "int64")
+                            or tuple(descriptor.column_shapes) != ((), ())
+                            or tuple(int(value.id) for value in storage[:2]) != descriptor.column_value_ids
+                            or descriptor.child_table_pool is not None or descriptor.positional_child_pools):
+                        raise ValueError("projected integer pair requires its two live resident columns")
+                    self._emit_sequence_row_load(
+                        int(target_id), int(iterable_id), int(induction.id),
+                        None, projection, int(target_id), selected_index=induction,
+                    )
+                    continue
             if projection == "induction":
                 # LOOP_CONTROL: the induction Phi is the target's value.
                 # ``enumerate(a, start)`` counts from ``start``: its counter
