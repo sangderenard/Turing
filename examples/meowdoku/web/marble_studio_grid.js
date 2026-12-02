@@ -105,6 +105,44 @@ export function studioExposureTargetArtwork() {
       channel:'nir850',encoding:'emissive-native-profile'}}};
 }
 
+// A tumbling-E acuity chart for the gradient-probe calibration (2026-12-02): eight rows of five
+// E's, each row 0.1 logMAR (x 10^-0.1) smaller, orientations from a fixed seed, and the card's
+// own QR (quiet zone included) so the existing QR map registers it. Each E is the standard
+// optotype: five strokes on a 5 x 5 grid (a spine and three arms), black paint on the white
+// panel. Orientation names where the arms point: right, up, left, down.
+export const EYE_CHART_ORIENTATIONS = Object.freeze(['right','up','left','down']);
+export function studioEyeChartArtwork() {
+  const rectangles=[],black='black_matte_paint';
+  const add=(id,x,y,width,height)=>rectangles.push({id,x,y,width,height,material:black});
+  const payload='STUDIO-ACUITY-v1',layout=qrWallLayout(qrMatrix(payload)),qrSize=.24,qrX=-.36,qrY=.36,pitch=qrSize/layout.total;
+  for(let row=0;row<layout.total;row++)for(let col=0;col<layout.total;) {
+    if(!layout.cells[row*layout.total+col].dark){col++;continue;}
+    const start=col;while(col<layout.total&&layout.cells[row*layout.total+col].dark)col++;
+    add(`qr-r${row}-c${start}`,qrX-qrSize/2+(start+col)*pitch/2,qrY+qrSize/2-(row+.5)*pitch,(col-start)*pitch,pitch);
+  }
+  // Stroke rectangles of an E opening to the right, in 5 x 5 grid units about its centre.
+  const strokes=[[-2,0,1,5],[.5,2,4,1],[.5,0,4,1],[.5,-2,4,1]];
+  let seed=0x2545F491;const next=()=>{seed=(Math.imul(seed,1103515245)+12345)>>>0;return seed>>>16;};
+  const optotypes=[];let top=.2;
+  for(let row=0;row<8;row++) {
+    const size=.1*10**(-.1*row),unit=size/5,cy=top-size/2;
+    for(let i=0;i<5;i++) {
+      const cx=(i-2)*1.8*size,orientation=next()%4,turns=orientation;
+      strokes.forEach(([sx,sy,w,h],k)=>{
+        // Rotate the stroke centre and extent by quarter turns (counter-clockwise).
+        let [x,y,ww,hh]=[sx,sy,w,h];
+        for(let q=0;q<turns;q++)[x,y,ww,hh]=[-y,x,hh,ww];
+        add(`e-r${row}-i${i}-s${k}`,cx+x*unit,cy+y*unit,ww*unit,hh*unit);
+      });
+      optotypes.push({row,index:i,x:cx,y:cy,size,orientation:EYE_CHART_ORIENTATIONS[orientation]});
+    }
+    top-=1.6*size;
+  }
+  return {artwork:{version:1,rectangles},reference:{role:'acuity-chart',widthMm:64,heightMm:64,
+    logMarStep:.1,optotype:'tumbling-E 5x5',optotypes,
+    qr:{payload,bounds:[qrX-qrSize/2,qrY-qrSize/2,qrX+qrSize/2,qrY+qrSize/2],modules:layout.total}}};
+}
+
 export function defaultStudioGrid() {
   // 16² closed cells leave room for the default rig inside the existing MRP1
   // 2 MiB config bound; denser authored grids still face that global bound.

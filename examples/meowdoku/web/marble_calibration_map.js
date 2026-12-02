@@ -60,6 +60,23 @@ export function calibrationImageMap(corners,width,height) {
     regions:REGION_NAMES,pixels};
 }
 
+// Card point -> image pixel for any QR-registered reference card (the eye chart's probes sample
+// through this). bounds = the QR quiet-zone square [left,bottom,right,top] in card units; corners
+// are top-left, top-right, bottom-right, bottom-left as BarcodeDetector reports them. Same
+// projective solve as calibrationImageMap, in the card-to-image direction.
+export function qrCardToImage(corners,bounds) {
+  if(!Array.isArray(corners)||corners.length!==4)throw Error('Card registration needs four QR corners');
+  const [left,bottom,right,top]=bounds,card=[[left,top],[right,top],[right,bottom],[left,bottom]],rows=[],values=[];
+  for(let i=0;i<4;i++){
+    const {x,y}=corners[i],[u,v]=card[i];
+    if(!Number.isFinite(x)||!Number.isFinite(y))throw Error('Invalid QR corner');
+    rows.push([u,v,1,0,0,0,-x*u,-x*v]);values.push(x);
+    rows.push([0,0,0,u,v,1,-y*u,-y*v]);values.push(y);
+  }
+  const h=solve8(rows,values);
+  return (u,v)=>{const den=h[6]*u+h[7]*v+1;return {x:(h[0]*u+h[1]*v+h[2])/den,y:(h[3]*u+h[4]*v+h[5])/den};};
+}
+
 export function measureCalibrationMap(map,array,{minimumPixels=3}={}) {
   const {shape,data}=array||{},channels=shape?.length===3?shape[2]:1;
   if(![1,3,4].includes(channels)||shape[0]!==map.height||shape[1]!==map.width||
