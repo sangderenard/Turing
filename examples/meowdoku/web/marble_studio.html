@@ -395,6 +395,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
       </div></details>
       <label class="wide"><input id="studio-dof" type="checkbox" checked> Phong depth-of-field preview</label>
       <label class="wide"><input id="viewer-eye-adapting" type="checkbox" checked> Viewer's eye adapts to the light on the film</label>
+      <label class="wide"><input id="viewer-eye-curve" type="checkbox" checked> Eye slowly learns its own curve (darks, mids, highs)</label>
       <label>Eye brightness preference (stops)<input id="viewer-eye-preference" type="number" min="-6" max="6" step="0.25" value="0"></label>
       <output id="viewer-eye-status" class="wide" role="status">The aperture and the lens-to-film distance set the light on the film; the viewer's eye adapts to it.</output>
       <output id="studio-dof-status" class="wide" role="status">Preparing depth-buffer focus blur.</output>

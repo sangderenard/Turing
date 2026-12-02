@@ -58,7 +58,7 @@ import {stageStudioPhong} from "./marble_studio_phong.js";
 import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
 import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
 import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio,phongCubeLayout} from "./marble_studio_dof.js";
-import {createViewerEye,meterImage} from "./viewer_eye.js";
+import {createViewerEye,createEyeCurve,meterImage} from "./viewer_eye.js";
 import {hexToLinearRgb,linearRgbToHex} from "./colour_encoding.js";
 import {materialLabel,registerMaterialFeatures} from "./marble_material_labels.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
@@ -138,10 +138,11 @@ const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserve
 const studioDof=gl?createStudioDof(gl):null;
 // The viewer's eye adapts to the light the camera puts on the film. It meters the finished
 // Phong image a few times a second; recordings hold it so a recorded take keeps one exposure.
-const viewerEye=createViewerEye();
+const viewerEye=createViewerEye(),eyeCurve=createEyeCurve();
 const eyeMeter={at:0,canvas:document.createElement("canvas")};
 eyeMeter.context=eyeMeter.canvas.getContext?.("2d",{willReadFrequently:true})??null;
 for(const [id,apply] of [["viewer-eye-adapting",el=>{viewerEye.adapting=el.checked;}],
+  ["viewer-eye-curve",el=>{eyeCurve.learning=el.checked;if(!el.checked)eyeCurve.reset();}],
   ["viewer-eye-preference",el=>{const v=Number(el.value);if(Number.isFinite(v))viewerEye.preferenceStops=Math.max(-6,Math.min(6,v));}]]){
   const el=$(id);if(el){apply(el);el.addEventListener(el.type==="checkbox"?"change":"input",()=>apply(el));}
 }
@@ -152,7 +153,8 @@ function meterViewerEye(recording){
   if(eyeMeter.canvas.width!==w)eyeMeter.canvas.width=w;
   if(eyeMeter.canvas.height!==h)eyeMeter.canvas.height=h;
   eyeMeter.context.drawImage(canvas,0,0,w,h);
-  viewerEye.adapt(meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),eyeMeter.at?Math.min(1,now-eyeMeter.at):0);
+  const meter=meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),dt=eyeMeter.at?Math.min(1,now-eyeMeter.at):0;
+  viewerEye.adapt(meter,dt);eyeCurve.learn(meter,dt);
   eyeMeter.at=now;
 }
 const phongCapture=mountPhongCapture({doc:document,canvas,gl,
@@ -2287,9 +2289,10 @@ async function frame(now=0) {
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
     if(dofActive)try {
       const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEye.gain(film);
+      studioDof.eyeCurve(eyeCurve.learning?eyeCurve.weights:[0,0,0]);
       studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,cube:phongCube,output:[w,h]});
       meterViewerEye(recordingLens);
-      const lightText=film>0?`Film light ${Math.log2(film).toFixed(2)} stops of scene radiance (π a²/v²${dofCamera.working_f_number?`, working f/${dofCamera.working_f_number.toFixed(2)}`:""}); viewer's eye ${(viewerEye.stops??0).toFixed(2)} stops, ${viewerEye.adapting&&!recordingLens?"adapting":"held"}.`:"No pupil: no light reaches the film.";
+      const lightText=film>0?`Film light ${Math.log2(film).toFixed(2)} stops of scene radiance (π a²/v²${dofCamera.working_f_number?`, working f/${dofCamera.working_f_number.toFixed(2)}`:""}); viewer's eye ${(viewerEye.stops??0).toFixed(2)} stops, ${viewerEye.adapting&&!recordingLens?"adapting":"held"}${eyeCurve.learning?`; learned curve darks ${eyeCurve.weights.map(v=>(v>=0?"+":"")+v.toFixed(2)).join(", mids ").replace(/, mids ([^,]*), mids /,", mids $1, highs ")} stops`:""}.`:"No pupil: no light reaches the film.";
       const eyeStatus=$("viewer-eye-status");if(eyeStatus&&eyeStatus.textContent!==lightText)eyeStatus.textContent=lightText;
       const warpText=phongCube?` Preview resampled to the ${phongCube.projection} projection from ${phongCube.faces.filter(f=>f.needed).length} cube faces of ${phongCube.faceSize} px about the pupil.`:"";
       dofStatus((opticsError?`Showing last valid Phong optics: ${opticsError}`:blur?
