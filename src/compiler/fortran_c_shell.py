@@ -50433,6 +50433,62 @@ def _class_surface_ssa_program(
                     _frame_value_cell(callee_function, literal_value_id),
                 ),
             )
+        def exact_collected_tuple_extent(formal_id: int):
+            """Read a packed literal's extent from its authored layout."""
+
+            from ..common.tensors.topological_reducer import _source_numeric_scope
+            from .identity_concordance import current_identity_book
+
+            if callee_function is None or caller_graph is None:
+                return None
+            sequences = all_sequence_tables.get(callee_symbol)
+            for descriptor in getattr(sequences, "sequences", {}).values():
+                if (descriptor.length_address_id is None
+                        or descriptor.capacity_value_id is None):
+                    continue
+                if int(formal_id) not in {
+                    int(descriptor.length_address_id),
+                    int(descriptor.capacity_value_id),
+                }:
+                    continue
+                actual_id = exact_bindings.get(int(descriptor.sequence_id))
+                node = (None if actual_id is None
+                        else caller_graph.nodes.get(int(actual_id)))
+                if node is None or str(node.get("type")) not in {
+                    "Constant", "Const", "const",
+                }:
+                    continue
+                attrs = node.get("attributes") or {}
+                variadic = callee_function.metadata.get(
+                    "variadic_positional_parameter"
+                )
+                if (variadic is None or dict(callee_function.metadata.get(
+                        "parameter_names", ())).get(str(variadic))
+                        != int(descriptor.sequence_id)):
+                    continue
+                value = attrs.get("value", node.get("constant"))
+                read_scope = caller_graph.graph.get("lexical_read_scope")
+                if read_scope is None:
+                    continue
+                evidence = _homogeneous_aggregate_layout(
+                    current_identity_book(), {
+                        "source_aggregate_layout_row": (
+                            tuple(read_scope), int(actual_id),
+                        ),
+                    }, _source_numeric_scope(caller_graph),
+                )
+                if (evidence is None or evidence[1].aggregate_kind != "tuple"
+                        or not isinstance(value, tuple)
+                        or len(value) != len(evidence[1].members)):
+                    continue
+                origin = _frame_graph_cell(caller_graph, int(actual_id))
+                if origin is None:
+                    continue
+                return len(evidence[1].members), _frame_cells(
+                    origin, *evidence[2],
+                )
+            return None
+
         frame_bindings = []
         unresolved_frame = []
         receiver_record = None
@@ -51711,6 +51767,10 @@ def _class_surface_ssa_program(
                 frame_bindings.append((
                     value_id, "default_literal", default_literals[value_id]
                 ))
+            elif (tuple_extent := exact_collected_tuple_extent(value_id)) is not None:
+                extent, proof = tuple_extent
+                frame_bindings.append((value_id, "caller_literal", extent))
+                literal_source_cells[value_id] = proof
             elif (linked_discovery := discovery_linked_member(value)) is not None:
                 frame_bindings.append((
                     value_id, "caller_storage", int(linked_discovery),

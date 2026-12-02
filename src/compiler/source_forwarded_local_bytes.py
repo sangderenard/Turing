@@ -18,6 +18,122 @@ def _sources(fact):
         fact.owner_cell)))
 
 
+def _complete_return_edge_copies(module, child, child_id, source):
+    """Check each other authored bytes return's exact owned frame copy."""
+
+    from .source_call_return_class import (
+        has_multiple_live_return_sites, live_bytes_return_sites,
+    )
+
+    read_scope = source.return_slot_cell.row[0]
+    book = module.sequence_tables[child].book
+    if not has_multiple_live_return_sites(book, read_scope):
+        return True
+    callee_scope = book.page(SOURCE_ACTIVITY_SCOPE).latest((read_scope,))
+    sites = live_bytes_return_sites(book, read_scope, callee_scope)
+    if len(sites) < 2 or source.return_slot_cell not in {
+            slot for slot, _returned, _class in sites}:
+        return False
+    function = module.functions[child]
+    destination = module.sequence_tables[child].sequences.get(child_id)
+    if destination is None or destination.heap_owner_value_id is None:
+        return False
+    destination_frame = (
+        child_id, destination.length_address_id,
+        destination.capacity_value_id, destination.heap_owner_value_id,
+    )
+    for slot, returned, _class in sites:
+        if slot == source.return_slot_cell:
+            continue
+        source_id = int(returned.row[1])
+        branches = tuple(
+            (block, index) for block in function.blocks.values()
+            for index, instruction in enumerate(block.instrs)
+            if instruction.op == "Br"
+            and instruction.attributes.get("source_control") == "return"
+            and tuple(instruction.attributes.get(
+                "return_source_value_ids", (),
+            )) == (source_id,)
+            and instruction.attributes.get("return_site_cell") == slot.row[1]
+        )
+        if len(branches) != 1:
+            return False
+        block, branch_index = branches[0]
+        copies = tuple(
+            (index, instruction)
+            for index, instruction in enumerate(block.instrs[:branch_index])
+            if instruction.op == "Call"
+            and instruction.attributes.get("source_linked")
+            and instruction.attributes.get("ssa_sequence_operation") == "replace"
+            and instruction.attributes.get("sequence_id") == child_id
+            and instruction.attributes.get(
+                "return_edge_source_sequence_id"
+            ) == source_id
+        )
+        if len(copies) != 1:
+            return False
+        copy_index, copy = copies[0]
+        if (copy.attributes.get("callee") not in module.functions
+                or len(copy.args) != 8
+                or len(tuple(copy.attributes.get("callee_input_ids", ()))) != 8
+                or tuple(value.id for value in copy.args[:4])
+                != destination_frame
+                or any(
+                    instruction.attributes.get("ssa_sequence_operation")
+                    and instruction.attributes.get("sequence_id") == child_id
+                    for instruction in block.instrs[copy_index + 1:branch_index]
+                )):
+            return False
+        source_calls = tuple(
+            instruction for instruction in block.instrs[:copy_index]
+            if instruction.op == "Call" and instruction.res is not None
+            and instruction.attributes.get("source_linked")
+            and instruction.attributes.get("semantic_result_id") == source_id
+            and instruction.res is copy.args[4]
+        )
+        if len(source_calls) != 1:
+            return False
+        source_call, = source_calls
+        records = tuple(
+            record for record in module.call_table[child]
+            if record.resolution == "native_call"
+            and not record.unresolved_frame_value_ids
+            and record.callsite_id == source_call.attributes.get("plan_callsite_id")
+            and record.callee_symbol == source_call.attributes.get("callee")
+            and len(record.result_bindings) == 1
+            and record.result_bindings[0][1] == source_id
+        )
+        if len(records) != 1:
+            return False
+        record, = records
+        source_child_id = record.result_bindings[0][0]
+        source_table = module.sequence_tables.get(record.callee_symbol)
+        source_descriptor = (None if source_table is None else
+                             source_table.sequences.get(source_child_id))
+        if (source_descriptor is None
+                or source_descriptor.heap_owner_value_id is None):
+            return False
+        formals = tuple(source_call.attributes.get("callee_input_ids", ()))
+        if len(formals) != len(source_call.args):
+            return False
+        actuals = dict(zip(formals, source_call.args, strict=True))
+        source_frame = (
+            *source_descriptor.column_value_ids,
+            source_descriptor.length_address_id,
+            source_descriptor.capacity_value_id,
+            source_descriptor.heap_owner_value_id,
+        )
+        if (len(source_descriptor.column_value_ids) != 1
+                or any(formal not in actuals for formal in source_frame)
+                or any((formal, "caller_storage", actuals[formal].id)
+                       not in record.frame_bindings
+                       for formal in source_frame)
+                or tuple(actuals[formal] for formal in source_frame)
+                != tuple(copy.args[-4:])):
+            return False
+    return True
+
+
 def _concat_leaf(module, child, child_id):
     from .identity_concordance import CorrelationTable
     book = module.sequence_tables[child].book
@@ -28,6 +144,11 @@ def _concat_leaf(module, child, child_id):
     if (not isinstance(fact, PublicOwnedSequenceReturn) or fact.source_cell.page != SOURCE_OWNED_SEQUENCE_RETURN
             or CorrelationTable._source_owned_sequence_return_findings(module)
             or CorrelationTable._public_owned_sequence_return_findings(module, rows=(public.row,))):
+        return ()
+    source = book.page(fact.source_cell.page).cell(
+        fact.source_cell.row, fact.source_cell.column,
+    )
+    if not _complete_return_edge_copies(module, child, child_id, source):
         return ()
     returns = [tuple(v.id for v in i.args) for block in module.functions[child].blocks.values()
                for i in block.instrs if i.op == "Ret" and not i.attributes.get("fault_exit")]
@@ -128,9 +249,9 @@ def _candidate(module, name, data_id, *, prepare=False):
             record.callee_reference, "builtins.bytes", 1):
         return None
     operands = [p for p, _ in book.edges_into(source_call) if p.page == CANONICAL_VALUE]
-    if len(operands) == 2:
-        # The eager bytes relay cites both the caller's Call and the child's
-        # returned expression. Only the former owns this public return slot.
+    if len(operands) > 1:
+        # A reached result cites its caller Call and every proved callee
+        # return. Only the caller Call owns this public return slot.
         operands = [p for p in operands if p.row[-1] == site and
                     book.page(SOURCE_ACTIVITY_SCOPE).latest((p.row[0],)) == source_call.row[0]]
     if len(operands) != 1:

@@ -32,6 +32,38 @@ def has_multiple_live_return_sites(book, read_scope):
     return False
 
 
+def live_bytes_return_sites(book, read_scope, callee_scope):
+    """Read every live authored scalar return and its exact bytes class."""
+
+    containers = book.page(RETURN_SITE_CONTAINER)
+    slots = book.page(RETURN_SITE_SLOT)
+    sites = []
+    for container_row in containers.scope_rows(read_scope):
+        rows = tuple(row for row in slots.scope_rows(read_scope)
+                     if row[1] == container_row[1])
+        if rows and all(isinstance(slots.latest(row), Unresolved)
+                        and slots.latest(row).reason == RETURN_SITE_UNREACHABLE
+                        for row in rows):
+            continue
+        if len(rows) != 1 or rows[0][-1] != 0:
+            return ()
+        slot = book.latest_ref(RETURN_SITE_SLOT, rows[0])
+        returned = slots.cell(slot.row, slot.column)
+        if not hasattr(returned, "page") or returned.page != CANONICAL_VALUE:
+            return ()
+        class_cell = book.latest_ref(
+            SOURCE_VALUE_CLASS, (callee_scope, int(returned.row[1])),
+        )
+        if (class_cell is None
+                or book.page(SOURCE_VALUE_CLASS).cell(
+                    class_cell.row, class_cell.column,
+                )[:2] != ("builtins.bytes", 1)
+                or not _class_matches_operand(book, class_cell, returned)):
+            return ()
+        sites.append((slot, returned, class_cell))
+    return tuple(sites)
+
+
 def post_reached_bytes_return_classes(function_table, book) -> int:
     """Finish an incumbent call result after eager callee class publication.
 
@@ -101,8 +133,12 @@ def post_reached_bytes_return_classes(function_table, book) -> int:
             if scope_page.latest(scope_row) != callee_scope:
                 continue
             output_rows = tuple(output_page.scope_rows(read_scope))
-            if (output_rows != ((read_scope, 0),)
-                    or has_multiple_live_return_sites(book, read_scope)):
+            if output_rows != ((read_scope, 0),):
+                continue
+            multiple = has_multiple_live_return_sites(book, read_scope)
+            sites = (live_bytes_return_sites(book, read_scope, callee_scope)
+                     if multiple else ())
+            if multiple and len(sites) < 2:
                 continue
             output = book.latest_ref(SEMANTIC_OUTPUT, output_rows[0])
             output_fact = output_page.cell(output.row, output.column)
@@ -124,10 +160,12 @@ def post_reached_bytes_return_classes(function_table, book) -> int:
             )
             if class_fact[:2] != ("builtins.bytes", 1):
                 continue
-            outputs.append((output, returned, class_cell))
+            if multiple and returned not in {site[1] for site in sites}:
+                continue
+            outputs.append((output, returned, class_cell, sites))
         if len(outputs) != 1:
             continue
-        output, returned, class_cell = outputs[0]
+        output, returned, class_cell, sites = outputs[0]
         result_row = (caller_scope, int(call_id))
         result_fact = (
             int(canonical_entry.reference.address), "builtins.bytes", 1,
@@ -139,10 +177,11 @@ def post_reached_bytes_return_classes(function_table, book) -> int:
             book.post(
                 SOURCE_CALL_RESULT_IDENTITY, result_row, result_fact,
                 stage=REDUCTION,
-                provenance=Derived((
+                provenance=Derived(tuple(dict.fromkeys((
                     call, reached, reached_address, canonical_address,
                     output, returned, class_cell,
-                )),
+                    *(cell for site in sites for cell in site),
+                )))),
                 mode=Mode.CONCORD,
             )
             posted += 1
