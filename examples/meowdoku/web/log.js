@@ -140,7 +140,7 @@ function frame() {
 }
 
 // ---------------------------------------------------------------- input
-function setFollow(on) { S.follow = on; $("follow").style.background = on ? "#2a5a3a" : ""; S.dirty = true; }
+function setFollow(on) { S.follow = on; $("follow").style.background = on ? "#2a5a3a" : ""; $("follow").setAttribute("aria-pressed", on ? "true" : "false"); S.dirty = true; }
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
   const c = cell();
@@ -154,7 +154,8 @@ canvas.addEventListener("pointerdown", (ev) => { drag = { x: ev.clientX, y: ev.c
 canvas.addEventListener("pointermove", (ev) => { if (!drag) return; setFollow(false); S.target = drag.st - (ev.clientY - drag.y); S.scrollX = drag.sx - (ev.clientX - drag.x); S.scroll = S.target; S.dirty = true; });
 canvas.addEventListener("pointerup", () => { drag = null; canvas.style.cursor = "grab"; });
 window.addEventListener("keydown", (ev) => {
-  if (ev.target.id === "q") return;
+  const t = ev.target;                                           // keys typed into a field or a select belong to that control, not the canvas
+  if (t && (t.isContentEditable || (t.closest && t.closest("input, select, textarea")))) return;
   const c = cell(), page = canvas.height / (window.devicePixelRatio || 1) - c.h;
   const k = { PageUp: -page, PageDown: page, ArrowUp: -c.h, ArrowDown: c.h, Home: -1e12, End: 1e12 }[ev.key];
   if (k === undefined) return;

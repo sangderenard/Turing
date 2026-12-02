@@ -37,7 +37,7 @@
   <section class="pane" aria-label="server log"><div class="bar" id="bar"><strong>Server</strong><span id="srcs"></span>
     <input id="q" type="search" placeholder="search server (e.g. user=admin)" size="16" autocomplete="off" aria-label="Search the server log">
     <select id="window" title="only lines newer than this"></select><button id="people" title="only the login and activity sources">Logins &amp; activity</button>
-    <button id="follow">Follow tail</button><button id="zoomout">A-</button><button id="zoomin">A+</button>
+    <button id="follow" aria-pressed="false">Follow tail</button><button id="zoomout" aria-label="Smaller log text" title="Smaller log text">A-</button><button id="zoomin" aria-label="Larger log text" title="Larger log text">A+</button>
     <button id="copyvis">Copy visible</button><button id="copyall">Copy all</button><span id="stats"></span></div>
     <div class="wrap" id="wrap"><canvas id="c"></canvas><div class="thumb" id="thumb"></div><div class="msg" id="msg"></div></div>
     <div class="note" id="note"></div></section>
