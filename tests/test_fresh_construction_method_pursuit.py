@@ -1,0 +1,78 @@
+"""A method called on a fresh construction of a submitted-text class is pursued.
+
+Program (issue 6e4e2fcb): ``return A().load('x.bin')`` where ``A`` is a class
+defined in the submitted text and ``load`` opens a ``with open(...)`` scope
+around ``pickle.load``.  The receiver of ``.load`` is a ``Call``, not a name,
+so pursuit resolved the method to None and logged
+
+    [ast-parent] unresolved call 'load' ... reason=dynamic_or_primitive
+
+``A.load`` was never pursued, its ``open``/``pickle.load`` calls carried no
+extraction receipt, the pickle payload lowerer left the ``with`` in place, and
+deployment refused with MissingResourceControlTopology ("native resource
+scope requires concorded entry, exit and cleanup edges").
+
+Rule: a construction of a submitted-text class has that class's source
+identity -- the same identity ``self`` carries inside its methods -- so the
+``.`` step resolves the method exactly as ``self.load()`` does.  The control,
+the same scope reached through a free function, already lowered.
+"""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.compiler.extraction_contract import ExtractionContract
+from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+SHEET = Path(__file__).resolve().parents[1] / "extraction_contracts" / "program_extraction.yaml"
+
+FRESH_CONSTRUCTION = """
+import pickle
+
+class A:
+    def load(self, path):
+        with open(path, 'rb') as handle:
+            return pickle.load(handle)
+
+def root():
+    return A().load('x.bin')
+"""
+
+FRESH_CONSTRUCTION_FIELD = """
+class A:
+    def __init__(self, n):
+        self.n = n
+
+    def get(self):
+        return self.n + 1
+
+def root():
+    return A(3).get()
+"""
+
+
+def _lower(source):
+    return lower_ast_source_to_ssa(
+        source,
+        "root",
+        name="w_fresh_construction",
+        extraction_contract=ExtractionContract(SHEET),
+        progress_bars=False,
+    )
+
+
+def test_method_on_fresh_construction_is_pursued_and_its_with_scope_lowers(capsys):
+    _lower(FRESH_CONSTRUCTION)
+    log = capsys.readouterr()
+    text = log.out + log.err
+    assert "unresolved call 'load' line=10 reason=dynamic_or_primitive" not in text
+    # The method body was reached: its open/pickle.load calls are now seen
+    # (and reported at the extraction contract's boundary), not skipped.
+    assert "unresolved call 'open' line=6 reason=declared_boundary" in text
+
+
+def test_method_on_fresh_construction_reads_constructor_field(capsys):
+    _lower(FRESH_CONSTRUCTION_FIELD)
+    log = capsys.readouterr()
+    assert "unresolved call 'get'" not in log.out + log.err
