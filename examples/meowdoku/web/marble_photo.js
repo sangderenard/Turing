@@ -411,6 +411,8 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   return buffer;
 }
 
+// Transient upload answers: the server is busy, restarting or timed the request out.
+export const PHOTO_TRANSIENT_STATUS = Object.freeze([408, 429, 502, 503, 504]);
 export function createMarblePhoto(doc = document, currentCamera = null, prepareExposure = null, fieldView = null, exposureClock = null, cameraTriggerGraph = null, cameraTriggerGenerators = null) {
   const $ = (id) => doc.getElementById(id);
   const lensControls = createStudioLensControls(doc);
@@ -864,7 +866,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     const requestNumber = ++state.statusRequest;
     const revision = state.retouchRevision;
     try {
-      const response = await fetch(`/api/marble_photo?digest=${digest}`, { cache: "no-store" });
+      // A status read that hangs is abandoned and the next tick asks again.
+      const response = await fetch(`/api/marble_photo?digest=${digest}`, { cache: "no-store", signal: AbortSignal.timeout(60000) });
       const value = await response.json();
       if (!response.ok) throw new Error(value.error || `photo status HTTP ${response.status}`);
       if (!current() || requestNumber < state.appliedStatusRequest) return;
@@ -983,7 +986,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     } catch (error) {
       if (!current()) return;
       if (retouchRequest) throw error;
-      status(state.retouchError || `Photo status unavailable: ${error.message || error}`);
+      status(state.retouchError || `Photo status unavailable (${error.name === "TimeoutError" ? "timed out" : error.message || error}); retrying. The exposure continues on the server.`);
     } finally {
       // An older live read may lose to the one-shot retouch read. It still
       // owns the next polling tick while the exposure remains active.
@@ -1096,9 +1099,30 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     clearFrames();
     showGeometryDiagnostic(doc, null);
     status(`Uploading ${geometry.triangleCount.toLocaleString()} captured triangles…`);
-    const response = await fetch("/api/marble_photo", { method: "POST",
-      headers: { "Content-Type": "application/octet-stream" }, body });
-    const value = await response.json().catch(() => ({}));
+    // The same scene always names the same job, so a repeated upload rejoins it. A failed or
+    // hung upload, or a busy or restarting server, is tried again until it is accepted or
+    // the exposure is canceled.
+    let uploadCanceled = false;
+    recordingCancel = () => { uploadCanceled = true; }; setButtons();
+    let response, value;
+    try {
+      for (let attempt = 1; ; attempt++) {
+        if (uploadCanceled) throw new Error("Exposure upload canceled.");
+        try {
+          response = await fetch("/api/marble_photo", { method: "POST",
+            headers: { "Content-Type": "application/octet-stream" }, body, signal: AbortSignal.timeout(600000) });
+          value = await response.json().catch(() => ({}));
+          if (!PHOTO_TRANSIENT_STATUS.includes(response.status)) break;
+        } catch (error) {
+          if (!(error instanceof TypeError) && error.name !== "TimeoutError" && error.name !== "AbortError") throw error;
+        }
+        if (uploadCanceled) throw new Error("Exposure upload canceled.");
+        const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt - 1, 5));
+        status(`Exposure upload ${response ? `HTTP ${response.status}` : "timed out or lost its connection"} (attempt ${attempt}); retrying in ${Math.ceil(delay / 1000)} s.`);
+        response = undefined;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    } finally { recordingCancel = null; setButtons(); }
     if (!response.ok) throw new Error(value.error || `photo HTTP ${response.status}`);
     if (!hexDigest.test(value.digest)) throw new Error("photo server returned no digest");
     state.jobDigest = state.lastDigest = value.digest; const generation = ++state.generation;
@@ -1186,7 +1210,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       Object.assign(state.retouchParams, proposal.params);
       syncRetouchSliders();queueRetouch(true);
     },
-    applyLensCamera: lensControls.applyCamera, lensFov: lensControls.fov, lensFocalLength: lensControls.focalLength,
+    applyLensCamera: lensControls.applyCamera, lensFov: lensControls.fov, lensFocalLength: lensControls.focalLength, lensProjection: lensControls.projection,
     lensMinimumFocus: lensControls.minimumFocus, focusLensAt: lensControls.focusAt,
     filmResponse: () => filmResponse?.getState() ?? normalizeFilmResponse() };
 }

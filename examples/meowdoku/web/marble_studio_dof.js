@@ -62,16 +62,17 @@ export function focusLensOnPoint(camera,view,focus_target_m,aperture_radius_m=ca
   return {focus_target_m:Array.from(focus_target_m),aperture_radius_m,
     focus_distance_m:-component(2)-component(0)*Math.tan(tiltY)-component(1)*Math.tan(tiltX)};
 }
-// Projection families on the Phong preview. Phong rasterizes straight lines, so it can only
-// draw a rectilinear image. For any other family the preview draws one wider, unshifted
-// rectilinear source image and the lens pass resamples it: each screen pixel is a film point
-// (in units of the lens-to-film distance v, with the film shift), the family's law gives its
-// field angle, and the source is sampled along that direction. Codes match Spectral's
-// STUDIO_PROJECTION_CODES and the ray shader's studio_projection_angle.
+// Projection families on the Phong preview. Phong rasterizes straight lines, so it draws only
+// rectilinear images. For any other family the preview draws the scene as the faces of a cube
+// about the pupil (six 90 degree rectilinear views, only those the frame reaches) into one atlas,
+// and the lens pass looks each screen pixel up by direction: film point (units of the lens-to-film
+// distance v, with the film shift) -> field angle by the family's law -> direction -> cube face.
+// Every direction on the sphere has a face, so the preview covers the family's whole domain,
+// to 180 degrees from the axis. Codes match Spectral's STUDIO_PROJECTION_CODES and the ray
+// shader's studio_projection_angle.
 export const PHONG_PROJECTION_CODES=Object.freeze({rectilinear:0,equidistant:1,equisolid:2,stereographic:3,orthographic:4});
-// One rectilinear source reaches no ray at 90 degrees; past this half-angle its centre
-// resolution falls too far. Directions beyond it are left dark in the preview.
-export const PHONG_WARP_MAX_HALF_DEGREES=80;
+// Largest cube face edge in pixels: the atlas is 3 x 2 faces, single-sampled.
+export const PHONG_CUBE_MAX_FACE=1024;
 export function projectionAngle(code,filmR){
   if(code===1)return filmR<=Math.PI?filmR:-1;
   if(code===2)return filmR<=2?2*Math.asin(.5*filmR):-1;
@@ -79,29 +80,64 @@ export function projectionAngle(code,filmR){
   if(code===4)return filmR<=1?Math.asin(filmR):-1;
   return -1;
 }
-// The source image a projection needs: null for rectilinear (drawn directly). Otherwise the
-// film scale, the source's slope scale and field, and the largest half-angle it holds.
-export function phongProjectionWarp(camera,aspect=1){
+// Film length per radian of field angle at theta, in units of v: along the radius (g') and
+// around it (g / sin theta). Their larger value sets how many screen pixels a radian spans there.
+export function projectionScales(code,theta){
+  const g=code===1?theta:code===2?2*Math.sin(theta/2):code===3?2*Math.tan(theta/2):Math.sin(theta);
+  const radial=code===1?1:code===2?Math.cos(theta/2):code===3?1/Math.cos(theta/2)**2:Math.cos(theta);
+  return {radial,tangential:theta>1e-9?g/Math.sin(theta):1};
+}
+// The cube about the pupil, in view space (camera looks down -Z, +Y up). Index order is the
+// face lookup's: +X, -X, +Y, -Y, +Z, -Z. Each face is a 90 degree camera looking along its axis.
+const CUBE_AXES=[[[1,0,0],[0,1,0]],[[-1,0,0],[0,1,0]],[[0,1,0],[0,0,1]],[[0,-1,0],[0,0,-1]],[[0,0,1],[0,1,0]],[[0,0,-1],[0,1,0]]];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+export const PHONG_CUBE_FACES=Object.freeze(CUBE_AXES.map(([axis,up],index)=>{
+  const rows=[cross(axis,up),up,axis.map(x=>-x)];   // face camera: right, up, back
+  return Object.freeze({index,axis,tile:[index%3,Math.floor(index/3)],rows,
+    // Column-major 4 x 4 (view -> face camera) and 3 x 3 (the shader's lookup).
+    matrix:new Float32Array([rows[0][0],rows[1][0],rows[2][0],0,rows[0][1],rows[1][1],rows[2][1],0,rows[0][2],rows[1][2],rows[2][2],0,0,0,0,1]),
+    matrix3:new Float32Array([rows[0][0],rows[1][0],rows[2][0],rows[0][1],rows[1][1],rows[2][1],rows[0][2],rows[1][2],rows[2][2]])});
+}));
+export function cubeFaceOf(d){
+  const a=d.map(Math.abs);
+  if(a[0]>=a[1]&&a[0]>=a[2])return d[0]>0?0:1;
+  if(a[1]>=a[2])return d[1]>0?2:3;
+  return d[2]>0?4:5;
+}
+// Screen point (uv in [0,1], y up) -> view-space direction, or null outside the image circle.
+export function projectionDirection(layout,uv){
+  const film=[(2*uv[0]-1+layout.shift[0])*layout.film[0],(2*uv[1]-1+layout.shift[1])*layout.film[1]];
+  const r=Math.hypot(...film),theta=projectionAngle(layout.code,r);
+  if(theta<0)return null;
+  const az=r>1e-12?film.map(x=>x/r):[1,0];
+  return {theta,film,direction:[az[0]*Math.sin(theta),az[1]*Math.sin(theta),-Math.cos(theta)]};
+}
+// The cube a projection needs: null for rectilinear (drawn directly). Faces the frame reaches,
+// with the blur's reach around each direction, are drawn; the face edge matches the screen's
+// finest pixels per radian, up to PHONG_CUBE_MAX_FACE.
+export function phongCubeLayout(camera,aspect,outHeight,{maxFace=PHONG_CUBE_MAX_FACE,maxTexture=Infinity,maxRadiusPx=64}={}){
   const projection=camera?.lens_projection??"rectilinear",code=PHONG_PROJECTION_CODES[projection];
   if(code===undefined)throw new RangeError(`Unknown lens projection ${projection}.`);
   if(code===0)return null;
-  const t=Math.tan(positive(camera.fov_degrees,"Field of view")*Math.PI/360),shift=camera.tilt_shift??[0,0];
-  const cap=PHONG_WARP_MAX_HALF_DEGREES*Math.PI/180;
-  let sx=0,sy=0,beyond=false;
-  // Along each direction from the axis the source slope grows with film radius, so the widest
-  // slope the frame needs lies on its edge, or on the cap's circle where the edge reaches past it.
-  // Sample the edge densely; a small margin covers the spacing between samples.
-  const N=256;
-  for(let k=0;k<4*N;k++){
-    const s=(k%N)/N*2-1,side=Math.floor(k/N),x=side===0?s:side===1?1:side===2?-s:-1,y=side===0?-1:side===1?s:side===2?1:-s;
-    const fx=(x+shift[0])*t*aspect,fy=(y+shift[1])*t,r=Math.hypot(fx,fy);if(!(r>0))continue;
-    let theta=projectionAngle(code,r);
-    if(theta<0||theta>cap){beyond=true;theta=cap;}
-    const slope=Math.tan(theta)/r;sx=Math.max(sx,Math.abs(fx)*slope/aspect);sy=Math.max(sy,Math.abs(fy)*slope);
+  const t=Math.tan(positive(camera.fov_degrees,"Field of view")*Math.PI/360);
+  outHeight=positive(outHeight,"Image height");
+  const layout={projection,code,film:[t*aspect,t],shift:[...(camera.tilt_shift??[0,0])]};
+  const needed=new Set(),pxPerFilm=outHeight/(2*t),G=48;
+  let finest=0;
+  for(let i=0;i<=G;i++)for(let j=0;j<=G;j++){
+    const point=projectionDirection(layout,[i/G,j/G]);if(!point)continue;
+    const d=point.direction;needed.add(cubeFaceOf(d));
+    const {radial,tangential}=projectionScales(code,point.theta);
+    finest=Math.max(finest,pxPerFilm*Math.max(radial,tangential));
+    // The blur gathers up to maxRadiusPx screen pixels away, in angle.
+    const reach=Math.min(.6,maxRadiusPx/Math.max(1e-9,pxPerFilm*Math.min(radial,tangential)))+2*Math.PI/G;
+    const t1=Math.abs(d[2])<.9?cross([0,0,1],d):cross([1,0,0],d),n1=Math.hypot(...t1),u1=t1.map(x=>x/n1),u2=cross(d,u1);
+    for(const [a,b] of [[1,0],[-1,0],[0,1],[0,-1],[.7071,.7071],[-.7071,.7071],[.7071,-.7071],[-.7071,-.7071]])
+      needed.add(cubeFaceOf(d.map((x,k)=>x+(a*u1[k]+b*u2[k])*Math.tan(reach))));
   }
-  const ts=Math.min(Math.max(sx,sy,1e-6)*1.002,Math.tan(cap));
-  return {projection,code,film:[t*aspect,t],source:[ts*aspect,ts],maxTheta:cap,beyond,
-    sourceFovDegrees:(2*Math.atan(ts))*(180/Math.PI)};
+  const cap=Math.max(64,Math.min(maxFace,Math.floor(maxTexture/3)));
+  return {...layout,faceSize:Math.max(64,Math.min(cap,Math.ceil(2*finest))),finestPixelsPerRadian:finest,
+    faces:PHONG_CUBE_FACES.map(face=>({...face,needed:needed.has(face.index)}))};
 }
 const VERTEX=`#version 300 es
 void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}`;
@@ -115,34 +151,13 @@ uniform vec4 uPlane; // tan(tiltY), tan(tiltX), tan(fov/2)*aspect, tan(fov/2)
 uniform vec2 uShift;
 uniform vec4 uOptics; // physical unit, focus metres, aperture*pixelScale, radius cap
 uniform float uGain;  // light on the film (pi a^2/v^2) times the viewer eye's gain; linear
-uniform int   uProjection; // 0 rectilinear (no resampling); see PHONG_PROJECTION_CODES
-uniform vec2  uFilm;       // output film slope scale: tan(fov/2)*aspect, tan(fov/2)
-uniform vec2  uSource;     // source image slope scale, the same for the wider rectilinear draw
-uniform float uMaxTheta;   // largest half-angle the source holds
 out vec4 color;
-float projectionAngle(int code,float r){
-  if(code==1){if(r<=3.14159265359)return r;}
-  else if(code==2){if(r<=2.0)return 2.0*asin(0.5*r);}
-  else if(code==3){return 2.0*atan(0.5*r);}
-  else if(code==4){if(r<=1.0)return asin(r);}
-  return -1.0;
-}
 float axial(vec2 uv){float d=texture(uDepth,uv).r;return uClip.x*uClip.y/(uClip.y-d*(uClip.y-uClip.x))*uOptics.x;}
-float coc(float z,vec2 uv){
-  // Every family but rectilinear focuses on a sphere about the pupil: compare distance along the ray.
-  if(uProjection!=0){vec2 s=(2.0*uv-1.0)*uSource;return clamp(uOptics.z*(1.0/uOptics.y-1.0/(z*sqrt(1.0+dot(s,s)))),-uOptics.w,uOptics.w);}
-  float d=max(.005,1.0-dot((2.0*uv-1.0+uShift)*uPlane.zw,uPlane.xy));return clamp(uOptics.z*(d/uOptics.y-1.0/z),-uOptics.w,uOptics.w);}
+float coc(float z,vec2 uv){float d=max(.005,1.0-dot((2.0*uv-1.0+uShift)*uPlane.zw,uPlane.xy));return clamp(uOptics.z*(d/uOptics.y-1.0/z),-uOptics.w,uOptics.w);}
 vec3 linearColor(vec3 s){return mix(s/12.92,pow((s+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),s));}
 vec3 displayColor(vec3 s){return mix(s*12.92,1.055*pow(max(s,vec3(0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),s));}
 void main(){
   vec2 uv=gl_FragCoord.xy/uSize;
-  if(uProjection!=0){
-    // Screen pixel -> film point -> field angle by the family's law -> source sample.
-    vec2 film=(2.0*uv-1.0+uShift)*uFilm;float r=length(film),theta=projectionAngle(uProjection,r);
-    if(theta<0.0||theta>uMaxTheta){color=vec4(0.0,0.0,0.0,1.0);return;}
-    uv=(r>0.0?film/r*tan(theta):vec2(0.0))/uSource*0.5+0.5;
-    if(any(lessThan(uv,vec2(0)))||any(greaterThan(uv,vec2(1)))){color=vec4(0.0,0.0,0.0,1.0);return;}
-  }
   vec4 center=texture(uColor,uv);
   float z=axial(uv),c=coc(z,uv),r=abs(c);
   if(r<0.5){color=vec4(displayColor(linearColor(center.rgb)*uGain),center.a);return;}
@@ -168,10 +183,79 @@ void main(){
   color=vec4(displayColor(sum/total*uGain),center.a);
 }`;
 
-function program(gl) {
+// The lens pass for every projection family but rectilinear: look the screen pixel up in the
+// cube atlas by direction, then gather the blur around that direction on the sphere, so the
+// gather crosses face seams. Focus is the sphere of radius focus about the pupil: the circle of
+// confusion is the angle a |1/focus - 1/r| for distance r along the ray.
+const CUBE_FRAGMENT=`#version 300 es
+precision highp float;
+uniform sampler2D uColor;
+uniform highp sampler2D uDepth;
+uniform vec2 uOutSize;
+uniform float uTile;   // face edge in pixels
+uniform vec2 uClip;
+uniform vec2 uShift;
+uniform vec2 uFilm;    // tan(fov/2)*aspect, tan(fov/2): screen to film in units of v
+uniform int uProjection;
+uniform mat3 uFace[6]; // view -> face camera, PHONG_CUBE_FACES order
+uniform vec4 uOptics;  // physical unit, focus metres, aperture radius metres (0: no blur), radius cap px
+uniform float uGain;
+out vec4 color;
+float projectionAngle(int code,float r){
+  if(code==1){if(r<=3.14159265359)return r;}
+  else if(code==2){if(r<=2.0)return 2.0*asin(0.5*r);}
+  else if(code==3){return 2.0*atan(0.5*r);}
+  else if(code==4){if(r<=1.0)return asin(r);}
+  return -1.0;
+}
+vec2 projectionScales(int code,float th){
+  float g=code==1?th:code==2?2.0*sin(0.5*th):code==3?2.0*tan(0.5*th):sin(th);
+  float radial=code==1?1.0:code==2?cos(0.5*th):code==3?1.0/(cos(0.5*th)*cos(0.5*th)):cos(th);
+  return vec2(radial,th>1e-6?g/sin(th):1.0);
+}
+int faceOf(vec3 d){vec3 a=abs(d);
+  if(a.x>=a.y&&a.x>=a.z)return d.x>0.0?0:1;
+  if(a.y>=a.z)return d.y>0.0?2:3;
+  return d.z>0.0?4:5;}
+vec2 atlas(vec3 d,out float cosine){
+  int f=faceOf(d);vec3 p=uFace[f]*d;cosine=-p.z;
+  vec2 t=clamp(p.xy/cosine*0.5+0.5,vec2(0.5/uTile),vec2(1.0-0.5/uTile));
+  return (vec2(float(f-3*(f/3)),float(f/3))+t)/vec2(3.0,2.0);}
+float along(vec2 q,float cosine){float d=texture(uDepth,q).r;return uClip.x*uClip.y/(uClip.y-d*(uClip.y-uClip.x))*uOptics.x/cosine;}
+vec3 linearColor(vec3 s){return mix(s/12.92,pow((s+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),s));}
+vec3 displayColor(vec3 s){return mix(s*12.92,1.055*pow(max(s,vec3(0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),s));}
+void main(){
+  vec2 uv=gl_FragCoord.xy/uOutSize;
+  vec2 film=(2.0*uv-1.0+uShift)*uFilm;float fr=length(film),th=projectionAngle(uProjection,fr);
+  if(th<0.0){color=vec4(0.0,0.0,0.0,1.0);return;}  // outside the image circle: no light
+  vec2 az=fr>1e-12?film/fr:vec2(1.0,0.0);
+  vec3 d=normalize(vec3(az*sin(th),-cos(th)));
+  float k;vec2 q=atlas(d,k);vec4 center=texture(uColor,q);
+  vec2 sc=projectionScales(uProjection,th);
+  float pxPerRad=uOutSize.y/(2.0*uFilm.y)*max(sc.x,sc.y),cap=uOptics.w/pxPerRad;
+  float z=along(q,k),c=clamp(uOptics.z*(1.0/uOptics.y-1.0/z),-cap,cap),rad=abs(c);
+  if(rad*pxPerRad<0.5){color=vec4(displayColor(linearColor(center.rgb)*uGain),center.a);return;}
+  vec3 t1=normalize(cross(abs(d.z)<0.9?vec3(0,0,1):vec3(1,0,0),d)),t2=cross(d,t1);
+  vec3 sum=linearColor(center.rgb);float total=1.0;
+  float rotation=6.28318530718*fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(0.06711056,0.00583715))));
+  for(int i=0;i<48;i++){
+    float fraction=(float(i)+0.5)/48.0,dist=rad*sqrt(fraction),angle=rotation+float(i)*2.39996322973;
+    vec3 dq=normalize(d+(t1*cos(angle)+t2*sin(angle))*tan(dist));
+    float kq;vec2 qq=atlas(dq,kq);
+    float qz=along(qq,kq),qc=clamp(uOptics.z*(1.0/uOptics.y-1.0/qz),-cap,cap);
+    // The same silhouette rules as the rectilinear pass, in angle and distance along the ray.
+    float tolerance=max(z*0.002,0.0000001);
+    if(qz>z+tolerance && c<0.0)continue;
+    if(qz<z-tolerance && abs(qc)+0.5/pxPerRad<dist)continue;
+    sum+=linearColor(texture(uColor,qq).rgb);total+=1.0;
+  }
+  color=vec4(displayColor(sum/total*uGain),center.a);
+}`;
+
+function program(gl,fragment=FRAGMENT) {
   const shaders=[];let p=null;
   try {
-    for(const [type,source] of [[gl.VERTEX_SHADER,VERTEX],[gl.FRAGMENT_SHADER,FRAGMENT]]){
+    for(const [type,source] of [[gl.VERTEX_SHADER,VERTEX],[gl.FRAGMENT_SHADER,fragment]]){
       const shader=gl.createShader(type);if(!shader)throw new Error("Cannot allocate DOF shader");shaders.push(shader);
       gl.shaderSource(shader,source);gl.compileShader(shader);
       if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(shader)||"DOF shader compilation failed");
@@ -185,7 +269,7 @@ function program(gl) {
 }
 
 export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
-  let p=null,vao=null,target=null,pending=null,disposed=false;
+  let p=null,cubeProgram=null,vao=null,target=null,pending=null,disposed=false;
   const caps=[gl.DEPTH_TEST,gl.BLEND,gl.CULL_FACE,gl.SCISSOR_TEST,gl.STENCIL_TEST,gl.RASTERIZER_DISCARD,gl.SAMPLE_ALPHA_TO_COVERAGE,gl.SAMPLE_COVERAGE];
   const units=[gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)-2,gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)-1];
   function textureState(){const active=gl.getParameter(gl.ACTIVE_TEXTURE),textures=units.map(unit=>{
@@ -218,6 +302,27 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
     }catch(error){release(t);throw error;}
     finally{gl.bindFramebuffer(gl.READ_FRAMEBUFFER,read);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,draw);gl.bindRenderbuffer(gl.RENDERBUFFER,rb);restoreTextures(tex);}
   }
+  // Caller has bound the draw framebuffer and saved state; finish() restores it.
+  function finishCube(camera,cube,output,{unitM,near,far,blur,gain,params,multisample}){
+    if(!Array.isArray(output)||output.length!==2||!output.every(v=>Number.isInteger(v)&&v>0))throw new Error("Cube lens pass needs the output size");
+    if(target.w!==3*cube.faceSize||target.h!==2*cube.faceSize)throw new Error("Cube atlas size disagrees with its layout");
+    if(!cubeProgram)cubeProgram=program(gl,CUBE_FRAGMENT);
+    const u=name=>gl.getUniformLocation(cubeProgram,name);
+    gl.viewport(0,0,output[0],output[1]);
+    caps.forEach(x=>gl.disable(x));gl.depthMask(false);gl.colorMask(true,true,true,true);
+    gl.useProgram(cubeProgram);gl.bindVertexArray(vao);
+    for(const [i,key,uniform] of [[0,"color","uColor"],[1,"depth","uDepth"]]){gl.activeTexture(gl.TEXTURE0+units[i]);gl.bindTexture(gl.TEXTURE_2D,target[key]);gl.bindSampler(units[i],null);gl.uniform1i(u(uniform),units[i]);}
+    gl.uniform2f(u("uOutSize"),output[0],output[1]);gl.uniform1f(u("uTile"),cube.faceSize);
+    gl.uniform2f(u("uClip"),near,far);gl.uniform2f(u("uShift"),...cube.shift);gl.uniform2f(u("uFilm"),...cube.film);
+    gl.uniform1i(u("uProjection"),cube.code);
+    const faces=new Float32Array(54);cube.faces.forEach((face,i)=>faces.set(face.matrix3,9*i));
+    gl.uniformMatrix3fv(u("uFace[0]"),false,faces);
+    gl.uniform4f(u("uOptics"),unitM,params.focus,blur?params.aperture:0,maxRadius);
+    gl.uniform1f(u("uGain"),gain);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    return {samples:multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:"display-linearized",blur,gain,
+      cube:{projection:cube.projection,faceSize:cube.faceSize,facesDrawn:cube.faces.filter(f=>f.needed).length},...params};
+  }
   return {
     begin(width,height,{singleSample=false}={}){
       if(disposed||pending||gl.isContextLost())throw new Error("DOF renderer is not available");
@@ -231,19 +336,22 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
       gl.bindFramebuffer(gl.FRAMEBUFFER,pending.multisample?target.msFbo:target.fbo);
     },
     // blur=false keeps the aperture's light (gain) and drops only its blur, so dimming always applies.
-    // warp: phongProjectionWarp(camera, aspect) when the frame was drawn as its wider source.
-    finish(camera,{unitM,near,far,blur=true,gain=1,warp=null}){
+    // cube: phongCubeLayout(...) when the frame was drawn as cube faces into the atlas;
+    // output: [width, height] of the screen it is resampled onto.
+    finish(camera,{unitM,near,far,blur=true,gain=1,cube=null,output=null}){
       if(typeof gain!=="number"||!Number.isFinite(gain)||gain<0)throw new Error("Invalid film light gain");
       if(!pending)throw new Error("DOF frame has not begun");
       const original=pending;pending=null;
       const saved={program:gl.getParameter(gl.CURRENT_PROGRAM),vao:gl.getParameter(gl.VERTEX_ARRAY_BINDING),viewport:gl.getParameter(gl.VIEWPORT),
         depthMask:gl.getParameter(gl.DEPTH_WRITEMASK),colorMask:gl.getParameter(gl.COLOR_WRITEMASK),caps:caps.map(x=>gl.isEnabled(x)),textures:textureState()};
       try {
-        // Blur is gathered in the source image, so its pixel scale is the source's.
-        const params=dofParameters(warp?{...camera,fov_degrees:warp.sourceFovDegrees}:camera,{unitM,near,far,height:target.h,maxRadius});
+        // The cube pass needs only focus and pupil: its blur is an angle, not a rectilinear pixel scale.
+        const params=dofParameters(cube?{...camera,fov_degrees:90}:camera,{unitM,near,far,height:cube?output[1]:target.h,maxRadius});
         if(original.multisample){gl.bindFramebuffer(gl.READ_FRAMEBUFFER,target.msFbo);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,target.fbo);
           gl.disable(gl.SCISSOR_TEST);gl.blitFramebuffer(0,0,target.w,target.h,0,0,target.w,target.h,gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT,gl.NEAREST);}
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,original.draw);gl.viewport(0,0,target.w,target.h);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,original.draw);
+        if(cube)return finishCube(camera,cube,output,{unitM,near,far,blur,gain,params,multisample:original.multisample});
+        gl.viewport(0,0,target.w,target.h);
         caps.forEach(x=>gl.disable(x));gl.depthMask(false);gl.colorMask(true,true,true,true);
         gl.useProgram(p);gl.bindVertexArray(vao);
         for(const [i,key,uniform] of [[0,"color","uColor"],[1,"depth","uDepth"]]){gl.activeTexture(gl.TEXTURE0+units[i]);gl.bindTexture(gl.TEXTURE_2D,target[key]);gl.bindSampler(units[i],null);gl.uniform1i(gl.getUniformLocation(p,uniform),units[i]);}
@@ -253,12 +361,8 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
         const tilt=camera.lens_tilt??[0,0],shift=camera.tilt_shift??[0,0],t=Math.tan(camera.fov_degrees*Math.PI/360);
         gl.uniform4f(gl.getUniformLocation(p,"uPlane"),Math.tan(tilt[1]),Math.tan(tilt[0]),t*target.w/target.h,t);
         gl.uniform2f(gl.getUniformLocation(p,"uShift"),...shift);
-        gl.uniform1i(gl.getUniformLocation(p,"uProjection"),warp?.code??0);
-        gl.uniform2f(gl.getUniformLocation(p,"uFilm"),...(warp?.film??[1,1]));
-        gl.uniform2f(gl.getUniformLocation(p,"uSource"),...(warp?.source??[1,1]));
-        gl.uniform1f(gl.getUniformLocation(p,"uMaxTheta"),warp?.maxTheta??Math.PI);
         gl.drawArrays(gl.TRIANGLES,0,3);
-        return {samples:original.multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:"display-linearized",blur,gain,warp,...params};
+        return {samples:original.multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:"display-linearized",blur,gain,...params};
       }finally{
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER,original.read);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,original.draw);
         gl.useProgram(saved.program);gl.bindVertexArray(saved.vao);gl.viewport(...saved.viewport);gl.depthMask(saved.depthMask);gl.colorMask(...saved.colorMask);
@@ -266,6 +370,6 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
       }
     },
     cancel(){if(pending){gl.bindFramebuffer(gl.READ_FRAMEBUFFER,pending.read);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,pending.draw);pending=null;}},
-    dispose(){this.cancel();release(target);target=null;if(p)gl.deleteProgram(p);if(vao)gl.deleteVertexArray(vao);p=null;vao=null;disposed=true;},
+    dispose(){this.cancel();release(target);target=null;if(p)gl.deleteProgram(p);if(cubeProgram)gl.deleteProgram(cubeProgram);if(vao)gl.deleteVertexArray(vao);p=null;cubeProgram=null;vao=null;disposed=true;},
   };
 }

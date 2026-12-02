@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {createLiveRayView,liveDimensions,liveHistoryLimit,MAX_LIVE_HISTORY_BYTES,LIVE_HISTORY_WARNING_BYTES,liveEmitterSampling} from "../examples/meowdoku/web/marble_live.js";
+import {createLiveRayView,liveDimensions,liveHistoryLimit,MAX_LIVE_HISTORY_BYTES,LIVE_HISTORY_WARNING_BYTES,liveEmitterSampling,liveSessionTimedOut} from "../examples/meowdoku/web/marble_live.js";
 import {createPhotoBounceControls} from "../examples/meowdoku/web/marble_photo.js";
 const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
 const defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
@@ -527,6 +527,44 @@ console.log("Live exposure/WB/color/firefly controls preserve rays and reject in
 {
  const h=harness({ensureSaved:()=>{throw new Error("Material mode unavailable");}});try {
   await h.enable();assert.equal(h.api.enabled,false);assert.match(h.$("live-status").textContent,/Material mode unavailable/);
+ }finally{await h.close();}
+}
+// Rays do not time out: transient failures retry for as long as the view is on, and a session
+// that ended by time is started again.
+assert.equal(liveSessionTimedOut({state:"canceled",reason:"live client lease expired"}),true);
+assert.equal(liveSessionTimedOut({state:"error",error:"GPU fence timed out"}),true);
+assert.equal(liveSessionTimedOut({state:"error",error:"Shader link failed"}),false);
+assert.equal(liveSessionTimedOut({state:"canceled",reason:"test epoch limit"}),false);
+assert.equal(liveSessionTimedOut({state:"live"}),false);
+{
+ const h=harness(),originalNow=Date.now;let now=50000,failures=0;try{
+  Date.now=()=>now;await h.enable();assert.equal(h.api.enabled,true);
+  // Status reads fail for well past the old ten-minute patience; the view stays on and retries.
+  h.hook=r=>r.url.startsWith("/api/marble_photo?digest")?(failures++,Promise.reject(new TypeError("network"))):null;
+  for(let i=0;i<40;i++){now+=60000;await h.tick();assert.equal(h.api.enabled,true);}
+  assert(failures>=40);assert.match(h.$("live-status").textContent,/failed \(attempt \d+\); retrying.*Live rays stay on/);
+  h.hook=null;now+=60000;await h.tick();
+  assert.equal(h.api.enabled,true);assert.match(h.$("live-status").textContent,/Live rays ·/);
+ }finally{Date.now=originalNow;await h.close();}
+}
+{
+ const h=harness(),originalNow=Date.now;let now=50000,lapsed=1;try{
+  Date.now=()=>now;await h.enable();
+  // The worker's client lease lapsed once: the session restarts from the same scene.
+  h.hook=r=>r.url.startsWith("/api/marble_photo?digest")&&lapsed-->0?reply({digest:B,state:"canceled",reason:"live client lease expired"}):null;
+  await h.tick();assert.equal(h.api.enabled,true);assert.match(h.$("live-status").textContent,/timed out.*restarting it \(restart 1\)/);
+  now+=2000;for(let i=0;i<3&&h.requests.filter(x=>x.url==="/api/marble_photo").length<2;i++)await h.tick();
+  assert.equal(h.requests.filter(x=>x.url==="/api/marble_photo").length,2,"the same scene is posted again");
+  for(let i=0;i<3&&!/Live rays ·/.test(h.$("live-status").textContent);i++){now+=4000;await h.tick();}
+  assert.equal(h.api.enabled,true);assert.match(h.$("live-status").textContent,/Live rays ·/);
+ }finally{Date.now=originalNow;await h.close();}
+}
+{
+ const h=harness();try{
+  await h.enable();
+  h.hook=r=>r.url.startsWith("/api/marble_photo?digest")?reply({digest:B,state:"error",error:"Shader link failed"}):null;
+  await h.tick();assert.equal(h.api.enabled,false,"a real worker fault still stops the view");
+  assert.match(h.$("live-status").textContent,/Shader link failed/);
  }finally{await h.close();}
 }
 {
