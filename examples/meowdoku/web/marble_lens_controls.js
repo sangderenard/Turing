@@ -91,7 +91,7 @@ export function conjugateText(camera) {
 
 export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...args)} = {}) {
   const $ = id => doc.getElementById(id), panel = $("photo-lens-controls");
-  if (!panel) return {applyCamera: camera => camera, fov: value => value, minimumFocus:()=>FOCUS_MIN_M,
+  if (!panel) return {applyCamera: camera => camera, fov: value => value, minimumFocus:()=>FOCUS_MIN_M, projection:()=>"rectilinear",
     focalLength: value => SENSOR_HEIGHT_M / (2 * Math.tan(value * Math.PI / 360)), focusAt:()=>{}, ready: Promise.resolve()};
   const select = $("photo-lens"), status = $("photo-lens-status");
   const opticalSelect = $("photo-optical-mode");
@@ -264,6 +264,8 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
   const studioFocal = value => REFERENCE_GATE_HEIGHT_M / (2 * Math.tan(value * Math.PI / 360));
   const focalLength = value => lastFocal ?? studioFocal(value);
   return {applyCamera, ready, minimumFocus, focalLength,
+    // The projection family the analytical camera draws with; a traced compound lens forms its own.
+    projection: () => compound() ? "rectilinear" : projectionChoice(),
     fov: value => 2 * Math.atan((lastGateHeight ?? REFERENCE_GATE_HEIGHT_M) / (2 * focalLength(value))) * 180 / Math.PI,
     focusAt(distanceM, {camera, custom = false} = {}) {
       if (compound()) {
