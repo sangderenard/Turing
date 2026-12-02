@@ -2514,6 +2514,9 @@ async function boot() {
           fov_degrees:25,aperture_radius_m:.0005,focus_distance_m:.28}};
       },
       getSceneRevision:()=>studioSceneRevision,
+      // The line chart's pose for registration through the camera law (calibration round-up).
+      getLineChartPose:()=>{const gobo=studioLighting.gobos.getState().gobos.find(g=>g.enabled&&g.artwork?.rectangles?.some(r=>r.id.startsWith('star-')));
+        return gobo?{gobo,unitM:studioPhotoScale(),objectCenter:[...OBJECT_CENTER]}:null;},
       holdViewerEye:()=>{viewerEyeHeld=true;return ()=>{viewerEyeHeld=false;};},
       assertStaticCalibrationScene:()=>{
         if($('preview-motion').value!=='off'||!$('inertia-lock').checked||
