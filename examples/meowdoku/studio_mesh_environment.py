@@ -157,6 +157,15 @@ class StudioMeshEnvironment(StudioEnvironment):
         return inside
 
 
+#: Studio's values of the contact law's two blends and of EVERY scaling constant it uses (studio_rigid_dynamics.CONTACT_NAMES beyond the
+#: body's own), in metres and seconds. All are uniforms of the rigid law: required, and changeable without a rebuild. The blends are off
+#: (Studio has no Hertz or cohesion control). The slip speed, spin reference, Hertz reference, cohesion range and friction share are the
+#: fountain's numbers read in Studio's units; the cohesion gravity is Studio's 9.81 m/s^2. These numbers are a starting point, not a
+#: measured calibration for Studio.
+STUDIO_CONTACT={"contact_hertz":0.0,"contact_cohesion":0.0,"contact_slip_speed":0.02,"contact_spin_reference":2.0,
+    "contact_hertz_reference":0.04,"contact_cohesion_range":0.1,"contact_friction_share":0.15,"contact_cohesion_gravity":9.81}
+
+
 class StudioTriangleSoupEnvironment(StudioEnvironment):
     """One nearest two-sided source surface for arbitrary Studio mesh parts.
 
@@ -231,8 +240,11 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
                 offset=end
             self.state_names=RigidContactProgram.state_names
             self.constant_names=("pid",)
+            # Every column the contact law reads is a named uniform of this law: the body's own values and ALL of the law's
+            # scaling constants and blends (STUDIO_CONTACT). None is a constant of the fountain's law here.
             self.uniform_names=("grav_x","grav_y","grav_z","inverse_mass","friction","restitution","body_radius","contact_frequency","rolling_resistance")+tuple(
-                f"inverse_inertia_{i}{j}" for i in range(3) for j in range(3))
+                f"inverse_inertia_{i}{j}" for i in range(3) for j in range(3))+tuple(STUDIO_CONTACT)+("physics_scale",)
+            self.geometry_contract["contact_response"]="fountain-contact-forces-at-lever-arms"
             self.runtime_input_names=("grav_x","grav_y","grav_z")
             self.iota_names=("pid",)
             self.diagnostic_names=F.DIAGNOSTICS
@@ -251,7 +263,7 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
             raise ValueError("the displayed Studio subject owns exactly one rigid state")
         from src.common.tensors import AbstractTensor as T
         from meowdoku.studio_rigid_collision import convex_triangle_contacts,contact_triangle_covers
-        from meowdoku.studio_rigid_dynamics import _dot,_rotation,_matvec,_world_inverse_inertia,rigid_contact_step
+        from meowdoku.studio_rigid_dynamics import _dot,_rotation,_matvec,_world_inverse_inertia,rigid_force_step,contact_arguments
         hull=self.rigid_body["hull"]
         def step(*values):
             a=dict(zip(self.arguments,values,strict=True))
@@ -315,13 +327,14 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
                         for second in range(first+1,slot):
                             covered=contact_triangle_covers(row[0],row[1],contacts[first],contacts[second],contacts[-1])
                             available[j]=available[j]&(covered==False)
-            result=rigid_contact_step(p,q,tuple(a[k] for k in ("vx","vy","vz")),
+            # RESPONSE: every selected contact writes a force at its lever arm through the fountain's contact law, the forces
+            # sum and the integrator integrates them (rigid_force_step). The selection above is geometry and is unchanged.
+            result=rigid_force_step(p,q,tuple(a[k] for k in ("vx","vy","vz")),
                 tuple(a[k] for k in ("wx","wy","wz")),a["inverse_mass"],
                 tuple(tuple(a[f"inverse_inertia_{i}{j}"] for j in range(3)) for i in range(3)),contacts,
                 dt=dt,gravity=tuple(a[k] for k in self.runtime_input_names),friction=a["friction"],
-                restitution=a["restitution"],iterations=8,contact_frequency=a["contact_frequency"],
-                rolling_resistance=a["rolling_resistance"],contact_radius=a["body_radius"],
-                body_inertia=self.rigid_body["inertiaKgM2"],contact_points_relative=True)
+                restitution=a["restitution"],body_inertia=self.rigid_body["inertiaKgM2"],
+                contact_points_relative=True,**contact_arguments(a))
             state=tuple(T.where(live>0.5,c,original[name]) for name,c in zip(self.state_names,
                 (c for row in result for c in row),strict=True))
             finite=one
@@ -370,6 +383,12 @@ class StudioTriangleSoupEnvironment(StudioEnvironment):
                           restitution=body["contact"]["restitution"],body_radius=body["radiusM"],
                           contact_frequency=body["contact"]["frequency"],rolling_resistance=body["contact"]["rollingResistance"])
             values.update({f"inverse_inertia_{i}{j}":body["inverseInertia"][i][j] for i in range(3) for j in range(3)})
+            values.update(STUDIO_CONTACT)
+            # The subject's OPTIONAL physics scale (1 when the packet names none): see studio_rigid_dynamics.rigid_force_step.
+            physics_scale=body.get("physicsScale",1.0)
+            if type(physics_scale) not in (int,float) or not physics_scale>0 or physics_scale==float("inf"):
+                raise ValueError("invalid Studio physics scale")
+            values["physics_scale"]=physics_scale
         return {name:F._f32(value) for name,value in values.items()}
 
     def static_feeds(self,pad):

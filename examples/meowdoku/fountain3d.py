@@ -75,7 +75,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from meowdoku import toy_design as _toy_design
@@ -338,6 +338,25 @@ def law_layout(body: bool = False, pose: bool = False) -> tuple[tuple[str, ...],
     arguments = state + CONSTANTS + UNIFORMS + (BODY_UNIFORMS if body else ()) + (POSE_UNIFORMS if pose else ())
     outputs = tuple(f"{s}_next" for s in state) + ("cr", "cg", "cb", "rad", "shown") + DIAGNOSTICS + (BODY_DIAGNOSTICS if body else ())
     return state, arguments, outputs
+
+
+def hull_table(hulls) -> tuple:
+    """ONE HULL PER SPECIES for the pose variant: per species ``None`` (the species stays a sphere) or the vertices of its convex hull in body
+    coordinates about the centre of mass, divided by the body's radius (a saved Studio object's ``hull["vertices"] / radiusM``: the same radius
+    its inertia shape is divided by, so the law's grain radius stands for the saved radius in both).  The vertices are constants of the traced
+    law, as Studio's are.  Returned as float32-representable tuples."""
+    if len(hulls) != len(SPECIES):
+        raise ValueError(f"one hull (or None) per species is required ({len(SPECIES)})")
+    table = []
+    for s, hull in enumerate(hulls):
+        if hull is None:
+            table.append(None)
+            continue
+        points = np.asarray(hull, dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] != 3 or len(points) < 4 or not np.all(np.isfinite(points)):
+            raise ValueError(f"species {s}: a hull is at least four finite vertices (x, y, z)")
+        table.append(tuple(tuple(float(c) for c in row) for row in _f32(points)))
+    return tuple(table)
 
 
 def pose_uniforms(shapes=None) -> dict[str, float]:
@@ -898,7 +917,49 @@ def _cross(a, b):
     return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
-def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radius, reff, rbar, hertz, coh, split=False, *, dt=DT):
+class ContactScales(NamedTuple):
+    """Every scaling constant ``_contact`` uses, in the caller's own units; none has a default.  ``vref``: the slip speed over which friction
+    saturates.  ``wref``: the relative spin (rad/s) over which rolling resistance saturates.  ``hertz_ref``: the overlap, in mean radii, at
+    which the Hertz and linear springs agree.  ``coh_range``: the gap, in mean radii, to which adhesion acts.  ``friction_share``: the share of
+    a slip (or of a relative spin) one step may remove.  ``gravity``: the acceleration a cohesion of 1 is one pair weight under."""
+    vref: Any
+    wref: Any
+    hertz_ref: Any
+    coh_range: Any
+    friction_share: Any
+    gravity: Any
+
+
+#: The fountain's own (board units): the module constants above, which its law has always used.
+FOUNTAIN_SCALES = ContactScales(vref=VREF, wref=WREF, hertz_ref=HERTZ_REF, coh_range=COH_RANGE, friction_share=FRICTION_SHARE, gravity=G)
+
+
+def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omega, mu, zeta, roll, radius, hertz, coh, *, dt, scales):
+    """Force (3) and torque about the centre (3) on a RIGID BODY from one contact at the point ``arm`` from its centre of mass: ``_contact``,
+    the same law, at a lever arm.  ``reach`` is the point's overlap, ``n`` the unit normal pointing at the body, ``velocity`` and ``spin`` the
+    body's (relative to the other side), ``turn_inverse`` its inverse inertia in the world frame.
+
+    The point's own velocity is the centre's plus ``spin x arm``, so the law takes no separate spin slip and no radius arm.  The law's spring is
+    ``omega^2 m_eff`` with ``m_eff`` the mass the contact moves (a pair's reduced mass; a sphere on a wall, its own).  A point on a rigid body
+    moves less: the body also turns about its centre, so along ``n`` the point has ``1 / (1/m + (arm x n) . turn_inverse (arm x n))``
+    (Studio's ``normal_mass``).  With the whole mass instead, the four corners of a cube lying on a face are four full springs and four full
+    dashpots (2 zeta omega dt x 4 = 2.33 > 2 at the fountain's defaults): measured, a cube falling onto its face left the floor with 8x its
+    kinetic energy.  With the point's own effective mass those corners are m / 4 each and together carry exactly one wall.
+    The force acts AT the point: the torque is ``arm x force``, the NORMAL force's part included (a sphere has none; it is what turns a hull
+    that lands on a corner), plus the law's rolling couple.  The caller sums these and its integrator integrates; nothing here moves state."""
+    zero = reach * 0.0
+    swing = _cross(spin, arm)
+    lean = _cross(arm, n)
+    point_mass = 1.0 / (1.0 / mass + _dot(lean, (_dot(turn_inverse[0], lean), _dot(turn_inverse[1], lean), _dot(turn_inverse[2], lean))))
+    force, couple = _contact(reach, valid, n, (velocity[0] + swing[0], velocity[1] + swing[1], velocity[2] + swing[2]),
+                             (zero, zero, zero), spin, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
+                             radius, radius, hertz, coh, dt=dt, scales=scales)
+    lever = _cross(arm, force)
+    return force, (lever[0] + couple[0], lever[1] + couple[1], lever[2] + couple[2])
+
+
+def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radius, reff, rbar, hertz, coh, split=False, *, dt=DT,
+             scales=FOUNTAIN_SCALES):
     """Force (3-vector) and torque (3-vector) on the particle from one contact.  ``dl`` is the signed overlap (> 0
     touching), ``valid`` the weight of the contact (0 or 1 for a pair; a wall's share), ``n`` the unit normal pointing at
     THIS particle, ``vr`` its velocity relative to the other body, ``spin_slip`` = (r_i w_i + r_j w_j) x n, ``wrel`` =
@@ -907,23 +968,24 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     Normal: spring blended from linear to Hertz by ``hertz`` (the Hertz force equals the linear one at HERTZ_REF mean
     radii of overlap; past 4x that the blend stays linear), dashpot of damping ratio ``zeta``, minus an adhesion of
     ``coh`` weights of the pair within COH_RANGE.  Tangential: Coulomb friction limited to a share of the slip per step.
-    Rolling: a constant torque against the relative spin, limited the same way."""
+    Rolling: a constant torque against the relative spin, limited the same way.  ``scales``: the law's scaling constants (the fountain's
+    unless a caller in other units gives its own: Studio does, every one of them)."""
     vn = _dot(vr, n)
     cn = 2.0 * zeta * (kn * m_eff).sqrt()
     over = dl.clamp(0.0, 1.0e9)
-    xr = (over * (1.0 / (HERTZ_REF * rbar + 1.0e-12))).clamp(0.0, 4.0)
+    xr = (over * (1.0 / (scales.hertz_ref * rbar + 1.0e-12))).clamp(0.0, 4.0)
     elastic = kn * over * ((1.0 - hertz) + hertz * xr.sqrt())
     rep = (elastic - cn * vn).clamp(0.0, 1.0e9) * as_float(dl > 0.0)
-    near = as_float(dl > -COH_RANGE * rbar)
-    fn = (rep - coh * (m_eff * G) * near) * valid
+    near = as_float(dl > -scales.coh_range * rbar)
+    fn = (rep - coh * (m_eff * scales.gravity) * near) * valid
     rep = rep * valid
     # slip of the contact point (tangential): relative velocity less its normal part, less the spin's
     vt = (vr[0] - vn * n[0] - spin_slip[0], vr[1] - vn * n[1] - spin_slip[1], vr[2] - vn * n[2] - spin_slip[2])
     vtn = (_dot(vt, vt) + 1.0e-20).sqrt()
     # tanh of the slip speed over VREF, argument clamped (a tanh built from exp(2x) is inf/inf = NaN past ~44 in f32)
-    tanh = (vtn * (1.0 / VREF)).clamp(0.0, 20.0).tanh()
+    tanh = (vtn * (1.0 / scales.vref)).clamp(0.0, 20.0).tanh()
     coulomb = mu * rep * tanh
-    stick = (FRICTION_SHARE / (3.5 * dt)) * m_eff * vtn          # the most that removes FRICTION_SHARE of the slip in one step
+    stick = (scales.friction_share / (3.5 * dt)) * m_eff * vtn          # the most that removes FRICTION_SHARE of the slip in one step
     ft_mag = coulomb - (coulomb - stick).clamp(0.0, 1.0e30)
     ft = (-(ft_mag / vtn) * vt[0], -(ft_mag / vtn) * vt[1], -(ft_mag / vtn) * vt[2])
     tq_f = _cross(n, ft)
@@ -931,9 +993,9 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     wn = _dot(wrel, n)
     wt = (wrel[0] - wn * n[0], wrel[1] - wn * n[1], wrel[2] - wn * n[2])
     wtn = (_dot(wt, wt) + 1.0e-20).sqrt()
-    tanh_r = (wtn * (1.0 / WREF)).clamp(0.0, 20.0).tanh()
+    tanh_r = (wtn * (1.0 / scales.wref)).clamp(0.0, 20.0).tanh()
     r_max = roll * rep * reff * tanh_r
-    r_stick = (FRICTION_SHARE / dt) * (0.4 * m_eff * rbar * rbar) * wtn
+    r_stick = (scales.friction_share / dt) * (0.4 * m_eff * rbar * rbar) * wtn
     r_mag = r_max - (r_max - r_stick).clamp(0.0, 1.0e30)
     force = (fn * n[0] + ft[0], fn * n[1] + ft[1], fn * n[2] + ft[2])
     torque = (-radius * tq_f[0] - (r_mag / wtn) * wt[0], -radius * tq_f[1] - (r_mag / wtn) * wt[1],
@@ -1154,11 +1216,13 @@ def sdf_field(x, y, z, q):
 
 
 def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = False, *, environment=None, dt=DT, spring_slots=0, pair_contacts=True,
-             pose: bool = False):
+             pose: bool = False, hulls=None):
     """The fountain law over ``n`` ids; ``active`` of them (default all) are ever emitted, the rest stay parked.
     The chamber, inlet, species table and every tunable are runtime uniforms: see ``uniforms``.  ``sdf`` = False compiles the SDF walls out
     (the law as it was before them; the reference the tests hold ``sdf_on = 0`` bit-identical to).  ``pose`` = True is the POSE VARIANT (see
-    ``POSE_STATE``): each grain carries an orientation and turns under its own inertia tensor."""
+    ``POSE_STATE``): each grain carries an orientation and turns under its own inertia tensor.  ``hulls`` (pose variant only): ONE HULL PER
+    SPECIES, see ``hull_table``; a species with a hull meets the flat walls with its hull's vertices, each through ``_contact`` at its own
+    lever arm."""
     # An authored environment replaces, rather than overlays, the toy chamber.
     # It contributes named scalar inputs, contacts through the SAME wall law,
     # and containment diagnostics. The default ABI and operation order stay
@@ -1173,6 +1237,14 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
     if pose and spring_slots:
         # A spring-graph grain is many point nodes; its rotation is its graph's.
         raise ValueError("a spring graph carries its rotation in its nodes: pose=True needs spring_slots=0")
+    if hulls is not None:
+        if not pose:
+            raise ValueError("a hull turns with its grain: hulls need pose=True")
+        if sdf or body or environment is not None:
+            # A hull vertex's overlap is taken from the wall's plane through the grain: exact for the polygon outline, the plexiglass and the
+            # lid.  A curved SDF, a scene triangle's finite extent and the hinged body's paddles are not planes; their hull contact is not built.
+            raise ValueError("hull contact is built for the flat walls only: hulls need sdf=False, body=False and no environment")
+        hulls = hull_table(hulls)
     if type(pair_contacts) is not bool or (not pair_contacts and not spring_slots):
         raise ValueError("pair contacts may be disabled only for a spring graph")
     if spring_slots:
@@ -1192,7 +1264,7 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
     nsp = len(SPECIES)
     if pose:
         # Studio's rigid pose arithmetic, used as it is (one writer of a quaternion step and of a rotated tensor).
-        from meowdoku.studio_rigid_dynamics import _inverse3, _matvec, _world_inverse_inertia, advance_orientation
+        from meowdoku.studio_rigid_dynamics import _inverse3, _matvec, _rotation, _world_inverse_inertia, advance_orientation
 
     def fountain_step(*args):
         """One fixed step of every particle (see the module docstring)."""
@@ -1425,12 +1497,41 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         # through the depth: the contact is with the nearest point of the segment, in the x-y plane); a segment's two
         # ends carry half a wall each where it meets the next segment (or is a free end), so a vertex is one wall
         kw = omega * omega * mass
+        hull_arms = []                      # (the WORLD lever arm of one hull vertex, the weight of its species), for the species that carry a hull
+        sphere_share = None                 # with hulls: 1 for an id whose species stays a sphere, 0 for one that carries a hull
+        if hulls is not None:
+            rotation = _rotation(quat)
+            turn_inverse = _world_inverse_inertia(quat, inverse_body)          # inverse(I_world): what a force at a lever arm turns the body by
+            h1, h2, h3 = masks(_mix(pid, 1237.0, 5.0))
+            of_species = (1.0 - h1 - h2 - h3, h1, h2, h3)
+            carried_any = zero
+            for s, hull in enumerate(hulls):
+                if hull is None:
+                    continue
+                carried_any = carried_any + of_species[s]
+                for vertex in hull:          # body coordinates in grain radii -> the world arm at this id's orientation and CURRENT radius
+                    hull_arms.append((tuple(_dot(rotation[k], vertex) * radius for k in range(3)), of_species[s]))
+            sphere_share = 1.0 - carried_any
 
         def wall(dl, valid, n_vec, vel=None, spin=None, split=False):
             """The contact against a wall at rest -- or, with ``vel`` (the wall's surface velocity at the grain, subtracted) and ``spin`` (the grain's spin
             relative to the wall), against a moving one; ``split`` also returns the rolling couple."""
             vr = (vx, vy, vz) if vel is None else (vx - vel[0], vy - vel[1], vz - vel[2])
             sp = w_self if spin is None else spin
+            if sphere_share is not None:
+                # ---- a species with a HULL meets this wall with its hull's vertices (below), not with its sphere
+                for arm, carried in hull_arms:
+                    # The wall is the plane through the grain that ``dl`` and ``n_vec`` describe: the centre is ``radius - dl`` from it, so
+                    # the vertex at lever arm ``arm`` overlaps it by ``dl - radius - n . arm``.  Its contact is ``point_contact``: the SAME
+                    # law at a lever arm, the one writer Studio's rigid subject uses too.  Forces sum; the integrator integrates.
+                    reach = dl - radius - _dot(n_vec, arm)
+                    force_v, torque_v = point_contact(reach, valid * carried, n_vec, vr, sp, arm, mass, turn_inverse, omega, mu, zeta, roll,
+                                                      radius, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES)
+                    blk[2] = blk[2] + as_float(reach.clamp(0.0, 1.0e9) * valid * carried > 0.0)
+                    for k in range(3):
+                        f_[k] = f_[k] + force_v[k]
+                        q_[k] = q_[k] + torque_v[k]
+                valid = valid * sphere_share
             res = _contact(dl, valid, n_vec, vr, _cross((radius * sp[0], radius * sp[1], radius * sp[2]), n_vec),
                            sp, kw, mass, mu, zeta, roll, radius, radius, radius, hertz, coh, split, dt=dt)
             force, torque = res[0], res[1]
@@ -1849,13 +1950,14 @@ class FountainPiece(LawPiece):
         self.entry = f"fountain_step_{int(batch)}_{int(active or batch)}"
 
 
-def make_piece(n: int, active: int | None = None, body: bool = False, pose: bool = False) -> FountainPiece:
+def make_piece(n: int, active: int | None = None, body: bool = False, pose: bool = False, hulls=None) -> FountainPiece:
     """A ``FountainPiece`` whose law is ``make_law(n, active)`` (``body``: the hinged-body variant; ``pose``: the pose variant; each with its own
-    argument list)."""
+    argument list).  ``hulls``: the pose variant's hull per species; they need the flat law (no SDF walls)."""
     _state, arguments, outputs = law_layout(body, pose)
 
     class Sized(FountainPiece):
-        law = staticmethod(make_law(n, active, body=body, pose=pose))
+        law = staticmethod(make_law(n, active, body=body, pose=pose) if hulls is None
+                           else make_law(n, active, sdf=False, pose=pose, hulls=hulls))
         argument_names = arguments
         output_names = outputs
     piece = Sized(n, active)
@@ -1863,6 +1965,8 @@ def make_piece(n: int, active: int | None = None, body: bool = False, pose: bool
         piece.entry += "_body"
     if pose:
         piece.entry += "_pose"
+    if hulls is not None:                                        # the vertices are constants of the law: a product is filed under them
+        piece.entry += "_hull" + hashlib.sha256(repr(hull_table(hulls)).encode("utf-8")).hexdigest()[:8]
     return piece
 
 
