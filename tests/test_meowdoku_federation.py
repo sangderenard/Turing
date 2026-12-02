@@ -275,6 +275,40 @@ def _link_post(env, prefix, body, forwarded_http=False):
     return answer
 
 
+def test_publication_grant_reissues_for_existing_canvas_rows(fed, tmp_path):
+    from meowdoku import link_tickets
+    from meowdoku.publication_projection import request_link_action
+
+    gid, secret = _grant(fed, "engine", "result")
+    config = {"origin": f"http://127.0.0.1:{fed.port}", "prefix": "lab", "direction": "engine",
+              "grant_id": gid, "secret": secret}
+    path = tmp_path / "peer-grant.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    link_tickets.create_key(fed.sessions.state.secrets_dir)
+    first = request_link_action(path, "publications", None, 3)
+    assert first["op"] == "link_dial" and first["prefix"] == "lab" and first["port"] == fed.port
+    assert first["host"] == "127.0.0.1" and first["secure"] is False
+    for state in ("closed", "failed"):
+        next_action = request_link_action(path, "publications", state, 4)
+        assert set(next_action) == {"op", "expected_revision", "id", "control_ticket", "bulk_ticket"}
+        assert next_action["op"] == "link_renew" and next_action["id"] == "publications"
+        assert next_action["expected_revision"] == 4
+        assert next_action["control_ticket"] != first["control_ticket"]
+        assert next_action["bulk_ticket"] != first["bulk_ticket"]
+    with pytest.raises(ValueError, match="only an absent or terminal"):
+        request_link_action(path, "publications", "linked", 5)
+    config["origin"] = "http://example.invalid"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="HTTPS or direct loopback"):
+        request_link_action(path, "publications", "closed", 5)
+    config["origin"] = f"http://127.0.0.1:{fed.port}"
+    config["secret"] = "invalid-fixture-grant"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="HTTP 403") as error:
+        request_link_action(path, "publications", "closed", 5)
+    assert config["secret"] not in str(error.value)
+
+
 def test_link_ticket_from_grant(fed):
     import base64
     import hashlib
