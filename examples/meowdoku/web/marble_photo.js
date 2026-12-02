@@ -1186,7 +1186,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       Object.assign(state.retouchParams, proposal.params);
       syncRetouchSliders();queueRetouch(true);
     },
-    applyLensCamera: lensControls.applyCamera, lensFov: lensControls.fov,
+    applyLensCamera: lensControls.applyCamera, lensFov: lensControls.fov, lensFocalLength: lensControls.focalLength,
     lensMinimumFocus: lensControls.minimumFocus, focusLensAt: lensControls.focusAt,
     filmResponse: () => filmResponse?.getState() ?? normalizeFilmResponse() };
 }

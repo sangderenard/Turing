@@ -5,6 +5,17 @@ import {photoGeometryPolicy, showGeometryDiagnostic} from "./marble_geometry_pol
 import {createLiveParticipation} from "./marble_live_participation.js";
 import {downloadLivePng} from "./marble_downloads.js";
 import {createRodBundleWarning} from "./marble_optical_diagnostic.js";
+import {createViewerEye, meterImage} from "./viewer_eye.js";
+
+// The ray image as a viewer sees it: scene radiance times the light the camera puts on the film
+// (pi a^2/v^2), times the viewer's eye gain. The worker maps linear light to display by a white
+// reference W (target = 1 - exp(-2 L / W)), so the eye presents its gain g as W = 1 / (film g).
+// W moves in eighth-stop steps so that an adapting eye does not post a control edit every frame.
+export function eyeDisplayWhite(film, eyeStops) {
+  if (!(film > 0) || !Number.isFinite(eyeStops)) return null;
+  const white = 2 ** (Math.round(-8 * (Math.log2(film) + eyeStops)) / 8);
+  return white >= 1e-6 && white <= 1e12 ? white : null;
+}
 
 export const MAX_LIVE_HISTORY_BYTES=2*1024*1024*1024, LIVE_HISTORY_WARNING_BYTES=512*1024*1024;
 export function liveDimensions(edge, aspect, samples, checkpoint=false) {
@@ -47,6 +58,13 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
   const fieldFeed=()=>displayMode?.value==='field-feed';
   let lastImage=null,startIntent=0;
   let deviceBlock=MAX_LIVE_HISTORY_BYTES,lastWhite=1,displayNormalization=normalization.value;
+  // The viewer's eye for ray images (their radiance scale is not the Phong preview's). It follows the
+  // same adapt/preference controls, starts adapted to the first automatic white, then holds or adapts.
+  const liveEye=createViewerEye(),eyeMeter={at:0,canvas:doc.createElement?.("canvas")??null};
+  eyeMeter.context=eyeMeter.canvas?.getContext?.("2d",{willReadFrequently:true})??null;
+  let eyeFilm=null,eyeReady=false;
+  const syncEye=()=>{liveEye.adapting=$("viewer-eye-adapting")?.checked??true;
+    const preference=Number($("viewer-eye-preference")?.value??0);if(Number.isFinite(preference))liveEye.preferenceStops=Math.max(-6,Math.min(6,preference));};
   const state={enabled:false,generation:0,digest:null,objectDigest:null,timer:null,busy:false,
     revision:0,poseKey:"",imageKey:"",heartbeat:0,restart:false,notBefore:0,sceneVersion:0,disposed:false,stopping:Promise.resolve(),
     clientIntersections:false,receivesField:false,emitterSamplingKey:'',geometryPolicy:null,geometryError:null,controlError:null,displayError:null,cameraError:null,pendingSave:false,pendingMessage:"",requestAbort:null};
@@ -75,9 +93,13 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     if(previous>max)text(`History reduced to ${max} rays per pixel to fit this resolution and GPU limit. Accumulation resets.`);
   };
   const settings=()=>{
-    const display={display_look:normalization.value==="specular"?"reference":($("live-display-look")?.value||"reference"),tint:+tint.value/100,normalization:normalization.value,normalization_white:+white.value,
+    // "eye": the camera's film light and the viewer's eye set the white; until the eye has adapted to a
+    // first automatic white (or for a traced lens without a thin-lens film figure) the automatic white shows.
+    const eyeWhite=normalization.value==="eye"&&eyeReady?eyeDisplayWhite(eyeFilm,liveEye.stops):null;
+    const mode=normalization.value==="eye"?(eyeWhite?"manual":"auto99"):normalization.value;
+    const display={display_look:mode==="specular"?"reference":($("live-display-look")?.value||"reference"),tint:+tint.value/100,normalization:mode,normalization_white:eyeWhite??+white.value,
       normalization_percentile:percentile.value.trim()===""?NaN:Number(percentile.value),
-      tone_curve:normalization.value==="specular"?"linear":"exponential"};
+      tone_curve:mode==="specular"?"linear":"exponential"};
     if(!Number.isFinite(display.tint)||Math.abs(display.tint)>3||!["auto99","manual","percentile","specular"].includes(display.normalization)||
       !Number.isFinite(display.normalization_white)||display.normalization_white<1e-6||display.normalization_white>1e12||
       !Number.isFinite(display.normalization_percentile)||display.normalization_percentile<1||display.normalization_percentile>100)
@@ -155,6 +177,8 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         if(!state.digest)throw error;
         state.cameraError=error.message;blank();
       }
+      syncEye();
+      if(requestedPose){const film=Number(requestedPose.film_irradiance_ratio);eyeFilm=film>0?film:null;}
       if(!state.pendingSave&&(!state.controlError||!state.digest)&&(!state.displayError||!state.digest))validate();
       let geometryPolicy=state.geometryPolicy;
       // Recheck after the debounce, before any owned worker is canceled. An
@@ -240,6 +264,9 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
       // Retouched-image metadata belongs to a different image, not this frame.
       const displayWhite=status.display_transform?.effective_white??status.display_white;
       if(Number.isFinite(displayWhite)&&displayWhite>0)lastWhite=displayWhite;
+      // A fresh eye adapts to the scene's own automatic white: W = 1 / (film g) gives g.
+      if(normalization.value==="eye"&&!eyeReady&&eyeFilm&&Number.isFinite(displayWhite)&&displayWhite>0){
+        liveEye.stops=-Math.log2(eyeFilm*displayWhite);eyeReady=true;}
       const key=`${digest}/${status.image}/${state.revision}`;
       if(!fieldFeed()&&status.image&&key!==state.imageKey){
         let response;
@@ -255,6 +282,11 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
           try{latestPose=getPose();}catch(error){state.cameraError=error.message;blank();text(`Live camera unchanged: ${error.message} Previous worker retained.`);return;}
           if(JSON.stringify({camera:latestPose,live:settings()})!==state.poseKey)return;
           screen.width=bitmap.width;screen.height=bitmap.height;context.drawImage(bitmap,0,0);
+          if(normalization.value==="eye"&&eyeReady&&eyeMeter.context){
+            const now=performance.now()/1000,scale=96/Math.max(bitmap.width,bitmap.height),w=Math.max(3,Math.round(bitmap.width*scale)),h=Math.max(3,Math.round(bitmap.height*scale));
+            eyeMeter.canvas.width=w;eyeMeter.canvas.height=h;eyeMeter.context.drawImage(bitmap,0,0,w,h);
+            liveEye.adapt(meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),eyeMeter.at?Math.min(1,now-eyeMeter.at):0);eyeMeter.at=now;
+          }
           state.imageKey=key;lastImage={blob,digest};download.disabled=false;present(true);
           rodWarning.displayed(status,opticalImageKey);
         } finally {bitmap.close();}

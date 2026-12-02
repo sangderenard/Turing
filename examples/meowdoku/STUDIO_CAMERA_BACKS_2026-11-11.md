@@ -57,6 +57,14 @@ physical arithmetic. Screenshot: build/camera-back-controls.png. The full
 integrated WebGL scene and a live GPU exposure were not exercised by this UI
 fixture. The temporary server and browser tab were closed.
 
+## Amendment, 2026-12-02: a tripod camera, field at every focus
+
+The field no longer uses the focal length. A lens focused at axial distance u
+stands v = f u / (u - f) from the film; the field is 2 atan(h / 2v), the film
+receives pi a^2 / v^2 of the scene radiance, and nothing nearer than f focuses.
+Extension tubes or bellows (camera.lens_extension_m) add to v and move the
+focus range. See docs/hazards/20261202T020000Z_claude-studio-tripod-thin-lens-conjugates.md.
+
 ## Amendment, 2026-12-01: the back's field has no 100-degree bound
 
 The "100-degree field bound" above no longer applies to a selected back. The

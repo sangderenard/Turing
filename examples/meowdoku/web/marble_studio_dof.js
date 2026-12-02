@@ -8,7 +8,25 @@ export function dofParameters(camera,{unitM,near,far,height,maxRadius=64}) {
   unitM=positive(unitM,"Scene metres per unit");near=positive(near,"Near plane");far=positive(far,"Far plane");
   height=positive(height,"Image height");maxRadius=positive(maxRadius,"Preview radius limit");
   if(far<=near||maxRadius>128)throw new Error("Invalid DOF bounds");
-  return {focus,aperture,unitM,near,far,height,maxRadius,pixelScale:height/(2*Math.tan(fov*Math.PI/360))};
+  // A tripod camera's lens moves with its focus: when the camera says where its lens stood
+  // (image distance v for focus u, focal length f), refocusing to another distance moves the
+  // lens to v' = f u'/(u'-f) and scales the image by v'/v. This is exact thin-lens geometry;
+  // the blur radius a v |1/u - 1/z| in film units follows from the same v.
+  let scale=1;
+  const f=Number(camera?.focal_length_m),v=Number(camera?.image_distance_m);
+  if(f>0&&v>0&&Number.isFinite(f)&&Number.isFinite(v)){
+    if(!(focus>f))throw new Error(`A ${(f*1000).toFixed(2)} mm lens cannot focus at ${(focus*1000).toFixed(2)} mm.`);
+    scale=f*focus/(focus-f)/v;
+  }
+  return {focus,aperture,unitM,near,far,height,maxRadius,pixelScale:scale*height/(2*Math.tan(fov*Math.PI/360))};
+}
+// Film irradiance per unit scene radiance for a thin lens: pi a^2 / v^2 (entrance pupil radius a,
+// lens-to-film distance v), before cos^4 falloff. Refocusing moves v, so the light moves with it.
+export function filmIrradianceRatio(camera,focus=camera?.focus_distance_m) {
+  const a=Number(camera?.aperture_radius_m)||0,f=Number(camera?.focal_length_m),u=Number(focus);
+  if(!(a>0))return 0;
+  if(!(f>0)||!(u>f))return Number(camera?.film_irradiance_ratio)||0;
+  const v=f*u/(u-f);return Math.PI*a*a/(v*v);
 }
 export function dofAxialDepth(depth,near,far) {
   if(!Number.isFinite(depth)||depth<0||depth>1||!(near>0&&far>near))throw new Error("Invalid projected depth");
@@ -55,6 +73,7 @@ uniform vec2 uClip;
 uniform vec4 uPlane; // tan(tiltY), tan(tiltX), tan(fov/2)*aspect, tan(fov/2)
 uniform vec2 uShift;
 uniform vec4 uOptics; // physical unit, focus metres, aperture*pixelScale, radius cap
+uniform float uGain;  // light on the film (pi a^2/v^2) times the viewer eye's gain; linear
 out vec4 color;
 float axial(vec2 uv){float d=texture(uDepth,uv).r;return uClip.x*uClip.y/(uClip.y-d*(uClip.y-uClip.x))*uOptics.x;}
 float coc(float z,vec2 uv){float d=max(.005,1.0-dot((2.0*uv-1.0+uShift)*uPlane.zw,uPlane.xy));return clamp(uOptics.z*(d/uOptics.y-1.0/z),-uOptics.w,uOptics.w);}
@@ -64,7 +83,7 @@ void main(){
   vec2 uv=gl_FragCoord.xy/uSize;
   vec4 center=texture(uColor,uv);
   float z=axial(uv),c=coc(z,uv),r=abs(c);
-  if(r<0.5){color=center;return;}
+  if(r<0.5){color=vec4(displayColor(linearColor(center.rgb)*uGain),center.a);return;}
   vec3 sum=linearColor(center.rgb);float total=1.0;
   // Stable per-pixel rotation breaks ring/banding artifacts without temporal
   // swimming. Forty-eight equal-area disk samples, not an image-wide blur.
@@ -84,7 +103,7 @@ void main(){
     float weight=1.0;
     sum+=linearColor(texture(uColor,q).rgb)*weight;total+=weight;
   }
-  color=vec4(displayColor(sum/total),center.a);
+  color=vec4(displayColor(sum/total*uGain),center.a);
 }`;
 
 function program(gl) {
@@ -149,7 +168,9 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
         multisample:!!target.msFbo&&!singleSample};
       gl.bindFramebuffer(gl.FRAMEBUFFER,pending.multisample?target.msFbo:target.fbo);
     },
-    finish(camera,{unitM,near,far}){
+    // blur=false keeps the aperture's light (gain) and drops only its blur, so dimming always applies.
+    finish(camera,{unitM,near,far,blur=true,gain=1}){
+      if(typeof gain!=="number"||!Number.isFinite(gain)||gain<0)throw new Error("Invalid film light gain");
       if(!pending)throw new Error("DOF frame has not begun");
       const original=pending;pending=null;
       const saved={program:gl.getParameter(gl.CURRENT_PROGRAM),vao:gl.getParameter(gl.VERTEX_ARRAY_BINDING),viewport:gl.getParameter(gl.VIEWPORT),
@@ -163,12 +184,13 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
         gl.useProgram(p);gl.bindVertexArray(vao);
         for(const [i,key,uniform] of [[0,"color","uColor"],[1,"depth","uDepth"]]){gl.activeTexture(gl.TEXTURE0+units[i]);gl.bindTexture(gl.TEXTURE_2D,target[key]);gl.bindSampler(units[i],null);gl.uniform1i(gl.getUniformLocation(p,uniform),units[i]);}
         gl.uniform2f(gl.getUniformLocation(p,"uSize"),target.w,target.h);gl.uniform2f(gl.getUniformLocation(p,"uClip"),near,far);
-        gl.uniform4f(gl.getUniformLocation(p,"uOptics"),unitM,params.focus,params.aperture*params.pixelScale,maxRadius);
+        gl.uniform4f(gl.getUniformLocation(p,"uOptics"),unitM,params.focus,blur?params.aperture*params.pixelScale:0,maxRadius);
+        gl.uniform1f(gl.getUniformLocation(p,"uGain"),gain);
         const tilt=camera.lens_tilt??[0,0],shift=camera.tilt_shift??[0,0],t=Math.tan(camera.fov_degrees*Math.PI/360);
         gl.uniform4f(gl.getUniformLocation(p,"uPlane"),Math.tan(tilt[1]),Math.tan(tilt[0]),t*target.w/target.h,t);
         gl.uniform2f(gl.getUniformLocation(p,"uShift"),...shift);
         gl.drawArrays(gl.TRIANGLES,0,3);
-        return {samples:original.multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:"display-linearized",...params};
+        return {samples:original.multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:"display-linearized",blur,gain,...params};
       }finally{
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER,original.read);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,original.draw);
         gl.useProgram(saved.program);gl.bindVertexArray(saved.vao);gl.viewport(...saved.viewport);gl.depthMask(saved.depthMask);gl.colorMask(...saved.colorMask);

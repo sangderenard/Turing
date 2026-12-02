@@ -2,6 +2,7 @@ import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marbl
 import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
+import {cameraWithBack} from './marble_camera_back.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
 const publishedStudio = document.documentElement.dataset.meowdokuStatic === "studio";
@@ -56,7 +57,8 @@ import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
 import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
 import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
-import {createStudioDof,dofCameraFromView,focusLensOnPoint} from "./marble_studio_dof.js";
+import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio} from "./marble_studio_dof.js";
+import {createViewerEye,meterImage} from "./viewer_eye.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
 import {PhotographicCameraBinding,mountPhotographicCameraBinding,linkedPhotoOrbit,studioDisplayedSubjectCenter} from "./marble_camera_binding.js";
@@ -132,6 +134,25 @@ const photographicCameraControls=mountPhotographicCameraBinding({doc:document,bi
 // presented and cleared -- when the drawing buffer is preserved.
 const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserveDrawingBuffer: true });
 const studioDof=gl?createStudioDof(gl):null;
+// The viewer's eye adapts to the light the camera puts on the film. It meters the finished
+// Phong image a few times a second; recordings hold it so a recorded take keeps one exposure.
+const viewerEye=createViewerEye();
+const eyeMeter={at:0,canvas:document.createElement("canvas")};
+eyeMeter.context=eyeMeter.canvas.getContext?.("2d",{willReadFrequently:true})??null;
+for(const [id,apply] of [["viewer-eye-adapting",el=>{viewerEye.adapting=el.checked;}],
+  ["viewer-eye-preference",el=>{const v=Number(el.value);if(Number.isFinite(v))viewerEye.preferenceStops=Math.max(-6,Math.min(6,v));}]]){
+  const el=$(id);if(el){apply(el);el.addEventListener(el.type==="checkbox"?"change":"input",()=>apply(el));}
+}
+function meterViewerEye(recording){
+  const now=performance.now()/1000;
+  if(recording||!viewerEye.adapting||!eyeMeter.context||now-eyeMeter.at<.2)return;
+  const scale=96/Math.max(canvas.width,canvas.height),w=Math.max(3,Math.round(canvas.width*scale)),h=Math.max(3,Math.round(canvas.height*scale));
+  if(eyeMeter.canvas.width!==w)eyeMeter.canvas.width=w;
+  if(eyeMeter.canvas.height!==h)eyeMeter.canvas.height=h;
+  eyeMeter.context.drawImage(canvas,0,0,w,h);
+  viewerEye.adapt(meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),eyeMeter.at?Math.min(1,now-eyeMeter.at):0);
+  eyeMeter.at=now;
+}
 const phongCapture=mountPhongCapture({doc:document,canvas,gl,
   lensForFrame:({camera,view,subjectCenterM})=>focusLensOnPoint(camera,view,subjectCenterM)});
 export function startStudioPhongRecording(options){return phongCapture.start({lockstep:true,...options});}
@@ -665,7 +686,7 @@ function frameImportedScene(){
   const subjectPosition=studioDisplayedSubjectCenter(subject,rollState?.position??null);
   const radius=$('scene-placement').value==='place'?
     Math.max(sceneRadius,Math.hypot(...center.map((x,i)=>x-subjectPosition[i]))+subject.subjectRadius):sceneRadius;
-  const framed={...subject,subjectRadius:radius,fovDegrees:photo.lensFov(subject.fovDegrees)};
+  const framed={...subject,subjectRadius:radius,fovDegrees:photo.lensFov(subject.fovDegrees),focalLengthM:photo.lensFocalLength(subject.fovDegrees)};
   const nextDistance=studioFrameDistance(framed,Math.min(1,canvas.clientWidth/canvas.clientHeight),photo.lensMinimumFocus());
   freeCameraEye=null;$('studio-orbit-lock').checked=true;$('studio-camera-height').value='';
   studioOrbitTarget=[...center];distance=nextDistance;
@@ -1130,7 +1151,7 @@ function framePhotographicCamera() {
   const saved=$("photo-auto-snapshot")?.checked===false,subject=studioSubjectTransform(saved,"exposure");
   const current=studioPhotoCamera(saved).camera,delta=current.eye_m.map((v,i)=>v-current.target_m[i]);
   const radius=Math.hypot(...delta),photoYaw=Math.atan2(-delta[0],delta[2]),photoPitch=Math.asin(delta[1]/radius);
-  const nextDistance=studioFrameDistance({...subject,fovDegrees:photo.lensFov(subject.fovDegrees)},1,photo.lensMinimumFocus());
+  const nextDistance=studioFrameDistance({...subject,fovDegrees:photo.lensFov(subject.fovDegrees),focalLengthM:photo.lensFocalLength(subject.fovDegrees)},1,photo.lensMinimumFocus());
   photo.focusLensAt(nextDistance*subject.unitM);
   const scene=photoCameraFromStudio(photoYaw,photoPitch,nextDistance,subject.unitM,subject.fovDegrees,subject.subjectCenter);
   scene.camera=photo.applyLensCamera(scene.camera);return scene;
@@ -1708,7 +1729,7 @@ function controls() {
     try {
       if(isMarbleChase()){chaseCamera.recenter(performance.now()/1000);driveGravity();return;}
       const subject = studioSubjectTransform(false, "studio");
-      const framed = {...subject, fovDegrees:photo.lensFov(subject.fovDegrees)};
+      const framed = {...subject, fovDegrees:photo.lensFov(subject.fovDegrees), focalLengthM:photo.lensFocalLength(subject.fovDegrees)};
       const nextDistance = studioFrameDistance(framed, Math.min(1, canvas.clientWidth / canvas.clientHeight), photo.lensMinimumFocus());
       if(photographicCameraBinding.followUser)photo.focusLensAt(nextDistance * subject.unitM);
       studioOrbitTarget = studioDisplayedSubjectCenter(subject,rollState?.position??null);
@@ -1894,7 +1915,8 @@ async function frame(now=0) {
   const ordinaryPrimary=P;
   const wantsSecondary=!!(P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked);
   const recordingLens=phongCapture.trackingLens;
-  if(P&&interior&&($("studio-dof")?.checked||recordingLens))try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
+  // The lens pass always runs: an aperture always dims, even when its blur preview is off.
+  if(P&&interior&&studioDof)try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
   catch(error){$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);if(recordingLens)phongCapture.fail(error);}
   try {
   if(wantsSecondary) {
@@ -1952,8 +1974,9 @@ async function frame(now=0) {
     let dofCamera=dofCameraFromView(view,{unitM:subject.unitM,targetDistance:cameraDistance,
       fovDegrees:simOn?360/7:subject.fovDegrees});
     let opticsError=null;
-    try {dofCamera=photo.applyLensCamera(dofCamera,w/h);lastDofOptics={fov_degrees:dofCamera.fov_degrees,
-      focus_distance_m:dofCamera.focus_distance_m,aperture_radius_m:dofCamera.aperture_radius_m};}
+    const resolvedOptics=camera=>({fov_degrees:camera.fov_degrees,focus_distance_m:camera.focus_distance_m,
+      aperture_radius_m:camera.aperture_radius_m,film_irradiance_ratio:camera.film_irradiance_ratio});
+    try {dofCamera=photo.applyLensCamera(dofCamera,w/h);lastDofOptics=resolvedOptics(dofCamera);}
     catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
     if(recordingLens){
       if(opticsError)throw Error(opticsError);
@@ -1963,6 +1986,12 @@ async function frame(now=0) {
         subjectPointM:local=>transformPoint(model,local).map(x=>x*subject.unitM),
         subjectGeometry:simOn?null:lastGeometry});
     }else dofCamera=autofocus.camera(dofCamera);
+    // Autofocus and recorded shots move the focus: the lens moves with it, so the field and
+    // the light on the film follow the focus actually used for this frame.
+    if(dofCamera.focal_length_m&&!opticsError){
+      try{dofCamera=cameraWithBack(dofCamera,dofCamera.camera_back??null,w/h);lastDofOptics=resolvedOptics(dofCamera);}
+      catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
+    }
     const viewFovDegrees=dofCamera.fov_degrees;
     const clip=studioCameraClip(subject,cameraDistance,studioRoomBounds(studioRoomScale(),studioFloorDrop()),studioOrbitTarget);
     const viewFar=simOn?30:clip.far,viewNear=chase?Math.min(.01,chase.radius*.2):simOn ? .01 : clip.near;
@@ -2212,12 +2241,17 @@ async function frame(now=0) {
       orbit:{yaw,pitch,distance,target:[...studioOrbitTarget]},
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
     if(dofActive)try {
-      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar});
-      dofStatus(opticsError?`Showing last valid Phong optics: ${opticsError}`:
-        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Nearest-surface depth; 64 px blur-radius limit.`);
+      const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEye.gain(film);
+      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain});
+      meterViewerEye(recordingLens);
+      const lightText=film>0?`Film light ${Math.log2(film).toFixed(2)} stops of scene radiance (π a²/v²${dofCamera.working_f_number?`, working f/${dofCamera.working_f_number.toFixed(2)}`:""}); viewer's eye ${(viewerEye.stops??0).toFixed(2)} stops, ${viewerEye.adapting&&!recordingLens?"adapting":"held"}.`:"No pupil: no light reaches the film.";
+      const eyeStatus=$("viewer-eye-status");if(eyeStatus&&eyeStatus.textContent!==lightText)eyeStatus.textContent=lightText;
+      dofStatus(opticsError?`Showing last valid Phong optics: ${opticsError}`:blur?
+        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Nearest-surface depth; 64 px blur-radius limit.`:
+        "Phong DOF blur off; the aperture still sets the light on the film. Photos and live rays retain their lens settings.");
     }catch(error){studioDof.cancel();$("studio-dof").checked=false;if(recordingLens)throw error;dofStatus(`Phong DOF unavailable: ${error.message}`);}
     else if(!$("studio-dof")?.checked&&!$("studio-dof-status")?.textContent.startsWith("Phong DOF unavailable"))dofStatus("Phong DOF off. Photos and live rays retain their lens settings.");
-    if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);
+    if(dofActive && $("studio-dof")?.checked && !opticsError && !recordingLens)autofocus.frame(dofCamera);
   }
     // Copies the finished primary/secondary/DOF output, never the ray overlay.
     if(P&&interior)await phongCapture.frame(recordingSample);

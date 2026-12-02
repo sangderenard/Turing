@@ -77,8 +77,10 @@ def test_resolved_camera_is_the_rectilinear_family():
     back = dict(schema=BACK_SCHEMA, key="film_6x6", width_m=width, height_m=height, fit="center_crop")
     selection = dict(focal_length_m=.015)
     for aspect in (1., 1.5, 2.):
-        camera = apply_camera_back(dict(fov_degrees=77., lens_selection=selection), back, aspect)
+        # A tripod camera focused at 110 mm: the rectilinear law applies at the lens-to-film distance v.
+        camera = apply_camera_back(dict(fov_degrees=77., lens_selection=selection, focus_distance_m=.11, aperture_radius_m=.001), back, aspect)
         gate = camera["sensor_gate"]
-        fields = gate_fields("rectilinear", gate["width_m"], gate["height_m"], .015)
+        assert camera["image_distance_m"] == pytest.approx(.015 * .11 / (.11 - .015))
+        fields = gate_fields("rectilinear", gate["width_m"], gate["height_m"], camera["image_distance_m"])
         assert fields["vertical_degrees"] == pytest.approx(camera["fov_degrees"])
         assert fields["diagonal_degrees"] > fields["horizontal_degrees"] and fields["diagonal_degrees"] < 180
