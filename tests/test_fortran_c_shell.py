@@ -4450,3 +4450,45 @@ def test_c_shell_harness_feeds_a_str_entry_formal_as_its_utf8_sequence(tmp_path)
         if parameter.source_name == "k" and parameter.name in offsets
     ]
     assert cells_of(k_parameter.name).tolist() == [2]
+
+
+def test_c_shell_file_broker_opens_a_multibyte_str_path_by_its_utf8_name(tmp_path):
+    # Issue 285a8791: the file broker receives a path span as UTF-8 bytes.
+    # On Windows the narrow fopen read them in the ANSI code page and created
+    # "out-Ã©ÃŸ.bin"; the broker now opens the exact name, as Python's open()
+    # would.
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler import ssa_fortran_backend
+
+    if fortran_compiler() is None:
+        pytest.skip("no Fortran compiler")
+    source = (
+        "def entry(p: str, k: int):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        f.write(b'ab')\n"
+        "    return k + 1\n"
+    )
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        source, "entry", name="fmb", extraction_contract=str(CONTRACT),
+        progress=lambda _: None,
+    )
+    artifact = ssa_fortran_backend.emit_module(module, name="fmb")
+    entry = artifact.api.entry_point(exports[0])
+    (column,) = [
+        parameter for parameter in entry.parameters
+        if parameter.source_name == "p" and parameter.extent is not None
+        and parameter.extent.startswith("extent_dynamic")
+    ]
+    written = tmp_path / "written"
+    written.mkdir()
+    destination = (written / "out-\u00e9\u00df-\u4e2d.bin").resolve()
+
+    program = compile_fortran_module_c_shell(
+        artifact, {"p": str(destination), "k": 2}, tmp_path / "build",
+        entrypoint=exports[0], extent_overrides={column.extent: 512},
+    )
+    payload = json.loads(program.run().stdout)
+
+    assert payload["outputs"]["result_0"]["first"] == 3.0
+    assert sorted(path.name for path in written.iterdir()) == [destination.name]
+    assert destination.read_bytes() == b"ab"
