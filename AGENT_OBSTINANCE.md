@@ -1,5 +1,17 @@
 # Agent Obstinance
 
+## 2026-12-02 - selecting uninspected native cases in a placement check
+
+I selected `tests/test_regionless_loop_ownership.py` with a broad `-k` expression
+before inspecting every selected case. It included two public-compiler native
+cases while compiler slots require coordination. Both stopped during import
+because the checkout Python lacked `yaml`; no compiler job started and no native
+result was produced. The selection cost an erroneous three-failure report and
+a redundant run. I inspected the test names, excluded the native cases, and
+reran the structural placement controls with service Python: 12 passed. The
+separate mixed return/fallthrough control passed. Future selections must be
+inspected before pytest starts, including tests included by a broad `-k` match.
+
 ## 2026-11-30 - treating the Studio D20 surface as fountain particles
 
 The owner asked for rigid grain mechanics in Marble Studio's displayed scene.
