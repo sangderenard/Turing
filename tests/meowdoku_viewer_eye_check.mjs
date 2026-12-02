@@ -66,7 +66,7 @@ const html=fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.html'
 for(const id of ['viewer-eye-adapting','viewer-eye-preference','viewer-eye-status','photo-extension-mm'])assert.equal(html.split(`id="${id}"`).length,2,id);
 const studio=fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.js',import.meta.url),'utf8');
 assert.match(studio,/if\(P&&interior&&studioDof\)try\{studioDof\.begin/);
-assert.match(studio,/studioDof\.finish\(dofCamera,\{unitM:subject\.unitM,near:viewNear,far:viewFar,blur,gain:film\*eyeGain\}\)/);
+assert.match(studio,/studioDof\.finish\(dofCamera,\{unitM:subject\.unitM,near:viewNear,far:viewFar,blur,gain:film\*eyeGain,warp:phongWarp\}\)/);
 const exported=fs.readFileSync(new URL('../examples/meowdoku/web_export.py',import.meta.url),'utf8');
 assert.match(exported,/"viewer_eye\.js"/);
 console.log('PASS film light pi a^2/v^2 at every focus, Phong refocus scale, eye metering, adaptation speeds, hold and middle-grey settling');

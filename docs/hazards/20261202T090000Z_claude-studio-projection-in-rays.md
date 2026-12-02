@@ -52,7 +52,29 @@ Measured (CPU only):
   its circle, refusals), macro_framing, marble_scale, projection, viewer_eye
   pass. The full meowdoku_*check.mjs set fails the same 53 files on main.
 
-Not verified: no GPU run, so the shader has not compiled with this change;
-no live page. Not done: the Phong preview stays rectilinear at the same film
-slope while rays show the chosen family (warping or replacing it is undecided);
-cos^4 and vignetting (article section 9) are still not applied.
+Phong preview warp (owner, 2026-12-02: "we need to warp phong with the best
+fast version of distortion we can"). Phong rasterizes straight lines, so for a
+non-rectilinear family it draws one wider, unshifted rectilinear source at the
+same canvas size, and the lens pass that already runs every frame
+(web/marble_studio_dof.js) resamples it: screen pixel -> film point with shift
+-> field angle by the family's law -> source sample. Depth-of-field blur is
+gathered in the source around that sample, with the circle of confusion taken
+against distance along the ray (focus on the sphere). One rectilinear source
+cannot hold 90 degrees, and its centre resolution falls as it widens, so the
+source stops at 80 degrees half-angle (PHONG_WARP_MAX_HALF_DEGREES); directions
+beyond stay dark in the preview, and the status line says so. The source's
+width comes from sampling the frame edge at 256 points per side with the angle
+held at the cap. Frame records (lastStudioFrame, the field-feed comparison)
+keep the camera's own fov_degrees. tests/meowdoku_phong_projection_warp_check.mjs
+reads the GLSL laws and checks they equal the JS laws, and that every reachable
+pixel lands inside the source and maps back to its film point; the full
+meowdoku_*check.mjs set fails the same 53 files as main.
+
+Known limits of the warp: centre resolution is the canvas's divided by
+tan(source half-angle)/tan(film half-angle), so wide fisheyes are soft at the
+centre; the rectilinear id, picking, rangefinder and autofocus passes still see
+the rectilinear geometry, not the warped picture.
+
+Not verified: no GPU run, so neither the ray shader nor the warped lens-pass
+shader has been compiled with this change; no live page. Not done: cos^4 and
+vignetting (article section 9) are still not applied.

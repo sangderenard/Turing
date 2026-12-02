@@ -57,7 +57,7 @@ import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
 import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
 import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
-import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio} from "./marble_studio_dof.js";
+import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio,phongProjectionWarp} from "./marble_studio_dof.js";
 import {createViewerEye,meterImage} from "./viewer_eye.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
@@ -1993,12 +1993,17 @@ async function frame(now=0) {
       catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
     }
     const viewFovDegrees=dofCamera.fov_degrees;
+    // A projection family other than rectilinear: Phong draws the wider, unshifted rectilinear
+    // source the lens pass resamples. Frame records keep the camera's own fov_degrees.
+    let phongWarp=null;
+    try{phongWarp=dofActive&&!opticsError?phongProjectionWarp(dofCamera,w/h):null;}catch(error){opticsError=error.message;}
+    const phongCamera=phongWarp?{...dofCamera,tilt_shift:[0,0]}:dofCamera,phongFovDegrees=phongWarp?.sourceFovDegrees??viewFovDegrees;
     const clip=studioCameraClip(subject,cameraDistance,studioRoomBounds(studioRoomScale(),studioFloorDrop()),studioOrbitTarget);
     const viewFar=simOn?30:clip.far,viewNear=chase?Math.min(.01,chase.radius*.2):simOn ? .01 : clip.near;
     let drawingProgram=P;
     const setTransform=(matrix)=>{ gl.uniformMatrix4fv(loc(drawingProgram,"uMV"),false,matrix);
-      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(shiftedProjection(perspective(w/h,viewFovDegrees,
-        viewFar,viewNear),dofCamera),matrix)); };
+      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(shiftedProjection(perspective(w/h,phongFovDegrees,
+        viewFar,viewNear),phongCamera),matrix)); };
     const opaqueDraws=[],transparentDraws=[];
     let scalarFieldActive=false;
     const setFieldCategory=category=>{
@@ -2242,13 +2247,14 @@ async function frame(now=0) {
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
     if(dofActive)try {
       const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEye.gain(film);
-      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain});
+      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,warp:phongWarp});
       meterViewerEye(recordingLens);
       const lightText=film>0?`Film light ${Math.log2(film).toFixed(2)} stops of scene radiance (π a²/v²${dofCamera.working_f_number?`, working f/${dofCamera.working_f_number.toFixed(2)}`:""}); viewer's eye ${(viewerEye.stops??0).toFixed(2)} stops, ${viewerEye.adapting&&!recordingLens?"adapting":"held"}.`:"No pupil: no light reaches the film.";
       const eyeStatus=$("viewer-eye-status");if(eyeStatus&&eyeStatus.textContent!==lightText)eyeStatus.textContent=lightText;
-      dofStatus(opticsError?`Showing last valid Phong optics: ${opticsError}`:blur?
+      const warpText=phongWarp?` Preview resampled to the ${phongWarp.projection} projection from a ${phongWarp.sourceFovDegrees.toFixed(1)}° rectilinear draw${phongWarp.beyond?"; directions more than 80° off axis stay dark here (the rays still reach them)":""}.`:"";
+      dofStatus((opticsError?`Showing last valid Phong optics: ${opticsError}`:blur?
         `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Nearest-surface depth; 64 px blur-radius limit.`:
-        "Phong DOF blur off; the aperture still sets the light on the film. Photos and live rays retain their lens settings.");
+        "Phong DOF blur off; the aperture still sets the light on the film. Photos and live rays retain their lens settings.")+warpText);
     }catch(error){studioDof.cancel();$("studio-dof").checked=false;if(recordingLens)throw error;dofStatus(`Phong DOF unavailable: ${error.message}`);}
     else if(!$("studio-dof")?.checked&&!$("studio-dof-status")?.textContent.startsWith("Phong DOF unavailable"))dofStatus("Phong DOF off. Photos and live rays retain their lens settings.");
     if(dofActive && $("studio-dof")?.checked && !opticsError && !recordingLens)autofocus.frame(dofCamera);
