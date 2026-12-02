@@ -71,17 +71,27 @@ def root(data: bytes) -> bytes:
 
     # A forged class result retains its call/address/return edges and must
     # still fail the exact result audit.
-    from src.compiler.concordance_declarations import REDUCTION
-    from src.compiler.identity_concordance import Derived, Mode
+    from src.compiler.concordance_declarations import (
+        INGESTION, INGESTION_VALUE, INGEST_SOURCE, REDUCTION, NodeFact,
+    )
+    from src.compiler.identity_concordance import Derived, Mode, Novel
 
     page = book.page(SOURCE_CALL_RESULT_IDENTITY)
     target = reached[0]
     original = page.cell(target.row, target.column)
     causes = tuple(parent for parent, _ in book.edges_into(target))
+    # The forged class is a new source: the book refuses a revision from only
+    # the unchanged sources of the previous result.
+    forged_class = book.post(
+        INGESTION_VALUE, (("ingestion:forged-result-class", 0), 0),
+        NodeFact("Constant", "builtins.int", "value"), stage=INGESTION,
+        provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
+    )
     book.post(
         SOURCE_CALL_RESULT_IDENTITY, target.row,
         (original[0], "builtins.int", 1),
-        stage=REDUCTION, provenance=Derived(causes), mode=Mode.REVISE,
+        stage=REDUCTION,
+        provenance=Derived((*causes, forged_class)), mode=Mode.REVISE,
     )
     assert CorrelationTable._source_eager_bytes_return_findings(module)
 
