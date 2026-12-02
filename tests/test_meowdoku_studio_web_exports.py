@@ -46,6 +46,14 @@ class StudioWebExports(unittest.TestCase):
                          "A frozen game may still submit its report form to legacy /api/tickets")
         self.assertIn('/api/issues', (WEB / "issues.js").read_text(encoding="utf-8"))
 
+    def test_issue_page_reports_status_of_a_non_json_error(self):
+        # A 502/504 HTML page from the proxy must not surface as a JSON SyntaxError on the page that reports problems.
+        source = (WEB / "issues.js").read_text(encoding="utf-8")
+        request = source[source.index("async function request("):source.index("function status(")]
+        self.assertNotIn("const result = await response.json();", request)
+        self.assertIn("try { result = await response.json(); }", request)
+        self.assertIn("HTTP ${response.status}", request)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,10 @@ const sourcePath = source && source.startsWith("/") && !/[?#\r\n]/.test(source) 
 async function request(path, body) {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store",
     ...(body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Issue": "1" }, body: JSON.stringify(body) }) });
-  const result = await response.json();
+  // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
+  let result;
+  try { result = await response.json(); }
+  catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); result = {}; }
   if (!response.ok) {
     if (response.status === 401) { byId("signin").hidden = false; byId("account-content").hidden = true; }
     throw new Error(result.error || `HTTP ${response.status}`);
