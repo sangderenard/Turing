@@ -398,6 +398,7 @@ _CAMERA_POSE_FIELDS = frozenset((
     "aperture_blades", "aperture_rotation_radians", "lens_selection",
     "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode", "lens_extension_m",
     "lens_projection", "compound_focal_length_m", "compound_zoom", "compound_glass",
+    "white_balance",
 ))
 
 
@@ -454,6 +455,13 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
     # Extension tubes or bellows between lens and film (metres); zero is the lens alone.
     if camera_in.get("lens_extension_m", 0):
         camera["lens_extension_m"] = _number(camera_in["lens_extension_m"], 0, math.inf, "camera.lens_extension_m")
+    # White balance (colour audit 2026-12-02, step 9): "as_shot" (absent; the worker adapts the
+    # colour profile from the scene's own emitted light) or "reference" (the fixed equal-power
+    # line white). A camera field, so poses and lanes can carry it.
+    if camera_in.get("white_balance", "as_shot") not in ("as_shot", "reference"):
+        raise PhotoError("camera.white_balance must be as_shot or reference")
+    if camera_in.get("white_balance", "as_shot") != "as_shot":
+        camera["white_balance"] = camera_in["white_balance"]
     # The analytical lens's projection family (marble_projection.py); absent is rectilinear.
     if camera_in.get("lens_projection", "rectilinear") != "rectilinear":
         camera["lens_projection"] = camera_in["lens_projection"]

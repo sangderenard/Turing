@@ -1152,6 +1152,8 @@ function studioPhotoCamera(saved = true,{usePhotoCamera=true}={}) {
   }
   const scene=usePhotoCamera?photographicCameraBinding.resolve(linked):linked;
   scene.camera = photo.applyLensCamera(scene.camera);
+  // White balance is a camera field (colour audit step 9): as shot is the default and not written.
+  if($('photo-white-balance')?.value==='reference')scene.camera={...scene.camera,white_balance:'reference'};
   return scene;
 }
 function framePhotographicCamera() {
