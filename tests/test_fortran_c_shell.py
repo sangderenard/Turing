@@ -4405,5 +4405,48 @@ def test_c_shell_harness_feeds_a_str_entry_formal_as_its_utf8_sequence(tmp_path)
     state = multibyte.initial_state_path.read_bytes()
     cells = np.zeros(16, dtype=np.int64)
     cells[:len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
-    assert cells.tobytes() in state
-    assert np.int64(len(encoded)).tobytes() in state.replace(cells.tobytes(), b"")
+
+    # Codex 1472: decode the column, its length and its capacity at their own
+    # offsets in the state blob, walked in the harness's parameter order, so
+    # an absent or misrouted scalar fails here.
+    from src.compiler import fortran_c_shell as shell
+
+    (binding,) = [
+        item for item in artifact.api.metadata["sequence_runtime_bindings"][entry.name]
+        if column.name in (item.get("column_parameters") or ())
+    ]
+    length_name = str(binding["length_parameter"])
+    capacity_name = str(binding["capacity_parameter"])
+    extents = shell._extent_values(entry, {column.extent: 16})
+    system = {
+        parameter.name
+        for port in shell._system_file_configurations(artifact, entry)
+        for parameter in (port["data"], port["length"])
+    }
+    offsets = {}
+    cursor = 0
+    for parameter in entry.parameters:
+        if parameter.role not in {"input", "inout"} or parameter.name in system:
+            continue
+        assert str(parameter.dtype).casefold() != "opaque_ref"
+        itemsize = shell._NUMPY_DTYPES[str(parameter.dtype).casefold()].itemsize
+        size = shell._element_count(parameter, extents) * itemsize
+        offsets[parameter.name] = (cursor, size, parameter)
+        cursor += size
+    assert cursor == len(state)
+
+    def cells_of(name):
+        start, size, parameter = offsets[name]
+        dtype = shell._NUMPY_DTYPES[str(parameter.dtype).casefold()]
+        return np.frombuffer(state[start:start + size], dtype=dtype)
+
+    column_cells = cells_of(column.name)
+    np.testing.assert_array_equal(column_cells, cells)
+    assert bytes(column_cells[:len(encoded)].astype(np.uint8)).decode("utf-8") == text
+    assert cells_of(length_name).tolist() == [len(encoded)]
+    assert cells_of(capacity_name).tolist() == [16]
+    (k_parameter,) = [
+        parameter for parameter in entry.parameters
+        if parameter.source_name == "k" and parameter.name in offsets
+    ]
+    assert cells_of(k_parameter.name).tolist() == [2]
