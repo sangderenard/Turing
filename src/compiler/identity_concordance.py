@@ -4205,6 +4205,7 @@ class CorrelationTable:
         from .concordance_declarations import (
             COMPILE_POLICY, C_OPERATOR_SAFETY, SOURCE_EXCEPTION_OPERATION,
             SOURCE_PROCESS_OPERATION, C_EXCEPTION_OPERATION, LLVM_EXCEPTION_OPERATION,
+            FORTRAN_EXCEPTION_OPERATION,
             SOURCE_EXCEPTION_INGESTION,
             SOURCE_EXCEPTION_NORMAL_BINDING, SOURCE_EXCEPTION_NODE,
             SOURCE_ACTIVITY_BINDING, SOURCE_ACTIVITY_NODE, NAME_BINDING,
@@ -4587,11 +4588,14 @@ class CorrelationTable:
                                                 instruction.failure_arms_for(book), instruction.attributes["operator_safety_policy"])):
                 found.append(Finding("c-operator-safety", str(row[1]), None,
                                      "C division arms disagree with the SSA operator definition"))
-        # The C and LLVM lanes materialize the same SSA exception operators
+        # Each native lane materializes the same SSA exception operators
         # against the same source fact; each policy row is read the same way.
         for exception_page, finding_kind, lane in (
                 (C_EXCEPTION_OPERATION, "c-exception-provenance", "C"),
-                (LLVM_EXCEPTION_OPERATION, "llvm-exception-provenance", "LLVM")):
+                (LLVM_EXCEPTION_OPERATION, "llvm-exception-provenance", "LLVM"),
+                (FORTRAN_EXCEPTION_OPERATION, "fortran-exception-provenance", "Fortran")):
+            if exception_page.name not in book.registry.pages:
+                continue
             for row in book.page(exception_page).rows():
                 source, name, _result = row
                 data = book.page(exception_page).latest(row)

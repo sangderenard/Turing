@@ -613,6 +613,7 @@ class FortranSubroutine:
     output_dtypes: tuple[str, ...] = ()
     argument_shapes: tuple[tuple[int, ...], ...] = ()
     output_shapes: tuple[tuple[int, ...], ...] = ()
+    exception_receipts: tuple[tuple[Any, str, int, tuple[int, ...], str], ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -995,6 +996,7 @@ class _FunctionEmitter:
         owned_sequence_result=None,
         dynamic_extent_aliases: Mapping[int, int] | None = None,
         owned_tensor_bindings: Mapping[str, Sequence[Any]] | None = None,
+        source_exception_book=None,
     ):
         # ``intrinsic`` (the default) spells sin/cos with gfortran's own
         # SIN/COS, as every other transcendental is: the 1e-6 ``lut`` matched
@@ -1010,6 +1012,11 @@ class _FunctionEmitter:
         self.trig_solver = str(trig_solver)
         self.uses_sin_table = False
         self.function = function
+        self.source_exception_book = source_exception_book
+        self._exception_pointer_ids: set[int] = set()
+        self._exception_packets: set[int] = set()
+        self._exception_char_arrays: dict[str, bytes] = {}
+        self._exception_receipts: list[tuple[Any, str, int, tuple[int, ...], str]] = []
         self.native_symbol = str(native_symbol or function.name)
         self.callee_native_symbols = dict(callee_native_symbols or {})
         self.extent_namespace = (
@@ -5470,6 +5477,77 @@ class _FunctionEmitter:
                      and int(argument.id) == self.owned_sequence_result.owner_id)
         ]
 
+    def _exception_text_pointer(self, result_id: int, role: str,
+                                value: str | None) -> str:
+        if value is None:
+            return "c_null_ptr"
+        name = f"exception_{role}_{result_id}"
+        encoded = value.encode("utf-8") + b"\0"
+        self._exception_char_arrays[name] = encoded
+        return f"c_loc({name}(1))"
+
+    def _emit_source_exception(self, instr: Instr, block: BasicBlock,
+                               body: list[str]) -> None:
+        from .concordance_declarations import SOURCE_EXCEPTION_OPERATION
+
+        op = instr.op
+        source_cell = instr.attributes.get("exception_operation_cell")
+        result = instr.res
+        if source_cell is None or self.source_exception_book is None or result is None:
+            self.shortfalls.append(FortranShortfall(
+                op, block.name, "exception operation has no exact source contract"))
+            return
+        try:
+            if source_cell.page != SOURCE_EXCEPTION_OPERATION:
+                raise ValueError("exception operation cites a different source page")
+            fact = self.source_exception_book.page(SOURCE_EXCEPTION_OPERATION).cell(
+                source_cell.row, source_cell.column)
+            (operation, exception_type, message, error_code, cause,
+             cause_argument, suppress_context, _normalization, payload) = fact
+            if operation != re.sub(r"(?<!^)(?=[A-Z])", "_", op).lower():
+                raise ValueError("exception operation differs from its source cell")
+            result_id = int(result.id)
+            if op == "ExceptionNone":
+                if instr.args:
+                    raise ValueError("exception none has unexpected operands")
+                self._exception_pointer_ids.add(result_id)
+                self._locals[result_id] = self._typed(result)
+                body.append(f"    t{result_id} = c_null_ptr")
+            elif op == "ExceptionMake":
+                if cause_argument is not None and (
+                    cause_argument >= len(instr.args) or cause is None
+                ):
+                    raise ValueError("explicit exception cause lost its exact graph operand")
+                if payload:
+                    raise ValueError("raised exception constructor payload requires an owned native payload ABI")
+                if len(instr.args) - (1 if cause_argument is not None else 0):
+                    raise ValueError("dynamic raised message requires an owned native message ABI")
+                if cause_argument is not None:
+                    raise ValueError("explicit exception cause requires an owned native cause-chain ABI")
+                self._exception_pointer_ids.add(result_id)
+                self._exception_packets.add(result_id)
+                self._locals[result_id] = self._typed(result)
+                type_ptr = self._exception_text_pointer(
+                    result_id, "type", exception_type)
+                message_ptr = self._exception_text_pointer(
+                    result_id, "message", message)
+                body.append(
+                    f"    call turing_error_packet_init(c_loc(exception_{result_id}), "
+                    f"{int(error_code)}_c_int32_t, {type_ptr}, {message_ptr}, "
+                    f"{1 if suppress_context else 0}_c_int8_t)")
+                body.append(f"    t{result_id} = c_loc(exception_{result_id})")
+            elif op == "ExceptionRaise":
+                if len(instr.args) != 1 or int(instr.args[0].id) not in self._exception_pointer_ids:
+                    raise ValueError("raised packet has no exact local exception producer")
+                body.append(f"    call turing_validation_error_raise_packet(t{int(instr.args[0].id)})")
+            else:
+                raise ValueError("exception operation has no Fortran packet materialization")
+            self._exception_receipts.append((
+                source_cell, op, result_id, tuple(int(value.id) for value in instr.args),
+                "native_record_and_control_edges"))
+        except (ValueError, KeyError, AttributeError, IndexError) as error:
+            self.shortfalls.append(FortranShortfall(op, block.name, str(error)))
+
     def _emit_block(self, block: BasicBlock, body: list[str]) -> None:
         body.append(f"    ! block {block.name}")
         # Only emit a statement label where something actually branches to it;
@@ -5477,6 +5555,9 @@ class _FunctionEmitter:
         if block.name in self._branch_targets:
             body.append(f"{self._label(block.name)} continue")
         for index, instr in enumerate(block.instrs):
+            if instr.op.startswith("Exception"):
+                self._emit_source_exception(instr, block, body)
+                continue
             if instr.op in ("Deploy", "Join"):
                 # Deployment boundaries describe scheduling around the
                 # numerical program.  A single native Fortran subroutine
@@ -6217,6 +6298,9 @@ class _FunctionEmitter:
         for value in self._locals.values():
             if value.id in bound:
                 continue
+            if int(value.id) in self._exception_pointer_ids:
+                declarations.append(f"    type(c_ptr) :: {_name(value)}")
+                continue
             if (
                 int(value.id) in self._heap_elements
                 or int(value.id) in self._heap_owner_ids
@@ -6245,6 +6329,23 @@ class _FunctionEmitter:
             f"    {kind} :: {identifier}"
             for identifier, kind in self._discard_declarations.items()
         )
+        if self._exception_packets:
+            declarations.extend(
+                f"    type(turing_error_packet), target :: exception_{result_id}"
+                for result_id in sorted(self._exception_packets)
+            )
+        for name, encoded in sorted(self._exception_char_arrays.items()):
+            # The C runtime retains the literal pointers until the Python
+            # caller takes its packet, after this subroutine has returned.
+            # SAVE gives the authored UTF-8 bytes the same lifetime as C's
+            # string literals without a shared mutable initialization pass.
+            declarations.append(
+                f"    character(kind=c_char), target, save :: {name}({len(encoded)}) = [ &")
+            for offset in range(0, len(encoded), 3):
+                group = encoded[offset:offset + 3]
+                values = ", ".join(f"achar({octet}, kind=c_char)" for octet in group)
+                suffix = ", &" if offset + 3 < len(encoded) else " ]"
+                declarations.append(f"      {values}{suffix}")
         declarations.extend(
             f"    {_DTYPE_KIND.get(value.dtype or self.dtype, 'real(c_double)')}"
             f" :: {identifier}({dims(value)})"
@@ -6301,6 +6402,30 @@ class _FunctionEmitter:
             *(("    use, intrinsic :: ieee_arithmetic, only: " + ", ".join(ieee_symbols),)
               if ieee_symbols else ()),
             "    implicit none",
+            *((
+                "    type, bind(C) :: turing_error_packet",
+                "      integer(c_int32_t) :: code",
+                "      integer(c_int64_t) :: worker_token",
+                "      type(c_ptr) :: worker_function",
+                "      type(c_ptr) :: exception_type",
+                "      type(c_ptr) :: message",
+                "      integer(c_int8_t) :: suppress_context",
+                "    end type turing_error_packet",
+                "    interface",
+                "      subroutine turing_error_packet_init(packet, code, exception_type, message, suppress) &",
+                '          bind(C, name="turing_error_packet_init")',
+                "        import :: c_ptr, c_int32_t, c_int8_t",
+                "        type(c_ptr), value :: packet, exception_type, message",
+                "        integer(c_int32_t), value :: code",
+                "        integer(c_int8_t), value :: suppress",
+                "      end subroutine turing_error_packet_init",
+                "      subroutine turing_validation_error_raise_packet(packet) &",
+                '          bind(C, name="turing_validation_error_raise_packet")',
+                "        import :: c_ptr",
+                "        type(c_ptr), value :: packet",
+                "      end subroutine turing_validation_error_raise_packet",
+                "    end interface",
+            ) if self._exception_packets else ()),
             *declarations,
             "",
             *body,
@@ -6329,6 +6454,7 @@ class _FunctionEmitter:
                 for value in self.function.args),
             output_shapes=tuple(tuple(self._typed(value).shape)
                 for value in self.outputs),
+            exception_receipts=tuple(self._exception_receipts),
         )
 
 
@@ -6365,6 +6491,7 @@ def emit_function(
     owned_sequence_result=None,
     dynamic_extent_aliases: Mapping[int, int] | None = None,
     owned_tensor_bindings: Mapping[str, Sequence[Any]] | None = None,
+    source_exception_book=None,
 ) -> FortranSubroutine:
     """Translate one SSA function into a bind(C) Fortran subroutine.
 
@@ -6424,6 +6551,7 @@ def emit_function(
         owned_sequence_result=owned_sequence_result,
         dynamic_extent_aliases=dynamic_extent_aliases,
         owned_tensor_bindings=owned_tensor_bindings,
+        source_exception_book=source_exception_book,
     ).emit()
 
 
@@ -6507,6 +6635,7 @@ class FortranModule:
     # rewrite Fortran leaves to the processor, and building a section
     # without withdrawing it would zero every residual silently.
     precision_sections: bool = False
+    exception_packet_runtime: bool = False
 
     @property
     def shortfalls(self) -> tuple[FortranShortfall, ...]:
@@ -8125,6 +8254,21 @@ def emit_module(
                     ) if not binding.inherited
                 )
 
+    from .ssa_record_return_state import accepted_ssa_component
+    from .frame_identity_book import _frame_owner_book
+    module_exception_book = (
+        module.metadata.get("identity_book")
+        if isinstance(module, IRModule) else None
+    )
+    exception_sources = {
+        function_name: (
+            _frame_owner_book(function)
+            if accepted_ssa_component(function)
+            else (module_exception_book, None)
+        )
+        for function_name, function in functions.items()
+    }
+
     def extent_signature(
         function_name: str,
         signatures: Mapping[str, Sequence[str]],
@@ -8172,6 +8316,7 @@ def emit_module(
                 extent_namespace=extent_namespaces[function_name],
                 dynamic_extent_aliases=extent_aliases.get(function_name, {}),
                 owned_tensor_bindings=owned_tensor_bindings,
+                source_exception_book=exception_sources[function_name][0],
             ).extent_names
 
     # Extents are a finite call-signature dataflow problem, but dynamic names
@@ -8257,6 +8402,7 @@ def emit_module(
                 owned_sequence_result=owned_results.get(function_name),
                 dynamic_extent_aliases=extent_aliases.get(function_name, {}),
                 owned_tensor_bindings=owned_tensor_bindings,
+                source_exception_book=exception_sources[function_name][0],
             )
             for function_name, function in functions.items()
         )
@@ -8295,6 +8441,34 @@ def emit_module(
         callee_result_dtypes = emitted_result_dtypes
     else:  # pragma: no cover - final signatures must stabilize.
         raise RuntimeError("Fortran emitted extents did not stabilize")
+    if module_exception_book is not None and any(
+        subroutine.exception_receipts for subroutine in subroutines
+    ):
+        from .concordance_declarations import (
+            EMISSION_FORTRAN, FORTRAN_EXCEPTION_OPERATION,
+        )
+        from .identity_concordance import Derived, Mode
+
+        # Retained repository books predate this target page. Their closed
+        # vocabulary is extended through the registry's declared-page API.
+        module_exception_book.registry.declare_page(
+            FORTRAN_EXCEPTION_OPERATION.name,
+            FORTRAN_EXCEPTION_OPERATION.row_fields,
+            FORTRAN_EXCEPTION_OPERATION.fact_type,
+        )
+
+        for function_name, subroutine in zip(functions, subroutines):
+            source_book, source_digest = exception_sources[function_name]
+            for source_cell, operation, result_id, inputs, policy in subroutine.exception_receipts:
+                source_receipt = (
+                    module_exception_book.import_cell(source_book, source_cell, source_digest)
+                    if source_book is not module_exception_book else source_cell
+                )
+                module_exception_book.post(
+                    FORTRAN_EXCEPTION_OPERATION, (source_cell, function_name, result_id),
+                    (operation, inputs, policy), stage=EMISSION_FORTRAN,
+                    provenance=Derived((source_receipt,)), mode=Mode.CONCORD,
+                )
     emitted_dynamic_arrays = {
         function_name: dict(subroutine.dynamic_array_extents)
         for function_name, subroutine in zip(functions, subroutines)
@@ -8768,6 +8942,9 @@ def emit_module(
         entry_points=tuple(entry_points),
             metadata={
                 "dtype": dtype,
+                "exception_packet_runtime": any(
+                    subroutine.exception_receipts for subroutine in subroutines
+                ),
                 "fortran_internal_symbols": dict(native_symbols),
                 "external_reference_thunk_schema": (
                     "turing.external-reference-c-thunk.v1"
@@ -8962,6 +9139,9 @@ def emit_module(
     return FortranModule(
         name, "\n".join(lines) + "\n", subroutines, api=api,
         precision_sections=module_precision_sections,
+        exception_packet_runtime=any(
+            subroutine.exception_receipts for subroutine in subroutines
+        ),
     )
 
 
@@ -9146,6 +9326,11 @@ def compile_module(
         # runtime link without LTO; ordinary optimized modules keep LTO.
         compile_flags = tuple(flag for flag in compile_flags if not flag.startswith("-flto"))
         link_flags = tuple(flag for flag in link_flags if not flag.startswith("-flto"))
+    validation_runtime_sources = (
+        (str(Path(__file__).resolve().parents[1] /
+             "common/tensors/accelerator_backends/c_backend/turing_validation_runtime.c"),)
+        if module.exception_packet_runtime else ()
+    )
     command = [
         compiler,
         "-shared",
@@ -9153,6 +9338,7 @@ def compile_module(
         *compile_flags,
         str(source),
         *native_external_sources,
+        *validation_runtime_sources,
         *shim_sources,
         "-o",
         str(library),
@@ -9226,7 +9412,8 @@ _FORTRAN_ABI_NUMPY_DTYPES["c_void_p"] = np.dtype(np.uintp)
 class FortranCoreExecution:
     """Allocated buffers and a bound packed entry, mirroring the LLVM face."""
 
-    def __init__(self, buffers, entry, pointers, count, slots=(), owned_result=None, release=None):
+    def __init__(self, buffers, entry, pointers, count, slots=(), owned_result=None,
+                 release=None, validation_library=None):
         self.buffers = buffers
         self._entry = entry
         self._pointers = pointers
@@ -9236,11 +9423,26 @@ class FortranCoreExecution:
         self._slots = tuple(slots)
         self._owned_result = owned_result
         self._release = release
+        self._validation_library = validation_library
         self._physical_buffers = dict(buffers) if owned_result else None
 
     def run(self) -> "FortranCoreExecution":
+        if self._validation_library is not None:
+            import ctypes
+
+            reset = self._validation_library.turing_validation_error_reset
+            reset.argtypes, reset.restype = [], None
+            reset()
         if not self._entry(self._pointers, self._count):
             raise RuntimeError("packed Fortran entry rejected its arguments")
+        if self._validation_library is not None:
+            from .native_faults import check_native_validation
+
+            take = self._validation_library.turing_validation_error_take
+            take.argtypes, take.restype = [], ctypes.c_uint32
+            check_native_validation(
+                self._validation_library, take, "Fortran runtime",
+            )
         if self._owned_result is not None:
             from .runtime_abi import copy_owned_sequence_results
             try:
@@ -9303,6 +9505,9 @@ class FortranCoreNative:
                         )
         library = _native_residency.resident_library(resolved)
         self._library = library
+        self._validation_packets = bool(metadata.get("exception_packet_runtime"))
+        if self._validation_packets and not hasattr(library, "turing_validation_error_take_packet"):
+            raise ValueError("declared Fortran exception packet runtime is absent")
         function = getattr(library, symbol)
         function.restype = ctypes.c_int
         function.argtypes = [
@@ -9409,4 +9614,5 @@ class FortranCoreNative:
         return FortranCoreExecution(
             buffers, self._packed, pointers, len(slots), slots,
             self._owned_contract["ports"] if self._owned_contract else None, self._release,
+            self._library if getattr(self, "_validation_packets", False) else None,
         )
