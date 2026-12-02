@@ -559,8 +559,9 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
 
     <label class="wide">Edit layer<select id="layer"><option value="glass">Outer material</option><option value="enamel">Coated part of shell</option><option value="paintA">Paint band A</option><option value="paintB">Paint band B</option><option value="mark">Dice markings</option><option value="eye">Dyed eye</option><option value="accent">Accent</option><option value="confetti">Confetti</option></select></label>
       <label class="wide">Marble material engine<select id="optical-mode"><option value="legacy">Legacy</option><option value="glass_rod" selected>Glass rod</option><option value="injection_dye">Injection dye</option></select></label>
-    <label>Product stage and lighting engine<select id="scene-stage-engine"><option value="legacy">Legacy</option><option value="dielectric">Dielectric volumes</option></select></label>
-    <label>Remaining room engine<select id="scene-room-engine"><option value="legacy">Legacy</option><option value="dielectric">Dielectric volumes</option></select></label>
+    <label>Product stage and lighting engine<select id="scene-stage-engine"><option value="auto" selected>Dielectric where relevant</option><option value="legacy">Legacy</option><option value="dielectric">Dielectric volumes (strict)</option></select></label>
+    <label>Remaining room engine<select id="scene-room-engine"><option value="auto" selected>Dielectric where relevant</option><option value="legacy">Legacy</option><option value="dielectric">Dielectric volumes (strict)</option></select></label>
+    <p id="scene-engine-warnings" class="wide" role="status" hidden></p>
     <p class="wide">The same material buffers serve all three engines. Stage includes the table, skirt, lights and stands. Room includes walls, floor, ceiling, backdrop and free-standing gobos. Opaque surfaces retain their surface properties. Dielectric glass needs closed volumes and authored transmittance; unsupported open glass reports an error. Scene engine choices and shared scene material edits are saved with lighting profiles.</p>
     <label>Albedo<input id="albedo" type="color"></label><label>Inner color<input id="inner" type="color"></label>
     <label>Roughness <output id="roughness-out"></output><input id="roughness" type="range" min="0" max="100" value="10"></label>

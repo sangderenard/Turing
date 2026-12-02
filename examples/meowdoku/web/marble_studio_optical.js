@@ -31,7 +31,7 @@ export function createOpticalMaterialControls({doc=document,getContext,onChange=
     const sceneGroup=context.selectedGroup,sceneEngine=context.sceneEngines?.[sceneGroup]??'legacy';
     const transmissive=context.pbr.data[material*context.pbr.stride+5]>0||context.pbr.data[material*context.pbr.stride+7]<.999;
     const isVolume=sceneGroup?transmissive:ids.includes(material);
-    const optical=(sceneGroup?sceneEngine==='dielectric':selected!=='legacy')&&runtimeEnabled&&isVolume;
+    const optical=(sceneGroup?sceneEngine==='dielectric'||sceneEngine==='auto':selected!=='legacy')&&runtimeEnabled&&isVolume;
     if(sceneGroup&&!records.has(material))sceneRecord(material,true);
     const disable=(id,value)=>{const input=$(id);if(input){input.disabled=value;input.setAttribute('aria-disabled',String(value));}};
     for(const id of ['opacity','transmission','roughness','metallic','albedo','inner','emission',

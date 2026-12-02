@@ -1770,6 +1770,13 @@ function controls() {
   document.addEventListener("scene-material-profile-restored",()=>{refreshSceneMaterialTargets();syncMaterial();});
   $("layer").addEventListener("focus",refreshSceneMaterialTargets);
   $("layer").addEventListener("change", () => {makeRibbonIndependent();syncMaterial();});
+  // Materials the chosen engines leave off the dielectric and conductor paths.
+  document.addEventListener('scene-engine-warnings',event=>{
+    const list=event.detail??[],box=$('scene-engine-warnings');if(!box)return;
+    box.hidden=!list.length;
+    box.textContent=list.length?`Not on the physical path (${list.length}): `+[...new Map(list.map(w=>[`${w.part}|${w.reason}`,w])).values()]
+      .map(w=>`${w.part}: ${w.reason}`).join('; '):'';
+  });
   for(const id of ['scene-stage-engine','scene-room-engine'])$(id).addEventListener('change',()=>{
     opticalControls?.refresh();photo.sceneChanged();liveRay?.sceneChanged();
   });
