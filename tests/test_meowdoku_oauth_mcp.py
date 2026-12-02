@@ -339,7 +339,7 @@ def test_oauth_code_pkce_and_http_mcp(tmp_path, monkeypatch):
         palette = guest_tool("palette_rank", {"ranking": rank}, 121)
         assert palette["data"]["candidate"] is not None
         palette = guest_tool("palette_feedback", {"rating": "good", "nonce": palette["data"]["candidate"]["nonce"]}, 122)
-        assert sum(entry["good"] for entry in palette["data"]["feedback"].values()) == 1
+        assert palette["data"]["history"]["ratings"] == 1 and palette["data"]["history"]["mean_rating"] == 1.0
         tasks = [
             ("policy_awareness", "Hate speech and overt sexual text are refused. Ordinary swearing can be okay. Pending posts stay private."),
             ("programming", "Use a set, walk the list, and return the first element already seen; return None when all differ."),
