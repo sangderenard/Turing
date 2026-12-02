@@ -20,7 +20,7 @@ import {backdropFaces,defaultBackdropLayers} from './marble_backdrop.js';
 import {shopLightEmissionRecords,shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from './marble_shop_lights.js';
 import {studioScaleTransform} from './marble_studio_scale.js';
 import {STUDIO_FIXED_MATERIAL_ROWS,STUDIO_RUNTIME_MATERIAL_ROWS,studioMaterialExtras,studioMaterialBase,savedMaterialRows} from './marble_materials.js';
-import {sceneMaterialEngineContract,validateSceneMaterialEdits} from './marble_scene_materials.js';
+import {sceneMaterialEngineContract,sceneMaterialEngineWarnings,validateSceneMaterialEdits} from './marble_scene_materials.js';
 import {writeStudioFixtureRows} from './marble_studio_scene.js';
 import {validateStudioLighting} from './marble_studio_lighting.js';
 import {studioLightingFields} from './studio_lighting_fields.js';
@@ -434,6 +434,9 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
   }
   const material_engines=sceneMaterialEngineContract({engines:lighting.sceneEngines,
     parts,materialIndex,pbr:{data,stride},getOpticalRecord});
+  // Materials left off the dielectric/conductor paths are reported, never silently demoted.
+  globalThis.document?.dispatchEvent(new CustomEvent('scene-engine-warnings',{detail:sceneMaterialEngineWarnings({
+    engines:lighting.sceneEngines,parts,materialIndex,pbr:{data,stride},getOpticalRecord})}));
   const emitter_profiles=shopLightEmissionRecords(lighting.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,materialIndex,shopEmissionProfiles);
   const baseProfile=(shopEmissionProfiles?.records??[]).find(row=>row.key==='led_cool_white');
   if(!baseProfile)throw Error('The base Studio emitter material profile is unavailable');
