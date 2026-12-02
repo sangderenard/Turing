@@ -25,7 +25,9 @@ import {writeStudioFixtureRows} from './marble_studio_scene.js';
 import {validateStudioLighting} from './marble_studio_lighting.js';
 import {studioLightingFields} from './studio_lighting_fields.js';
 import {RESPONSE_INFORMATION,fixtureResponseLineage} from './marble_response_lineage.js';
-const rgb = value => [1,3,5].map(k => parseInt(value.slice(k,k+2),16)/255);
+import {hexToLinearRgb} from './colour_encoding.js';
+// Filter pickers are sRGB-encoded; light colours are linear (colour_encoding.js).
+const rgb = hexToLinearRgb;
 
 // The three room fixtures that do NOT track the camera: fixed positions in
 // Studio's own world units, shared verbatim between the live Phong preview

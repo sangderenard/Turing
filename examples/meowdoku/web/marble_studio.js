@@ -59,6 +59,7 @@ import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marbl
 import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
 import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio,phongCubeLayout} from "./marble_studio_dof.js";
 import {createViewerEye,meterImage} from "./viewer_eye.js";
+import {hexToLinearRgb,linearRgbToHex} from "./colour_encoding.js";
 import {materialLabel,registerMaterialFeatures} from "./marble_material_labels.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
@@ -199,8 +200,9 @@ function perspective(aspect, fovDegrees = 360 / 7, far = 30, near = 0.01) {
 const loc = (p, name) => gl.getUniformLocation(p, name);
 const field = (p, name, value) => gl.uniform1f(loc(p, name), value);
 const integer = (p, name, value) => gl.uniform1i(loc(p, name), value);
-const hex = (rgb) => "#" + rgb.map((v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2,"0")).join("");
-const rgb = (value) => [1,3,5].map((k) => parseInt(value.slice(k,k+2),16)/255);
+// Colour pickers are sRGB-encoded; tables are linear (colour_encoding.js).
+const hex = linearRgbToHex;
+const rgb = hexToLinearRgb;
 
 function floatTexture(table, unit, authoredRows = table.data.length / table.floats_per_record) {
   // 20 spare records reserved for runtime-authored materials (the Studio
