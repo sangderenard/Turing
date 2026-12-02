@@ -5,7 +5,10 @@ const node = (tag, text) => { const out = document.createElement(tag); out.textC
 
 async function json(url, init = {}) {
   const response = await fetch(url, { credentials: "same-origin", cache: "no-store", ...init });
-  const data = await response.json();
+  // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
+  let data;
+  try { data = await response.json(); }
+  catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); data = {}; }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
   return data;
 }
