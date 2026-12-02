@@ -1,6 +1,7 @@
 """First-party OAuth 2.1 authorization and protected Streamable HTTP MCP resource.
 
-The public origin is configured, never inferred from an untrusted Host header.
+The public origin is configured, never inferred from an untrusted Host header: SPEAKTOME_PUBLIC_ORIGIN is the primary
+and SPEAKTOME_PUBLIC_ORIGIN_ALIASES lists further origins of the same server. A request header may only choose among them.
 OAuth credentials live in separate tables from browser session cookies.
 """
 from __future__ import annotations
@@ -10,6 +11,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -60,12 +62,19 @@ def _json(handler, status, value, headers=()):
 
 
 class OAuthMCP:
-    def __init__(self, accounts, db_path, public_origin: str, lift, route_getter, loopback_ca):
-        parsed = urllib.parse.urlsplit(public_origin)
-        if parsed.scheme != "https" or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
-            raise ValueError("SPEAKTOME_PUBLIC_ORIGIN must be an HTTPS origin")
-        self.origin = public_origin.rstrip("/")
+    def __init__(self, accounts, db_path, public_origin: str, lift, route_getter, loopback_ca, aliases=()):
+        origins = []
+        for candidate in (public_origin, *aliases):
+            parsed = urllib.parse.urlsplit(candidate)
+            if parsed.scheme != "https" or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
+                raise ValueError("SPEAKTOME_PUBLIC_ORIGIN and its aliases must be HTTPS origins")
+            origins.append(candidate.rstrip("/").lower())
+        # The first origin is primary; the rest are configured aliases of the same server. Only these exact origins are ever
+        # advertised or accepted as an OAuth resource; nothing is taken from a request.
+        self.origins = tuple(dict.fromkeys(origins))
+        self.origin = self.origins[0]
         self.resource = self.origin + "/mcp"
+        self.resources = frozenset(o + "/mcp" for o in self.origins)
         self.accounts = accounts
         self.lift = lift
         self.route_getter = route_getter
@@ -92,6 +101,8 @@ class OAuthMCP:
         for table in ("oauth_mcp_codes", "oauth_mcp_tokens"):
             if "delegation_id" not in {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN delegation_id INTEGER")
+        if "resource" not in {row[1] for row in self.db.execute("PRAGMA table_info(oauth_mcp_codes)")}:
+            self.db.execute("ALTER TABLE oauth_mcp_codes ADD COLUMN resource TEXT")
         self.db.commit()
         self.servers = {}
         self.register_hits = {}
@@ -168,20 +179,38 @@ class OAuthMCP:
         return [{"id": r[0], "username": r[1], "client_id": r[2], "approved_by": r[3],
                  "tools": json.loads(r[4]), "approved": r[5], "expires": r[6], "revoked": r[7]} for r in rows]
 
+    def origin_for(self, handler):
+        """The configured origin this request was addressed to. A front relay names itself in X-Speaktome-Front-Host, because
+        its own Host cannot survive a TLS relay to this server's certificate name; otherwise the Host header is used. (Home
+        Apache rewrites X-Forwarded-Host, so that header cannot carry this.) A value that is not a configured origin is
+        ignored, so the header can only choose among origins the operator already declared."""
+        for name in (handler.headers.get("X-Speaktome-Front-Host"), handler.headers.get("Host")):
+            if not name:
+                continue
+            name = name.strip().lower()
+            for origin in self.origins:
+                if urllib.parse.urlsplit(origin).netloc == name:
+                    return origin
+            matches = [o for o in self.origins if urllib.parse.urlsplit(o).hostname == name.rsplit(":", 1)[0]]
+            if len(matches) == 1:
+                return matches[0]
+        return self.origin
+
     def metadata(self, handler, path):
+        origin = self.origin_for(handler)
         if path == "/.well-known/oauth-protected-resource/mcp":
-            return _json(handler, 200, {"resource": self.resource, "authorization_servers": [self.origin],
+            return _json(handler, 200, {"resource": origin + "/mcp", "authorization_servers": [origin],
                                         "scopes_supported": ["mcp"]})
         if path == "/.well-known/oauth-authorization-server":
-            return _json(handler, 200, {"issuer": self.origin, "authorization_endpoint": self.origin + "/oauth/authorize",
-                                        "token_endpoint": self.origin + "/oauth/token", "registration_endpoint": self.origin + "/oauth/register",
+            return _json(handler, 200, {"issuer": origin, "authorization_endpoint": origin + "/oauth/authorize",
+                                        "token_endpoint": origin + "/oauth/token", "registration_endpoint": origin + "/oauth/register",
                                         "response_types_supported": ["code"], "grant_types_supported": ["authorization_code"],
                                         "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none"],
                                         "scopes_supported": ["mcp"], "resource_indicators_supported": True})
         return False
 
     def challenge(self, handler, error="invalid_token"):
-        metadata = self.origin + "/.well-known/oauth-protected-resource/mcp"
+        metadata = self.origin_for(handler) + "/.well-known/oauth-protected-resource/mcp"
         return _json(handler, 401, {"error": error}, [("WWW-Authenticate", f'Bearer resource_metadata="{metadata}", error="{error}"')])
 
     def register(self, handler):
@@ -231,7 +260,7 @@ class OAuthMCP:
                 raise ValueError()
             challenge = q.get("code_challenge", "")
             if (q.get("response_type") != "code" or q.get("code_challenge_method") != "S256" or
-                q.get("resource") != self.resource or q.get("scope", "mcp") != "mcp" or
+                q.get("resource") not in self.resources or q.get("scope", "mcp") != "mcp" or
                 not 43 <= len(challenge) <= 128 or not all(c.isalnum() or c in "-_" for c in challenge) or
                 len(q.get("state", "")) > 1024):
                 raise ValueError()
@@ -243,6 +272,11 @@ class OAuthMCP:
                                 (nonce, json.dumps(q), account["id"] if account else None, time.time() + CODE_LIFETIME))
                 self.db.commit()
             title = html.escape(row[0])
+            # Chrome applies form-action to the redirect that answers the POST, so the registered callback's origin must be named.
+            callback = urllib.parse.urlsplit(redirect)
+            form_action = "'self'"
+            if re.fullmatch(r"[A-Za-z0-9.:\[\]-]+", callback.netloc):
+                form_action += f" {callback.scheme}://{callback.netloc}"
             user = html.escape(account["username"]) if account else ""
             credentials = "" if account else '<label>Username <input name="username" autocomplete="username" required></label><label>Password <input name="password" type="password" autocomplete="current-password" required></label>'
             page = (f'<!doctype html><meta charset="utf-8"><title>Connect to SpeakToMe</title>'
@@ -256,7 +290,7 @@ class OAuthMCP:
                     '<button type="submit" name="decision" value="deny" formnovalidate>Deny</button></form>').encode()
             return _response(handler, 200, page, "text/html; charset=utf-8",
                              [("Set-Cookie", f"oauth_mcp_nonce={nonce}; Path=/oauth/authorize; Max-Age={CODE_LIFETIME}; HttpOnly; Secure; SameSite=Lax"),
-                              ("Content-Security-Policy", "default-src 'none'; form-action 'self'; base-uri 'none'"),
+                              ("Content-Security-Policy", f"default-src 'none'; form-action {form_action}; base-uri 'none'"),
                               ("Referrer-Policy", "no-referrer")])
         except (ValueError, KeyError, TypeError):
             return _json(handler, 400, {"error": "invalid_request"})
@@ -318,10 +352,10 @@ class OAuthMCP:
             with self.lock:
                 if self.db.execute("DELETE FROM oauth_mcp_pending WHERE nonce=? AND expires>?", (nonce, time.time())).rowcount != 1:
                     raise ValueError()
-                self.db.execute("INSERT INTO oauth_mcp_codes(code_hash,client_id,user_id,redirect_uri,challenge,expires,delegation_id) "
-                                "VALUES(?,?,?,?,?,?,?)",
+                self.db.execute("INSERT INTO oauth_mcp_codes(code_hash,client_id,user_id,redirect_uri,challenge,expires,delegation_id,resource) "
+                                "VALUES(?,?,?,?,?,?,?,?)",
                                 (_digest(code), q["client_id"], user_id, redirect, q["code_challenge"], time.time() + CODE_LIFETIME,
-                                 delegation_id))
+                                 delegation_id, q["resource"]))
                 self.db.commit()
             return self._redirect(handler, redirect, {"code": code, "state": q.get("state", "")})
         except (ValueError, KeyError, TypeError):
@@ -337,24 +371,26 @@ class OAuthMCP:
     def token(self, handler):
         try:
             form = _form(handler)
-            if form.get("grant_type") != "authorization_code" or form.get("resource") != self.resource:
+            if form.get("grant_type") != "authorization_code" or form.get("resource") not in self.resources:
                 raise ValueError()
             verifier = form["code_verifier"]
             if not 43 <= len(verifier) <= 128 or not verifier.isascii() or not all(c.isalnum() or c in "-._~" for c in verifier):
                 raise ValueError()
             challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
             with self.lock:
-                row = self.db.execute("SELECT client_id, user_id, redirect_uri, challenge, expires, delegation_id "
+                row = self.db.execute("SELECT client_id, user_id, redirect_uri, challenge, expires, delegation_id, resource "
                                       "FROM oauth_mcp_codes WHERE code_hash = ?",
                                       (_digest(form["code"]),)).fetchone()
-                if not row or row[4] <= time.time() or row[0] != form.get("client_id") or row[2] != form.get("redirect_uri") or not secrets.compare_digest(row[3], challenge):
+                # The token request must name the resource the authorization named (a code issued before aliases existed has none).
+                if (not row or row[4] <= time.time() or row[0] != form.get("client_id") or row[2] != form.get("redirect_uri") or
+                    not secrets.compare_digest(row[3], challenge) or (row[6] or self.resource) != form["resource"]):
                     raise ValueError()
                 delegation_expires = None
                 if row[5] is not None:
                     d = self.db.execute("SELECT user_id,client_id,redirect_uri,resource,challenge,expires,revoked "
                                         "FROM oauth_mcp_delegations WHERE id=?", (row[5],)).fetchone()
                     if (d is None or d[5] <= time.time() or d[6] is not None or
-                        (d[0], d[1], d[2], d[3], d[4]) != (row[1], row[0], row[2], self.resource, row[3])):
+                        (d[0], d[1], d[2], d[3], d[4]) != (row[1], row[0], row[2], form["resource"], row[3])):
                         raise ValueError()
                     delegation_expires = d[5]
                 self.db.execute("DELETE FROM oauth_mcp_codes WHERE code_hash = ?", (_digest(form["code"]),))
@@ -374,7 +410,7 @@ class OAuthMCP:
         if not handler._is_secure():
             return _json(handler, 403, {"error": "HTTPS required"})
         origin = handler.headers.get("Origin")
-        allowed = {self.origin} | {x.strip() for x in os.environ.get("SPEAKTOME_MCP_ALLOWED_ORIGINS", "").split(",") if x.strip()}
+        allowed = set(self.origins) | {x.strip() for x in os.environ.get("SPEAKTOME_MCP_ALLOWED_ORIGINS", "").split(",") if x.strip()}
         if origin is not None and origin not in allowed:
             return _json(handler, 403, {"error": "invalid origin"})
         auth = handler.headers.get_all("Authorization", [])

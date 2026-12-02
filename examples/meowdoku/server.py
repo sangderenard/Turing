@@ -440,8 +440,9 @@ class Sessions:
         self.accounts = accounts_mod.Accounts(self.state.accounts_db)   # [ACCOUNTS] real password login
         self.accounts_db = self.state.accounts_db
         public_origin = os.environ.get("SPEAKTOME_PUBLIC_ORIGIN")
+        public_aliases = [x.strip() for x in os.environ.get("SPEAKTOME_PUBLIC_ORIGIN_ALIASES", "").split(",") if x.strip()]
         self.oauth_mcp = OAuthMCP(self.accounts, self.accounts_db, public_origin, SHADER_LIFT,
-                                  lambda: self.route, self.state.tls_dir / "ca.crt") if public_origin else None
+                                  lambda: self.route, self.state.tls_dir / "ca.crt", public_aliases) if public_origin else None
         self.radio_lock = threading.Lock()
         self.radio_control = None
         self.radio_jukebox = None
