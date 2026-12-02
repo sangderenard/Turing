@@ -74,8 +74,9 @@ main until this is run on the page and submitted.
 
 - The Studio rigid law RUN on the page with the force step: tetrahedron tip-and-settle,
   D6, D20 (the product build is covered by the scene-prepare test above; its motion is not).
-- `tests/test_meowdoku_studio_mesh_environment.py` (the non-rigid Studio scenes, which use
-  the fountain law's `_contact` with its default scales) was not run after this change.
+- (Measured after the commit, on `971067e4f`: `tests/test_meowdoku_studio_mesh_environment.py`,
+  the non-rigid Studio scenes that use the fountain law's `_contact` with its own scales,
+  8 passed in 39.27 s.)
 - The page change (one input in `marble_studio.html`, one field in `marble_studio.js`) in
   a browser.
 - Single precision on the GPU for the settle (the eager float32 run above is the nearest).
