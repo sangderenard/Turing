@@ -1,5 +1,6 @@
-"""A logical int64 cast with double storage stays on the double kernel."""
+"""Cast-backed binary selection follows the booked physical tensor storage."""
 
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -16,11 +17,16 @@ from src.compiler.identity_concordance import (
     end_identity_book, identity_book,
 )
 from src.compiler.ssa_c_backend import emit_ssa_module_to_c
+from src.compiler.ssa_call_input_adapters import _infer_pointer_storage
+from src.common.tensors.accelerator_backends.llvm_repository_ssa import (
+    post_repository_kernel_identity,
+)
 from src.compiler.ssa_record_return_state import (
     function_scope_of, posted_ssa_value_fact,
 )
 from src.compiler.concordance_declarations import (
     INGESTION, INGEST_SOURCE, SSA_VALUE, SSAValueFact, SSAValueOrigin,
+    TENSOR_OWNED_HEAP_BINDING,
 )
 from src.compiler.tensor_ssa_lowering import _int64_binary_kernel
 from src.transmogrifier.ssa import Function, SSAValue
@@ -53,6 +59,28 @@ def test_integer_binary_selector_reads_physical_span_fact(physical, expected):
         assert _int64_binary_kernel(
             "sub", result, (scalar, span), owner=function, book=book,
         ) is expected
+    finally:
+        end_identity_book(token)
+
+
+@pytest.mark.parametrize("damage", [None, "address", "predicate", "zero"])
+def test_bool_span_cast_requires_exact_full_byte_truth_witness(damage):
+    name = "cast_bool_to_int64_values"
+    function = deepcopy(c_backend_repository_ssa_reference().module.functions[name])
+    for block in function.blocks.values():
+        for instruction in block.instrs:
+            if damage == "address" and instruction.attributes.get("llvm_gep_element_type") == "bool":
+                instruction.attributes.pop("llvm_gep_element_type")
+            if damage == "predicate" and instruction.op == "Ne":
+                instruction.attributes["predicate"] = "eq"
+            if damage == "zero" and instruction.attributes.get("llvm_literal") == "i8 0":
+                instruction.attributes["llvm_literal"] = "i8 1"
+    book, token = begin_identity_book()
+    try:
+        post_repository_kernel_identity(function, book)
+        _infer_pointer_storage({name: function})
+        fact = posted_ssa_value_fact(function, int(function.args[0].id), book=book)
+        assert fact.physical_dtype == ("bool" if damage is None else "int8")
     finally:
         end_identity_book(token)
 
@@ -91,7 +119,7 @@ def test_cast_backed_mask_inverse_uses_typed_binary_storage(tmp_path, target_dty
         for instruction in block.instrs
         if instruction.op == "Call"
         and instruction.attributes.get("callee") == {
-            "int64": "cast_double_to_int64_values",
+            "int64": "cast_bool_to_int64_values",
             "float64": "cast_double_to_double_values",
         }[target_dtype]
     ]
@@ -104,6 +132,23 @@ def test_cast_backed_mask_inverse_uses_typed_binary_storage(tmp_path, target_dty
             cast_fact.storage, cast_fact.rank) == (
                 target_dtype, target_dtype, "span", 1,
             )
+    if target_dtype == "int64":
+        source_span, output_span, count = cast_call.args
+        source_fact = posted_ssa_value_fact(cast_function, int(source_span.id), book=book)
+        assert (source_fact.dtype, source_fact.physical_dtype,
+                source_fact.storage, source_fact.rank) == ("bool", "bool", "span", 1)
+        owner_row = (
+            function_scope_of(cast_function), cast_function.name, int(cast_call.res.id),
+        )
+        carrier_id, owner_id, count_id, dtype = book.page(
+            TENSOR_OWNED_HEAP_BINDING,
+        ).latest(owner_row)
+        assert (carrier_id, count_id, dtype) == (
+            int(output_span.id), int(count.id), "int64",
+        )
+        assert len({int(source_span.id), carrier_id, owner_id}) == 3
+        assert count.dtype == "int32"
+
     binary_executions = [
         (function, instruction)
         for function in module.functions.values()
@@ -140,12 +185,13 @@ def test_cast_backed_mask_inverse_uses_typed_binary_storage(tmp_path, target_dty
         for instruction in block.instrs
         if instruction.op == "Ret" and not instruction.attributes.get("fault_exit")
     ]
-    for values in ([], [1.25], [1.25, -2.5, 0.0, 3.75]):
+    for values in ([], [-1.25], [1.25], [1.25, -2.5, 0.0, 3.75]):
         data = np.asarray(values, dtype=np.float64)
         expected = int(np.sum(1 - (data > 0).astype(np.int64)))
         feeds = {parameter: data}
         execution = artifact.prepare_execution(feeds).run()
         assert np.asarray(execution.buffers[returned]).item() == expected
+        np.testing.assert_array_equal(data, values)
 
 
 @pytest.mark.parametrize("static_shape", [False, True])

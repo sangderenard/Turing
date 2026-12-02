@@ -19,6 +19,62 @@ from src.transmogrifier.graph.graph_express2 import (
 )
 
 
+def test_sequence_field_class_uses_its_declaring_module(monkeypatch):
+    import sys
+    from types import ModuleType
+    from src.common.tensors.topological_reducer import (
+        _concord_source_value_class, _field_element_class_declaration,
+    )
+    from src.compiler.identity_concordance import Derived
+    from src.compiler.compressed_tiles import CompressedTable, CompressedTile
+
+    book, token = begin_identity_book()
+    try:
+        for target in (CompressedTable, CompressedTile):
+            definition = ast.parse(inspect.getsource(target)).body[0]
+            _stamp_reference_class_identity(target, definition)
+            _class_schema_from_ast(definition)
+        module = ModuleType("other_sequence_fields")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        module.ImportedTile = CompressedTile
+        source = (
+            "class CompressedTile: pass\n"
+            "class Owner:\n"
+            "    def __init__(self, shadow):\n"
+            "        self.rows: list[CompressedTile] = []\n"
+            "        self.imported: list[ImportedTile] = []\n"
+            "        self.local: list[shadow] = []\n"
+        )
+        exec(source, vars(module))
+        module.shadow = CompressedTile
+        for definition in ast.parse(source).body:
+            _stamp_reference_class_identity(vars(module)[definition.name], definition)
+            _class_schema_from_ast(definition)
+
+        def resolve(owner, field, spelling):
+            cell = book.latest_ref(
+                CLASS_FIELD_DECLARATION, (owner.__module__, owner.__qualname__, field),
+            )
+            return _field_element_class_declaration(book, cell, spelling)
+
+        real = book.latest_ref(CLASS_DECLARATION, (CompressedTile.__module__, "CompressedTile"))
+        other = book.latest_ref(CLASS_DECLARATION, (module.__name__, "CompressedTile"))
+        assert real is not None and other is not None and real != other
+        assert resolve(CompressedTable, "_tiles", "CompressedTile") == real
+        assert resolve(module.Owner, "rows", "CompressedTile") == other
+        assert resolve(module.Owner, "imported", "ImportedTile") == real
+        assert resolve(module.Owner, "local", "shadow") is None
+
+        scope = (module.__name__, "consume")
+        _concord_source_value_class(scope, 7, ".".join(real.row),
+                                   source="actual", provenance=Derived((real,)))
+        with pytest.raises(ValueError, match="source value class concordance disagreement"):
+            _concord_source_value_class(scope, 7, ".".join(other.row),
+                                       source="receiver", provenance=Derived((other,)))
+    finally:
+        end_identity_book(token)
+
+
 def test_projected_packet_schema_keeps_authored_field_cells():
     book, token = begin_identity_book()
     try:
@@ -118,5 +174,218 @@ def test_pursued_class_keeps_lexical_qualification(module, qualname):
         assert book.latest_ref(CLASS_FIELD_DECLARATION, (*row, "count")) == field
         assert book.latest_ref(CLASS_DECLARATION,
                                (module, pursued["class_identity"])) is None
+    finally:
+        end_identity_book(token)
+
+@pytest.mark.parametrize("binding", ("unique", "local", "imported"))
+def test_projected_constructor_class_matches_authored_method_receiver(binding):
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+    from src.compiler.concordance_declarations import (
+        SOURCE_CALL_ACTUAL_FORMAL, SOURCE_FUNCTION_REACHABILITY, SOURCE_VALUE_CLASS,
+    )
+    from src.compiler.source_constructor_field_demand import source_constructor_declaration
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+
+    tree = ast.parse("""
+class Counter:
+    def __init__(self, start: int):
+        self.start: int = start
+
+    def read(self) -> int:
+        return self.start
+
+def root(start: int) -> int:
+    counter = Counter(start)
+    return counter.read()
+""")
+    class_def, root = tree.body
+    root._source_pursuit_active = True
+    module = "test_projected_counter"
+    class_def._python_source_identity = (module, "Counter")
+    if binding != "unique":
+        other_module = "other_projected_counter"
+        other = ast.parse("class Counter: pass").body[0]
+        other._python_source_identity = (other_module, "Counter")
+        tree.body.append(other)
+        root._python_source_identity = (
+            other_module if binding == "imported" else module, "root",
+        )
+        if binding == "imported":
+            namespace = {"__name__": module}
+            exec(compile(ast.Module(body=[class_def], type_ignores=[]),
+                         "<authored-counter>", "exec"), namespace)
+            root._python_bindings = {"Counter": namespace["Counter"]}
+    for method in class_def.body:
+        method._python_source_identity = (module, f"Counter.{method.name}")
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        graph.build_from_ast(tree)
+        reduce_abstract_tensor_topology(graph)
+        declaration = book.latest_ref(CLASS_DECLARATION, (module, "Counter"))
+        page = book.page(SOURCE_VALUE_CLASS)
+        constructions = tuple(
+            book.latest_ref(SOURCE_VALUE_CLASS, row)
+            for row in page.rows()
+            if row[0][1] == "root"
+            and page.latest(row)[2] == "source class construction"
+        )
+        assert constructions
+        for construction in constructions:
+            assert page.latest(construction.row)[:2] == (f"{module}.Counter", 1)
+        reachability = book.page(SOURCE_FUNCTION_REACHABILITY)
+        init_reach, = (
+            row for row in reachability.rows()
+            if row[0][1] == "root" and row[2] == (module, "Counter.__init__")
+        )
+        construction = book.latest_ref(SOURCE_VALUE_CLASS, init_reach[:2])
+        assert declaration is not None
+        assert source_constructor_declaration(book, construction) == declaration
+        actual_formal, = (
+            row for row in book.page(SOURCE_CALL_ACTUAL_FORMAL).rows()
+            if row[0] == construction.row[0] and row[2] == (module, "Counter.read")
+        )
+        receiver = book.latest_ref(SOURCE_VALUE_CLASS, (actual_formal[2], actual_formal[3]))
+        assert page.latest(receiver.row)[:2] == (f"{module}.Counter", 1)
+        assert construction in {cause for cause, _ in book.edges_into(receiver)}
+    finally:
+        end_identity_book(token)
+
+
+@pytest.mark.parametrize("case", ("projected", "local", "different"))
+def test_name_call_prefers_exact_return_class_declaration(case):
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+    from src.compiler.concordance_declarations import (
+        FUNCTION_RETURN_ANNOTATION, SOURCE_CALL_RESULT_IDENTITY,
+    )
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+
+    tree = ast.parse("""
+class SpillResult:
+    def __init__(self, cells_dropped: int):
+        self.cells_dropped: int = cells_dropped
+
+def spill_pages(value: int) -> SpillResult:
+    return SpillResult(value)
+
+def relay(value: int):
+    return spill_pages(value)
+
+def root(value: int) -> int:
+    result = relay(value)
+    return result.cells_dropped
+""")
+    cls, factory, _relay, root = tree.body
+    module = "projected_spill"
+    if case != "local":
+        cls._python_source_identity = (module, "SpillResult")
+        cls.body[0]._python_source_identity = (module, "SpillResult.__init__")
+        factory._python_source_identity = (module, "spill_pages")
+    if case == "different":
+        other = ast.parse("class OtherResult: pass").body[0]
+        tree.body.insert(1, other)
+        factory.body[0].value.func.id = "OtherResult"
+    root._source_pursuit_active = True
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        graph.build_from_ast(tree)
+        if case == "different":
+            with pytest.raises(ValueError, match="source call result identity concordance disagreement"):
+                reduce_abstract_tensor_topology(graph)
+            return
+        reduce_abstract_tensor_topology(graph)
+        page = book.page(SOURCE_CALL_RESULT_IDENTITY)
+        rows = tuple(row for row in page.rows() if row[0][1] == "relay")
+        assert rows
+        expected = f"{module}.SpillResult" if case == "projected" else "SpillResult"
+        address, = {page.latest(row)[0] for row in rows}
+        for row in rows:
+            assert page.latest(row) == (address, expected, 1)
+        if case == "projected":
+            declaration = book.latest_ref(CLASS_DECLARATION, (module, "SpillResult"))
+            annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, (module, "spill_pages"))
+            assert declaration is not None and annotation is not None
+            assert any(
+                {declaration, annotation} <= {
+                    cause for cause, _ in book.edges_into(
+                        book.latest_ref(SOURCE_CALL_RESULT_IDENTITY, row)
+                    )
+                }
+                for row in rows
+            )
+    finally:
+        end_identity_book(token)
+
+
+@pytest.mark.parametrize("different", (False, True))
+def test_lexical_method_result_uses_its_exact_declared_class(different):
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+    from src.compiler.concordance_declarations import (
+        CALLABLE_IDENTITY, FUNCTION_RETURN_ANNOTATION, SOURCE_CALL_RESULT_IDENTITY,
+    )
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+
+    tree = ast.parse("""
+class Ref:
+    def __init__(self, row: int):
+        self.row: int = row
+
+class Book:
+    def _post(self, row: int) -> Ref:
+        return Ref(row)
+
+    def _post_taking_readers(self, row: int) -> tuple[Ref, list]:
+        target = self._post(row)
+        return target, []
+
+def root(row: int):
+    return Book()._post_taking_readers(row)
+""")
+    ref, owner, root = tree.body
+    module = "projected_ref"
+    for definition in (ref, owner):
+        definition._python_source_identity = (module, definition.name)
+        for method in definition.body:
+            method._python_source_identity = (module, f"{definition.name}.{method.name}")
+    if different:
+        other = ast.parse("class OtherRef: pass").body[0]
+        tree.body.insert(1, other)
+        owner.body[0].body[0].value.func.id = "OtherRef"
+    root._source_pursuit_active = True
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        graph.build_from_ast(tree)
+        if different:
+            with pytest.raises(ValueError, match="source call result identity concordance disagreement"):
+                reduce_abstract_tensor_topology(graph)
+            return
+        reduce_abstract_tensor_topology(graph)
+        scope = (module, "Book._post_taking_readers")
+        page = book.page(SOURCE_CALL_RESULT_IDENTITY)
+        selected = book.page(CALLABLE_IDENTITY)
+        rows = tuple(row for row in page.rows() if row[0] == scope)
+        assert rows
+        annotation = book.latest_ref(FUNCTION_RETURN_ANNOTATION, (module, "Book._post"))
+        declaration = book.latest_ref(CLASS_DECLARATION, (module, "Ref"))
+        assert annotation is not None and declaration is not None
+        address, = {page.latest(row)[0] for row in rows}
+        assert all(page.latest(row) == (address, f"{module}.Ref", 1) for row in rows)
+        bound_rows = tuple(row for row in rows if selected.latest(row) is not None)
+        assert bound_rows and all(selected.latest(row) == address for row in bound_rows)
+        assert any(
+            {annotation, declaration, book.latest_ref(CALLABLE_IDENTITY, row)} <= {
+                cause for cause, _ in book.edges_into(
+                    book.latest_ref(SOURCE_CALL_RESULT_IDENTITY, row)
+                )
+            }
+            for row in bound_rows
+        )
+        outer = tuple(page.latest(row)[1] for row in page.rows() if row[0][1] == "root")
+        assert outer and set(outer) == {"builtins.tuple"}
     finally:
         end_identity_book(token)

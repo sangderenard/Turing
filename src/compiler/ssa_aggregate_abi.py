@@ -255,7 +255,7 @@ def analyze_aggregate_abi(
                 callee_output_ids = caller_output_ids
             # An ordinary source Call keeps semantic output ids in its Call
             # and RESULT_BINDING. A source-owned return publishes its arena
-            # through a distinct loaded ptr carrier at aggregate position 0.
+            # through a distinct loaded ptr carrier at its authored position.
             # The audited page joins those views; canonicalize only the native
             # output ID read by the aggregate ABI, never the semantic Call.
             source_owned = identity_book(module).page(
@@ -279,8 +279,14 @@ def analyze_aggregate_abi(
                 )
                 source_binding = owned_outputs.get(callee, {}).get(callee_id)
                 caller_binding = owned_outputs.get(caller_name, {}).get(caller_id)
+                from .concordance_declarations import CALLSITE_RETURN_MEMBER
+                ordinals = tuple(
+                    parent.row[2] for parent, _stage in identity_book(module).edges_into(relation_ref)
+                    if parent.page == CALLSITE_RETURN_MEMBER
+                )
                 if (
-                    position != 0
+                    (ordinals and ordinals != (position,))
+                    or (not ordinals and position != 0)
                     or source_binding is None or caller_binding is None
                     or not source_binding.inherited
                     or not caller_binding.inherited

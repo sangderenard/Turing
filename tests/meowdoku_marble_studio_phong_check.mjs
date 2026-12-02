@@ -10,11 +10,11 @@ const dynamic={schema:'turing.studio-dynamic-geometry.v1',revision:3,step:6,
   subject:{id:'subject',faces:structuredClone(faces)},staticRay:structuredClone(capture.state.ray),camera:structuredClone(capture.state.camera)};
 const before=structuredClone({capture,dynamic}),plan=studioPhongFaces(capture,dynamic);
 assert.equal(plan.insideOpaque.length,1);assert.equal(plan.outsideOpaque.length,0);
-assert.equal(plan.transparent.length,3,'Outer shell, table and gobo share exact world-space glass sort; analytic bubble stays omitted only for Phong');
+assert.equal(plan.transparent.length,4,'Outer shell and every transparent static part share exact world-space glass sort; analytic bubble stays omitted only for Phong');
 assert.equal(dynamic.subject.faces.length,3,'Full ray geometry was not filtered');
 assert.deepEqual({capture,dynamic},before);
 for(const mutate of [v=>v.revision++,v=>v.step=0,v=>v.subject.id='other',v=>v.subject.faces[0][3]=0,
   v=>v.staticRay.pbr[0]=1,v=>v.camera.view[12]=1]) {
   const changed=structuredClone(dynamic);mutate(changed);assert.throws(()=>studioPhongFaces(capture,changed));
 }
-console.log('PASS hidden Phong partition: exact identity, bubble filtering, combined furniture glass, no source mutation');
+console.log('PASS hidden Phong partition: exact identity, bubble filtering, complete scene glass, no source mutation');

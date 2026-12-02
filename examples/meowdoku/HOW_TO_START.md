@@ -1,7 +1,12 @@
 # How to start Meowdoku on Windows
 
-The public MCP deployment declares `SPEAKTOME_PUBLIC_ORIGIN=https://stichka.duckdns.org:8766` for the stable
-instance in `deploy/instances.json`. Apache routes `/mcp`, `/mcp/guest`,
+The public MCP deployment declares `SPEAKTOME_PUBLIC_ORIGIN=https://home.speaktome.dev` (primary) and
+`SPEAKTOME_PUBLIC_ORIGIN_ALIASES=https://stichka.duckdns.org:8766` for the stable instance in `deploy/instances.json`.
+The Oracle front (`deploy/apache/oracle-front.conf`) relays `home.speaktome.dev` to this machine's port 8766 and sets
+`X-Speaktome-Front-Host`, so OAuth clients never need the home address. Each OAuth client sees metadata for the origin it
+used (`X-Speaktome-Front-Host`, else `Host`, else the primary), a `resource` must equal `<configured origin>/mcp` exactly,
+and a code is redeemed only for the resource it was authorized for. Nothing outside the configured list is accepted.
+Apache routes `/mcp`, `/mcp/guest`,
 `/oauth/*`, and the OAuth discovery documents to that same instance so a
 development-route browser cookie cannot split an authorization flow. After
 this configuration lands, use the job-aware full stack restart procedure;
@@ -10,7 +15,8 @@ the public HTTPS discovery document and MCP initialize before telling a
 client to connect. The public hostname's certificate must validate with the
 client's normal trust store.
 
-The external guest MCP URL is `https://stichka.duckdns.org:8766/mcp/guest`.
+The authenticated MCP URL for OAuth clients is `https://home.speaktome.dev/mcp` (or the duckdns URL, still accepted); the external guest MCP URL is
+`https://stichka.duckdns.org:8766/mcp/guest`.
 The router forwards external 8766 to Apache on this machine's port 443;
 Apache forwards to the stable TLS listener on local port 8766. Retained
 Apache access records and the server log ring are

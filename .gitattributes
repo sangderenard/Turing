@@ -14,3 +14,4 @@ tools/gate/*.txt text eol=lf
 
 # Keep the pinned browser HLS module byte-for-byte identical to its npm package.
 examples/meowdoku/web/radio-hls.min.js text eol=lf
+examples/meowdoku/web/stanford-bunny.obj -text

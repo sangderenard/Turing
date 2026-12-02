@@ -48,9 +48,9 @@ def test_missing_replacement_and_wrong_current_call_refuse(monkeypatch):
     row=next(r for r in page.rows() if r[1]==3 and r[5]==2)
     cell=book.latest_ref(OCC,row);assert occurrence_retirement_sources(book,cell,module.functions)
     replacement=book.latest_ref(OCC,(*row[:5],1,row[6]));key=(replacement.row,replacement.column)
-    previous=page.cells[key];page.cells[key]=999
-    assert occurrence_retirement_sources(book,cell,module.functions) is None
-    page.cells[key]=previous
+    previous=page.cells[key];page._stamp(*key,999)
+    try:assert occurrence_retirement_sources(book,cell,module.functions) is None
+    finally:page._stamp(*key,previous)
     calls[0].args=list(reversed(calls[0].args))
     assert occurrence_retirement_sources(book,cell,module.functions) is None
     assert CorrelationTable._formal_actual_occurrence_findings(module)
@@ -60,11 +60,12 @@ def test_forged_prune_and_shifted_instruction_refuse():
     module,calls=fixture_program();book=current_identity_book();page=book.page(OCC)
     row=next(r for r in page.rows() if r[1]==3 and r[5]==2);cell=book.latest_ref(OCC,row)
     key=(cell.row,cell.column);prior=page.cells[key]
-    page.cells[key]=replace(prior,read=tuple(r for r in prior.read if r.page!=PRUNED_CALLEE_FORMAL))
-    assert occurrence_retirement_sources(book,cell,module.functions) is None
-    with pytest.raises(ValueError,match="invalid positional"):
-        live_occurrence_rows(book,[row],module.functions)
-    page.cells[key]=prior
+    page._stamp(*key,replace(prior,read=tuple(r for r in prior.read if r.page!=PRUNED_CALLEE_FORMAL)))
+    try:
+        assert occurrence_retirement_sources(book,cell,module.functions) is None
+        with pytest.raises(ValueError,match="invalid positional"):
+            live_occurrence_rows(book,[row],module.functions)
+    finally:page._stamp(*key,prior)
     module.functions["caller"].blocks["entry"].instrs.insert(0,Instr("Const",[],SSAValue(99,"int64"),attributes={"value":0}))
     assert occurrence_retirement_sources(book,cell,module.functions) is None
 
@@ -104,9 +105,11 @@ def test_omitting_trailing_removed_formal_and_prune_receipt_refuses():
     cell=book.latest_ref(OCC,row);assert occurrence_retirement_sources(book,cell,functions)
     prior=page.cells[(row,cell.column)]
     kept=tuple(ref for ref in prior.read if not (ref.page in (OCC,PRUNED_CALLEE_FORMAL) and ref.row[1]==3))
-    page.cells[(row,cell.column)]=replace(prior,read=kept)
+    page._stamp(row,cell.column,replace(prior,read=kept))
     original_edges=book.edges_into
     book.edges_into=lambda ref: tuple((p,stage) for p,stage in original_edges(ref)
                                       if ref!=cell or p in kept)
     try:assert occurrence_retirement_sources(book,cell,functions) is None
-    finally:book.edges_into=original_edges
+    finally:
+        book.edges_into=original_edges
+        page._stamp(row,cell.column,prior)

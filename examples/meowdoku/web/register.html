@@ -58,7 +58,7 @@
     <p id="preview-expiry" class="mut" hidden></p>
     <p id="recovery-issued" class="notice" hidden>Save this recovery code somewhere safe: <code id="recovery-code"></code>. Anyone with the code can restore this preview. A new code is issued each time you restore it.</p>
     <form id="recover-form"><label for="recover-code">Restore a preview</label><input id="recover-code" autocomplete="off" spellcheck="false" placeholder="Saved recovery code, or leave blank to use this browser's cookie"><button type="submit">Restore preview</button></form>
-    <p><a href="/">Look at the home page</a> · <a href="/login.html">Already have an account?</a></p>
+    <p><a href="/">Look at the home page</a> · <a href="/login.html" data-signin-plain>Already have an account?</a></p>
   </section>
   <h2>What sits behind this page</h2>
   <p>The visible front end was assembled in about 20 minutes. It opens a window onto roughly four years of backend development. SpeakToMe began as a way to explore branching language-model possibilities. The surrounding work grew into separate systems for graph execution, tensor and compiler research, managed scientific time, geometry, audio, optics, and simulation. Some of those systems are demonstrated here; an isolated demo does not mean every part is integrated into one finished product.</p>
@@ -130,7 +130,7 @@ identity here: whoever holds them acts as you, and everything they do is recorde
     <input id="code" autocapitalize="none" spellcheck="false" autocomplete="off" required></div>
     <button type="submit">Open</button>
   </form>
-  <p class="mut">Already registered? <a href="/login.html">Sign in</a>.</p>
+  <p class="mut">Already registered? <a href="/login.html" data-signin-plain>Sign in</a>.</p>
 </main>
 <script src="/register.js"></script>
 <script type="module" src="/site-nav.js" data-site-nav="allow"></script>

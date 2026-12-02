@@ -4213,6 +4213,52 @@ def test_native_shell_executes_file_plan_around_plain_backend_entry(tmp_path):
     assert "turing_shell_file_" not in module.source
 
 
+def test_native_shell_narrows_a_lowered_str_path_into_its_open_span():
+    # Issue aea3cc6c: an authored ``str`` path reaches the ABI as a read-only
+    # utf8 sequence table (an int64 column of UTF-8 bytes plus its length
+    # address), never as a uint8 span.  The shell narrows that column into a
+    # uint8 buffer for turing_shell_file_open instead of refusing "shell
+    # boundary name 'p' has no uint8 span parameter".
+    from src.compiler.fortran_c_shell import (
+        emit_native_c_shell_source,
+        lower_ast_source_to_ssa,
+    )
+    from src.compiler import ssa_fortran_backend
+
+    source = (
+        "def entry(p: str, k: int):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        f.write(b'ab')\n"
+        "    return k + 1\n"
+    )
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        source, "entry", name="fre", extraction_contract=str(CONTRACT),
+        progress=lambda _: None,
+    )
+    artifact = ssa_fortran_backend.emit_module(module, name="fre")
+    entry = artifact.api.entry_point(exports[0])
+    (column,) = [
+        parameter for parameter in entry.parameters
+        if parameter.source_name == "p" and parameter.extent is not None
+        and parameter.extent.startswith("extent_dynamic")
+    ]
+    shell = emit_native_c_shell_source(
+        artifact, entrypoint=exports[0],
+        extent_overrides={column.extent: 64},
+    )
+
+    assert "static uint8_t turing_shell_utf8_1[64];" in shell
+    assert (
+        "turing_shell_file_open((const uint8_t *)turing_shell_utf8_1, "
+        "turing_shell_utf8_length_1, "
+    ) in shell
+    assert "turing_shell_byte < 0 || turing_shell_byte > 255" in shell
+    assert "turing_shell_utf8_length_1 > 64) return turing_shell_file_fail(17);" in shell
+    assert shell.index("turing_shell_utf8_1[turing_shell_index] =") < shell.index(
+        "turing_shell_file_open((const uint8_t *)turing_shell_utf8_1"
+    )
+
+
 def test_generated_c_shell_loads_and_publishes_inout_state():
     parameters = (
         Parameter(
@@ -4295,3 +4341,220 @@ end module file_subject_fortran
     payload = json.loads(artifact.run(files={"subject-binary": subject}).stdout)
 
     assert payload["outputs"]["result"] == {"first": 81.0, "sum": 81.0}
+
+
+def test_c_shell_harness_feeds_a_str_entry_formal_as_its_utf8_sequence(tmp_path):
+    # Issue e3b95817: a ``str`` entry formal reaches the ABI as a utf8
+    # sequence table whose column, length address and capacity all carry
+    # source_name 'p'.  The harness resolves them through
+    # sequence_runtime_bindings from one Python ``str`` encoded to UTF-8
+    # once, instead of looking each parameter up as inputs['p'].
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler import ssa_fortran_backend
+
+    if fortran_compiler() is None:
+        pytest.skip("no Fortran compiler")
+    source = (
+        "def entry(p: str, k: int):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        f.write(b'ab')\n"
+        "    return k + 1\n"
+    )
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        source, "entry", name="fre", extraction_contract=str(CONTRACT),
+        progress=lambda _: None,
+    )
+    artifact = ssa_fortran_backend.emit_module(module, name="fre")
+    entry = artifact.api.entry_point(exports[0])
+    (column,) = [
+        parameter for parameter in entry.parameters
+        if parameter.source_name == "p" and parameter.extent is not None
+        and parameter.extent.startswith("extent_dynamic")
+    ]
+    destination = (tmp_path / "written-from-str.bin").resolve()
+
+    with pytest.raises(ValueError, match="'p' must be a str"):
+        compile_fortran_module_c_shell(
+            artifact, {"p": b"not-a-str", "k": 2}, tmp_path / "refused",
+            entrypoint=exports[0], extent_overrides={column.extent: 512},
+        )
+    with pytest.raises(ValueError, match="exceeds its capacity 4"):
+        compile_fortran_module_c_shell(
+            artifact, {"p": str(destination), "k": 2}, tmp_path / "small",
+            entrypoint=exports[0], extent_overrides={column.extent: 4},
+        )
+
+    program = compile_fortran_module_c_shell(
+        artifact, {"p": str(destination), "k": 2}, tmp_path / "build",
+        entrypoint=exports[0], extent_overrides={column.extent: 512},
+    )
+    payload = json.loads(program.run().stdout)
+
+    assert payload["outputs"]["result_0"]["first"] == 3.0
+    assert destination.read_bytes() == b"ab"
+
+    # A multibyte str is fed as its UTF-8 bytes, one int64 cell each, with
+    # the byte count as its length and the column extent as its capacity.
+    text = "caf\u00e9-\u00df.bin"
+    encoded = text.encode("utf-8")
+    assert len(encoded) == len(text) + 2
+    multibyte = compile_fortran_module_c_shell(
+        artifact, {"p": text, "k": 2}, tmp_path / "multibyte",
+        entrypoint=exports[0], extent_overrides={column.extent: 16},
+    )
+    state = multibyte.initial_state_path.read_bytes()
+    cells = np.zeros(16, dtype=np.int64)
+    cells[:len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
+
+    # Codex 1472: decode the column, its length and its capacity at their own
+    # offsets in the state blob, walked in the harness's parameter order, so
+    # an absent or misrouted scalar fails here.
+    from src.compiler import fortran_c_shell as shell
+
+    (binding,) = [
+        item for item in artifact.api.metadata["sequence_runtime_bindings"][entry.name]
+        if column.name in (item.get("column_parameters") or ())
+    ]
+    length_name = str(binding["length_parameter"])
+    capacity_name = str(binding["capacity_parameter"])
+    extents = shell._extent_values(entry, {column.extent: 16})
+    system = {
+        parameter.name
+        for port in shell._system_file_configurations(artifact, entry)
+        for parameter in (port["data"], port["length"])
+    }
+    offsets = {}
+    cursor = 0
+    for parameter in entry.parameters:
+        if parameter.role not in {"input", "inout"} or parameter.name in system:
+            continue
+        assert str(parameter.dtype).casefold() != "opaque_ref"
+        itemsize = shell._NUMPY_DTYPES[str(parameter.dtype).casefold()].itemsize
+        size = shell._element_count(parameter, extents) * itemsize
+        offsets[parameter.name] = (cursor, size, parameter)
+        cursor += size
+    assert cursor == len(state)
+
+    def cells_of(name):
+        start, size, parameter = offsets[name]
+        dtype = shell._NUMPY_DTYPES[str(parameter.dtype).casefold()]
+        return np.frombuffer(state[start:start + size], dtype=dtype)
+
+    column_cells = cells_of(column.name)
+    np.testing.assert_array_equal(column_cells, cells)
+    assert bytes(column_cells[:len(encoded)].astype(np.uint8)).decode("utf-8") == text
+    assert cells_of(length_name).tolist() == [len(encoded)]
+    assert cells_of(capacity_name).tolist() == [16]
+    (k_parameter,) = [
+        parameter for parameter in entry.parameters
+        if parameter.source_name == "k" and parameter.name in offsets
+    ]
+    assert cells_of(k_parameter.name).tolist() == [2]
+
+
+def test_c_shell_file_broker_opens_a_multibyte_str_path_by_its_utf8_name(tmp_path):
+    # Issue 285a8791: the file broker receives a path span as UTF-8 bytes.
+    # On Windows the narrow fopen read them in the ANSI code page and created
+    # "out-Ã©ÃŸ.bin"; the broker now opens the exact name, as Python's open()
+    # would.
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler import ssa_fortran_backend
+
+    if fortran_compiler() is None:
+        pytest.skip("no Fortran compiler")
+    source = (
+        "def entry(p: str, k: int):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        f.write(b'ab')\n"
+        "    return k + 1\n"
+    )
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        source, "entry", name="fmb", extraction_contract=str(CONTRACT),
+        progress=lambda _: None,
+    )
+    artifact = ssa_fortran_backend.emit_module(module, name="fmb")
+    entry = artifact.api.entry_point(exports[0])
+    (column,) = [
+        parameter for parameter in entry.parameters
+        if parameter.source_name == "p" and parameter.extent is not None
+        and parameter.extent.startswith("extent_dynamic")
+    ]
+    written = tmp_path / "written"
+    written.mkdir()
+    destination = (written / "out-\u00e9\u00df-\u4e2d.bin").resolve()
+
+    program = compile_fortran_module_c_shell(
+        artifact, {"p": str(destination), "k": 2}, tmp_path / "build",
+        entrypoint=exports[0], extent_overrides={column.extent: 512},
+    )
+    payload = json.loads(program.run().stdout)
+
+    assert payload["outputs"]["result_0"]["first"] == 3.0
+    assert sorted(path.name for path in written.iterdir()) == [destination.name]
+    assert destination.read_bytes() == b"ab"
+
+
+def test_c_shell_file_broker_stats_renames_and_removes_a_multibyte_name(tmp_path):
+    # Issue 285a8791, review 5eab3a06: stat_size, rename and remove take the
+    # same UTF-8 path span as open.  Build the broker source alone and call
+    # each entry on one multibyte name, so the branches are checked without a
+    # source form that lowers to them.
+    import subprocess
+
+    from src.compiler.fortran_c_shell import _C_FILE_BROKER_SOURCE
+
+    compiler = fortran_compiler()
+    if compiler is None:
+        pytest.skip("no Fortran compiler")
+    prelude = (
+        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+        "#include <string.h>\n#if defined(_WIN32)\n#include <windows.h>\n"
+        "#endif\n"
+    )
+    build = tmp_path / "build"
+    build.mkdir()
+    source_path = build / "broker.c"
+    source_path.write_text(prelude + _C_FILE_BROKER_SOURCE, encoding="utf-8")
+    library_path = build / ("broker.dll" if os.name == "nt" else "broker.so")
+    subprocess.run(
+        [str(compiler), "-shared", "-fPIC", "-O0", "-o", str(library_path),
+         str(source_path)],
+        check=True, capture_output=True,
+    )
+    if os.name == "nt" and hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(str(Path(compiler).resolve().parent))
+    library = ctypes.CDLL(str(library_path))
+    span = (ctypes.c_char_p, ctypes.c_int64)
+    stat_size = library.turing_shell_file_stat_size
+    stat_size.argtypes, stat_size.restype = span, ctypes.c_int64
+    rename = library.turing_shell_file_rename
+    rename.argtypes, rename.restype = span + span, ctypes.c_int32
+    remove = library.turing_shell_file_remove
+    remove.argtypes, remove.restype = span, ctypes.c_int32
+
+    def utf8(path):
+        data = str(path).encode("utf-8")
+        return data, len(data)
+
+    folder = tmp_path / "names"
+    folder.mkdir()
+    original = (folder / "in-éß-中.bin").resolve()
+    renamed = (folder / "out-ü-中.bin").resolve()
+    original.write_bytes(b"abc")
+
+    assert stat_size(*utf8(original)) == 3
+    # An embedded NUL fails instead of naming the prefix.
+    nul = str(original).encode("utf-8") + b"\x00x"
+    assert stat_size(nul, len(nul)) == -1
+    assert remove(nul, len(nul)) == 0
+    assert original.exists()
+
+    assert rename(*utf8(original), *utf8(renamed)) == 1
+    assert sorted(path.name for path in folder.iterdir()) == [renamed.name]
+    assert renamed.read_bytes() == b"abc"
+    assert stat_size(*utf8(renamed)) == 3
+
+    assert remove(*utf8(renamed)) == 1
+    assert list(folder.iterdir()) == []
+    assert stat_size(*utf8(renamed)) == -1
+    assert remove(*utf8(renamed)) == 0

@@ -53,14 +53,17 @@ def export_shadow_fragment(target: Path) -> None:
     adapters), compiled through Turing's GLSL project IR like the tracked
     generated shader.  The page renders a depth pre-pass from the key light
     into ``uShadowMaps`` and hands ``uShadowMatrices`` per draw."""
-    from src.compiler.glsl_project_ir import compile_glsl_project_to_webgl
-
     source = (SPECTRAL_ROOT / "csrc" / "shaders" / "base_material.frag.glsl").read_text(encoding="utf-8")
     source = source.replace("#version 430 core", "#version 430 core\n#define PLUCK_SHADOW_MAP 1", 1)
-    translated = compile_glsl_project_to_webgl(source, source_name="base_material_fragment_shadow", stage_hint="fragment")
+    export_material_stage(target, source, "base_material_fragment_shadow", "fragment")
+
+
+def export_material_stage(target: Path, source: str, name: str, stage: str) -> None:
+    from src.compiler.glsl_project_ir import compile_glsl_project_to_webgl
+    translated = compile_glsl_project_to_webgl(source, source_name=name, stage_hint=stage)
     if not translated.complete:
         report = "\n".join(item.format() for item in translated.diagnostics)
-        raise RuntimeError(f"shadow fragment translation is incomplete:\n{report}")
+        raise RuntimeError(f"{name} translation is incomplete:\n{report}")
     target.write_text(translated.source, encoding="utf-8", newline="\n")
 
 
@@ -570,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
     (out / "shaders").mkdir(parents=True, exist_ok=True)
     for name in SHADERS:
         shutil.copyfile(SPECTRAL_ROOT / "csrc" / "shaders" / "generated" / name, out / "shaders" / name)
+    vertex = (SPECTRAL_ROOT / "csrc" / "shaders" / "base_material.vert.glsl").read_text(encoding="utf-8")
+    export_material_stage(out / "shaders" / "base_material.webgl.studio.vert.glsl", vertex, "base_material_vertex", "vertex")
     export_shadow_fragment(out / "shaders" / "base_material.webgl.shadow.frag.glsl")
     for asset in ("ascii-motion.html", "ascii-motion-pass.js", "ascii-motion-kernels.zip"):
         shutil.copyfile(HERE / "web" / asset, out / asset)
@@ -578,9 +583,11 @@ def main(argv: list[str] | None = None) -> int:
     shutil.copyfile(SPECTRAL_ROOT / "wave_arena_web_demo.html", out / "wave_arena.html")
     export_game_pages(out)
     shutil.copyfile(HERE / "web" / "pages.css", out / "pages.css")
-    for name in ("marble_jobs.js", "marble_jobs.html", "marble_photo_participation.js", "marble_live_participation.js", "client_ray_participation.js", "client_ray_settings.js", "client_ray_controls.js", "client_ray_diagnostic.js", "client_ray_kernel.js", "client_triangle_kernel.js", "studio_bvh_compute.js", "studio_traversal_compute.js", "studio_triangle_compute.js", "studio_slab_compute.js", "studio_compiled_law_batch.js", "marble_bubbles.js", "marble_object.js", "case_motion.js", "case_vibration.js", "marble_preview_motion.js", "marble_sim_preview.js", "marble_drive_input.js", "marble_chase_camera.js", "marble_studio_scene.js", "studio_scene_builder.js", "studio_lighting_fields.js", "marble_studio_agent.js", "marble_studio_transition.js", "marble_studio_phong.js", "marble_studio_dof.js", "marble_autofocus.js", "living_data_focus.js", "marble_camera_toolbox.js", "marble_camera_toolbox_mount.js", "marble_spot_sample.js", "marble_rangefinder.js", "marble_rangefinder_panel.js", "marble_camera_binding.js", "marble_photo.js", "marble_live.js", "marble_light_field.js", "marble_studio_subject_renderer.js", "marble_downloads.js", "marble_autosave.js", "marble_object_snapshot.js", "marble_geometry_policy.js", "marble_hdr_retouch.js", "npz.js", "marble_rotation.js", "emoji_tumble.js", "loading_candidate.js", "marble_calibration.js", "marble_calibration_map.js", "calibration_rgb_single_light.yaml", "marble_lighting.js", "marble_lighting_profiles.js", "marble_backdrop.js", "marble_backdrop_fabric.js", "marble_studio_grid.js", "marble_studio_lighting.js", "marble_fixture_sizes.js", "marble_light_placement.js", "marble_light_strengths.js", "marble_film_response.js", "marble_film_science.js", "marble_room.js", "marble_glass_preview.js", "marble_materials.js", "marble_studio_surfaces.js", "marble_studio_table.js", "marble_studio_scale.js", "marble_table_lights.js", "marble_studio_gobos.js"):
+    for name in ("marble_jobs.js", "marble_jobs.html", "marble_photo_participation.js", "marble_live_participation.js", "client_ray_participation.js", "client_ray_settings.js", "client_ray_controls.js", "client_ray_diagnostic.js", "client_ray_kernel.js", "client_triangle_kernel.js", "studio_bvh_compute.js", "studio_traversal_compute.js", "studio_triangle_compute.js", "studio_slab_compute.js", "studio_compiled_law_batch.js", "marble_bubbles.js", "marble_object.js", "marble_scene_archive.js", "marble_imported_scene.js", "case_motion.js", "case_vibration.js", "marble_preview_motion.js", "marble_sim_preview.js", "marble_drive_input.js", "marble_chase_camera.js", "marble_studio_scene.js", "studio_scene_builder.js", "studio_lighting_fields.js", "marble_studio_agent.js", "marble_studio_transition.js", "marble_studio_phong.js", "marble_studio_dof.js", "marble_autofocus.js", "living_data_focus.js", "marble_camera_toolbox.js", "marble_camera_toolbox_mount.js", "marble_spot_sample.js", "marble_rangefinder.js", "marble_rangefinder_panel.js", "marble_camera_binding.js", "marble_photo.js", "marble_live.js", "marble_light_field.js", "marble_studio_subject_renderer.js", "marble_downloads.js", "marble_autosave.js", "marble_object_snapshot.js", "marble_geometry_policy.js", "marble_hdr_retouch.js", "npz.js", "marble_rotation.js", "emoji_tumble.js", "loading_candidate.js", "marble_calibration.js", "marble_calibration_map.js", "calibration_rgb_single_light.yaml", "marble_lighting.js", "marble_lighting_profiles.js", "marble_backdrop.js", "marble_backdrop_fabric.js", "marble_studio_grid.js", "marble_studio_lighting.js", "marble_fixture_sizes.js", "marble_light_placement.js", "marble_light_strengths.js", "marble_film_response.js", "marble_film_science.js", "marble_room.js", "marble_glass_preview.js", "marble_materials.js", "marble_studio_surfaces.js", "marble_studio_table.js", "marble_relief.js", "stanford-bunny.obj", "marble_studio_scale.js", "marble_table_lights.js", "marble_studio_gobos.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
-    for name in ("gem_cutter.js", "marble_stage_programmer.js", "marble_trigger_grid.js", "marble_phong_capture.js", "marble_secondary_field.js", "marble_field_categories.js", "marble_phong_id_pass.js", "marble_phong_visibility.js", "marble_optical_authoring.js", "marble_studio_optical.js", "marble_optical_diagnostic.js", "marble_lens_controls.js", "marble_camera_back.js", "marble_response_lineage.js", "marble_scene_responses.js", "marble_response_application.js"):
+    for name in ("gem_cutter.js", "marble_stage_programmer.js", "marble_trigger_grid.js", "marble_phong_capture.js", "marble_frame_encoder.js", "mediabunny.js", "MEDIABUNNY_LICENSE.txt", "marble_secondary_field.js", "marble_field_categories.js", "marble_phong_id_pass.js", "marble_phong_visibility.js", "marble_optical_authoring.js", "marble_studio_optical.js", "marble_optical_diagnostic.js", "marble_lens_controls.js", "marble_camera_back.js", "marble_projection.js", "viewer_eye.js", "marble_response_lineage.js", "marble_scene_responses.js", "marble_response_application.js"):
+        shutil.copyfile(HERE / "web" / name, out / name)
+    for name in ("marble_studio_native.js", "marble_studio_dynamic.js", "marble_studio_physics.js", "marble_studio_checkpoint.js", "marble_camera_movements.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
     for name in ("marble_calibration_watch.html", "marble_calibration_watch.js"):
         shutil.copyfile(HERE / "web" / name, out / name)

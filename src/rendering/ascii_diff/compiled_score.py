@@ -71,10 +71,8 @@ def site_edge(activity, excluded):
     return (activity + excluded).argmax(dim=1)
 
 
-def decay_site_weights(weights):
-    learning_rate = 0.5
-    weight_decay = 0.01
-    return (1.0 - learning_rate * weight_decay) * weights
+def decay_site_weights(weights, percent):
+    return (1.0 - percent * 0.01) * weights
 
 
 def site_weights(weights, connections):
@@ -96,8 +94,12 @@ def mask_bias(centers, scale):
     return (centers * centers) @ scale
 
 
-def site_classifier(patches, weights, synthesis, encoder, decoder, bias):
-    features = (patches + weights @ synthesis) @ encoder
+def site_encoder(synthesis, encoder):
+    return synthesis @ encoder
+
+
+def site_classifier(patches, weights, correction_encoder, encoder, decoder, bias):
+    features = patches @ encoder + weights @ correction_encoder
     logits = features @ decoder + bias
     return logits.argmax(dim=1)
 
@@ -105,6 +107,11 @@ def site_classifier(patches, weights, synthesis, encoder, decoder, bias):
 def plastic_classifier(base, weights, decoder, bias):
     logits = (base + weights) @ decoder + bias
     return logits.argmax(dim=1)
+
+
+def cold_decoder_update(features, features_transposed, decoder, targets, rate):
+    residual = targets - features @ decoder
+    return decoder + (features_transposed @ residual) * rate
 
 
 def tier_add(weights, correction):
@@ -125,8 +132,8 @@ def tier_visits(visits, serviced):
     return visits + serviced
 
 
-def tier_correction(target, glyph, weights, connections):
-    return 0.5 * connections * (target - glyph - weights)
+def tier_correction(target, glyph, connections):
+    return 0.5 * connections * (target - glyph)
 
 
 def tier_direct(correction, serviced):
@@ -143,7 +150,7 @@ def compile_site_graph():
     programs = (
         (site_activity, (rows, rows, rows), rows),
         (site_edge, (rows, rows), (64,)),
-        (decay_site_weights, (rows,), rows),
+        (decay_site_weights, (rows, rows), rows),
         (site_weights, (rows, rows), rows),
         (site_predict, (rows, rows, rows, rows), rows),
         (site_accept, (rows, rows, rows, (8, 2)), (64,)),
@@ -152,7 +159,7 @@ def compile_site_graph():
         (tier_loss, (rows, rows, (8, 1)), (64, 1)),
         (tier_choose, (tiers, tiers), (64,)),
         (tier_visits, (tiers, tiers), tiers),
-        (tier_correction, (rows, rows, rows, rows), rows),
+        (tier_correction, (rows, rows, rows), rows),
         (tier_direct, (rows, rows), rows),
         (tier_feedback, (rows, rows, rows), rows),
     )
@@ -160,15 +167,26 @@ def compile_site_graph():
                                          list(shapes), out) for fn, shapes, out in programs}
 
 
-def compile_site_heads(groups, slots):
+def compile_site_heads(groups, slots, pixels=40, fast_features=2, fast_only=False):
     heads = {}
-    for tier, width, count in (("fast", 2, groups), ("refined", 4, slots)):
-        shapes = [(64, 40), (64, 8), (8, 40), (40, width), (width, count), (64, count)]
+    for tier, width, count in (("fast", fast_features, groups), ("refined", 4, slots)):
+        if fast_only and tier != "fast":
+            continue
+        shapes = [(64, pixels), (64, 8), (8, width), (pixels, width), (width, count), (64, count)]
+        heads[tier+"_encoder"] = _compile_shaped(site_encoder, ("synthesis", "encoder"),
+                                                 [(8, pixels), (pixels, width)], (8, width))
         heads[tier] = _compile_shaped(site_classifier, tuple(inspect.signature(site_classifier).parameters),
                                       shapes, (64,))
-    heads["plastic"] = _compile_shaped(plastic_classifier, tuple(inspect.signature(plastic_classifier).parameters),
-                                       [(64, 8), (64, 8), (8, slots), (64, slots)], (64,))
+    if not fast_only:
+        heads["plastic"] = _compile_shaped(plastic_classifier, tuple(inspect.signature(plastic_classifier).parameters),
+                                           [(64, 8), (64, 8), (8, slots), (64, slots)], (64,))
     return heads
+
+
+def compile_cold_decoder_update(glyph_count):
+    shapes = [(64, 8), (8, 64), (8, glyph_count), (64, glyph_count), (1, 1)]
+    return _compile_shaped(cold_decoder_update, ("features", "features_transposed", "decoder", "targets", "rate"),
+                           shapes, (8, glyph_count))
 
 
 def compile_kernel(pixels, glyph_count, *, classify=False, appearance=False, features=2):

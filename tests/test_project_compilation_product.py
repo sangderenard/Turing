@@ -2275,6 +2275,61 @@ def test_unexplained_root_argument_details_persist_structural_use_sites():
     },)
 
 
+def test_detached_region_projects_its_own_signature_and_instruction_receipts():
+    import pickle
+    from src.compiler import project_compilation_product as product_module
+    from src.compiler.concordance_declarations import (
+        COMPILE_ENTRY, COMPILE_POLICY, INGESTION, INGEST_SOURCE, POLICY_DECLARATION,
+        REGION_SIGNATURE, RegionSignature, SSA_VALUE, SSAValueFact, SSAValueOrigin,
+    )
+    from src.compiler.identity_concordance import Mode, Novel, begin_identity_book, end_identity_book
+    from src.transmogrifier.ssa import BasicBlock, Function, Instr, SSAValue
+
+    book, token = begin_identity_book()
+    try:
+        scope = "builder@control:0"
+        parent = Function("builder", [], {}, metadata={"tensor_shape_concordance_scope": scope})
+        source = SSAValue(1, dtype="int64")
+        output = SSAValue(2, dtype="int64")
+
+        def post(page, row, fact):
+            return book.post(page, row, fact, stage=INGESTION,
+                             provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD)
+
+        signature = post(REGION_SIGNATURE, (scope, 0), RegionSignature((1,), (2,)))
+        policy = book.post(COMPILE_POLICY, ("operator_safety_arms",), "on", stage=COMPILE_ENTRY,
+                           provenance=Novel(POLICY_DECLARATION, ()), mode=Mode.CONCORD)
+        unused = post(REGION_SIGNATURE, (scope, 2), RegionSignature((), ()))
+        for value in (source, output):
+            post(SSA_VALUE, (scope, value.id),
+                 SSAValueFact("int64", (), SSAValueOrigin.ADOPTED_GRAPH_ID))
+        name = "builder__planned_region_0"
+        region = Function(name, [source], {"entry": BasicBlock("entry", [
+            Instr("FloorDiv", [source, source], output, attributes={
+                "operator_safety_policy": policy, "operator_safety_arms": True,
+            }),
+            Instr("Ret", [output], None),
+        ])}, metadata={
+            "tensor_shape_concordance_scope": scope, "shape_scope": ("builder|shape", 0),
+            "source_region_integral": {"owner": parent.name, "region_index": 0,
+                                       "capture_value_ids": (1,), "output_value_ids": (2,)},
+        })
+        module = IRModule({parent.name: parent, name: region}, metadata={"identity_book": book})
+        detached = product_module._source_region_module(module, name)
+        projected = pickle.loads(pickle.dumps(detached)).metadata["identity_book"]
+        assert projected.latest_ref(REGION_SIGNATURE, signature.row) == signature
+        assert projected.latest_ref(COMPILE_POLICY, policy.row) == policy
+        assert projected.latest_ref(REGION_SIGNATURE, unused.row) is None
+
+        region.metadata["tensor_shape_concordance_scope"] = "other@control:0"
+        assert "identity_book" not in product_module._source_region_module(module, name).metadata
+        region.metadata["tensor_shape_concordance_scope"] = scope
+        region.metadata["source_region_integral"]["output_value_ids"] = (3,)
+        assert "identity_book" not in product_module._source_region_module(module, name).metadata
+    finally:
+        end_identity_book(token)
+
+
 def test_source_region_accounting_accepts_only_a_complete_physical_abi():
     from src.transmogrifier.ssa import BasicBlock, Function, Instr, SSAValue
 

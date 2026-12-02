@@ -1,6 +1,6 @@
 import {defaultStudioTable,studioTableFaces} from '../examples/meowdoku/web/marble_studio_table.js';
 import assert from "node:assert/strict";
-import {isOpaquePreviewMaterial,triangleCentres,transparentTriangleOrder} from "../examples/meowdoku/web/marble_glass_preview.js";
+import {isOpaquePreviewMaterial,triangleCentres,transparentTriangleOrder,transparentDepthCategories} from "../examples/meowdoku/web/marble_glass_preview.js";
 assert(isOpaquePreviewMaterial(0,1),"opaque materials retain opaque pass");
 assert(!isOpaquePreviewMaterial(1,0),"dielectric glass uses transparent pass");
 assert(!isOpaquePreviewMaterial(0,.5),"ordinary alpha material retains transparency");
@@ -14,6 +14,30 @@ assert.deepEqual([...transparentTriangleOrder(centres,identity)],[3,4,5,6,7,8,0,
 const reverse=[...identity];reverse[10]=-1;
 assert.deepEqual([...transparentTriangleOrder(centres,reverse)],[0,1,2,6,7,8,3,4,5]);
 assert.equal(transparentTriangleOrder([],identity).length,0);
+// A large glass tabletop can have a centroid closer to the eye than a marble
+// whose projection it covers. The two disjoint objects still have a known
+// order from which side of the tabletop the eye occupies.
+const crossingCentres=[[0,-1,1],[0,-.5,0]];
+const depthCategories=transparentDepthCategories([
+  Object.assign([], {sceneCategory:'stage',previewDepthCategory:'table'}),
+  Object.assign([], {sceneCategory:'subject'}),
+]);
+assert.deepEqual(depthCategories,['table','subject']);
+const above=[...identity];above[13]=-1;above[14]=-2;
+assert.deepEqual([...transparentTriangleOrder(crossingCentres,above,null,depthCategories)],
+  [0,1,2,3,4,5]);
+const below=[...identity];below[13]=2;below[14]=-2;
+assert.deepEqual([...transparentTriangleOrder(crossingCentres,below,null,depthCategories)],
+  [3,4,5,0,1,2]);
+// Live pitched Studio view: the eye is above Y=-1, although row 1 dot t
+// incorrectly reports it below.  The tabletop must blend before the marble.
+const pitched=[0.87758255,-0.09524715,0.46986896,0,
+  0,0.9800666,0.19866933,0,
+  -0.47942555,-0.17434874,0.86008936,0,
+  0,0.94759059,-3.25791383,1];
+assert.ok(-(pitched[4]*pitched[12]+pitched[5]*pitched[13]+pitched[6]*pitched[14])>-1);
+assert.deepEqual([...transparentTriangleOrder(crossingCentres,pitched,null,depthCategories)],
+  [0,1,2,3,4,5]);
 // Keep both sides of the slab and blend its exits first, also when the
 // camera crosses the tabletop without rotating. Other meshes keep their slots.
 const slabNormals=new Map();

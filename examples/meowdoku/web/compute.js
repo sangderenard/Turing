@@ -171,16 +171,27 @@ class GpuProduct {
     this.byteAt = (slot) => (slot % spb) * pad * 4;                     // byte offset of a lane slot in its buffer
     this.ref = (slot) => `lane${Math.floor(slot / spb)}[${(slot % spb) * pad}u + i]`;
     const lanes = (access) => Array.from({ length: B }, (_, b) => `@group(0) @binding(${b}) var<storage, ${access}> lane${b}: array<f32>;`).join("\n");
-    const code = await fetchComputeText(rec.wgsl, rec.wgsl_sha256);
-    const module = this.device.createShaderModule({ code });
-    this.#check(await module.getCompilationInfo(), "generated WGSL");
+    let module=null,modules=null;
+    if(rec.wgsl_modules){
+      modules=JSON.parse(await fetchComputeText(rec.wgsl_modules,rec.wgsl_modules_sha256));
+      if(!Array.isArray(modules)||modules.length!==A.entries.length||modules.some((m,i)=>
+        m.entry!==A.entries[i]||typeof m.source!=='string'))throw Error('Compiled WGSL module entries differ from their ABI');
+    }else{
+      const code = await fetchComputeText(rec.wgsl, rec.wgsl_sha256);
+      module = this.device.createShaderModule({ code });
+      this.#check(await module.getCompilationInfo(), "generated WGSL");
+    }
     const entries = Array.from({ length: B + 1 }, (_, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }));
     const layout = this.device.createBindGroupLayout({ entries });
     const pipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [layout] });
     this.pipelines = [];
-    for (let k = 0; k < A.entries.length; k += 64) {                 // in batches: hundreds of entry points at the largest sizes
-      this.pipelines.push(...await Promise.all(A.entries.slice(k, k + 64).map((entryPoint) =>
-        this.device.createComputePipelineAsync({ layout: pipelineLayout, compute: { module, entryPoint } }))));
+    const compileBatch=modules?8:64;
+    for (let k = 0; k < A.entries.length; k += compileBatch) {
+      this.pipelines.push(...await Promise.all(A.entries.slice(k, k + compileBatch).map(async(entryPoint,j) =>{
+        const entryModule=modules?this.device.createShaderModule({code:modules[k+j].source}):module;
+        if(modules)this.#check(await entryModule.getCompilationInfo(),`generated WGSL ${entryPoint}`);
+        return this.device.createComputePipelineAsync({ layout: pipelineLayout, compute: { module:entryModule, entryPoint } });
+      })));
     }
     const slot = (name) => A.feed_slots[name], oslot = (name) => A.output_slots[name], p = manifest.points;
     const stride = rec.display_stride, ndisp = rec.memory.display_ids;
@@ -225,8 +236,15 @@ ${commit}
     this.diagRegion = Math.ceil(this.maxFrames * this.diagNames.length * 4 / 256) * 256;
     this.angularSlots = ["wx", "wy", "wz"].every((name) => A.feed_slots[name] !== undefined)
       ? ["wx", "wy", "wz"].map((name) => A.feed_slots[name]) : null;
+    this.nativeOrientation = ["qx", "qy", "qz", "qw"].every(name => this.state.includes(name));
+    if (this.nativeOrientation) {
+      if (!this.angularSlots || ["qx", "qy", "qz", "qw"].some(name => A.feed_slots[name] === undefined))
+        throw new Error("Compiled rigid orientation needs complete pose and spin state");
+      this.angularSlots.push(...["qx", "qy", "qz", "qw"].map(name => A.feed_slots[name]));
+    }
+    this.angularBytes = this.nativeOrientation ? 28 : 12;
     this.angularCount = this.angularSlots ? Math.min(rec.n, angularCount) : 0;
-    this.angularRegion = this.angularSlots ? Math.ceil(this.maxFrames * this.angularCount * 12 / 256) * 256 : 0;
+    this.angularRegion = this.angularSlots ? Math.ceil(this.maxFrames * this.angularCount * this.angularBytes / 256) * 256 : 0;
     this.emojiAngularCount = this.angularSlots ? Math.min(ndisp, EMOJI_TUMBLE_LIMIT) : 0;
     this.emojiRegion = Math.ceil(this.maxFrames * this.emojiAngularCount * 12 / 256) * 256;
     this.emojiOffset = this.diagRegion + this.angularRegion;
@@ -329,7 +347,7 @@ ${commit}
       encoder.copyBufferToBuffer(this.pts, 0, stage.buffer, this.frameOffset + j * this.frameBytes, this.frameBytes);
       if (this.angularSlots) for (let id = 0; id < this.angularCount; id++) this.angularSlots.forEach((slot, k) =>
         encoder.copyBufferToBuffer(this.lanes[this.laneOf(slot)], this.byteAt(slot) + id * 4, stage.buffer,
-          this.diagRegion + (j * this.angularCount + id) * 12 + k * 4, 4));
+          this.diagRegion + (j * this.angularCount + id) * this.angularBytes + k * 4, 4));
       if (emojiSpin && this.emojiPack) {
         const pass = encoder.beginComputePass();
         pass.setPipeline(this.emojiPack); pass.setBindGroup(0, this.emojiGroup);
@@ -350,13 +368,15 @@ ${commit}
     const used = this.frameOffset + frames * this.frameBytes;
     return stage.buffer.mapAsync(GPUMapMode.READ, 0, used).then(() => {
       const range = stage.buffer.getMappedRange(0, used), words = this.frameBytes / 4;
-      const out = { frames: [], diags: [], keys, spins: [], emojiSpins: [] };
+      const out = { frames: [], diags: [], keys, spins: [], quaternions: [], emojiSpins: [] };
       for (let j = 0; j < frames; j++) {
         const dst = this.pool.pop() || new Float32Array(words);
         dst.set(new Float32Array(range, this.frameOffset + j * this.frameBytes, words));
         out.frames.push(dst);
         out.spins.push(this.angularSlots ? Array.from({ length: this.angularCount }, (_, id) =>
-          Array.from(new Float32Array(range, this.diagRegion + (j * this.angularCount + id) * 12, 3))) : null);
+          Array.from(new Float32Array(range, this.diagRegion + (j * this.angularCount + id) * this.angularBytes, 3))) : null);
+        out.quaternions.push(this.nativeOrientation ? Array.from({length:this.angularCount}, (_,id) =>
+          Array.from(new Float32Array(range, this.diagRegion + (j*this.angularCount+id)*this.angularBytes+12, 4))) : null);
         out.emojiSpins.push(emojiSpin && this.emojiPack
           ? new Float32Array(new Float32Array(range, this.emojiOffset + j * this.emojiAngularCount * 12, this.emojiAngularCount * 3)) : null);
         out.diags.push(diagAt.includes(j) ? Object.fromEntries(this.diagNames.map((name, k) => [name, new Float32Array(range, (j * nd + k) * 4, 1)[0]])) : null);
@@ -469,12 +489,14 @@ class WasmProduct {
 
   // the same batch as the GPU's, run now on this thread (see GpuProduct.batch)
   batch({ frames, snapEvery, diagAt = [], keyAt = [], emojiSpin = false }) {
-    const out = { frames: [], diags: [], keys: [], spins: [], emojiSpins: [] };
+    const out = { frames: [], diags: [], keys: [], spins: [], quaternions: [], emojiSpins: [] };
     for (let j = 0; j < frames; j++) {
       this.step(snapEvery);
       out.frames.push(this.#pack(this.pool.pop() || new Float32Array(this.pad * PT_WORDS)));
       out.spins.push(["wx", "wy", "wz"].every((name) => this.inputs[name])
         ? Array.from({ length: this.angularCount }, (_, id) => [this.inputs.wx[id], this.inputs.wy[id], this.inputs.wz[id]]) : null);
+      out.quaternions.push(["qx","qy","qz","qw"].every(name => this.state.includes(name))
+        ? Array.from({length:this.angularCount}, (_,id) => ["qx","qy","qz","qw"].map(name => this.inputs[name][id])) : null);
       if (emojiSpin && ["wx", "wy", "wz"].every((name) => this.inputs[name])) {
         const count = Math.min(this.ndisp, EMOJI_TUMBLE_LIMIT), spin = new Float32Array(count * 3), stride = this.rec.display_stride;
         for (let id = 0; id < count; id++) {
@@ -653,6 +675,7 @@ export class ComputeRuntime {
     this.emojiTumble = new EmojiTumble(); this.emojiTumbleOn = false;
     this.kicked = false; this.channel = null; this.lastDone = 0; this.diagAt = 0; this.resimming = false;
     this.stepsDone = 0; this.stepsPerSec = 0;
+    this.lockstep = false;
     this.lawInputs = {}; this.gravity = null; this.vibration = null; this.nudge = null; this.capBytes = (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0 ? 64 : 192) * 1048576;
   }
 
@@ -708,7 +731,17 @@ export class ComputeRuntime {
     }
     if (spec.epoch !== this.epoch) {
       // Validate a new seed before replacing any of the previous run's state.
-      const start = spec.start ? decodeStart(spec.start, this.rec.pad, this.manifest.law.state) : null;
+      const start = spec.start ? decodeStart(spec.start, this.rec.pad, this.manifest.law.state)
+        : this.manifest.initial_state_f32 && Object.keys(this.manifest.initial_state_f32).length
+          ? decodeStateStart({state_f32:this.manifest.initial_state_f32},this.rec.pad,this.manifest.law.state)
+          : null;
+      const staticFeeds = this.manifest.law.static_feeds || [];
+      if (staticFeeds.length) {
+        if (staticFeeds.some(name => this.rec.wgsl_abi.feed_slots[name] === undefined))
+          throw new Error("Compiled static feed is absent from the native product");
+        this.named = {...this.named, ...decodeStateStart({state_f32:this.manifest.initial_named_f32},
+          this.rec.pad, staticFeeds)};
+      }
       const rotations = decodeStateOrientations(spec.start, Math.min(this.rec.n, angularCount), start);
       this.epoch = spec.epoch; this.uniforms = { ...spec.uniforms };
       this.start = start; this.startRotations = rotations;
@@ -735,7 +768,7 @@ export class ComputeRuntime {
     // source manifest that the admission callback and checkpoint identify.
     const rec = spec.relativeProductAssets ? {...sourceRec} : sourceRec;
     if (spec.relativeProductAssets) {
-      for (const name of ["wgsl", "wasm", "wasm_abi"])
+      for (const name of ["wgsl", "wgsl_modules", "wasm", "wasm_abi"])
         if (rec[name]) rec[name] = new URL(rec[name], spec.manifest).href;
     }
     // The compiler decides (rec.route, from its verdict); the browser can only veto.
@@ -1188,7 +1221,7 @@ export class ComputeRuntime {
   #sample(rest) {
     const spec = this.sampleSpec, n = rest.x.length;
     const { bytes, channels } = sampleRasterAt(this.raster, rest.x, rest.y, n, spec.into);
-    this.named = Object.fromEntries(spec.into.map((name, c) => [name, channels[c]]));
+    this.named = {...this.named, ...Object.fromEntries(spec.into.map((name, c) => [name, channels[c]]))};
     this.note = "image mapped at the rest positions";
     const post = spec.post;
     if (n <= post.max_ids) {
@@ -1245,7 +1278,7 @@ export class ComputeRuntime {
 
   #canSubmit() {
     const p = this.product, settle = this.settleMode;
-    if (!this.ready || !p || !this.running || !this.spec || this.resimming || this.preparing || this.retiring || this.play.mode !== "live") return false;
+    if (!this.ready || !p || !this.running || this.lockstep || !this.spec || this.resimming || this.preparing || this.retiring || this.play.mode !== "live") return false;
     if (!p.canBatch() || this.inflight >= (settle ? 1 : MAX_IN_FLIGHT)) return false;      // settle reads each sample before going on, so it is exact
     if (settle && this.steps >= this.#stop()) return false;
     if (!this.turbo && this.lead >= LEAD_FRAMES) return false;
@@ -1321,7 +1354,12 @@ export class ComputeRuntime {
             if (!omega.every(Number.isFinite)) return null;
             const previous = prior?.[id];
             const mean = previous ? omega.map((v, i) => (v + previous.omega[i]) / 2) : omega;
-            const quaternion = integrateAngular(previous?.quaternion || [0, 0, 0, 1], mean, snap * this.manifest.law.dt);
+            const native = ["qx","qy","qz","qw"].every(name => this.manifest.law.state.includes(name));
+            const quaternion = native ? r.quaternions?.[j]?.[id]
+              : integrateAngular(previous?.quaternion || [0, 0, 0, 1], mean, snap * this.manifest.law.dt);
+            if (!quaternion || quaternion.length !== 4 || !quaternion.every(Number.isFinite) ||
+                Math.abs(Math.hypot(...quaternion)-1)>1e-4)
+              throw new Error("Recorded rigid orientation is missing or invalid");
             return { frame: k, quaternion, omega };
           }));
         }
@@ -1348,6 +1386,7 @@ export class ComputeRuntime {
   // --- per displayed frame: move the cursor through the recording ---
   frame(now) {
     if (!this.ready || !this.spec || !this.tape) return;
+    if (this.lockstep) { this.last = now; return; }
     if (this.handoffPaused) { this.last = now; return; }
     const elapsed = Math.min(0.1, Math.max(0, now - this.last));
     this.last = now;
@@ -1359,6 +1398,59 @@ export class ComputeRuntime {
     const speed = this.spec.speed ?? 1, dt = this.manifest.law.dt;
     this.shown = this.play.advance(this.turbo ? 0 : elapsed * speed / (this.snap * dt), this.tape, { turbo: this.turbo, maxLead: 4 * LEAD_FRAMES });
     if (this.play.mode === "live") this.#kick();      // the display used up some of the buffer
+  }
+
+  // One compiled snapshot, read back and published before Studio draws it.
+  // The normal pump is stopped while a recording owns this frame boundary.
+  async beginLockstep() {
+    if (!this.ready || !this.product || !this.tape || this.play.mode !== "live")
+      throw new Error("A live compiled particle product is required for frame recording.");
+    const token = this.token, product = this.product;
+    this.running = false;
+    while (this.inflight > 0) await new Promise(resolve => setTimeout(resolve, 2));
+    await product.idle();
+    if (token !== this.token || product !== this.product || !this.ready)
+      throw new Error("Particle product changed before frame recording began.");
+    if (this.tape.hi !== this.steps / this.snap)
+      throw new Error("Particle readback did not reach the recording boundary.");
+    this.lockstep = true;
+    this.shown = this.tape.hi;
+    this.play.jump(this.shown);
+  }
+
+  async stepLockstep() {
+    if (!this.lockstep || !this.ready || !this.product || this.inflight || this.tape.hi !== this.steps / this.snap)
+      throw new Error("Particle recording lost its exact frame boundary.");
+    const first = this.tape.hi + 1, started = performance.now(), token = this.token;
+    this.#applyInputs(false);
+    this.inflight++;
+    try {
+      const result = await this.product.batch({frames: 1, snapEvery: this.snap,
+        diagAt: [0], keyAt: [], emojiSpin: this.emojiTumbleOn});
+      this.inflight--;
+      if (token !== this.token) {
+        this.#release({frames:result.frames,keys:result.keys.filter(Boolean).map(key=>({snap:key.payload}))});
+        throw new Error("Particle product changed during frame recording.");
+      }
+      this.steps += this.snap;
+      this.#land(token, first, 1, result, started);
+      if (this.tape.hi !== first) throw new Error("Particle frame readback was not published.");
+      this.shown = first;
+      this.play.jump(first);
+      return {frame: first, step: this.steps, modelSeconds: this.steps * this.manifest.law.dt};
+    } catch (error) {
+      if (this.inflight) this.inflight--;
+      this.running = false;
+      throw error;
+    }
+  }
+
+  endLockstep() {
+    if (!this.lockstep) return;
+    this.lockstep = false;
+    this.last = performance.now() / 1000;
+    this.running = !!this.ready && !!this.spec && this.play.mode === "live";
+    this.#kick();
   }
 
   // the packed points to draw now (the cursor's frame of the recording)

@@ -2,7 +2,11 @@
 // No repair, decimation, invented volume or procedural fallback is performed.
 const assets=new Map();
 function immutable(value) {
-  if(value&&typeof value==='object') {for(const child of Object.values(value))immutable(child);Object.freeze(value);}
+  if(value&&typeof value==='object') {
+    if(Array.isArray(value)){for(let i=0;i<value.length;i++)if(value[i]&&typeof value[i]==='object')immutable(value[i]);}
+    else for(const child of Object.values(value))if(child&&typeof child==='object')immutable(child);
+    Object.freeze(value);
+  }
   return value;
 }
 const digestPattern=/^[0-9a-f]{64}$/;
@@ -13,10 +17,10 @@ export function importedMechanics() {
 export function registerObjAsset(asset) {
   if(!digestPattern.test(asset?.digest))throw new Error('Invalid OBJ asset identity');
   const g=asset.geometry,v=g?.vertices,ids=g?.material_ids;
-  if(!Array.isArray(v)||!v.length||v.length%9||v.length>4500000||!v.every(Number.isFinite)||
+  if(!Array.isArray(v)||!v.length||v.length%9||!v.every(Number.isFinite)||
     !Array.isArray(ids)||ids.length!==v.length/9||!ids.every(x=>Number.isInteger(x)&&x>=0))
     throw new Error('Invalid supplied OBJ geometry');
-  const saved=immutable(structuredClone(asset));
+  const saved=immutable(asset);
   assets.set(asset.digest,saved);return saved;
 }
 export async function ensureObjAsset(digest,{fetcher=globalThis.fetch}={}) {

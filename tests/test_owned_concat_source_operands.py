@@ -74,11 +74,11 @@ def test_returned_bytes_views_keep_source_operand_owner_proof(tmp_path, early_re
     assert CorrelationTable.build(module).findings(module) == []
     operand_page = book.page(PROCESS_GRAPH_OPERANDS)
     key = (fact.operand_cells[0].row, fact.operand_cells[0].column)
-    operand_page.cells[key] = tuple(resident_operands)
+    operand_page._stamp(*key, tuple(resident_operands))
     try:
         assert CorrelationTable._source_owned_sequence_return_findings(module)
     finally:
-        operand_page.cells[key] = operands
+        operand_page._stamp(*key, operands)
     artifact = emit_ssa_module_to_c(module, function_name)
     assert artifact.complete, artifact.shortfalls
     artifact.compile(tmp_path / "owned_bytes_views")

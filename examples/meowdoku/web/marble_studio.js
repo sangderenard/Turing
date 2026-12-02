@@ -1,10 +1,15 @@
+import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marble_relief.js';
+import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
+import {cameraWithBack} from './marble_camera_back.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
 const publishedStudio = document.documentElement.dataset.meowdokuStatic === "studio";
 if (!publishedStudio) await import("./loading_panel.js");
 import {ensureObjAsset, importedMechanics} from "./marble_imported_object.js";
+import {readObjSceneArchive} from './marble_scene_archive.js';
+import {importedSceneFaces} from './marble_imported_scene.js';
 // A close-up on the same exported Pluck Phong shader and MaterialDatabase
 // tables used by the game. All edits are local to this preview.
 import { marbleMass } from "./marble_mass.js";
@@ -37,19 +42,23 @@ import {fabricWallMesh,fabricTableDrapePose,fabricCycloramaPose,fabricTableConta
 import { setupStudioLighting, LIGHTING_PROFILE_FIELDS } from "./marble_studio_lighting.js";
 import { STUDIO_LIGHTS } from "./marble_light_strengths.js";
 import { studioRoomBounds } from "./marble_room.js";
-import { defaultStudioTable, tableFloorDrop } from "./marble_studio_table.js";
+import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio_table.js";
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
-import { isOpaquePreviewMaterial, triangleCentres, transparentTriangleOrder } from "./marble_glass_preview.js";
-import { STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RUNTIME_MATERIAL_ROWS, studioMaterialExtras, studioMaterialBase, savedMaterialRows } from "./marble_materials.js";
+import { isOpaquePreviewMaterial, triangleCentres, transparentTriangleOrder, transparentDepthCategories } from "./marble_glass_preview.js";
+import { STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RUNTIME_MATERIAL_ROWS, STUDIO_SCENE_MATERIAL_BASE, studioMaterialExtras, studioMaterialBase, savedMaterialRows } from "./marble_materials.js";
 import {validateSceneMaterialEdits} from "./marble_scene_materials.js";
 import {createOpticalMaterialControls} from "./marble_studio_optical.js";
 import {restoreOpticalSurfaceRows,prepareOpticalSnapshot} from "./marble_optical_authoring.js";
 import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
+import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
-import {createStudioDof,dofCameraFromView} from "./marble_studio_dof.js";
+import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
+import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
+import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio,phongProjectionWarp} from "./marble_studio_dof.js";
+import {createViewerEye,meterImage} from "./viewer_eye.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
 import {PhotographicCameraBinding,mountPhotographicCameraBinding,linkedPhotoOrbit,studioDisplayedSubjectCenter} from "./marble_camera_binding.js";
@@ -69,6 +78,7 @@ if (publishedStudio) {
   document.querySelector("header a").hidden = true;
 }
 const canvas = $("view"), message = $("message");
+const phongExposure = $("phong-exposure");
 let studioLighting = null;
 let fabricMotion=null,fabricPositions=[];
 let triggerGrid = null;
@@ -83,8 +93,11 @@ document.addEventListener("studio-lens-change", () => liveRay?.cameraChanged());
 let studioSceneRevision=0,lastStudioFrame=null;
 // Conservative edit revision catches an edit and reversal during a hidden
 // bake. Exact captured data is still compared before ownership transfers.
-for(const event of ["input","change","studio-lens-change"])document.addEventListener(event,e=>{if(!e.target?.closest?.('#camera-toolbox, #phong-capture-controls, #phong-field-categories, #camera-trigger-grid'))studioSceneRevision++;},true);
+for(const event of ["input","change","studio-lens-change"])document.addEventListener(event,e=>{if(e.target?.id!=="preview-engine"&&!e.target?.closest?.('#camera-toolbox, #phong-capture-controls, #phong-field-categories, #camera-trigger-grid'))studioSceneRevision++;},true);
 let suppliedSubjectAsset=null;
+let sceneArchive=null,importedSceneAsset=null,importedSceneMesh=null,importedSceneKey='';
+let importedSceneTransparentFaces=[];
+const sceneGeometryCache=new Map();
 let objectAutosave=null, savedObjectSnapshot=null, objectKey="", objectEditQueued=false, applyingObject=false, objectLoadIntent=0;
 // Keep the ray-traced photo's "Current Studio orbit and zoom" camera option
 // actually the same scene as the Phong preview, not just the same angle.
@@ -121,7 +134,29 @@ const photographicCameraControls=mountPhotographicCameraBinding({doc:document,bi
 // presented and cleared -- when the drawing buffer is preserved.
 const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserveDrawingBuffer: true });
 const studioDof=gl?createStudioDof(gl):null;
-const phongCapture=mountPhongCapture({doc:document,canvas,gl});
+// The viewer's eye adapts to the light the camera puts on the film. It meters the finished
+// Phong image a few times a second; recordings hold it so a recorded take keeps one exposure.
+const viewerEye=createViewerEye();
+const eyeMeter={at:0,canvas:document.createElement("canvas")};
+eyeMeter.context=eyeMeter.canvas.getContext?.("2d",{willReadFrequently:true})??null;
+for(const [id,apply] of [["viewer-eye-adapting",el=>{viewerEye.adapting=el.checked;}],
+  ["viewer-eye-preference",el=>{const v=Number(el.value);if(Number.isFinite(v))viewerEye.preferenceStops=Math.max(-6,Math.min(6,v));}]]){
+  const el=$(id);if(el){apply(el);el.addEventListener(el.type==="checkbox"?"change":"input",()=>apply(el));}
+}
+function meterViewerEye(recording){
+  const now=performance.now()/1000;
+  if(recording||!viewerEye.adapting||!eyeMeter.context||now-eyeMeter.at<.2)return;
+  const scale=96/Math.max(canvas.width,canvas.height),w=Math.max(3,Math.round(canvas.width*scale)),h=Math.max(3,Math.round(canvas.height*scale));
+  if(eyeMeter.canvas.width!==w)eyeMeter.canvas.width=w;
+  if(eyeMeter.canvas.height!==h)eyeMeter.canvas.height=h;
+  eyeMeter.context.drawImage(canvas,0,0,w,h);
+  viewerEye.adapt(meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),eyeMeter.at?Math.min(1,now-eyeMeter.at):0);
+  eyeMeter.at=now;
+}
+const phongCapture=mountPhongCapture({doc:document,canvas,gl,
+  lensForFrame:({camera,view,subjectCenterM})=>focusLensOnPoint(camera,view,subjectCenterM)});
+export function startStudioPhongRecording(options){return phongCapture.start({lockstep:true,...options});}
+let phongRecordingClock=null;
 let lastDofOptics=null;
 function dofStatus(text){const out=$("studio-dof-status");if(out&&out.textContent!==text)out.textContent=text;}
 if (!gl) message.textContent = "WebGL 2 is required for this studio";
@@ -170,16 +205,24 @@ function floatTexture(table, unit, authoredRows = table.data.length / table.floa
   // 20 spare records reserved for runtime-authored materials (the Studio
   // light fixtures: 10 distinct emissive rows + 1 shared black housing row +
   // 1 bright debug-label row, then 8 shop emitters), beyond authored rows.
-  const data = new Float32Array((authoredRows + STUDIO_RUNTIME_MATERIAL_ROWS)*table.floats_per_record), width = 256, height = Math.max(1, Math.ceil(data.length / width));
+  let data = new Float32Array((authoredRows + STUDIO_RUNTIME_MATERIAL_ROWS)*table.floats_per_record);
+  const width = 256;
   data.set(table.data);
   const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  const update = () => { const padded = new Float32Array(width * height); padded.set(data);
+  const result={data,table,update:null,original:data.slice(),ensureRows(rows){
+    const needed=rows*table.floats_per_record;
+    if(needed<=data.length)return;
+    const maxHeight=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if(Math.ceil(needed/width)>maxHeight)throw new Error(`Imported material table exceeds this GPU's ${maxHeight}-row texture capacity`);
+    const grown=new Float32Array(needed);grown.set(data);data=grown;result.data=data;
+  }};
+  const update = () => { const height=Math.max(1,Math.ceil(data.length/width));
+    const padded = new Float32Array(width * height); padded.set(data);
     gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, padded); };
-  update();
-  return { data, table, update, original: data.slice() };
+  result.update=update;update();return result;
 }
 function flatArray(unit, pixel) {
   const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
@@ -188,13 +231,19 @@ function flatArray(unit, pixel) {
   gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, 1, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([...pixel,...pixel]));
 }
 function mesh(faces) {
-  const pos = [], normal = [], material = [], group = [];
-  for (const [a,b,c,id,n,gid=0] of faces) for (const [k,p] of [a,b,c].entries()) {
-    pos.push(...p); normal.push(...n[k]); material.push(id); group.push(gid);
+  const count=faces.length*3;
+  const pos=new Float32Array(count*3),normal=new Float32Array(count*3);
+  const material=new Int32Array(count),group=new Int32Array(count);
+  for(let faceIndex=0;faceIndex<faces.length;faceIndex++){
+    const [a,b,c,id,n,gid=0]=faces[faceIndex];
+    for(let k=0;k<3;k++){
+      const vertex=faceIndex*3+k,point=[a,b,c][k],offset=vertex*3;
+      pos.set(point,offset);normal.set(n[k],offset);material[vertex]=id;group[vertex]=gid;
+    }
   }
   const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
   const buffers = [];
-  for (const [index, data, integerAttribute] of [[0,new Float32Array(pos),false],[1,new Float32Array(normal),false],[2,new Int32Array(material),true],[4,new Int32Array(group),true]]) {
+  for (const [index, data, integerAttribute] of [[0,pos,false],[1,normal,false],[2,material,true],[4,group,true]]) {
     const buffer = gl.createBuffer(); buffers.push(buffer); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); gl.enableVertexAttribArray(index);
     if (integerAttribute) gl.vertexAttribIPointer(index, 1, gl.INT, 0, 0);
@@ -202,7 +251,7 @@ function mesh(faces) {
   }
   gl.bindVertexArray(null);
   const categories=faces.map(face=>face.sceneCategory??null);
-  const resource={ vao, buffers, count: pos.length/3, categories, categoryRuns:fieldCategoryRuns(categories) };
+  const resource={ vao, buffers, count, categories, categoryRuns:fieldCategoryRuns(categories) };
   const responseSources=copiedResponseSources(faces);
   if(responseSources) {
     resource.responseSources=responseSources;
@@ -219,6 +268,7 @@ function transparentMesh(faces) {
   const result=mesh(faces),buffer=gl.createBuffer();
   result.buffers.push(buffer);result.indexBuffer=buffer;
   result.centres=triangleCentres(faces);result.sortAxis=null;
+  result.depthCategories=transparentDepthCategories(faces);
   result.slabFaces=new Map();
   faces.forEach((face,i)=>{if(face.tabletop)result.slabFaces.set(i,face[4][0]);});
   gl.bindVertexArray(result.vao);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);
@@ -231,7 +281,7 @@ function drawTransparent(result,modelView,setCategory=null) {
   const sortView=result.slabFaces?.size?modelView:[modelView[2],modelView[6],modelView[10]];
   if(!result.sortAxis||sortView.some((v,k)=>v!==result.sortAxis[k])) {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,result.indexBuffer);
-    const order=transparentTriangleOrder(result.centres,modelView,result.slabFaces);
+    const order=transparentTriangleOrder(result.centres,modelView,result.slabFaces,result.depthCategories,TABLE_TOP_Y);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,order,gl.DYNAMIC_DRAW);
     result.sortedCategoryRuns=fieldCategoryRuns(result.categories,order);
     result.sortAxis=Array.from(sortView);
@@ -316,7 +366,9 @@ function controlledStudioPose(target=studioOrbitTarget) {
 let lastPreviewSubjectTransform=null;
 const sim = { base:null, runtime:null, spec:null, epoch:0, map:null, cageOpaque:null, cageGlass:null,
   status:"Particle simulation loads when selected", nextFlipStep:0, flipSeconds:0, motionKey:"" };
-const simStatus=()=>{$("preview-sim-status").textContent=sim.runtime?.error?`Particle simulation error: ${sim.runtime.error}`:sim.status;};
+const scenePhysics={serial:0,controller:null,active:null,status:"Full Studio scene physics is ready to compile"};
+const simStatus=()=>{$("preview-sim-status").textContent=$("preview-engine").value==="scene-physics"?
+  (scenePhysics.active?.runtime.error??scenePhysics.status):sim.runtime?.error?`Particle simulation error: ${sim.runtime.error}`:sim.status;};
 const drive={direction:"neutral",keyboard:[0,0],active:false,input:null};
 const DRIVE={neutral:[0,0],left:[-1,0],right:[1,0],up:[0,1],down:[0,-1]};
 const chaseCamera=new MarbleChaseCamera();
@@ -325,7 +377,10 @@ const driveViewYaw=()=>isMarbleChase()?chaseCamera.yaw:yaw;
 function driveGravity() {
   const [dx,up]=drive.direction==="neutral"?drive.keyboard:DRIVE[drive.direction];
   const viewYaw=driveViewYaw();
-  if(sim.runtime?.ready)sim.runtime.setGravity(...cameraNudgeGravity(dx,up,viewYaw));
+  const gravity=cameraNudgeGravity(dx,up,viewYaw);
+  if(scenePhysics.active?.runtime.ready)
+    scenePhysics.active.runtime.setGravity(gravity[0],gravity[2],-gravity[1]);
+  else if(sim.runtime?.ready)sim.runtime.setGravity(...gravity);
   drive.yaw=viewYaw;
   drive.active=!!(dx||up);
   const direction=[up>0?"up":up<0?"down":"",dx>0?"right":dx<0?"left":""].filter(Boolean).join("/");
@@ -377,26 +432,38 @@ function configureSimMotion() {
   simStatus();
 }
 async function startSim() {
-  if(lastGeometry?.imported)throw new Error("Supplied OBJ mechanics are not certified; sphere-contact simulation is unavailable.");
-  if(!sim.base) {
-    const count=Math.max(1,Math.min(16,Math.floor(+$('preview-count').value||1)));
-    $('preview-count').value=String(count);
-    const response=await fetch(`/api/marble_preview_spec?count=${count}`,{cache:"no-store"});
-    if(!response.ok)throw new Error(`compiled preview spec HTTP ${response.status}`);
-    sim.base=await response.json();
-  }
-  if(!sim.runtime) sim.runtime=new ComputeRuntime({onStatus:simStatus,onSamples:()=>{},onSupport:()=>{}});
-  sim.spec=marblePreviewSpec(sim.base,{...readPhysical(document),"sim-omega":Number($("sim-omega").value)},++sim.epoch);
-  sim.runtime.setGravity(0,0,-1);
-  sim.runtime.sync(sim.spec);
-  await sim.runtime.queue;
-  if(!sim.runtime.ready)throw new Error(sim.runtime.error||"compiled particle unavailable");
-  sim.map=previewLawToScene(sim.spec.view,sim.spec.depth,sim.spec.uniforms.r0);
-  dispose(sim.cageOpaque);dispose(sim.cageGlass);
-  const cage=simCage(sim.spec);sim.cageOpaque=cage.opaque;sim.cageGlass=cage.glass;
-  configureSimMotion();
-  sim.status=`Compiled toy course · ${sim.spec.studio_count} identical marble${sim.spec.studio_count===1?"":"s"} · real soft-sphere contacts`;
-  simStatus();
+  throw new Error("The separate sphere course has been removed from Marble Studio; full-scene native physics must use the displayed-scene handoff.");
+}
+async function stopScenePhysics() {
+  scenePhysics.serial++;
+  scenePhysics.controller?.abort();scenePhysics.controller=null;
+  const active=scenePhysics.active;scenePhysics.active=null;
+  if(active){active.phong.release();await active.runtime.disposeAfterIdle();}
+}
+async function startScenePhysics() {
+  const serial=++scenePhysics.serial,controller=new AbortController();
+  scenePhysics.controller=controller;
+  let prepared=null,staged=null;
+  try {
+    const capture=captureCurrentStudioScene();
+    scenePhysics.status="Compiling the exact displayed Studio scene through Nodus…";simStatus();
+    const product=await requestStudioCompiledProduct(capture,{signal:controller.signal});
+    scenePhysics.status="Starting the compiled Studio rigid body and checking its first frame…";simStatus();
+    prepared=await prepareStudioNativeCandidate({capture,compiled:product,signal:controller.signal,maxNativeSteps:256,
+      createRuntime:()=>new ComputeRuntime({onStatus:simStatus,onSamples:()=>{},onSupport:()=>{}})});
+    scenePhysics.status="Checking the native frame in Studio Phong buffers…";simStatus();
+    staged=await stageCurrentStudioPhong(capture,prepared.dynamic,{signal:controller.signal});
+    if(serial!==scenePhysics.serial||$("preview-engine").value!=="scene-physics"||
+        capture.revision!==studioSceneRevision||!staged.ready)
+      throw new Error("The displayed Studio scene changed before physics handoff");
+    scenePhysics.active={...prepared,capture,phong:staged,model:prepared.dynamic.subject.model,shown:prepared.checkpoint.frame};
+    prepared.runtime.control("continue");driveGravity();
+    scenePhysics.status=`Compiled full-scene motion · frame ${prepared.checkpoint.frame} · step ${prepared.checkpoint.step}`;
+    simStatus();
+  } catch(error) {
+    staged?.release();if(prepared)await prepared.runtime.disposeAfterIdle();
+    if(serial===scenePhysics.serial){scenePhysics.status=`Full-scene physics unavailable: ${error.message||error}`;simStatus();}
+  } finally {if(scenePhysics.controller===controller)scenePhysics.controller=null;}
 }
 const resetRoll=()=>{rollState={position:[0,0,0],orientation:[1,0,0,0],angularVelocity:[0,0,0]};};
 const objectStatus=(message)=>{$("object-status").textContent=message;};
@@ -436,7 +503,7 @@ function captureObjectSnapshot() {
     generator:design["base-shape"]==="obj"?"meowdoku-imported-object-v1":"meowdoku-marble-object-v1",design,
     materials:{index:{...ids},extra:{coated:coatedId,paintA:paintAId,paintB:paintBId},
       tables:Object.fromEntries(Object.entries(tables).map(([name,table])=>[name,
-        {stride:table.table.floats_per_record,data:Array.from(table.data)}]))},
+        {stride:table.table.floats_per_record,data:Array.from(table.data.subarray(0,(FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE)*table.table.floats_per_record))}]))},
     physical:readPhysical(document)});
 }
 function objectEdited() {
@@ -558,6 +625,35 @@ function objectLibraryControls() {
   window.addEventListener("beforeunload",event=>{if(objectAutosave.dirty){event.preventDefault();event.returnValue="";}});
   run(refreshObjects);
   setupObjSubjects(run);
+  setupReliefControls(run);
+}
+function setupReliefControls(run){
+  const place=packet=>{
+    const mount=$('relief-mount').value,width=$('relief-width').valueAsNumber,height=$('relief-height').valueAsNumber;
+    readRelief(packet);
+    studioLighting.table.setRelief({mount,width,height,packet});
+    const current=studioLighting.table.getState().relief;
+    if(current?.packet!==packet||current.width!==width||current.height!==height||current.mount!==mount)
+      throw Error('Studio rejected this relief placement.');
+    $('relief-status').textContent='Mounted on '+mount+'.';
+  };
+  const action=fn=>()=>run(async()=>{try{await fn();}catch(e){$('relief-status').textContent=e.message;throw e;}});
+  $('relief-obj').onclick=action(async()=>{
+    const digest=$('obj-asset').value;if(!digest)throw Error('Choose a heightfield in the OBJ library.');
+    place(packetFromObj((await ensureObjAsset(digest)).geometry));
+  });
+  $('relief-depth-file').onchange=action(async()=>{
+    const file=$('relief-depth-file').files[0];if(!file)return;
+    const id=ids[$('relief-material').value],stride=tables.pbr.table.floats_per_record;
+    place(await depthImagePacket(file,Array.from(tables.pbr.data.slice(id*stride,id*stride+16))));
+    $('relief-depth-file').value='';
+  });
+  $('relief-material').replaceChildren(...Object.keys(ids).filter(n=>read('pbr',ids[n],5)===0&&read('pbr',ids[n],7)===1).sort().map(n=>new Option(n.replaceAll('_',' '),n)));
+  $('relief-material').value='white_plaster';
+  for(const id of ['relief-mount','relief-width','relief-height'])$(id).onchange=action(()=>{
+    const current=studioLighting.table.getState().relief;if(current)place(current.packet);
+  });
+  $('relief-clear').onclick=action(()=>{studioLighting.table.setRelief(null);$('relief-status').textContent='Relief removed.';});
 }
 async function refreshObjSubjects(selected='') {
   const response=await fetch('/api/obj_assets',{cache:'no-store'});
@@ -570,18 +666,134 @@ async function refreshObjSubjects(selected='') {
   }
   select.value=selected;return entries;
 }
+function sceneGeometry(channel='studio'){
+  if(!importedSceneAsset)return null;
+  const table=studioTableState(channel),bounds=studioRoomBounds(studioRoomScale(channel),tableFloorDrop(table));
+  const placement=$('scene-placement').value;
+  const width=Number($('scene-width').value);
+  if(!Number.isFinite(width)||width<.05||width>8)throw new Error('Scene width must be 0.05–8 Studio units');
+  const supportY=placement==='place'&&table.enabled?TABLE_TOP_Y:bounds.floorY;
+  const key=JSON.stringify([importedSceneAsset.digest,width,supportY,FIXTURE_MAT_BASE]);
+  if(sceneGeometryCache.has(key))return sceneGeometryCache.get(key);
+  const result=importedSceneFaces(importedSceneAsset,{width,supportY,
+    materialBase:FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE});
+  sceneGeometryCache.clear();sceneGeometryCache.set(key,result);return result;
+}
+function frameImportedScene(){
+  if(!importedSceneAsset)return;
+  const {center,radius:sceneRadius}=sceneGeometry().frame;
+  const subject=studioSubjectTransform(false,'studio');
+  const subjectPosition=studioDisplayedSubjectCenter(subject,rollState?.position??null);
+  const radius=$('scene-placement').value==='place'?
+    Math.max(sceneRadius,Math.hypot(...center.map((x,i)=>x-subjectPosition[i]))+subject.subjectRadius):sceneRadius;
+  const framed={...subject,subjectRadius:radius,fovDegrees:photo.lensFov(subject.fovDegrees),focalLengthM:photo.lensFocalLength(subject.fovDegrees)};
+  const nextDistance=studioFrameDistance(framed,Math.min(1,canvas.clientWidth/canvas.clientHeight),photo.lensMinimumFocus());
+  freeCameraEye=null;$('studio-orbit-lock').checked=true;$('studio-camera-height').value='';
+  studioOrbitTarget=[...center];distance=nextDistance;
+  if(photographicCameraBinding.followUser)photo.focusLensAt(distance*subject.unitM);
+  liveRay?.cameraChanged();
+}
+function updateSceneMaterialRows(){
+  if(!tables)return;
+  const previous=updateSceneMaterialRows.count||0;
+  if(!importedSceneAsset&&!previous)return;
+  const count=importedSceneAsset?importedSceneAsset.geometry.pbr.length/16:0;
+  const pbr=importedSceneAsset?.geometry.pbr||[];
+  const rows=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE+count;
+  for(const table of Object.values(tables))table.ensureRows(rows);
+  const base=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE;
+  for(let i=0;i<Math.max(previous,count);i++){
+    const p=base+i,ps=tables.pbr.table.floats_per_record,hs=tables.phong.table.floats_per_record,
+      ts=tables.texstack.table.floats_per_record;
+    tables.pbr.data.fill(0,p*ps,(p+1)*ps);
+    if(i<count)tables.pbr.data.set(pbr.slice(i*16,i*16+16),p*ps);
+    tables.phong.data.copyWithin(p*hs,ids.white_plaster*hs,(ids.white_plaster+1)*hs);
+    tables.texstack.data.fill(0,p*ts,(p+1)*ts);
+    tables.texstack.data[p*ts]=-1;tables.texstack.data[p*ts+1]=-1;
+    tables.texstack.data[p*ts+3]=-1;tables.texstack.data[p*ts+8]=1;
+  }
+  for(const table of [tables.pbr,tables.phong,tables.texstack])table.update();
+  updateSceneMaterialRows.count=count;
+}
+function refreshSceneMesh(){
+  if(!importedSceneAsset){dispose(importedSceneMesh);
+    importedSceneMesh=null;importedSceneTransparentFaces=[];importedSceneKey='';sceneGlassKey=null;return;}
+  const table=studioTableState('studio');
+  const key=JSON.stringify([importedSceneAsset.digest,$('scene-placement').value,$('scene-width').value,
+    table.enabled,tableFloorDrop(table),studioRoomScale()]);
+  if(key===importedSceneKey)return;
+  const geometry=sceneGeometry(),opaque=[],glass=[];
+  const base=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE;
+  for(const face of geometry.faces){
+    const row=face[3]-base,pbr=importedSceneAsset.geometry.pbr.slice(row*16,row*16+16);
+    (isOpaquePreviewMaterial(pbr[5],pbr[7])?opaque:glass).push(face);
+  }
+  const nextOpaque=mesh(opaque);
+  dispose(importedSceneMesh);
+  importedSceneMesh=nextOpaque;importedSceneTransparentFaces=glass;
+  importedSceneKey=key;sceneGlassKey=null;
+}
 function setupObjSubjects(run) {
   if(!$('obj-asset'))return;
+  const importRun=(status,working,action)=>run(async()=>{
+    status.textContent=working;
+    try { await action(); }
+    catch(error){status.textContent=error.message||String(error);throw error;}
+  });
+  const uploadObjAsset=async (payload,status)=>{
+    const identityResponse=await fetch('/api/whoami',{cache:'no-store'});
+    if(!identityResponse.ok)throw new Error(`Cannot check Studio upload access (HTTP ${identityResponse.status})`);
+    const identity=await identityResponse.json();
+    if(!identity.capabilities?.includes('studio_write'))
+      throw new Error('Sign in with Studio write access to upload an OBJ or scene ZIP. Public library subjects remain available.');
+    const obj=payload.obj instanceof Blob?payload.obj:new Blob([payload.obj]);
+    const mtl=payload.mtl==null?null:payload.mtl instanceof Blob?payload.mtl:new Blob([payload.mtl]);
+    const request=async (action,{token='',kind='',offset=0,body=null}={})=>{
+      const response=await fetch('/api/obj_assets',{method:'POST',headers:{
+        'X-Meowdoku-Marble':'1','X-OBJ-Upload-Action':action,
+        ...(token?{'X-OBJ-Upload-Token':token}:{}),
+        ...(kind?{'X-OBJ-Upload-Kind':kind,'X-OBJ-Upload-Offset':String(offset)}:{}),
+        ...(body?{'Content-Type':typeof body==='string'?'application/json':'application/octet-stream'}:{})},
+        ...(body?{body}:{})});
+      if(!response.headers.get('content-type')?.toLowerCase().includes('application/json'))
+        throw new Error(`OBJ upload HTTP ${response.status}: the server or proxy returned a non-JSON response`);
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
+      return result;
+    };
+    const {token,chunkBytes}=await request('begin',{body:JSON.stringify({name:payload.name,objBytes:obj.size,mtlBytes:mtl?.size||0})});
+    let finished=false;
+    try {
+      const total=obj.size+(mtl?.size||0);let sent=0;
+      for(const [kind,source] of [['obj',obj],['mtl',mtl]])if(source)
+        for(let offset=0;offset<source.size;offset+=chunkBytes){
+          const end=Math.min(offset+chunkBytes,source.size);
+          await request('append',{token,kind,offset,body:source.slice(offset,end)});
+          sent+=end-offset;
+          status.textContent=`Uploading ${payload.name}: ${Math.round(sent/total*100)}%`;
+        }
+      await request('finish',{token});
+      status.textContent=`Parsing ${payload.name} in the existing Studio OBJ loader…`;
+      for(;;){
+        const outcome=await request('status',{token});
+        if(outcome.status==='complete'){finished=true;return outcome.result;}
+        if(outcome.status==='failed')throw new Error(outcome.error||'OBJ import failed');
+        if(outcome.status!=='processing')throw new Error(`Unexpected OBJ import state: ${outcome.status}`);
+        await new Promise(resolve=>setTimeout(resolve,1000));
+      }
+    } finally {
+      if(!finished)void request('abort',{token}).catch(()=>{});
+    }
+  };
   const assertIdle=()=>{
     if(!$('photo-cancel').disabled||$('live-rays')?.checked||$('preview-engine').value==='particle')
       throw new Error('Finish the exposure and select the visual preview with live rays off before replacing the subject.');
   };
-  $('obj-refresh').addEventListener('click',()=>run(refreshObjSubjects));
-  $('obj-use').addEventListener('click',()=>run(async()=>{
-    assertIdle();const digest=$('obj-asset').value;if(!digest)throw new Error('Select an OBJ from your library');
+  const useSubject=async digest=>{
+    assertIdle();if(!digest)throw new Error('Select an OBJ from your library');
     if(objectAutosave.dirty) {
       if(objectAutosave.enabled)await objectAutosave.flush();
-      else if(!confirm('Replace the subject and discard unsaved edits? Save a version or file first to keep them.'))return;
+      else if(!confirm('Replace the subject and discard unsaved edits? Save a version or file first to keep them.'))return false;
     }
     const before=objectSnapshotKey(captureObjectSnapshot()),asset=await ensureObjAsset(digest);
     assertIdle();if(before!==objectSnapshotKey(captureObjectSnapshot()))throw new Error('Subject changed while loading. Current edits kept.');
@@ -591,17 +803,55 @@ function setupObjSubjects(run) {
     $('coverage').value='0';$('band-count').value='0';$('object-name').value=asset.name;
     opticalControls?.restore({});
     rebuild();syncMaterial();objectEdited();
-    objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; solid optics and mechanics are not certified.${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
+    $('frame-marble').click();
+    const omitted=asset.geometry.omitted_degenerate_triangles||0;
+    const omittedNote=omitted?` ${omitted.toLocaleString()} zero-area source triangles omitted from render geometry.`:'';
+    $('obj-import-status').textContent=`Loaded ${asset.name} as the Studio subject.${omittedNote}`;
+    objectStatus(`Loaded ${asset.name}. Supplied geometry uses the Studio shell material override. Original file is unchanged; optical closure is checked at exposure. Mechanics are unavailable.${omittedNote}${asset.attribution ? ` Source credit and terms: ${asset.attribution}` : ""}`);
+    return true;
+  };
+  $('obj-refresh').addEventListener('click',()=>run(refreshObjSubjects));
+  $('obj-use').addEventListener('click',()=>importRun($('obj-import-status'),'Opening selected subject…',async()=>{
+    if(!await useSubject($('obj-asset').value))$('obj-import-status').textContent='Subject selection cancelled.';
   }));
-  $('obj-upload').addEventListener('click',()=>run(async()=>{
+  $('obj-upload').addEventListener('click',()=>importRun($('obj-import-status'),'Reading and uploading OBJ…',async()=>{
+    assertIdle();
     const file=$('obj-file').files[0],mtl=$('obj-mtl').files[0];
     if(!file)throw new Error('Choose an OBJ file');
-    if(file.size>8*1024*1024||(mtl&&mtl.size>1024*1024))throw new Error('OBJ or MTL exceeds upload limit');
-    const response=await fetch('/api/obj_assets',{method:'POST',headers:{'Content-Type':'application/json','X-Meowdoku-Marble':'1'},
-      body:JSON.stringify({name:file.name,obj:await file.text(),...(mtl?{mtl:await mtl.text()}:{})})});
-    const result=await response.json();if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
-    await refreshObjSubjects(result.digest);objectStatus('OBJ saved privately in your library. Select Use subject to replace the preview.');
+    const result=await uploadObjAsset({name:file.name,obj:file,mtl},$('obj-import-status'));
+    await refreshObjSubjects(result.digest);
+    if(await useSubject(result.digest))$('obj-import-status').textContent='OBJ uploaded. '+$('obj-import-status').textContent;
+    else $('obj-import-status').textContent='OBJ uploaded; subject selection cancelled.';
   }));
+  $('scene-zip').addEventListener('change',()=>importRun($('scene-status'),'Reading scene ZIP…',async()=>{
+    const file=$('scene-zip').files[0];if(!file)return;
+    sceneArchive=await readObjSceneArchive(await file.arrayBuffer());
+    const select=$('scene-variant');select.replaceChildren(...sceneArchive.map((item,index)=>new Option(item.name,String(index))));
+    select.value=String(Math.max(0,sceneArchive.findIndex(item=>item.name==='CornellBox-Original')));
+    select.disabled=false;$('scene-open').disabled=false;
+    $('scene-status').textContent=`${sceneArchive.length} complete OBJ scene${sceneArchive.length===1?'':'s'} found. Choose one archive edition.`;
+  }));
+  $('scene-open').addEventListener('click',()=>importRun($('scene-status'),'Uploading and opening selected scene…',async()=>{
+    assertIdle();const selected=sceneArchive?.[Number($('scene-variant').value)];
+    if(!selected)throw new Error('Choose a scene from the ZIP');
+    const result=await uploadObjAsset({name:selected.name,obj:selected.obj,mtl:selected.mtl},$('scene-status'));
+    const asset=await ensureObjAsset(result.digest);
+    importedSceneAsset=asset;sceneGeometryCache.clear();updateSceneMaterialRows();importedSceneKey='';refreshSceneMesh();
+    frameImportedScene();
+    photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;
+    $('scene-clear').disabled=false;
+    $('scene-status').textContent=`Opened ${selected.name}: ${asset.geometry.material_names.length} original materials, ${asset.geometry.material_ids.length} triangles.${asset.geometry.omitted_degenerate_triangles?` ${asset.geometry.omitted_degenerate_triangles.toLocaleString()} zero-area source triangles omitted from render geometry.`:''} Source saved privately.`;
+  }));
+  $('scene-clear').addEventListener('click',()=>run(()=>{
+    assertIdle();importedSceneAsset=null;updateSceneMaterialRows();sceneGeometryCache.clear();refreshSceneMesh();photo.sceneChanged();liveRay?.sceneChanged();studioSceneRevision++;
+    $('scene-clear').disabled=true;$('scene-status').textContent='Imported scene removed from this view.';
+    $('frame-marble').click();
+  }));
+  for(const id of ['scene-placement','scene-width'])$(id).addEventListener('change',()=>{
+    if(!importedSceneAsset)return;
+    try{frameImportedScene();}
+    catch(error){$('scene-status').textContent=error.message||String(error);}
+  });
   run(refreshObjSubjects);
 }
 function repartitionExterior(force=false) {
@@ -815,9 +1065,11 @@ function studioBuilderOptions(channel="studio",saved=false) {
     JSON.stringify(lighting.backdrops?.[fabricMotion.index])===JSON.stringify(studioLighting?.backdrops?.getState()?.[fabricMotion.index])&&
     JSON.stringify(lighting.table)===JSON.stringify(studioTableState('studio'))&&
     Number(lighting.controls['backdrop-layers'])===Number(studioControlValue('backdrop-layers','studio')));
+  const scene=sceneGeometry(channel);
   return {lighting,subject:studioSubjectTransform(saved,channel),geometrySubject:studioSubjectTransform(false,channel),
     materials:{ids,fixtureMaterialBase:FIXTURE_MAT_BASE,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record}},
-    fabricPositions:preview?fabricPositions:undefined};
+    fabricPositions:preview?fabricPositions:undefined,
+    importedScene:scene?{...scene,digest:importedSceneAsset.digest,mode:$('scene-placement').value}:null};
 }
 function studioRoomScale(channel="studio") { return Number(studioControlValue("room-scale",channel) || 3); }
 function studioTableState(channel="studio") { return studioRenderState(channel)?.table ?? studioLighting?.table?.getState() ?? defaultStudioTable(); }
@@ -849,7 +1101,8 @@ function mountStageProgrammer() {
 }
 function studioSubjectTransform(saved = false, channel = saved ? "exposure" : "studio") {
   const radiusMm = saved && savedPhotoRadius !== null ? savedPhotoRadius * 1000 : Number($("radius-mm").value);
-  return studioScaleTransform(studioRenderState(channel)?.scale ?? studioLighting?.scale?.getState() ?? defaultStudioScale(), radiusMm, studioTableState(channel).enabled);
+  const table=studioTableState(channel);
+  return studioScaleTransform(studioRenderState(channel)?.scale ?? studioLighting?.scale?.getState() ?? defaultStudioScale(),radiusMm,table.enabled,table.relief);
 }
 function studioPreviewSubjectTransform() {
   try {lastPreviewSubjectTransform = studioSubjectTransform();}
@@ -898,7 +1151,7 @@ function framePhotographicCamera() {
   const saved=$("photo-auto-snapshot")?.checked===false,subject=studioSubjectTransform(saved,"exposure");
   const current=studioPhotoCamera(saved).camera,delta=current.eye_m.map((v,i)=>v-current.target_m[i]);
   const radius=Math.hypot(...delta),photoYaw=Math.atan2(-delta[0],delta[2]),photoPitch=Math.asin(delta[1]/radius);
-  const nextDistance=studioFrameDistance({...subject,fovDegrees:photo.lensFov(subject.fovDegrees)},1,photo.lensMinimumFocus());
+  const nextDistance=studioFrameDistance({...subject,fovDegrees:photo.lensFov(subject.fovDegrees),focalLengthM:photo.lensFocalLength(subject.fovDegrees)},1,photo.lensMinimumFocus());
   photo.focusLensAt(nextDistance*subject.unitM);
   const scene=photoCameraFromStudio(photoYaw,photoPitch,nextDistance,subject.unitM,subject.fovDegrees,subject.subjectCenter);
   scene.camera=photo.applyLensCamera(scene.camera);return scene;
@@ -965,6 +1218,11 @@ function rebuildShopMeshes() {
   return geometry;
 }
 function rebuildTable() {
+  const r=studioTableState('studio').relief;
+  if(r){
+    writeReliefRows({data:tables.pbr.data,stride:tables.pbr.table.floats_per_record},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,r);
+    tables.pbr.update();
+  }
   dispose(tableOpaque); const opaque=[]; tableTransparentFaces=[];
   // Free-standing gobos share the existing furniture partition and world-space
   // glass sort, including when their front and back use different materials.
@@ -972,6 +1230,7 @@ function rebuildTable() {
   tableFaces("studio",part=>{
     for(const face of withSceneCategory(part.faces,STUDIO_SCENE_PART_GROUP.table)) {
       face.tabletop=part.id==="slab";
+      if(face.tabletop)face.previewDepthCategory='table';
       table.push(face);
     }
   });
@@ -996,7 +1255,11 @@ function transparentSet(model) {
       const [a,b,c,id,ns,gid=0]=face;
       return copyResponseIdentity(face,[transformPoint(model,a),transformPoint(model,b),transformPoint(model,c),id,ns.map(normal),gid]);
     });
-    dispose(sceneGlass); sceneGlass=transparentMesh([...tableTransparentFaces,...standTransparentFaces,...shopTransparentFaces,...withSceneCategory(faces,'subject')]); sceneGlassKey=key;
+    const replacing=!!importedSceneAsset&&$('scene-placement').value==='replace';
+    dispose(sceneGlass);sceneGlass=transparentMesh([
+      ...(!replacing?tableTransparentFaces:[]),...(!replacing?standTransparentFaces:[]),
+      ...(!replacing?shopTransparentFaces:[]),...withSceneCategory(importedSceneTransparentFaces,'room'),
+      ...withSceneCategory(faces,'subject')]);sceneGlassKey=key;
   }
   return sceneGlass;
 }
@@ -1127,7 +1390,8 @@ export function sceneForPhoto(saved = true,{timedExposure=false}={}) {
   const key=JSON.stringify([saved,timedExposure,builder.lighting,builder.subject,
     builder.geometrySubject,builder.materials.pbr.data,shopEmissionProfiles,
     studioLighting?.strengths.getSolo?.("exposure"),studioSceneRevision,
-    lightField?.responseInformationRequested===true]);
+    lightField?.responseInformationRequested===true,builder.importedScene?.digest,
+    builder.importedScene?.mode,builder.importedScene?.scale]);
   if(key===photoSceneCacheKey)return photoSceneCacheValue;
   const value=buildStudioPhotoFixtures({...builder,rayOriginM:OBJECT_CENTER,shopEmissionProfiles,
     timedExposure,
@@ -1153,30 +1417,40 @@ function refreshResponseSources() {
 // simulation selection, camera change, light edit, GPU work or ray job occurs.
 function captureCurrentStudioScene() {
   const displayed=lastStudioFrame;
-  if(!displayed||displayed.engine!=="visual"||$("preview-engine").value!=="visual")
+  if(!displayed||displayed.engine!=="visual"||!["visual","scene-physics"].includes($("preview-engine").value))
     throw new Error("Current-scene capture needs a displayed Studio scene, not the compiled toy course");
-  if(displayed.revision!==studioSceneRevision||displayed.geometry!==lastGeometry||displayed.lighting!==studioRenderState("studio"))
+  if(displayed.revision!==studioSceneRevision||displayed.geometry!==lastGeometry||
+      !sameStudioTransitionState(displayed.lighting,studioRenderState("studio")))
     throw new Error("Wait for the latest Studio edit to reach its displayed frame before capturing");
   if(yaw!==displayed.orbit?.yaw||pitch!==displayed.orbit?.pitch||distance!==displayed.orbit?.distance||
       studioOrbitTarget.some((v,i)=>v!==displayed.orbit?.target[i]))
     throw new Error("Wait for the current camera movement to reach its displayed frame before capturing");
   if($("debug-coords")?.checked)throw new Error("Switch off coordinate glyphs before capturing the current scene");
   const parts=[],collect=prefix=>part=>parts.push({...part,id:`${prefix}/${part.id}`});
-  if(studioControlValue("checker","studio")) {
-    checkerboardFaces("studio",collect("room"));backdropRollFaces("studio",collect("backdrop"));
+  const replacing=!!importedSceneAsset&&$("scene-placement").value==="replace";
+  if(!replacing){
+    if(studioControlValue("checker","studio")) {
+      checkerboardFaces("studio",collect("room"));backdropRollFaces("studio",collect("backdrop"));
+    }
+    tableFaces("studio",collect("table"));programmerFaces("studio",collect("programmer"));goboFaces("studio",collect("gobo"));
+    buildFixtureFaces(displayed.fixtureRoles,FIXTURE_HOUSING_MAT,collect("fixture"));
+    lightStandFacesForStudio("studio",displayed.fixtureRoles,collect("stand"));
+    backdropSupportFacesForStudio("studio",collect("backdrop-holder"));
+    shopLightFacesForStudio("studio",collect("shop"));
   }
-  tableFaces("studio",collect("table"));programmerFaces("studio",collect("programmer"));goboFaces("studio",collect("gobo"));
-  buildFixtureFaces(displayed.fixtureRoles,FIXTURE_HOUSING_MAT,collect("fixture"));
-  lightStandFacesForStudio("studio",displayed.fixtureRoles,collect("stand"));
-  backdropSupportFacesForStudio("studio",collect("backdrop-holder"));
-  shopLightFacesForStudio("studio",collect("shop"));
+  const scene=sceneGeometry('studio');
+  if(scene)parts.push({id:`imported/${importedSceneAsset.digest}`,bodyId:`imported/${importedSceneAsset.digest}`,
+    closed:false,convex:false,sourceAsset:importedSceneAsset.digest,faces:scene.faces});
   const data=tables.pbr.data.slice(),stride=tables.pbr.table.floats_per_record;
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,displayed.roleColor,displayed.roleStrength);
   writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,shopLightState("studio"),{profiles:shopEmissionProfiles});
   return {revision:studioSceneRevision,state:packStudioScene({channel:"studio",unitM:displayed.subject.unitM,
-    rayOriginM:OBJECT_CENTER,room:displayed.room,parts,pbr:{data,stride},
+    rayOriginM:OBJECT_CENTER,room:replacing?null:displayed.room,parts,pbr:{data,stride},
     subject:{id:"subject",faces:[...lastGeometry.interior,...lastGeometry.glass],model:displayed.model,
       radius:displayed.subject.subjectRadius,motion:displayed.motion,
+      mechanics:{mass:structuredClone(lastMass),contact:{
+        friction:+$("sim-mu").value,restitution:+$("sim-e").value,
+        frequency:+$("sim-omega").value,rollingResistance:+$("sim-roll").value}},
       phong:{interiorCount:lastGeometry.interior.length,glassCount:lastGeometry.glass.length,bubbles:structuredClone(lastGeometry.bubbles??[])}},
     camera:{view:displayed.view,fovDegrees:displayed.fovDegrees,aspect:displayed.aspect,tilt_shift:displayed.tilt_shift},
     authoring:{object:captureObjectSnapshot(),lighting:displayed.lighting}})};
@@ -1195,6 +1469,7 @@ function syncMaterial() {
   opticalControls?.refresh();
 }
 function rebuild(options = {}) {
+  if ($("base-shape").value === "obj") $("photo-sphere-coverage").value = "mesh";
   // Initial geometry construction must not discard a resumed finished photo.
   if (options.invalidatePhoto !== false && !applyingObject) { photo.stale(); objectEdited(); }
   const design=readSubjectDesign();
@@ -1231,6 +1506,10 @@ function rebuild(options = {}) {
   reportMass(geometry);
 }
 function controls() {
+  if(phongExposure){
+    const showExposure=()=>{$("phong-exposure-out").value=Number(phongExposure.value)+" EV";};
+    phongExposure.addEventListener("input",showExposure);showExposure();
+  }
   const skipPhotoInvalidation=new Set(["object-name","saved-object","obj-asset","obj-file","obj-mtl","layer","preview-engine","preview-camera","preview-motion",
     "preview-axis","preview-hz","preview-phase","preview-arc","inertia-lock","roll-force-x","roll-force-z"]);
   const designChanged=(event)=>{
@@ -1330,11 +1609,13 @@ function controls() {
     chaseCamera.clear();
     $("chase-recenter").disabled=!isMarbleChase();
     $("preview-camera").disabled=$("preview-engine").value!=="particle";
-    $("drive-pad").hidden=$("preview-engine").value!=="particle";
-    if($("preview-engine").value==="particle") {
+    $("drive-pad").hidden=!["particle","scene-physics"].includes($("preview-engine").value);
+    if($("preview-engine").value==="scene-physics") {
+      startScenePhysics();
+    } else if($("preview-engine").value==="particle") {
       sim.status="Loading compiled particle and native containing case…";simStatus();
       startSim().catch((error)=>{sim.status=`Particle simulation unavailable: ${error.message||error}`;simStatus();});
-    } else {drive.direction="neutral";drive.input?.clear();driveGravity();sim.runtime?.sync(null);sim.status="Visual preview (cheap): object motion only";simStatus();}
+    } else {drive.direction="neutral";drive.input?.clear();driveGravity();stopScenePhysics().catch(console.error);sim.runtime?.sync(null);sim.status="Visual preview: object motion only";simStatus();}
   });
   $("preview-camera").addEventListener("change",()=>{
     chaseCamera.clear();driveGravity();
@@ -1349,7 +1630,7 @@ function controls() {
     }
   });
   drive.input=bindMarbleDriveInput(canvas,{
-    enabled:()=>$("preview-engine").value==="particle",
+    enabled:()=>["particle","scene-physics"].includes($("preview-engine").value),
     onChange:axes=>{
       drive.keyboard=axes;
       if(axes.some(Boolean)&&$("preview-motion").value!=="off") {
@@ -1428,7 +1709,7 @@ function controls() {
       const focusM = Math.hypot(...camera.eye_m.map((v,i)=>v-camera.target_m[i]));
       photo.focusLensAt(focusM,{camera,custom:true});
       $("photo-camera").value = "studio";
-      photo.status(`Custom analytical focus set to the camera target at ${(focusM*1000).toFixed(2)} mm; camera and aperture are unchanged. This does not certify a real lens or autofocus through glass.`);
+      photo.status(`${camera.optical_mode==="compound-four-group"?"Physical four-group":"Custom analytical"} focus set to the camera target at ${(focusM*1000).toFixed(2)} mm; camera and aperture are unchanged. This does not certify focus through glass.`);
       liveRay?.cameraChanged();
     } catch (error) {photo.status(error.message);}
   });
@@ -1448,7 +1729,7 @@ function controls() {
     try {
       if(isMarbleChase()){chaseCamera.recenter(performance.now()/1000);driveGravity();return;}
       const subject = studioSubjectTransform(false, "studio");
-      const framed = {...subject, fovDegrees:photo.lensFov(subject.fovDegrees)};
+      const framed = {...subject, fovDegrees:photo.lensFov(subject.fovDegrees), focalLengthM:photo.lensFocalLength(subject.fovDegrees)};
       const nextDistance = studioFrameDistance(framed, Math.min(1, canvas.clientWidth / canvas.clientHeight), photo.lensMinimumFocus());
       if(photographicCameraBinding.followUser)photo.focusLensAt(nextDistance * subject.unitM);
       studioOrbitTarget = studioDisplayedSubjectCenter(subject,rollState?.position??null);
@@ -1559,12 +1840,38 @@ function controls() {
   for(const eventName of ["input","change"]) $("view").closest("main").querySelector("aside")
     .addEventListener(eventName,designChanged,true);
 }
-function frame(now=0) {
-  const dt=exposureClock.active?exposureClock.dt:(lastFrame?Math.min(0.025,(now-lastFrame)/1000):0);
+async function frame(now=0) {
+  const simOn=$("preview-engine").value==="particle";
+  const recording=phongCapture.lockstep;
+  const recordingRuntime=recording?(simOn&&sim.runtime?.ready?sim.runtime:
+    $("preview-engine").value==="scene-physics"&&scenePhysics.active?.runtime.ready?
+      scenePhysics.active.runtime:null):null;
+  if(phongRecordingClock?.runtime && (!recording||phongRecordingClock.runtime!==recordingRuntime))
+    phongRecordingClock.runtime.endLockstep();
+  if(!recording)phongRecordingClock=null;
+  else if(!phongRecordingClock)phongRecordingClock={modelNow:now/1000,runtime:null};
+  let recordingSample=null;
+  if(recording)try {
+    if(recordingRuntime){
+      if(!recordingRuntime.lockstep)await recordingRuntime.beginLockstep();
+      phongRecordingClock.runtime=recordingRuntime;
+      const sample=await recordingRuntime.stepLockstep();
+      phongRecordingClock.modelNow=sample.modelSeconds;
+      recordingSample={...sample,sourceDigest:recordingRuntime.rec?.source_digest??null};
+    }else {
+      phongRecordingClock.modelNow+=1/phongCapture.state.fps;
+      recordingSample={modelSeconds:phongRecordingClock.modelNow};
+    }
+  }catch(error){
+    phongRecordingClock?.runtime?.endLockstep();phongRecordingClock=null;
+    phongCapture.fail(error);sim.status=`Frame recording stopped: ${error.message||error}`;simStatus();
+  }
+  const dt=exposureClock.active?exposureClock.dt:phongRecordingClock?
+    (recordingRuntime?recordingRuntime.snap*recordingRuntime.manifest.law.dt:1/phongCapture.state.fps):
+    (lastFrame?Math.min(0.025,(now-lastFrame)/1000):0);
   lastFrame=now;
   if(exposureClock.active)exposureClock.modelNow+=dt;
-  const sceneNow=exposureClock.active?exposureClock.modelNow*1000:now;
-  const simOn=$("preview-engine").value==="particle";
+  const sceneNow=exposureClock.active?exposureClock.modelNow*1000:phongRecordingClock?phongRecordingClock.modelNow*1000:now;
   if(simOn&&sim.runtime?.ready) {
     if(drive.active&&drive.yaw!==driveViewYaw())driveGravity();
     sim.runtime.frame(sceneNow/1000);
@@ -1575,7 +1882,28 @@ function frame(now=0) {
         sim.status=`Compiled toy course · physical Flip ${turn.seconds.toFixed(2)} s about ${turn.axis.toUpperCase()} · physical angular mesh pose`;simStatus();}
     }
   }
-  if(!simOn&&dt>0 && rollState && rollProps?.validForRoll && !$("inertia-lock").checked) {
+  if($("preview-engine").value==="scene-physics"&&scenePhysics.active)try {
+    const active=scenePhysics.active,runtime=active.runtime;
+    if(drive.active&&drive.yaw!==driveViewYaw())driveGravity();
+    if(active.capture.revision!==studioSceneRevision)throw new Error("Studio geometry or lighting changed during the compiled run");
+    if(!runtime.ready||runtime.error)throw new Error(runtime.error||"Compiled physics stopped");
+    runtime.frame(sceneNow/1000);
+    if(runtime.shown!==active.shown){
+      const step=runtime.shown*runtime.snap;
+      const sample=studioDisplayedRuntimePose(active.capture,active.frame,runtime);
+      // The same Studio mesh buffers stay resident. Only its authored model
+      // transform changes to the compiled, recorded pose. Full transformed
+      // triangles are made on demand for ray/checkpoint export, not uploaded
+      // and read back on every displayed physics frame.
+      active.model=sample.model;active.shown=runtime.shown;
+      scenePhysics.status=`Compiled full-scene motion · frame ${runtime.shown} · step ${step}`;simStatus();
+    }
+  }catch(error){
+    scenePhysics.status=`Full-scene physics stopped: ${error.message||error}`;
+    sim.status=scenePhysics.status;
+    $("preview-engine").value="visual";await stopScenePhysics();simStatus();
+  }
+  if(!simOn&&$("preview-engine").value!=="scene-physics"&&dt>0 && rollState && rollProps?.validForRoll && !$("inertia-lock").checked) {
     try {rollState=rollingStep(rollState,rollProps,[+$("roll-force-x").value/1000,0,+$("roll-force-z").value/1000],
       dt,+$("radius-mm").value/1000);
       $("roll-status").textContent=`Rolling · angular speed ${Math.hypot(...rollState.angularVelocity).toFixed(2)} rad/s · contact force ${Math.hypot(...rollState.contactForce).toFixed(3)} N`;
@@ -1586,8 +1914,10 @@ function frame(now=0) {
   let dofActive=false,secondaryActive=false;
   const ordinaryPrimary=P;
   const wantsSecondary=!!(P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked);
-  if(P&&interior&&$("studio-dof")?.checked)try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
-  catch(error){$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);}
+  const recordingLens=phongCapture.trackingLens;
+  // The lens pass always runs: an aperture always dims, even when its blur preview is off.
+  if(P&&interior&&studioDof)try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
+  catch(error){$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);if(recordingLens)phongCapture.fail(error);}
   try {
   if(wantsSecondary) {
     P=fieldPrimary;
@@ -1602,6 +1932,8 @@ function frame(now=0) {
   else gl.clearColor(0.035,0.075,0.12,1);
   gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
   if (P && interior) {
+    refreshSceneMesh();
+    const replacingScene=!!importedSceneAsset&&$('scene-placement').value==='replace';
     const follow=isMarbleChase();
     let cameraDistance=simOn?Math.max(distance,7):distance;
     const baseView=multiply(translate(-cameraDistance),multiply(rotateX(pitch),rotateY(yaw)));
@@ -1610,7 +1942,7 @@ function frame(now=0) {
     // including player/chase mode. Saved photo-camera controls stay unchanged.
     const roll=rollState?rotateQuaternion(rollState.orientation):identity();
     const subjectPosition=studioDisplayedSubjectCenter(subject,rollState?.position??null);
-    if(!simOn)studioOrbitTarget=[...subjectPosition];
+    if(!simOn)studioOrbitTarget=importedSceneAsset?[...sceneGeometry().frame.center]:[...subjectPosition];
     let object=multiply(translate3(...subjectPosition),multiply(roll,scale3(subject.subjectRadius)));
     const angle=previewMotionAngle($("preview-motion").value,+$("preview-hz").value,+$("preview-phase").value,+$("preview-arc").value,sceneNow/1000);
     const axis=$("preview-axis").value;
@@ -1636,22 +1968,42 @@ function frame(now=0) {
       epoch:sim.epoch,steering:drive.active,autoHeading:$("preview-camera").value==="marble"}):null;
     if(chase)cameraDistance=chase.distance;
     const view=chase?chaseViewMatrix(chase):simOn?baseView:chaseViewMatrix(controlledStudioPose());
+    if($("preview-engine").value==="scene-physics"&&scenePhysics.active)object=scenePhysics.active.model;
     const mv=multiply(view,simOn?object:multiply(object,preview));
     gl.useProgram(P);
     let dofCamera=dofCameraFromView(view,{unitM:subject.unitM,targetDistance:cameraDistance,
       fovDegrees:simOn?360/7:subject.fovDegrees});
     let opticsError=null;
-    try {dofCamera=photo.applyLensCamera(dofCamera,w/h);lastDofOptics={fov_degrees:dofCamera.fov_degrees,
-      focus_distance_m:dofCamera.focus_distance_m,aperture_radius_m:dofCamera.aperture_radius_m};}
+    const resolvedOptics=camera=>({fov_degrees:camera.fov_degrees,focus_distance_m:camera.focus_distance_m,
+      aperture_radius_m:camera.aperture_radius_m,film_irradiance_ratio:camera.film_irradiance_ratio});
+    try {dofCamera=photo.applyLensCamera(dofCamera,w/h);lastDofOptics=resolvedOptics(dofCamera);}
     catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
-    dofCamera=autofocus.camera(dofCamera);
+    if(recordingLens){
+      if(opticsError)throw Error(opticsError);
+      const center=particleWorld??(scenePhysics.active?.model.slice(12,15)??subjectPosition);
+      const model=simOn?particleObjects[0]:multiply(object,preview);
+      dofCamera=phongCapture.recordingCamera({camera:dofCamera,view,subjectCenterM:center.map(x=>x*subject.unitM),
+        subjectPointM:local=>transformPoint(model,local).map(x=>x*subject.unitM),
+        subjectGeometry:simOn?null:lastGeometry});
+    }else dofCamera=autofocus.camera(dofCamera);
+    // Autofocus and recorded shots move the focus: the lens moves with it, so the field and
+    // the light on the film follow the focus actually used for this frame.
+    if(dofCamera.focal_length_m&&!opticsError){
+      try{dofCamera=cameraWithBack(dofCamera,dofCamera.camera_back??null,w/h);lastDofOptics=resolvedOptics(dofCamera);}
+      catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
+    }
     const viewFovDegrees=dofCamera.fov_degrees;
+    // A projection family other than rectilinear: Phong draws the wider, unshifted rectilinear
+    // source the lens pass resamples. Frame records keep the camera's own fov_degrees.
+    let phongWarp=null;
+    try{phongWarp=dofActive&&!opticsError?phongProjectionWarp(dofCamera,w/h):null;}catch(error){opticsError=error.message;}
+    const phongCamera=phongWarp?{...dofCamera,tilt_shift:[0,0]}:dofCamera,phongFovDegrees=phongWarp?.sourceFovDegrees??viewFovDegrees;
     const clip=studioCameraClip(subject,cameraDistance,studioRoomBounds(studioRoomScale(),studioFloorDrop()),studioOrbitTarget);
     const viewFar=simOn?30:clip.far,viewNear=chase?Math.min(.01,chase.radius*.2):simOn ? .01 : clip.near;
     let drawingProgram=P;
     const setTransform=(matrix)=>{ gl.uniformMatrix4fv(loc(drawingProgram,"uMV"),false,matrix);
-      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(shiftedProjection(perspective(w/h,viewFovDegrees,
-        viewFar,viewNear),dofCamera),matrix)); };
+      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(shiftedProjection(perspective(w/h,phongFovDegrees,
+        viewFar,viewNear),phongCamera),matrix)); };
     const opaqueDraws=[],transparentDraws=[];
     let scalarFieldActive=false;
     const setFieldCategory=category=>{
@@ -1677,7 +2029,8 @@ function frame(now=0) {
     };
     const drawGlassMesh=(resource,matrix,sorted=true,category=null)=>{
       if(!resource?.count)return;
-      if(secondaryActive){transparentDraws.push({resource,matrix,sorted,category});return;}
+      if(secondaryActive||dofActive)transparentDraws.push({resource,matrix,sorted,category});
+      if(secondaryActive)return;
       setTransform(matrix);if(sorted)drawOwnedTransparent(resource,matrix,category);
       else drawOwnedMesh(resource,category);
     };
@@ -1687,7 +2040,12 @@ function frame(now=0) {
     // move with the camera. Positions/colours shared with studioLightRig()
     // via computeFixtureRoles()/ROOM_FIXTURES so the ray-traced photo
     // bridge renders the identical rig, not an independently-guessed one.
-    const {fixtureRoles, roleColor, roleStrength}=computeFixtureRoles(simOn&&particleWorld?particleWorld:[object[12],object[13],object[14]]);
+    // Rigid physics moves the subject inside the captured static Studio.
+    // Re-aiming the fixtures at its moving COM also rebuilds their housings
+    // and stands, silently changing the rendered collision environment.
+    const lightTarget=scenePhysics.active?.capture.state.subject.position??
+      (simOn&&particleWorld?particleWorld:[object[12],object[13],object[14]]);
+    const {fixtureRoles, roleColor, roleStrength}=computeFixtureRoles(lightTarget);
     const manualFlash=triggerGrid?.levels(performance.now());
     if(manualFlash)for(let i=0;i<roleStrength.length;i++)if(manualFlash.active.has(`studio:${i}`))
       roleStrength[i]*=manualFlash.gains[`studio:${i}`]??0;
@@ -1751,7 +2109,7 @@ function frame(now=0) {
       gl.uniform3fv(loc(P,`uLightSpotDir[${i}]`),lightSpotDir[i]);
       gl.uniform2fv(loc(P,`uLightSpotCone[${i}]`),lightSpotCone[i]);
     }
-    field(P,"uLightCalibration",1); field(P,"uExposure",1); field(P,"uFieldGain",0);
+    field(P,"uLightCalibration",1); field(P,"uExposure",2**Number(phongExposure?.value??0)); field(P,"uFieldGain",0);
     if(!secondaryActive&&lightField?.hasReceivers)scalarFieldActive=lightField.bind(P,view,subject.unitM,OBJECT_CENTER);
     field(P,"uAmbientFloorGain",0); // no invisible indirect-light floor: pure emitter lighting only
     gl.uniformMatrix3fv(loc(P,"uCatCcmMatrix"),false,new Float32Array([1,0,0,0,1,0,0,0,1]));
@@ -1760,22 +2118,28 @@ function frame(now=0) {
     integer(P,"uShadowEnabled",0); integer(P,"uShadowLightCount",0);
     gl.uniformMatrix4fv(loc(P,"uShadowMatrices[0]"),false,identity());
     gl.vertexAttribI4i(4,0,0,0,0); gl.vertexAttribI4i(5,1,0,0,0); gl.vertexAttrib3f(6,0,0,0); gl.vertexAttrib2f(3,0,0);
+    gl.vertexAttribI4ui(7,0,0,0,0);
     gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND); gl.depthMask(true);
-    if (!simOn && tableOpaque?.count) {
+    if (!simOn&&!replacingScene&&tableOpaque?.count) {
       drawOpaqueMesh(tableOpaque,view);setTransform(mv);
     }
-    if(standOpaque?.count) {
+    if(!replacingScene&&standOpaque?.count) {
       drawOpaqueMesh(standOpaque,view);setTransform(mv);
     }
     if (simOn&&sim.cageOpaque) {
       drawOpaqueMesh(sim.cageOpaque,multiply(view,caseM));setTransform(mv);
-    } else if (!simOn&&studioControlValue("checker") && checkerMesh) {
+    } else if (!simOn&&!replacingScene&&studioControlValue("checker") && checkerMesh) {
       drawOpaqueMesh(checkerMesh,view,false,STUDIO_SCENE_PART_GROUP.room);
       if (backdropMesh && backdropMesh.count) {
         drawOpaqueMesh(backdropMesh,view,false,STUDIO_SCENE_PART_GROUP.backdrop);
       }
       setTransform(mv);
+    }
+    if(importedSceneMesh?.count){
+      integer(P,"uEnableEmissionDirect",1);
+      drawOpaqueMesh(importedSceneMesh,view,false,STUDIO_SCENE_PART_GROUP.room);
+      integer(P,"uEnableEmissionDirect",0);setTransform(mv);
     }
     // Real emissive light-fixture geometry: visible quads, sized and shaped
     // per photographic role, each with its own PBR row (not shared) so its
@@ -1814,8 +2178,8 @@ function frame(now=0) {
     // (fixed room constants, or the live camera axis for fill), exactly
     // like the checkerboard backdrop and the marble itself -- drawn with
     // the same `view` matrix, not an identity-transform shortcut.
-    drawOpaqueMesh(fixtureMeshes,view,true,STUDIO_SCENE_PART_GROUP.fixture);
-    if(shopOpaque?.count)drawOpaqueMesh(shopOpaque,view,true);
+    if(!replacingScene)drawOpaqueMesh(fixtureMeshes,view,true,STUDIO_SCENE_PART_GROUP.fixture);
+    if(!replacingScene&&shopOpaque?.count)drawOpaqueMesh(shopOpaque,view,true);
     integer(P,"uEnableEmissionDirect",0);
     setTransform(mv);
     if(haveParticle) for(const model of simOn?particleObjects:[object]) {
@@ -1826,7 +2190,7 @@ function frame(now=0) {
       gl.disable(gl.BLEND);gl.depthMask(true);
       drawOpaqueMesh(glassOpaque,modelView,false,simOn?null:"subject");
       gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
-      if(!simOn&&(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length)) {
+      if(!simOn&&(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||importedSceneTransparentFaces.length)) {
         drawGlassMesh(transparentSet(multiply(object,preview)),view);
       } else drawGlassMesh(glass,modelView,true,simOn?null:"subject");
     }
@@ -1850,9 +2214,26 @@ function frame(now=0) {
             if(sorted)drawOwnedTransparent(resource,matrix,category);else drawOwnedMesh(resource,category);}}});
       drawingProgram=P;gl.useProgram(P);setTransform(mv);
     }
+    if(dofActive&&transparentDraws.length) {
+      // The color pass blended glass without writing depth. Give the lens its
+      // nearest visible glass depth instead of the opaque table behind it.
+      // This depth-only pass does not alter any of the finished glass colors.
+      const priorDepthFunc=gl.getParameter(gl.DEPTH_FUNC),priorColorMask=gl.getParameter(gl.COLOR_WRITEMASK);
+      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.BLEND);
+      gl.colorMask(false,false,false,false);gl.depthMask(true);
+      try {
+        for(const {resource,matrix} of transparentDraws) {
+          setTransform(matrix);gl.bindVertexArray(resource.vao);
+          gl.drawArrays(gl.TRIANGLES,0,resource.count);
+        }
+      } finally {
+        gl.bindVertexArray(null);gl.colorMask(...priorColorMask);gl.depthFunc(priorDepthFunc);
+      }
+    }
     gl.depthMask(true); gl.disable(gl.BLEND); gl.bindVertexArray(null);
     const lighting=studioRenderState("studio");
-    if(lastStudioFrame&&(lastStudioFrame.geometry!==lastGeometry||lastStudioFrame.lighting!==lighting))studioSceneRevision++;
+    if(lastStudioFrame&&(lastStudioFrame.geometry!==lastGeometry||
+        !sameStudioTransitionState(lastStudioFrame.lighting,lighting)))studioSceneRevision++;
     const mode=$("preview-motion").value,rollLocked=$("inertia-lock").checked;
     // Reuse rollingStep's existing no-slip velocity at the displayed angular
     // state. Visual preview motion has no native velocity handoff yet.
@@ -1860,20 +2241,26 @@ function frame(now=0) {
     const motion={mode,axis,angle,roll:rollState?structuredClone(rollState):null,rollLocked,age:0,
       velocityM:mode==="off"?[-r*omega[2],0,r*omega[0]]:null,
       angularVelocity:mode==="off"?[...omega]:null};
-    lastStudioFrame={revision:studioSceneRevision,engine:simOn?"particle":"visual",geometry:lastGeometry,lighting,
+    lastStudioFrame={revision:studioSceneRevision,engine:simOn?"particle":scenePhysics.active?"scene-physics":"visual",geometry:lastGeometry,lighting,
       subject,model:simOn?null:multiply(object,preview),view,fovDegrees:viewFovDegrees,aspect:w/h,tilt_shift:dofCamera.tilt_shift,fixtureRoles,roleColor,roleStrength,
       orbit:{yaw,pitch,distance,target:[...studioOrbitTarget]},
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
     if(dofActive)try {
-      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar});
-      dofStatus(opticsError?`Showing last valid Phong optics: ${opticsError}`:
-        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Opaque-depth approximation; 64 px blur-radius limit.`);
-    }catch(error){studioDof.cancel();$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);}
+      const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEye.gain(film);
+      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,warp:phongWarp});
+      meterViewerEye(recordingLens);
+      const lightText=film>0?`Film light ${Math.log2(film).toFixed(2)} stops of scene radiance (π a²/v²${dofCamera.working_f_number?`, working f/${dofCamera.working_f_number.toFixed(2)}`:""}); viewer's eye ${(viewerEye.stops??0).toFixed(2)} stops, ${viewerEye.adapting&&!recordingLens?"adapting":"held"}.`:"No pupil: no light reaches the film.";
+      const eyeStatus=$("viewer-eye-status");if(eyeStatus&&eyeStatus.textContent!==lightText)eyeStatus.textContent=lightText;
+      const warpText=phongWarp?` Preview resampled to the ${phongWarp.projection} projection from a ${phongWarp.sourceFovDegrees.toFixed(1)}° rectilinear draw${phongWarp.beyond?"; directions more than 80° off axis stay dark here (the rays still reach them)":""}.`:"";
+      dofStatus((opticsError?`Showing last valid Phong optics: ${opticsError}`:blur?
+        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Nearest-surface depth; 64 px blur-radius limit.`:
+        "Phong DOF blur off; the aperture still sets the light on the film. Photos and live rays retain their lens settings.")+warpText);
+    }catch(error){studioDof.cancel();$("studio-dof").checked=false;if(recordingLens)throw error;dofStatus(`Phong DOF unavailable: ${error.message}`);}
     else if(!$("studio-dof")?.checked&&!$("studio-dof-status")?.textContent.startsWith("Phong DOF unavailable"))dofStatus("Phong DOF off. Photos and live rays retain their lens settings.");
-    if(dofActive && !opticsError)autofocus.frame(dofCamera);
+    if(dofActive && $("studio-dof")?.checked && !opticsError && !recordingLens)autofocus.frame(dofCamera);
   }
     // Copies the finished primary/secondary/DOF output, never the ray overlay.
-    if(P&&interior)phongCapture.frame();
+    if(P&&interior)await phongCapture.frame(recordingSample);
     if(message.textContent.startsWith('Studio preview unavailable: '))message.textContent='';
   } catch(error) {
     autofocus.cancel(`Autofocus stopped: ${error.message}`);
@@ -1888,7 +2275,7 @@ async function boot() {
   try {
     if (!gl) return;
     const [vertex,fragment,assets]=await Promise.all([
-      fetch("shaders/base_material.webgl.vert.glsl").then((r)=>{ if(!r.ok) throw Error(`vertex shader ${r.status}`); return r.text(); }),
+      fetch("shaders/base_material.webgl.studio.vert.glsl").then((r)=>{ if(!r.ok) throw Error(`vertex shader ${r.status}`); return r.text(); }),
       fetch("shaders/base_material.webgl.shadow.frag.glsl").then((r)=>{ if(!r.ok) throw Error(`fragment shader ${r.status}`); return r.text(); }),
       fetch("assets.json").then((r)=>{ if(!r.ok) throw Error(`materials ${r.status}`); return r.json(); })]);
     loading?.initializing("Marble Studio shaders and materials");
@@ -1934,7 +2321,7 @@ async function boot() {
     {
       const texStride=tables.texstack.table.floats_per_record;
       const texBase=(slot)=>(FIXTURE_MAT_BASE+slot)*texStride;
-      for (let slot=0;slot<STUDIO_RUNTIME_MATERIAL_ROWS;slot++) {
+      for (let slot=0;slot<STUDIO_RELIEF_MATERIAL_BASE;slot++) {
         const b=texBase(slot);
         for (let i=0;i<texStride;i++) tables.texstack.data[b+i]=0;
         tables.texstack.data[b+0]=-1; tables.texstack.data[b+1]=-1; tables.texstack.data[b+3]=-1; // emit/color/remit layer: no UV texture
@@ -1948,6 +2335,9 @@ async function boot() {
       }
       tables.texstack.update();
     }
+    const ph=tables.phong,phStride=ph.table.floats_per_record;
+    for(let i=0;i<16;i++)ph.data.copyWithin((FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE+i)*phStride,ids.white_plaster*phStride,(ids.white_plaster+1)*phStride);
+    ph.update();
     const names=Object.keys(ids).filter((name)=>Number.isInteger(ids[name])).sort();
     for (const [select,initial] of [["shell","marble_clear_glass"],["confetti-material","metal_gold"],["mark-material","metal_gold"],["backdrop-material","stone_onyx"],
       ["floor-material-a","white_plaster"],["floor-material-b","white_plaster"],

@@ -1472,6 +1472,48 @@ def _formal_storage_is_mutated(callee_graph: Any, parameter: str) -> bool:
     )
 
 
+def _aggregate_is_tuple_value(caller_graph: Any, actual_id: int) -> bool:
+    """Whether an aggregate is a tuple at every level of its member ledger.
+
+    Read from each level's concorded ``SOURCE_VALUE_CLASS`` cell, never from
+    ``aggregate_kind``: a member-split formal is stamped ``"tuple"`` whatever
+    its actual was (``_apply_callsite_aggregate_descriptors``), while its
+    class cell is the actual's own, carried over the call or capture edge
+    (``call actual ...`` / ``closure capture from exact parent binding``).
+    A level with no class cell, or any other class, proves nothing.  A member
+    that is not itself an aggregate is bound by its own identity and is not
+    judged here.
+    """
+
+    from ..common.tensors.topological_reducer import _source_numeric_scope
+    from .concordance_declarations import SOURCE_VALUE_CLASS
+    from .identity_concordance import current_identity_book
+
+    page = current_identity_book().page(SOURCE_VALUE_CLASS)
+    scope = _source_numeric_scope(caller_graph)
+    pending = [int(actual_id)]
+    seen: set[int] = set()
+    while pending:
+        value_id = pending.pop()
+        if value_id in seen:
+            continue
+        seen.add(value_id)
+        fact = page.latest((scope, value_id))
+        if not (
+            isinstance(fact, tuple) and fact
+            and str(fact[0]) == "builtins.tuple"
+        ):
+            return False
+        attributes = caller_graph.nodes.get(value_id, {}).get("attributes") or {}
+        for leaf in map(int, attributes.get("aggregate_leaf_value_ids", ())):
+            member = caller_graph.nodes.get(leaf, {}).get("attributes") or {}
+            if member.get("aggregate_kind") or member.get(
+                "aggregate_leaf_value_ids"
+            ):
+                pending.append(leaf)
+    return True
+
+
 def _aggregate_binds_by_member(
     caller_graph: Any, actual_id: int, callee_graph: Any, parameter: str,
     call_id: int | None = None,
@@ -1518,6 +1560,22 @@ def _aggregate_binds_by_member(
         and (call_id is None or int(call) != int(call_id))
         for call, argument in _call_escaped_argument_edges(caller_graph)
     )
+    # Program: Studio ``convex_triangle_sat``'s ``def interval(points)``,
+    # which captures ``unit = (x, y, z)`` and passes it to ``_dot`` at two
+    # call sites (``low = high = _dot(points[0], unit)`` and, in the loop,
+    # ``_dot(points[point_index], unit)``).  Wrong record: each ``_dot`` call
+    # saw ``unit`` escape into the other one, so ``b`` was bound whole, with
+    # no member descriptors; ``_dot`` then stated no return, ``interval``
+    # returned ``(None, None)`` and the caller's ``low, high = interval(...)``
+    # projection was refused as an unresolved host scalar (value 185).  The
+    # escape rule above exists because another callee may CHANGE a list; the
+    # mutation survey already states that only a mutable collection can be
+    # changed by a call (``_mutated_sequence_node_ids``).  Rule: an aggregate
+    # whose concorded source class is ``builtins.tuple`` at every level of
+    # its member ledger is a value no callee can change, so its leaves are
+    # its contents at this call and after it wherever else it is passed.
+    if escapes_elsewhere and _aggregate_is_tuple_value(caller_graph, actual_id):
+        escapes_elsewhere = False
     return not (
         escapes_elsewhere
         or int(actual_id) in _mutated_sequence_node_ids(
@@ -8782,6 +8840,18 @@ def _build_shell_hierarchy_plan(
             _fixed_width_row_width(int(value_id))
             record = _value_shape_dtype(value_id)
             node = graph.G.nodes.get(int(value_id), {})
+            if node.get("type") == "Input" and (
+                node.get("attributes") or {}
+            ).get("binding_kind") == "loop":
+                from .resident_sequence_materialization import appended_pair_target_reads
+
+                pair_target = appended_pair_target_reads(graph, int(value_id))
+                if pair_target:
+                    _sequence, _loop, _induction, member_reads = pair_target
+                    return (record[0], (), "opaque_ref"), _dtype_producer_cells(
+                        graph, int(value_id),
+                        *(cell for _result, _ordinal, sources in member_reads for cell in sources),
+                    )
             local_declaration = (node.get("attributes") or {}).get("local_scalar_annotation")
             if local_declaration is not None:
                 # The lexical annotation's settled physical receipt owns the
@@ -25268,13 +25338,20 @@ def _descriptor_from_callsite_receipt(receipt: Any) -> dict[str, Any] | None:
 
 
 def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
-    """Derive nested-zip target descriptors from exact return-member cells."""
+    """Derive exact eager comprehension and zip target descriptors."""
 
-    from .concordance_declarations import CALLSITE_RETURN_MEMBER
+    from .concordance_declarations import CALLSITE_RETURN_MEMBER, SEQUENCE_ROW_LAYOUT
     from .identity_concordance import (
-        current_identity_book, record_shape_transformation, shape_scope_of,
+        SHAPE_STATE_PAGE, committed_sequence_row_layout, concordant_shape_transformation_state,
+        current_identity_book, invalidate_sequence_row_layout,
+        record_shape_transformation, shape_scope_of,
     )
-    from .loop_composer import exact_zip_projected_iterable_bindings
+    from .loop_composer import exact_zip_projected_iterable_bindings, exact_enumerate_row_binding
+    from .resident_sequence_materialization import (
+        appended_pair_comprehension_targets, appended_pair_member_reads, commit_appended_pair_layout,
+        committed_appended_pair_sequences, tensor_row_iteration_targets,
+    )
+    from .process_graph_facts import operands
 
     G = graph.G
     scope = shape_scope_of(graph)
@@ -25284,7 +25361,92 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     )
     book = current_identity_book()
     page = book.page(CALLSITE_RETURN_MEMBER)
+    layout_page = book.page(SEQUENCE_ROW_LAYOUT)
+    shape_page = book.page(SHAPE_STATE_PAGE)
     posted = 0
+    # A resident rank-two tensor already declares each row's scalar storage.
+    # Preserve that exact width through authored ``for a,b,c in faces`` and
+    # comprehension targets; no provisional Python-int/float widening.
+    for node,data in G.nodes(data=True):
+        selected=tensor_row_iteration_targets(graph,int(node))
+        if not selected:
+            continue
+        source,members=selected
+        descriptor=_tensor_descriptor(graph,source)
+        if not isinstance(descriptor,Mapping):
+            continue
+        shape=tuple(descriptor.get("shape") or ())
+        dtype=str(descriptor.get("dtype") or "")
+        if (int(descriptor.get("rank",len(shape)))!=2 or len(shape)!=2 or
+                shape[1]!=len(members) or dtype in {"","None","unknown"}):
+            continue
+        source_value=int(G.nodes[source].get("value_id",source))
+        source_state=book.latest_ref(SHAPE_STATE_PAGE,(scope,source_value))
+        if source_state is None:
+            continue
+        state={"shape":(),"dtype":dtype,"rank":0}
+        for ordinal,(target,sources) in enumerate(members):
+            causes=(source_state,*sources)
+            if concordant_shape_transformation_state(scope,target)!=((),dtype,0,"static",None):
+                _invalidate_tensor_descriptor_dependents(
+                    graph,(target,),"tensor_row_iteration_target",source_cells=causes)
+            record_shape_transformation(
+                scope,source_value,scope,target,stage="projected_iterable_type",
+                operation="tensor_row_member",source_state=descriptor,target_state=state,
+                role=f"column:{ordinal}",source_cells=causes)
+            posted+=1
+    for node, data in G.nodes(data=True):
+        if not isinstance(data.get("expr_obj"), ast.ListComp):
+            continue
+        selected = appended_pair_comprehension_targets(graph, int(node))
+        if not selected:
+            continue
+        source, members = selected
+        owner = int(data.get("value_id", node))
+        layout_row = (scope, owner)
+        layout = book.latest_ref(SEQUENCE_ROW_LAYOUT, layout_row)
+        previous_layout = layout_page.latest(layout_row)
+        former_owner_state = book.latest_ref(SHAPE_STATE_PAGE, layout_row)
+        descriptor_owned_layout = (
+            layout is not None and former_owner_state is not None
+            and isinstance(previous_layout, tuple)
+            and len(previous_layout) == 3
+            and previous_layout[2] == "tensor descriptor transformation path"
+            and former_owner_state in {cause for cause, _stage in book.edges_into(layout)}
+        )
+        changed = []
+        for ordinal, (target, sources) in enumerate(members):
+            previous = concordant_shape_transformation_state(scope, target)
+            state = {"shape": (), "dtype": "int64", "rank": 0}
+            if previous != ((), "int64", 0, "static", None):
+                _invalidate_tensor_descriptor_dependents(
+                    graph, (target,), "appended_pair_comprehension_target", source_cells=sources,
+                )
+                changed.append(target)
+            record_shape_transformation(
+                scope, ("yield_row", source, ordinal), scope, target,
+                stage="projected_iterable_type", operation="projected_iterable_member",
+                source_state=state, target_state=state, role=f"column:{ordinal}", source_cells=sources,
+            )
+            posted += 1
+        owner_withdrawal = shape_page.latest(layout_row)
+        if (
+            changed and descriptor_owned_layout
+            and book.latest_ref(SHAPE_STATE_PAGE, layout_row) != former_owner_state
+            and isinstance(owner_withdrawal, tuple)
+            and owner_withdrawal[:1] == ("invalidated",)
+            and owner_withdrawal[-1] == "appended_pair_comprehension_target"
+        ):
+            # The former element geometry may have committed a scalar row
+            # before the selected indices were typed. Its descriptor was
+            # withdrawn above, so withdraw that same resident layout too.
+            invalidate_sequence_row_layout(
+                scope, owner, changed[0], "appended_pair_comprehension_target",
+                source_cells=(layout, *(
+                    book.latest_ref(SHAPE_STATE_PAGE, (scope, target)) for target in changed
+                )),
+            )
+    pair_sequences = committed_appended_pair_sequences(graph, scope)
 
     def parents(node_id: int, *roles: str) -> tuple[int, ...]:
         return tuple(
@@ -25344,6 +25506,11 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
             graph, int(loop_id), iterable_nodes[0], target_bindings,
             f"iteration_{int(loop_id)}",
         )
+        if not bindings:
+            bindings = exact_enumerate_row_binding(
+                graph, int(loop_id), iterable_nodes[0], target_bindings,
+                f"iteration_{int(loop_id)}",
+            )
         iterable_attributes = G.nodes[iterable_nodes[0]].get("attributes") or {}
         loop_target = loop_data["expr_obj"].target
         if (
@@ -25406,6 +25573,26 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
             continue
         for source_id, target_id, _induction, projection in bindings:
             if projection is None:
+                row_layout = committed_sequence_row_layout(scope, int(source_id))
+                if int(source_id) in pair_sequences or (
+                    row_layout is None and commit_appended_pair_layout(graph, int(source_id)) is not None
+                ):
+                    reads = appended_pair_member_reads(
+                        graph, int(source_id), int(target_id), int(loop_id),
+                    )
+                    if reads:
+                        loop_operands = operands(graph, int(loop_id))[1]
+                        zip_operands = operands(graph, iterable_nodes[0])[1]
+                        for result, ordinal, sources in reads:
+                            state = {"shape": (), "dtype": "int64", "rank": 0}
+                            record_shape_transformation(
+                                scope, ("yield_row", int(source_id), ordinal), scope, result,
+                                stage="projected_iterable_type", operation="projected_iterable_member",
+                                source_state=None, target_state=state, role=f"column:{ordinal}",
+                                source_cells=(*sources, loop_operands, zip_operands),
+                            )
+                            posted += 1
+                    continue
                 source_descriptor = _tensor_descriptor(graph, int(source_id))
                 if not isinstance(source_descriptor, Mapping):
                     continue
@@ -28562,6 +28749,22 @@ def _tensor_descriptor(
             return None if held is None else dict(held)
         cuts_before = query.cut_counter[0]
 
+    data = graph.G.nodes[int(node_id)] if int(node_id) in graph.G else {}
+    if data.get("type") == "Input" and (
+        data.get("attributes") or {}
+    ).get("binding_kind") == "loop":
+        from .control_source import concordant_projected_iterable_binding
+        from .resident_sequence_materialization import committed_appended_pair_sequences
+
+        pair_sequences = committed_appended_pair_sequences(graph, graph.G.graph.get("shape_scope"))
+        if pair_sequences:
+            target = int(data.get("value_id", node_id))
+            projected = concordant_projected_iterable_binding(graph, target)
+            if projected is not None and projected[1] is None and int(projected[0]) in pair_sequences:
+                raise ValueError(
+                    f"loop target {target} selects the whole two-column row of sequence "
+                    f"{int(projected[0])}; whole-row transport is required"
+                )
     row = None
     page = None
     try:
@@ -29264,6 +29467,28 @@ def _linked_plain_tensor_result(entry, declaration, root):
     return value, component["artifact_sha256"]
 
 
+def _linked_tensor_shape_descriptor(declaration, value):
+    """Read the accepted output's extent state at its authored identity."""
+    from .identity_concordance import (
+        concordant_shape_transformation_state, descriptor_from_shape_transformation_state,
+    )
+
+    shape = tuple(value.shape or ())
+    rank = int(value.accounting["program_abi_rank"])
+    descriptor = {"shape": shape, "dtype": str(value.dtype), "rank": rank}
+    component = declaration.metadata["accepted_ssa_component"]
+    book = component["identity_book"]
+    scope = declaration.metadata.get("shape_scope")
+    if scope is None:
+        return descriptor
+    state = concordant_shape_transformation_state(scope, int(value.id), book=book)
+    recorded = descriptor_from_shape_transformation_state(state)
+    if (recorded is not None and _runtime_sized_descriptor(recorded)
+            and all(recorded[key] == expected for key, expected in descriptor.items())):
+        return recorded
+    return descriptor
+
+
 def _tensor_descriptor_rule(
     graph: Any, node_id: int, _seen: set[int] | None = None,
 ) -> dict[str, Any] | None:
@@ -29353,9 +29578,9 @@ def _tensor_descriptor_rule(
             linked = _linked_plain_tensor_result(entry, declaration, root)
             if linked is not None:
                 value, digest = linked
-                return {"shape": tuple(value.shape or ()), "dtype": str(value.dtype),
-                        "rank": int(value.accounting["program_abi_rank"]),
-                        "repository_ssa_source": (int(reference), int(value.id), digest)}
+                descriptor = _linked_tensor_shape_descriptor(declaration, value)
+                descriptor["repository_ssa_source"] = (int(reference), int(value.id), digest)
+                return descriptor
         if contract is not None:
             # _virtual_fact: ``found = self._resolved(...)``.  This rule
             # wrote the call's ``tensor_output_descriptors`` as the header's
@@ -30559,6 +30784,87 @@ def _tensor_descriptor_rule(
                 # descriptor stack consumes.  Reading initializer leaves
                 # alone made the subsequent reshape and gather untyped.
                 leaves = mutation_leaves
+            if not leaves and sequence_id is not None and operation == "stack":
+                # Program: ``rows = [vertex_offsets[i] * 2.0 for i in
+                # range(n)]`` then ``AbstractTensor.mean(AbstractTensor.stack(
+                # rows), dim=0)`` (YoungMan's midpoint plane origin).  Wrong
+                # record: a comprehension's list has no display leaves and no
+                # append record -- its rows are written by the comprehension's
+                # own iteration output -- so this law stated nothing and
+                # region lowering refused the stack ("has no settled dtype"),
+                # while the operand's collection descriptor already stated
+                # dynamic rank 2 float64 with row shape (3,).  Rule: stacking
+                # a collection's rows along axis 0 is that collection's own
+                # geometry, read from its descriptor.  A stated axis other
+                # than the literal 0 is not this rule's.
+                sequence = graph.G.nodes[sequence_id]
+                collection_port = bool(
+                    isinstance(sequence.get("expr_obj"), ast.ListComp)
+                    or (
+                        str(
+                            sequence.get("type") or sequence.get("op") or ""
+                        ).casefold() == "loopresult"
+                        and str(
+                            (sequence.get("attributes") or {}).get("result_kind")
+                        ) == "collection"
+                    )
+                )
+                stack_attributes = data.get("attributes") or {}
+                stated_axes = [
+                    stack_attributes[key] for key in ("dim", "axis")
+                    if stack_attributes.get(key) is not None
+                ]
+                for parent, role in data.get("parents") or ():
+                    if (
+                        str(role).casefold() in {"arg:1", "kw:dim", "kw:axis"}
+                        and int(parent) in graph.G
+                    ):
+                        axis_node = graph.G.nodes[int(parent)]
+                        literal = axis_node.get("constant")
+                        if literal is None:
+                            literal = (
+                                axis_node.get("attributes") or {}
+                            ).get("value")
+                        stated_axes.append(literal)
+                collection = (
+                    _tensor_descriptor(graph, sequence_id, seen)
+                    if collection_port and all(
+                        type(axis) is int and axis == 0 for axis in stated_axes
+                    ) else None
+                )
+                if collection is not None:
+                    collection_shape = tuple(
+                        map(int, collection.get("shape") or ())
+                    )
+                    collection_rank = int(
+                        collection.get("rank", len(collection_shape)) or 0
+                    )
+                    collection_dtype = str(collection.get("dtype") or "unknown")
+                    row_shape = collection.get("sequence_row_shape")
+                    if collection_rank >= 1 and collection_dtype not in {
+                        "", "None", "unknown",
+                    }:
+                        if descriptor_states_a_shape(collection):
+                            return {
+                                "shape": collection_shape,
+                                "dtype": collection_dtype,
+                                "rank": collection_rank,
+                            }
+                        if (
+                            row_shape is not None
+                            and str(collection.get("metadata_state") or "")
+                            == "dynamic"
+                            and collection_rank == 1 + len(tuple(row_shape))
+                        ):
+                            return {
+                                "shape": (),
+                                "dtype": collection_dtype,
+                                "rank": collection_rank,
+                                "metadata_state": "dynamic",
+                                "sequence_row_shape": tuple(
+                                    map(int, row_shape)
+                                ),
+                            }
             members = tuple(
                 _tensor_descriptor(graph, int(leaf), seen)
                 for leaf in leaves
@@ -34762,8 +35068,14 @@ def _fold_callsite_structural_values(
                         "shape": tuple(base_fact.shape or ()),
                         "dtype": str(base_fact.dtype or "unknown"),
                         "rank": int(source_rank),
-                        "metadata_state": "dynamic",
                     })
+                    # Indexing does not make a caller-declared extent dynamic.
+                    # Marking an exact (3,) vector dynamic here alternated with
+                    # its callsite descriptor on every structural fold round.
+                    if base_fact.shape is None:
+                        base_tensor["metadata_state"] = "dynamic"
+                    else:
+                        base_tensor.pop("metadata_state", None)
                     base_data["tensor"] = base_tensor
                 if result_rank == 0:
                     # c629: offsets[index] from list[int] feeds count's
@@ -36080,6 +36392,12 @@ def _fold_callsite_structural_values(
         # retaining the original AST. Consume that exact graph constant first.
         indices = [int(parent) for parent, role in data.get("parents", ())
                    if str(role) == "index" and int(parent) in graph.G]
+        # ``i = 0; while i < n: value = table[i]; i += 1`` retains
+        # the initial literal as the index parent until loop ports are
+        # materialized.  It is the entry arm of a Phi, not a static index.
+        # The structural-known table excludes it for the same reason.
+        if any(index in loop_carried_initial_ids for index in indices):
+            raise ValueError("loop-carried subscript is not a basic literal index")
         if len(indices) == 1:
             index = graph.G.nodes[indices[0]]
             if str(index.get("type")) in {"Constant", "Const", "const"}:
@@ -36798,7 +37116,14 @@ def _fold_callsite_structural_values(
                 }
             ):
                 operand_descriptors = tensor_data_descriptors(data)
-                if tensor_candidate == "stack" and operand_descriptors:
+                if (
+                    tensor_candidate == "stack"
+                    and operand_descriptors
+                    and all(
+                        descriptor_states_a_shape(descriptor)
+                        for descriptor in operand_descriptors
+                    )
+                ):
                     operand_shape = tuple(operand_descriptors[0]["shape"])
                     if all(
                         tuple(descriptor["shape"]) == operand_shape
@@ -38323,6 +38648,8 @@ def _apply_callsite_aggregate_descriptors(
             )
 
             aggregate_source_cell = node_identity_cell(graph, int(input_id))
+            binding_kind = (graph.G.nodes[input_id].get("attributes") or {}).get("binding_kind")
+            member_binding_kind = binding_kind if binding_kind in {"closure", "external"} else "parameter"
             projections: dict[int, list[int]] = {}
             # Program: ``commit([1 + n, 3], 2)`` reading ``fingerprints[i]``
             # in ``while i < count``.  Wrong record: the loop reads its
@@ -38382,7 +38709,7 @@ def _apply_callsite_aggregate_descriptors(
                     parents=[], children=[],
                     attributes={
                         "binding_name": member_path,
-                        "binding_kind": "parameter",
+                        "binding_kind": member_binding_kind,
                         "aggregate_parent_binding": str(root_binding),
                         "aggregate_path": tuple(full_path),
                         "aggregate_index": int(index),
@@ -38400,6 +38727,12 @@ def _apply_callsite_aggregate_descriptors(
                     graph, leaf_id, (aggregate_source_cell,),
                     stage=PLANNER_TENSOR_SPECIALIZATION,
                 )
+                # The member is a new formal with no incoming operands. Its
+                # empty edge record still belongs to the concordance: loop
+                # exit analysis reads these inputs just as it reads nodes
+                # with parents. Publish at the member's creation, not later
+                # at a consumer that happens to need the missing record.
+                _set_operands(graph, leaf_id, [], cause=_AGGREGATE_FORMAL_MEMBERS)
                 leaves.append(leaf_id)
                 # Program: Token Orchard's ``hi, lo = fingerprint`` in the
                 # specialization whose ``fingerprint`` is the preflight pair
@@ -40671,8 +41004,10 @@ def _callsite_literal_shell_type(
             else:
                 # The cells of THIS callsite's argument prove the copy's
                 # literal (design 7.1) and the authored formal's literal.
-                specialization_cells[parameter] = _argument_identity_cells(
-                    caller, int(parent),
+                from ..common.tensors.topological_reducer import node_identity_cell
+                specialization_cells[parameter] = (
+                    node_identity_cell(caller, int(node_id)),
+                    *_argument_identity_cells(caller, int(parent)),
                 )
                 declared_dtype = _source_declared_scalar_dtype(
                     caller, int(parent),
@@ -41509,17 +41844,15 @@ class ProcessGraphGLSLDeployment(TiledObject):
                         f"recorded={incumbent_reference!r}, "
                         f"resolved={activation_fact!r}"
                     )
+                # The activation is shared by the authored caller. The call
+                # binding belongs to the current lexical fork and must cite
+                # that fork's own canonical call node.
+                binding_cell = _post_call_binding(
+                    owner.process_graph, int(node_id), reference,
+                    "constructor" if attributes.get("constructor_ref")
+                    is not None else "callsite_shell",
+                )
                 if incumbent_reference is None:
-                    # The call's ``call_binding`` row (caller scope, call
-                    # node) DERIVED from the call node's cell and the
-                    # callee's ``function_address`` cell; the activation
-                    # record DERIVED from that binding (plan 80, A2.8).  The
-                    # recursion unit stays in the fact tuple (R6).
-                    binding_cell = _post_call_binding(
-                        owner.process_graph, int(node_id), reference,
-                        "constructor" if attributes.get("constructor_ref")
-                        is not None else "callsite_shell",
-                    )
                     # A call with no binding row stands on the call node's
                     # own identity cell.
                     if binding_cell is None:
@@ -41604,9 +41937,13 @@ class ProcessGraphGLSLDeployment(TiledObject):
                 incumbent_planned = planned_callsite_shells.get(
                     planned_identity
                 )
+                from .native_tensor_family import concord_numpy_liked_arange_activation
+
                 if incumbent_planned is not None:
-                    owner.callsite_function_shells[node_id] = (
-                        incumbent_planned
+                    owner.callsite_function_shells[node_id] = incumbent_planned
+                    concord_numpy_liked_arange_activation(
+                        owner.process_graph, int(node_id), reference,
+                        incumbent_planned.process_graph,
                     )
                     continue
                 planned = shell_type(
@@ -41626,6 +41963,10 @@ class ProcessGraphGLSLDeployment(TiledObject):
                 # instead of unfolding the same subtree once per path.
                 planned_callsite_shells[planned_identity] = planned
                 owner.callsite_function_shells[node_id] = planned
+                concord_numpy_liked_arange_activation(
+                    owner.process_graph, int(node_id), reference,
+                    planned.process_graph,
+                )
                 plan_callsites(
                     planned,
                     (*active_references, reference),

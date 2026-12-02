@@ -655,6 +655,24 @@ check('isolated-highlight filter is opt-in, records actual render settings, and 
   assert.equal(h.events.at(-1).type, 'retouch-controls-change');
 }, complete({color_profile: profile}));
 
+check('finished HDR enables edge-aware smoothing and keeps the raw download', async h => {
+  await flush();
+  const toggle=h.element('retouch-edge-smoothing'),strength=h.element('retouch-edge-smoothing-strength');
+  assert.equal(toggle.disabled,false);
+  assert.equal(toggle.checked,false);
+  assert.equal(strength.disabled,true);
+  const hdr=h.element('photo-hdr').href;
+  toggle.checked=true;toggle.fire('change');
+  assert.equal(strength.disabled,false);
+  h.input('edge-smoothing-strength',75);
+  await h.tick(150);
+  assert.equal(h.retouches().at(-1).data.edge_smoothing,true);
+  assert.equal(h.retouches().at(-1).data.edge_smoothing_strength,.75);
+  assert.equal(h.element('photo-hdr').href,hdr);
+  h.element('retouch-reset').fire('click');await flush();
+  assert.equal(h.retouches().at(-1).data.edge_smoothing,false);
+}, complete({color_profile:profile}));
+
 check('isolated-highlight edits serialize and stale responses cannot replace the latest toggle or metadata', async h => {
   await flush(); const first = deferred(), last = deferred();
   h.fetchHook = request => request.url.endsWith('/retouch') ?

@@ -46,3 +46,18 @@ def test_each_cut_volume_needs_closed_outward_geometry():
 
 def test_legacy_design_has_no_region_activation():
     assert saved_region_media({'design':{}},None,None,None) is None
+
+
+def test_supplied_host_uses_its_mesh_and_must_be_closed():
+    saved, vertices, ids, pbr = region_fixture()
+    saved['generator'] = 'meowdoku-imported-object-v1'
+    design = saved['design']
+    design.update({'base-shape': 'obj', 'bubble-count': 0})
+    host = {'start': 0, 'count': 8, 'mode': 'host', 'material': 0}
+    design['region_media'] = {'version': 1, 'regions': [host]}
+    # Shift the host away from the origin. An imported mesh has no spherical model.
+    shell = vertices[-8:] + 2
+    assert saved_region_media(saved, shell, ids[-8:], pbr) == design['region_media']
+    host['count'] = 7
+    with pytest.raises(ValueError, match='closed'):
+        saved_region_media(saved, shell[:-1], ids[-8:-1], pbr)

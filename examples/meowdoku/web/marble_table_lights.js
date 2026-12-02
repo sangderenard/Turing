@@ -86,15 +86,30 @@ export function studioPlacementWarnings(table, poses, bounds, subject = {center:
 
 // Closed solid bars, with winding agreeing with normals. The ray camera reads
 // winding, while Phong reads explicit normals, so both must describe one body.
-function solidBox(center, axes, half, material, group) {
+export function solidBox(center, axes, half, material, group) {
   const faces = [];
+  const cornersBySign=new Map();
+  for(const x of [-1,1])for(const y of [-1,1])for(const z of [-1,1])
+    cornersBySign.set(`${x},${y},${z}`,
+      add(add(add(center,axes[0],x*half[0]),axes[1],y*half[1]),axes[2],z*half[2]));
+  const roundedCorners=[...cornersBySign.values()].map(point=>point.map(Math.fround));
+  const roundedFold=tri=>{
+    const [a,b,c]=tri.map(point=>point.map(Math.fround));
+    const normal=cross(b.map((v,i)=>v-a[i]),c.map((v,i)=>v-a[i]));
+    return roundedCorners.some(point=>point.reduce((sum,v,i)=>sum+(v-a[i])*normal[i],0)>0);
+  };
   for (let axis = 0; axis < 3; axis++) for (const sign of [-1, 1]) {
-    const n = axes[axis].map(v => v * sign), c = add(center, axes[axis], half[axis] * sign);
+    const n = axes[axis].map(v => v * sign);
     const a = (axis + 1) % 3, b = (axis + 2) % 3;
-    const corners = [[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y]) => add(add(c, axes[a], x*half[a]), axes[b], y*half[b]));
+    const corners = [[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y]) => {
+      const signs=[0,0,0];signs[axis]=sign;signs[a]=x;signs[b]=y;
+      return cornersBySign.get(signs.join(','));
+    });
     if (cross(axes[a], axes[b]).reduce((s,v,i) => s + v*n[i], 0) < 0) corners.reverse();
-    faces.push([corners[0],corners[1],corners[2],material,[n,n,n],group],
-      [corners[0],corners[2],corners[3],material,[n,n,n],group]);
+    const original=[[corners[0],corners[1],corners[2]],[corners[0],corners[2],corners[3]]];
+    const alternate=[[corners[0],corners[1],corners[3]],[corners[1],corners[2],corners[3]]];
+    const triangles=original.some(roundedFold)&&!alternate.some(roundedFold)?alternate:original;
+    faces.push(...triangles.map(triangle=>[...triangle,material,[n,n,n],group]));
   }
   return faces;
 }

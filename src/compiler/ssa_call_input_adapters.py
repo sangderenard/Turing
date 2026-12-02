@@ -773,6 +773,65 @@ def _intern_unshadowed_formal_uses(functions):
     return count
 
 
+def _repository_bool_byte_witnesses(formal, instructions):
+    """Check the Boolean-byte kernel's exact typed address and full-byte truth read."""
+    addresses = tuple(
+        instruction for instruction in instructions
+        if any(int(value.id) == int(formal.id) for value in instruction.args)
+    )
+    if len(addresses) != 1:
+        return ()
+    address, = addresses
+    if (
+        address.op != "GetElementPtr" or address.res is None
+        or address.attributes.get("llvm_gep_element_type") != "bool"
+        or int(address.args[0].id) != int(formal.id)
+        or len(address.args) != 2
+    ):
+        return ()
+    loads = tuple(
+        instruction for instruction in instructions
+        if any(int(value.id) == int(address.res.id) for value in instruction.args)
+    )
+    if len(loads) != 1:
+        return ()
+    load, = loads
+    if load.op != "Load" or load.res is None or load.res.dtype != "int8" or len(load.args) != 1:
+        return ()
+    consumers = tuple(
+        instruction for instruction in instructions
+        if any(int(value.id) == int(load.res.id) for value in instruction.args)
+    )
+    if len(consumers) != 1:
+        return ()
+    compare, = consumers
+    if (
+        compare.op != "Ne" or compare.res is None or compare.res.dtype != "bool"
+        or compare.attributes.get("predicate") != "ne"
+        or len(compare.args) != 2 or int(compare.args[0].id) != int(load.res.id)
+    ):
+        return ()
+    zero_id = int(compare.args[1].id)
+    zeroes = tuple(
+        instruction for instruction in instructions
+        if instruction.res is not None and int(instruction.res.id) == zero_id
+    )
+    if (
+        len(zeroes) != 1 or zeroes[0].op != "Const"
+        or zeroes[0].attributes.get("llvm_literal") != "i8 0"
+        or compare.args[1].dtype != "int8"
+    ):
+        return ()
+    return (zeroes[0].res, compare.res)
+
+
+def _imported_pointer_formal(function, formal):
+    origin = ((function.metadata.get('llvm_repository_kernel') or (None, {}))[1]
+              .get(int(formal.id)))
+    return (origin is not None and origin[1] == 'argument'
+            and str(origin[2]).startswith('ptr '))
+
+
 def _infer_pointer_storage(functions, native_storage=None):
     """Recover typed LLVM load/store contracts without changing pointer types.
 
@@ -787,15 +846,7 @@ def _infer_pointer_storage(functions, native_storage=None):
         instructions = [instruction for block in function.blocks.values() for instruction in block.instrs]
         for formal in function.args:
             posted_formal = posted_ssa_value_fact(function, formal.id)
-            repository_origin = (
-                (function.metadata.get('llvm_repository_kernel') or (None, {}))[1]
-                .get(int(formal.id))
-            )
-            imported_pointer = (
-                repository_origin is not None
-                and repository_origin[1] == 'argument'
-                and str(repository_origin[2]).startswith('ptr ')
-            )
+            imported_pointer = _imported_pointer_formal(function, formal)
             if (formal.dtype != 'ptr' and not imported_pointer) or (
                 posted_formal is not None
                 and posted_formal.physical_dtype is not None
@@ -862,6 +913,15 @@ def _infer_pointer_storage(functions, native_storage=None):
                         f'formal={int(formal.id)}, witnesses={inferred!r}, '
                         f'native={native!r}'
                     )
+                if (
+                    inferred == "int8" and imported_pointer and formal.dtype == "bool"
+                    and function.name == "cast_bool_to_int64_values"
+                    and formal is function.args[0]
+                ):
+                    truth_witnesses = _repository_bool_byte_witnesses(formal, instructions)
+                    if truth_witnesses:
+                        witnesses.extend(truth_witnesses)
+                        inferred = "bool"
                 # Rule: post first; accounting is a view.  The element type
                 # read from the Load results / Store values over the formal's
                 # alias set is revised onto the formal's row, DERIVED from the
@@ -1430,7 +1490,7 @@ def _adapt_physical_call_inputs_round(
     from .source_evidence_resolver import (
         PhysicalLayoutEvidence, require_physical_layout,
     )
-    from .ssa_record_return_state import function_scope_of
+    from .ssa_record_return_state import function_scope_of, ssa_block_identity_cell
     report = progress or (lambda _message: None)
     started = time.monotonic()
     report(
@@ -1630,6 +1690,7 @@ def _adapt_physical_call_inputs_round(
                             # before choosing any numeric call conversion.
                             physical = require_physical_layout(
                                 function_scope_of(caller), int(actual.id),
+                                function_block=ssa_block_identity_cell(caller, block_name),
                             )
                             if not isinstance(physical, PhysicalLayoutEvidence):
                                 from .identity_concordance import ConcordanceRefusal
@@ -1661,7 +1722,9 @@ def _adapt_physical_call_inputs_round(
                             formal_book, formal_digest = _frame_owner_book(callee)
                             formal_physical = require_physical_layout(
                                 function_scope_of(callee), int(formal.id),
-                                book=formal_book,
+                                book=formal_book, function_block=ssa_block_identity_cell(
+                                    callee, callee.metadata.get("entry_block") or "entry", book=formal_book,
+                                ),
                             )
                             if not isinstance(formal_physical, PhysicalLayoutEvidence):
                                 from .identity_concordance import ConcordanceRefusal
@@ -1757,13 +1820,14 @@ def _adapt_physical_call_inputs_round(
                             tuple(actual.shape or ())
                             and source_numeric_dtype == 'float32'
                         )
+                        pointer_formal = formal.dtype == 'ptr' or _imported_pointer_formal(callee, formal)
                         physical_conversion = not (
                             not (accounting.get('program_abi_storage') or accounting.get('physical_dtype')
                                  or int(actual.id) in caller_formals or float32_span)
                             or (source_numeric_dtype == target_numeric_dtype
                                 if source_numeric_dtype is not None and target_numeric_dtype is not None
                                 else source_dtype == target_dtype)
-                            or (not scalar_region and formal.dtype != 'ptr' and actual.dtype != formal.dtype)
+                            or (not scalar_region and not pointer_formal and actual.dtype != formal.dtype)
                             or (scalar_region and actual.shape)
                             or (not actual.shape and (accounting.get('program_abi_storage') == 'span'
                                 or int(accounting.get('program_abi_rank') or 0) > 0))

@@ -130,6 +130,7 @@ from .hierarchical_plan import (  # noqa: E402
 )
 from .ssa_llvm_backend import _BINARY as _LIKENESS_BINARY  # noqa: E402
 from .ssa_llvm_backend import _UNARY as _LIKENESS_UNARY  # noqa: E402
+from .ssa_llvm_backend import python_int_operation  # noqa: E402
 from ..transmogrifier.ssa import Function, Instr, SSAValue  # noqa: E402
 
 _BINARY = {
@@ -1019,6 +1020,11 @@ class SSAReferenceEvaluator:
         if operation in _BINARY:
             left = self._operand(values, instruction.args[0])
             right = self._operand(values, instruction.args[1])
+            # A source int shift consumes a signed count. NumPy's shift
+            # ufunc returns zero for a negative count on this scalar ABI.
+            if (operation in {"Shl", "Shr"} and python_int_operation(instruction)
+                    and int(np.asarray(right).item()) < 0):
+                raise ValueError("negative shift count")
             values[int(result.id)] = _BINARY[operation](left, right)
             return
 

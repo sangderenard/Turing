@@ -6,7 +6,7 @@ import numpy as np
 from .optical_topology import require_closed_outward, centered_insphere_radius
 
 
-def saved_axial_bundle(design,regions,vertices):
+def saved_axial_bundle(design,regions,vertices,host_radius=None):
     """Validate optional authored cuts without enabling their runtime transport.
 
     Axes are the shell-local directions of the generator X/Y/Z basis. This
@@ -31,11 +31,15 @@ def saved_axial_bundle(design,regions,vertices):
     if (not isinstance(host,dict) or host.get('mode')!='host' or
             type(host.get('count')) is not int or host['count']<4):
         raise ValueError('axial bundle requires an explicit host')
+    die=design.get('base-shape','marble')!='marble'
+    ribbon_faces=regions[1].get('count') if die and isinstance(regions[1],dict) else host['count']
+    if type(ribbon_faces) is not int or ribbon_faces<4:
+        raise ValueError('invalid axial bundle ribbon face count')
     for index in ids:
         region=regions[index]
         if (not isinstance(region,dict) or region.get('mode')!='glass_rod' or
                 any(type(region.get(key)) is not int for key in ('start','count')) or
-                region.get('start')!=(index-1)*host['count'] or region.get('count')!=host['count']):
+                region.get('start')!=(index-1)*ribbon_faces or region.get('count')!=ribbon_faces):
             raise ValueError('axial bundle does not match generated ribbon ranges')
     # Explicit additive confetti is outside the axial ownership bundle. It
     # keeps ordinary closed-volume admission and pairwise disjoint AABB checks
@@ -46,7 +50,7 @@ def saved_axial_bundle(design,regions,vertices):
     chip_regions = regions[count+1:count+1+chips]
     if len(chip_regions) != chips or any(not isinstance(r,dict) or
             r.get('mode') != 'glass_rod' or r.get('count') != 4 or
-            r.get('start') != count*host['count']+4*i for i,r in enumerate(chip_regions)):
+            r.get('start') != count*ribbon_faces+4*i for i,r in enumerate(chip_regions)):
         raise ValueError('axial bundle confetti does not match generated chip ranges')
     if any(not isinstance(r,dict) or r.get('mode')!='air_bubble' for r in regions[count+1+chips:]):
         raise ValueError('axial bundle cannot include other rod or dye shapes')
@@ -65,7 +69,7 @@ def saved_axial_bundle(design,regions,vertices):
     if (not isinstance(origin,list) or len(origin)!=3 or not all(map(finite_number,origin)) or
             not isinstance(axes,list) or len(axes)!=3 or
             any(not isinstance(row,list) or len(row)!=3 or not all(map(finite_number,row)) for row in axes) or
-            not finite_number(scale) or not 0<scale<=1):
+            not finite_number(scale) or scale<=0 or (not die and scale>1)):
         raise ValueError('invalid axial bundle frame')
     angles=[design.get('orientation-'+axis) for axis in ('yaw','pitch','roll')]
     if any(not finite_number(x) or abs(x)>180 for x in angles):
@@ -79,8 +83,8 @@ def saved_axial_bundle(design,regions,vertices):
     axes=np.asarray(axes,np.float64);origin=np.asarray(origin,np.float64)
     if not np.allclose(axes,expected,rtol=0,atol=2e-12):
         raise ValueError('axial bundle axes disagree with the generator orientation')
-    points=np.asarray(vertices[:count*host['count']],np.float64)
-    if points.shape!=(count*host['count'],3,3) or not np.isfinite(points).all():
+    points=np.asarray(vertices[:count*ribbon_faces],np.float64)
+    if points.shape!=(count*ribbon_faces,3,3) or not np.isfinite(points).all():
         raise ValueError('invalid axial bundle geometry')
     points=points.reshape(count,-1,3)
     # orient rotates about the triangle-weighted common centroid, then fits
@@ -88,7 +92,16 @@ def saved_axial_bundle(design,regions,vertices):
     centroid=points.reshape(-1,3).mean(axis=0)
     if not np.allclose(origin,centroid-centroid@axes,rtol=0,atol=3e-6):
         raise ValueError('axial bundle origin disagrees with the common generator centroid')
-    if not any(angles):
+    if die:
+        # The die fits the entire inclusion mesh (ribbons and optional chips)
+        # into its measured insphere, after applying the shared orientation.
+        if host_radius is None:
+            host_radius=centered_insphere_radius(vertices[host['start']:host['start']+host['count']])
+        fit_radius=(host_radius-.012)*design.get('die-inclusion-size',100)/100
+        extent=float(np.linalg.norm(vertices[:host['start']].reshape(-1,3),axis=1).max())
+        if not math.isclose(extent,fit_radius,rel_tol=0,abs_tol=3e-6):
+            raise ValueError('axial bundle fit disagrees with the die insphere')
+    elif not any(angles):
         if scale!=1 or np.any(origin!=0):raise ValueError('unoriented axial bundle has no fit transform')
     else:
         radius=float(np.linalg.norm(points,axis=2).max())
@@ -108,7 +121,7 @@ def saved_axial_bundle(design,regions,vertices):
     # orientation from material colors or merely trust changed recipe text.
     triangles=first.reshape(-1,3,3)
     top_cap=np.abs(triangles[:,0,1]-length)<=tolerance
-    segments=int(np.count_nonzero(top_cap));face_count=host['count']
+    segments=int(np.count_nonzero(top_cap));face_count=ribbon_faces
     if (not 12<=segments<=256 or not np.all(top_cap[:segments]) or
             np.any(top_cap[segments:]) or face_count%(2*segments)):
         raise ValueError('axial bundle does not have generated ribbon topology')
@@ -140,8 +153,8 @@ def saved_region_media(saved,vertices,material_ids,pbr):
             raise ValueError('native volume optics requires canonical sources and no competing optical media')
     if ('optical_media' not in design and native is None) or 'boundary_media' in design:
         raise ValueError('region media require optical definitions and replace fixed boundary pairs')
-    if design.get('base-shape') not in ('marble','d4','d6','d8','d10','d12','d20') or float(design.get('coverage',0))!=0 or float(design.get('band-count',0))!=0:
-        raise ValueError('region media require an uncoated generated host')
+    if design.get('base-shape') not in ('marble','d4','d6','d8','d10','d12','d20','obj') or float(design.get('coverage',0))!=0 or float(design.get('band-count',0))!=0:
+        raise ValueError('region media require an uncoated host')
     if float(saved.get('physical',{}).get('radius-mm',0))<1:
         raise ValueError('region media require radius of at least 1 mm')
     value=design['region_media']
@@ -152,7 +165,10 @@ def saved_region_media(saved,vertices,material_ids,pbr):
     if not isinstance(regions,list) or not 1<=len(regions)<=1024:raise ValueError('invalid region count')
     owners=np.full(len(vertices),-1,np.int32);bounds=[];bubbles=0
     shell=saved['materials']['index'][design['shell']]
-    die=design.get('base-shape')!='marble'
+    supplied=design.get('base-shape')=='obj'
+    if supplied and (saved.get('generator')!='meowdoku-imported-object-v1' or len(regions)!=1 or 'axial_bundle' in value):
+        raise ValueError('supplied OBJ optics require a single source-bound host')
+    die=not supplied and design.get('base-shape')!='marble'
     if die and design.get('bubble-count',0):raise ValueError('optical die bubbles are not yet supported')
     host_radius=1.0
     for ri,r in enumerate(regions):
@@ -169,11 +185,16 @@ def saved_region_media(saved,vertices,material_ids,pbr):
         tris=vertices[start:start+count];points=tris.reshape(-1,3)
         require_closed_outward(tris)
         expected=shell if mode=='air_bubble' else mat
-        if not np.all(material_ids[start:start+count]==expected):raise ValueError('region material disagrees with saved faces')
+        face_ids=material_ids[start:start+count]
+        allowed=face_ids==expected
+        if die and mode=='host':
+            mark=saved['materials']['index'][design['mark-material']]
+            allowed|=face_ids==mark
+        if not np.all(allowed):raise ValueError('region material disagrees with saved faces')
         if mode=='host':
             if die:
                 host_radius=centered_insphere_radius(tris)
-            elif not np.allclose(np.linalg.norm(points,axis=1),1,atol=3e-6,rtol=0):raise ValueError('host is not the saved spherical shell')
+            elif not supplied and not np.allclose(np.linalg.norm(points,axis=1),1,atol=3e-6,rtol=0):raise ValueError('host is not the saved spherical shell')
         elif np.any(np.linalg.norm(points,axis=1)>=host_radius-3e-6):raise ValueError('region must fit strictly within the verified host insphere')
         if mode=='air_bubble':bubbles+=1
         else:
@@ -189,7 +210,7 @@ def saved_region_media(saved,vertices,material_ids,pbr):
     bundle_members=set()
     if 'axial_bundle' in value:
         if value['axial_bundle'] is None:raise ValueError('invalid axial bundle descriptor')
-        bundle=saved_axial_bundle(design,regions,vertices)
+        bundle=saved_axial_bundle(design,regions,vertices,host_radius)
         bundle_members=set(bundle['regions'])
     for i,a in enumerate(regions[1:],1):
         for j in range(1,i):

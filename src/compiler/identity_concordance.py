@@ -2542,6 +2542,7 @@ class CorrelationTable:
             SOURCE_GUARDED_MAPPING_PAYLOAD, SOURCE_MAPPING_GET_READ,
             SOURCE_SPAN, SOURCE_VALUE_CLASS,
         )
+        from .source_constructor_field_demand import source_constructor_declaration
         book = (getattr(module, 'metadata', {}) or {}).get('identity_book')
         if book is None:
             return []
@@ -2628,8 +2629,7 @@ class CorrelationTable:
                         and len(declarations) == 1
                         and class_fact[1:] == (1, 'source class construction')
                         and class_cell.row == (read_fact[1].row[0], stored.row[-1])
-                        and declarations[0].row == (read_fact[1].row[0][0],
-                                                     class_fact[0])
+                        and declarations[0] == source_constructor_declaration(book, class_cell)
                         and method.row[:2] == declarations[0].row
                         and method_span.row[:2] == declarations[0].row
                         and book.page(SOURCE_SPAN).cell(
@@ -3501,7 +3501,9 @@ class CorrelationTable:
         # binding, and is checked against its recomputed proof
         # (source_constructor_field_demand.candidate_constructor_receiver_aliases).
         from .concordance_declarations import CANONICAL_VALUE as _CANONICAL_VALUE
-        from .source_constructor_field_demand import candidate_constructor_receiver_aliases
+        from .source_constructor_field_demand import (
+            candidate_constructor_receiver_aliases, source_constructor_declaration,
+        )
         table = getattr(module, "function_table", None)
         constructed = {} if table is None else {
             row: (fact, set(causes))
@@ -3530,7 +3532,7 @@ class CorrelationTable:
                     and actual_class.row == (row[0], int(row[1]))
                     and isinstance(class_fact, tuple) and len(class_fact) == 3
                     and class_fact[2] == "source class construction"
-                    and declaration.page == CLASS_DECLARATION and class_fact[0] == declaration.row[1]
+                    and declaration == source_constructor_declaration(book, actual_class)
                     and self_fact is not None and formal_binding.row[1] == "self" and self_fact.authored
                     and int(self_fact.value_id) == int(row[3])
                     and memory.row == (row[2], "self")
@@ -3581,6 +3583,7 @@ class CorrelationTable:
                 and tuple(source.row[:2]) == tuple(declaration.row)
                 for source in memory_sources
             )
+            actual_declaration = source_constructor_declaration(book, actual_class)
             valid = (
                 binding in sources
                 and all(cell in sources for cell in (
@@ -3597,10 +3600,13 @@ class CorrelationTable:
                 and declaration in memory_sources
                 and (declaration in annotation_sources or receiver_proof)
                 and declaration.page == CLASS_DECLARATION
-                and declaration.row[0] == row[0][0]
                 and actual_class.row == (row[0], actual.row[-1])
                 and isinstance(class_fact, tuple) and len(class_fact) >= 2
-                and class_fact[0] == declaration.row[1]
+                and (
+                    declaration == actual_declaration
+                    if actual_declaration is not None
+                    else declaration.row == (row[0][0], class_fact[0])
+                )
                 and isinstance(contract, ParameterContract)
                 and contract.name == binding_fact[2]
                 and contract.transfer is ParameterTransfer.ALIAS
@@ -4288,6 +4294,11 @@ class CorrelationTable:
                     and barrier.row[1] == row[1]
                     and authored_try.page == SOURCE_SPAN
                     and getattr(fact(authored_try), "kind", None) == "Try"
+                    and len(set(handler_exits)) == len(handler_exits)
+                    and set(handler_exits) == {
+                        source for source in causes
+                        if source.page == SOURCE_SPAN and source != authored_try
+                    }
                     and all(exit_cell.page == SOURCE_SPAN
                             and getattr(fact(exit_cell), "kind", None) in (
                                 {"Return", "Raise"} if return_proof else {"Raise"})
@@ -6993,7 +7004,8 @@ class CorrelationTable:
             TENSOR_SOURCE_OWNED_RETURN,
         )
         from .ssa_record_return_state import (
-            function_scope_of, posted_ssa_value_fact, ssa_value_identity_cell,
+            exact_source_owned_result_members, function_scope_of,
+            posted_ssa_value_fact, source_owned_result_position, ssa_value_identity_cell,
         )
 
         book = identity_book(module)
@@ -7057,6 +7069,16 @@ class CorrelationTable:
                     if int(caller_id) == fact[4]
                     and int(callee_id) in (row[4], fact[0])
                 )
+                exact_members = (() if len(records) != 1 else
+                                 exact_source_owned_result_members(book, record_ref, call, records[0]))
+                matching_members = tuple(
+                    cells for source_id, caller_id, cells in exact_members
+                    if (source_id, caller_id) == (row[4], fact[4])
+                )
+                caller_index = None
+                if len(matching_members) == len(projected) == 1:
+                    caller_index = (source_owned_result_position(call, projected[0], fact[4])
+                                    if matching_members[0] else 0)
                 source_table = (getattr(module, "tensor_tables", {}) or {}).get(
                     source.name)
                 caller_table = (getattr(module, "tensor_tables", {}) or {}).get(
@@ -7067,7 +7089,7 @@ class CorrelationTable:
                                      caller_table.by_id(fact[4]))
                 valid = (
                     len(records) == 1 and outer_ref is not None
-                    and len(projected) == 1
+                    and caller_index is not None
                     and len(call.attributes.get("callee_output_ids", ()))
                         == len(call.attributes.get("output_ids", ()))
                     and int(row[4]) in {int(value.id) for value in returns[0].args}
@@ -7190,14 +7212,14 @@ class CorrelationTable:
                             for formal, kind, actual in records[0].frame_bindings)
                 )
             if valid:
-                def loaded_projection(function, call, carrier_id, semantic_id):
+                def loaded_projection(function, call, carrier_id, semantic_id, position):
                     carrier = tuple(
                         instruction for block in function.blocks.values()
                         for instruction in block.instrs
                         if instruction.op == "Load" and instruction.res is not None
                         and int(instruction.res.id) == carrier_id
                         and instruction.attributes.get("source_owned_carrier") is True
-                        and instruction.attributes.get("aggregate_index") == 0
+                        and instruction.attributes.get("aggregate_index") == position
                         and instruction.attributes.get("source_output_id")
                             == semantic_id
                     )
@@ -7212,13 +7234,14 @@ class CorrelationTable:
                     )
                     return (carrier[0] if len(addresses) == 1
                             and addresses[0].args
+                            and addresses[0].attributes.get("aggregate_index") == position
                             and addresses[0].args[0] is call.res else None)
 
                 source_load = loaded_projection(
-                    source, region_calls[0], fact[0], row[4],
+                    source, region_calls[0], fact[0], row[4], 0,
                 )
                 caller_load = loaded_projection(
-                    caller, call, fact[2], fact[4],
+                    caller, call, fact[2], fact[4], caller_index,
                 )
                 outer_fact = book.page(TENSOR_METADATA_RESULT_BINDING).cell(
                     outer_ref.row, outer_ref.column,
@@ -7276,7 +7299,7 @@ class CorrelationTable:
                 causes = {parent for parent, _stage in book.edges_into(cell)}
                 required = {
                     owned_ref, owner_ref, source_result_ref, outer_ref,
-                    record_ref,
+                    record_ref, *matching_members[0],
                 }
                 for function, identities in (
                     (source, (row[4], fact[0], fact[1], fact[5],
@@ -7324,7 +7347,9 @@ class CorrelationTable:
                         release_ref.row, release_ref.column,
                     ))
                 valid = (
-                    release_fact == (row[2], fact[4], "entry")
+                    isinstance(release_fact, tuple) and len(release_fact) == 3
+                    and release_fact[:2] == (row[2], fact[4])
+                    and release_fact[2] in caller.blocks
                     and cell in {parent for parent, _stage in book.edges_into(
                         release_ref)}
                 )
@@ -7362,6 +7387,24 @@ class CorrelationTable:
             )
             caller = module.functions.get(str(row[1]))
             callee = module.functions.get(fact[0]) if valid else None
+            if (valid and caller is not None and callee is not None
+                    and function_scope_of(caller) == row[0]
+                    and callee.metadata.get("ssa_sequence_operation") == "append_positional_child_copy"):
+                from .tensor_ssa_lowering import positional_span_consumer_evidence
+
+                calls = tuple(ins for block in caller.blocks.values() for ins in block.instrs
+                              if ins.op == "Call" and ins.res is not None and ins.res.id == row[2]
+                              and ins.attributes.get("callee") == callee.name)
+                proof = (None if len(calls) != 1 else positional_span_consumer_evidence(
+                    module, caller, calls[0], fact[1], row[3], book=book,
+                ))
+                if (proof is None or proof[0] != fact[2] or fact[3]
+                        or not set(proof[1]) <= {source for source, _ in book.edges_into(cell)}):
+                    found.append(Finding(
+                        "tensor-heap-consumer-nonescape", caller.name, fact[1],
+                        "positional span copy has no exact load-only owner proof",
+                    ))
+                continue
             valid = (valid and caller is not None and callee is not None
                      and function_scope_of(caller) == row[0]
                      and "__planned_region_" in callee.name)
@@ -8696,7 +8739,8 @@ class CorrelationTable:
                         physical = posted_ssa_value_fact(
                             function, source_id, book=book,
                         )
-                        return (not float_call or physical is not None
+                        return (not (float_call or float_equal)
+                                or physical is not None
                                 and physical.physical_dtype == "float64"
                                 and physical.storage == "span")
                     if not float_call:
@@ -8957,6 +9001,18 @@ class CorrelationTable:
                     ) == signature
                     and len(source.args) == 2
                 )
+                # Raw equality keeps its Boolean result while the checked
+                # operands use the float64 broadcast kernel.
+                float_equal = (
+                    operation == "equal"
+                    and source is not None
+                    and _SHAPED_SSA_OPERATIONS.get(source.op) == "equal"
+                    and len(source.args) == 2
+                    and wide_fact.dtype == wide_fact.physical_dtype == "float64"
+                    and narrow_fact.dtype == narrow_fact.physical_dtype == "float64"
+                    and result_fact.dtype == result_fact.physical_dtype == "bool"
+                    and output_desc.dtype == "bool"
+                )
                 # The float lane lowers the authored binary to the incumbent
                 # binary_double Call. Its result is still the logical tensor;
                 # output argument 2 is the distinct owned data carrier.
@@ -8985,7 +9041,7 @@ class CorrelationTable:
                     and len(source.args) == 3
                 )
                 valid = valid and (
-                    (raw_int64 or float_call or selection)
+                    (raw_int64 or float_call or float_equal or selection)
                     and helper_call is not None
                     and helper_call.attributes.get("callee") == helper_name
                     and len(helper_call.args) == 5
@@ -9112,7 +9168,7 @@ class CorrelationTable:
                     if valid:
                         broadcast_callee = (
                             None if selection
-                            else "broadcast_double" if float_call
+                            else "broadcast_double" if float_call or float_equal
                             else "broadcast_int64"
                         )
                         input_geometry = tuple(
@@ -9141,6 +9197,44 @@ class CorrelationTable:
                                 strict=True,
                             ))
                         )
+                if valid and float_equal:
+                    checked_block = function.blocks[pass_name]
+                    owners = book.page(TENSOR_OWNED_HEAP_BINDING)
+                    boolean_owner = owners.latest(row)
+                    valid = (
+                        output_desc.data_value_id is not None
+                        and output_desc.heap_owner_value_id is not None
+                        and boolean_owner == (
+                            output_desc.data_value_id, output_desc.heap_owner_value_id,
+                            output_count, "bool",
+                        )
+                        and definitions[row[2]][0][0] is checked_block
+                    )
+                    carriers = {output_desc.data_value_id}
+                    for broadcast_call in broadcast_calls:
+                        value_id = int(broadcast_call.res.id)
+                        conformed = table.by_id(value_id)
+                        physical = posted_ssa_value_fact(function, value_id, book=book)
+                        carrier = int(broadcast_call.args[1].id)
+                        valid = (
+                            valid and len(broadcast_call.args) == 6
+                            and definitions[value_id][0][0] is checked_block
+                            and checked_block.instrs.index(broadcast_call)
+                            < checked_block.instrs.index(source)
+                            and carrier not in carriers
+                            and conformed is not None and conformed.data_value_id == carrier
+                            and conformed.heap_owner_value_id is not None
+                            and (conformed.shape_value_id, conformed.rank_value_id,
+                                 conformed.element_count_value_id)
+                            == (output_shape, output_rank, output_count)
+                            and owners.latest((*row[:2], value_id)) == (
+                                carrier, conformed.heap_owner_value_id, output_count, "float64",
+                            )
+                            and physical is not None
+                            and (physical.physical_dtype, physical.storage, physical.rank)
+                            == ("float64", "span", wide_fact.rank)
+                        )
+                        carriers.add(carrier)
                 if valid and narrow_fact.rank == wide_fact.rank:
                     valid = aligned == narrow_shape
                 elif valid:
@@ -9909,7 +10003,8 @@ class CorrelationTable:
             CALL_RECORD,
         )
         from .ssa_record_return_state import (
-            function_scope_of, ssa_value_identity_cell,
+            exact_source_owned_result_members, function_scope_of,
+            source_owned_result_position, ssa_value_identity_cell,
         )
 
         book = identity_book(module)
@@ -9997,6 +10092,15 @@ class CorrelationTable:
                         and record_ref is not None
                         and source.row == record_ref.row
                     )
+                    semantic_pairs = (() if len(records) != 1 else
+                                      tuple(records[0].result_bindings))
+                    exact_members = (() if len(records) != 1 or record_ref is None else
+                                     exact_source_owned_result_members(book, record_ref, call, records[0]))
+                    selected = tuple(
+                        caller_id for source_id, caller_id, _cells in exact_members
+                        if source_id == row[3]
+                    )
+                    caller_data_id = selected[0] if len(selected) == 1 else None
                     historical_result_records = tuple(
                         candidate
                         for source in result_record_causes
@@ -10006,9 +10110,7 @@ class CorrelationTable:
                         if candidate.callee_symbol == callee.name
                         and candidate.callsite_id == call.attributes.get(
                             "plan_callsite_id")
-                        and tuple(candidate.result_bindings) == (
-                            (int(row[3]), int(caller_ids[0])),
-                        )
+                        and tuple(candidate.result_bindings) == semantic_pairs
                     )
                     returned = tuple(instruction for block in callee.blocks.values()
                                      for instruction in block.instrs
@@ -10029,27 +10131,31 @@ class CorrelationTable:
                         and instruction.args
                         and int(instruction.args[0].id) in addresses
                     )
+                    expected_callee_ids = (int(row[3]), *fact[1])
+                    expected_caller_ids = (caller_data_id, *fact[2])
+                    positions = tuple(
+                        source_owned_result_position(call, source_id, caller_id)
+                        for source_id, caller_id in zip(expected_callee_ids, expected_caller_ids)
+                    )
                     valid = (
                         len(source_calls) == 1 and len(records) == 1
-                        and len(caller_ids) == 4 and len(callee_ids) == 4
+                        and len(selected) == 1
+                        and len(caller_ids) == len(callee_ids)
+                        and len(set(positions)) == 4 and None not in positions
                         and record_ref is not None
                         and len(result_record_causes) == 1
                         and result_record_causes[0] in record_ancestors
                         and len(historical_result_records) == 1
                         and records[0] in book.page(CALL_RECORD).cell(
                             record_ref.row, record_ref.column)
-                        and len(records[0].result_bindings) == 1
-                        and records[0].result_bindings[0] == (
-                            int(row[3]), int(caller_ids[0]),
-                        )
                         and len(upstream) == 1
                         and book.latest_ref(TENSOR_METADATA_RESULT_BINDING,
                                             upstream[0]) in causes
                         and len(returned) == 1
                         and tuple(int(value.id) for value in returned[0].args)
-                            == (int(row[3]), *fact[1])
-                        and callee_ids == (int(row[3]), *fact[1])
-                        and caller_ids == (int(caller_ids[0]), *fact[2])
+                            == callee_ids
+                        and tuple(zip(callee_ids, caller_ids))[:len(semantic_pairs)]
+                            == semantic_pairs
                         and len(projections) >= 4
                         and all(sum(
                             int(projection.res.id) == int(value_id)
@@ -10057,11 +10163,11 @@ class CorrelationTable:
                             and addresses[int(projection.args[0].id)].attributes.get(
                                 "aggregate_index") == position
                             for projection in projections
-                        ) == 1 for position, value_id in enumerate(caller_ids))
+                        ) == 1 for position, value_id in zip(positions, expected_caller_ids))
                     )
                     if valid:
                         data = next(projection.res for projection in projections
-                                    if int(projection.res.id) == caller_ids[0])
+                                    if int(projection.res.id) == caller_data_id)
                         table = module.tensor_tables.get(callee.name)
                         descriptor = None if table is None else table.by_id(
                             int(row[3]))
@@ -10078,7 +10184,7 @@ class CorrelationTable:
                                     function, int(value_id), book=book,
                                 )) is not None and cell in causes
                                 for function, value_id in (
-                                    (callee, row[3]), (caller, caller_ids[0]),
+                                    (callee, row[3]), (caller, caller_data_id),
                                     *((callee, value_id) for value_id in fact[1]),
                                     *((caller, value_id) for value_id in fact[2]),
                                 )
@@ -17598,20 +17704,24 @@ class CorrelationTable:
                         if (
                             later_origins != origins
                             or book.stamp_of(later_cell) <= book.stamp_of(cell)
+                            # Compare the class and its precision, not the
+                            # reason label: a base row learns the source
+                            # class from the parameter annotation while the
+                            # specialization learns it from the call argument.
                             or book.page(SOURCE_VALUE_CLASS).cell(
                                 later.destination_class_cell.row,
                                 later.destination_class_cell.column,
-                            ) != book.page(SOURCE_VALUE_CLASS).cell(
+                            )[:2] != book.page(SOURCE_VALUE_CLASS).cell(
                                 destination_class.row,
                                 destination_class.column,
-                            )
+                            )[:2]
                             or book.page(SOURCE_VALUE_CLASS).cell(
                                 later.source_class_cell.row,
                                 later.source_class_cell.column,
-                            ) != book.page(SOURCE_VALUE_CLASS).cell(
+                            )[:2] != book.page(SOURCE_VALUE_CLASS).cell(
                                 source_class.row,
                                 source_class.column,
-                            )
+                            )[:2]
                         ):
                             continue
                         inherited = any(
@@ -18073,7 +18183,7 @@ class CorrelationTable:
         return found
 
     @staticmethod
-    def _public_owned_sequence_return_findings(module: Any) -> list[Finding]:
+    def _public_owned_sequence_return_findings(module: Any, *, rows=None) -> list[Finding]:
         """Check the source-owned return's native descriptor and owner."""
 
         from .concordance_declarations import (
@@ -18091,7 +18201,7 @@ class CorrelationTable:
             return []
         page = book.page(PUBLIC_OWNED_SEQUENCE_RETURN)
         found = []
-        for row in page.rows():
+        for row in page.rows() if rows is None else rows:
             cell = book.latest_ref(PUBLIC_OWNED_SEQUENCE_RETURN, row)
             fact = page.cell(cell.row, cell.column)
             function = module.functions.get(str(row[0]))
@@ -23297,14 +23407,18 @@ def withdraw_superseded_shape_derivations(
 
 
 def concordant_shape_transformation_state(
-    scope: Any, value_id: Any,
+    scope: Any, value_id: Any, *, book: IdentityBook | None = None,
 ) -> tuple[Any, ...] | None:
     """Read the latest causally recorded shape at one graph identity."""
 
     row = (_shape_key(scope), value_id)
-    fact = current_identity_book().page(
-        "shape_transformation_state"
-    ).latest(row)
+    if book is None:
+        page = current_identity_book().page("shape_transformation_state")
+    else:
+        page = book.pages.get(SHAPE_STATE_PAGE.name)
+        if page is None:
+            return None
+    fact = page.latest(row)
     if not (isinstance(fact, tuple) and fact and fact[0] == "resolved"):
         return None
     return shape_transformation_state(fact[1])
@@ -23429,6 +23543,7 @@ def committed_sequence_row_layout(
 
 def invalidate_sequence_row_layout(
     scope: Any, sequence_id: int, source_id: Any, reason: Any,
+    *, source_cells: tuple[Ref, ...] = (),
 ) -> None:
     """Withdraw a row layout whose deriving shape state was superseded.
 
@@ -23450,7 +23565,7 @@ def invalidate_sequence_row_layout(
         _post_or_unsourced(
             book, book.registry.page("sequence_row_layout_concordance"),
             row, fact, book.registry.declare_stage(str(reason)),
-            () if state_ref is None else (state_ref,),
+            tuple(dict.fromkeys((*source_cells, *(() if state_ref is None else (state_ref,))))),
             SEQUENCE_ROW_LAYOUT_SOURCE_NOT_ON_BOOK,
         )
 

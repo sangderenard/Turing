@@ -11,6 +11,8 @@ import math
 from functools import lru_cache
 from pathlib import Path
 
+from .marble_camera_back import lens_extension, ring_focus
+
 FOCUS_MIN_M = .001  # Numerical/application domain, not a physical lens limit.
 FOCUS_MAX_M = 10.
 FOCAL_MAX_M = .5
@@ -89,7 +91,12 @@ def apply_lens_selection(camera: dict, selection, spectral_root: Path = SPECTRAL
         if contract is None or contract["source_sha256"] != selection["source_sha256"]:
             raise ValueError("lens profile changed or is unavailable; reload the lens collection")
         source = _source_module(str(spectral_root))
-        source.profile_shader_parameters(contract, focal_length_m=f, focus_distance_m=focus,
+        # The profile's minimum focus limits its own focusing travel. An extension between lens and
+        # film carries part of the image distance, so the travel stands at the ring focus, not at focus.
+        ring = ring_focus(f, focus, lens_extension(camera))
+        if not math.isfinite(ring):
+            ring = max(focus, contract["controls"]["focus_distance"]["minimum"] or focus)
+        source.profile_shader_parameters(contract, focal_length_m=f, focus_distance_m=ring,
                                          f_number=n, sensor_width_m=SENSOR_HEIGHT_M,
                                          sensor_height_m=SENSOR_HEIGHT_M)
         basis = "authored analytical profile; distortion, vignetting and spectral transmission not calibrated/applied"

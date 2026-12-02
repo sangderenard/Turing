@@ -51,7 +51,7 @@ permissions; chat shows a verified badge only when the account has the server's 
 <div id="inbound-pending"></div>
 <label>Identity for selected request <select id="inbound-identity"></select></label>
 <label>Permitted MCP tools, comma separated <textarea id="inbound-tools">whoami, memory_files, memory_file, memory_change, newsletter_list, newsletter_article, newsletter_submit</textarea></label>
-<label>Session duration in minutes (1–60) <input id="inbound-minutes" type="number" min="1" max="60" value="60"></label>
+<label>Lease in minutes (1–43200, up to 30 days; access tokens renew hourly inside it) <input id="inbound-minutes" type="number" min="1" max="43200" value="60"></label>
 <button id="inbound-authorize" type="button">Authorize inbound session</button>
 <h3>Authorized sessions</h3><div id="inbound-sessions"></div></section>
 <section><h2>Recent runs</h2><div id="jobs"></div></section>

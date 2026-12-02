@@ -312,7 +312,10 @@ export function fitInclusionsInsideDie(die,inclusions,{gap=0.012,scale=1}={}) {
     [a.map(x=>x*factor),b.map(x=>x*factor),c.map(x=>x*factor),id,normals]);
   const parts=(array)=>scale===0?[]:(array||[]).map(part=>({
     ...part,...(part.center?{center:part.center.map(x=>x*factor)}:{})}));
+  const frame=inclusions.inclusionFrame;
   return {...die,interior,ribbons:parts(inclusions.ribbons),tubes:parts(inclusions.tubes),
+    inclusionParameters:inclusions.parameters,
+    inclusionFrame:frame&&{axes:frame.axes,origin:frame.origin.map(x=>x*factor),scale:frame.scale*factor},
     confetti:parts(inclusions.confetti),triangleCount:die.glass.length+interior.length,
     mechanicsResolved:die.mechanicsResolved!==false&&inclusions.mechanicsResolved!==false,
     inclusionFit:{gap,scale,factor,sourceMaxRadius:maxRadius,safeInteriorRadius:die.safeInteriorRadius}};
