@@ -4341,3 +4341,69 @@ end module file_subject_fortran
     payload = json.loads(artifact.run(files={"subject-binary": subject}).stdout)
 
     assert payload["outputs"]["result"] == {"first": 81.0, "sum": 81.0}
+
+
+def test_c_shell_harness_feeds_a_str_entry_formal_as_its_utf8_sequence(tmp_path):
+    # Issue e3b95817: a ``str`` entry formal reaches the ABI as a utf8
+    # sequence table whose column, length address and capacity all carry
+    # source_name 'p'.  The harness resolves them through
+    # sequence_runtime_bindings from one Python ``str`` encoded to UTF-8
+    # once, instead of looking each parameter up as inputs['p'].
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler import ssa_fortran_backend
+
+    if fortran_compiler() is None:
+        pytest.skip("no Fortran compiler")
+    source = (
+        "def entry(p: str, k: int):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        f.write(b'ab')\n"
+        "    return k + 1\n"
+    )
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        source, "entry", name="fre", extraction_contract=str(CONTRACT),
+        progress=lambda _: None,
+    )
+    artifact = ssa_fortran_backend.emit_module(module, name="fre")
+    entry = artifact.api.entry_point(exports[0])
+    (column,) = [
+        parameter for parameter in entry.parameters
+        if parameter.source_name == "p" and parameter.extent is not None
+        and parameter.extent.startswith("extent_dynamic")
+    ]
+    destination = (tmp_path / "written-from-str.bin").resolve()
+
+    with pytest.raises(ValueError, match="'p' must be a str"):
+        compile_fortran_module_c_shell(
+            artifact, {"p": b"not-a-str", "k": 2}, tmp_path / "refused",
+            entrypoint=exports[0], extent_overrides={column.extent: 512},
+        )
+    with pytest.raises(ValueError, match="exceeds its capacity 4"):
+        compile_fortran_module_c_shell(
+            artifact, {"p": str(destination), "k": 2}, tmp_path / "small",
+            entrypoint=exports[0], extent_overrides={column.extent: 4},
+        )
+
+    program = compile_fortran_module_c_shell(
+        artifact, {"p": str(destination), "k": 2}, tmp_path / "build",
+        entrypoint=exports[0], extent_overrides={column.extent: 512},
+    )
+    payload = json.loads(program.run().stdout)
+
+    assert payload["outputs"]["result_0"]["first"] == 3.0
+    assert destination.read_bytes() == b"ab"
+
+    # A multibyte str is fed as its UTF-8 bytes, one int64 cell each, with
+    # the byte count as its length and the column extent as its capacity.
+    text = "caf\u00e9-\u00df.bin"
+    encoded = text.encode("utf-8")
+    assert len(encoded) == len(text) + 2
+    multibyte = compile_fortran_module_c_shell(
+        artifact, {"p": text, "k": 2}, tmp_path / "multibyte",
+        entrypoint=exports[0], extent_overrides={column.extent: 16},
+    )
+    state = multibyte.initial_state_path.read_bytes()
+    cells = np.zeros(16, dtype=np.int64)
+    cells[:len(encoded)] = np.frombuffer(encoded, dtype=np.uint8)
+    assert cells.tobytes() in state
+    assert np.int64(len(encoded)).tobytes() in state.replace(cells.tobytes(), b"")
