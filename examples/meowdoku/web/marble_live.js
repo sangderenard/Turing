@@ -11,6 +11,12 @@ import {createViewerEye, meterImage} from "./viewer_eye.js";
 // (pi a^2/v^2), times the viewer's eye gain. The worker maps linear light to display by a white
 // reference W (target = 1 - exp(-2 L / W)), so the eye presents its gain g as W = 1 / (film g).
 // W moves in eighth-stop steps so that an adapting eye does not post a control edit every frame.
+// A live session ended by time, not by a fault: its client lease lapsed, or its worker or a
+// request it made reports a timeout. These are restarted; every other end stops the view.
+export function liveSessionTimedOut(status) {
+  if (!status || !["canceled", "complete", "error"].includes(status.state)) return false;
+  return /lease expired|timed? ?out|timeout/i.test(String(status.reason || status.error || ""));
+}
 export function eyeDisplayWhite(film, eyeStops) {
   if (!(film > 0) || !Number.isFinite(eyeStops)) return null;
   const white = 2 ** (Math.round(-8 * (Math.log2(film) + eyeStops)) / 8);
@@ -66,7 +72,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
   const syncEye=()=>{liveEye.adapting=$("viewer-eye-adapting")?.checked??true;
     const preference=Number($("viewer-eye-preference")?.value??0);if(Number.isFinite(preference))liveEye.preferenceStops=Math.max(-6,Math.min(6,preference));};
   const state={enabled:false,generation:0,digest:null,objectDigest:null,timer:null,busy:false,
-    revision:0,poseKey:"",imageKey:"",heartbeat:0,restart:false,notBefore:0,sceneVersion:0,disposed:false,stopping:Promise.resolve(),
+    revision:0,poseKey:"",imageKey:"",heartbeat:0,restart:false,notBefore:0,sceneVersion:0,disposed:false,stopping:Promise.resolve(),timeoutRestarts:0,
     clientIntersections:false,receivesField:false,emitterSamplingKey:'',geometryPolicy:null,geometryError:null,controlError:null,displayError:null,cameraError:null,pendingSave:false,pendingMessage:"",requestAbort:null};
   let session=crypto.randomUUID().replaceAll("-","");
   const text=value=>{output.textContent=value;};
@@ -124,7 +130,11 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     liveDimensions(+resolution.value,settings().aspect,+length.value,checkpoint.checked);
     photoBounceCount(doc);
   };
-  const request=async(url,options={}, {patienceMs=600000,retry=true,interruptible=true,abortable=true}={})=>{
+  // Transient answers: a connection that failed or hung, or a server that is busy or restarting.
+  const TRANSIENT_STATUS=[408,429,502,503,504];
+  // While live rays are on, a transient failure is retried for as long as the view stays on;
+  // each attempt that hangs is aborted after five minutes and tried again.
+  const request=async(url,options={}, {patienceMs=Infinity,retry=true,interruptible=true,abortable=true}={})=>{
     const generation=state.generation,deadline=Date.now()+patienceMs;
     let attempt=0;
     for(;;){
@@ -143,10 +153,10 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         clearTimeout(timer);
         if(state.requestAbort===abort)state.requestAbort=null;
         if(interruptible&&(!state.enabled||state.generation!==generation))throw error;
-        if(!retry||Date.now()>=deadline||![502,503,504].includes(error.status)&&
+        if(!retry||Date.now()>=deadline||!TRANSIENT_STATUS.includes(error.status)&&
             !(error instanceof TypeError)&&error.name!=="AbortError")throw error;
         const delay=Math.min(8000,1000*2**Math.min(attempt++,3),Math.max(1,deadline-Date.now()));
-        text(`Live ray connection is taking longer than expected; retrying in ${Math.ceil(delay/1000)} s. The scene is still being prepared.`);
+        text(`Live ray connection ${error.name==="AbortError"?"timed out":"failed"} (attempt ${attempt}); retrying in ${Math.ceil(delay/1000)} s. Live rays stay on.`);
         await new Promise(resolve=>setTimeout(resolve,delay));
       } finally {
         clearTimeout(timer);
@@ -253,8 +263,17 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
       if(status.live_revision===state.revision)rodWarning.observe(status,opticalImageKey);
       showBounceDiagnostic(doc,status);
       showGeometryDiagnostic(doc,status);
+      // A session that timed out (its client lease lapsed while this page could not reach the
+      // server, or its worker reported a timeout) is started again from the same scene. Other
+      // worker errors are real faults and stop the view with their message.
+      const ended=status.state==="canceled"||status.state==="complete",why=String(status.reason||status.error||"");
+      if((ended||status.state==="error")&&liveSessionTimedOut(status)){
+        state.timeoutRestarts++;state.restart=true;state.notBefore=Date.now()+Math.min(30000,1000*2**Math.min(state.timeoutRestarts-1,5));
+        blank();text(`Live ray session timed out (${why||status.state}); restarting it (restart ${state.timeoutRestarts}). Phong remains visible.`);return;
+      }
       if(status.state==="error")throw new Error(status.error||"The ray worker stopped.");
-      if(status.state==="canceled"||status.state==="complete")throw new Error(status.reason||"The live ray session ended.");
+      if(ended)throw new Error(status.reason||"The live ray session ended.");
+      if(status.state==="live")state.timeoutRestarts=0;
       if(state.cameraError){blank();text(`Live camera unchanged: ${state.cameraError} Previous worker retained; complete the edit to resume.`);return;}
       if(state.pendingSave||state.geometryError||state.controlError){blank();text(state.pendingSave?state.pendingMessage:state.controlError??`Live scene unchanged: ${state.geometryError}. Phong preview shown.`);return;}
       if(state.displayError){text(state.displayError);return;}
@@ -273,7 +292,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         try{response=await fetch(`/api/marble_photo/image?digest=${digest}&name=${encodeURIComponent(status.image)}`,{cache:"no-store",signal:AbortSignal.timeout(120000)});}
         catch(error){if(error.name==="TimeoutError"||error.name==="AbortError"||error instanceof TypeError){text("Waiting for the live ray image connection; retrying.");return;}throw error;}
         if(response.status===404)return; // superseded between status and image; next poll catches up
-        if([502,503,504].includes(response.status)){text(`Live ray image HTTP ${response.status}; retrying.`);return;}
+        if(TRANSIENT_STATUS.includes(response.status)){text(`Live ray image HTTP ${response.status}; retrying.`);return;}
         if(!response.ok)throw new Error(`Ray image HTTP ${response.status}`);
         const blob=await response.blob(),bitmap=await createImageBitmap(blob);
         try {
