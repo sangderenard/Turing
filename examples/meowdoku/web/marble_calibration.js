@@ -554,9 +554,14 @@ export async function runCalibrationSet(doc, ctx, calib, onProgress) {
   // Compare both renderers under A, retaining the user's B overrides intact.
   const profileOwner=doc.getElementById('lighting-profiles');
   profileOwner?.dispatchEvent(new Event('room-calibration-start'));
+  let releaseEye=null;
   const shopSwitches=calib.dual_camera?[...doc.querySelectorAll('input[id^="shop-light-input-"][id$="-enabled"]')]
     .map(input=>({input,checked:input.checked})):[];
   try {
+  // The Phong shots read the displayed canvas: hold the viewer's eye neutral (no adaptation
+  // gain, no learned curve) so calibration measures the renderer, not the eye.
+  if(!ctx.holdViewerEye)throw Error('Calibration needs the Studio viewer-eye hold');
+  releaseEye=ctx.holdViewerEye();
   for(const {input} of shopSwitches)if(input.checked){input.checked=false;input.dispatchEvent(new Event('change',{bubbles:true}));}
   applyRoomAndSubject(doc, calib);
   await settle(300);
@@ -644,6 +649,7 @@ export async function runCalibrationSet(doc, ctx, calib, onProgress) {
   } finally {
     for(const {input,checked} of shopSwitches)if(input.checked!==checked){input.checked=checked;input.dispatchEvent(new Event('change',{bubbles:true}));}
     profileOwner?.dispatchEvent(new Event('room-calibration-end'));
+    releaseEye?.();
   }
 }
 
