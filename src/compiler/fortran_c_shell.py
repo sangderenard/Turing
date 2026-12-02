@@ -8947,6 +8947,33 @@ def _reduced_initializer_list_fields(graph: Any) -> dict:
                     )))
                     proven[field_cell] = receipt, cells
                 continue
+            if attrs.get("binding_kind") == "parameter":
+                # ``self.n = n`` with an unannotated ``n`` (issue 0aa576d3):
+                # the record view gets no receipt from an annotation, so the
+                # field's scalar dtype is read from the class the reducer
+                # proved for the formal (its call actuals), with that proof's
+                # cells.  Two writes that disagree leave the field unproved.
+                from .source_evidence_resolver import ClassEvidence, require_class
+                answer = require_class(scope, int(sources[0]), book=book)
+                dtype = {"builtins.int": "int64", "builtins.float": "float64",
+                         "builtins.bool": "bool", "int": "int64",
+                         "float": "float64", "bool": "bool"}.get(
+                    getattr(answer, "class_identity", None)) if isinstance(
+                    answer, ClassEvidence) else None
+                if dtype is None:
+                    continue
+                receipt = {"storage": "scalar", "dtype": dtype, "rank": 0,
+                           "mutable": False}
+                previous = proven.get(field_cell)
+                if previous is not None and previous[0] != receipt:
+                    unproved.add(field_cell)
+                    continue
+                cells = tuple(dict.fromkeys((
+                    *((previous[1]) if previous else ()),
+                    answer.subject_cell, *answer.proof_cells,
+                )))
+                proven[field_cell] = receipt, cells
+                continue
             if attrs.get("aggregate_kind") != "list":
                 continue
             homogeneous = _homogeneous_aggregate_layout(book, attrs, scope)
@@ -13027,6 +13054,21 @@ def _field_slot_ops(
             if (
                 source_attributes.get("value_kind") == "scalar"
                 and source_attributes.get("class_ref") is None
+            ):
+                nested_class_identity = None
+            # An unannotated parameter (``def __init__(self, n)``) reaches
+            # here with the class its call actual specialized it to
+            # (``result_class_ref='builtins.int'``) but no ``value_kind``,
+            # since it has no ``scalar_parameter`` row.  A builtin scalar
+            # class is not a record either: reading it as one made the
+            # caller's construction record hold ``A.n`` as an empty RECORD
+            # field, refused at the method call ("scalar field 'A.n' of
+            # caller record 2 has input slots []").
+            if (
+                source_attributes.get("class_ref") is None
+                and str(nested_class_identity or "") in {
+                    "builtins.int", "builtins.float", "builtins.bool",
+                }
             ):
                 nested_class_identity = None
             if nested_class_identity is not None:

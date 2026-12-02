@@ -90,3 +90,44 @@ def test_method_on_fresh_construction_reads_constructor_field(capsys, tmp_path):
     artifact.compile(tmp_path)
     execution = artifact.prepare_execution({}).run()
     assert int(np.asarray(execution.buffers[outputs[0]]).reshape(-1)[0]) == 4
+
+
+FRESH_CONSTRUCTION_PARAMETER_FIELD = """
+class A:
+    def __init__(self, n):
+        self.n = n
+
+    def get(self):
+        return self.n + 1
+
+def root(n: int):
+    return A(n).get()
+"""
+
+
+def test_method_reads_constructor_field_set_from_unannotated_parameter(capsys, tmp_path):
+    """Issue 0aa576d3: ``self.n = n`` with an unannotated ``n``.
+
+    The constructor actual specializes ``n`` to ``builtins.int``.  That class
+    was read as a nested record, so root's construction record held ``A.n``
+    as an empty RECORD field and the call to ``get`` was refused ("scalar
+    field 'A.n' of caller record 2 has input slots []").  ``get``'s Add also
+    had no settled dtype, since the field had no scalar receipt.
+    """
+
+    import numpy as np
+    from src.compiler.ssa_c_backend import emit_ssa_to_c
+
+    module, _, exports = _lower(FRESH_CONSTRUCTION_PARAMETER_FIELD)
+    capsys.readouterr()
+    root = module.functions[exports[0]]
+    outputs = [int(value.id) for block in root.blocks.values() for ins in block.instrs
+               if ins.op == "Ret" for value in ins.args]
+    artifact = emit_ssa_to_c(module, exports[0])
+    assert artifact.complete, artifact.shortfalls
+    artifact.compile(tmp_path)
+    formal = [int(value.id) for value in root.args
+              if int(value.id) not in set(artifact.private_root_formals)]
+    assert len(formal) == 1, formal
+    execution = artifact.prepare_execution({formal[0]: np.asarray(41, dtype=np.int64)}).run()
+    assert int(np.asarray(execution.buffers[outputs[0]]).reshape(-1)[0]) == 42
