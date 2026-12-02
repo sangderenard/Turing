@@ -58,13 +58,13 @@ def test_oauth_code_pkce_and_http_mcp(tmp_path, monkeypatch):
             "redirect_uris": ["http://127.0.0.1:9876/callback"]}), {"Content-Type": "application/json"})
         assert response.status == 201, body
         client = json.loads(body)["client_id"]
-        # ChatGPT's registration asks for refresh_token too; it is registered with the one grant this server issues.
+        # ChatGPT's registration asks for refresh_token too; it is registered for both (test_meowdoku_oauth_refresh covers renewal).
         response, body = call("POST", "/oauth/register", json.dumps({"client_name": "ChatGPT",
             "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
             "token_endpoint_auth_method": "none", "scope": "mcp"}), {"Content-Type": "application/json"})
         assert response.status == 201, body
-        assert json.loads(body)["grant_types"] == ["authorization_code"]
+        assert json.loads(body)["grant_types"] == ["authorization_code", "refresh_token"]
         response, body = call("POST", "/oauth/register", json.dumps({"client_name": "Other",
             "redirect_uris": ["https://example.org/cb"], "grant_types": ["authorization_code", "client_credentials"]}),
             {"Content-Type": "application/json"})

@@ -22,6 +22,12 @@ from http.cookies import SimpleCookie
 
 CODE_LIFETIME = 300
 TOKEN_LIFETIME = 3600
+# A grant (one authorization of one client for one account and resource) has a FIXED end, set when the code is exchanged:
+# at most REFRESH_LIFETIME for an account's own authorization, and never past an administrator's delegation lease. Access
+# tokens (TOKEN_LIFETIME) and rotated refresh tokens are issued inside it and never move it.
+REFRESH_LIFETIME = 30 * 86400
+# The longest lease an administrator may give an inbound agent delegation; chosen per approval, independent of TOKEN_LIFETIME.
+MAX_DELEGATION_LEASE = 30 * 86400
 MAX_JSON = 1 << 20
 MAX_MCP_SESSIONS = 128
 MAX_GUEST_SESSIONS = 96
@@ -103,6 +109,19 @@ class OAuthMCP:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN delegation_id INTEGER")
         if "resource" not in {row[1] for row in self.db.execute("PRAGMA table_info(oauth_mcp_codes)")}:
             self.db.execute("ALTER TABLE oauth_mcp_codes ADD COLUMN resource TEXT")
+        # Refresh tokens: a grant row holds the fixed end and the revocation; each refresh token is stored only as its hash and
+        # is single use (used is set when it is exchanged; presenting a used one revokes the whole grant).
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS oauth_mcp_grants (
+                id INTEGER PRIMARY KEY, client_id TEXT NOT NULL, user_id INTEGER NOT NULL, resource TEXT NOT NULL,
+                delegation_id INTEGER, created REAL NOT NULL, expires REAL NOT NULL, revoked REAL);
+            CREATE TABLE IF NOT EXISTS oauth_mcp_refresh (
+                token_hash TEXT PRIMARY KEY, grant_id INTEGER NOT NULL, expires REAL NOT NULL, used REAL);
+        """)
+        if "grant_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(oauth_mcp_tokens)")}:
+            self.db.execute("ALTER TABLE oauth_mcp_tokens ADD COLUMN grant_id INTEGER")
+        if "grant_types" not in {row[1] for row in self.db.execute("PRAGMA table_info(oauth_mcp_clients)")}:
+            self.db.execute("ALTER TABLE oauth_mcp_clients ADD COLUMN grant_types TEXT")
         self.db.commit()
         self.servers = {}
         self.register_hits = {}
@@ -113,18 +132,21 @@ class OAuthMCP:
             return None
         with self.lock:
             row = self.db.execute("SELECT users.id, users.username, users.display_name, oauth_mcp_tokens.expires, "
-                                  "oauth_mcp_tokens.delegation_id, d.id, d.expires, d.revoked, d.tools_json "
+                                  "oauth_mcp_tokens.delegation_id, d.id, d.expires, d.revoked, d.tools_json, "
+                                  "oauth_mcp_tokens.grant_id, g.id, g.expires, g.revoked "
                                   "FROM oauth_mcp_tokens JOIN users ON users.id = oauth_mcp_tokens.user_id "
                                   "LEFT JOIN oauth_mcp_delegations d ON d.id=oauth_mcp_tokens.delegation_id "
+                                  "LEFT JOIN oauth_mcp_grants g ON g.id=oauth_mcp_tokens.grant_id "
                                   "WHERE oauth_mcp_tokens.token_hash = ?", (_digest(token),)).fetchone()
         if (not row or row[3] <= time.time() or
-            (row[4] is not None and (row[5] != row[4] or row[6] <= time.time() or row[7] is not None))):
+            (row[4] is not None and (row[5] != row[4] or row[6] <= time.time() or row[7] is not None)) or
+            (row[9] is not None and (row[10] != row[9] or row[11] <= time.time() or row[12] is not None))):
             return None
         if row[4] is not None:
             from meowdoku import authz
             if authz.role_of(self.accounts.path, row[0]) != "member":
                 return None
-        return {"id": row[0], "username": row[1], "display_name": row[2],
+        return {"id": row[0], "username": row[1], "display_name": row[2], "grant_id": row[9],
                 "delegation_id": row[4], "allowed_tools": json.loads(row[8]) if row[4] is not None else None}
 
     def pending_connections(self):
@@ -142,7 +164,7 @@ class OAuthMCP:
 
     def approve_inbound(self, nonce, user_id, approved_by, tools, seconds):
         if (not isinstance(nonce, str) or not isinstance(user_id, int) or not isinstance(approved_by, int) or
-            type(seconds) is not int or not 60 <= seconds <= TOKEN_LIFETIME or
+            type(seconds) is not int or not 60 <= seconds <= MAX_DELEGATION_LEASE or
             not isinstance(tools, list) or not 1 <= len(tools) <= 40 or "whoami" not in tools or
             any(not isinstance(t, str) or not t or len(t) > 64 or not t.replace("_", "").isalnum() for t in tools)):
             raise ValueError("invalid inbound authorization")
@@ -169,6 +191,9 @@ class OAuthMCP:
         with self.lock:
             cursor = self.db.execute("UPDATE oauth_mcp_delegations SET revoked=? WHERE id=? AND revoked IS NULL",
                                      (time.time(), delegation_id))
+            # Every grant made under the delegation ends with it, so no refresh token outlives the revocation.
+            self.db.execute("UPDATE oauth_mcp_grants SET revoked=? WHERE delegation_id=? AND revoked IS NULL",
+                            (time.time(), delegation_id))
             self.db.commit()
             return cursor.rowcount == 1
 
@@ -204,9 +229,10 @@ class OAuthMCP:
         if path == "/.well-known/oauth-authorization-server":
             return _json(handler, 200, {"issuer": origin, "authorization_endpoint": origin + "/oauth/authorize",
                                         "token_endpoint": origin + "/oauth/token", "registration_endpoint": origin + "/oauth/register",
-                                        "response_types_supported": ["code"], "grant_types_supported": ["authorization_code"],
+                                        "response_types_supported": ["code"],
+                                        "grant_types_supported": ["authorization_code", "refresh_token"],
                                         "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none"],
-                                        "scopes_supported": ["mcp"], "resource_indicators_supported": True})
+                                        "scopes_supported": ["mcp", "offline_access"], "resource_indicators_supported": True})
         return False
 
     def challenge(self, handler, error="invalid_token"):
@@ -222,9 +248,8 @@ class OAuthMCP:
             name, redirects = data.get("client_name"), data.get("redirect_uris")
             if not isinstance(name, str) or not 1 <= len(name) <= 100 or not isinstance(redirects, list) or not 1 <= len(redirects) <= 8:
                 raise ValueError("invalid client metadata")
-            # A client may ASK for refresh_token as well (ChatGPT registers ["authorization_code", "refresh_token"] and was
-            # refused with invalid_client_metadata, 2026-12-01). RFC 7591 lets the server register fewer grants than asked;
-            # the answer below names the one this server issues, authorization_code. Anything else is still refused.
+            # A client registers for authorization_code and, if it asks, refresh_token (ChatGPT registers both). Only a client
+            # registered for refresh_token is issued refresh tokens. Anything else is refused.
             grants = data.get("grant_types", ["authorization_code"])
             if (data.get("token_endpoint_auth_method", "none") != "none" or not isinstance(grants, list) or
                 "authorization_code" not in grants or not set(grants) <= {"authorization_code", "refresh_token"}):
@@ -244,10 +269,12 @@ class OAuthMCP:
                 hits.append(now)
                 self.register_hits[peer] = hits
                 client_id = secrets.token_urlsafe(24)
-                self.db.execute("INSERT INTO oauth_mcp_clients VALUES (?, ?, ?, ?)", (client_id, name, json.dumps(redirects), now))
+                granted = ["authorization_code"] + (["refresh_token"] if "refresh_token" in grants else [])
+                self.db.execute("INSERT INTO oauth_mcp_clients(client_id,name,redirects,created,grant_types) VALUES (?, ?, ?, ?, ?)",
+                                (client_id, name, json.dumps(redirects), now, json.dumps(granted)))
                 self.db.commit()
             return _json(handler, 201, {"client_id": client_id, "client_name": name, "redirect_uris": redirects,
-                                        "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"],
+                                        "token_endpoint_auth_method": "none", "grant_types": granted,
                                         "response_types": ["code"]})
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
             return _json(handler, 400, {"error": "invalid_client_metadata"})
@@ -264,8 +291,10 @@ class OAuthMCP:
             if not row or redirect not in json.loads(row[1]):
                 raise ValueError()
             challenge = q.get("code_challenge", "")
+            # offline_access may accompany mcp; it grants nothing by itself (refresh follows the client's registration).
+            scopes = q.get("scope", "mcp").split()
             if (q.get("response_type") != "code" or q.get("code_challenge_method") != "S256" or
-                q.get("resource") not in self.resources or q.get("scope", "mcp") != "mcp" or
+                q.get("resource") not in self.resources or not scopes or not set(scopes) <= {"mcp", "offline_access"} or
                 not 43 <= len(challenge) <= 128 or not all(c.isalnum() or c in "-_" for c in challenge) or
                 len(q.get("state", "")) > 1024):
                 raise ValueError()
@@ -373,9 +402,77 @@ class OAuthMCP:
         location = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(query), ""))
         return _response(handler, 302, b"", headers=[("Location", location)])
 
+    def _issue(self, grant_id, user_id, delegation_id, grant_expires, refresh):
+        """Insert one access token (and, for a refresh-capable client, one refresh token) inside grant ``grant_id``.
+
+        Neither may outlive the grant's fixed end; the caller commits. Returns the token response body."""
+        now = time.time()
+        token = secrets.token_urlsafe(32)
+        expires = min(now + TOKEN_LIFETIME, grant_expires)
+        self.db.execute("INSERT INTO oauth_mcp_tokens(token_hash,user_id,expires,delegation_id,grant_id) VALUES(?,?,?,?,?)",
+                        (_digest(token), user_id, expires, delegation_id, grant_id))
+        body = {"access_token": token, "token_type": "Bearer", "expires_in": max(1, int(expires - now)), "scope": "mcp"}
+        if refresh:
+            refresh_token = secrets.token_urlsafe(32)
+            self.db.execute("INSERT INTO oauth_mcp_refresh(token_hash,grant_id,expires,used) VALUES(?,?,?,NULL)",
+                            (_digest(refresh_token), grant_id, grant_expires))
+            body["refresh_token"] = refresh_token
+        self.db.execute("DELETE FROM oauth_mcp_codes WHERE expires <= ?", (now,))
+        self.db.execute("DELETE FROM oauth_mcp_tokens WHERE expires <= ?", (now,))
+        self.db.execute("DELETE FROM oauth_mcp_refresh WHERE expires <= ?", (now,))
+        return body
+
+    def _client_refreshes(self, client_id):
+        row = self.db.execute("SELECT grant_types FROM oauth_mcp_clients WHERE client_id=?", (client_id,)).fetchone()
+        return bool(row and row[0] and "refresh_token" in json.loads(row[0]))
+
+    def refresh(self, form):
+        """grant_type=refresh_token: rotate one refresh token inside its grant.
+
+        A refresh token is single use. Presenting one already used (stolen and replayed, or a client retrying after a lost
+        answer) revokes the whole grant. The grant's end, account, delegation, resource and tool list are read back from
+        the records, never from the request, so a refresh can neither extend the lease nor add capability; a revoked or
+        expired delegation, or an inbound identity that is no longer a plain member, ends it."""
+        now = time.time()
+        presented = form.get("refresh_token")
+        if not isinstance(presented, str) or not 20 <= len(presented) <= 256 or not presented.isascii():
+            raise ValueError()
+        with self.lock:
+            row = self.db.execute(
+                "SELECT r.grant_id, r.expires, r.used, g.client_id, g.user_id, g.resource, g.delegation_id, g.expires, g.revoked "
+                "FROM oauth_mcp_refresh r JOIN oauth_mcp_grants g ON g.id=r.grant_id WHERE r.token_hash=?",
+                (_digest(presented),)).fetchone()
+            if row is None:
+                raise ValueError()
+            grant_id, r_expires, used, client_id, user_id, resource, delegation_id, g_expires, g_revoked = row
+            if used is not None:
+                self.db.execute("UPDATE oauth_mcp_grants SET revoked=? WHERE id=? AND revoked IS NULL", (now, grant_id))
+                self.db.execute("DELETE FROM oauth_mcp_tokens WHERE grant_id=?", (grant_id,))
+                self.db.execute("DELETE FROM oauth_mcp_refresh WHERE grant_id=?", (grant_id,))
+                self.db.commit()
+                raise ValueError()
+            if (g_revoked is not None or g_expires <= now or r_expires <= now or client_id != form.get("client_id") or
+                form.get("resource", resource) != resource):
+                raise ValueError()
+            if delegation_id is not None:
+                d = self.db.execute("SELECT expires, revoked FROM oauth_mcp_delegations WHERE id=?", (delegation_id,)).fetchone()
+                if d is None or d[0] <= now or d[1] is not None:
+                    raise ValueError()
+                from meowdoku import authz
+                if authz.role_of(self.accounts.path, user_id) != "member":
+                    raise ValueError()
+            if self.db.execute("UPDATE oauth_mcp_refresh SET used=? WHERE token_hash=? AND used IS NULL",
+                               (now, _digest(presented))).rowcount != 1:
+                raise ValueError()
+            body = self._issue(grant_id, user_id, delegation_id, g_expires, True)
+            self.db.commit()
+        return body
+
     def token(self, handler):
         try:
             form = _form(handler)
+            if form.get("grant_type") == "refresh_token":
+                return _json(handler, 200, self.refresh(form))
             if form.get("grant_type") != "authorization_code" or form.get("resource") not in self.resources:
                 raise ValueError()
             verifier = form["code_verifier"]
@@ -399,15 +496,16 @@ class OAuthMCP:
                         raise ValueError()
                     delegation_expires = d[5]
                 self.db.execute("DELETE FROM oauth_mcp_codes WHERE code_hash = ?", (_digest(form["code"]),))
-                token = secrets.token_urlsafe(32)
-                expires = min(time.time() + TOKEN_LIFETIME, delegation_expires) if delegation_expires else time.time() + TOKEN_LIFETIME
-                self.db.execute("INSERT INTO oauth_mcp_tokens(token_hash,user_id,expires,delegation_id) VALUES(?,?,?,?)",
-                                (_digest(token), row[1], expires, row[5]))
-                self.db.execute("DELETE FROM oauth_mcp_codes WHERE expires <= ?", (time.time(),))
-                self.db.execute("DELETE FROM oauth_mcp_tokens WHERE expires <= ?", (time.time(),))
+                # The grant's end is fixed here and never moves: an account's own authorization lasts REFRESH_LIFETIME, an
+                # agent delegation no longer than the lease the administrator approved.
+                now = time.time()
+                grant_expires = min(now + REFRESH_LIFETIME, delegation_expires) if delegation_expires else now + REFRESH_LIFETIME
+                grant_id = self.db.execute(
+                    "INSERT INTO oauth_mcp_grants(client_id,user_id,resource,delegation_id,created,expires,revoked) "
+                    "VALUES(?,?,?,?,?,?,NULL)", (row[0], row[1], form["resource"], row[5], now, grant_expires)).lastrowid
+                body = self._issue(grant_id, row[1], row[5], grant_expires, self._client_refreshes(row[0]))
                 self.db.commit()
-            return _json(handler, 200, {"access_token": token, "token_type": "Bearer",
-                                        "expires_in": max(1, int(expires - time.time())), "scope": "mcp"})
+            return _json(handler, 200, body)
         except (ValueError, KeyError, TypeError):
             return _json(handler, 400, {"error": "invalid_grant"})
 

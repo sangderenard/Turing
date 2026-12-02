@@ -82,7 +82,7 @@ def test_alias_must_be_an_https_origin(tmp_path):
 
 def _register(oauth):
     client = "client-1"
-    oauth.db.execute("INSERT INTO oauth_mcp_clients VALUES (?, ?, ?, ?)",
+    oauth.db.execute("INSERT INTO oauth_mcp_clients(client_id,name,redirects,created) VALUES (?, ?, ?, ?)",
                      (client, "Test", json.dumps(["https://chatgpt.com/cb"]), 0))
     oauth.db.commit()
     return client
