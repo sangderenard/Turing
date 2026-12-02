@@ -130,7 +130,17 @@ def update_live(jobs, digest, value):
                     camera[key] = _finite_vectors(updates[key], 3, "camera." + key)
             if "fov_degrees" in updates:
                 camera["fov_degrees"] = _camera_field(updates["fov_degrees"],
-                    updates.get("camera_back", camera.get("camera_back")) is not None, "camera.fov_degrees")
+                    updates.get("camera_back", camera.get("camera_back")) is not None
+                    or updates.get("back_reference_fov_degrees", camera.get("back_reference_fov_degrees")) is not None,
+                    "camera.fov_degrees")
+                # A bare field is a new lens at infinity focus, as in photo poses; a resolved one carries its anchor.
+                if "back_reference_fov_degrees" not in updates:
+                    camera.pop("back_reference_fov_degrees", None)
+            if "lens_extension_m" in updates:
+                extension = _number(updates["lens_extension_m"], 0, math.inf, "camera.lens_extension_m")
+                camera.pop("lens_extension_m", None)
+                if extension:
+                    camera["lens_extension_m"] = extension
             for key, bounds in {"focus_distance_m": (FOCUS_MIN_M,FOCUS_MAX_M),
                                 "aperture_radius_m": (1e-5,PUPIL_RADIUS_MAX_M)}.items():
                 if key in updates:

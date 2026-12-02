@@ -11,7 +11,9 @@ for(const p of CAMERA_BACK_PRESETS)for(const aspect of [.5,1,1.5,2,10]){
   assert(gate.width_m<=p.width_m+1e-15);assert(gate.height_m<=p.height_m+1e-15);
   nearly(gate.width_m/gate.height_m,aspect);
   const cam=cameraWithLens(base,{...custom,focalMm:100,back},[],aspect);
-  nearly(Math.tan(cam.fov_degrees*Math.PI/360),gate.height_m/.2);
+  // Tripod camera: a 100 mm lens focused at 110 mm stands v = f u/(u - f) = 1.1 m from the film.
+  nearly(cam.image_distance_m,.1*.11/(.11-.1));nearly(Math.tan(cam.fov_degrees*Math.PI/360),gate.height_m/(2*cam.image_distance_m));
+  nearly(cam.film_irradiance_ratio,Math.PI*cam.aperture_radius_m**2/cam.image_distance_m**2);
   nearly(cam.aperture_radius_m,.1/16);assert.equal(cam.focus_distance_m,.11);
   assert.deepEqual(cameraWithBack(cam,back,aspect),cam);
 }
@@ -19,13 +21,18 @@ const aps=cameraBack('aps_c');
 const original=cameraWithLens(base,{key:'unchanged',back:aps});
 assert(original.fov_degrees<18);
 assert.deepEqual(cameraWithLens(original,{key:'unchanged',back:aps}),original);
-assert.equal(cameraWithLens(original,{key:'unchanged'}).fov_degrees,18);
-const narrow=cameraWithLens(base,{...custom,focalMm:500,fNumber:8,back:cameraBack('micro_four_thirds')});
+const cleared=cameraWithLens(original,{key:'unchanged'});
+assert.equal(cleared.back_reference_fov_degrees,18);
+nearly(Math.tan(cleared.fov_degrees*Math.PI/360),.024/(2*cleared.image_distance_m));
+nearly(cleared.image_distance_m,cleared.focal_length_m*.11/(.11-cleared.focal_length_m));
+const narrow=cameraWithLens(base,{...custom,focalMm:500,focusMm:10000,fNumber:8,back:cameraBack('micro_four_thirds')});
+assert.throws(()=>cameraWithLens(base,{...custom,focalMm:500,fNumber:8}),/cannot focus at 110/);
 assert(narrow.fov_degrees<2.75);
-// 6 x 6 on the shortest focal lengths offered (15 mm profile, custom floor): wider than 100 degrees, still rectilinear.
+// 6 x 6 on the shortest focal lengths offered (15 mm profile, custom floor), focused at 110 mm: wider than 100 degrees, still rectilinear.
 for(const focalMm of [15,10.07]){
   const six=cameraWithLens(base,{...custom,focalMm,back:cameraBack('film_6x6')});
-  nearly(Math.tan(six.fov_degrees*Math.PI/360),.028/(focalMm/1000));assert(six.fov_degrees>100&&six.fov_degrees<180);
+  nearly(six.image_distance_m,focalMm/1000*.11/(.11-focalMm/1000));
+  nearly(Math.tan(six.fov_degrees*Math.PI/360),.028/six.image_distance_m);assert(six.fov_degrees>100&&six.fov_degrees<180);
   assert.deepEqual(cameraWithBack(six,cameraBack('film_6x6')),six);
 }
 assert.throws(()=>cameraWithBack({...base,lens_selection:{focal_length_m:0}},cameraBack('film_6x6')),/positive and finite\.$/);

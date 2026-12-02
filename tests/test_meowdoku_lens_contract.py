@@ -34,6 +34,7 @@ def test_source_identity_units_aperture_focus_and_unresolved_calibration():
     s = selection(c["key"], c["source_sha256"])
     out = apply_lens_selection({"focus_distance_m": .23}, s)
     assert out["aperture_radius_m"] == .00625
+    # apply_lens_selection states the lens at infinity focus; apply_camera_back moves it to the focus.
     assert out["fov_degrees"] == pytest.approx(math.degrees(2 * math.atan(.024/.1)))
     assert out["focus_semantics"] == FOCUS_SEMANTICS
     assert "not calibrated/applied" in out["lens_calibration"]
@@ -48,32 +49,48 @@ def test_source_identity_units_aperture_focus_and_unresolved_calibration():
 @pytest.mark.parametrize("field,bad", [("f_number",True),("f_number",float("nan")),("sensor_height_m",.036),
                                       ("focal_length_m",.3),("focal_length_m",10**400),("key","gullstrand_eye")])
 def test_malformed_or_unavailable_selection_refused(field,bad):
-    with pytest.raises(ValueError): apply_lens_selection({"focus_distance_m":.005}, {**selection(),field:bad})
+    with pytest.raises(ValueError): apply_lens_selection({"focus_distance_m":.06}, {**selection(),field:bad})
 
 
-def test_still_wire_supports_custom_sub_two_cm_without_changing_source(photo_payload):
+def test_still_wire_custom_lens_focuses_beyond_its_focal_length(photo_payload):
     store,digest,vertices,normals,ids = photo_payload
-    for focus in (.001,.005,.019):
+    # A thin lens forms an image only of planes farther than its focal length (50 mm here).
+    for focus in (.001,.005,.019,.05):
+        with pytest.raises(PhotoError, match="cannot focus at"):
+            decode_upload(_wire(digest,vertices,normals,ids,camera={"focus_distance_m":focus,"lens_selection":selection()}),store)
+    for focus in (.0501,.06,.19):
         raw = _wire(digest,vertices,normals,ids,camera={"focus_distance_m":focus,"lens_selection":selection()})
         config = decode_upload(raw,store)[3]
         assert config["camera"]["focus_distance_m"] == focus
         assert config["camera_focus_semantics"] == FOCUS_SEMANTICS
         assert config["camera"]["lens_selection"] == selection()
         assert config["camera"]["aperture_radius_m"] == .00625
+        v = .05 * focus / (focus - .05)
+        assert config["camera"]["image_distance_m"] == pytest.approx(v)
+        assert math.tan(math.radians(config["camera"]["fov_degrees"]) / 2) == pytest.approx(.024 / (2 * v))
     with pytest.raises(PhotoError):
         decode_upload(_wire(digest,vertices,normals,ids,camera={"focus_distance_m":.0009}),store)
 
 
 def test_live_same_selection_rules_and_explicit_clear(tmp_path):
     jobs,digest,directory = fake_jobs(tmp_path); jobs.spectral_root = SPECTRAL_ROOT
-    update_live(jobs,digest,{"revision":1,"camera":{"focus_distance_m":.005,"lens_selection":selection()}})
+    with pytest.raises(PhotoError, match="cannot focus at"):
+        update_live(jobs,digest,{"revision":1,"camera":{"focus_distance_m":.005,"lens_selection":selection()}})
+    update_live(jobs,digest,{"revision":1,"camera":{"focus_distance_m":.06,"lens_selection":selection()}})
     c = json.loads((directory/"live-control.json").read_text())["camera"]
-    assert c["focus_distance_m"] == .005 and c["aperture_radius_m"] == .00625
+    assert c["focus_distance_m"] == .06 and c["aperture_radius_m"] == .00625
+    assert c["image_distance_m"] == pytest.approx(.3) and c["working_f_number"] == pytest.approx(24)
     with pytest.raises(PhotoError):
         update_live(jobs,digest,{"revision":2,"camera":{"focus_distance_m":.0009}})
-    update_live(jobs,digest,{"revision":2,"camera":{"lens_selection":None,"fov_degrees":18.,"aperture_radius_m":.002}})
+    # Clearing returns to the original 18 degree lens (75.77 mm), which cannot focus at 60 mm: the clear
+    # carries a focus it can reach, and its field then follows that focus.
+    with pytest.raises(PhotoError, match="cannot focus at"):
+        update_live(jobs,digest,{"revision":2,"camera":{"lens_selection":None,"fov_degrees":18.,"aperture_radius_m":.002}})
+    update_live(jobs,digest,{"revision":2,"camera":{"lens_selection":None,"fov_degrees":18.,"aperture_radius_m":.002,"focus_distance_m":.11}})
     c = json.loads((directory/"live-control.json").read_text())["camera"]
-    assert c["fov_degrees"] == 18 and "lens_selection" not in c
+    assert "lens_selection" not in c and c["back_reference_fov_degrees"] == pytest.approx(18)
+    f = .024 / (2 * math.tan(math.radians(9)))
+    assert math.tan(math.radians(c["fov_degrees"]) / 2) == pytest.approx(.024 / (2 * f * .11 / (.11 - f)))
 
 
 def test_still_validator_uses_explicit_source_checkout(photo_payload, tmp_path, monkeypatch):
@@ -85,7 +102,7 @@ def test_still_validator_uses_explicit_source_checkout(photo_payload, tmp_path, 
         seen.append(root)
         return original(camera, chosen, root)
     monkeypatch.setattr(photos, "apply_lens_selection", capture)
-    raw = _wire(digest,vertices,normals,ids,camera={"focus_distance_m":.005,"lens_selection":selection()})
+    raw = _wire(digest,vertices,normals,ids,camera={"focus_distance_m":.06,"lens_selection":selection()})
     photos.decode_upload(raw,store,tmp_path)
     assert seen == [tmp_path]
     def intercept(payload, saved, root):

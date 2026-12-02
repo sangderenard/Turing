@@ -37,15 +37,20 @@ assert(six.find(g=>g.projection==='equidistant').horizontal_degrees>180);
 const base={eye_m:[0,0,.07],target_m:[0,0,.18],focus_distance_m:.11,fov_degrees:18,aperture_radius_m:.002};
 for(const aspect of [1,1.5,2]){
   const camera=cameraWithLens(base,{key:'custom',focusMm:110,focalMm:15,fNumber:8,back:cameraBack('film_6x6')},[],aspect);
-  const fields=gateFields('rectilinear',camera.sensor_gate.width_m,camera.sensor_gate.height_m,.015);
+  // A tripod camera focused at 110 mm: the rectilinear law applies at the lens-to-film distance v, not at f.
+  assert(Math.abs(camera.image_distance_m-.015*.11/(.11-.015))<1e-15);
+  const fields=gateFields('rectilinear',camera.sensor_gate.width_m,camera.sensor_gate.height_m,camera.image_distance_m);
   close(fields.vertical_degrees,camera.fov_degrees,'vertical field');
   close(Math.tan(radians(fields.horizontal_degrees)/2),aspect*Math.tan(radians(camera.fov_degrees)/2),'horizontal slope');
   assert(fields.diagonal_degrees>fields.horizontal_degrees&&fields.diagonal_degrees<180);
 }
 // The lens status names all three fields; no single "FOV" stands for them.
 const sixCamera=cameraWithLens(base,{key:'custom',focusMm:110,focalMm:15,fNumber:8,back:cameraBack('film_6x6')});
-assert.equal(rectilinearFieldText(sixCamera),'Rectilinear field 123.64° horizontal, 123.64° vertical, 138.51° diagonal');
+assert.equal(rectilinearFieldText(sixCamera),'Rectilinear field 116.38° horizontal, 116.38° vertical, 132.63° diagonal');
 assert.equal(rectilinearFieldText(cameraWithLens(base,{key:'custom',focusMm:110,focalMm:50,fNumber:8,back:cameraBack('full_frame')},[],1.5),1.5),
-  'Rectilinear field 39.60° horizontal, 26.99° vertical, 46.79° diagonal');
-assert.equal(rectilinearFieldText(cameraWithLens(base,{key:'unchanged'})),'Rectilinear field 18.00° horizontal, 18.00° vertical, 25.25° diagonal');
+  'Rectilinear field 22.22° horizontal, 14.92° vertical, 26.56° diagonal');
+assert.equal(rectilinearFieldText(cameraWithLens(base,{key:'unchanged'})),'Rectilinear field 5.64° horizontal, 5.64° vertical, 7.98° diagonal');
+// Focused far away the same lenses give their infinity fields back: 6 x 6 at 15 mm, 10 m focus.
+assert.equal(rectilinearFieldText(cameraWithLens(base,{key:'custom',focusMm:10000,focalMm:15,fNumber:8,back:cameraBack('film_6x6')})),
+  'Rectilinear field 123.57° horizontal, 123.57° vertical, 138.45° diagonal');
 console.log('PASS projection families: closed forms, inverses, one-to-one domains, image circles, gate fields and the rectilinear camera');

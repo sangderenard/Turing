@@ -396,7 +396,7 @@ def _film_response(value: object) -> dict:
 _CAMERA_POSE_FIELDS = frozenset((
     "eye_m", "target_m", "fov_degrees", "aperture_radius_m", "focus_distance_m",
     "aperture_blades", "aperture_rotation_radians", "lens_selection",
-    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode",
+    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode", "lens_extension_m",
     "compound_focal_length_m", "compound_zoom", "compound_glass",
 ))
 
@@ -416,9 +416,11 @@ def _camera_movements(camera_in):
 def _camera_field(value: object, back_selected: bool, name: str) -> float:
     """The field of view a camera record carries before its lens and back are resolved.
 
-    Without a back it is the 24 mm reference framing and keeps the Studio
-    range. With a back it is the gate's field, which only the rectilinear
-    projection bounds; apply_camera_back then derives it again from the gate.
+    A bare field is the 24 mm reference framing at infinity focus and keeps the
+    Studio range. A field already resolved for a back or a focus (the record
+    carries its back or its back_reference_fov_degrees anchor) is narrower at
+    close focus and is bounded only by the rectilinear projection;
+    apply_camera_back derives it again from the gate and the focus.
     """
     if not back_selected:
         return _number(value, FOV_MIN_DEGREES, 100, name)
@@ -440,7 +442,8 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
         **_camera_movements(camera_in),
         "eye_m": _finite_vectors(camera_in.get("eye_m", [0, 0, .07]), 3, "camera.eye_m"),
         "target_m": _finite_vectors(camera_in.get("target_m", [0, 0, .18]), 3, "camera.target_m"),
-        "fov_degrees": _camera_field(camera_in.get("fov_degrees", 36), camera_in.get("camera_back") is not None, "camera.fov_degrees"),
+        "fov_degrees": _camera_field(camera_in.get("fov_degrees", 36), camera_in.get("camera_back") is not None
+                                     or camera_in.get("back_reference_fov_degrees") is not None, "camera.fov_degrees"),
         "aperture_radius_m": _number(camera_in.get("aperture_radius_m", .002), 1e-5, PUPIL_RADIUS_MAX_M, "camera.aperture_radius_m"),
         "focus_distance_m": _number(camera_in.get("focus_distance_m", .11), FOCUS_MIN_M, FOCUS_MAX_M, "camera.focus_distance_m"),
         "aperture_blades": int(_number(camera_in.get("aperture_blades", 0), 0, 16, "camera.aperture_blades")),
@@ -448,6 +451,9 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
     }
     if "width" in camera_in or "height" in camera_in:
         camera.update(width=camera_in["width"], height=camera_in["height"])
+    # Extension tubes or bellows between lens and film (metres); zero is the lens alone.
+    if camera_in.get("lens_extension_m", 0):
+        camera["lens_extension_m"] = _number(camera_in["lens_extension_m"], 0, math.inf, "camera.lens_extension_m")
     try:
         camera = apply_lens_selection(camera, camera_in.get("lens_selection"), spectral_root)
     except (ValueError, OSError) as error:

@@ -330,7 +330,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <label class="wide">Live exposure (stops) <output id="live-exposure-out">0.00</output><input id="live-exposure" type="range" min="-600" max="600" step="5" value="0"></label>
     <label class="wide">White balance (cool to warm) <output id="live-whitebalance-out">0.00</output><input id="live-whitebalance" type="range" min="-300" max="300" step="5" value="0"></label>
     <label class="wide">Tint (green to magenta) <output id="live-tint-out">0.00</output><input id="live-tint" type="range" min="-300" max="300" step="5" value="0"></label>
-    <label>Normalizer<select id="live-normalization"><option value="auto99">Auto: 99th percentile (default)</option><option value="percentile">Adjustable percentile</option><option value="specular">Specular shot: clipped highlights</option><option value="manual">Manual white reference</option></select></label>
+    <label>Normalizer<select id="live-normalization"><option value="eye" selected>Viewer's eye: the lens's film light, adapting (default)</option><option value="auto99">Auto: 99th percentile</option><option value="percentile">Adjustable percentile</option><option value="specular">Specular shot: clipped highlights</option><option value="manual">Manual white reference</option></select></label>
     <label>White percentile <output id="live-normalization-percentile-out">99%</output><input id="live-normalization-percentile" type="range" min="1" max="100" step="0.1" value="99" aria-describedby="live-normalization-help" disabled></label>
     <p id="live-normalization-help" class="wide">Adjustable percentile chooses the white from 1 to 100. Specular shot starts at 95 and clips luminance above that white with a linear tone curve. Auto retains 99 and exponential tone. Display edits preserve the raw ray history and checkpoint sums.</p>
     <label>White reference<input id="live-normalization-white" type="number" min="0.000001" max="1000000000000" step="any" value="1" disabled></label>
@@ -387,9 +387,14 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
       <label>Shift (sensor half-size) Y<input id="photo-shift-y" type="number" min="-1" max="1" step="0.01" value="0"></label>
       <label>Analytical focus-plane tilt (degrees) X<input id="photo-tilt-x" type="number" min="-30" max="30" step="0.1" value="0"></label>
       <label>Analytical focus-plane tilt (degrees) Y<input id="photo-tilt-y" type="number" min="-30" max="30" step="0.1" value="0"></label>
+      <label class="wide">Extension tubes or bellows between lens and film (mm)<input id="photo-extension-mm" type="number" min="0" step="0.5" value="0"></label>
+      <p class="wide">Extension moves the lens away from the film: it focuses closer and can no longer reach far focus. Field, magnification and the light on the film follow the lens-to-film distance at every focus.</p>
       <p class="wide">Off-axis framing and tilted focus plane shared with the ray camera. Phong uses opaque-depth blur, not compound lens transport or glass depth.</p>
       </div></details>
       <label class="wide"><input id="studio-dof" type="checkbox" checked> Phong depth-of-field preview</label>
+      <label class="wide"><input id="viewer-eye-adapting" type="checkbox" checked> Viewer's eye adapts to the light on the film</label>
+      <label>Eye brightness preference (stops)<input id="viewer-eye-preference" type="number" min="-6" max="6" step="0.25" value="0"></label>
+      <output id="viewer-eye-status" class="wide" role="status">The aperture and the lens-to-film distance set the light on the film; the viewer's eye adapts to it.</output>
       <output id="studio-dof-status" class="wide" role="status">Preparing depth-buffer focus blur.</output>
       <p class="wide">Aperture and focus blur the actual Phong image, including the player camera, using 48 dithered depth samples with a 64-pixel radius limit. This screen-space approximation uses opaque depth: glass, refraction, reflections and hidden surfaces need the ray tracer. Photos and live rays are unchanged.</p>
       <p id="photo-lens-status" class="wide" role="status" aria-live="polite"></p><p id="photo-lens-inventory" class="wide">Loading the source lens collection…</p>

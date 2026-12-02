@@ -1,5 +1,5 @@
 import {cameraMovements} from './marble_camera_movements.js';
-import {CAMERA_BACK_PRESETS, cameraBack, cameraWithBack, sensorGate} from "./marble_camera_back.js";
+import {CAMERA_BACK_PRESETS, cameraBack, cameraWithBack, sensorGate, focusRange, REFERENCE_GATE_HEIGHT_M} from "./marble_camera_back.js";
 import {gateFields} from "./marble_projection.js";
 // The exact four-group mode uses Spectral's solved conic prescription.
 export const FOCUS_MIN_M = .001;
@@ -42,7 +42,9 @@ export function cameraFocusDiagnostic(camera) {
 
 export function cameraWithLens(camera, settings, profiles = [], aspect = 1) {
   const back = settings?.back ?? null;
-  if (!settings || settings.key === "unchanged") return cameraWithBack({...camera, lens_selection: null}, back, aspect);
+  const extension = finite((settings?.extensionMm ?? 0) / 1000, 0, Infinity, "Lens extension (m)");
+  const withExtension = c => {const r = {...c}; delete r.lens_extension_m; if (extension > 0) r.lens_extension_m = extension; return r;};
+  if (!settings || settings.key === "unchanged") return cameraWithBack(withExtension({...camera, lens_selection: null}), back, aspect);
   const contract = settings.key === "custom" ? null : profiles.find(p => p.key === settings.key);
   if (settings.key !== "custom" && !contract) throw new Error("Lens collection unavailable; reload it or choose Custom analytical.");
   const f = finite(settings.focalMm / 1000, focalFromFov(100), FOCAL_MAX_M, "Focal length (m)");
@@ -51,22 +53,32 @@ export function cameraWithLens(camera, settings, profiles = [], aspect = 1) {
   if (contract) {
     const c = contract.controls;
     finite(f, c.focal_length.minimum, c.focal_length.maximum, "Profile focal length (m)");
-    finite(focus, c.focus_distance.minimum ?? FOCUS_MIN_M, FOCUS_MAX_M, "Profile focus (m)");
+    // The profile's own focusing travel ends at its minimum focus; an extension moves the whole range closer.
+    const range = focusRange(f, extension, c.focus_distance.minimum ?? null);
+    if (c.focus_distance.minimum != null || extension > 0)
+      finite(focus, range.nearest_m, Math.min(FOCUS_MAX_M, range.farthest_m), extension > 0 ? "Focus with this extension (m)" : "Profile focus (m)");
     finite(n, c.aperture.minimum, c.aperture.maximum ?? 64, "Profile f-number");
   }
   const radius = f / (2 * n);
   finite(radius, .00001, PUPIL_RADIUS_MAX_M, "Pupil radius (m); increase f-number to reduce opening");
-  return cameraWithBack({...camera, fov_degrees: fovFromFocal(f), aperture_radius_m: radius,
+  return cameraWithBack(withExtension({...camera, fov_degrees: fovFromFocal(f), aperture_radius_m: radius,
     focus_distance_m: focus,
     lens_selection: {schema: SELECTION_SCHEMA, key: contract?.key ?? null,
       source_sha256: contract?.source_sha256 ?? null, focal_length_m: f,
-      f_number: n, sensor_height_m: SENSOR_HEIGHT_M}}, back, aspect);
+      f_number: n, sensor_height_m: SENSOR_HEIGHT_M}}), back, aspect);
+}
+// The lens-to-film distance and its consequences, in words, for the lens status line.
+export function conjugateText(camera) {
+  if (!(camera?.image_distance_m > 0)) return "";
+  const stops = Math.log2((camera.image_distance_m / camera.focal_length_m) ** 2);
+  return `Lens ${(camera.image_distance_m * 1000).toFixed(2)} mm from the film (magnification ${camera.lens_magnification.toFixed(3)}×${camera.lens_extension_m ? `, ${(camera.lens_extension_m * 1000).toFixed(1)} mm extension` : ""}); ` +
+    `working aperture f/${camera.working_f_number.toFixed(2)}, ${stops.toFixed(2)} stops less light on the film than at infinity focus. `;
 }
 
 export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...args)} = {}) {
   const $ = id => doc.getElementById(id), panel = $("photo-lens-controls");
   if (!panel) return {applyCamera: camera => camera, fov: value => value, minimumFocus:()=>FOCUS_MIN_M,
-    focusAt:()=>{}, ready: Promise.resolve()};
+    focalLength: value => SENSOR_HEIGHT_M / (2 * Math.tan(value * Math.PI / 360)), focusAt:()=>{}, ready: Promise.resolve()};
   const select = $("photo-lens"), status = $("photo-lens-status");
   const opticalSelect = $("photo-optical-mode");
   const compoundGlass = $("photo-compound-glass");
@@ -77,11 +89,21 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
   if(backSelect)for(const p of CAMERA_BACK_PRESETS){const option=doc.createElement("option");option.value=p.key;
     option.textContent=`${p.label} (${backMm(p.width_m)} × ${backMm(p.height_m)} mm)`;backSelect.append(option);}
   const selectedBack=()=>cameraBack(backSelect?.value??"reference",+backWidth?.value,+backHeight?.value);
-  let profiles = [], failure = "", lastValidFov = null;
-  const settings = () => ({key: select.value, focusMm: +focus.value, focalMm: +focal.value, fNumber: +aperture.value, back:selectedBack()});
+  let profiles = [], failure = "", lastFocal = null, lastGateHeight = null;
+  const extensionMm = () => +($("photo-extension-mm")?.value || 0);
+  const settings = () => ({key: select.value, focusMm: +focus.value, focalMm: +focal.value, fNumber: +aperture.value, back:selectedBack(), extensionMm: extensionMm()});
   const compound = () => opticalSelect?.value?.startsWith("compound-") ?? false;
   const manifestCompound = () => opticalSelect?.value === "compound-manifest-four-group";
-  const minimumFocus = () => compound() ? .1 : profiles.find(p=>p.key===select.value)?.controls.focus_distance.minimum ?? FOCUS_MIN_M;
+  // Nearest focus of the selected lens: its own focusing travel, moved closer by any extension.
+  // A thin lens focuses nothing nearer than its focal length, so a custom lens stops just beyond f.
+  const minimumFocus = () => {
+    if (compound()) return .1;
+    if (select.value === "unchanged") return FOCUS_MIN_M;
+    const f = +focal.value / 1000, profile = profiles.find(p=>p.key===select.value)?.controls.focus_distance.minimum ?? null;
+    if (!(f > 0)) return FOCUS_MIN_M;
+    const range = focusRange(f, Math.max(0, extensionMm() / 1000 || 0), profile);
+    return Math.max(FOCUS_MIN_M, range.nearest_reachable ? range.nearest_m : range.nearest_m * (1 + 1e-9));
+  };
   const applyCamera = (camera, aspect=1) => {
     const selected = compound() ? {...camera, lens_selection:null, camera_back:null,
       back_reference_fov_degrees:null} : cameraWithLens(camera, settings(), profiles, aspect);
@@ -129,7 +151,7 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
     for(const id of ['photo-tilt-x','photo-tilt-y']){const control=$(id);if(control)control.disabled=thick;}
     const fMin = contract?.controls.focal_length.minimum * 1000 || focalFromFov(100) * 1000;
     const fMax = contract?.controls.focal_length.maximum * 1000 || FOCAL_MAX_M * 1000;
-    const focusMin = thick ? 100 : contract?.controls.focus_distance.minimum * 1000 || 1;
+    const focusMin = thick ? 100 : minimumFocus() * 1000;
     const nMin = thick ? 4.01 : Math.max(contract?.controls.aperture.minimum || 1, +focal.value / (2 * PUPIL_RADIUS_MAX_M * 1000));
     select.disabled = thick;
     for (const el of [focus, focal, aperture, focusSlider, focalSlider, apertureSlider]) el.disabled = off;
@@ -146,7 +168,8 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
       const moved = (ids, unit) => {const v = ids.map(id => Number($(id)?.value ?? 0));
         return v.some(x => x !== 0) ? v.map(x => `${x}${unit}`).join(" × ") : null;};
       const shift = moved(["photo-shift-x", "photo-shift-y"], ""), tilt = thick ? null : moved(["photo-tilt-x", "photo-tilt-y"], "°");
-      const text = [thick ? "thick lens" : "thin lens", shift ? `shift ${shift}` : null, tilt ? `tilt ${tilt}` : null,
+      const extended = !thick && extensionMm() > 0 ? `${extensionMm()} mm extension` : null;
+      const text = [thick ? "thick lens" : "thin lens", extended, shift ? `shift ${shift}` : null, tilt ? `tilt ${tilt}` : null,
         shift || tilt ? null : "no shift or tilt"].filter(Boolean).join(", ");
       if (advancedState.textContent !== text) advancedState.textContent = text;
     }
@@ -155,7 +178,9 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
     apertureSlider.value = String(Math.log2(+aperture.value));
     try {
       const result = applyCamera({focus_distance_m: .11, fov_degrees: 18});
-      lastValidFov = off && !result.camera_back ? null : result.fov_degrees;
+      // Framing needs the lens at infinity focus; the field at the current focus is narrower.
+      lastFocal = off ? null : result.focal_length_m;
+      lastGateHeight = result.sensor_gate?.height_m ?? null;
       if(backSelect){
         backWidth.disabled=backHeight.disabled=backSelect.value!=="custom";
         const back=result.camera_back, gate=sensorGate(back);
@@ -164,9 +189,9 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
           `${(back.width_m*1000).toFixed(2)} × ${(back.height_m*1000).toFixed(2)} mm back. Square output uses a centered ${(gate.width_m*1000).toFixed(2)} × ${(gate.height_m*1000).toFixed(2)} mm crop; other output aspects crop to fit without stretching. Pixel sizes, oversampling and tiling are independent.` :
           "Original 24 mm reference height; width follows output aspect. Pixel sizes and render quality are unchanged.";
       }
-      status.textContent = thick ? `Exact spectral conic traversal through the ${manifestCompound()?"original manifest":"scaled legacy"} four-group lens at nominal ${(+focal.value).toFixed(1)} mm. ${manifestCompound()?`Glass: ${compoundGlass?.value??"BK7"}. `:""}Physical film plane focuses at ${(+focus.value).toFixed(1)} mm each frame; internal stop radius ${(result.aperture_radius_m*1000).toFixed(2)} mm (f/${(+aperture.value).toFixed(2)}). RGB camera rays carry per-band refraction and Fresnel transmission. The analytical camera housing is excluded from this photo because its front pupil would block the physical lens.` : off ? (result.camera_back ? "Original lens focus and pupil; framing uses the selected back. Choose Custom analytical or a source profile to change lens settings." : "Original framing, focus and pupil are unchanged. Choose Custom analytical or a source profile to enable controls.") :
+      status.textContent = thick ? `Exact spectral conic traversal through the ${manifestCompound()?"original manifest":"scaled legacy"} four-group lens at nominal ${(+focal.value).toFixed(1)} mm. ${manifestCompound()?`Glass: ${compoundGlass?.value??"BK7"}. `:""}Physical film plane focuses at ${(+focus.value).toFixed(1)} mm each frame; internal stop radius ${(result.aperture_radius_m*1000).toFixed(2)} mm (f/${(+aperture.value).toFixed(2)}). RGB camera rays carry per-band refraction and Fresnel transmission. The analytical camera housing is excluded from this photo because its front pupil would block the physical lens.` : off ? (result.camera_back ? "Original lens focus and pupil; framing uses the selected back. Choose Custom analytical or a source profile to change lens settings." : "Original framing, focus and pupil; field and film light follow its focus as on any tripod camera. Choose Custom analytical or a source profile to enable controls.") :
         `${contract ? "Authored profile approximation" : "Custom analytical camera"}: ${(+focal.value).toFixed(2)} mm, f/${(+aperture.value).toFixed(2)}, axial focus ${(+focus.value).toFixed(2)} mm. ${rectilinearFieldText(result)} for square output; entrance-pupil radius ${(result.aperture_radius_m * 1000).toFixed(2)} mm. ` +
-        (contract?.controls.focus_distance.minimum != null ? `Source minimum focus ${focusMin} mm; its original distance datum is unspecified. ` : "1 mm is a numerical limit, not a real lens close-focus promise. ") +
+        conjugateText(result) + `Nearest focus ${focusMin.toFixed(2)} mm${contract?.controls.focus_distance.minimum != null ? " (source minimum, its distance datum unspecified" + (extensionMm() > 0 ? ", moved by the extension)" : ")") : extensionMm() > 0 ? " with this extension" : ", just beyond the focal length"}. ` +
         (result.camera_back ? "Selected physical back is center-cropped to the output aspect. " : "24 mm reference sensor height; width follows image aspect. ") + "No calibrated distortion, vignetting or lens spectral transmission is applied. " +
         (contract && nMin > contract.controls.aperture.minimum ? `The source opens to f/${contract.controls.aperture.minimum}; this renderer's 31.25 mm pupil-radius limit requires f/${nMin.toFixed(2)} or higher. ` : "") +
         (contract?.source_profile?.specs_only ? "Specs-only mirror lens: minimum focus is unknown; central obstruction and annular bokeh are not modeled. " : "") +
@@ -176,7 +201,7 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
     if (failure) status.textContent += " " + failure;
     doc.dispatchEvent?.(new (doc.defaultView?.Event ?? Event)("studio-lens-change"));
   };
-  for(const id of ['photo-shift-x','photo-shift-y','photo-tilt-x','photo-tilt-y'])$(id)?.addEventListener('input',sync);
+  for(const id of ['photo-shift-x','photo-shift-y','photo-tilt-x','photo-tilt-y','photo-extension-mm'])$(id)?.addEventListener('input',sync);
   opticalSelect?.addEventListener('change', () => {if(compound()){
     select.value="unchanged";if(backSelect)backSelect.value="reference";
     focal.value=manifestCompound()?"82.5":"49.3781064";aperture.value="4.94";focus.value=String(Math.max(230,+focus.value||0));
@@ -187,7 +212,8 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
     const c = profiles.find(p => p.key === select.value);
     if (c) {
       focal.value = String(c.controls.focal_length.default * 1000);
-      focus.value = String(Math.max(+focus.value, c.controls.focus_distance.minimum * 1000));
+      // A newly mounted lens cannot be set nearer than it focuses: its own minimum, or beyond its focal length.
+      focus.value = String(Math.max(+focus.value, minimumFocus() * 1000));
       aperture.value = String(Math.min(c.controls.aperture.maximum ?? 64, Math.max(+aperture.value, c.controls.aperture.minimum, +focal.value / (2 * PUPIL_RADIUS_MAX_M * 1000))));
     }
     sync();
@@ -213,7 +239,12 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
   })();
   // An incomplete number edit must not stop the animation loop. Exposures and
   // live camera writes still fail explicitly through applyCamera.
-  return {applyCamera, ready, minimumFocus, fov: value => lastValidFov ?? value,
+  // fov(value) and focalLength(value): the lens at infinity focus, for framing. In original-camera
+  // mode the Studio's own field defines the lens on the 24 mm reference height.
+  const studioFocal = value => REFERENCE_GATE_HEIGHT_M / (2 * Math.tan(value * Math.PI / 360));
+  const focalLength = value => lastFocal ?? studioFocal(value);
+  return {applyCamera, ready, minimumFocus, focalLength,
+    fov: value => 2 * Math.atan((lastGateHeight ?? REFERENCE_GATE_HEIGHT_M) / (2 * focalLength(value))) * 180 / Math.PI,
     focusAt(distanceM, {camera, custom = false} = {}) {
       if (compound()) {
         finite(distanceM, .1, FOCUS_MAX_M, "Compound axial focus (m)");
@@ -222,8 +253,8 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
       if (custom) {
         finite(distanceM, FOCUS_MIN_M, FOCUS_MAX_M, "Axial focus (m)");
         if (!camera) throw new Error("The actual camera is required to preserve framing and pupil.");
-        const f = camera.lens_selection?.focal_length_m ?? focalFromFov(camera.back_reference_fov_degrees ?? camera.fov_degrees), n = f/(2*camera.aperture_radius_m);
-        const next = {key:"custom",focusMm:distanceM*1000,focalMm:f*1000,fNumber:n,back:selectedBack()};
+        const f = camera.focal_length_m ?? camera.lens_selection?.focal_length_m ?? focalFromFov(camera.back_reference_fov_degrees ?? camera.fov_degrees), n = f/(2*camera.aperture_radius_m);
+        const next = {key:"custom",focusMm:distanceM*1000,focalMm:f*1000,fNumber:n,back:selectedBack(),extensionMm:extensionMm()};
         cameraWithLens(camera,next,profiles); // Validate before changing any UI state.
         select.value="custom";focal.value=String(next.focalMm);aperture.value=String(n);
         focus.value=String(next.focusMm);sync();return;
