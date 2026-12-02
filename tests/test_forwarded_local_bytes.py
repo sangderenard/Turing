@@ -9,7 +9,7 @@ from src.common.tensors.compression.octet_lz import _header
 from src.compiler.concordance_declarations import PUBLIC_OWNED_SEQUENCE_RETURN
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
-from src.compiler.identity_concordance import ConcordanceRefusal
+from src.compiler.identity_concordance import ConcordanceRefusal, CorrelationTable
 from src.compiler.work_contract import active_contract, scoped_work_contract, with_expansion_policy
 from src.compiler.source_forwarded_local_bytes import validated_public_return
 from src.compiler.ssa_fortran_backend import emit_module
@@ -129,6 +129,62 @@ def root(data: bytes) -> bytes:
     assert outputs[root] == (data,)
     assert data.accounting["heap_owner_value_id"] == owner.id
     assert (child.heap_owner_value_id, "caller_storage", owner.id) in record.frame_bindings
+
+
+@pytest.mark.parametrize("snapshot", (False, True))
+def test_direct_bytes_forwarding_executes_owned_native_result(tmp_path, snapshot):
+    """The direct caller must return copied bytes through the public owned ABI."""
+    from src.compiler.fortran_c_shell import compile_fortran_module_c_shell
+    from src.compiler.project_compilation_product import ProjectCompilationProduct
+
+    source = """def mk(data: bytes) -> bytes:
+    out = bytearray()
+    for x in data:
+        out.append(x)
+    return bytes(out)
+
+def root(data: bytes) -> bytes:
+    return mk(data)
+"""
+    if snapshot:
+        source = source.replace("    return bytes(out)", "    b = bytes(out)\n    return b")
+    contract = ExtractionContract(
+        Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({
+        "values": [{"function": "root", "parameter": "data", "storage": "span",
+                    "dtype": "int64", "rank": 1, "python_type": "builtins.bytes"}],
+        "records": {}, "bindings": [],
+    })
+    with scoped_work_contract(with_expansion_policy(
+        active_contract(), dict(inline_depth=0, unroll_depth=0, custom_version_depth=0),
+    )):
+        module, outputs, exports = lower_ast_source_to_ssa(
+            source, "root", name="forwarded_native", extraction_contract=contract,
+            tensor_ssa_reference=c_backend_repository_ssa_reference(),
+            progress=lambda _: None, progress_bars=False,
+        )
+    name, = exports
+    ports, = public_owned_sequence_returns(module, name)
+    assert CorrelationTable.build(module).findings(module) == []
+    emitted = emit_module(module, outputs=outputs, extra_roots=exports)
+    assert emitted.complete, emitted.shortfalls
+    built = compile_fortran_module_c_shell(emitted, {}, tmp_path, entrypoint=name, library=True)
+    project = ProjectCompilationProduct(tmp_path, {}, {"root": {
+        "native_api": str(built.api_path), "native_library": str(built.executable_path),
+        "native_entrypoint": name,
+    }})
+    namespace = {}
+    exec(source, namespace)
+    probes = [(b"",), (b"\x00\xff",), (bytes(range(256)),)]
+    expected = [namespace["root"](*args) for args in probes]
+    caller = project.verify_native_sequence_callable(
+        "root", namespace["root"], probes, capacity=256,
+        expected_probe_results=expected,
+    )
+    for _ in range(3):
+        assert [caller(*args) for args in probes] == expected
+    assert caller.__turing_native_route_counts__["native"] == 12
+    assert caller.__turing_native_route_counts__["fallback"] == 0
 
 
 def _snapshot_graph(write_line, *, loop, read_after=False):

@@ -76,7 +76,10 @@ def _current_source(module, name, sid, *, call_authority=None):
         target = _fact(book, slot)
         if row[-1] == 0 and target.page == CANONICAL_VALUE and _same_origin(book, target, conversion):
             slots.append(slot)
-    if len(slots) != 1 or slots[0].row[1] != _builtin_call(book, conversion, "builtins.bytes")[0]:
+    # A named immutable snapshot returns through its bound name. The lowerer
+    # publishes this local view only after its last-write guard accepts the
+    # snapshot; the return slot must still resolve to this exact conversion.
+    if len(slots) != 1:
         return None
     writers = local_bytearray_writes(module, name, sid)
     if writers is None:

@@ -11735,6 +11735,34 @@ def _normalize_lexical_values(
                     iterator_value = mapping_id
         if (
             class_identity is None
+            and isinstance(iterator_value, int)
+            and iterator_value in graph.G
+        ):
+            # A bytes (or bytearray) iterable yields Python ints. Derive the
+            # target's class from this exact iterable's source class row,
+            # before a later process-subgraph read-scope fork snapshots it.
+            from ...compiler.concordance_declarations import SOURCE_VALUE_CLASS
+            iterable_id = int(graph.G.nodes[int(iterator_value)].get(
+                "value_id", iterator_value,
+            ))
+            iterable_book = current_identity_book()
+            iterable_class_cell = iterable_book.latest_ref(
+                SOURCE_VALUE_CLASS, (value_class_scope, iterable_id),
+            )
+            iterable_class = (
+                None if iterable_class_cell is None
+                else iterable_book.page(SOURCE_VALUE_CLASS).cell(
+                    iterable_class_cell.row, iterable_class_cell.column,
+                )
+            )
+            if (
+                isinstance(iterable_class, tuple)
+                and iterable_class[0] in {"builtins.bytes", "builtins.bytearray"}
+            ):
+                class_identity = "builtins.int"
+                annotation_cell = iterable_class_cell
+        if (
+            class_identity is None
             and iterator_attributes.get("extraction_identity")
             == "builtins.range"
         ):
