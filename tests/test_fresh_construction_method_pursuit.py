@@ -72,7 +72,21 @@ def test_method_on_fresh_construction_is_pursued_and_its_with_scope_lowers(capsy
     assert "unresolved call 'open' line=6 reason=declared_boundary" in text
 
 
-def test_method_on_fresh_construction_reads_constructor_field(capsys):
-    _lower(FRESH_CONSTRUCTION_FIELD)
+def test_method_on_fresh_construction_reads_constructor_field(capsys, tmp_path):
+    import numpy as np
+    from src.compiler.ssa_c_backend import emit_ssa_to_c
+
+    module, _, exports = _lower(FRESH_CONSTRUCTION_FIELD)
     log = capsys.readouterr()
     assert "unresolved call 'get'" not in log.out + log.err
+    # Positive check: the compiled program reads the initialized n slot and
+    # adds one.  This catches a pursuit that resolves get on the wrong
+    # receiver record.
+    root = module.functions[exports[0]]
+    outputs = [int(value.id) for block in root.blocks.values() for ins in block.instrs
+               if ins.op == "Ret" for value in ins.args]
+    artifact = emit_ssa_to_c(module, exports[0])
+    assert artifact.complete, artifact.shortfalls
+    artifact.compile(tmp_path)
+    execution = artifact.prepare_execution({}).run()
+    assert int(np.asarray(execution.buffers[outputs[0]]).reshape(-1)[0]) == 4
