@@ -11022,7 +11022,9 @@ static int turing_read_file(
 emit_fortran_c_shell_source = emit_native_c_shell_source
 
 
-def emit_fortran_packed_library_source(entry: Any) -> tuple[str, str]:
+def emit_fortran_packed_library_source(
+    entry: Any, *, validation_packets: bool = False,
+) -> tuple[str, str]:
     """Emit a bounded-arity C entry over an arbitrary Fortran frame.
 
     Every published ABI parameter owns one pointer-array slot. Reference
@@ -11123,11 +11125,18 @@ def emit_fortran_packed_library_source(entry: Any) -> tuple[str, str]:
         )
     prototype = ", ".join(prototype_arguments) or "void"
     call = ", ".join(call_arguments)
+    output_copy_lines = (
+        ("    if (turing_validation_error_pending() == 0u) {",
+         *output_lines, "    }")
+        if validation_packets and output_lines else tuple(output_lines)
+    )
     source = "\n".join((
         "#include <stddef.h>",
         "#include <stdint.h>",
         "#include <stdbool.h>",
         "#include <stdlib.h>",
+        *(("extern uint32_t turing_validation_error_pending(void);",)
+          if validation_packets else ()),
         "#if defined(_WIN32)",
         "#  define TURING_EXPORT __declspec(dllexport)",
         "#else",
@@ -11146,7 +11155,7 @@ def emit_fortran_packed_library_source(entry: Any) -> tuple[str, str]:
         *extent_lines,
         *input_lines,
         f"    {entry.symbol}({call});",
-        *output_lines,
+        *output_copy_lines,
         *(("turing_cleanup:", *cleanup_lines, "    return turing_status;")
           if ranked else ("    return 1;",)),
         "}",
@@ -11493,7 +11502,10 @@ def compile_fortran_module_c_shell(
     fortran_path.write_text(primary_fortran_source, encoding="utf-8")
     packed_symbol = None
     if library:
-        c_source, packed_symbol = emit_fortran_packed_library_source(entry)
+        c_source, packed_symbol = emit_fortran_packed_library_source(
+            entry,
+            validation_packets=bool(getattr(module, "exception_packet_runtime", False)),
+        )
         if selected_cpython is not None:
             from .cpython_runtime import emit_private_cpython_adapter
 
@@ -11666,9 +11678,21 @@ def compile_fortran_module_c_shell(
     commands.append([
         gcc, *c_flags, "-std=c11", "-c", str(c_path), "-o", str(c_object),
     ])
+    validation_runtime_object = output / f"{name}.validation.o"
+    if getattr(module, "exception_packet_runtime", False):
+        validation_runtime_source = (
+            Path(__file__).resolve().parents[1]
+            / "common/tensors/accelerator_backends/c_backend/turing_validation_runtime.c"
+        )
+        commands.append([
+            gcc, *c_flags, "-std=c11", "-c", str(validation_runtime_source),
+            "-o", str(validation_runtime_object),
+        ])
     linked_objects = [
         str(c_object),
         *((str(fortran_object),) if has_primary_fortran else ()),
+        *((str(validation_runtime_object),)
+          if getattr(module, "exception_packet_runtime", False) else ()),
         *(str(section.path) for section in native_object_sections),
     ]
     runtime_shims = (
