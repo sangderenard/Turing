@@ -10,6 +10,15 @@ export const TURING_MATH_IMPORTS = Object.fromEntries(
   ['pow', 'exp', 'log', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2',
    'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh'].map(name => [name, Math[name]]));
 
+export const TURING_RUNTIME_IMPORTS = {
+  turing_validation_error(code) {
+    const error = new Error(`Turing native validation fault ${code}`);
+    error.name = "TuringNativeFault";
+    error.code = code;
+    throw error;
+  },
+};
+
 // A browser sampler over the viewport control-binding vocabulary
 // (abstract_ui_viewports.ViewportControlBinding data: action -> inputs such
 // as "keyboard:KeyW", "pointer:button-0", "gamepad:left-y-negative").  It
@@ -105,13 +114,13 @@ export class TuringWasmProgram {
   static async load(moduleUrl, contractUrl) {
     const [contract, instantiated] = await Promise.all([
       fetch(contractUrl).then(response => response.json()),
-      WebAssembly.instantiateStreaming(fetch(moduleUrl), {math: TURING_MATH_IMPORTS}),
+      WebAssembly.instantiateStreaming(fetch(moduleUrl), {math: TURING_MATH_IMPORTS, turing: TURING_RUNTIME_IMPORTS}),
     ]);
     return new TuringWasmProgram(instantiated.instance, contract);
   }
 
   static async fromBytes(bytes, contract) {
-    const {instance} = await WebAssembly.instantiate(bytes, {math: TURING_MATH_IMPORTS});
+    const {instance} = await WebAssembly.instantiate(bytes, {math: TURING_MATH_IMPORTS, turing: TURING_RUNTIME_IMPORTS});
     return new TuringWasmProgram(instance, contract);
   }
 
@@ -210,13 +219,13 @@ export class TuringGraphProgram {
   static async load(moduleUrl, abiUrl) {
     const [abi, instantiated] = await Promise.all([
       fetch(abiUrl).then((response) => response.json()),
-      WebAssembly.instantiateStreaming(fetch(moduleUrl), {math: TURING_MATH_IMPORTS}),
+      WebAssembly.instantiateStreaming(fetch(moduleUrl), {math: TURING_MATH_IMPORTS, turing: TURING_RUNTIME_IMPORTS}),
     ]);
     return new TuringGraphProgram(instantiated.instance, abi);
   }
 
   static async fromBytes(bytes, abi) {
-    const {instance} = await WebAssembly.instantiate(bytes, {math: TURING_MATH_IMPORTS});
+    const {instance} = await WebAssembly.instantiate(bytes, {math: TURING_MATH_IMPORTS, turing: TURING_RUNTIME_IMPORTS});
     return new TuringGraphProgram(instance, abi);
   }
 

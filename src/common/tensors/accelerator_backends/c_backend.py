@@ -226,6 +226,7 @@ ffi.cdef("""
 
     void cast_double_to_int_values(const double* a, double* out, int n);
     void cast_double_to_int64_values(const double* a, long long* out, int n);
+    void cast_bool_to_int64_values(const unsigned char* a, long long* out, int n);
     void cast_double_to_float_values(const double* a, double* out, int n);
     void cast_double_to_double_values(const double* a, double* out, int n);
     void cast_int64_to_double_values(

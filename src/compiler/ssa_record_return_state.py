@@ -30,6 +30,69 @@ def function_scope_of(function):
     return str(metadata.get("tensor_shape_concordance_scope") or function.name)
 
 
+
+def exact_source_owned_result_members(book, record_ref, call, record):
+    """Ordered logical pairs and source cells for one eligible owned-return call."""
+    from .concordance_declarations import (
+        CALL_BINDING, CALL_RECORD, CALL_RESULT_PROJECTION, CALLSITE_RETURN_MEMBER,
+    )
+
+    pairs = tuple((int(source), int(caller)) for source, caller in record.result_bindings)
+    if len(pairs) == 1:
+        return ((*pairs[0], ()),)
+    if len(pairs) != 2 or any(len(set(values)) != 2 for values in zip(*pairs)):
+        return ()
+    if (book.latest_ref(CALL_RECORD, record_ref.row) != record_ref
+            or record not in book.page(CALL_RECORD).cell(record_ref.row, record_ref.column)
+            or call.attributes.get("plan_callsite_id") != record.callsite_id):
+        return ()
+    pending, seen, owners = [record_ref], set(), set()
+    while pending:
+        cell = pending.pop()
+        if cell in seen:
+            continue
+        seen.add(cell)
+        for parent, _stage in book.edges_into(cell):
+            if parent.page == CALL_RECORD:
+                pending.append(parent)
+            elif parent.page == CALL_BINDING and parent.row[1] == record.callsite_id:
+                owners.add(parent)
+    if len(owners) != 1:
+        return ()
+    owner, = owners
+    if book.latest_ref(CALL_BINDING, owner.row) != owner:
+        return ()
+    scope, callsite = owner.row
+    result = []
+    for ordinal, (source, caller) in enumerate(pairs):
+        member = book.latest_ref(CALLSITE_RETURN_MEMBER, (scope, callsite, ordinal, caller))
+        projection = book.latest_ref(CALL_RESULT_PROJECTION, (scope, callsite, caller))
+        if (member is None or projection is None
+                or book.page(CALL_RESULT_PROJECTION).cell(
+                    projection.row, projection.column,
+                ) != (ordinal,)):
+            return ()
+        layout = book.page(CALLSITE_RETURN_MEMBER).cell(member.row, member.column)
+        if not isinstance(layout, tuple) or layout[2:4] != (1, "dynamic") or not layout[1]:
+            return ()
+        result.append((source, caller, (owner, member, projection)))
+    return tuple(result)
+
+
+def source_owned_result_position(call, source_id, caller_id):
+    """Read one physical aggregate position from exact live Call ports."""
+    source_outputs = tuple(call.attributes.get("callee_output_ids", ()))
+    caller_outputs = tuple(call.attributes.get("output_ids", ()))
+    positions = tuple(call.attributes.get("output_positions", ()))
+    if len(source_outputs) != len(caller_outputs) or len(positions) != len(caller_outputs):
+        return None
+    found = tuple(
+        position for callee, caller, position in zip(source_outputs, caller_outputs, positions)
+        if (callee, caller) == (source_id, caller_id)
+    )
+    return found[0] if len(found) == 1 and type(found[0]) is int and found[0] >= 0 else None
+
+
 def metadata_result_caller_value(module, caller, call, result_ref, *, book=None):
     """Project one booked result's callee data identity to this Call's caller.
 
@@ -540,6 +603,39 @@ def return_site_cells(metadata):
             if isinstance(cell, Ref) and span is not None:
                 found.setdefault(tuple(span), cell)
     return found
+
+
+def live_return_slot_values(graph):
+    """Resident operands of live return slots in this exact graph copy."""
+    from .concordance_declarations import CANONICAL_VALUE, READ_SCOPE_FORK, RETURN_SITE_SLOT
+    from .identity_concordance import Ref, current_identity_book
+
+    metadata = graph.G.graph
+    scope = metadata.get("lexical_read_scope")
+    if scope is None:
+        return
+    book = current_identity_book()
+    page = book.page(RETURN_SITE_SLOT)
+    sites = return_site_cells(metadata)
+    for span, slots in (metadata.get("return_slot_values") or {}).items():
+        site = sites.get(span)
+        if site is None:
+            continue
+        for position, value in enumerate(slots):
+            if value is None or value not in graph.G:
+                continue
+            source = page.latest((scope, site, position))
+            if not isinstance(source, Ref) or source.page != CANONICAL_VALUE:
+                continue
+            # A copy-on-read slot can still name its parent's canonical
+            # value. Only this operand's actual fork lineage can prove it.
+            cell = book.latest_ref(CANONICAL_VALUE, (scope, int(value)))
+            while cell is not None and cell != source:
+                parents = tuple(parent for parent, stage in book.edges_into(cell)
+                                if parent.page == CANONICAL_VALUE and stage == READ_SCOPE_FORK)
+                cell = parents[0] if len(parents) == 1 else None
+            if cell == source:
+                yield int(value)
 
 
 def return_site_cell_for(graph, expression):
@@ -3165,6 +3261,9 @@ def map_sequence_descriptor(
         live_flags_value_id=mapped(descriptor.live_flags_value_id),
         heap_owner_value_id=mapped(descriptor.heap_owner_value_id),
         child_table_pool=child_table_pool,
+        positional_child_pools=tuple(
+            map_child_pool(pool, remap) for pool in descriptor.positional_child_pools
+        ),
     )
 
 

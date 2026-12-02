@@ -49,6 +49,17 @@ class RegionAdmissionError(ValueError):
 
 
 @dataclass(frozen=True)
+class IndexedMeshSurface:
+    """Exact closed source surface with stable vertices and face identities."""
+    vertices: tuple
+    triangles: tuple
+    edges: tuple
+    source_ids: tuple
+    material_ids: tuple
+    max_identification_offset: float
+
+
+@dataclass(frozen=True)
 class StudioMeshBake:
     """Read-only snapshot; source revision stays separate from content digest."""
     triangles: tuple
@@ -107,6 +118,45 @@ class StudioMeshBake:
         """Reject stale work before first-frame reveal or geometry publication."""
         if digest != self.digest:
             raise ValueError("Studio mesh changed since this bake snapshot")
+
+    def indexed_surface(self, *, identity_scale):
+        """Index source triangle corners for a closed surface without moving them.
+
+        The die generator repeats numerically equivalent edge positions on
+        neighboring faces. An explicit 1e-12-relative identity bin joins those
+        corners only after measuring their actual separation. Render/collision
+        faces remain the source coordinates in ``self.triangles``. Every edge
+        must have two oppositely directed incident faces; an open or ambiguous
+        mesh is refused rather than filled with invented graph edges.
+        """
+        scale=float(identity_scale)
+        if not math.isfinite(scale) or scale<=0:
+            raise ValueError("surface identity scale must be positive and finite")
+        quantum=scale*1e-12
+        vertices,lookup,triangles,edges=[],{},[],{}
+        offset=0.0
+        for source in self.triangles:
+            indices=[]
+            for point in source:
+                key=tuple(round(value/quantum) for value in point)
+                index=lookup.get(key)
+                if index is None:
+                    index=len(vertices);lookup[key]=index;vertices.append(point)
+                else:
+                    separation=max(abs(value-vertices[index][axis]) for axis,value in enumerate(point))
+                    if separation>quantum:
+                        raise ValueError("surface vertex identity exceeds declared rounding")
+                    offset=max(offset,separation)
+                indices.append(index)
+            if len(set(indices))!=3:
+                raise ValueError("surface identity collapses a source triangle")
+            triangle=tuple(indices);triangles.append(triangle)
+            for a,b in zip(triangle,triangle[1:]+triangle[:1]):
+                edges.setdefault((min(a,b),max(a,b)),[]).append((a,b))
+        if any(len(fan)!=2 or fan[0]!=tuple(reversed(fan[1])) for fan in edges.values()):
+            raise ValueError("closed surface requires paired outward triangle edges")
+        return IndexedMeshSurface(tuple(vertices),tuple(triangles),tuple(sorted(edges)),
+                                  self.source_ids,self.material_ids,offset)
 
     def to_data(self):
         """Serializable bake artifact; BVH permutation never renumbers sources."""

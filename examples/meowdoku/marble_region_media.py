@@ -153,8 +153,8 @@ def saved_region_media(saved,vertices,material_ids,pbr):
             raise ValueError('native volume optics requires canonical sources and no competing optical media')
     if ('optical_media' not in design and native is None) or 'boundary_media' in design:
         raise ValueError('region media require optical definitions and replace fixed boundary pairs')
-    if design.get('base-shape') not in ('marble','d4','d6','d8','d10','d12','d20') or float(design.get('coverage',0))!=0 or float(design.get('band-count',0))!=0:
-        raise ValueError('region media require an uncoated generated host')
+    if design.get('base-shape') not in ('marble','d4','d6','d8','d10','d12','d20','obj') or float(design.get('coverage',0))!=0 or float(design.get('band-count',0))!=0:
+        raise ValueError('region media require an uncoated host')
     if float(saved.get('physical',{}).get('radius-mm',0))<1:
         raise ValueError('region media require radius of at least 1 mm')
     value=design['region_media']
@@ -165,7 +165,10 @@ def saved_region_media(saved,vertices,material_ids,pbr):
     if not isinstance(regions,list) or not 1<=len(regions)<=1024:raise ValueError('invalid region count')
     owners=np.full(len(vertices),-1,np.int32);bounds=[];bubbles=0
     shell=saved['materials']['index'][design['shell']]
-    die=design.get('base-shape')!='marble'
+    supplied=design.get('base-shape')=='obj'
+    if supplied and (saved.get('generator')!='meowdoku-imported-object-v1' or len(regions)!=1 or 'axial_bundle' in value):
+        raise ValueError('supplied OBJ optics require a single source-bound host')
+    die=not supplied and design.get('base-shape')!='marble'
     if die and design.get('bubble-count',0):raise ValueError('optical die bubbles are not yet supported')
     host_radius=1.0
     for ri,r in enumerate(regions):
@@ -191,7 +194,7 @@ def saved_region_media(saved,vertices,material_ids,pbr):
         if mode=='host':
             if die:
                 host_radius=centered_insphere_radius(tris)
-            elif not np.allclose(np.linalg.norm(points,axis=1),1,atol=3e-6,rtol=0):raise ValueError('host is not the saved spherical shell')
+            elif not supplied and not np.allclose(np.linalg.norm(points,axis=1),1,atol=3e-6,rtol=0):raise ValueError('host is not the saved spherical shell')
         elif np.any(np.linalg.norm(points,axis=1)>=host_radius-3e-6):raise ValueError('region must fit strictly within the verified host insphere')
         if mode=='air_bubble':bubbles+=1
         else:

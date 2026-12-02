@@ -39,12 +39,14 @@ import argparse
 import base64
 import os
 import json
+import io
 import re
 import secrets
 import sqlite3
 import struct
 import sys
 import threading
+import tempfile
 import time
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
@@ -375,6 +377,10 @@ PLAYER_COOKIE_SECONDS = 2 * 365 * 24 * 3600
 SESSION_IDLE_SECONDS = 2 * 3600
 # [LOGIN] the tier a signed-in account lifts a shader-tier request to, by its role (_classify; account_admin uses it too)
 SHADER_LIFT = {"member": "play", "dev": "dev", "service": "play", "operator": "dev", "intern": "play", "admin": "edit"}
+# [NEWSLETTER] the writes a read-only preview (trial) account may make there: submit, and with the article's key edit,
+# withdraw or verify. A preview is never an operator, so newsletter.py keeps every such article pending for review;
+# decide stays outside this pattern and is refused with the other preview writes.
+_TRIAL_NEWSLETTER_POST = re.compile(r"/api/newsletter(?:/[0-9a-f]{32}/(?:edit|withdraw|verify))?")
 ACCOUNT_COOKIE = "meowdoku_account"    # a real login session token (accounts.py) -- distinct from
 PREVIEW_RECOVERY_COOKIE = "meowdoku_look_return"
                                        # both COOKIE (game-table) and PLAYER_COOKIE (passwordless name)
@@ -438,8 +444,9 @@ class Sessions:
         self.accounts = accounts_mod.Accounts(self.state.accounts_db)   # [ACCOUNTS] real password login
         self.accounts_db = self.state.accounts_db
         public_origin = os.environ.get("SPEAKTOME_PUBLIC_ORIGIN")
+        public_aliases = [x.strip() for x in os.environ.get("SPEAKTOME_PUBLIC_ORIGIN_ALIASES", "").split(",") if x.strip()]
         self.oauth_mcp = OAuthMCP(self.accounts, self.accounts_db, public_origin, SHADER_LIFT,
-                                  lambda: self.route, self.state.tls_dir / "ca.crt") if public_origin else None
+                                  lambda: self.route, self.state.tls_dir / "ca.crt", public_aliases) if public_origin else None
         self.radio_lock = threading.Lock()
         self.radio_control = None
         self.radio_jukebox = None
@@ -2923,13 +2930,44 @@ def make_handler(sessions: Sessions):
             self._classify()
             account, origin, tier = self._account(), self._origin, self._tier
             keys = ["account:" + str(account["id"])] if account is not None else []
+            # Compiled assets stay under the same account/capability gate as
+            # their Nodus receipt. ComputeRuntime fetches these immutable bytes
+            # by manifest-relative URL after the browser verifies the receipt.
+            file_match = re.fullmatch(r"/api/compute/requests/([0-9a-f]{32})/files/([A-Za-z0-9][A-Za-z0-9_.-]*)", path)
+            if method == "GET" and file_match:
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if account is None:
+                    return self._json({"error": "sign in to read compute files"}, 401)
+                if self.path.partition("?")[2]:
+                    return self._json({"error": "compute file routes accept no query parameters"}, 400)
+                try:
+                    service = sessions.studio_pictures
+                    if service is None:
+                        return self._json({"error": "no Nodus compute destination configured"}, 503)
+                    receipt = service.status(account["id"], file_match[1])
+                    if receipt.get("schema") != "speaktome.compute.v1":
+                        return self._json({"error": "not found"}, 404)
+                    if not self._require(service.capability(receipt["operation"])):
+                        return
+                    data = service.product_file(account["id"], file_match[1], file_match[2])
+                except PictureError as error:
+                    return self._json({"error": str(error)}, error.status)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json" if file_match[2].endswith(".json") else "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             def recheck_for(capability):
                 def recheck():
                     principal = authz_mod.principal_from(account, origin, tier, sessions.accounts_db)
                     return account is not None and capability in authz_mod.capabilities(principal, sessions.authz_policy.get())
                 return recheck
             return shared_rest.compute_route(self, path, method, service=sessions.studio_pictures,
-                owners=keys, recheck_for=recheck_for, ComputeError=PictureError, MAX_BODY=MAX_BODY)
+                owners=keys, recheck_for=recheck_for, ComputeError=PictureError, MAX_BODY=max(MAX_BODY, 32 * 1024 * 1024 - 4096))
 
         # ---- [SITE] /site/<map>/...: a declared map as pages (speaktome_api.site); each map names its own capability.
         def _site_get(self, path):
@@ -3386,7 +3424,7 @@ def make_handler(sessions: Sessions):
                 path = getattr(self, "path", "").split("?", 1)[0]
                 self.send_header("Cache-Control", "no-store" if path in
                                  ("/marble_studio.html", "/marble_studio.js", "/marble_drive_input.js", "/marble_chase_camera.js", "/marble_studio_scene.js", "/marble_studio_transition.js", "/marble_studio_phong.js", "/marble_studio_dof.js", "/marble_autofocus.js", "/marble_camera_toolbox.js", "/marble_camera_toolbox_mount.js", "/marble_spot_sample.js", "/marble_rangefinder.js", "/marble_rangefinder_panel.js", "/marble_camera_binding.js", "/marble_object.js",
-                                  "/marble_mesh.js", "/dice_mesh.js", "/marble_photo.js", "/marble_live.js", "/marble_downloads.js", "/marble_autosave.js", "/marble_object_snapshot.js", "/marble_imported_object.js", "/marble_geometry_policy.js", "/marble_film_response.js", "/marble_film_science.js",
+                                  "/marble_mesh.js", "/dice_mesh.js", "/marble_photo.js", "/marble_live.js", "/marble_downloads.js", "/marble_autosave.js", "/marble_object_snapshot.js", "/marble_imported_object.js", "/marble_imported_scene.js", "/marble_scene_archive.js", "/marble_geometry_policy.js", "/marble_film_response.js", "/marble_film_science.js",
                                   "/marble_room.js", "/marble_studio_lighting.js", "/marble_light_strengths.js", "/marble_backdrop.js",
                                   "/marble_glass_preview.js", "/marble_materials.js", "/marble_studio_surfaces.js",
                                   "/marble_studio_table.js", "/marble_studio_scale.js", "/marble_table_lights.js", "/marble_bubbles.js",
@@ -4132,27 +4170,6 @@ def make_handler(sessions: Sessions):
             if path == "/api/marble_objects":
                 account = self._account()
                 return self._json({"entries": sessions.marble_objects.for_account(account["id"] if account else None).entries()})
-            if path == "/api/marble_preview_spec":
-                # The Studio drive uses the same compiled 4k SDF toy course and
-                # contact law as Marble Madness in an independent 1–16 marble run.
-                # Opening Studio does not replace the user's game.
-                from urllib.parse import parse_qs
-                try:
-                    count = int((parse_qs(self.path.partition("?")[2]).get("count") or ["1"])[0])
-                except ValueError:
-                    return self.send_error(400, "invalid marble count")
-                if not 1 <= count <= 16:
-                    return self.send_error(400, "marble count must be 1–16")
-                preview = MarbleMadness()
-                spec = preview.state()["compute"]
-                spec["uniforms"]["emit_rate"] = 0.16 if count > 1 else 1.0e9
-                # The existing start-column contract initializes age. IDs above
-                # count stay parked for this run; the product and contact law stay
-                # the same 4k compiled toy rather than pretending N is a new size.
-                ages = [0.0] * count + [-1.0e9] * (preview.n - count)
-                spec["start"] = {"age_f32": base64.b64encode(struct.pack(f"<{preview.n}f", *ages)).decode("ascii")}
-                spec["studio_count"] = count
-                return self._json(spec)
             if path.startswith("/api/marble_objects/"):
                 try:
                     account = self._account()
@@ -4521,7 +4538,7 @@ def make_handler(sessions: Sessions):
             if self._principal().role == "trial" and path0 not in (
                     "/api/account/keep", "/api/account/recover", "/api/account/logout", "/api/account/login", "/api/account/signup",
                     "/api/guest/tests", "/api/guest/submissions", "/api/guest/inbound-request", "/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
-                    "/api/palette/round", "/api/palette/clear", "/api/scratch"):
+                    "/api/palette/round", "/api/palette/clear", "/api/scratch") and not _TRIAL_NEWSLETTER_POST.fullmatch(path0):
                 return self._json({"error": "preview accounts are read-only; keep this account to participate"}, HTTPStatus.FORBIDDEN)
             if self._kiosk_gate(path0, "POST"):
                 return
@@ -4778,14 +4795,87 @@ def make_handler(sessions: Sessions):
                 account = self._account()
                 if account is None:
                     return self._json({"error": "Log in to add an OBJ asset"}, HTTPStatus.UNAUTHORIZED)
+                upload_action = self.headers.get('X-OBJ-Upload-Action')
+                if upload_action:
+                    try:
+                        if self.headers.get('X-Meowdoku-Marble') != '1':
+                            raise obj_assets_mod.AssetError('Missing Studio upload header', 403)
+                        length = int(self.headers.get('Content-Length') or 0)
+                        if self.headers.get('Transfer-Encoding') or length < 0:
+                            raise obj_assets_mod.AssetError('OBJ upload size is invalid', 413)
+                        store = sessions.obj_assets
+                        token = self.headers.get('X-OBJ-Upload-Token', '')
+                        if upload_action == 'begin':
+                            if not 0 < length <= 4096:
+                                raise obj_assets_mod.AssetError('OBJ upload metadata is invalid', 413)
+                            meta = json.loads(self.rfile.read(length))
+                            if not isinstance(meta, dict):
+                                raise obj_assets_mod.AssetError('OBJ upload metadata must be an object')
+                            result = store.begin_upload(account['id'], meta.get('name'),
+                                                        meta.get('objBytes'), meta.get('mtlBytes'))
+                            return self._json(result, HTTPStatus.CREATED)
+                        if upload_action == 'append':
+                            if not 0 < length <= obj_assets_mod.UPLOAD_CHUNK_BYTES:
+                                raise obj_assets_mod.AssetError('OBJ upload chunk size is invalid', 413)
+                            data = self.rfile.read(length)
+                            if len(data) != length:
+                                raise obj_assets_mod.AssetError('Truncated OBJ upload chunk')
+                            result = store.append_upload(token, account['id'],
+                                self.headers.get('X-OBJ-Upload-Kind'),
+                                int(self.headers.get('X-OBJ-Upload-Offset', '-1')), data)
+                            return self._json(result)
+                        if length:
+                            raise obj_assets_mod.AssetError('Unexpected OBJ upload body')
+                        if upload_action == 'finish':
+                            return self._json(store.finish_upload(token, account['id']), HTTPStatus.ACCEPTED)
+                        if upload_action == 'status':
+                            return self._json(store.upload_status(token, account['id']))
+                        if upload_action == 'abort':
+                            return self._json(store.abort_upload(token, account['id']))
+                        raise obj_assets_mod.AssetError('Unknown OBJ upload action')
+                    except (ValueError, TypeError) as error:
+                        self.close_connection = True
+                        return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
-                    if self.headers.get("Transfer-Encoding") or not 0 < length <= obj_assets_mod.MAX_BYTES:
+                    if self.headers.get("Transfer-Encoding") or length <= 0:
                         self.close_connection = True
                         raise obj_assets_mod.AssetError("OBJ upload size is invalid", 413)
                     if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
                         raise obj_assets_mod.AssetError("Expected application/json")
-                    result = sessions.obj_assets.put(json.loads(self.rfile.read(length)), account["id"])
+                    if not obj_assets_mod.UPLOAD_LOCK.acquire(blocking=False):
+                        self.close_connection = True
+                        raise obj_assets_mod.AssetError("Another OBJ import is running", 503)
+                    try:
+                        if length > obj_assets_mod.upload_capacity(sessions.obj_assets.directory):
+                            self.close_connection = True
+                            raise obj_assets_mod.AssetError("OBJ exceeds current server memory or disk headroom", 413)
+                        deadline = time.monotonic() + obj_assets_mod.UPLOAD_GRACE_SECONDS + length / obj_assets_mod.UPLOAD_MIN_RATE
+                        previous_timeout = self.connection.gettimeout()
+                        self.connection.settimeout(obj_assets_mod.UPLOAD_RECV_TIMEOUT)
+                        try:
+                            with tempfile.TemporaryFile() as body:
+                                left = length
+                                while left:
+                                    try:
+                                        chunk = self.rfile.read1(min(left, 1024 * 1024))
+                                    except TimeoutError:
+                                        self.close_connection = True
+                                        raise obj_assets_mod.AssetError("OBJ upload stalled", 408) from None
+                                    if not chunk:
+                                        raise obj_assets_mod.AssetError("Truncated OBJ upload")
+                                    body.write(chunk)
+                                    left -= len(chunk)
+                                    if left and time.monotonic() > deadline:
+                                        self.close_connection = True
+                                        raise obj_assets_mod.AssetError("OBJ upload is too slow", 408)
+                                self.connection.settimeout(previous_timeout)
+                                body.seek(0)
+                                result = sessions.obj_assets.put(json.load(io.TextIOWrapper(body, encoding="utf-8")), account["id"])
+                        finally:
+                            self.connection.settimeout(previous_timeout)
+                    finally:
+                        obj_assets_mod.UPLOAD_LOCK.release()
                     return self._json(result, HTTPStatus.CREATED)
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))

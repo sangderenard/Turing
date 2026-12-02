@@ -9,6 +9,7 @@ from .concordance_declarations import (
     SOURCE_SPAN,
 )
 from .identity_concordance import Derived, Mode
+from .source_constructor_field_demand import source_constructor_declaration
 from .source_evidence_resolver import ClassEvidence, require_class
 from ..transmogrifier.function_table import function_address_identity
 
@@ -72,16 +73,17 @@ def guarded_callable_facts(source_graph, book, row, guarded):
             or class_evidence.class_cell is None):
         return None
     class_cell = class_evidence.class_cell
-    class_name = class_evidence.class_identity
-    store_scope = class_cell.row[0]
-    class_cell_decl = book.latest_ref(
-        CLASS_DECLARATION, (store_scope[0], class_name),
-    )
+    class_cell_decl = source_constructor_declaration(book, class_cell)
+    if class_cell_decl is None:
+        return None
+    class_name = book.page(CLASS_DECLARATION).cell(
+        class_cell_decl.row, class_cell_decl.column,
+    ).class_name
     method_cell = book.latest_ref(
         CLASS_METHOD_DECLARATION,
-        (store_scope[0], class_name, expression.func.attr),
+        (*class_cell_decl.row, expression.func.attr),
     )
-    if class_cell_decl is None or method_cell is None:
+    if method_cell is None:
         return None
     method_fact = book.page(CLASS_METHOD_DECLARATION).cell(
         method_cell.row, method_cell.column,
@@ -116,7 +118,7 @@ def guarded_callable_facts(source_graph, book, row, guarded):
     method_spans = tuple(
         cell for cell in _sources(book, method_cell)
         if cell.page == SOURCE_SPAN
-        and cell.row == (store_scope[0], class_name, (('body', member_index),))
+        and cell.row == (*class_cell_decl.row, (('body', member_index),))
     )
     if len(method_spans) != 1:
         return None

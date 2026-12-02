@@ -5,6 +5,23 @@ import {photoGeometryPolicy, showGeometryDiagnostic} from "./marble_geometry_pol
 import {createLiveParticipation} from "./marble_live_participation.js";
 import {downloadLivePng} from "./marble_downloads.js";
 import {createRodBundleWarning} from "./marble_optical_diagnostic.js";
+import {createViewerEye, meterImage} from "./viewer_eye.js";
+
+// The ray image as a viewer sees it: scene radiance times the light the camera puts on the film
+// (pi a^2/v^2), times the viewer's eye gain. The worker maps linear light to display by a white
+// reference W (target = 1 - exp(-2 L / W)), so the eye presents its gain g as W = 1 / (film g).
+// W moves in eighth-stop steps so that an adapting eye does not post a control edit every frame.
+// A live session ended by time, not by a fault: its client lease lapsed, or its worker or a
+// request it made reports a timeout. These are restarted; every other end stops the view.
+export function liveSessionTimedOut(status) {
+  if (!status || !["canceled", "complete", "error"].includes(status.state)) return false;
+  return /lease expired|timed? ?out|timeout/i.test(String(status.reason || status.error || ""));
+}
+export function eyeDisplayWhite(film, eyeStops) {
+  if (!(film > 0) || !Number.isFinite(eyeStops)) return null;
+  const white = 2 ** (Math.round(-8 * (Math.log2(film) + eyeStops)) / 8);
+  return white >= 1e-6 && white <= 1e12 ? white : null;
+}
 
 export const MAX_LIVE_HISTORY_BYTES=2*1024*1024*1024, LIVE_HISTORY_WARNING_BYTES=512*1024*1024;
 export function liveDimensions(edge, aspect, samples, checkpoint=false) {
@@ -47,9 +64,16 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
   const fieldFeed=()=>displayMode?.value==='field-feed';
   let lastImage=null,startIntent=0;
   let deviceBlock=MAX_LIVE_HISTORY_BYTES,lastWhite=1,displayNormalization=normalization.value;
+  // The viewer's eye for ray images (their radiance scale is not the Phong preview's). It follows the
+  // same adapt/preference controls, starts adapted to the first automatic white, then holds or adapts.
+  const liveEye=createViewerEye(),eyeMeter={at:0,canvas:doc.createElement?.("canvas")??null};
+  eyeMeter.context=eyeMeter.canvas?.getContext?.("2d",{willReadFrequently:true})??null;
+  let eyeFilm=null,eyeReady=false;
+  const syncEye=()=>{liveEye.adapting=$("viewer-eye-adapting")?.checked??true;
+    const preference=Number($("viewer-eye-preference")?.value??0);if(Number.isFinite(preference))liveEye.preferenceStops=Math.max(-6,Math.min(6,preference));};
   const state={enabled:false,generation:0,digest:null,objectDigest:null,timer:null,busy:false,
-    revision:0,poseKey:"",imageKey:"",heartbeat:0,restart:false,notBefore:0,sceneVersion:0,disposed:false,stopping:Promise.resolve(),
-    clientIntersections:false,receivesField:false,emitterSamplingKey:'',geometryPolicy:null,geometryError:null,controlError:null,displayError:null,cameraError:null,pendingSave:false,pendingMessage:""};
+    revision:0,poseKey:"",imageKey:"",heartbeat:0,restart:false,notBefore:0,sceneVersion:0,disposed:false,stopping:Promise.resolve(),timeoutRestarts:0,
+    clientIntersections:false,receivesField:false,emitterSamplingKey:'',geometryPolicy:null,geometryError:null,controlError:null,displayError:null,cameraError:null,pendingSave:false,pendingMessage:"",requestAbort:null};
   let session=crypto.randomUUID().replaceAll("-","");
   const text=value=>{output.textContent=value;};
   const present=on=>{on=on&&!fieldFeed();screen.style.opacity=on?"1":"0";screen.setAttribute("aria-hidden",on?"false":"true");};
@@ -75,9 +99,13 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     if(previous>max)text(`History reduced to ${max} rays per pixel to fit this resolution and GPU limit. Accumulation resets.`);
   };
   const settings=()=>{
-    const display={display_look:normalization.value==="specular"?"reference":($("live-display-look")?.value||"reference"),tint:+tint.value/100,normalization:normalization.value,normalization_white:+white.value,
+    // "eye": the camera's film light and the viewer's eye set the white; until the eye has adapted to a
+    // first automatic white (or for a traced lens without a thin-lens film figure) the automatic white shows.
+    const eyeWhite=normalization.value==="eye"&&eyeReady?eyeDisplayWhite(eyeFilm,liveEye.stops):null;
+    const mode=normalization.value==="eye"?(eyeWhite?"manual":"auto99"):normalization.value;
+    const display={display_look:mode==="specular"?"reference":($("live-display-look")?.value||"reference"),tint:+tint.value/100,normalization:mode,normalization_white:eyeWhite??+white.value,
       normalization_percentile:percentile.value.trim()===""?NaN:Number(percentile.value),
-      tone_curve:normalization.value==="specular"?"linear":"exponential"};
+      tone_curve:mode==="specular"?"linear":"exponential"};
     if(!Number.isFinite(display.tint)||Math.abs(display.tint)>3||!["auto99","manual","percentile","specular"].includes(display.normalization)||
       !Number.isFinite(display.normalization_white)||display.normalization_white<1e-6||display.normalization_white>1e12||
       !Number.isFinite(display.normalization_percentile)||display.normalization_percentile<1||display.normalization_percentile>100)
@@ -102,16 +130,42 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     liveDimensions(+resolution.value,settings().aspect,+length.value,checkpoint.checked);
     photoBounceCount(doc);
   };
-  const request=async(url,options={})=>{
-    const response=await fetch(url,{cache:"no-store",...options,signal:AbortSignal.timeout(15000)});
-    let value;
-    try {value=await response.json();}
-    catch {throw Object.assign(new Error(`Live rays HTTP ${response.status}: the server returned an unreadable response. Check that the server is running, then retry.`),{status:response.status});}
-    if(!response.ok)throw Object.assign(new Error(value.error||`Live rays HTTP ${response.status}`),{status:response.status});
-    return value;
+  // Transient answers: a connection that failed or hung, or a server that is busy or restarting.
+  const TRANSIENT_STATUS=[408,429,502,503,504];
+  // While live rays are on, a transient failure is retried for as long as the view stays on;
+  // each attempt that hangs is aborted after five minutes and tried again.
+  const request=async(url,options={}, {patienceMs=Infinity,retry=true,interruptible=true,abortable=true}={})=>{
+    const generation=state.generation,deadline=Date.now()+patienceMs;
+    let attempt=0;
+    for(;;){
+      if(interruptible&&(!state.enabled||state.generation!==generation))throw new DOMException("Live ray request was superseded","AbortError");
+      const controller=new AbortController(),abort=()=>controller.abort();
+      if(interruptible&&abortable)state.requestAbort=abort;
+      const timer=setTimeout(abort,Math.min(300000,Math.max(1,deadline-Date.now())));
+      try {
+        const response=await fetch(url,{cache:"no-store",...options,signal:controller.signal});
+        let value;
+        try {value=await response.json();}
+        catch {throw Object.assign(new Error(`Live rays HTTP ${response.status}: the server returned an unreadable response.`),{status:response.status});}
+        if(!response.ok)throw Object.assign(new Error(value.error||`Live rays HTTP ${response.status}`),{status:response.status});
+        return value;
+      } catch(error) {
+        clearTimeout(timer);
+        if(state.requestAbort===abort)state.requestAbort=null;
+        if(interruptible&&(!state.enabled||state.generation!==generation))throw error;
+        if(!retry||Date.now()>=deadline||!TRANSIENT_STATUS.includes(error.status)&&
+            !(error instanceof TypeError)&&error.name!=="AbortError")throw error;
+        const delay=Math.min(8000,1000*2**Math.min(attempt++,3),Math.max(1,deadline-Date.now()));
+        text(`Live ray connection ${error.name==="AbortError"?"timed out":"failed"} (attempt ${attempt}); retrying in ${Math.ceil(delay/1000)} s. Live rays stay on.`);
+        await new Promise(resolve=>setTimeout(resolve,delay));
+      } finally {
+        clearTimeout(timer);
+        if(state.requestAbort===abort)state.requestAbort=null;
+      }
+    }
   };
   const post=(url,body)=>request(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-  const cancel=async digest=>{if(digest)await post("/api/marble_photo/live",{digest,stop:true});};
+  const cancel=async digest=>{if(digest)await request("/api/marble_photo/live",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({digest,stop:true})},{patienceMs:30000,retry:false,interruptible:false});};
   // One asynchronous pump owns start, control, polling and image delivery.
   // A later toggle/scene revision invalidates every earlier await boundary.
   const current=g=>state.enabled&&state.generation===g&&!state.disposed;
@@ -133,6 +187,8 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         if(!state.digest)throw error;
         state.cameraError=error.message;blank();
       }
+      syncEye();
+      if(requestedPose){const film=Number(requestedPose.film_irradiance_ratio);eyeFilm=film>0?film:null;}
       if(!state.pendingSave&&(!state.controlError||!state.digest)&&(!state.displayError||!state.digest))validate();
       let geometryPolicy=state.geometryPolicy;
       // Recheck after the debounce, before any owned worker is canceled. An
@@ -161,7 +217,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         // The server validates the entire replacement scene before replacing
         // this session's worker. Do not pre-cancel and defeat that transaction.
         let job;
-        try{job=await request("/api/marble_photo",{method:"POST",headers:{"Content-Type":"application/octet-stream"},body});}
+        try{job=await request("/api/marble_photo",{method:"POST",headers:{"Content-Type":"application/octet-stream"},body},{abortable:false});}
         catch(error){
           if(previousDigest&&current(generation)&&error.status===400){
             state.restart=false;state.geometryError=error.message;blank();
@@ -207,8 +263,17 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
       if(status.live_revision===state.revision)rodWarning.observe(status,opticalImageKey);
       showBounceDiagnostic(doc,status);
       showGeometryDiagnostic(doc,status);
+      // A session that timed out (its client lease lapsed while this page could not reach the
+      // server, or its worker reported a timeout) is started again from the same scene. Other
+      // worker errors are real faults and stop the view with their message.
+      const ended=status.state==="canceled"||status.state==="complete",why=String(status.reason||status.error||"");
+      if((ended||status.state==="error")&&liveSessionTimedOut(status)){
+        state.timeoutRestarts++;state.restart=true;state.notBefore=Date.now()+Math.min(30000,1000*2**Math.min(state.timeoutRestarts-1,5));
+        blank();text(`Live ray session timed out (${why||status.state}); restarting it (restart ${state.timeoutRestarts}). Phong remains visible.`);return;
+      }
       if(status.state==="error")throw new Error(status.error||"The ray worker stopped.");
-      if(status.state==="canceled"||status.state==="complete")throw new Error(status.reason||"The live ray session ended.");
+      if(ended)throw new Error(status.reason||"The live ray session ended.");
+      if(status.state==="live")state.timeoutRestarts=0;
       if(state.cameraError){blank();text(`Live camera unchanged: ${state.cameraError} Previous worker retained; complete the edit to resume.`);return;}
       if(state.pendingSave||state.geometryError||state.controlError){blank();text(state.pendingSave?state.pendingMessage:state.controlError??`Live scene unchanged: ${state.geometryError}. Phong preview shown.`);return;}
       if(state.displayError){text(state.displayError);return;}
@@ -218,10 +283,16 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
       // Retouched-image metadata belongs to a different image, not this frame.
       const displayWhite=status.display_transform?.effective_white??status.display_white;
       if(Number.isFinite(displayWhite)&&displayWhite>0)lastWhite=displayWhite;
+      // A fresh eye adapts to the scene's own automatic white: W = 1 / (film g) gives g.
+      if(normalization.value==="eye"&&!eyeReady&&eyeFilm&&Number.isFinite(displayWhite)&&displayWhite>0){
+        liveEye.stops=-Math.log2(eyeFilm*displayWhite);eyeReady=true;}
       const key=`${digest}/${status.image}/${state.revision}`;
       if(!fieldFeed()&&status.image&&key!==state.imageKey){
-        const response=await fetch(`/api/marble_photo/image?digest=${digest}&name=${encodeURIComponent(status.image)}`,{cache:"no-store",signal:AbortSignal.timeout(10000)});
+        let response;
+        try{response=await fetch(`/api/marble_photo/image?digest=${digest}&name=${encodeURIComponent(status.image)}`,{cache:"no-store",signal:AbortSignal.timeout(120000)});}
+        catch(error){if(error.name==="TimeoutError"||error.name==="AbortError"||error instanceof TypeError){text("Waiting for the live ray image connection; retrying.");return;}throw error;}
         if(response.status===404)return; // superseded between status and image; next poll catches up
+        if(TRANSIENT_STATUS.includes(response.status)){text(`Live ray image HTTP ${response.status}; retrying.`);return;}
         if(!response.ok)throw new Error(`Ray image HTTP ${response.status}`);
         const blob=await response.blob(),bitmap=await createImageBitmap(blob);
         try {
@@ -230,6 +301,11 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
           try{latestPose=getPose();}catch(error){state.cameraError=error.message;blank();text(`Live camera unchanged: ${error.message} Previous worker retained.`);return;}
           if(JSON.stringify({camera:latestPose,live:settings()})!==state.poseKey)return;
           screen.width=bitmap.width;screen.height=bitmap.height;context.drawImage(bitmap,0,0);
+          if(normalization.value==="eye"&&eyeReady&&eyeMeter.context){
+            const now=performance.now()/1000,scale=96/Math.max(bitmap.width,bitmap.height),w=Math.max(3,Math.round(bitmap.width*scale)),h=Math.max(3,Math.round(bitmap.height*scale));
+            eyeMeter.canvas.width=w;eyeMeter.canvas.height=h;eyeMeter.context.drawImage(bitmap,0,0,w,h);
+            liveEye.adapt(meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),eyeMeter.at?Math.min(1,now-eyeMeter.at):0);eyeMeter.at=now;
+          }
           state.imageKey=key;lastImage={blob,digest};download.disabled=false;present(true);
           rodWarning.displayed(status,opticalImageKey);
         } finally {bitmap.close();}
@@ -251,6 +327,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
   }
   async function stop(message="Live rays off. Phong camera restored.") {
     startIntent++;
+    state.requestAbort?.();
     participation.stop();
     state.enabled=false;state.generation++;toggle.checked=false;
     if(state.timer)clearTimeout(state.timer);state.timer=null;
@@ -259,7 +336,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     const generation=state.generation;
     const stopping=state.stopping.then(()=>cancel(digest));
     state.stopping=stopping.catch(()=>{});
-    try{await stopping;}catch(error){if(!state.enabled&&state.generation===generation)text(`${message} Worker cleanup was not confirmed; its client lease expires within 30 seconds. ${error.message||error}`);}
+    try{await stopping;}catch(error){if(!state.enabled&&state.generation===generation)text(`${message} Worker cleanup was not confirmed; its client lease expires within 15 minutes. ${error.message||error}`);}
   }
   async function start() {
     const intent=++startIntent;
@@ -286,7 +363,7 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
     if(state.pendingSave){state.restart=true;return;}
     try{photoGeometryPolicy(doc);state.geometryError=null;}
     catch(error){state.restart=false;state.geometryError=error.message;text(`Live scene unchanged: ${error.message}`);return;}
-    state.generation++;state.restart=true;state.notBefore=Date.now()+350;blank();
+    state.requestAbort?.();state.generation++;state.restart=true;state.notBefore=Date.now()+350;blank();
     if(!state.busy){if(state.timer)clearTimeout(state.timer);schedule();}
   };
   const modeChange=()=>{

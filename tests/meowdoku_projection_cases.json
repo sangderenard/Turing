@@ -1,0 +1,35 @@
+{
+ "schema": "studio-projection-cases-v1",
+ "note": "One table read by tests/meowdoku_projection_check.mjs and tests/test_meowdoku_projection.py, so the page and the server state the same law. Values come from the closed forms r/f = tan t, t, 2 sin(t/2), 2 tan(t/2), sin t.",
+ "forward": [
+  {"projection": "rectilinear", "theta_degrees": 45, "focal_length_m": 1.0, "radius_m": 1.0},
+  {"projection": "rectilinear", "theta_degrees": 61.8214098900408, "focal_length_m": 0.015, "radius_m": 0.028},
+  {"projection": "equidistant", "theta_degrees": 90, "focal_length_m": 0.02, "radius_m": 0.031415926535897934},
+  {"projection": "equidistant", "theta_degrees": 180, "focal_length_m": 0.015, "radius_m": 0.047123889803846894},
+  {"projection": "equisolid", "theta_degrees": 180, "focal_length_m": 1.0, "radius_m": 2.0},
+  {"projection": "equisolid", "theta_degrees": 90, "focal_length_m": 0.015, "radius_m": 0.021213203435596427},
+  {"projection": "stereographic", "theta_degrees": 90, "focal_length_m": 1.0, "radius_m": 2.0},
+  {"projection": "stereographic", "theta_degrees": 170, "focal_length_m": 0.015, "radius_m": 0.3429015690828404},
+  {"projection": "orthographic", "theta_degrees": 30, "focal_length_m": 1.0, "radius_m": 0.5},
+  {"projection": "orthographic", "theta_degrees": 90, "focal_length_m": 0.015, "radius_m": 0.015}
+ ],
+ "gates": [
+  {"projection": "rectilinear", "gate_width_m": 0.056, "gate_height_m": 0.056, "focal_length_m": 0.015, "image_circle_radius_m": null, "horizontal_degrees": 123.64281978008167, "vertical_degrees": 123.64281978008167, "diagonal_degrees": 138.50590280326978},
+  {"projection": "rectilinear", "gate_width_m": 0.036, "gate_height_m": 0.024, "focal_length_m": 0.05, "image_circle_radius_m": null, "horizontal_degrees": 39.59775270904986, "vertical_degrees": 26.991466561591622, "diagonal_degrees": 46.793003343965566},
+  {"projection": "rectilinear", "gate_width_m": 0.12, "gate_height_m": 0.095, "focal_length_m": 0.01007, "image_circle_radius_m": null, "horizontal_degrees": 160.94530333943518, "vertical_degrees": 156.06102725386359, "diagonal_degrees": 165.0071496530205},
+  {"projection": "equidistant", "gate_width_m": 0.056, "gate_height_m": 0.056, "focal_length_m": 0.015, "image_circle_radius_m": 0.047123889803846894, "horizontal_degrees": 213.90424351550735, "vertical_degrees": 213.90424351550735, "diagonal_degrees": 302.50628222878765},
+  {"projection": "equidistant", "gate_width_m": 0.036, "gate_height_m": 0.024, "focal_length_m": 0.05, "image_circle_radius_m": 0.15707963267948966, "horizontal_degrees": 41.252961249419265, "vertical_degrees": 27.501974166279513, "diagonal_degrees": 49.579889016503394},
+  {"projection": "equidistant", "gate_width_m": 0.12, "gate_height_m": 0.095, "focal_length_m": 0.01007, "image_circle_radius_m": 0.03163583802164922, "horizontal_degrees": null, "vertical_degrees": null, "diagonal_degrees": null},
+  {"projection": "equisolid", "gate_width_m": 0.056, "gate_height_m": 0.056, "focal_length_m": 0.015, "image_circle_radius_m": 0.03, "horizontal_degrees": 275.8421208747311, "vertical_degrees": 275.8421208747311, "diagonal_degrees": null},
+  {"projection": "equisolid", "gate_width_m": 0.036, "gate_height_m": 0.024, "focal_length_m": 0.05, "image_circle_radius_m": 0.1, "horizontal_degrees": 41.47903922190967, "vertical_degrees": 27.56841031738552, "diagonal_degrees": 49.974990903982736},
+  {"projection": "equisolid", "gate_width_m": 0.12, "gate_height_m": 0.095, "focal_length_m": 0.01007, "image_circle_radius_m": 0.02014, "horizontal_degrees": null, "vertical_degrees": null, "diagonal_degrees": null},
+  {"projection": "stereographic", "gate_width_m": 0.056, "gate_height_m": 0.056, "focal_length_m": 0.015, "image_circle_radius_m": null, "horizontal_degrees": 172.1002639564721, "vertical_degrees": 172.1002639564721, "diagonal_degrees": 211.4076252540917},
+  {"projection": "stereographic", "gate_width_m": 0.036, "gate_height_m": 0.024, "focal_length_m": 0.05, "image_circle_radius_m": null, "horizontal_degrees": 40.81589488692673, "vertical_degrees": 27.37109365052376, "diagonal_degrees": 48.82746055846038},
+  {"projection": "stereographic", "gate_width_m": 0.12, "gate_height_m": 0.095, "focal_length_m": 0.01007, "image_circle_radius_m": null, "horizontal_degrees": 285.7792575299239, "vertical_degrees": 268.092221987245, "diagonal_degrees": 301.0214289440416},
+  {"projection": "orthographic", "gate_width_m": 0.056, "gate_height_m": 0.056, "focal_length_m": 0.015, "image_circle_radius_m": 0.015, "horizontal_degrees": null, "vertical_degrees": null, "diagonal_degrees": null},
+  {"projection": "orthographic", "gate_width_m": 0.036, "gate_height_m": 0.024, "focal_length_m": 0.05, "image_circle_radius_m": 0.05, "horizontal_degrees": 42.20039204818603, "vertical_degrees": 27.77308072525798, "diagonal_degrees": 51.27376058005299},
+  {"projection": "orthographic", "gate_width_m": 0.12, "gate_height_m": 0.095, "focal_length_m": 0.01007, "image_circle_radius_m": 0.01007, "horizontal_degrees": null, "vertical_degrees": null, "diagonal_degrees": null}
+ ],
+ "refuse_forward": [["rectilinear", 90], ["rectilinear", 120], ["stereographic", 180], ["orthographic", 90.5], ["equidistant", 180.5], ["equisolid", 181], ["equidistant", -1]],
+ "refuse_inverse": [["orthographic", 0.0151, 0.015], ["equisolid", 0.0301, 0.015], ["equidistant", 0.0472, 0.015], ["rectilinear", -0.001, 0.015]]
+}

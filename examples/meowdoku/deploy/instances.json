@@ -58,7 +58,8 @@
       "env": {
         "SPEAKTOME_AGENT_DAYS": "C:/Users/alber/AgentDays",
         "TURING_ACCELERATOR_CACHE_DIR": "C:/dev/Powershell/srv/state/accelerator-cache",
-        "SPEAKTOME_PUBLIC_ORIGIN": "https://stichka.duckdns.org:8766",
+        "SPEAKTOME_PUBLIC_ORIGIN": "https://home.speaktome.dev",
+        "SPEAKTOME_PUBLIC_ORIGIN_ALIASES": "https://stichka.duckdns.org:8766",
         "SPEAKTOME_MCP_ALLOWED_ORIGINS": "https://chatgpt.com",
         "GIT_CONFIG_COUNT": "5",
         "GIT_CONFIG_KEY_0": "safe.directory",

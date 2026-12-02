@@ -80,7 +80,7 @@ try {
 
   class Product {
     constructor() { this.pool = []; this.frameBytes = 40; this.resets = 0; this.restores = 0; this.stepped = 0; this.reset({named: initial, uniforms: {force: 1}}); }
-    reset({named, uniforms}) {this.resets++; this.state = Object.fromEntries(names.map(name => [name, new Float32Array(named[name] || pad)])); this.uniforms = {...uniforms};}
+    reset({named, uniforms}) {this.resets++; this.named={...named}; this.state = Object.fromEntries(names.map(name => [name, new Float32Array(named[name] || pad)])); this.uniforms = {...uniforms};}
     setUniform(name, value) {this.uniforms[name] = value;}
     step(count) {
       this.stepped += count;
@@ -124,6 +124,102 @@ try {
     runtime.steps = end * snap; runtime.shown = shown; runtime.play.jump(shown);
     return {runtime, expected};
   }
+
+  await check("compiled spring columns reach the same native reset as the state", async () => {
+    const {runtime}=fixture({end:0});
+    const graph=Float32Array.from([1,0,3,2]);
+    const packed=btoa(String.fromCharCode(...new Uint8Array(graph.buffer)));
+    runtime.manifest.law.static_feeds=["spring_j0"];
+    runtime.manifest.initial_named_f32={spring_j0:packed};
+    runtime.manifest.initial_state_f32=encoded.state_f32;
+    runtime.manifest.sizes.small.wgsl_abi={feed_slots:{spring_j0:1}};
+    runtime.sync({...runtime.spec,epoch:2});
+    await runtime.queue;
+    assert.equal(runtime.error,null);
+    assert.deepEqual(Array.from(runtime.product.named.spring_j0),Array.from(graph));
+    assert.deepEqual(Array.from(runtime.product.state.x),Array.from(initial.x));
+  });
+
+  await check("recording waits for one compiled snapshot before publishing the Phong frame", async () => {
+    const {runtime} = fixture();
+    let release,submitted=false;
+    runtime.product.batch=async ({frames,snapEvery,diagAt,keyAt})=>{
+      assert.deepEqual([frames,snapEvery,diagAt.length,keyAt.length],[1,snap,1,0]);
+      submitted=true;
+      await new Promise(resolve=>{release=resolve;});
+      runtime.product.step(snapEvery);
+      return {frames:[new Float32Array(10)],spins:[null],diags:[null],keys:[null],emojiSpins:[null]};
+    };
+    await runtime.beginLockstep();
+    assert.equal(runtime.running,false);
+    const pending=runtime.stepLockstep();
+    assert.equal(submitted,true);
+    assert.equal(runtime.shown,5);
+    assert.equal(runtime.tape.hi,5);
+    release();
+    const published=await pending;
+    assert.deepEqual(published,{frame:6,step:12,modelSeconds:12*dt});
+    assert.equal(runtime.shown,6);
+    assert.equal(runtime.tape.hi,6);
+    assert.equal(runtime.points(),runtime.tape.get(6));
+    runtime.frame(1000);
+    assert.equal(runtime.shown,6);
+    runtime.endLockstep();
+    assert.equal(runtime.running,true);
+  });
+
+  await check("recording waits for prior batches and rejects a replaced product", async () => {
+    const {runtime}=fixture();
+    runtime.inflight=1;
+    const pending=runtime.beginLockstep();
+    await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal(runtime.lockstep,false);
+    runtime.inflight=0;
+    await pending;
+    assert.equal(runtime.lockstep,true);
+    runtime.endLockstep();
+    const replaced=runtime.beginLockstep();
+    runtime.token++;
+    await assert.rejects(replaced,/changed before frame recording/);
+  });
+
+  await check("compiled rigid pose survives lockstep without display reintegration", async () => {
+    const {runtime}=fixture();
+    runtime.manifest.law.state=[...names,"qx","qy","qz","qw"];
+    const native=[[0,0,1,0],[0,0,0,1]];
+    runtime.product.batch=async () => ({frames:[new Float32Array(10)],
+      spins:[[[1,2,3],[4,5,6]]],quaternions:[native],diags:[null],keys:[null],emojiSpins:[null]});
+    await runtime.beginLockstep();
+    await runtime.stepLockstep();
+    assert.deepEqual(runtime.rotations.get(6).map(row=>row.quaternion),native);
+    assert.equal(runtime.rotationFor(0).frame,6);
+    runtime.endLockstep();
+  });
+
+  await check("compiled initial pose owns orientation and rejects conflicting display metadata", () => {
+    const columns={...initial,qx:[0,0],qy:[0,0],qz:[1,0],qw:[0,1]};
+    assert.deepEqual(decodeStateOrientations({},2,columns).map(row=>row.quaternion),[[0,0,1,0],[0,0,0,1]]);
+    assert.throws(()=>decodeStateOrientations({orientations_xyzw:orientations},2,columns),/differs from compiled/);
+    const incomplete={...columns};delete incomplete.qw;
+    assert.throws(()=>decodeStateOrientations({},2,incomplete),/four quaternion/);
+  });
+
+  await check("WASM batch records compiled quaternion columns with the matching position frame", async () => {
+    const product=new WasmProduct();
+    product.n=n;product.pad=pad;product.angularCount=n;product.pool=[];
+    product.state=[...names,"qx","qy","qz","qw"];
+    product.inputs={...initial,qx:new Float32Array(pad),qy:new Float32Array(pad),
+      qz:Float32Array.from([1,0,0,0]),qw:Float32Array.from([0,1,1,1])};
+    product.nexts={shown:new Float32Array(pad).fill(1),cr:new Float32Array(pad),
+      cg:new Float32Array(pad),cb:new Float32Array(pad),rad:new Float32Array(pad).fill(.01)};
+    product.rec={display_stride:1};product.manifest={law:{diagnostics:[]},
+      points:{x:'x',y:'y',z:'z',vx:'vx',vy:'vy',vz:'vz',live:'shown',rgb:['cr','cg','cb'],radius:'rad',rest_speed:.15}};
+    product.step=()=>{};
+    const result=await product.batch({frames:1,snapEvery:1,keyAt:[0]});
+    assert.deepEqual(result.quaternions,[[[0,0,1,0],[0,0,0,1]]]);
+    assert.equal(result.frames[0][0],initial.x[0]);
+    assert.deepEqual(result.keys[0].payload.qz,product.inputs.qz);
+  });
 
   await check("handoff reconstructs shown frame using existing input log, not queued future", async () => {
     const {runtime, expected} = fixture();

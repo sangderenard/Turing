@@ -56,6 +56,39 @@ def test_actual_fixture_roles_measured_admission(fixtures):
         assert 'native-triangles-intersect-outside-shared-topology' in outcomes[name]
 
 
+def test_rotated_kicker_box_diagonal_preserves_native_convexity():
+    if not shutil.which('node'):pytest.skip('Node required')
+    # These are the authored first grid-bar arguments from the displayed
+    # kicker pair at the 0.3048 m/Studio-unit lighting scale.
+    boxes=[
+        {'center':[-12.673755104919202,-2.426152692218395,-13.38086188610575],
+         'axes':[[-0.7071067811865476,0,0.7071067811865475],
+                 [-0.055821501018597126,0.9968790899843678,-0.05582150101859714],
+                 [0.704899964551021,0.0789435238125236,0.7048999645510211]],
+         'half':[0.0075,2.0075,0.125]},
+        {'center':[13.380861886105748,-2.426152692218395,-12.673755104919204],
+         'axes':[[-0.7071067811865476,0,-0.7071067811865475],
+                 [0.055821501018597126,0.9968790899843678,-0.05582150101859714],
+                 [-0.704899964551021,0.0789435238125236,0.7048999645510211]],
+         'half':[0.0075,2.0075,0.125]},
+    ]
+    script="""
+      import fs from 'node:fs';
+      import {solidBox} from './examples/meowdoku/web/marble_table_lights.js';
+      const boxes=JSON.parse(fs.readFileSync(0,'utf8'));
+      console.log(JSON.stringify(boxes.map(box=>solidBox(box.center,box.axes,box.half,0,0))));
+    """
+    generated=json.loads(subprocess.run(['node','--input-type=module','-e',script],cwd=ROOT,
+                                    input=json.dumps(boxes),check=True,capture_output=True,text=True).stdout)
+    for index,faces in enumerate(generated):
+        native=[[*[tuple(v*.3048+(1.8288 if k==1 else 0) for k,v in enumerate(p))
+                   for p in face[:3]],face[3]] for face in faces]
+        mesh=StudioMeshBake.from_faces(native,source_ids=[f'kicker-{index}:{i}' for i in range(12)],
+                                       frame_id='kicker-native-metre')
+        admitted=mesh.native_convex_part(range(12),part_id=f'kicker-{index}',body_id=f'kicker-{index}')
+        assert len(admitted['part']['triangles'])==12
+
+
 @pytest.mark.parametrize('change',[
     lambda m:m['components'].pop(),
     lambda m:m['components'][0].__setitem__('triangleCount',1),

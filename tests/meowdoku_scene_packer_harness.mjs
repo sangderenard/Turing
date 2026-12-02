@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import {studioDisplayedSubjectCenter,linkedPhotoOrbit,PhotographicCameraBinding} from '../examples/meowdoku/web/marble_camera_binding.js';
 // Boot inputs for tests that execute the real sceneForPhoto without a GL app.
 import {sceneMaterialEngineContract} from '../examples/meowdoku/web/marble_scene_materials.js';
@@ -16,7 +17,7 @@ import {defaultLightTools} from '../examples/meowdoku/web/marble_light_tools.js'
 // DOM doubles belong only to the tests of controls/camera event handlers.
 // Geometry and material packing execute the imported production owners.
 export function installStudioSceneBuilders(context) {
-  context.shopEmissionProfiles??=undefined;
+  context.shopEmissionProfiles??=JSON.parse(readFileSync(new URL('./fixtures/studio_scene_builder_authoring.json',import.meta.url),'utf8')).assets.emitterProfiles;
   context.studioRenderState??=channel=>context.studioLighting?.renderState?.(channel)??null;
   context.studioControlValue??=(id,channel='studio')=>{
     const state=context.studioRenderState(channel),el=context.$?.(id);
@@ -96,9 +97,9 @@ export function installScenePacking(context) {
       ['room','Shop light',cb=>context.shopLightFacesForStudio('exposure',cb)],
     ])run(part=>parts.push({...part,group,label:`${label} ${part.id}`}));
     const state=context.studioRenderState('exposure')??{};
-    return builder.packStudioPhotoParts({parts,materials:{fixtureMaterialBase:context.FIXTURE_MAT_BASE,pbr:{data:context.tables.pbr.data,stride:context.tables.pbr.table.floats_per_record}},
+    return builder.packStudioPhotoParts({parts,materials:{ids:context.ids,fixtureMaterialBase:context.FIXTURE_MAT_BASE,pbr:{data:context.tables.pbr.data,stride:context.tables.pbr.table.floats_per_record}},
       subject:{unitM:context.studioPhotoScale(saved)},rayOriginM:context.OBJECT_CENTER,
-      lighting:{...state,shopLights:context.shopLightState('exposure')},roleColor,roleStrength,shopEmissionProfiles:context.shopEmissionProfiles,
+      lighting:{controls:{},...state,shopLights:context.shopLightState('exposure')},roleColor,roleStrength,shopEmissionProfiles:context.shopEmissionProfiles,
       getOpticalRecord:id=>context.opticalControls?.sceneRecord(id)});
   };
 }

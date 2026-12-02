@@ -51,7 +51,7 @@ def write_kernel_archive(profiles, destination, shaders, scaler):
                 location=f"{folder}/plastic"
                 desc=dict(directory=location,batch=64,channels=8,activeEdges=3,
                     state="Separate Fast, Refined and Plastic float64 banks, eight weights per RGB site, initially zero.",
-                    learning="One local correction per serviced site. Plastic feeds Refined at 0.1, and the combined Refined correction feeds Fast at 0.1. All three adaptive banks decay by 0.995.",
+                    learning="One local correction per serviced site. Plastic feeds Refined at 0.1, and the combined Refined correction feeds Fast at 0.1. Only Plastic weights decay, on each training update.",
                     scheduling="Highest current eight-region squared glyph error divided by one plus prior direct visits. Browser frame slack grants the worker bounded batches.",
                     axes="Row-major float64 spatial/contrast projection [40,8]. Project the released refiner masks to derive the site decoder.",
                     kernels={})

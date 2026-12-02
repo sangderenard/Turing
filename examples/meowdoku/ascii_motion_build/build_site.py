@@ -1,6 +1,7 @@
 """Compile the fixed-checkpoint score operation through Turing and bundle the standalone page."""
 from pathlib import Path
 import base64
+from functools import lru_cache
 import json
 import numpy as np
 import sys
@@ -9,8 +10,13 @@ from kernel_archive import write_kernel_archive
 root = Path(__file__).resolve().parent
 turing = root.parents[2]
 sys.path.insert(0,str(turing))
-from src.rendering.ascii_diff.compiled_score import compile_kernel, compile_site_graph, compile_site_heads, fit_appearance, glyph_quadrants
+from src.rendering.ascii_diff.compiled_score import compile_kernel, compile_site_graph, compile_site_heads, compile_cold_decoder_update, fit_appearance, glyph_quadrants
 from src.rendering.ascii_diff.lanczos import compile_lanczos3
+
+compile_kernel=lru_cache(maxsize=None)(compile_kernel)
+compile_site_graph=lru_cache(maxsize=None)(compile_site_graph)
+compile_site_heads=lru_cache(maxsize=None)(compile_site_heads)
+compile_cold_decoder_update=lru_cache(maxsize=None)(compile_cold_decoder_update)
 
 
 def reversible_profile(original):
@@ -27,7 +33,20 @@ def reversible_profile(original):
                 bias=encode((-np.sum(centers**2,axis=1)).astype("<f8")))
 
 
-def extended_profile(coarse):
+def monochrome_profile(source):
+    masks=np.frombuffer(base64.b64decode(source["atlas"]),np.uint8).reshape(-1,source["h"],source["w"])
+    encoder,projection=fit_appearance(masks)
+    centers=(masks.reshape(len(masks),-1)/255) @ glyph_quadrants(source["w"],source["h"]) @ projection
+    decoder=2*centers.T
+    encode=lambda a:base64.b64encode(a.astype("<f8").tobytes(order="C")).decode()
+    return dict(name="Monochrome · "+source["name"],glyphSet=source["name"],colorMode="mono",
+                w=source["w"],h=source["h"],ramp=source["ramp"],
+                atlas=source["atlas"],encoder=encode(encoder),decoder=encode(decoder),
+                weights=encode(encoder@decoder),bias=encode(-np.sum(centers**2,axis=1)),
+                glyphCount=source.get("glyphCount",len(source["ramp"])))
+
+
+def extended_profile(coarse, expanded=True):
     from src.rendering.ascii_diff.glyph_refiner import (
         FANOUT, extended_atlas, area_encoder, train_shortlists, fit_axes, local_weights,
     )
@@ -35,18 +54,31 @@ def extended_profile(coarse):
         return np.frombuffer(base64.b64decode(coarse[key]),dtype=dtype)
     def encode(array):
         return base64.b64encode(array.tobytes(order="C")).decode("ascii")
-    atlas,labels,lookup,_=extended_atlas()
-    areas=area_encoder()
-    coarse_ids=[lookup[m.tobytes()] for m in decode("atlas",np.uint8).reshape(-1,40)]
-    fast=(decode("encoder","<f8").reshape(40,2), decode("decoder","<f8").reshape(2,-1), decode("bias","<f8"))
-    counts,bins=train_shortlists(atlas,areas,fast,coarse_ids)
+    pixels=coarse["w"]*coarse["h"]
+    if expanded:
+        atlas,labels,lookup,_=extended_atlas()
+    else:
+        atlas=decode("atlas",np.uint8).reshape(-1,pixels)
+        labels=[{"char":c,"reversed":False} for c in coarse["ramp"]]
+        lookup={mask.tobytes():i for i,mask in enumerate(atlas)}
+    areas=area_encoder(coarse["w"],coarse["h"])
+    coarse_ids=[lookup[m.tobytes()] for m in decode("atlas",np.uint8).reshape(-1,pixels)]
+    groups=len(coarse["ramp"])
+    if "encoder" in coarse:
+        encoder=decode("encoder","<f8").reshape(pixels,-1)
+        decoder=decode("decoder","<f8").reshape(encoder.shape[1],groups)
+    else:
+        encoder=decode("weights","<f8").reshape(pixels,groups)
+        decoder=np.eye(groups)
+    fast=(encoder,decoder,decode("bias","<f8"))
+    counts,bins=train_shortlists(atlas,areas,fast,coarse_ids,coarse["w"],coarse["h"])
     centers=atlas/255 @ areas
     banks=[local_weights(areas,centers[ids],fit_axes(centers[ids],counts[g,ids]+1,4)) for g,ids in enumerate(bins)]
     active=np.unique(bins)
     if len(active)>256:
         raise ValueError("This fitted atlas exceeds the browser's R8UI glyph-index format")
-    program=compile_kernel(40,FANOUT,classify=True,appearance=True,features=4)
-    refiner=dict(wasm=base64.b64encode(program.binary).decode(),entry=program.name,reserved=program.reserved_bytes,
+    program=compile_kernel(pixels,FANOUT,classify=True,appearance=True,features=4)
+    refiner=dict(wasm=base64.b64encode(program.binary).decode(),entry=program.name,reserved=program.reserved_bytes,pixels=pixels,
                  features=4,slots=FANOUT,labels=[labels[i] for i in active],atlas=encode(atlas[active]),
                  bins=encode(np.searchsorted(active,bins).astype("u1")))
     for name,values in zip(("encoder","decoder","bias"),zip(*banks)):
@@ -57,13 +89,26 @@ def extended_profile(coarse):
     # grows its own sparse connections; the initial site weights are zero.
     basis=np.array([[(-1)**((i & j).bit_count()) for j in range(8)] for i in range(8)])/np.sqrt(8)
     cores=compile_site_graph()
-    cores.update(compile_site_heads(len(coarse["ramp"]),FANOUT))
-    cores["project"]=compile_kernel(40,8)
+    cores.update(compile_site_heads(groups,FANOUT,pixels,encoder.shape[1]))
+    cores["project"]=compile_kernel(pixels,8)
     cores["select"]=compile_kernel(8,FANOUT,classify=True)
     axes=areas@basis
     refiner["plastic"]=dict(axes=encode(axes.astype("<f8")),
         synthesis=encode(np.linalg.pinv(axes).astype("<f8")),
         kernels={k:{**kernel_spec(v),"shapes":v.buffer_shapes,"dtype":v.buffer_dtypes[-1]} for k,v in cores.items()})
+    refiner["fast"]=dict(encoder=encode(encoder.astype("<f8")),decoder=encode(decoder.astype("<f8")),bias=coarse["bias"])
+    cold_heads=compile_site_heads(groups,FANOUT,pixels,8,True)
+    cold_centers=(decode("atlas",np.uint8).reshape(groups,pixels)/255)@axes
+    cold_teacher=compile_kernel(8,groups,classify=True)
+    cold_fit=compile_cold_decoder_update(groups)
+    refiner["cold"]=dict(encoder=encode(axes.astype("<f8")),decoder=encode(np.zeros((8,groups))),
+        bias=encode(np.zeros(groups)),teacherWeights=encode((2*cold_centers.T).astype("<f8")),
+        teacherBias=encode((-np.sum(cold_centers**2,axis=1)).astype("<f8")),
+        kernels={**{k:{**kernel_spec(cold_heads[k]),"shapes":cold_heads[k].buffer_shapes,"dtype":cold_heads[k].buffer_dtypes[-1]} for k in ("fast","fast_encoder")},
+                 "teacher":{**kernel_spec(cold_teacher),"shapes":cold_teacher.buffer_shapes,"dtype":cold_teacher.buffer_dtypes[-1]},
+                 "fit":{**kernel_spec(cold_fit),"shapes":cold_fit.buffer_shapes,"dtype":cold_fit.buffer_dtypes[-1]}})
+    if not expanded:
+        return refiner
     return {**coarse,"name":"Extended refiner","refiner":refiner,
             "glyphCount":len({labels[i]["char"] for i in active})}
 
@@ -103,7 +148,20 @@ if __name__ == "__main__":
     scale_core = compile_lanczos3()
     scaler = dict(entry=scale_core.name, reserved=scale_core.reserved_bytes,
                   batch=scale_core.buffer_shapes[0][1], wasm=base64.b64encode(scale_core.binary).decode())
-    model["profiles"].append(reversible_profile(next(p for p in model["profiles"] if p["name"]=="Original")))
+    original=next(p for p in model["profiles"] if p["name"]=="Original")
+    reversible=reversible_profile(original)
+    model["profiles"].append(reversible)
+    model["profiles"].append(extended_profile(reversible))
+    rgb_profiles=list(model["profiles"])
+    for profile in rgb_profiles:
+        profile["glyphSet"]=profile["name"]
+        profile["colorMode"]="rgb"
+    mono_profiles=[monochrome_profile(p) for p in rgb_profiles if "refiner" not in p]
+    mono_reversible=next(p for p in mono_profiles if p["glyphSet"]=="Reversible ink")
+    mono_extended=extended_profile(mono_reversible)
+    mono_extended.update(name="Monochrome · Extended refiner",glyphSet="Extended refiner",colorMode="mono")
+    mono_profiles.append(mono_extended)
+    model["profiles"].extend(mono_profiles)
     for profile in model["profiles"]:
         w,h=profile["w"],profile["h"]
         count=len(profile["ramp"])
@@ -114,14 +172,16 @@ if __name__ == "__main__":
         classifier = compile_kernel(w*h,count,classify=True,appearance="encoder" in profile)
         profile.update(classifierWasm=base64.b64encode(classifier.binary).decode(),
                        classifierEntry=classifier.name,classifierReserved=classifier.reserved_bytes)
-    model["clip"] = base64.b64encode((root/"turing-motion.webm").read_bytes()).decode()
+    model["adaptive"]={p["colorMode"]+":"+p["glyphSet"]:
+        (p["refiner"] if "refiner" in p else extended_profile(p,expanded=False))
+        for p in model["profiles"]}
+    model["clip"] = base64.b64encode((root/"turing-motion.mp4").read_bytes()).decode()
     model["recordings"] = []
     for manifest in sorted((root/"recordings").glob("*.json")):
         recording = json.loads(manifest.read_text(encoding="utf-8"))
         data = (manifest.parent/recording["file"]).read_bytes()
         model["recordings"].append(dict(id=manifest.stem, label=recording["label"],
                                         mime=recording["mime"], data=base64.b64encode(data).decode()))
-    model["profiles"].append(extended_profile(model["profiles"][-1]))
     bundle = (root/"page.html").read_text(encoding="utf-8").replace("__MODEL__",json.dumps(model,separators=(",",":")))
     sources=turing/"examples/meowdoku"
     bundle=bundle.replace("__SITE_WORKER__",json.dumps((sources/"ascii_site_worker.js").read_text(encoding="utf-8-sig")))

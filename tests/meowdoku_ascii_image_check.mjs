@@ -14,17 +14,19 @@ const wait=async expression=>{
 try{
   await b.goto(page);
   await wait("document.querySelector('#toggle')?.disabled===false");
+  await b.eval("el('train').checked=true;el('train').dispatchEvent(new Event('change'))");
+  await wait('pipeline!==null');
   await b.eval(`window.openFixture=(blob,name)=>{const dt=new DataTransfer();dt.items.add(new File([blob],name,{type:blob.type}));file.files=dt.files;file.dispatchEvent(new Event('change'));};
     detail.value='24';resize();
     window.seen=[];const originalDisplay=displayRaster;
-    displayRaster=img=>{originalDisplay(img);if(still())seen.push([pipeline.step,performance.now()]);};
+    displayRaster=img=>{originalDisplay(img);if(still())seen.push([pipeline?.step??0,performance.now()]);};
     (async()=>{const c=document.createElement('canvas');c.width=71;c.height=53;const v=c.getContext('2d');
       for(let i=0;i<71;i++){v.fillStyle='rgb('+i*3+',100,'+(255-i*2)+')';v.fillRect(i,0,1,53);}
       openFixture(await new Promise(ok=>c.toBlob(ok)),'gradient.png');})()`);
   await wait("still()&&pipeline?.step>=4");
   assert.equal(await b.eval("el('pace').value"),'250');
-  const events=await b.eval('seen.slice(0,6)');
-  assert.deepEqual(events.map(e=>e[0]),[0,0,1,2,3,4]);
+  const events=await b.eval('seen.filter(e=>e[0]>0).slice(0,4)');
+  assert.deepEqual(events.map(e=>e[0]),[1,2,3,4]);
   assert(events.slice(1).every((e,i)=>e[1]-events[i][1]>=245));
   await b.eval('pause.click()');
   const held=await b.eval('pipeline.step');
@@ -36,12 +38,12 @@ try{
   const cleared=await b.eval(`(()=>{
     pause.click();
     el('decay').value='7.5';el('decay').dispatchEvent(new Event('input'));
-    const source=imageFrame,old=pipeline;
+    const source=imageFrame;window.previousPipeline=pipeline;
     el('clear-weights').click();
-    return [pipeline!==old,source===imageFrame,pipeline.fast.weights,pipeline.stats.visits,
-      pipeline.step,playing,el('decay-value').textContent,statusLine.textContent];
+    return [pipeline===null,source===imageFrame,playing,el('decay-value').textContent,statusLine.textContent];
   })()`);
-  assert.deepEqual(cleared,[true,true,null,[0,0,0],0,false,'7.5%','gradient.png']);
+  assert.deepEqual(cleared,[true,true,false,'7.5%','gradient.png']);
+  await wait('pipeline!==null&&pipeline!==previousPipeline');
   await new Promise(ok=>setTimeout(ok,350));
   assert(await b.eval('pipeline.fast.weights===null&&pipeline.step===0'));
   await b.eval('pause.click()');
@@ -95,12 +97,26 @@ try{
   }
   await b.eval("picker.value='roll';changeSource()");
   assert(await b.eval("!imageSource&&!imageFrame&&el('pace-row').hidden"));
-  for(const [id,material] of [['studio-phong-solids','black felt'],['studio-jade-ruby-d20','jade']]){
+  for(const [id,material,width] of [['studio-phong-solids','black felt',480],['studio-jade-ruby-d20','jade',480],['studio-default-marble','marble',1280],['studio-stanford-bunny','Bunny',1280]]){
     assert(await b.eval(`[...picker.options].some(o=>o.value===${JSON.stringify(id)}&&o.text.includes(${JSON.stringify(material)}))`));
     await b.eval(`picker.value=${JSON.stringify(id)};picker.dispatchEvent(new Event('change'))`);
     await wait(`mode===${JSON.stringify(id)}&&video.currentSrc===recordings.get(mode).url&&video.currentTime>.15&&pipeline?.stats.frames>1`);
-    assert(await b.eval("statusLine.textContent===recordings.get(mode).label&&video.videoWidth===480"));
+    assert(await b.eval('statusLine.textContent===recordings.get(mode).label&&video.videoWidth==='+width));
   }
+  const share=await b.eval(`(async()=>{
+    el('decay').value='31';el('persistence').value='42';
+    Object.defineProperty(navigator,'share',{configurable:true,value:async({url})=>{window.sharedURL=url}});
+    el('share').click();return window.sharedURL;
+  })()`);
+  await b.goto(share);
+  await wait("document.querySelector('#share')?.disabled===false&&mode==='studio-stanford-bunny'&&video.videoWidth===1280");
+  assert.equal(await b.eval('settingsLink()'),share);
+  const local=new URL(share),params=new URLSearchParams(local.hash.slice(1));params.set('source','image');local.hash=params;
+  await b.goto(local.href);await wait("document.querySelector('#share')?.disabled===false&&mode==='image'&&waitingForMedia");
+  assert.equal(await b.eval("imageFile===undefined&&pause.disabled"),true);
+  params.set('source','camera');local.hash=params;await b.goto(local.href);
+  await wait("document.querySelector('#share')?.disabled===false&&mode==='camera'&&waitingForMedia");
+  assert(await b.eval("!cameraStream&&!el('start-camera').hidden"));
   assert.deepEqual(b.logs.filter(v=>v.startsWith('EXCEPTION')),[]);
   console.log(JSON.stringify({still,steps:events.map(e=>e[0]),ghost,animations:['GIF','APNG']}));
 }finally{b.close();}

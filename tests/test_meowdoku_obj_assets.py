@@ -1,6 +1,7 @@
 """Owner isolation, immutable source binding and existing photo-path integration."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import numpy as np
@@ -12,7 +13,7 @@ from meowdoku.accounts import Accounts
 from tests.test_meowdoku_marble_photo import _saved_object, _wire
 
 ROOT = Path(__file__).resolve().parents[1]
-SPECTRAL = ROOT.parent / 'spectral-analyzer'
+SPECTRAL = Path(os.environ.get('SPECTRAL_ANALYZER_ROOT', ROOT.parent / 'spectral-analyzer'))
 OBJ = 'v 0 0 0\nv 2 0 0\nv 0 1 0\nf 1 2 3\n'
 
 @pytest.fixture
@@ -42,7 +43,9 @@ def test_private_immutable_and_public_access(library):
     value = {'name': 'Triangle', 'obj': OBJ}
     digest = store.put(value, alice)['digest']
     assert store.put(value, alice)['duplicate']
-    assert store.entries() == [] and store.entries(bob) == []
+    for viewer in (None, bob):
+        assert [item['name'] for item in store.entries(viewer)] == ['Stanford Bunny']
+        assert not store.entries(viewer)[0]['owned']
     for user in (None, bob):
         with pytest.raises(obj_assets.AssetError) as exc:
             store.source(digest, user)
@@ -85,7 +88,7 @@ def test_imported_snapshots_and_photo_bind_source(library, tmp_path):
 def test_invalid_or_external_sources_refused(library, body):
     store, alice, _ = library
     with pytest.raises(obj_assets.AssetError): store.put(body, alice)
-    assert store.entries(alice) == []
+    assert [item['name'] for item in store.entries(alice)] == ['Stanford Bunny']
 
 
 def test_javascript_packet_matches_python(library, tmp_path):
@@ -103,7 +106,7 @@ console.log(await geometrySha256(importedObjectGeometry({source_asset:asset.dige
     result = subprocess.run(['node', '--input-type=module', '-e', script, str(path)], cwd=ROOT, check=True, capture_output=True, text=True, timeout=15)
     assert result.stdout.strip() == hashlib.sha256(packet.tobytes()).hexdigest()
 
-def test_http_library_isolation_and_bounded_upload(tmp_path):
+def test_http_library_isolation_and_resource_admission(tmp_path, monkeypatch):
     import http.client
     import threading
     from http.server import ThreadingHTTPServer
@@ -126,22 +129,50 @@ def test_http_library_isolation_and_bounded_upload(tmp_path):
         connection.close()
         return status, raw
     try:
-        assert request('POST', '/api/obj_assets', body={'name':'T','obj':OBJ})[0] == 401
+        assert request('POST', '/api/obj_assets', body={'name':'T','obj':OBJ})[0] == 403
         status, raw = request('POST', '/api/obj_assets', alice, {'name':'T','obj':OBJ})
         assert status == 201, raw
         digest = json.loads(raw)['digest']
         for user in (None, bob):
-            assert json.loads(request('GET', '/api/obj_assets', user)[1]) == {'entries':[]}
+            assert [e['name'] for e in json.loads(request('GET', '/api/obj_assets', user)[1])['entries']] == ['Stanford Bunny']
             for suffix in ('', '/source', '/mtl'):
                 assert request('GET', '/api/obj_assets/' + digest + suffix, user)[0] == 404
         assert request('GET', '/api/obj_assets/' + digest + '/source', alice) == (200, OBJ.encode())
-        assert json.loads(request('GET', '/api/account/assets', alice)[1])['obj_assets'][0]['owned']
+        assert any(e['digest']==digest and e['owned'] for e in json.loads(request('GET', '/api/account/assets', alice)[1])['obj_assets'])
         sessions.obj_assets.publish(digest, alice, attribution='Alice test fixture')
-        assert json.loads(request('GET', '/api/obj_assets')[1])['entries'][0]['readOnly']
+        assert any(e['digest']==digest and e['readOnly'] for e in json.loads(request('GET', '/api/obj_assets')[1])['entries'])
         assert request('GET', '/api/obj_assets/' + digest + '/source') == (200, OBJ.encode())
         assert json.loads(request('GET', '/api/obj_assets/' + digest)[1])['geometry']['vertices']
-        assert request('POST', '/api/obj_assets', body={'name':'Guest', 'obj':OBJ})[0] == 401
-        assert request('POST', '/api/obj_assets', alice, {'name':'T','obj':OBJ}, {'Content-Length': str(obj_assets.MAX_BYTES+1)})[0] == 413
+        assert request('POST', '/api/obj_assets', body={'name':'Guest', 'obj':OBJ})[0] == 403
+        # A body that stalls, or trickles below the minimum rate, gets 408 and
+        # releases UPLOAD_LOCK, so the next ordinary import still succeeds.
+        import socket, time
+        def partial(parts, pause):
+            raw = socket.create_connection(('127.0.0.1', httpd.server_port), timeout=10)
+            head = ('POST /api/obj_assets HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n'
+                    'Content-Length: 100000\r\nCookie: ' + server.ACCOUNT_COOKIE + '=' + tokens[alice] + '\r\n\r\n')
+            raw.sendall(head.encode())
+            started = time.monotonic()
+            try:
+                for part in parts:
+                    raw.sendall(part); time.sleep(pause)
+            except OSError:
+                pass
+            answer = raw.recv(65536).decode('latin-1')
+            raw.close()
+            return answer.split(' ', 2)[1], time.monotonic() - started
+        monkeypatch.setattr(obj_assets, 'UPLOAD_RECV_TIMEOUT', 0.5)
+        status, elapsed = partial([b'{"name"'], 0)
+        assert status == '408' and elapsed < 5
+        monkeypatch.setattr(obj_assets, 'UPLOAD_RECV_TIMEOUT', 5.0)
+        monkeypatch.setattr(obj_assets, 'UPLOAD_GRACE_SECONDS', 0.3)
+        monkeypatch.setattr(obj_assets, 'UPLOAD_MIN_RATE', 10**12)
+        status, elapsed = partial([b'{'] * 8, 0.2)
+        assert status == '408' and elapsed < 5
+        status, raw = request('POST', '/api/obj_assets', alice, {'name':'T2','obj':OBJ})
+        assert status == 201, raw
+        monkeypatch.setattr(obj_assets, 'upload_capacity', lambda _directory: 1)
+        assert request('POST', '/api/obj_assets', alice, {'name':'T','obj':OBJ})[0] == 413
     finally:
         httpd.shutdown(); httpd.server_close(); sessions.marble_photos._sweep_stop.set()
 

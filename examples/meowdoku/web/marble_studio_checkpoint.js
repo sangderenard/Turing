@@ -92,12 +92,31 @@ export function validateStudioRigidBinding({handoff,manifest,rigidScene,rayOrigi
       !Number.isFinite(frame?.unitM)||frame.unitM<=0||canonical(frame)!==canonical(manifest.source_frame))
     throw new Error("Checkpoint is not bound to this shared native scene frame");
   const nativeOrigin=vector(frame.originM,"native origin"),rayOrigin=vector(rayOriginM,"ray origin");
-  for(const side of ["low","high"])for(const [axis,name] of [..."xyz"].entries())
-    if(Math.fround(vector(rigidScene.room?.[side],"room bound")[axis])!==handoff.uniforms[`studio_room_${side}_${name}`])
-      throw new Error("Checkpoint room differs from the recorded native inputs");
+  if(rigidScene.room===null) {
+    if(Object.keys(handoff.uniforms).some(name=>name.startsWith("studio_room_")))
+      throw new Error("Checkpoint has room inputs for a roomless scene");
+  } else {
+    for(const side of ["low","high"])for(const [axis,name] of [..."xyz"].entries())
+      if(Math.fround(vector(rigidScene.room?.[side],"room bound")[axis])!==handoff.uniforms[`studio_room_${side}_${name}`])
+        throw new Error("Checkpoint room differs from the recorded native inputs");
+  }
   if(!Array.isArray(rigidScene.parts))throw new Error("Missing authored rigid parts");
+  const triangleLanes=manifest.rigid_body!==undefined;
+  const rec=triangleLanes?manifest.sizes.studio:null;
+  const feeds=triangleLanes?decodeStateStart({state_f32:manifest.initial_named_f32},rec.pad,
+    manifest.law.static_feeds??Array.from({length:9},(_,i)=>`scene_triangle_${Math.floor(i/3)}${i%3}`)):null;
+  if(feeds?.scene_triangle_seams?.some(x=>!Number.isInteger(x)||x<0||x>7))
+    throw new Error("Checkpoint triangle edge features are invalid");
+  let lane=0;
   const topology=rigidScene.parts.map((part,i)=>{
-    for(const [j,point] of part.vertices.entries())for(const [axis,name] of [..."xyz"].entries())
+    if(triangleLanes) {
+      for(const triangle of part.triangles) {
+        for(let v=0;v<3;v++)for(let k=0;k<3;k++)
+          if(feeds[`scene_triangle_${v}${k}`][lane]!==Math.fround(vector(part.vertices[triangle[v]],"native vertex")[k]))
+            throw new Error("Checkpoint triangles differ from the compiled static feeds");
+        lane++;
+      }
+    } else for(const [j,point] of part.vertices.entries())for(const [axis,name] of [..."xyz"].entries())
       if(Math.fround(vector(point,"native vertex")[axis])!==handoff.uniforms[`studio_p${i}_v${j}_${name}`])
         throw new Error("Checkpoint vertices differ from the recorded native inputs");
     return {id:part.id,bodyId:part.bodyId??part.id,closed:part.closed,vertices:part.vertices.length,
@@ -106,9 +125,13 @@ export function validateStudioRigidBinding({handoff,manifest,rigidScene,rayOrigi
   if(canonical(topology)!==canonical(manifest.source_topology))throw new Error("Checkpoint native topology differs from the product");
   if(rigidScene.contact_model!==undefined||manifest.geometry_contract!==undefined) {
     const contract=manifest.geometry_contract;
-    if(rigidScene.contact_model!=="native-local-features-v1"||contract?.contact_model!==rigidScene.contact_model||
+    if(!["native-local-features-v1","nearest-source-triangle-v1"].includes(rigidScene.contact_model)||
+        contract?.contact_model!==rigidScene.contact_model||
         contract.snapshot_vertices!=="immutable-native-f32"||!Array.isArray(contract.boundaries)||contract.boundaries.length!==rigidScene.parts.length)
       throw new Error("Checkpoint mesh contact model differs from the built native product");
+    if(rigidScene.contact_model==="nearest-source-triangle-v1"&&
+        contract.room_contacts!==(rigidScene.room!==null))
+      throw new Error("Checkpoint room contact mode differs from the built native product");
     rigidScene.parts.forEach((part,i)=>{
       const boundary=contract.boundaries[i];
       if(boundary.id!==part.id||boundary.bodyId!==(part.bodyId??part.id)||

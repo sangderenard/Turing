@@ -1,5 +1,6 @@
 """Bounded live controls, revision ordering and still-job isolation."""
 import json
+import math
 import threading
 import time
 from types import SimpleNamespace
@@ -7,8 +8,9 @@ import pytest
 from pathlib import Path
 import sys
 sys.path[:0]=[str(Path(__file__).resolve().parents[1]/"examples")]
-from meowdoku.marble_live import live_settings, update_live
+from meowdoku.marble_live import LEASE_SECONDS, live_settings, update_live
 from meowdoku.marble_photo import PhotoError
+from meowdoku.marble_camera_back import apply_camera_back
 
 
 def test_bounded_ring_memory_and_rectangular_view():
@@ -55,6 +57,8 @@ def fake_jobs(tmp_path, *, live=True):
     camera={"resolution":128,"eye_m":[0,0,.07],"target_m":[0,0,.18],
             "fov_degrees":18.,"focus_distance_m":.11,"aperture_radius_m":.002}
     settings=live_settings({},camera)
+    # A started live job stores the camera decode_upload resolved: field, image distance and film light at its focus.
+    camera=apply_camera_back(camera,None,settings["aspect"])
     (directory/"config.json").write_text(json.dumps({"live":settings} if live else {}))
     (directory/"live-control.json").write_text(json.dumps({"camera":camera,"live":settings,"revision":0,"expires_at":0}))
     return SimpleNamespace(directory=tmp_path,job_directory=lambda key: tmp_path/key,
@@ -69,7 +73,7 @@ def test_updates_are_latest_revision_only_and_heartbeats_do_not_reset(tmp_path):
     control=json.loads((directory/"live-control.json").read_text())
     assert control["camera"]["eye_m"]==[.1,0,.07]
     assert control["live"]["history_samples"]==8
-    assert time.time()+28<control["expires_at"]<=time.time()+30
+    assert time.time()+LEASE_SECONDS-2<control["expires_at"]<=time.time()+LEASE_SECONDS
     with pytest.raises(PhotoError,match="stale"):update_live(jobs,digest,{"revision":1})
     update_live(jobs,digest,{"revision":2,"camera":{"eye_m":[99,99,99]}})
     again=json.loads((directory/"live-control.json").read_text())
@@ -176,3 +180,35 @@ def test_live_native_camera_movements_are_saved(tmp_path):
     update_live(jobs,digest,dict(revision=1,camera=moves))
     camera=json.loads((directory/'live-control.json').read_text())['camera']
     for key,value in moves.items():assert camera[key]==value
+
+
+def test_live_compound_focal_control_reaches_worker_contract(tmp_path):
+    jobs,digest,directory=fake_jobs(tmp_path)
+    config=json.loads((directory/'config.json').read_text());config['transport']='fixed:3'
+    (directory/'config.json').write_text(json.dumps(config))
+    update_live(jobs,digest,dict(revision=1,camera=dict(optical_mode='compound-four-group',
+        compound_focal_length_m=.085,focus_distance_m=.23,aperture_radius_m=.085/(2*4.94))))
+    camera=json.loads((directory/'live-control.json').read_text())['camera']
+    assert camera['compound_focal_length_m']==.085
+    assert camera['aperture_radius_m']==pytest.approx(.085/(2*4.94))
+    assert camera['fov_degrees']==pytest.approx(22.360491106185137)
+    before=(directory/'live-control.json').read_bytes()
+    with pytest.raises(PhotoError,match='compound_focal_length_m'):
+        update_live(jobs,digest,dict(revision=2,camera={'compound_focal_length_m':.09}))
+    assert (directory/'live-control.json').read_bytes()==before
+
+
+def test_live_original_manifest_zoom_and_glass_reach_worker_contract(tmp_path):
+    jobs,digest,directory=fake_jobs(tmp_path)
+    config=json.loads((directory/'config.json').read_text());config['transport']='fixed:3'
+    (directory/'config.json').write_text(json.dumps(config))
+    update_live(jobs,digest,dict(revision=1,camera=dict(optical_mode='compound-manifest-four-group',
+        compound_zoom=.5,compound_glass='BK7',compound_focal_length_m=.0825,
+        focus_distance_m=.23,aperture_radius_m=.0825/(2*4.94))))
+    update_live(jobs,digest,dict(revision=2,camera=dict(compound_zoom=1.,
+        compound_glass='SiO2',aperture_radius_m=.11/(2*4.94))))
+    camera=json.loads((directory/'live-control.json').read_text())['camera']
+    assert camera['compound_zoom']==1.
+    assert camera['compound_glass']=='SiO2'
+    assert camera['compound_focal_length_m']==pytest.approx(.11)
+    assert camera['fov_degrees']==pytest.approx(math.degrees(2*math.atan(.0336/(2*.11))))

@@ -332,6 +332,45 @@ def aggregate_member_iterable(
     return leaves
 
 
+def _effect_runs_every_iteration(
+    graph: Any, loop: LoopDescriptor, effect: LoopStateEffect,
+) -> bool:
+    """Whether the book proves ``effect`` runs once in every iteration.
+
+    The proof is the ingested activity graph (``control_activity.binding``):
+    every activity point of the effect's call carries exactly the guards of
+    the loop's own entry followed by the loop's ``body`` guard.  A point that
+    also carries a conditional's arm (``if c: xs.append(v)``) is guarded by
+    that conditional; an effect or loop with no readable activity binding has
+    no proof.  Both answer False.
+    """
+
+    from .concordance_declarations import SOURCE_ACTIVITY_NODE
+    from .control_activity import binding
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    try:
+        loop_points, _loop_cell = binding(graph, int(loop.node_id), book=book)
+        effect_points, _effect_cell = binding(
+            graph, int(effect.effect_node_id), book=book,
+        )
+    except ValueError:
+        return False
+    if not loop_points or not effect_points:
+        return False
+    page = book.page(SOURCE_ACTIVITY_NODE)
+    enter = loop_points[0]
+    entry = page.cell(enter.row, enter.column)
+    if entry[0] != "For":
+        return False
+    required = (*tuple(entry[1]), (enter.row[1], "body"))
+    return all(
+        tuple(page.cell(point.row, point.column)[1]) == required
+        for point in effect_points
+    )
+
+
 def local_append_publication(
     graph: Any, loop: LoopDescriptor, effect: LoopStateEffect,
 ) -> tuple[int, tuple[tuple[int, int], ...]] | None:
@@ -372,6 +411,19 @@ def local_append_publication(
         or attributes.get("producer_kind") != "aggregate"
         or tuple(attributes.get("aggregate_leaf_value_ids") or ())
     ):
+        return None
+    # Program: ``rows = []`` then, in ``for idx in range(4)``, ``if idx < n:
+    # rows.append(vertex_offsets[idx] * 2.0)``, then
+    # ``AbstractTensor.mean(AbstractTensor.stack(rows), dim=0)``.  Wrong
+    # record: the append's activity points are guarded by the loop's body AND
+    # the ``if``'s body, yet this rule answered "iteration k defines member
+    # k"; the stack became the display of all four iteration values, ``n``
+    # was no formal of the lowered root, and the LLVM lane returned the
+    # four-row mean for every ``n`` (silent; Python gives the mean of the
+    # first ``n`` rows).  Rule: "unconditional" is read from the activity
+    # graph -- an append some conditional guards has no member per
+    # iteration, the loop stays retained and sequence lowering owns it.
+    if not _effect_runs_every_iteration(graph, loop, effect):
         return None
     reads = []
     for child, _role in graph.G.nodes[list_id].get("children") or ():
@@ -580,6 +632,125 @@ def _post_loop_carried_binding(
     return book.post(
         LOOP_CARRIED_BINDING, row, fact, stage=LOOP_COMPOSER,
         provenance=Derived(tuple(dict.fromkeys(cells))), mode=Mode.CONCORD,
+    )
+
+
+def selected_loop_return_sources(book, graph, result_id):
+    """Read a single authored return rewritten to its exact carried result."""
+    from .concordance_declarations import (
+        BindingFact, CANONICAL_VALUE, ContainerKind, INGESTION_VALUE, LOOP_CARRIED_BINDING,
+        LOOP_COMPOSER, LOOP_RESULT_PORT_BINDING, NAME_BINDING, PROCESS_GRAPH_OPERANDS,
+        READ_SCOPE_FORK, RETURN_SITE_CONTAINER, RETURN_SITE_SLOT, SCOPE_ORIGIN, ScopeFork,
+    )
+    from .identity_concordance import Ref, _canonical_identity_base
+
+    target = graph.G
+    scope = tuple(target.graph.get("lexical_read_scope") or ())
+    if not scope:
+        return ()
+
+    def current(page, row):
+        ref = book.latest_ref(page, row)
+        return (None, None) if ref is None else (ref, book.page(page).cell(row, ref.column))
+
+    result, fact = current(CANONICAL_VALUE, (scope, result_id))
+    port, binding = current(LOOP_RESULT_PORT_BINDING, (scope, result_id))
+    edges, operands = current(PROCESS_GRAPH_OPERANDS, (scope, result_id))
+    data = target.nodes.get(result_id, {})
+    if (None in (result, port, edges) or not isinstance(fact, tuple) or fact[:2] != ("LoopResult", "loopresult")
+            or not isinstance(binding, str) or not binding
+            or (result, LOOP_COMPOSER) not in book.edges_into(port)
+            or data.get("type") != "LoopResult"
+            or tuple(role for _, role in operands) != ("control", "value")):
+        return ()
+    (loop, _), (update, _) = operands
+    if any(ref.page != CANONICAL_VALUE or ref.row[0] != scope
+           or book.latest_ref(ref.page, ref.row) != ref for ref in (loop, update)):
+        return ()
+    loop_id, update_id = loop.row[1], update.row[1]
+    live_ports = tuple(data.get("parents") or ())
+    attributes = data.get("attributes") or {}
+    if (len(live_ports) != 2 or set(live_ports) != {(loop_id, "control"), (update_id, "value")}
+            or attributes.get("binding_name") != binding or attributes.get("loop_id") != loop_id
+            or attributes.get("result_kind") != "carried"
+            or not {result, loop, update} <= {ref for ref, _ in book.edges_into(edges)}):
+        return ()
+
+    carried = book.page(LOOP_CARRIED_BINDING)
+    match = tuple(row for row in carried.scope_rows(scope)
+                  if row[1] == loop_id and binding in (carried.latest(row) or ()))
+    if len(match) != 1:
+        return ()
+    carry_row, = match
+    carry, names = current(LOOP_CARRIED_BINDING, carry_row)
+    if carry is None or names != (binding,) or carry_row[2] != update_id:
+        return ()
+    seed_id = carry_row[3]
+    loop_data = target.nodes.get(loop_id, {})
+    loop_attributes = loop_data.get("attributes") or {}
+    authored_carries = loop_attributes.get("loop_carried_bindings") or {}
+    result_ports = loop_attributes.get("loop_result_ports") or {}
+    if (authored_carries.get(binding) != (seed_id, update_id)
+            or result_ports.get(binding) != result_id
+            or tuple(name for name, value in result_ports.items() if value == result_id) != (binding,)):
+        return ()
+    seed, _ = current(CANONICAL_VALUE, (scope, seed_id))
+    minted = book.mint_of(result)
+    if (seed is None or seed == update or minted is None or minted[0].name != "loop_result_port"
+            or minted[1] not in ((loop,), (carry,))):
+        return ()
+    carry_parents = {ref for ref, stage in book.edges_into(carry) if stage == LOOP_COMPOSER}
+    if loop not in carry_parents:
+        return ()
+    versions = {}
+    for ref in carry_parents:
+        if ref.page != NAME_BINDING or ref.row[:2] != (scope, binding):
+            continue
+        current_ref, version = current(NAME_BINDING, ref.row)
+        if current_ref != ref or not isinstance(version, BindingFact) or version.value_id in versions:
+            return ()
+        versions[version.value_id] = ref
+    if set(versions) != {seed_id, update_id}:
+        return ()
+
+    sites = target.graph.get("return_site_spans") or {}
+    if len(sites) != 1:
+        return ()
+    site, = sites
+    if (not isinstance(site, Ref) or site.page != INGESTION_VALUE
+            or book.latest_ref(site.page, site.row) != site):
+        return ()
+    returned_name = graph.node_map.get(site.row[1])
+    if not isinstance(returned_name, ast.Name) or returned_name.id != binding:
+        return ()
+    row = (scope, site, 0)
+    container, kind = current(RETURN_SITE_CONTAINER, (scope, site))
+    slot, payload = current(RETURN_SITE_SLOT, row)
+    if kind != ContainerKind.VALUE or slot is None or payload != result:
+        return ()
+    slot_parents = {ref for ref, stage in book.edges_into(slot) if stage == LOOP_COMPOSER}
+    previous = tuple(ref for ref in slot_parents
+                     if ref.page == RETURN_SITE_SLOT and ref.row == row and ref.column + 1 == slot.column)
+    if len(previous) != 1 or not {result, site} <= slot_parents:
+        return ()
+    previous, = previous
+    before = book.page(RETURN_SITE_SLOT).cell(row, previous.column)
+    inherited = ()
+    if before != update:
+        origin, fork = current(SCOPE_ORIGIN, (scope,))
+        if (not isinstance(fork, ScopeFork) or not fork.copy_on_read or fork.projection is not None
+                or not isinstance(before, Ref) or before.page != CANONICAL_VALUE
+                or before.row != (tuple(fork.source_scope), update_id)
+                or _canonical_identity_base(book, update) != before
+                or book.latest_ref(before.page, before.row) != before):
+            return ()
+        original, original_value = current(RETURN_SITE_SLOT, (tuple(fork.source_scope), site, 0))
+        if original is None or original_value != before or (original, READ_SCOPE_FORK) not in book.edges_into(previous):
+            return ()
+        inherited = (origin, original, before)
+    return (
+        result, port, edges, loop, carry, seed, update, versions[seed_id], versions[update_id],
+        site, container, slot, previous, *inherited,
     )
 
 
@@ -1100,6 +1271,41 @@ def _source_loop_control_work(graph: Any, loop: LoopDescriptor):
     return book.post(SOURCE_LOOP_CONTROL_WORK, row, fact, stage=CONTROL_PROGRAM_BUILD,
         provenance=Derived((node_identity_cell(graph, int(loop.node_id)), *site_cells, *process_cells)),
         mode=Mode.CONCORD if previous is None else Mode.REVISE)
+
+
+def exact_enumerate_row_binding(
+    graph: Any, loop_node_id: int, iterable_node_id: int,
+    target_bindings: Iterable[tuple[str, int]], induction: str,
+) -> tuple[tuple[int, int, str, int | str | None], ...]:
+    """The authored counter and whole-row identities of enumerate(source).
+
+    Shared by early type publication and retained control composition. Nested
+    destructuring keeps the composer's existing separate column treatment.
+    """
+    G = getattr(graph, "G", graph)
+    expression = G.nodes.get(int(loop_node_id), {}).get("expr_obj")
+    data = G.nodes.get(int(iterable_node_id), {})
+    attributes = data.get("attributes") or {}
+    identity = attributes.get("extraction_identity") or attributes.get("static_python_reference")
+    if (identity not in {"enumerate", "builtins.enumerate"}
+            or not isinstance(expression, ast.For)
+            or not isinstance(expression.target, (ast.Tuple, ast.List))
+            or len(expression.target.elts) != 2
+            or not all(isinstance(member, ast.Name) for member in expression.target.elts)):
+        return ()
+    targets = tuple(target_bindings)
+    names = tuple(member.id for member in expression.target.elts)
+    if len(set(names)) != 2 or len(targets) != 2 or set(dict(targets)) != set(names):
+        return ()
+    sources = tuple(int(parent) for parent, role in data.get("parents", ())
+                    if str(role) in {"arg", "args", "arg:0", "arg0"})
+    if len(sources) != 1 or sources[0] not in G:
+        return ()
+    ids = dict(targets)
+    if len(set(ids.values())) != 2:
+        return ()
+    return ((sources[0], int(ids[names[0]]), str(induction), "induction"),
+            (sources[0], int(ids[names[1]]), str(induction), None))
 
 
 def exact_zip_projected_iterable_bindings(
@@ -2999,6 +3205,11 @@ def evaporate_unrolled_loops(
             for root in graph.roots
             if int(root) in graph.G
         }
+        # The final result is a graph root. An earlier return such as
+        # "if n == 0: return header(0)" is consumed by its live return
+        # slot, even when no graph edge leads from it to the final result.
+        from .ssa_record_return_state import live_return_slot_values
+        live.update(live_return_slot_values(graph))
         # These activations are semantically live through the exact call
         # binding, even when their return value is unused.  They are not
         # function result roots and must not be recast as such merely to
@@ -4738,9 +4949,13 @@ class LoopComposer:
                     # A return from an unconditional loop whose value is the
                     # callable's sole public root is a terminal loop exit. It
                     # may branch to the function epilogue without executing a
-                    # distinct post-loop authored path.
+                    # distinct post-loop authored path.  A return that already
+                    # has its return control (``slot_values``) leaves through
+                    # function_exit on that control; a loop exit beside it
+                    # would make while_exit reachable with no return value.
                     if (
                         condition_is_true
+                        and slot_values is None
                         and id(statement) in terminal_return_ids
                         and return_value_id is not None
                         and tuple(map(int, graph.roots)) == (int(return_value_id),)
@@ -6685,6 +6900,12 @@ def analyze_shader_loop_reductions(
                             ),
                         )
                         iterable_extent_ids = tuple(map(int, zip_sources))
+                    exact_row = exact_enumerate_row_binding(
+                        graph, int(loop.node_id), iterable_id,
+                        loop.target_bindings, induction_name,
+                    )
+                    if exact_row:
+                        projected_iterable_bindings = exact_row
             else:
                 projected_iterable_bindings = tuple(
                     (

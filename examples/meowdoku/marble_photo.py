@@ -34,10 +34,12 @@ from PIL.PngImagePlugin import PngInfo
 
 from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, FOCUS_SEMANTICS, SPECTRAL_ROOT, apply_lens_selection
 
-from .marble_camera_back import apply_camera_back
+from .marble_camera_back import apply_camera_back, lens_projection, rectilinear_field
 
-MAX_UPLOAD_BYTES = 48 * 1024 * 1024
-MAX_TRIANGLES = 500_000
+MAX_METADATA_BYTES = 2 * 1024 * 1024
+MAX_CONFIG_WITH_FIXTURES = 8 * 1024 * 1024
+MAX_TRIANGLES = 1_000_000
+MAX_UPLOAD_BYTES = 16 + MAX_CONFIG_WITH_FIXTURES + 76 * MAX_TRIANGLES
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _IMAGE = re.compile(r"^preview-[0-9]{6}\.png$")
 _MARKER = re.compile(r"^marker-[0-9]{6}\.png$")
@@ -394,7 +396,8 @@ def _film_response(value: object) -> dict:
 _CAMERA_POSE_FIELDS = frozenset((
     "eye_m", "target_m", "fov_degrees", "aperture_radius_m", "focus_distance_m",
     "aperture_blades", "aperture_rotation_radians", "lens_selection",
-    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt",
+    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode", "lens_extension_m",
+    "lens_projection", "compound_focal_length_m", "compound_zoom", "compound_glass",
 ))
 
 
@@ -410,14 +413,37 @@ def _camera_movements(camera_in):
     return result
 
 
+def _camera_field(value: object, back_selected: bool, name: str) -> float:
+    """The field of view a camera record carries before its lens and back are resolved.
+
+    A bare field is the 24 mm reference framing at infinity focus and keeps the
+    Studio range. A field already resolved for a back or a focus (the record
+    carries its back or its back_reference_fov_degrees anchor) is narrower at
+    close focus and is bounded only by the rectilinear projection;
+    apply_camera_back derives it again from the gate and the focus.
+    """
+    if not back_selected:
+        return _number(value, FOV_MIN_DEGREES, 100, name)
+    result = _number(value, 0, 180, name)
+    try:
+        return rectilinear_field(result, name)
+    except ValueError as error:
+        raise PhotoError(str(error)) from None
+
+
 def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dict:
     """Use the same bounded analytical controls for a still or every pose."""
+    optical_mode = camera_in.get("optical_mode", "analytical")
+    if optical_mode not in ("analytical", "compound-four-group", "compound-manifest-four-group"):
+        raise PhotoError("unsupported camera.optical_mode")
     camera = {
         "resolution": resolution,
+        "optical_mode": optical_mode,
         **_camera_movements(camera_in),
         "eye_m": _finite_vectors(camera_in.get("eye_m", [0, 0, .07]), 3, "camera.eye_m"),
         "target_m": _finite_vectors(camera_in.get("target_m", [0, 0, .18]), 3, "camera.target_m"),
-        "fov_degrees": _number(camera_in.get("fov_degrees", 36), .001 if camera_in.get("camera_back") is not None else FOV_MIN_DEGREES, 100, "camera.fov_degrees"),
+        "fov_degrees": _camera_field(camera_in.get("fov_degrees", 36), camera_in.get("camera_back") is not None
+                                     or camera_in.get("back_reference_fov_degrees") is not None, "camera.fov_degrees"),
         "aperture_radius_m": _number(camera_in.get("aperture_radius_m", .002), 1e-5, PUPIL_RADIUS_MAX_M, "camera.aperture_radius_m"),
         "focus_distance_m": _number(camera_in.get("focus_distance_m", .11), FOCUS_MIN_M, FOCUS_MAX_M, "camera.focus_distance_m"),
         "aperture_blades": int(_number(camera_in.get("aperture_blades", 0), 0, 16, "camera.aperture_blades")),
@@ -425,10 +451,44 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
     }
     if "width" in camera_in or "height" in camera_in:
         camera.update(width=camera_in["width"], height=camera_in["height"])
+    # Extension tubes or bellows between lens and film (metres); zero is the lens alone.
+    if camera_in.get("lens_extension_m", 0):
+        camera["lens_extension_m"] = _number(camera_in["lens_extension_m"], 0, math.inf, "camera.lens_extension_m")
+    # The analytical lens's projection family (marble_projection.py); absent is rectilinear.
+    if camera_in.get("lens_projection", "rectilinear") != "rectilinear":
+        camera["lens_projection"] = camera_in["lens_projection"]
+    try:
+        lens_projection(camera)
+    except ValueError as error:
+        raise PhotoError(str(error)) from None
     try:
         camera = apply_lens_selection(camera, camera_in.get("lens_selection"), spectral_root)
     except (ValueError, OSError) as error:
         raise PhotoError(str(error)) from None
+    if optical_mode in ("compound-four-group", "compound-manifest-four-group"):
+        if optical_mode == "compound-manifest-four-group":
+            zoom = _number(camera_in.get("compound_zoom", .5), .5, 1., "camera.compound_zoom")
+            glass = camera_in.get("compound_glass", "BK7")
+            if glass not in ("BK7", "SiO2"):
+                raise PhotoError("camera.compound_glass must be BK7 or SiO2")
+            focal = .055 + .055 * zoom
+            if abs(_number(camera_in.get("compound_focal_length_m", focal), .0825, .11,
+                           "camera.compound_focal_length_m") - focal) > 1e-7:
+                raise PhotoError("camera compound focal length and original zoom disagree")
+            camera.update(compound_zoom=zoom, compound_glass=glass)
+        else:
+            focal = _number(camera_in.get("compound_focal_length_m", .0493781064), .035, .085,
+                            "camera.compound_focal_length_m")
+        camera["compound_focal_length_m"] = focal
+        camera["fov_degrees"] = math.degrees(2 * math.atan(.0336 / (2 * focal)))
+        if camera["focus_distance_m"] < .1 or camera_in.get("lens_selection") is not None:
+            raise PhotoError("compound-four-group requires focus at least 0.1 m and no analytical lens profile")
+        if camera["aperture_radius_m"] > focal / (2 * 4.01) + 1e-10:
+            raise PhotoError("compound-four-group stop cannot open beyond f/4.01")
+        if camera["aperture_blades"] or any(camera["lens_tilt"]):
+            raise PhotoError("compound-four-group uses its physical circular stop and untilted film")
+        if camera_in.get("camera_back") is not None:
+            raise PhotoError("compound-four-group uses its fixed 33.6 mm physical film width")
     return camera
 
 
@@ -516,6 +576,8 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     if receive_light_field and (tiled or orbit_frames != 1 or poses_in is not None or lanes_in is not None):
         raise PhotoError("receive_light_field requires one non-tiled camera without camera_poses")
     camera = _camera_config(camera_in, resolution, spectral_root)
+    if camera["optical_mode"] in ("compound-four-group", "compound-manifest-four-group") and transport != "fixed:3":
+        raise PhotoError("compound camera requires fixed:3 RGB transport")
     checker = {
         "center_m": _finite_vectors(checker_in.get("center_m", [0, 0, .30]), 3, "checker.center_m"),
         "width_m": _number(checker_in.get("width_m", .15), .02, 1, "checker.width_m"),
@@ -1027,9 +1089,9 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
     # Fixture triangles follow the explicit scene budget rather than a hidden
     # 5000-triangle cap. Keep the independent 2 MiB serialized-config bound:
     # this bounds JSON parsing/allocation before the geometry policy is read.
-    # Whole upload stays within 48 MiB, including saved geometry; the final
+    # Whole upload covers the UI's million-triangle budget; the final
     # combined marble + fixture count is checked by preflight_triangle_budget.
-    if reserved or not 2 <= config_size <= 2 * 1024 * 1024 or not 1 <= count <= MAX_TRIANGLES:
+    if reserved or not 2 <= config_size <= MAX_CONFIG_WITH_FIXTURES or not 1 <= count <= MAX_TRIANGLES:
         raise PhotoError("invalid MRP1 header")
     expected = 16 + config_size + count * (9 * 4 + 9 * 4 + 4)
     if len(raw) != expected:
@@ -1040,6 +1102,16 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
         raise PhotoError("invalid MRP1 config JSON") from None
     if not isinstance(request, dict):
         raise PhotoError("invalid photo request")
+    if config_size > MAX_METADATA_BYTES:
+        # Stage coordinates and triangle material IDs travel in the fixtures
+        # JSON. Keep the original metadata limit for everything else.
+        fixtures = request.get("fixtures")
+        if not isinstance(fixtures, dict):
+            raise PhotoError("photo metadata exceeds the size limit")
+        metadata = {**request, "fixtures": {k: v for k, v in fixtures.items()
+                                            if k not in ("vertices", "material_ids")}}
+        if len(json.dumps(metadata, separators=(",", ":")).encode("utf-8")) > MAX_METADATA_BYTES:
+            raise PhotoError("photo metadata exceeds the size limit")
     snapshot = request.get("object_snapshot")
     if snapshot is not None:
         # Exposure ownership needs an immutable validated source, not a library
@@ -1176,11 +1248,16 @@ def _display_params(params: dict) -> dict:
     if type(enabled) is not bool:
         raise PhotoError("retouch.firefly_filter must be a boolean", 400)
     result["firefly_filter"] = enabled
+    smoothing = params.get("edge_smoothing", False)
+    if type(smoothing) is not bool:
+        raise PhotoError("retouch.edge_smoothing must be a boolean", 400)
+    result["edge_smoothing"] = smoothing
     for name, low, high, default in (("saturation", 0., 2., 1.),
                                      ("vibrance", -1., 1., 0.),
                                      ("black_point", 0., .5, 0.),
                                      ("firefly_threshold", 2., 64., 8.),
                                      ("firefly_strength", 0., 1., 1.),
+                                     ("edge_smoothing_strength", 0., 1., .5),
                                      ("normalization_percentile", 1., 100.,
                                       95. if normalization == "specular" else 99.)):
         value = params.get(name, default)
@@ -1219,6 +1296,8 @@ def _display_metadata(linear: np.ndarray, params: dict) -> dict:
         creative_controls="Artistic linear-sRGB adjustments; not calibration or perceptually uniform saturation",
         firefly_method="if interior luminance exceeds threshold times the maximum of 8 neighbors, blend toward that maximum by strength; RGB ratios preserved; after gains, before tone",
         firefly_warning="May reduce genuine isolated glints or sharp highlight peaks. Brightest-neighbor comparison protects connected detail; borders, raw HDR and white reference stay unchanged.",
+        edge_smoothing_method="optional 3x3 bilateral average of profiled linear RGB after gains and firefly cleanup; colour-distance weights preserve strong edges; completed HDR retouch only",
+        edge_smoothing_warning="Can soften fine glass detail. Original HDR and white reference are unchanged.",
         effective_percentile=(None if controls["normalization"] == "manual" else
                               99. if controls["normalization"] == "auto99" else controls["normalization_percentile"]),
         specular_clip_mode=controls["normalization"] == "specular",
@@ -1254,6 +1333,30 @@ def _suppress_fireflies(rgb, controls, luma_weights):
     filtered = rgb.copy()
     filtered[1:-1, 1:-1] *= scale[..., None]
     return filtered
+
+
+def _edge_aware_smooth(rgb, white, strength):
+    """Small bilateral display filter; the saved radiance remains untouched."""
+    if strength == 0 or min(rgb.shape[:2]) < 2:
+        return rgb
+    center = np.asarray(rgb, np.float64)
+    padded = np.pad(center, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    weighted = center.copy()
+    total = np.ones(center.shape[:2], np.float64)
+    sigma = np.maximum(.025 * white, .12 * np.max(np.maximum(center, 0), axis=2))
+    height, width = center.shape[:2]
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            sample = padded[1 + dy:1 + dy + height, 1 + dx:1 + dx + width]
+            distance = np.max(np.abs(sample - center), axis=2) / sigma
+            spatial = .5 if dx == 0 or dy == 0 else .25
+            weight = spatial * np.exp(-.5 * distance * distance)
+            weighted += sample * weight[..., None]
+            total += weight
+    smooth = weighted / total[..., None]
+    return center * (1.0 - strength) + smooth * strength
 
 
 def color_priority_map(rgb, controls, white, luma_weights):
@@ -1325,6 +1428,8 @@ def _retonemap_linear(linear: np.ndarray, params: dict, *, colorimetric: bool = 
         # sensor channels. Do not apply the sensor color matrix again.
         rgb = np.asarray(linear, np.float64) * gain
         rgb = _suppress_fireflies(rgb, controls, luma_weights)
+        if controls["edge_smoothing"]:
+            rgb = _edge_aware_smooth(rgb, base_white, controls["edge_smoothing_strength"])
         luminance = np.maximum(rgb @ luma_weights, 0.0)
         target_y = (-np.expm1(-luminance * k) if controls["tone_curve"] == "exponential"
                     else np.clip(luminance / base_white, 0.0, 1.0))
@@ -1917,12 +2022,14 @@ class PhotoJobs:
             if status.get("tiled"):
                 raise PhotoError("Tiled HDR retouch is not available in the interactive editor; download the HDR or set gamma before exposing", 409)
             directory = self.job_directory(digest)
-            temp = directory / "retouch.json.tmp"
-            temp.write_text(json.dumps(clean), encoding="utf-8")
-            os.replace(temp, directory / "retouch.json")
             running = (status.get("state") not in ("complete", "error", "canceled")
                        and self.active_digest == digest and self.process is not None
                        and self.process.poll() is None)
+            if clean["edge_smoothing"] and running:
+                raise PhotoError("edge smoothing is available after the HDR exposure finishes", 409)
+            temp = directory / "retouch.json.tmp"
+            temp.write_text(json.dumps(clean), encoding="utf-8")
+            os.replace(temp, directory / "retouch.json")
             if not running and status.get("hdr"):
                 hdr_path = directory / status["hdr"]
                 try:

@@ -44,6 +44,9 @@ repository, where the lander looks for it, so landing is unchanged. The cleaner 
 Only this account's own checkouts are reachable. A path is relative to the working folder; it may not leave it, name
 ``.git``, pass through a link or junction, or use a name Windows treats specially. Every call is recorded
 (``checkout_calls``). The working folders belong to the service account: nobody else's Windows account writes them.
+For a local pytest run under another Windows account, set ``-o cache_dir=<absolute path outside the checkout>`` or disable caching with ``-p no:cacheprovider``.
+An unreadable test cache prevents the service from removing the worktree. Its creating account can remove the cache
+and retry normal close while the worktree remains registered.
 """
 from __future__ import annotations
 
@@ -63,6 +66,8 @@ MAX_DIFF_BYTES = 400_000
 MAX_MESSAGE = 5000
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 OPERATIONS = ("open", "files", "read", "write", "remove", "edit", "status", "diff", "commit", "merge", "close")
+# Keep each Git command inside the requested worktree even if a concurrent close removes its marker.
+GIT_ROOT = ("--git-dir=.git", "--work-tree=.")
 MAX_BRANCH = 200
 CONFLICT_MARKERS = ("<<<<<<< ", ">>>>>>> ", "<<<<<<<\n", ">>>>>>>\n")
 
@@ -90,7 +95,7 @@ def ensure(db) -> None:
 
 def _git(path, *args, check=True) -> str:
     try:
-        return branch_gate.git(path, *args, check=check)
+        return branch_gate.git(path, *GIT_ROOT, *args, check=check)
     except branch_gate.GateError as error:
         raise CheckoutError(str(error), 409) from None
 
@@ -114,9 +119,38 @@ def _mine(db, *, user_id, repository, branch) -> dict:
     row = _row(db, repository, branch) if isinstance(repository, str) and isinstance(branch, str) else None
     if row is None or row["user_id"] != user_id:
         raise CheckoutError("you have no open checkout of that branch; open it first", 404)
-    if not Path(row["path"]).is_dir():
-        raise CheckoutError("the working folder of that checkout is gone; open it again", 410)
     return row
+
+
+def _managed_folder(root, user_id, repository, branch):
+    folder = Path(root) / str(int(user_id)) / repository / branch.replace("/", "__")
+    if folder.resolve() != Path(root).resolve() / folder.relative_to(root):
+        raise CheckoutError("the managed working folder passes through a link", 409)
+    return folder
+
+
+def _checkout_present(repo, folder, row):
+    """Return False only when both the managed path and Git's registration are gone."""
+    if folder.absolute() != Path(row["path"]).absolute():
+        raise CheckoutError("the checkout record does not match its managed working folder", 409)
+    try:
+        trees = branch_gate.registered_worktrees(repo)
+    except branch_gate.GateError as error:
+        raise CheckoutError(str(error), 409) from None
+    tree = next((item for item in trees if Path(item["path"]).absolute() == folder.absolute()), None)
+    try:
+        folder.lstat()
+    except FileNotFoundError:
+        if tree is None:
+            return False
+    marker = folder / ".git"
+    if not tree or tree["branch"] != row["branch"] or _is_link(marker) or not marker.is_file():
+        raise CheckoutError("incomplete working folder: inspect its remaining files before closing the checkout", 409)
+    git_dir = Path(_git(folder, "rev-parse", "--absolute-git-dir"))
+    backlink = git_dir / "gitdir"
+    if not backlink.is_file() or (git_dir / backlink.read_text(encoding="utf-8").rstrip("\r\n")).resolve() != marker.resolve():
+        raise CheckoutError("the Git registration does not point back to this working folder", 409)
+    return True
 
 
 def _is_link(path: Path) -> bool:
@@ -185,9 +219,9 @@ def open_checkout(db, policy, root, *, user_id, username, repository, branch) ->
     except branch_review.ReviewError as error:
         raise CheckoutError(error.message, error.status) from None
     row = _row(db, repository, branch)
-    if row is not None and Path(row["path"]).is_dir():
-        return _describe(row, _git(row["path"], "rev-parse", "HEAD"))
-    folder = Path(root) / str(int(user_id)) / repository / branch.replace("/", "__")
+    folder = _managed_folder(root, user_id, repository, branch)
+    if row is not None and _checkout_present(repo, folder, row):
+        return _describe(row, _git(folder, "rev-parse", "HEAD"))
     if folder.exists():
         raise CheckoutError("a folder is already at that checkout's place; ask an operator to look at it", 409)
     if not _git(repo, "rev-parse", "-q", "--verify", f"refs/heads/{branch}", check=False):
@@ -349,7 +383,7 @@ def _apply_unified(folder, patch: str) -> dict:
         target(folder, relative)                  # every path, before Git sees the patch
     strip = "-p1" if prefixed else "-p0"
     for check in (True, False):
-        arguments = ["git", "-C", str(folder), "apply", strip, "--whitespace=nowarn"] + (["--check"] if check else []) + ["-"]
+        arguments = ["git", "-C", str(folder), *GIT_ROOT, "apply", strip, "--whitespace=nowarn"] + (["--check"] if check else []) + ["-"]
         done = subprocess.run(arguments, input=patch, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if done.returncode != 0:
             raise CheckoutError(f"the patch does not apply{' (nothing was changed)' if check else ''}: "
@@ -492,7 +526,7 @@ def _porcelain(folder) -> list:
     """``git status --porcelain`` lines as Git wrote them: the shared helper strips the output, which would cut the
     leading space of the first line's two-letter state (" M base.txt" read as "M base.txt")."""
     import subprocess
-    done = subprocess.run(["git", "-C", str(folder), "status", "--porcelain=v1", "--untracked-files=all"],
+    done = subprocess.run(["git", "-C", str(folder), *GIT_ROOT, "status", "--porcelain=v1", "--untracked-files=all"],
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise CheckoutError(f"git status failed: {(done.stderr or done.stdout).strip()[-300:]}", 409)
@@ -599,10 +633,10 @@ def merge(db, policy, row, *, user_id, source, message=None, abort=False) -> dic
         raise CheckoutError(f"message must be text of 1 to {MAX_MESSAGE} characters")
     commit_id = _source(db, policy, row, source)
     before = _git(folder, "rev-parse", "HEAD")
-    if subprocess.run(["git", "-C", str(folder), "merge-base", "--is-ancestor", commit_id, "HEAD"],
+    if subprocess.run(["git", "-C", str(folder), *GIT_ROOT, "merge-base", "--is-ancestor", commit_id, "HEAD"],
                       capture_output=True).returncode == 0:      # already contained: nothing to bring in
         return {"from": source, "commit": commit_id, "head": before, "already": True, "files": []}
-    done = subprocess.run(["git", "-C", str(folder), "-c", f"user.name={declared['name']}",
+    done = subprocess.run(["git", "-C", str(folder), *GIT_ROOT, "-c", f"user.name={declared['name']}",
                            "-c", f"user.email={declared['email']}", "merge", "--no-ff", "--no-edit",
                            "-m", message or f"Merge {source} into {row['branch']}", commit_id],
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -618,13 +652,16 @@ def merge(db, policy, row, *, user_id, source, message=None, abort=False) -> dic
     raise CheckoutError(f"the merge did not apply (nothing was changed): {(done.stderr or done.stdout).strip()[-600:]}", 409)
 
 
-def close(db, policy, row) -> dict:
-    if _merging(row["path"]):
-        raise CheckoutError("a merge is unfinished here: commit it or give it up (merge with abort) first", 409)
-    if _porcelain(row["path"]):
-        raise CheckoutError("the working folder has uncommitted changes: commit them first", 409)
-    repo, _, _ = _repository(policy, row["repository"])
-    _git(repo, "worktree", "remove", row["path"])
+def close(db, repo, row, *, present) -> dict:
+    if present:
+        if _merging(row["path"]):
+            raise CheckoutError("a merge is unfinished here: commit it or give it up (merge with abort) first", 409)
+        if _porcelain(row["path"]):
+            raise CheckoutError("the working folder has uncommitted changes: commit them first", 409)
+        try:
+            branch_gate.remove_worktree(repo, row["path"])
+        except branch_gate.GateError as error:
+            raise CheckoutError(str(error), 409) from None
     db.execute("DELETE FROM checkouts WHERE repository = ? AND branch = ?", (row["repository"], row["branch"]))
     return {"repository": row["repository"], "branch": row["branch"], "closed": True,
             "note": "the branch stays, registered to you; open it again to keep working"}
@@ -700,6 +737,11 @@ def run(db, policy, root, *, user_id, username, operation, body) -> dict:
                 raise CheckoutError("revision guards apply to checkout read and edit")
             changes = operation in {"write", "edit", "remove", "commit", "merge", "close"}
             with _checkout_operation(row) if changes or guarded else nullcontext():
+                repo, _, _ = _repository(policy, repository)
+                folder = _managed_folder(root, user_id, repository, branch)
+                present = _checkout_present(repo, folder, row)
+                if not present and operation != "close":
+                    raise CheckoutError("the working folder of that checkout is gone; open it again", 410)
                 if operation == "files":
                     result = files(row, path or "")
                 elif operation == "read":
@@ -720,7 +762,7 @@ def run(db, policy, root, *, user_id, username, operation, body) -> dict:
                     result = merge(db, policy, row, user_id=user_id, source=body.get("from"), message=body.get("message"),
                                    abort=body.get("abort") is True)
                 else:
-                    result = close(db, policy, row)
+                    result = close(db, repo, row, present=present)
                     ended = branch_servers.release(db, row["repository"], row["branch"])                       # [LOAN]
                     if ended is not None:
                         result["server"] = {"ended": branch_servers.name(ended)}

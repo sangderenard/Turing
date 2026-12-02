@@ -1,3 +1,5 @@
+import {withSceneCategory} from '../examples/meowdoku/web/marble_field_categories.js';
+import {copyResponseIdentity} from '../examples/meowdoku/web/marble_response_lineage.js';
 import {installScenePackerInputs,installStudioSceneBuilders} from './meowdoku_scene_packer_harness.mjs';
 import {applyLightTools,defaultLightTools,migrateLightTools} from '../examples/meowdoku/web/marble_light_tools.js';
 import {applyFixtureSizes,defaultFixtureSizes} from "../examples/meowdoku/web/marble_fixture_sizes.js";
@@ -61,7 +63,7 @@ for(const m of html.matchAll(/<select\b[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/selec
 }
 controls['radius-mm'].value='99'; // saved radius, not later edited DOM, owns photo units
 const pbr=new Float32Array(3*16);pbr.set([1,1,1,.01,0,1,1.52,0],16);
-const context=vm.createContext({applyLightTools,defaultLightTools:migrateLightTools,wallRelativeFixtureDefaults:roles=>roles,applyFixtureSizes,defaultFixtureSizes:()=>defaultFixtureSizes(true),$:id=>controls[id],ids,OBJECT_CENTER,STUDIO_LIGHTS,studioRoomBounds,
+const context=vm.createContext({withSceneCategory,copyResponseIdentity,freeCameraEye:null,lightField:null,applyLightTools,defaultLightTools:migrateLightTools,wallRelativeFixtureDefaults:roles=>roles,applyFixtureSizes,defaultFixtureSizes:()=>defaultFixtureSizes(true),$:id=>controls[id],ids,OBJECT_CENTER,STUDIO_LIGHTS,studioRoomBounds,
   photo:{applyLensCamera:camera=>camera},
   defaultStudioTable,studioTableFaces,tableFloorDrop,FLOOR_FIXTURE_INDICES,studioGoboFaces,
   defaultStudioScale,studioScaleTransform,studioOrbitTarget:[0,0,0],savedPhotoRadius:.01,studioLighting:{table:{getState:()=>state},scale:{getState:()=>({version:1,mode:"legacy"})}},photoCameraFromStudio,yaw:-.5,pitch:.2,distance:3.45,
@@ -135,6 +137,7 @@ assert(source.includes('getPose:()=>validatePhotoFocus('),'Live camera-only upda
 // world-space sort includes both objects, and cached vertices rebuild on pose.
 const identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 context.sceneGlassKey=null;context.sceneGlass=null;context.tableTransparentFaces=table;context.standTransparentFaces=[];context.shopTransparentFaces=[];
+context.importedSceneAsset=null;context.importedSceneTransparentFaces=[];
 context.marbleTransparentFaces=geometry.glass;context.dispose=()=>{};
 context.transparentMesh=faces=>({faces});
 context.transformPoint=(m,[x,y,z])=>[m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14]];
@@ -152,7 +155,7 @@ for(let i=3;i<order.length;i+=3)assert(centres[order[i-3]/3][2]<=centres[order[i
 
 // The production background can encloses the same nonzero emitter. Its open
 // forward tube blocks off-axis camera rays while the axial wall beam escapes.
-const fixtureContext=vm.createContext({applyLightTools,defaultLightTools:migrateLightTools,wallRelativeFixtureDefaults:roles=>roles,applyFixtureSizes,defaultFixtureSizes:()=>defaultFixtureSizes(true),$:id=>controls[id],STUDIO_LIGHTS,
+const fixtureContext=vm.createContext({withSceneCategory,copyResponseIdentity,applyLightTools,defaultLightTools:migrateLightTools,wallRelativeFixtureDefaults:roles=>roles,applyFixtureSizes,defaultFixtureSizes:()=>defaultFixtureSizes(true),$:id=>controls[id],STUDIO_LIGHTS,
   FIXTURE_MAT_BASE:10,studioLighting:null,studioTableState:()=>({...defaultStudioTable(),width:5.2,length:3,height:3.02,material:"marble_clear_glass",skirt:{enabled:false,material:"black_felt"}}),
   studioRoomBounds,studioRoomScale:()=>3,studioFloorDrop:()=>3,FLOOR_FIXTURE_INDICES,tableLightRoles,tableLightModifierFaces,
   rgb:value=>[1,3,5].map(k=>parseInt(value.slice(k,k+2),16)/255)});

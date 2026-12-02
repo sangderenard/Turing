@@ -13,7 +13,7 @@ from src.compiler.ssa_c_backend import emit_ssa_to_c
 @pytest.mark.parametrize('through_loop', [False, True])
 @pytest.mark.parametrize('runtime_limits', [False, True])
 @pytest.mark.parametrize('repeat_bounds', [False, True])
-def test_pruned_optional_cap_keeps_initial_symbolic_value(tmp_path, through_loop, runtime_limits, repeat_bounds):
+def test_pruned_optional_cap_keeps_initial_symbolic_value(request, tmp_path, through_loop, runtime_limits, repeat_bounds):
     if repeat_bounds and not (through_loop and runtime_limits):
         pytest.skip('repeated runtime bounds require the loop and record')
     policy = ExtractionContract('extraction_contracts/program_extraction.yaml').with_execution_file(
@@ -49,6 +49,7 @@ def root(dt):
                 '        if ctrl.dt_max is not None:\n'
                 '            cap = AbstractTensor.minimum(ctrl.dt_max, cap)')
     module, _, exports = lower_ast_source_to_ssa(source, 'root', name='pruned_cap', extraction_contract=policy,
+        root_calls=[{'dt': float}],
         python_bindings={'AbstractTensor': AbstractTensor},
         tensor_ssa_reference=c_backend_repository_ssa_reference())
     root = module.functions[exports[0]]

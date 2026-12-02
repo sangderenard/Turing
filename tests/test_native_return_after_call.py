@@ -13,7 +13,7 @@ from src.compiler.ssa_c_backend import emit_ssa_to_c
 @pytest.mark.parametrize('tuple_return', [False, True])
 @pytest.mark.parametrize('dynamic_guard', [False, True, 'direct'])
 @pytest.mark.parametrize('pruned_return', [False, True])
-def test_return_after_conditional_and_source_call_uses_produced_value(tmp_path, tuple_return, dynamic_guard, pruned_return):
+def test_return_after_conditional_and_source_call_uses_produced_value(request, tmp_path, tuple_return, dynamic_guard, pruned_return):
     policy = ExtractionContract('extraction_contracts/program_extraction.yaml').with_execution_file(
         'extraction_contracts/vehicle_full_native_execution.yaml').with_program_abi({
             'records': {'Limits': {'identity': 'Limits', 'fields': {
@@ -45,7 +45,7 @@ def root(dt, ctrl):
         source = source.replace('        proposal = propose(dt)',
             f'        if False:\n            return {dead_value}\n        proposal = propose(dt)')
     module, _, exports = lower_ast_source_to_ssa(source, 'root', name='return_call',
-        extraction_contract=policy, python_bindings={'AbstractTensor': AbstractTensor},
+        extraction_contract=policy, root_calls=[{'dt': float}], python_bindings={'AbstractTensor': AbstractTensor},
         tensor_ssa_reference=c_backend_repository_ssa_reference())
     root = module.functions[exports[0]]
     parameter = dict(root.metadata['parameter_names'])['dt']

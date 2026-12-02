@@ -655,6 +655,24 @@ check('isolated-highlight filter is opt-in, records actual render settings, and 
   assert.equal(h.events.at(-1).type, 'retouch-controls-change');
 }, complete({color_profile: profile}));
 
+check('finished HDR enables edge-aware smoothing and keeps the raw download', async h => {
+  await flush();
+  const toggle=h.element('retouch-edge-smoothing'),strength=h.element('retouch-edge-smoothing-strength');
+  assert.equal(toggle.disabled,false);
+  assert.equal(toggle.checked,false);
+  assert.equal(strength.disabled,true);
+  const hdr=h.element('photo-hdr').href;
+  toggle.checked=true;toggle.fire('change');
+  assert.equal(strength.disabled,false);
+  h.input('edge-smoothing-strength',75);
+  await h.tick(150);
+  assert.equal(h.retouches().at(-1).data.edge_smoothing,true);
+  assert.equal(h.retouches().at(-1).data.edge_smoothing_strength,.75);
+  assert.equal(h.element('photo-hdr').href,hdr);
+  h.element('retouch-reset').fire('click');await flush();
+  assert.equal(h.retouches().at(-1).data.edge_smoothing,false);
+}, complete({color_profile:profile}));
+
 check('isolated-highlight edits serialize and stale responses cannot replace the latest toggle or metadata', async h => {
   await flush(); const first = deferred(), last = deferred();
   h.fetchHook = request => request.url.endsWith('/retouch') ?
@@ -982,6 +1000,27 @@ check('new explicitly started exposure reopens a closed preview', async h => {
   assert.equal(h.element('photo-panel').hidden,false);
   assert.equal(h.element('photo-panel').classList.contains('is-minimized'),false);
   assert.equal(h.element('photo-preview-show').hidden,true);
+});
+check('a busy, failed or timed-out exposure upload is retried until accepted', async h => {
+  await flush();h.photo.saved(B);h.status=complete({image:'retried.png'});
+  let refusals=0;
+  h.fetchHook=request=>request.url==='/api/marble_photo'&&request.method==='POST'&&refusals++<3?
+    (refusals===2?Promise.reject(new TypeError('network')):reply({error:'restarting'},503)):undefined;
+  const started=h.photo.start({interior:[],glass:[],triangleCount:0});await flush();
+  assert.match(h.element('photo-status').textContent,/HTTP 503 \(attempt 1\); retrying/);
+  assert.equal(h.element('photo-cancel').disabled,false,'a retrying upload can be canceled');
+  await h.tick(1000);assert.match(h.element('photo-status').textContent,/lost its connection \(attempt 2\)/);
+  await h.tick(2000);await h.tick(4000);await started;await flush();
+  assert.equal(h.requests.filter(r=>r.url==='/api/marble_photo'&&r.method==='POST').length,4);
+  assert.match(h.draws.at(-1),/retried\.png/);
+});
+check('canceling a retrying upload ends it', async h => {
+  await flush();h.photo.saved(B);
+  h.fetchHook=request=>request.url==='/api/marble_photo'&&request.method==='POST'?reply({error:'busy'},503):undefined;
+  const started=h.photo.start({interior:[],glass:[],triangleCount:0});await flush();
+  h.element('photo-cancel').fire('click');await h.tick(1000);
+  await assert.rejects(started,/upload canceled/);
+  assert.equal(h.requests.filter(r=>r.url==='/api/marble_photo'&&r.method==='POST').length,1);
 });
 for(const id of ['photo-preview-close','photo-preview-minimize','photo-preview-show']) {
   assert.equal((html.match(new RegExp(`id="${id}"`,'g'))||[]).length,1);

@@ -289,9 +289,8 @@ def folder_state(path) -> str:
     return "present" if Path(path).is_dir() else "gone"
 
 
-def side_worktrees(path, remote="origin") -> list:
-    """Every worktree of a repository except its own checkout, with what removing it would lose. ``state`` is the
-    folder's (folder_state); an unreadable one is not looked into."""
+def registered_worktrees(path) -> list:
+    """The repository's registered working folders, including its primary checkout."""
     entries, current = [], None
     for line in git(path, "worktree", "list", "--porcelain").splitlines():
         if line.startswith("worktree "):
@@ -303,8 +302,46 @@ def side_worktrees(path, remote="origin") -> list:
             current["branch"] = line[18:]
         elif line.startswith("locked"):
             current["locked"] = True
+    return entries
+
+
+def remove_worktree(path, folder, *, force=False):
+    """Check directory access before Git can deregister a partly removed working folder."""
+    import os
+    import stat
+
+    def unreadable(error):
+        raise GateError(f"cannot inspect {error.filename} before removing {folder}: {error.strerror}") from error
+
+    def link(entry):
+        info = os.lstat(entry)
+        return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+    try:
+        if link(folder):
+            raise GateError(f"the worktree root {folder} is a link; inspect its registration before removal")
+    except OSError as error:
+        unreadable(error)
+    for parent, directories, _ in os.walk(folder, onerror=unreadable):
+        # A junction or symlink is removed as an entry; never inspect its destination.
+        try:
+            directories[:] = [name for name in directories if not link(Path(parent) / name)]
+        except OSError as error:
+            unreadable(error)
+    git(path, "worktree", "remove", *(["--force"] if force else []), str(folder))
+    try:
+        os.lstat(folder)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        unreadable(error)
+    raise GateError(f"Git returned from removal but the working folder remains at {folder}")
+
+
+def side_worktrees(path, remote="origin") -> list:
+    """Every side worktree with the state its removal would affect."""
     out = []
-    for entry in entries[1:]:
+    for entry in registered_worktrees(path)[1:]:
         entry["state"] = folder_state(entry["path"])
         entry["exists"] = entry["state"] != "gone"
         entry["on_remote"] = bool(entry["head"]) and bool(git(path, "branch", "-r", "--contains", entry["head"], check=False))
@@ -421,7 +458,7 @@ def _reviewed_dirty_tree(policy, db, path, name, label, tree, *, apply, signer, 
         else:
             stat = git(tree["path"], "--no-optional-locks", "diff", "--shortstat", check=False) or "untracked files only"
             detail += f"; abandoned uncommitted work discarded ({stat.strip()})"
-        git(path, "worktree", "remove", "--force", tree["path"])
+        remove_worktree(path, tree["path"], force=True)
         if tree["branch"] and not protected(policy, name, tree["branch"]) and not branch_review.in_review(db, name, tree["branch"]):
             remote_head = git(path, "rev-parse", "-q", "--verify", f"refs/remotes/{policy['remote']}/{tree['branch']}", check=False)
             if remote_head == head or verdict["verdict"] == "archive":
@@ -475,7 +512,7 @@ def clean_worktrees(policy, db, *, apply, actor=None, now=None, log=print) -> li
                 entry.update(action="would remove", reason="idle, clean, and its commit is on the remote")
             else:
                 try:
-                    git(path, "worktree", "remove", tree["path"])
+                    remove_worktree(path, tree["path"])
                     detail = f"worktree {tree['path']} removed; the commit is on the remote"
                     drop = (tree["same_on_remote"] and not protected(policy, name, tree["branch"])
                             and not branch_review.in_review(db, name, tree["branch"]))
@@ -537,6 +574,21 @@ def carry_closures(policy, db, *, apply, actor=None, now=None, log=print) -> lis
             continue
         git(path, "fetch", "--quiet", remote, check=False)
         trees = [tree for tree in side_worktrees(path, remote) if tree["branch"] == branch]
+        has_checkouts = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'checkouts'").fetchone()
+        checkout = (db.execute("SELECT path FROM checkouts WHERE repository = ? AND branch = ?", (name, branch)).fetchone()
+                    if has_checkouts else None)
+        if checkout and not any(Path(tree["path"]) == Path(checkout[0]) for tree in trees):
+            try:
+                Path(checkout[0]).lstat()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                entry.update(action="keep", reason=f"{why}; cannot inspect central checkout {checkout[0]}: {error}")
+                continue
+            else:
+                entry.update(action="keep", reason=f"{why}; unregistered working folder remains at {checkout[0]}; "
+                                                   "inspect its contents before removing it and retrying closure")
+                continue
         stuck = [tree for tree in trees if tree["locked"] or tree["state"] == "unreadable"]
         if stuck:
             entry.update(action="keep", reason=f"{why}; its worktree {stuck[0]['path']} is "
@@ -568,10 +620,10 @@ def carry_closures(policy, db, *, apply, actor=None, now=None, log=print) -> lis
                 done.append(f"{dirty} uncommitted file(s) discarded")
             for tree in trees:
                 if tree["exists"]:
-                    git(path, "worktree", "remove", "--force", tree["path"])
+                    remove_worktree(path, tree["path"], force=True)
                     done.append(f"worktree {tree['path']} removed")
             git(path, "worktree", "prune", check=False)
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'checkouts'").fetchone():
+            if checkout:
                 if db.execute("DELETE FROM checkouts WHERE repository = ? AND branch = ?", (name, branch)).rowcount:
                     done.append("central checkout closed")
             port = branch_servers.release(db, name, branch)

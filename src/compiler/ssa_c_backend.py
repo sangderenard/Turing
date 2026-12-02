@@ -2306,29 +2306,9 @@ def _linked_frame_sequences(module: Any, function_name: str) -> tuple[Any, ...]:
 
     from dataclasses import replace as _replace
 
-    functions = getattr(module, "functions", {})
     tables = getattr(module, "sequence_tables", {})
-    entry = functions.get(function_name)
-    if entry is None:
-        return ()
-    # Program: ``f(n) * 1000 + f(n + 1)`` where ``f`` appends to its own
-    # list (A6 probe c983).  Wrong record: the bindings were one map keyed
-    # by (callee, formal), first call wins, so the second call's hoisted
-    # capacity cell was never published and its append reported full
-    # (validation 75).  Rule: each call is its own binding context; a
-    # callee's sequence is respelled once per call path that reaches it.
-    # (function, {value id -> entry value id}) per call path.
-    contexts = [(function_name, {int(value.id): int(value.id) for value in entry.args})]
-    seen = set()
     linked = []
-    position = 0
-    while position < len(contexts):
-        name, aliases = contexts[position]
-        position += 1
-        key = (name, tuple(sorted(aliases.items())))
-        if key in seen or name not in functions:
-            continue
-        seen.add(key)
+    for name, aliases in _entry_call_contexts(module, function_name):
         if name != function_name:
             table = tables.get(name)
             for sequence in (table.sequences.values() if table is not None else ()):
@@ -2361,6 +2341,39 @@ def _linked_frame_sequences(module: Any, function_name: str) -> tuple[Any, ...]:
                         None if owner is None else aliases.get(int(owner))
                     ),
                 ))
+    return tuple(linked)
+
+
+def _entry_call_contexts(module: Any, function_name: str):
+    """Yield ``(function, {value id -> entry value id})`` per call path.
+
+    The entry function comes first with every formal bound to itself; each
+    reached callee follows with the exact argument-to-formal bindings
+    (``callee_input_ids``) that carry entry storage into it.
+    """
+
+    functions = getattr(module, "functions", {})
+    entry = functions.get(function_name)
+    if entry is None:
+        return
+    # Program: ``f(n) * 1000 + f(n + 1)`` where ``f`` appends to its own
+    # list (A6 probe c983).  Wrong record: the bindings were one map keyed
+    # by (callee, formal), first call wins, so the second call's hoisted
+    # capacity cell was never published and its append reported full
+    # (validation 75).  Rule: each call is its own binding context; a
+    # callee's sequence is respelled once per call path that reaches it.
+    # (function, {value id -> entry value id}) per call path.
+    contexts = [(function_name, {int(value.id): int(value.id) for value in entry.args})]
+    seen = set()
+    position = 0
+    while position < len(contexts):
+        name, aliases = contexts[position]
+        position += 1
+        key = (name, tuple(sorted(aliases.items())))
+        if key in seen or name not in functions:
+            continue
+        seen.add(key)
+        yield name, aliases
         for block in functions[name].blocks.values():
             for instruction in block.instrs:
                 attributes = getattr(instruction, "attributes", None) or {}
@@ -2379,7 +2392,50 @@ def _linked_frame_sequences(module: Any, function_name: str) -> tuple[Any, ...]:
                         callee_aliases.setdefault(int(formal), entry_id)
                 if callee_aliases:
                     contexts.append((str(callee), callee_aliases))
-    return tuple(linked)
+
+
+def _linked_sequence_pointer_cell(module: Any, function_name: str, value_id: int):
+    """Prove a hoisted callee sequence pointer slot in entry storage.
+
+    Program: ``def mk(data): out = bytearray(); for x in data:
+    out.append(x); i = len(out) - 1; return out[i] + 1`` called from
+    ``root`` (issue 773b094f).  Wrong record: ``out``'s column pointer is
+    hoisted into a root formal (``linked_call_frame_storage``), but its
+    pointer-cell proof was looked up only in ``root``'s own sequence table,
+    which never declares ``out``.  A literal index happened to size the arena
+    from the constant address (``out[0]`` -> 1, ``out[2]`` -> 3 pointer
+    cells); a computed index left it unproven
+    (private-root-storage-unproven).  Rule: the callee that declares the
+    sequence proves its pointer slot; the exact call bindings say which
+    entry value is that slot.  Only the pointer cell is sized, never the
+    dynamic payload.
+    """
+
+    from .source_sequence_pointer_cells import (
+        SequencePointerCell, sequence_child_pointer_cell, sequence_pointer_cell,
+    )
+
+    value_id = int(value_id)
+    proofs = []
+    for name, aliases in _entry_call_contexts(module, function_name):
+        if name == function_name:
+            continue
+        for callee_value_id, entry_id in aliases.items():
+            if entry_id != value_id:
+                continue
+            proof = (
+                sequence_pointer_cell(module, name, callee_value_id)
+                or sequence_child_pointer_cell(module, name, callee_value_id)
+            )
+            if proof is not None:
+                proofs.append(proof)
+    if not proofs or len({proof.element_count for proof in proofs}) != 1:
+        return None
+    return SequencePointerCell(
+        value_id,
+        tuple(dict.fromkeys(cell for proof in proofs for cell in proof.proof_cells)),
+        proofs[0].element_count,
+    )
 
 
 def emit_ssa_module_to_c(
@@ -3846,10 +3902,13 @@ def emit_ssa_module_to_c(
                             from .concordance_declarations import (
                                 TENSOR_SOURCE_OWNED_RETURN,
                             )
-                            from .ssa_record_return_state import function_scope_of
+                            from .ssa_record_return_state import function_scope_of, source_owned_result_position
 
                             source_owned = owned_carrier
                             caller_owned = inherited_callers[0]
+                            authored_position = source_owned_result_position(
+                                record.call, source_owned.tensor_id, caller_owned.tensor_id,
+                            )
                             semantic_projections = tuple(
                                 projection for projection in projections
                                 if int(projection.value.id) == caller_owned.tensor_id
@@ -3885,7 +3944,7 @@ def emit_ssa_module_to_c(
                                     and len(semantic_projections)
                                         == len(carrier_projections) == 1
                                     and semantic_projections[0].position
-                                        == carrier_projections[0].position == 0
+                                        == carrier_projections[0].position == authored_position
                                     and semantic_projections[0].address
                                         is carrier_projections[0].address
                                 ):
@@ -5238,6 +5297,22 @@ def emit_ssa_module_to_c(
                 source = addresses.get(source_id)
                 if source is None:
                     source = addresses.get(output_id)
+                if (
+                    source_id in formal_ids
+                    and destination == f"v{source_id}"
+                    and source == destination
+                ):
+                    # Program: free ``use(s: S, hi)`` stores ``s.check`` then
+                    # ``return s.check`` (issue 8a534b86, case 8ff71a32).
+                    # Ret names the resident in/out field formal 2 itself,
+                    # and its output port is that same caller-owned cell.
+                    # Wrong record: the scalar-proof branch below rendered
+                    # the formal's expression -- a span pointer under its
+                    # call rank -- into its own cell, storing the address
+                    # over the written value.  Rule: a formal that still
+                    # lives at its incoming address and is published into
+                    # that address is already published.
+                    continue
                 if (
                     (source is None or source == destination)
                     and destination is not None
@@ -9186,6 +9261,10 @@ def emit_ssa_module_to_c(
                     pointer_cell = sequence_pointer_cell(module, function_name, value_id)
                     if pointer_cell is None:
                         pointer_cell = sequence_child_pointer_cell(module, function_name, value_id)
+                    if pointer_cell is None:
+                        pointer_cell = _linked_sequence_pointer_cell(
+                            module, function_name, value_id,
+                        )
                     if pointer_cell is not None:
                         # The dynamic payload keeps its unknown extent. Only
                         # its exact descriptor's native pointer CELL is sized.
@@ -9286,7 +9365,18 @@ def emit_ssa_module_to_c(
             continue
         if output_id in root_formal_ids and output_id not in owned_storage_names:
             continue
-        if output_id in root_formal_ids and output_id not in set(map(int, watch)):
+        # Program: ``s = S(); return use(s, n)`` where ``use`` writes and
+        # returns ``s.check``.  Wrong record: root returned its private
+        # record-slot formal, the wrapper skipped it as unwatched frame
+        # storage, freed it, and the artifact reported complete with no
+        # buffer carrying the answer.  Rule: a private frame formal that
+        # root RETURNS is a public result; it is copied out like a watched
+        # one.  Other unwatched private formals stay frame business.
+        if (
+            output_id in root_formal_ids
+            and output_id not in set(map(int, watch))
+            and output_id not in returned_values
+        ):
             continue
         if output_id in buffer_order:
             rendered_actuals.append(f"b{buffer_order.index(output_id)}")

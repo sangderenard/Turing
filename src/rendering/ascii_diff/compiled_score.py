@@ -109,6 +109,11 @@ def plastic_classifier(base, weights, decoder, bias):
     return logits.argmax(dim=1)
 
 
+def cold_decoder_update(features, features_transposed, decoder, targets, rate):
+    residual = targets - features @ decoder
+    return decoder + (features_transposed @ residual) * rate
+
+
 def tier_add(weights, correction):
     return weights + correction
 
@@ -162,17 +167,26 @@ def compile_site_graph():
                                          list(shapes), out) for fn, shapes, out in programs}
 
 
-def compile_site_heads(groups, slots):
+def compile_site_heads(groups, slots, pixels=40, fast_features=2, fast_only=False):
     heads = {}
-    for tier, width, count in (("fast", 2, groups), ("refined", 4, slots)):
-        shapes = [(64, 40), (64, 8), (8, width), (40, width), (width, count), (64, count)]
+    for tier, width, count in (("fast", fast_features, groups), ("refined", 4, slots)):
+        if fast_only and tier != "fast":
+            continue
+        shapes = [(64, pixels), (64, 8), (8, width), (pixels, width), (width, count), (64, count)]
         heads[tier+"_encoder"] = _compile_shaped(site_encoder, ("synthesis", "encoder"),
-                                                 [(8, 40), (40, width)], (8, width))
+                                                 [(8, pixels), (pixels, width)], (8, width))
         heads[tier] = _compile_shaped(site_classifier, tuple(inspect.signature(site_classifier).parameters),
                                       shapes, (64,))
-    heads["plastic"] = _compile_shaped(plastic_classifier, tuple(inspect.signature(plastic_classifier).parameters),
-                                       [(64, 8), (64, 8), (8, slots), (64, slots)], (64,))
+    if not fast_only:
+        heads["plastic"] = _compile_shaped(plastic_classifier, tuple(inspect.signature(plastic_classifier).parameters),
+                                           [(64, 8), (64, 8), (8, slots), (64, slots)], (64,))
     return heads
+
+
+def compile_cold_decoder_update(glyph_count):
+    shapes = [(64, 8), (8, 64), (8, glyph_count), (64, glyph_count), (1, 1)]
+    return _compile_shaped(cold_decoder_update, ("features", "features_transposed", "decoder", "targets", "rate"),
+                           shapes, (8, glyph_count))
 
 
 def compile_kernel(pixels, glyph_count, *, classify=False, appearance=False, features=2):

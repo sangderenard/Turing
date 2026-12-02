@@ -4,12 +4,14 @@ import math
 import os
 import time
 
-from .marble_photo import PhotoError, _number, _finite_vectors, _DIGEST, _camera_movements
-from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, apply_lens_selection
+from .marble_photo import PhotoError, _number, _finite_vectors, _DIGEST, _camera_movements, _camera_field
+from .marble_lens_contract import PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, apply_lens_selection
 
-from .marble_camera_back import apply_camera_back
+from .marble_camera_back import apply_camera_back, lens_projection
 
-LEASE_SECONDS = 30
+# Physical lens setup and large scene validation can outlast short network
+# interruptions. Keep an owned live worker long enough for client reconnects.
+LEASE_SECONDS = 15 * 60
 MAX_HISTORY_BYTES = 2 * 1024 * 1024 * 1024
 DEFAULT_RAY_BATCH_SIZE = 8192
 MIN_RAY_BATCH_SIZE = 128
@@ -126,18 +128,76 @@ def update_live(jobs, digest, value):
             for key in ("eye_m", "target_m"):
                 if key in updates:
                     camera[key] = _finite_vectors(updates[key], 3, "camera." + key)
-            for key, bounds in {"fov_degrees": (.001 if updates.get("camera_back", camera.get("camera_back")) is not None else FOV_MIN_DEGREES,100), "focus_distance_m": (FOCUS_MIN_M,FOCUS_MAX_M),
+            if "fov_degrees" in updates:
+                camera["fov_degrees"] = _camera_field(updates["fov_degrees"],
+                    updates.get("camera_back", camera.get("camera_back")) is not None
+                    or updates.get("back_reference_fov_degrees", camera.get("back_reference_fov_degrees")) is not None,
+                    "camera.fov_degrees")
+                # A bare field is a new lens at infinity focus, as in photo poses; a resolved one carries its anchor.
+                if "back_reference_fov_degrees" not in updates:
+                    camera.pop("back_reference_fov_degrees", None)
+            if "lens_extension_m" in updates:
+                extension = _number(updates["lens_extension_m"], 0, math.inf, "camera.lens_extension_m")
+                camera.pop("lens_extension_m", None)
+                if extension:
+                    camera["lens_extension_m"] = extension
+            for key, bounds in {"focus_distance_m": (FOCUS_MIN_M,FOCUS_MAX_M),
                                 "aperture_radius_m": (1e-5,PUPIL_RADIUS_MAX_M)}.items():
                 if key in updates:
                     camera[key] = _number(updates[key], *bounds, "camera." + key)
+            if "optical_mode" in updates:
+                if updates["optical_mode"] not in ("analytical", "compound-four-group", "compound-manifest-four-group"):
+                    raise PhotoError("unsupported live camera optical_mode")
+                camera["optical_mode"] = updates["optical_mode"]
+            if "compound_focal_length_m" in updates:
+                camera["compound_focal_length_m"] = updates["compound_focal_length_m"]
+            for key in ("compound_zoom", "compound_glass"):
+                if key in updates:
+                    camera[key] = updates[key]
             if any(key in updates for key in ("tilt_shift", "lens_tilt")):
                 camera.update(_camera_movements({**camera, **updates}))
+            if "lens_projection" in updates:
+                camera.pop("lens_projection", None)
+                if updates["lens_projection"] != "rectilinear":
+                    camera["lens_projection"] = updates["lens_projection"]
+            try:
+                lens_projection(camera)
+            except ValueError as error:
+                raise PhotoError(str(error)) from None
             try:
                 selection = updates.get("lens_selection", camera.get("lens_selection"))
                 camera = (apply_lens_selection(camera, selection, jobs.spectral_root) if selection is not None
                           else apply_lens_selection(camera, None))
             except (ValueError, OSError) as error:
                 raise PhotoError(str(error)) from None
+            if camera.get("optical_mode") in ("compound-four-group", "compound-manifest-four-group"):
+                if camera["optical_mode"] == "compound-manifest-four-group":
+                    zoom = _number(camera.get("compound_zoom", .5), .5, 1., "camera.compound_zoom")
+                    if "compound_focal_length_m" in updates and "compound_zoom" not in updates:
+                        requested = _number(camera["compound_focal_length_m"], .0825, .11,
+                                            "camera.compound_focal_length_m")
+                        zoom = _number((requested - .055) / .055, .5, 1., "camera.compound_zoom")
+                    focal = .055 + .055 * zoom
+                    if "compound_zoom" in updates and "compound_focal_length_m" not in updates:
+                        camera["compound_focal_length_m"] = focal
+                    if abs(_number(camera.get("compound_focal_length_m", focal), .0825, .11,
+                                   "camera.compound_focal_length_m") - focal) > 1e-7:
+                        raise PhotoError("live compound focal length and original zoom disagree")
+                    glass = camera.get("compound_glass", "BK7")
+                    if glass not in ("BK7", "SiO2"):
+                        raise PhotoError("live camera.compound_glass must be BK7 or SiO2")
+                    camera.update(compound_zoom=zoom, compound_glass=glass)
+                else:
+                    focal = _number(camera.get("compound_focal_length_m", .0493781064), .035, .085,
+                                    "camera.compound_focal_length_m")
+                camera["compound_focal_length_m"] = focal
+                camera["fov_degrees"] = math.degrees(2 * math.atan(.0336 / (2 * focal)))
+                if config.get("transport") != "fixed:3" or camera["focus_distance_m"] < .1:
+                    raise PhotoError("live compound-four-group requires fixed:3 and focus at least 0.1 m")
+                if camera["aperture_radius_m"] > focal / (2 * 4.01) + 1e-10:
+                    raise PhotoError("live compound-four-group stop cannot open beyond f/4.01")
+                if camera.get("lens_selection") is not None or camera.get("camera_back") is not None or camera.get("aperture_blades") or any(camera.get("lens_tilt", (0,0))):
+                    raise PhotoError("live compound-four-group uses its physical film and circular stop")
             if sum((a-b)**2 for a,b in zip(camera["eye_m"],camera["target_m"])) < 1e-12:
                 raise PhotoError("live camera eye and target must differ")
             if not isinstance(value.get("live", {}), dict):
@@ -154,6 +214,9 @@ def update_live(jobs, digest, value):
                                            settings["aspect"], updates.get("back_reference_fov_degrees"))
             except ValueError as error:
                 raise PhotoError(str(error)) from None
+            if camera.get("optical_mode") in ("compound-four-group", "compound-manifest-four-group"):
+                focal = camera["compound_focal_length_m"]
+                camera["fov_degrees"] = math.degrees(2 * math.atan(.0336 / (2 * focal)))
             next_control.update(camera=camera, live=settings, revision=revision)
         next_control["expires_at"] = time.time() + LEASE_SECONDS
         temporary = directory / "live-control.json.tmp"

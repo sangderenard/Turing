@@ -4,24 +4,26 @@
 let refiner, spec, normalized, models, centers, banks, masks;
 let fastHead, state, current, lists, sweep, learned, groupCursor=0, lastRows;
 let remaining=0, completed=false,step=0,decayPercent=0.5;
+let cold=false,coldTeacher,coldEncoder,coldDecoder,coldBias;
 const tiers=['fast','refined','plastic'];
 
 async function initialize(message){
-  spec=message.spec;normalized=new Float32Array(decodeAscii(message.normalized).buffer);
-  models=Object.fromEntries(await Promise.all(Object.entries(spec.plastic.kernels).map(async ([key,k])=>[key,await bindSiteKernel(k)])));
+  spec=message.spec;cold=!!message.cold;normalized=new Float32Array(decodeAscii(message.normalized).buffer);
+  const kernels={...spec.plastic.kernels,...(cold?spec.cold.kernels:{})};
+  models=Object.fromEntries(await Promise.all(Object.entries(kernels).filter(([key])=>key!=='teacher').map(async ([key,k])=>[key,await bindSiteKernel(k)])));
   const synthesis=decodeWeights(spec.plastic.synthesis);
-  refiner=await bindAsciiRefiner(spec,40,message.groups,bindSiteHead(models.refined,models.refined_encoder,synthesis));
+  if(!cold)refiner=await bindAsciiRefiner(spec,spec.pixels,message.groups,bindSiteHead(models.refined,models.refined_encoder,synthesis));
   const {project,mask_bias,site_accept}=models;
   project.v[1].set(decodeWeights(spec.plastic.axes));
   mask_bias.v[1].fill(-.5);
   // A positive current-frame squared-error reduction votes for the challenger.
   for(let k=0;k<8;k++)site_accept.v[3][k*2+1]=1;
   masks=decodeAscii(spec.atlas);
-  const count=masks.length/40, intercept=new Float64Array(count);
+  const count=masks.length/spec.pixels, intercept=new Float64Array(count);
   centers=new Float64Array(count*8);
   for(let start=0;start<count;start+=64){
     const n=Math.min(64,count-start);
-    for(let i=0;i<n*40;i++)project.v[0][i]=normalized[masks[start*40+i]];
+    for(let i=0;i<n*spec.pixels;i++)project.v[0][i]=normalized[masks[start*spec.pixels+i]];
     project.run();mask_bias.v[0].set(project.out);mask_bias.run();
     centers.set(project.out.subarray(0,n*8),start*8);
     intercept.set(mask_bias.out.subarray(0,n),start);
@@ -35,10 +37,16 @@ async function initialize(message){
     }
     return {ids,decoder,bias};
   });
-  const seed=message.fast;
+  const seed=cold?spec.cold:spec.fast;
   const encoder=decodeWeights(seed.encoder),decoder=decodeWeights(seed.decoder);
   fastHead=bindSiteHead(models.fast,models.fast_encoder,synthesis);
   fastHead.bind([encoder,decoder],decodeWeights(seed.bias));
+  if(cold){
+    coldEncoder=encoder;coldDecoder=decoder;coldBias=decodeWeights(seed.bias);
+    const teacher=spec.cold.kernels.teacher;
+    coldTeacher=await bindAsciiClassifier(teacher.wasm,teacher.entry,teacher.reserved,8,[8*message.groups],message.groups);
+    coldTeacher.bind([decodeWeights(spec.cold.teacherWeights)],decodeWeights(spec.cold.teacherBias));
+  }
   models.tier_loss.v[2].fill(1);
   lastRows=new Int32Array(banks.length).fill(-1);
   const coarseCenters=new Float64Array(banks.length*8);
@@ -82,14 +90,8 @@ function glyphBatch(view,rows,id){
 }
 
 function pixels(view,rows){
-  for(let i=0;i<rows.length;i++)for(let j=0;j<40;j++)
-    view[i*40+j]=normalized[current.packed[rows[i]*40+j]];
-}
-
-function decay(){
-  models.decay_site_weights.v[1].fill(decayPercent);
-  for(const bank of state.weights)decayBank(models.decay_site_weights,bank);
-  self.postMessage({type:'decay',percent:decayPercent});
+  for(let i=0;i<rows.length;i++)for(let j=0;j<spec.pixels;j++)
+    view[i*spec.pixels+j]=normalized[current.packed[rows[i]*spec.pixels+j]];
 }
 
 function projectTargets(rows){
@@ -123,19 +125,31 @@ function plasticForward(rows,bank){
   for(let i=0;i<rows.length;i++)state.best[rows[i]]=keep[i]===1n?proposed[i]:incumbent[i];
 }
 
+function coldRefinedForward(rows,bank){
+  const select=models.plastic;
+  select.v[2].set(bank.decoder);select.v[3].set(bank.bias);
+  for(let start=0;start<rows.length;start+=64){
+    const batch=rows.slice(start,start+64);
+    glyphBatch(select.v[0],batch,r=>bank.ids[0]);
+    gather(select.v[1],state.weights[1],batch,8);select.run();
+    for(let i=0;i<batch.length;i++)state.refined[batch[i]]=bank.ids[Number(select.out[i])];
+  }
+}
+
 function rerender(rows){
   pixels(fastHead.patches,rows);
   fastHead.run(state.weights[0],rows,0,rows.length);
   const previous=rows.map(r=>state.refined[r]),routes=rows.map((r,i)=>Number(fastHead.winners[i]));
   const better=improved(rows,rows.map(r=>banks[current.groups[r]].ids[0]),routes.map(g=>banks[g].ids[0]));
-  const routed=new Map();refiner.reset();
+  const routed=new Map();if(!cold)refiner.reset();
   for(let i=0;i<rows.length;i++){
     const row=rows[i],group=better[i]===1n?routes[i]:current.groups[row];
-    current.groups[row]=group;refiner.queue(group,row);
+    current.groups[row]=group;if(!cold)refiner.queue(group,row);
     if(!routed.has(group))routed.set(group,[]);
     routed.get(group).push(row);
   }
-  refiner.apply(current.packed,normalized,state.refined,state.weights[1]);
+  if(cold){for(const [group,members] of routed)coldRefinedForward(members,banks[group]);}
+  else refiner.apply(current.packed,normalized,state.refined,state.weights[1]);
   const keep=improved(rows,previous,rows.map(r=>state.refined[r]));
   for(let i=0;i<rows.length;i++)if(keep[i]===0n)state.refined[rows[i]]=previous[i];
   for(const [group,members] of routed)plasticForward(members,banks[group]);
@@ -144,19 +158,19 @@ function rerender(rows){
 function begin(frame){
   if(!state||current.width!==frame.width||current.height!==frame.height)state=createState(frame.groups.length);
   current=frame;sweep=0;step=0;learned=0;completed=false;
-  decay();
-  const all=banks.map(()=>[]);refiner.reset();
+  const all=banks.map(()=>[]);if(!cold)refiner.reset();
   for(let row=0;row<frame.groups.length;row++){
-    const group=frame.groups[row];all[group].push(row);refiner.queue(group,row);
+    const group=frame.groups[row];all[group].push(row);if(!cold)refiner.queue(group,row);
     let changed=!state.bytes;
-    for(let j=row*40;!changed&&j<(row+1)*40;j++)changed=frame.packed[j]!==state.bytes[j];
+    for(let j=row*spec.pixels;!changed&&j<(row+1)*spec.pixels;j++)changed=frame.packed[j]!==state.bytes[j];
     if(changed){
       state.trained[row]=state.settled[row]=state.targetValid[row]=0;
       state.stalls.fill(0,row*3,row*3+3);
     }else if(state.trained[row])learned++;
   }
   state.bytes=frame.packed;
-  refiner.apply(frame.packed,normalized,state.refined,state.weights[1]);
+  if(cold){for(let group=0;group<all.length;group++)if(all[group].length)coldRefinedForward(all[group],banks[group]);}
+  else refiner.apply(frame.packed,normalized,state.refined,state.weights[1]);
   sendImage('refined',state.refined);
   for(let row=0;row<frame.groups.length;row++)if(!state.targetValid[row])state.best[row]=state.refined[row];
   lists=all.map(rows=>rows.filter(row=>!state.settled[row]));
@@ -173,7 +187,7 @@ function startSweep(){
   }
   if(!remaining){
     completed=true;self.postMessage({type:'settled',id:current.id,learned,visits:state.visits.slice()});
-  }else if(sweep)decay();
+  }
 }
 
 function train(rows){
@@ -182,6 +196,19 @@ function train(rows){
     site_activity:activity,site_edge:edge}=models;
   const n=rows.length,glyphs=[r=>banks[current.groups[r]].ids[0],r=>state.refined[r],r=>state.best[r]];
   projectTargets(rows);
+  if(cold){
+    const fit=models.fit,n=rows.length,groups=banks.length;
+    fit.v[0].fill(0);gather(fit.v[0],state.target,rows,8);
+    fit.v[1].fill(0);
+    for(let i=0;i<n;i++)for(let k=0;k<8;k++)fit.v[1][k*64+i]=fit.v[0][i*8+k];
+    coldTeacher.patches.set(fit.v[0]);coldTeacher.run();
+    fit.v[2].set(coldDecoder);fit.v[3].fill(0);
+    for(let i=0;i<n;i++)fit.v[3][i*groups+Number(coldTeacher.winners[i])]=1;
+    fit.v[4][0]=0.4/64;fit.run();coldDecoder.set(fit.out);
+    fastHead.bind([coldEncoder,coldDecoder],coldBias);
+    const updated=coldDecoder.slice();
+    self.postMessage({type:'coldDecoder',decoder:updated},[updated.buffer]);
+  }
   const routes=new Map();
   for(const row of rows){
     const group=current.groups[row];
@@ -239,15 +266,21 @@ function train(rows){
     if(previous)kernel.v[2].set(previous);
     kernel.run();previous=kernel.out;
     gather(update.v[0],state.weights[t],rows,8);update.v[1].set(previous);update.run();
-    scatter(state.weights[t],update.out,rows,8);
+    if(t===2){
+      const decay=models.decay_site_weights;
+      decay.v[0].set(update.out);decay.v[1].fill(decayPercent);decay.run();
+      scatter(state.weights[t],decay.out,rows,8);
+    }else scatter(state.weights[t],update.out,rows,8);
   }
   return selected;
 }
 
-function work(id,deadline,paced=false){
+function work(id,allowanceMs,paced=false,catchup=false){
+  const started=performance.now();let batches=0,updates=0;
   try{
-    deadline=Math.min(deadline,performance.timeOrigin+performance.now()+4);
-    while(current?.id===id&&!completed&&performance.timeOrigin+performance.now()<deadline){
+    const deadline=started+Math.max(0,Math.min(12,allowanceMs));
+    while(current?.id===id&&!completed&&performance.now()<deadline){
+      batches++;
       while(!lists[groupCursor].left)groupCursor=(groupCursor+1)%lists.length;
       const group=groupCursor,queue=lists[group];
       groupCursor=(groupCursor+1)%lists.length;
@@ -255,6 +288,7 @@ function work(id,deadline,paced=false){
       const rows=queue.slice(queue.next,queue.next+n);
       const selected=train(rows);
       if(selected){
+        updates++;
         step++;
         const trained=rows.filter((_,i)=>selected[i]>=0);
         const before=rows.map(row=>[current.groups[row],state.refined[row],state.best[row]]);
@@ -281,14 +315,14 @@ function work(id,deadline,paced=false){
         sendImage('plastic',state.best);break;
       }
     }
-  }finally{self.postMessage({type:'budgetDone'});}
+  }finally{self.postMessage({type:'budgetDone',id,currentId:current?.id,completed,catchup,batches,updates,elapsedMs:performance.now()-started});}
 }
 
 self.onmessage=async ({data})=>{
   try{
     if(data.type==='init')await initialize(data);
-    else if(data.type==='decayRate')decayPercent=data.percent;
+    else if(data.type==='decayRate')decayPercent=Math.max(0.1,Math.min(100,data.percent));
     else if(data.type==='frame')begin(data);
-    else if(data.type==='budget')work(data.id,data.deadline,data.paced);
+    else if(data.type==='budget')work(data.id,data.allowanceMs,data.paced,data.catchup);
   }catch(error){self.postMessage({type:'error',message:error.message});}
 };

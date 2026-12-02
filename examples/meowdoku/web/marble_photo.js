@@ -411,6 +411,8 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   return buffer;
 }
 
+// Transient upload answers: the server is busy, restarting or timed the request out.
+export const PHOTO_TRANSIENT_STATUS = Object.freeze([408, 429, 502, 503, 504]);
 export function createMarblePhoto(doc = document, currentCamera = null, prepareExposure = null, fieldView = null, exposureClock = null, cameraTriggerGraph = null, cameraTriggerGenerators = null) {
   const $ = (id) => doc.getElementById(id);
   const lensControls = createStudioLensControls(doc);
@@ -428,7 +430,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     retouchParams: { exposure: 0, gamma: 1, red: 1, green: 1, blue: 1, whitebalance: 0, tint: 0, intensity: 1,
       display_look: "reference", spectral_look: "compressed", normalization: "auto99", normalization_white: 1, normalization_percentile: 99, tone_curve: "exponential",
       saturation: 1, vibrance: 0, black_point: 0,
-      firefly_filter: false, firefly_threshold: 8, firefly_strength: 1 } };
+      firefly_filter: false, firefly_threshold: 8, firefly_strength: 1,
+      edge_smoothing: false, edge_smoothing_strength: .5 } };
   const snapshotToggle = $("photo-auto-snapshot");
   const autoSnapshot = () => typeof prepareExposure === "function" && snapshotToggle?.checked;
   let starting = false;
@@ -496,7 +499,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
   // works identically mid-exposure or after completion.
   const retouchFields = ["exposure", "gamma", "red", "green", "blue", "whitebalance", "tint", "intensity"];
   const colorFields = {saturation: [0, 2], vibrance: [-1, 1], black_point: [0, .5]};
-  const filterFields = {firefly_threshold: [2, 64, 1], firefly_strength: [0, 1, 100]};
+  const filterFields = {firefly_threshold: [2, 64, 1], firefly_strength: [0, 1, 100], edge_smoothing_strength: [0, 1, 100]};
   const spectralSelect = doc.createElement("select");
   spectralSelect.id = "retouch-spectral-look";
   for (const [value, label] of [["compressed", "Compressed full spectrum (365–940 nm)"],
@@ -510,14 +513,14 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
   spectralLabel.append(spectralSelect);
   $("retouch-display-look")?.closest?.("label")?.after?.(spectralLabel);
   const displayFields = ["display_look", "spectral_look", "normalization", "normalization_white", "normalization_percentile", "tone_curve", ...Object.keys(colorFields),
-    "firefly_filter", ...Object.keys(filterFields)];
+    "firefly_filter", "edge_smoothing", ...Object.keys(filterFields)];
   const displayControl = (field) => $(`retouch-${field.replaceAll("_", "-")}`);
   const syncRetouchDisplayControls = (values = false) => {
     for (const field of displayFields) {
       const node = displayControl(field);
       if (!node) continue;
       if (values) {
-        if (field === "firefly_filter") node.checked = state.retouchParams[field];
+        if (field === "firefly_filter" || field === "edge_smoothing") node.checked = state.retouchParams[field];
         else node.value = String(field in colorFields ? Math.round(state.retouchParams[field] * 100) :
           field in filterFields ? state.retouchParams[field] * filterFields[field][2] : state.retouchParams[field]);
       }
@@ -537,7 +540,9 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
         (field === "normalization_white" && state.retouchParams.normalization !== "manual") ||
         (field === "normalization_percentile" && !["percentile", "specular"].includes(state.retouchParams.normalization)) ||
         (["tone_curve", "display_look"].includes(field) && state.retouchParams.normalization === "specular") ||
-        (field in filterFields && !state.retouchParams.firefly_filter);
+        (field in filterFields && !state.retouchParams[field === "edge_smoothing_strength" ? "edge_smoothing" : "firefly_filter"]) ||
+        (field === "edge_smoothing" && !state.photoComplete) ||
+        (field === "edge_smoothing_strength" && !state.photoComplete);
     }
     const summary = $("retouch-display-summary");
     if (summary) summary.textContent = !state.hasColorProfile ?
@@ -545,7 +550,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       `Display look: ${state.retouchParams.display_look === "color_priority" ? "Color priority (custom, preserves highlight color)" : "Reference (luminance priority)"}. Selected: ${state.retouchParams.normalization === "manual" ? `manual scene-linear white ${state.retouchParams.normalization_white}` :
         state.retouchParams.normalization === "auto99" ? "automatic 99th-percentile white" :
         `${state.retouchParams.normalization === "specular" ? "specular shot: " : ""}${state.retouchParams.normalization_percentile}th-percentile white`}; ${state.retouchParams.tone_curve === "linear" ? "linear luminance" :
-        "exponential luminance"}${state.retouchParams.normalization === "specular" ? "; highlights above the selected white clip in the display" : ""}. Black point ${state.retouchParams.black_point.toFixed(2)} of normalized white before tone; saturation ${state.retouchParams.saturation.toFixed(2)}; vibrance ${state.retouchParams.vibrance.toFixed(2)}. Isolated-highlight filter ${state.retouchParams.firefly_filter ? `on: threshold ${state.retouchParams.firefly_threshold}×; strength ${state.retouchParams.firefly_strength.toFixed(2)}` : "off"}. Artistic linear-sRGB controls, not a calibrated or perceptually uniform colour adjustment. Then gamut compression and one sRGB transfer. Raw sensor values stay unchanged.`;
+        "exponential luminance"}${state.retouchParams.normalization === "specular" ? "; highlights above the selected white clip in the display" : ""}. Black point ${state.retouchParams.black_point.toFixed(2)} of normalized white before tone; saturation ${state.retouchParams.saturation.toFixed(2)}; vibrance ${state.retouchParams.vibrance.toFixed(2)}. Isolated-highlight filter ${state.retouchParams.firefly_filter ? `on: threshold ${state.retouchParams.firefly_threshold}×; strength ${state.retouchParams.firefly_strength.toFixed(2)}` : "off"}. Finished-HDR edge smoothing ${state.retouchParams.edge_smoothing ? `on: strength ${state.retouchParams.edge_smoothing_strength.toFixed(2)}` : "off"}. Artistic linear-sRGB controls, not a calibrated or perceptually uniform colour adjustment. Then gamut compression and one sRGB transfer. Raw sensor values stay unchanged.`;
   };
   const readRetouchDisplayControls = () => {
     if (!state.hasColorProfile) return;
@@ -576,7 +581,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       }
       colors[field] = value;
     }
-    const filter = {firefly_filter: displayControl("firefly_filter")?.checked ?? state.retouchParams.firefly_filter};
+    const filter = {firefly_filter: displayControl("firefly_filter")?.checked ?? state.retouchParams.firefly_filter,
+      edge_smoothing: state.photoComplete && (displayControl("edge_smoothing")?.checked ?? state.retouchParams.edge_smoothing)};
     for (const [field, [min, max, scale]] of Object.entries(filterFields)) {
       const input = displayControl(field);
       const value = input ? (input.value.trim() === "" ? NaN : Number(input.value) / scale) : state.retouchParams[field];
@@ -607,7 +613,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     state.retouchParams = { exposure: baked?.exposure??0, gamma: displayGamma || 1, red: 1, green: 1, blue: 1,
       whitebalance: 0, tint: 0, intensity: 1, display_look: "reference", spectral_look: baked?.spectral_look??"compressed", normalization: baked?.normalization??"auto99", normalization_white: 1, normalization_percentile: baked?.normalization_percentile??99, tone_curve: baked?.tone_curve??"exponential",
       saturation: 1, vibrance: 0, black_point: 0,
-      firefly_filter: false, firefly_threshold: 8, firefly_strength: 1 };
+      firefly_filter: false, firefly_threshold: 8, firefly_strength: 1,
+      edge_smoothing: false, edge_smoothing_strength: .5 };
   };
   const invalidateRetouch = () => {
     state.retouchRevision++;
@@ -859,7 +866,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     const requestNumber = ++state.statusRequest;
     const revision = state.retouchRevision;
     try {
-      const response = await fetch(`/api/marble_photo?digest=${digest}`, { cache: "no-store" });
+      // A status read that hangs is abandoned and the next tick asks again.
+      const response = await fetch(`/api/marble_photo?digest=${digest}`, { cache: "no-store", signal: AbortSignal.timeout(60000) });
       const value = await response.json();
       if (!response.ok) throw new Error(value.error || `photo status HTTP ${response.status}`);
       if (!current() || requestNumber < state.appliedStatusRequest) return;
@@ -872,6 +880,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       syncRetouchProfile(value);
       state.previewHdr = value.hdr || null;
       state.photoComplete = value.state === "complete";
+      syncRetouchDisplayControls();
       if (value.display_gamma != null) state.displayGamma = value.display_gamma;
       renderFrames(value.frames || [], digest);
       let laneGallery=$('photo-lane-gallery');
@@ -977,7 +986,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     } catch (error) {
       if (!current()) return;
       if (retouchRequest) throw error;
-      status(state.retouchError || `Photo status unavailable: ${error.message || error}`);
+      status(state.retouchError || `Photo status unavailable (${error.name === "TimeoutError" ? "timed out" : error.message || error}); retrying. The exposure continues on the server.`);
     } finally {
       // An older live read may lose to the one-shot retouch read. It still
       // owns the next polling tick while the exposure remains active.
@@ -1090,9 +1099,30 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     clearFrames();
     showGeometryDiagnostic(doc, null);
     status(`Uploading ${geometry.triangleCount.toLocaleString()} captured triangles…`);
-    const response = await fetch("/api/marble_photo", { method: "POST",
-      headers: { "Content-Type": "application/octet-stream" }, body });
-    const value = await response.json().catch(() => ({}));
+    // The same scene always names the same job, so a repeated upload rejoins it. A failed or
+    // hung upload, or a busy or restarting server, is tried again until it is accepted or
+    // the exposure is canceled.
+    let uploadCanceled = false;
+    recordingCancel = () => { uploadCanceled = true; }; setButtons();
+    let response, value;
+    try {
+      for (let attempt = 1; ; attempt++) {
+        if (uploadCanceled) throw new Error("Exposure upload canceled.");
+        try {
+          response = await fetch("/api/marble_photo", { method: "POST",
+            headers: { "Content-Type": "application/octet-stream" }, body, signal: AbortSignal.timeout(600000) });
+          value = await response.json().catch(() => ({}));
+          if (!PHOTO_TRANSIENT_STATUS.includes(response.status)) break;
+        } catch (error) {
+          if (!(error instanceof TypeError) && error.name !== "TimeoutError" && error.name !== "AbortError") throw error;
+        }
+        if (uploadCanceled) throw new Error("Exposure upload canceled.");
+        const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt - 1, 5));
+        status(`Exposure upload ${response ? `HTTP ${response.status}` : "timed out or lost its connection"} (attempt ${attempt}); retrying in ${Math.ceil(delay / 1000)} s.`);
+        response = undefined;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    } finally { recordingCancel = null; setButtons(); }
     if (!response.ok) throw new Error(value.error || `photo HTTP ${response.status}`);
     if (!hexDigest.test(value.digest)) throw new Error("photo server returned no digest");
     state.jobDigest = state.lastDigest = value.digest; const generation = ++state.generation;
@@ -1180,7 +1210,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       Object.assign(state.retouchParams, proposal.params);
       syncRetouchSliders();queueRetouch(true);
     },
-    applyLensCamera: lensControls.applyCamera, lensFov: lensControls.fov,
+    applyLensCamera: lensControls.applyCamera, lensFov: lensControls.fov, lensFocalLength: lensControls.focalLength, lensProjection: lensControls.projection,
     lensMinimumFocus: lensControls.minimumFocus, focusLensAt: lensControls.focusAt,
     filmResponse: () => filmResponse?.getState() ?? normalizeFilmResponse() };
 }

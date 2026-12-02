@@ -415,6 +415,16 @@ def settle_call_result_types(functions, emit_outputs, function_values):
                         page = book.page(TENSOR_SOURCE_OWNED_RETURN)
                         origin = pointer_origins.get(id(item.args[0]))
                         call = None if origin is None else aggregate_calls.get(origin[0])
+                        outputs = () if call is None else tuple(call.attributes.get('output_ids', ()))
+                        positions = () if call is None else tuple(call.attributes.get('output_positions', ()))
+                        if origin is None:
+                            logical_id = None
+                        elif isinstance(origin[1], tuple) and origin[1][0] == 'source':
+                            logical_id = origin[1][1]
+                        elif len(outputs) == len(positions) and positions.count(origin[1]) == 1:
+                            logical_id = outputs[positions.index(origin[1])]
+                        else:
+                            logical_id = None
                         carrier_rows = tuple(
                             row for row in page.rows()
                             if (
@@ -423,12 +433,12 @@ def settle_call_result_types(functions, emit_outputs, function_values):
                                 and call is not None
                                 and int(row[2]) == int(call.res.id)
                                 and str(call.attributes.get('callee')) == row[3]
-                                and origin[1] == ('source', int(page.latest(row)[4]))
+                                and logical_id == int(page.latest(row)[4])
                                 and int(page.latest(row)[2]) == int(item.res.id)
                             ) or (
                                 row[3] == caller.name
                                 and call is not None
-                                and origin[1] == ('source', int(row[4]))
+                                and logical_id == int(row[4])
                                 and int(page.latest(row)[0]) == int(item.res.id)
                             )
                         )
@@ -437,9 +447,7 @@ def settle_call_result_types(functions, emit_outputs, function_values):
                             or str(item.res.dtype) != 'ptr'
                             or _row_physical(caller, item.res).get('physical_dtype') != 'ptr'
                             or call is None
-                            or int(origin[1][1]) not in tuple(map(
-                                int, call.attributes.get('output_ids', ()),
-                            ))
+                            or logical_id not in outputs
                         ):
                             raise ValueError(
                                 'source-owned aggregate carrier lacks exact ptr receipt'
