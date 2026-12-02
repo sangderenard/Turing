@@ -609,7 +609,16 @@ class OAuthMCP:
         with lock:
             answer = server.handle(message)
         if guest and isinstance(answer, dict) and message.get("method") == "initialize" and "result" in answer:
-            answer["result"]["instructions"] += (" This is a seven-day preview with no signup or password. "
+            # A guest preview belongs to this MCP session only: every initialize on
+            # /mcp/guest creates a new preview account, and a session idle for
+            # MCP_SESSION_IDLE seconds (or a server restart) is dropped, so the
+            # client's next initialize is a different account (ticket 8d35eda1).
+            answer["result"]["instructions"] += (" This is a preview with no signup or password. Its identity "
+                                                    "lasts only as long as this MCP session: a new connection, a "
+                                                    f"pause longer than {int(MCP_SESSION_IDLE // 60)} minutes or a "
+                                                    "server restart starts a new, empty preview, which cannot read "
+                                                    "the earlier one's scratch files. Keep durable work in "
+                                                    "newsletter_submit or guest_post_submit (both queued for review). "
                                                     "Use guest_tasks and guest_test_submit; three distinct answers "
                                                     "must be accepted before guest_post_submit queues opinions. "
                                                     "Pending text is private until an operator approves it. "
