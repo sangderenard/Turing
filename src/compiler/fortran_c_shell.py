@@ -7365,10 +7365,10 @@ def _merge_conditional_value_type_abi_arm(
     )
 
 
-def _bind_call_result_span_sources(book, arm, canonical, shape_scope):
-    """Retain the caller's resolved return shape alongside the callee arm."""
+def _bind_linked_span_sources(book, arm, canonical, shape_scope):
+    """Retain the physical span's resolved local input or call result."""
     from .concordance_declarations import CANONICAL_VALUE, CALLSITE_RETURN_SPECIALIZATION_PAGE
-    from .identity_concordance import SHAPE_STATE_PAGE
+    from .identity_concordance import SHAPE_EDGE_PAGE, SHAPE_STATE_PAGE
 
     if canonical is None or canonical.page != CANONICAL_VALUE:
         return arm
@@ -7381,6 +7381,24 @@ def _bind_call_result_span_sources(book, arm, canonical, shape_scope):
         return arm
     _, descriptor, edge = state_fact
     if tuple(descriptor[:4]) != (tuple(arm.shape), arm.dtype, arm.rank, arm.metadata_state):
+        return arm
+    # _verified(octets, ...) receives its caller's int64 tensor. The linked
+    # arm cites the original factory; the input's own tensor-descriptor
+    # edge proves this very formal has the same span. Without the local
+    # evidence the payload classifier mints an unbound variant row for it.
+    if edge == (
+        shape_scope, value_id, shape_scope, ("descriptor_root", value_id),
+        "graph_tensor_descriptor", "input", "root",
+    ):
+        root = book.latest_ref(SHAPE_EDGE_PAGE, edge)
+        if (
+            root is not None
+            and root in {source for source, _ in book.edges_into(state)}
+            and canonical in {source for source, _ in book.edges_into(root)}
+        ):
+            return replace(arm, source_cells=tuple(dict.fromkeys((
+                *arm.source_cells, canonical, root, state,
+            ))))
         return arm
     if edge[:2] != state.row or edge[3:] != (
         ("return",), "callsite_return_specialization", "call_result", "return",
@@ -29730,7 +29748,7 @@ def _class_surface_ssa_program(
                 if (len(physical_alternatives) == 1
                         and physical_alternatives[0].storage == "span"
                         and physical_alternatives[0].metadata_state == "dynamic"):
-                    physical_alternatives = (_bind_call_result_span_sources(
+                    physical_alternatives = (_bind_linked_span_sources(
                         shape_identity_book, physical_alternatives[0],
                         _identity_cell(planned_graph, int(value_id)),
                         _abi_shape_scope_of(planned_graph),

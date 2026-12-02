@@ -15,6 +15,45 @@ from src.compiler.identity_concordance import (
 from src.compiler.precompile_to_ssa import _concordant_span_payload_exclusion
 
 
+@pytest.mark.parametrize("poison", (None, "wrong_identity", "wrong_rank", "wrong_operation"))
+def test_linked_formal_span_cites_its_own_input_descriptor(poison):
+    from src.compiler.fortran_c_shell import _bind_linked_span_sources
+
+    book, token = begin_identity_book()
+    try:
+        scope = ("verified_reads", 6)
+        shapes = ("verified_shape", 5)
+        canonical, factory = (
+            book.post(CANONICAL_VALUE, row, ("authored",), stage=INGESTION,
+                      provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD)
+            for row in ((scope, 3), (("factory_reads", 15), 7))
+        )
+        state = ((), "int64", 1, "dynamic", None)
+        record_shape_transformation(
+            shapes, ("descriptor_root", 3), shapes, 3,
+            stage="graph_tensor_descriptor",
+            operation="Indexed" if poison == "wrong_operation" else "input",
+            role="root", source_state=None, target_state=state,
+            source_cells=(factory if poison == "wrong_identity" else canonical,),
+        )
+        arm = ValueTypeABIAlternative(
+            "AbstractTensor", "span", "int64", (),
+            2 if poison == "wrong_rank" else 1, (), (factory,),
+            metadata_state="dynamic",
+        )
+        bound = _bind_linked_span_sources(book, arm, canonical, shapes)
+        assert factory in bound.source_cells
+        book.post(
+            VALUE_TYPE_ABI, (scope, 3), ValueTypeABIFact((arm.identity,), (), (bound,)),
+            stage=INGESTION, provenance=Derived(bound.source_cells), mode=Mode.CONCORD,
+        )
+        assert _concordant_span_payload_exclusion(book, scope, shapes, "verified", 3) is (
+            poison is None
+        )
+    finally:
+        end_identity_book(token)
+
+
 def test_linked_factory_call_retains_both_callee_and_caller_span_sources():
     from src.common.tensors.compression.octet_lz import _tensor
     from src.compiler.concordance_declarations import CALLSITE_RETURN_SPECIALIZATION_PAGE
