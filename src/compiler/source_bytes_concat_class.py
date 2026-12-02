@@ -40,7 +40,8 @@ def _class_matches_operand(book, class_cell, operand):
                     current.row, current.column,
                 )
                 if (cause.row != current.row or not isinstance(result, tuple)
-                        or len(result) != 3 or result[1:] != claimed_class[:2]):
+                        or len(result) != 3 or not isinstance(claimed_class, tuple)
+                        or result[1:] != claimed_class[:2]):
                     return False
                 scope, call_id = cause.row
                 calls = tuple(

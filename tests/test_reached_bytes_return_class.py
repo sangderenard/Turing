@@ -71,15 +71,19 @@ def root(data: bytes) -> bytes:
 
     # A forged class result retains its call/address/return edges and must
     # still fail the exact result audit.
+    from src.compiler.concordance_declarations import REDUCTION
+    from src.compiler.identity_concordance import Derived, Mode
+
     page = book.page(SOURCE_CALL_RESULT_IDENTITY)
     target = reached[0]
-    key = (target.row, target.column)
-    original = page.cells[key]
-    page.cells[key] = (original[0], "builtins.int", 1)
-    try:
-        assert CorrelationTable._source_eager_bytes_return_findings(module)
-    finally:
-        page.cells[key] = original
+    original = page.cell(target.row, target.column)
+    causes = tuple(parent for parent, _ in book.edges_into(target))
+    book.post(
+        SOURCE_CALL_RESULT_IDENTITY, target.row,
+        (original[0], "builtins.int", 1),
+        stage=REDUCTION, provenance=Derived(causes), mode=Mode.REVISE,
+    )
+    assert CorrelationTable._source_eager_bytes_return_findings(module)
 
 
 def test_single_output_does_not_hide_another_authored_return():
