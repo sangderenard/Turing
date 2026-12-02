@@ -1,7 +1,8 @@
 """Publish the class of exact authored bytes additions before planning."""
 
 from .concordance_declarations import (
-    CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS, SOURCE_VALUE_CLASS,
+    CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS, SOURCE_ACTIVITY_SCOPE,
+    SOURCE_CALL_RESULT_IDENTITY, SOURCE_VALUE_CLASS,
 )
 from .identity_concordance import Derived
 from .source_evidence_resolver import ClassEvidence, require_class
@@ -30,6 +31,31 @@ def _class_matches_operand(book, class_cell, operand):
         for cause, _stage in book.edges_into(current):
             if cause.page == SOURCE_VALUE_CLASS:
                 pending.append(cause)
+            elif cause.page == SOURCE_CALL_RESULT_IDENTITY:
+                # In _header(...) + dictionary the class comes through the
+                # call receipt. Its callee's return proves the type, but the
+                # caller's canonical Call owns this operand.
+                result = book.page(cause.page).cell(cause.row, cause.column)
+                claimed_class = book.page(current.page).cell(
+                    current.row, current.column,
+                )
+                if (cause.row != current.row or not isinstance(result, tuple)
+                        or len(result) != 3 or result[1:] != claimed_class[:2]):
+                    return False
+                scope, call_id = cause.row
+                calls = tuple(
+                    call for call, _ in book.edges_into(cause)
+                    if call.page == CANONICAL_VALUE and call.row[1] == call_id
+                    and book.page(SOURCE_ACTIVITY_SCOPE).latest(
+                        (call.row[0],),
+                    ) == scope
+                )
+                if len(calls) != 1:
+                    return False
+                try:
+                    origins.add(origin_cell(book, calls[0]))
+                except ValueError:
+                    return False
             elif cause.page in {CANONICAL_VALUE, INGESTION_VALUE}:
                 try:
                     origins.add(origin_cell(book, cause))

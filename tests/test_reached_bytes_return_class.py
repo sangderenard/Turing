@@ -6,11 +6,14 @@ from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
     c_backend_repository_ssa_reference,
 )
 from src.compiler.concordance_declarations import (
-    SEMANTIC_OUTPUT, SOURCE_CALL_RESULT_IDENTITY, SOURCE_VALUE_CLASS,
+    CANONICAL_VALUE, SEMANTIC_OUTPUT, SOURCE_ACTIVITY_SCOPE,
+    SOURCE_CALL_RESULT_IDENTITY, SOURCE_VALUE_CLASS,
 )
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import CorrelationTable
+from src.compiler.source_bytes_concat_class import _class_matches_operand
+from src.compiler.source_call_return_class import has_multiple_live_return_sites
 
 
 def test_two_reached_bytes_returns_use_callee_output_class():
@@ -52,6 +55,19 @@ def root(data: bytes) -> bytes:
     )[1:] == ("builtins.bytes", 1) for cell in reached)
     assert all(book.page(SOURCE_VALUE_CLASS).latest(cell.row)[:2]
                == ("builtins.bytes", 1) for cell in reached)
+    operands = []
+    for result in reached:
+        scope, call_id = result.row
+        operand, = (
+            parent for parent, _ in book.edges_into(result)
+            if parent.page == CANONICAL_VALUE and parent.row[1] == call_id
+            and book.page(SOURCE_ACTIVITY_SCOPE).latest((parent.row[0],)) == scope
+        )
+        operands.append(operand)
+    for result, exact, sibling in zip(reached, operands, reversed(operands)):
+        value_class = book.latest_ref(SOURCE_VALUE_CLASS, result.row)
+        assert _class_matches_operand(book, value_class, exact)
+        assert not _class_matches_operand(book, value_class, sibling)
 
     # A forged class result retains its call/address/return edges and must
     # still fail the exact result audit.
@@ -64,3 +80,43 @@ def root(data: bytes) -> bytes:
         assert CorrelationTable._source_eager_bytes_return_findings(module)
     finally:
         page.cells[key] = original
+
+
+def test_single_output_does_not_hide_another_authored_return():
+    from src.compiler.concordance_declarations import (
+        INGESTION, INGESTION_VALUE, INGEST_SOURCE, REDUCER_RETURN,
+        RETURN_SITE_CONTAINER, RETURN_SITE_SLOT, RETURN_SITE_UNREACHABLE,
+        ContainerKind, NodeFact,
+    )
+    from src.compiler.identity_concordance import (
+        Derived, IdentityBook, Mode, Novel, Unresolved,
+    )
+
+    book = IdentityBook()
+    scope = ("lexical_reads:probe.encode", 0)
+    ingestion = ("ingestion:probe.encode", 0)
+    # The source semantic output can name the trailing bytes expression even
+    # when the earlier return has an unrelated class.
+    for value_id, spelling in ((16, "bytes"), (18, "int")):
+        value = book.post(
+            INGESTION_VALUE, (ingestion, value_id),
+            NodeFact("Constant", spelling, "value"), stage=INGESTION,
+            provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
+        )
+        book.post(
+            RETURN_SITE_CONTAINER, (scope, value), ContainerKind.VALUE,
+            stage=REDUCER_RETURN, provenance=Derived((value,)),
+            mode=Mode.CONCORD,
+        )
+        slot = book.post(
+            RETURN_SITE_SLOT, (scope, value, 0), value,
+            stage=REDUCER_RETURN, provenance=Derived((value,)),
+            mode=Mode.CONCORD,
+        )
+        assert has_multiple_live_return_sites(book, scope) == (value_id == 18)
+
+    book.post(
+        RETURN_SITE_SLOT, slot.row, Unresolved(RETURN_SITE_UNREACHABLE, (slot,)),
+        stage=REDUCER_RETURN, provenance=Derived((slot,)), mode=Mode.REVISE,
+    )
+    assert not has_multiple_live_return_sites(book, scope)

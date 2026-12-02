@@ -17865,6 +17865,7 @@ class CorrelationTable:
             SOURCE_FUNCTION_REACHABILITY, SOURCE_VALUE_CLASS,
         )
         from .source_bytes_concat_class import _class_matches_operand
+        from .source_call_return_class import has_multiple_live_return_sites
 
         book = dict(getattr(module, "metadata", {}) or {}).get("identity_book")
         if book is None:
@@ -17924,6 +17925,7 @@ class CorrelationTable:
                         reached[0]
                     )}
                     and output.row[1] == 0
+                    and not has_multiple_live_return_sites(book, output.row[0])
                     and book.page(SOURCE_ACTIVITY_SCOPE).latest(
                         (output.row[0],)
                     ) == reached[0].row[2]
