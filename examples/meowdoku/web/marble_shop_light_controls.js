@@ -1,4 +1,5 @@
 import {shopLightVerticalPlacement,SHOP_LED_LAYOUTS,SHOP_EMISSION_PROFILES,shopLightProfileKey,SHOP_LIGHT_MODELS,MAX_SHOP_LIGHTS,createShopLight,defaultShopLights,validateShopLights} from './marble_shop_lights.js';
+import {materialLabel} from "./marble_material_labels.js";
 
 const MODEL_LABELS={'8ft-2tube':'8 ft / 2 tubes','4ft-4tube':'4 ft / 4 tubes','4ft-2tube':'4 ft / 2 tubes','2ft-2tube':'2 ft / 2 tubes'};
 
@@ -94,7 +95,7 @@ export function createShopLightControls(container,materialNames,{getUnitMm=()=>3
  }
  function sync(){
   for(const [key,select]of Object.entries(materials)){
-   select.replaceChildren();for(const name of names)option(select,name,name);
+   select.replaceChildren();for(const name of names)option(select,name,materialLabel(name));
    if(!names.includes(current[key]))option(select,current[key],current[key]+' (unavailable)',true);
    select.value=current[key];
   }

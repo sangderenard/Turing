@@ -59,6 +59,7 @@ import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marbl
 import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
 import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio,phongCubeLayout} from "./marble_studio_dof.js";
 import {createViewerEye,meterImage} from "./viewer_eye.js";
+import {materialLabel,registerMaterialFeatures} from "./marble_material_labels.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
 import {PhotographicCameraBinding,mountPhotographicCameraBinding,linkedPhotoOrbit,studioDisplayedSubjectCenter} from "./marble_camera_binding.js";
@@ -648,7 +649,7 @@ function setupReliefControls(run){
     place(await depthImagePacket(file,Array.from(tables.pbr.data.slice(id*stride,id*stride+16))));
     $('relief-depth-file').value='';
   });
-  $('relief-material').replaceChildren(...Object.keys(ids).filter(n=>read('pbr',ids[n],5)===0&&read('pbr',ids[n],7)===1).sort().map(n=>new Option(n.replaceAll('_',' '),n)));
+  $('relief-material').replaceChildren(...Object.keys(ids).filter(n=>read('pbr',ids[n],5)===0&&read('pbr',ids[n],7)===1).sort().map(n=>new Option(materialLabel(n),n)));
   $('relief-material').value='white_plaster';
   for(const id of ['relief-mount','relief-width','relief-height'])$(id).onchange=action(()=>{
     const current=studioLighting.table.getState().relief;if(current)place(current.packet);
@@ -917,7 +918,7 @@ function refreshSceneMaterialTargets() {
     const group=document.createElement('optgroup');group.dataset.sceneMaterials=name;group.label=name==='stage'?'Product stage materials':'Remaining room materials';
     for(const id of [...new Set(faces.map(f=>f[3]))]) {
       const material=Object.keys(ids).find(name=>ids[name]===id);if(!material)continue;
-      const option=document.createElement('option');option.value=`${name}:${id}`;option.textContent=material.replaceAll('_',' ');group.append(option);
+      const option=document.createElement('option');option.value=`${name}:${id}`;option.textContent=materialLabel(material);group.append(option);
     }
     layer.append(group);
   }
@@ -2369,12 +2370,13 @@ async function boot() {
     for(let i=0;i<16;i++)ph.data.copyWithin((FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE+i)*phStride,ids.white_plaster*phStride,(ids.white_plaster+1)*phStride);
     ph.update();
     const names=Object.keys(ids).filter((name)=>Number.isInteger(ids[name])).sort();
+    registerMaterialFeatures(ids,id=>Array.from({length:16},(_,k)=>read('pbr',id,k)));
     for (const [select,initial] of [["shell","marble_clear_glass"],["confetti-material","metal_gold"],["mark-material","metal_gold"],["backdrop-material","stone_onyx"],
       ["floor-material-a","white_plaster"],["floor-material-b","white_plaster"],
       ["wall-material-a","white_plaster"],["wall-material-b","white_plaster"],
       ["ceiling-material-a","white_plaster"],["ceiling-material-b","white_plaster"]]) {
       if (!$(select)) continue;
-      for (const name of names) { const option=document.createElement("option"); option.value=name; option.textContent=name.replaceAll("_"," "); $(select).append(option); }
+      for (const name of names) { const option=document.createElement("option"); option.value=name; option.textContent=materialLabel(name); $(select).append(option); }
       $(select).value=initial;
     }
     studioLighting=setupStudioLighting(document,computeFixtureRoles().fixtureRoles,names,{
@@ -2465,7 +2467,7 @@ async function boot() {
       design:readSubjectDesign(),shell:ids[$('shell').value],selectedMaterial:selected(),
       selectedGroup:selectedSceneGroup(),sceneEngines:{stage:$('scene-stage-engine').value,room:$('scene-room-engine').value},
       updateMaterialTables:()=>tables.pbr.update(),
-      names:Object.fromEntries(Object.entries(ids).map(([name,id])=>[id,name.replaceAll('_',' ')])),
+      names:Object.fromEntries(Object.entries(ids).map(([name,id])=>[id,materialLabel(name)])),
       pbr:{stride:tables.pbr.table.floats_per_record,data:tables.pbr.data}}),
       onChange(change){if(change?.modeChanged)rebuild();else{if(change?.sceneChanged)markSceneMaterialEdited();photo.stale();objectEdited();}}});
     refreshSceneMaterialTargets();

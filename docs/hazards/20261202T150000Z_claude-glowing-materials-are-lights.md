@@ -36,5 +36,18 @@ tests/meowdoku_glowing_materials_are_lights_check.mjs passes; lighting rack, rac
 and shop-light checks pass; shop-light-controls and studio-scene-builder checks fail
 identically on the base (pre-existing).
 
-Not done: Phong still does not draw a glowing scene material (it never did); the material
-lists still offer emitters for scene parts.
+Material lists name their features (owner: "list features of the materials in their lists").
+marble_material_labels.js reads each material's PBR row once at boot and every material list
+(scene selects, table and skirt, stands, light tools and grid accents, shop lights, backdrops,
+gobos, lighting panel, relief, scene-material targets, optical names) shows e.g.
+"calibration cyan · glows (0, 30, 30)", "marble milk glass · translucent", "metal gold · metal".
+Node: tests/meowdoku_material_labels_check.mjs passes; light stand settings check passes.
+studio-lighting, shop-light-controls, studio-table and gobo-scene checks fail identically on the
+committed head b7fa0103 (pre-existing).
+
+Not done: Phong still does not draw a glowing scene material (it never did).
+
+Colour finding, same day (rays, cyan table alone): the raw sensor red band is 0.09 of green for
+an emitter whose authored red is 0, and the sensor-to-sRGB matrix maps (0,1,1) to
+(0.264, 1.068, 1.008), so the displayed R/G is 0.31: rays show the cyan glow as pale cyan toward
+white where Phong shows pure cyan. Where the 9% raw red enters is not yet traced.

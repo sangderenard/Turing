@@ -2,6 +2,7 @@ import {STUDIO_LIGHTS} from './marble_light_strengths.js';
 import {DEFAULT_LIGHT_STAND_MATERIAL,lightStandLayout,lightStandFaces} from './marble_light_stands.js';
 import {lightCeilingSupportLayout,lightCeilingSupportFaces} from './marble_light_ceiling_support.js';
 import {wideLightSupportRequired,wideLightSupportLayout,wideLightSupportFaces} from './marble_wide_light_supports.js';
+import {materialLabel as materialFeatureLabel} from "./marble_material_labels.js";
 
 // A owns this saved record. B uses the normal Room leaf overrides, not another
 // stand controller or a second material table. These are the only editable leaves.
@@ -107,7 +108,7 @@ export function createLightStandControls(container,materialNames,{onChange=()=>{
     enabled.checked=state.enabled;upper.value=state.upperSupport;for(const [key,input]of Object.entries(flags))input.checked=state[key];material.replaceChildren();
     for(const name of names.includes(state.material)?names:[state.material,...names]) {
       const option=doc.createElement('option');option.value=name;
-      option.textContent=names.includes(name)?name.replaceAll('_',' '):`${name} (unavailable)`;material.append(option);
+      option.textContent=names.includes(name)?materialFeatureLabel(name):`${name} (unavailable)`;material.append(option);
     }
     material.value=state.material;
     let materialError='';try{validateLightStands(state,names);}catch(error){materialError=error.message;}

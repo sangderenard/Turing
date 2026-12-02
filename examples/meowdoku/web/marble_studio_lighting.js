@@ -20,6 +20,7 @@ import {createStudioTableControls, validateStudioTable, tableFloorDrop, FLOOR_FI
 
 import {createStudioGoboControls, validateStudioGobos} from "./marble_studio_gobos.js";
 import {createStudioScaleControls, defaultStudioScale, validateStudioScale, studioScaleTransform} from "./marble_studio_scale.js";
+import {materialLabel} from "./marble_material_labels.js";
 
 export const STUDIO_LIGHT_IDS = STUDIO_LIGHTS.map(light => light.id);
 const labels = STUDIO_LIGHTS.map(light => light.label);
@@ -598,7 +599,7 @@ function createRoomOverrideControls(container,{capture,validateBase,fields,mater
         const key=path.split('/').at(-1), source=path.startsWith('controls/')?fields[key]:null;
         const divisor=path.startsWith('controls/')&&key.includes('strength')?10:1;
         let choices=source?.options?Array.from(source.options).map(o=>[o.value,o.textContent||o.value]):null;
-        if(['material','front','back','backingMaterial','topMaterial'].includes(key)) choices=[...(key==='material'&&root==='backdrops'?[['','Default backdrop material']]:[]),...materialNames.map(n=>[n,n.replaceAll('_',' ')])];
+        if(['material','front','back','backingMaterial','topMaterial'].includes(key)) choices=[...(key==='material'&&root==='backdrops'?[['','Default backdrop material']]:[]),...materialNames.map(n=>[n,materialLabel(n)])];
         if(root==='shopLights'&&key==='model')choices=Object.keys(SHOP_LIGHT_MODELS).map(name=>[name,name]);
         if(root==='shopLights'&&key==='emitterProfile')choices=[['fluorescent_cool_white','Fluorescent cool white'],['fluorescent_warm_white','Fluorescent warm white'],['led_cool_white','LED cool white'],['led_warm_white','LED warm white']];
         if(root==='shopLights'&&key==='source')choices=[['tubes','Emissive tubes'],['led-array','LED array']];

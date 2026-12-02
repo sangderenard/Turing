@@ -1,6 +1,7 @@
 // Advanced studio flags. One closed solid per gobo gives both renderers an
 // unambiguous nearest front/back surface, rather than two coincident sheets.
 import {defaultStudioGrid,validateStudioGrid,studioGridCells,createStudioGridControls,validateStudioArtwork,studioArtworkFaces,studioGraphPaperArtwork,studioExposureTargetArtwork} from './marble_studio_grid.js';
+import {materialLabel} from "./marble_material_labels.js";
 export const MAX_STUDIO_GOBOS = 8;
 export const GOBO_SEGMENTS = 48;
 // Matches the thin tabletop's scale. Even a 1 mm saved-radius scene retains
@@ -156,8 +157,8 @@ export function createStudioGoboControls(container, materialNames, onChange=()=>
       });
       for(const [key,label,options] of [
         ['shape','Shape',[['rectangle','Rectangular'],['ellipse','Ovoid / ellipse']]],
-        ['front','Front material',names.map(name=>[name,name.replaceAll('_',' ')])],
-        ['back','Back material',names.map(name=>[name,name.replaceAll('_',' ')])],
+        ['front','Front material',names.map(name=>[name,materialLabel(name)])],
+        ['back','Back material',names.map(name=>[name,materialLabel(name)])],
       ]) {
         const labelNode=el('label',null,label),select=el('select',`${prefix}-${key}`);
         if(key==='shape')labelNode.className='wide';

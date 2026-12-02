@@ -1,3 +1,4 @@
+import {materialLabel} from "./marble_material_labels.js";
 // Mechanical attachments belong to a light, not to its dimensions or shape menu.
 // These records drive the same real triangles used by preview and ray tracing.
 const RECTANGLES=new Set(['key-left','key-right','fill-lower','fill-upper','underlight']);
@@ -161,7 +162,7 @@ export function createLightToolControls(groups,{getSizes,materialNames=[],getKey
     if(tool.kind==='grid'){
      for(const [key,title] of [['interiorMaterial','Tunnel interior material'],['outerMaterial','Rims and exterior material']]){
       const label=doc.createElement('label'),input=doc.createElement('select');label.textContent=title;input.id=`light-tool-${tool.id}-${key}`;
-      for(const name of ['housing',...materialNames]){const option=doc.createElement('option');option.value=name;option.textContent=name==='housing'?'Use fixture housing':name.replaceAll('_',' ');input.append(option);}
+      for(const name of ['housing',...materialNames]){const option=doc.createElement('option');option.value=name;option.textContent=name==='housing'?'Use fixture housing':materialLabel(name);input.append(option);}
       label.append(input);panel.append(label);owned.add(input.id);view.fields.push({input,toolId:tool.id,read:t=>t.settings[key]});
       input.addEventListener('change',()=>{const next=clone(state);next.attachments.find(t=>t.id===tool.id).settings[key]=input.value;commit(next,id);});
      }
@@ -174,7 +175,7 @@ export function createLightToolControls(groups,{getSizes,materialNames=[],getKey
      const accentFields=[['enabled','Accent enabled',null],['material','Accent material',['housing',...materialNames]],['pattern','Repeat pattern',['checker','rows','columns']],['scope','Accent region',['interiors','walls','corners']],['size','Pattern block size (cells)',null],['width','Corner strip fraction (0-0.5)',null]];
      for(const [key,title,choices] of accentFields){
       const label=doc.createElement('label'),input=doc.createElement(choices?'select':'input');label.textContent=title;input.id=`light-tool-${tool.id}-accent-${key}`;
-      if(choices)for(const name of choices){const option=doc.createElement('option');option.value=name;option.textContent=name.replaceAll('_',' ');input.append(option);}
+      if(choices)for(const name of choices){const option=doc.createElement('option');option.value=name;option.textContent=materialLabel(name);input.append(option);}
       else {input.type=key==='enabled'?'checkbox':'number';input.min=key==='size'?'1':'.001';input.max=key==='size'?'32':'.5';input.step=key==='size'?'1':'.01';}
       label.append(input);advanced.append(label);owned.add(input.id);view.fields.push({input,toolId:tool.id,read:t=>(t.settings.accent??DEFAULT_GRID_ACCENT)[key]});
       input.addEventListener('change',()=>{const next=clone(state),t=next.attachments.find(t=>t.id===tool.id);t.settings.accent={...(t.settings.accent??DEFAULT_GRID_ACCENT),[key]:choices?input.value:key==='enabled'?input.checked:input.value.trim()===''?NaN:Number(input.value)};commit(next,id);});
