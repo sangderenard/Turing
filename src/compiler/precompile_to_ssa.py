@@ -9055,6 +9055,40 @@ class _ControlSSABuilder(TiledObject):
             physical["physical_dtype"] = next(iter(physical_dtypes))
         return physical
 
+    def _carried_merge_physical(
+        self, merged: SSAValue, *operands: SSAValue,
+    ) -> Any:
+        """The physical fields a ``conditional_carried`` Phi row declares.
+
+        Program: ``proposal = propose(dt); if ctrl.dt_max > 0.0: proposal =
+        AbstractTensor.minimum(proposal, ctrl.dt_max); proposal =
+        finish(proposal)`` (issue fdcf45db, test_native_return_after_call).
+        Wrong record: the carried merge row was minted with storage/rank but
+        no ``physical_dtype`` though both arm rows posted ``float64``; the
+        specialized ``finish`` formal bound to that merge inherited none and
+        the C lane refused it with ``missing_physical_dtype``.  Rule: as for
+        loop Phis (``_phi_physical``), a row with no physical dtype takes the
+        one every operand row agrees on; a row that already declares one, or
+        whose storage/rank differs from the operands', keeps its fields; arms
+        that disagree post none (the row stays unproven, never guessed)."""
+
+        book = self._book()
+        cell = book.latest_ref(SSA_VALUE, (self._scope(), int(merged.id)))
+        fact = (
+            None if cell is None
+            else book.page(SSA_VALUE).cell(cell.row, cell.column)
+        )
+        if isinstance(fact, SSAValueFact) and fact.physical_dtype:
+            return KEEP_PHYSICAL
+        joined = self._phi_physical(*operands)
+        if not joined or not joined.get("physical_dtype"):
+            return KEEP_PHYSICAL
+        if (isinstance(fact, SSAValueFact) and fact.storage is not None
+                and (fact.storage, fact.rank)
+                != (joined["storage"], joined["rank"])):
+            return KEEP_PHYSICAL
+        return joined
+
     def _posted_carried_type(
         self, initial: SSAValue, *operands: SSAValue,
     ) -> tuple[Any, dict[str, Any] | None]:
@@ -21374,6 +21408,15 @@ class _ControlSSABuilder(TiledObject):
                     entered = candidates[0]
             preserved_binding_sources = self._conditional_shared_sources(
                 int(merged_value_id), (initial_value_id, true_value_id, false_value_id),
+            )
+            # Issue fdcf45db: the carried merge row declares the physical
+            # dtype its arms agree on (``_carried_merge_physical``).
+            self._revise_value(
+                merged, true_value, false_value,
+                stage=CONTROL_SSA_CONDITIONAL,
+                physical=self._carried_merge_physical(
+                    merged, true_value, false_value,
+                ),
             )
             self.emit(
                 Handler.Phi,
