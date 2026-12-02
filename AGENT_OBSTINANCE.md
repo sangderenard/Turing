@@ -1,5 +1,9 @@
 # Agent Obstinance
 
+## 2026-12-02 - reading the Turing ledger after the bytes-return edit
+
+I began the merged bytes-return and packed variadic-frame repair before rereading this ledger, although `AGENTS.md` requires it first. The experimental native probe then exposed an empty-arm wrong result, so I reverted those edits and traced the caller frame before editing again. I read the ledger and current hazards receipt, audited the revised change against the exact source and frame proofs, and ran the focused native controls. The reversed read order cost an extra audit; no incorrect compiler patch was committed or submitted.
+
 ## 2026-12-02 - selecting uninspected native cases in a placement check
 
 I selected `tests/test_regionless_loop_ownership.py` with a broad `-k` expression

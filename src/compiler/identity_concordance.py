@@ -18052,6 +18052,72 @@ class CorrelationTable:
                         book, class_cells[0], returned[0],
                     )
                 )
+            if not valid and len(outputs) == 1 and len(reached) == 1:
+                # A source output names the trailing result even when earlier
+                # authored returns feed the same SSA result arena. Every
+                # live source slot must carry its own bytes class proof.
+                from .concordance_declarations import RETURN_SITE_SLOT
+                from .source_call_return_class import live_bytes_return_sites
+
+                output = outputs[0]
+                output_fact = book.page(SEMANTIC_OUTPUT).cell(
+                    output.row, output.column,
+                )
+                sites = live_bytes_return_sites(
+                    book, output.row[0], reached[0].row[2],
+                )
+                slots = tuple(c for c in causes if c.page == RETURN_SITE_SLOT)
+                source_classes = tuple(c for c in causes
+                                       if c.page == SOURCE_VALUE_CLASS)
+                expected_returns = {site[1] for site in sites}
+                expected_classes = {site[2] for site in sites}
+                output_returns = tuple(
+                    site[1] for site in sites
+                    if isinstance(output_fact, tuple)
+                    and len(output_fact) == 2
+                    and site[1].row[1] == output_fact[1]
+                    and site[1] in {
+                        parent for parent, _ in book.edges_into(output)
+                    }
+                )
+                valid = (
+                    isinstance(result_fact, tuple)
+                    and len(result_fact) == 3
+                    and result_fact[1:] == ("builtins.bytes", 1)
+                    and len(sites) >= 2
+                    and has_multiple_live_return_sites(book, output.row[0])
+                    and len(reach_calls) == 1
+                    and len(calls) == len(sites) + 1
+                    and set(calls) == {reach_calls[0], *expected_returns}
+                    and len(addresses) in (1, 2)
+                    and any(book.page(FUNCTION_ADDRESS).cell(
+                        address.row, address.column,
+                    ) == result_fact[0] for address in addresses)
+                    and reached[0].row[:2] == row
+                    and book.page(SOURCE_FUNCTION_REACHABILITY).cell(
+                        reached[0].row, reached[0].column,
+                    ) is True
+                    and reach_calls[0].row[1] == row[1]
+                    and reach_calls[0] in {
+                        parent for parent, _ in book.edges_into(reached[0])
+                    }
+                    and output.row[1] == 0
+                    and book.page(SOURCE_ACTIVITY_SCOPE).latest(
+                        (output.row[0],)
+                    ) == reached[0].row[2]
+                    and len(output_returns) == 1
+                    and set(slots) == {site[0] for site in sites}
+                    and len(slots) == len(sites)
+                    and set(source_classes) == expected_classes
+                    and len(source_classes) == len(sites)
+                    and caller_class is not None
+                    and cell in {
+                        parent for parent, _ in book.edges_into(caller_class)
+                    }
+                    and book.page(SOURCE_VALUE_CLASS).cell(
+                        caller_class.row, caller_class.column,
+                    )[:2] == ("builtins.bytes", 1)
+                )
             if not valid:
                 found.append(Finding(
                     "source-eager-bytes-return", str(row[0]), int(row[1]),
