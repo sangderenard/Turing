@@ -4213,6 +4213,52 @@ def test_native_shell_executes_file_plan_around_plain_backend_entry(tmp_path):
     assert "turing_shell_file_" not in module.source
 
 
+def test_native_shell_narrows_a_lowered_str_path_into_its_open_span():
+    # Issue aea3cc6c: an authored ``str`` path reaches the ABI as a read-only
+    # utf8 sequence table (an int64 column of UTF-8 bytes plus its length
+    # address), never as a uint8 span.  The shell narrows that column into a
+    # uint8 buffer for turing_shell_file_open instead of refusing "shell
+    # boundary name 'p' has no uint8 span parameter".
+    from src.compiler.fortran_c_shell import (
+        emit_native_c_shell_source,
+        lower_ast_source_to_ssa,
+    )
+    from src.compiler import ssa_fortran_backend
+
+    source = (
+        "def entry(p: str, k: int):\n"
+        "    with open(p, 'wb') as f:\n"
+        "        f.write(b'ab')\n"
+        "    return k + 1\n"
+    )
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        source, "entry", name="fre", extraction_contract=str(CONTRACT),
+        progress=lambda _: None,
+    )
+    artifact = ssa_fortran_backend.emit_module(module, name="fre")
+    entry = artifact.api.entry_point(exports[0])
+    (column,) = [
+        parameter for parameter in entry.parameters
+        if parameter.source_name == "p" and parameter.extent is not None
+        and parameter.extent.startswith("extent_dynamic")
+    ]
+    shell = emit_native_c_shell_source(
+        artifact, entrypoint=exports[0],
+        extent_overrides={column.extent: 64},
+    )
+
+    assert "static uint8_t turing_shell_utf8_1[64];" in shell
+    assert (
+        "turing_shell_file_open((const uint8_t *)turing_shell_utf8_1, "
+        "turing_shell_utf8_length_1, "
+    ) in shell
+    assert "turing_shell_byte < 0 || turing_shell_byte > 255" in shell
+    assert "turing_shell_utf8_length_1 > 64) return turing_shell_file_fail(17);" in shell
+    assert shell.index("turing_shell_utf8_1[turing_shell_index] =") < shell.index(
+        "turing_shell_file_open((const uint8_t *)turing_shell_utf8_1"
+    )
+
+
 def test_generated_c_shell_loads_and_publishes_inout_state():
     parameters = (
         Parameter(

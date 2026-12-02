@@ -9806,6 +9806,47 @@ def _native_shell_boundary_lines(
     }
     literal_index = 0
 
+    # Issue aea3cc6c: an authored ``str`` entry formal reaches the ABI as a
+    # read-only sequence table (``source_transform == "utf8"``): one int64
+    # column holding one UTF-8 byte per cell, plus its int64 length address.
+    # The shell narrows those cells into a uint8 span; it never re-encodes.
+    metadata = dict(getattr(module.api, "metadata", {}) or {})
+    tables = {
+        int(table.get("sequence_id", -1)): table
+        for table in (metadata.get("sequence_tables") or {}).get(entry.name, ())
+    }
+    parameters_by_name = {str(parameter.name): parameter for parameter in values}
+    utf8_sequences: dict[str, tuple[Any, Any] | None] = {}
+    for binding in (metadata.get("sequence_runtime_bindings") or {}).get(
+        entry.name, ()
+    ):
+        table = tables.get(int(binding.get("sequence_id", -1)))
+        if (
+            table is None
+            or table.get("source_transform") != "utf8"
+            or not table.get("source_name")
+        ):
+            continue
+        columns = tuple(binding.get("column_parameters") or ())
+        column = (
+            parameters_by_name.get(str(columns[0])) if len(columns) == 1 else None
+        )
+        length = parameters_by_name.get(str(binding.get("length_parameter") or ""))
+        source = str(table["source_name"])
+        if (
+            column is None or length is None
+            or column.role not in {"input", "inout"}
+            or str(column.c_type) != "int64_t"
+            or column.passing != "reference"
+            or str(length.c_type) != "int64_t"
+            or length.passing != "reference"
+        ):
+            continue
+        # Two tables naming one source are ambiguous: refuse below.
+        utf8_sequences[source] = (
+            None if source in utf8_sequences else (column, length)
+        )
+
     def local(name: str) -> str:
         key = str(name)
         existing = locals_by_name.get(key)
@@ -9865,6 +9906,28 @@ def _native_shell_boundary_lines(
             if str(parameter.c_type) == "uint8_t"
             and parameter.passing == "reference"
         ), None)
+        if data is None and utf8_sequences.get(source_name) is not None:
+            column, length = utf8_sequences[source_name]
+            capacity = _element_count(column, extents)
+            literal_index += 1
+            buffer = f"turing_shell_utf8_{literal_index}"
+            count = f"turing_shell_utf8_length_{literal_index}"
+            column_slot = slot_by_parameter[column.name]
+            length_slot = slot_by_parameter[length.name]
+            globals_.append(f"static uint8_t {buffer}[{max(int(capacity), 1)}];")
+            declarations.append(f"    int64_t {count} = 0;")
+            actions.extend((
+                f"        {count} = *((const int64_t *)slots[{length_slot}]);",
+                f"        if ({count} < 0 || {count} > {int(capacity)}) "
+                "return turing_shell_file_fail(17);",
+                f"        for (int64_t turing_shell_index = 0; turing_shell_index < {count}; ++turing_shell_index) {{",
+                f"            int64_t turing_shell_byte = ((const int64_t *)slots[{column_slot}])[turing_shell_index];",
+                "            if (turing_shell_byte < 0 || turing_shell_byte > 255) "
+                "return turing_shell_file_fail(17);",
+                f"            {buffer}[turing_shell_index] = (uint8_t)turing_shell_byte;",
+                "        }",
+            ))
+            return f"(const uint8_t *){buffer}", count
         if data is None:
             raise ValueError(
                 f"shell boundary name {source_name!r} has no uint8 span parameter"
