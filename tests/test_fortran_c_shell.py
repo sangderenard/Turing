@@ -4492,3 +4492,69 @@ def test_c_shell_file_broker_opens_a_multibyte_str_path_by_its_utf8_name(tmp_pat
     assert payload["outputs"]["result_0"]["first"] == 3.0
     assert sorted(path.name for path in written.iterdir()) == [destination.name]
     assert destination.read_bytes() == b"ab"
+
+
+def test_c_shell_file_broker_stats_renames_and_removes_a_multibyte_name(tmp_path):
+    # Issue 285a8791, review 5eab3a06: stat_size, rename and remove take the
+    # same UTF-8 path span as open.  Build the broker source alone and call
+    # each entry on one multibyte name, so the branches are checked without a
+    # source form that lowers to them.
+    import subprocess
+
+    from src.compiler.fortran_c_shell import _C_FILE_BROKER_SOURCE
+
+    compiler = fortran_compiler()
+    if compiler is None:
+        pytest.skip("no Fortran compiler")
+    prelude = (
+        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+        "#include <string.h>\n#if defined(_WIN32)\n#include <windows.h>\n"
+        "#endif\n"
+    )
+    build = tmp_path / "build"
+    build.mkdir()
+    source_path = build / "broker.c"
+    source_path.write_text(prelude + _C_FILE_BROKER_SOURCE, encoding="utf-8")
+    library_path = build / ("broker.dll" if os.name == "nt" else "broker.so")
+    subprocess.run(
+        [str(compiler), "-shared", "-fPIC", "-O0", "-o", str(library_path),
+         str(source_path)],
+        check=True, capture_output=True,
+    )
+    if os.name == "nt" and hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(str(Path(compiler).resolve().parent))
+    library = ctypes.CDLL(str(library_path))
+    span = (ctypes.c_char_p, ctypes.c_int64)
+    stat_size = library.turing_shell_file_stat_size
+    stat_size.argtypes, stat_size.restype = span, ctypes.c_int64
+    rename = library.turing_shell_file_rename
+    rename.argtypes, rename.restype = span + span, ctypes.c_int32
+    remove = library.turing_shell_file_remove
+    remove.argtypes, remove.restype = span, ctypes.c_int32
+
+    def utf8(path):
+        data = str(path).encode("utf-8")
+        return data, len(data)
+
+    folder = tmp_path / "names"
+    folder.mkdir()
+    original = (folder / "in-éß-中.bin").resolve()
+    renamed = (folder / "out-ü-中.bin").resolve()
+    original.write_bytes(b"abc")
+
+    assert stat_size(*utf8(original)) == 3
+    # An embedded NUL fails instead of naming the prefix.
+    nul = str(original).encode("utf-8") + b"\x00x"
+    assert stat_size(nul, len(nul)) == -1
+    assert remove(nul, len(nul)) == 0
+    assert original.exists()
+
+    assert rename(*utf8(original), *utf8(renamed)) == 1
+    assert sorted(path.name for path in folder.iterdir()) == [renamed.name]
+    assert renamed.read_bytes() == b"abc"
+    assert stat_size(*utf8(renamed)) == 3
+
+    assert remove(*utf8(renamed)) == 1
+    assert list(folder.iterdir()) == []
+    assert stat_size(*utf8(renamed)) == -1
+    assert remove(*utf8(renamed)) == 0
