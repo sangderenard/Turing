@@ -17,5 +17,6 @@ globalThis.BarcodeDetector = class {
 };
 const got = await detectCalibrationQr({});
 const want = [img(0, 0), img(1, 0), img(1, 1), img(0, 1)];
+assert.equal(got.length, want.length, 'four quiet-zone corners for calibrationImageMap');
 got.forEach((p, i) => assert.ok(Math.hypot(p.x - want[i].x, p.y - want[i].y) < 1e-6, `corner ${i}`));
 console.log('exposure QR: detected symbol corners carried to the quiet-zone square');

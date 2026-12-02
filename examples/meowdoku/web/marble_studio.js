@@ -140,6 +140,10 @@ const studioDof=gl?createStudioDof(gl):null;
 // The viewer's eye adapts to the light the camera puts on the film. It meters the finished
 // Phong image a few times a second; recordings hold it so a recorded take keeps one exposure.
 const viewerEye=createViewerEye(),eyeCurve=createEyeCurve();
+// Calibration reads the displayed canvas, so while it runs the viewer's eye is held neutral:
+// total gain 1 (the canvas as it was before the eye existed) and no learned curve, with no
+// adapting or learning in between. The eye's own state is kept and resumes afterwards.
+let viewerEyeHeld=false;
 if($("vision-probe-panel")&&canvas)mountVisionProbePanel(document,$("vision-probe-panel"),{canvas,viewerEye,eyeCurve});
 const eyeMeter={at:0,canvas:document.createElement("canvas")};
 eyeMeter.context=eyeMeter.canvas.getContext?.("2d",{willReadFrequently:true})??null;
@@ -150,7 +154,7 @@ for(const [id,apply] of [["viewer-eye-adapting",el=>{viewerEye.adapting=el.check
 }
 function meterViewerEye(recording){
   const now=performance.now()/1000;
-  if(recording||!viewerEye.adapting||!eyeMeter.context||now-eyeMeter.at<.2)return;
+  if(recording||viewerEyeHeld||!viewerEye.adapting||!eyeMeter.context||now-eyeMeter.at<.2)return;
   const scale=96/Math.max(canvas.width,canvas.height),w=Math.max(3,Math.round(canvas.width*scale)),h=Math.max(3,Math.round(canvas.height*scale));
   if(eyeMeter.canvas.width!==w)eyeMeter.canvas.width=w;
   if(eyeMeter.canvas.height!==h)eyeMeter.canvas.height=h;
@@ -2292,8 +2296,8 @@ async function frame(now=0) {
       orbit:{yaw,pitch,distance,target:[...studioOrbitTarget]},
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
     if(dofActive)try {
-      const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEye.gain(film);
-      studioDof.eyeCurve(eyeCurve.learning?eyeCurve.weights:[0,0,0]);
+      const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEyeHeld?(film>0?1/film:1):viewerEye.gain(film);
+      studioDof.eyeCurve(eyeCurve.learning&&!viewerEyeHeld?eyeCurve.weights:[0,0,0]);
       studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,cube:phongCube,output:[w,h]});
       meterViewerEye(recordingLens);
       const lightText=film>0?`Film light ${Math.log2(film).toFixed(2)} stops of scene radiance (π a²/v²${dofCamera.working_f_number?`, working f/${dofCamera.working_f_number.toFixed(2)}`:""}); viewer's eye ${(viewerEye.stops??0).toFixed(2)} stops, ${viewerEye.adapting&&!recordingLens?"adapting":"held"}${eyeCurve.learning?`; learned curve darks ${eyeCurve.weights.map(v=>(v>=0?"+":"")+v.toFixed(2)).join(", mids ").replace(/, mids ([^,]*), mids /,", mids $1, highs ")} stops`:""}.`:"No pupil: no light reaches the film.";
@@ -2510,6 +2514,7 @@ async function boot() {
           fov_degrees:25,aperture_radius_m:.0005,focus_distance_m:.28}};
       },
       getSceneRevision:()=>studioSceneRevision,
+      holdViewerEye:()=>{viewerEyeHeld=true;return ()=>{viewerEyeHeld=false;};},
       assertStaticCalibrationScene:()=>{
         if($('preview-motion').value!=='off'||!$('inertia-lock').checked||
             rollState?.orientation.some((v,i)=>v!==[1,0,0,0][i])||rollState?.position.some(v=>v!==0))
