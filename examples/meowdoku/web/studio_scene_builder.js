@@ -398,6 +398,17 @@ export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySub
 
 // Compact the actual authored parts. This is also the narrow packing seam for
 // CPU tests of individual scene owners; geometry remains owned by the builders.
+// Scale the emission of every material row except the lights' own rows (written by their controls).
+export function scaleMaterialGlow(data,stride,level,lightRows) {
+  if(!(typeof level==='number'&&Number.isFinite(level)&&level>=0))throw new RangeError('Glowing-material level must be finite and not negative');
+  if(level===1)return data;
+  for(let row=0;row*stride<data.length;row++){
+    if(lightRows.has(row))continue;
+    const b=row*stride;data[b+8]*=level;data[b+9]*=level;data[b+10]*=level;
+  }
+  return data;
+}
+
 export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure=false}) {
   const {pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
   // Use the canonical buffer and the same per-light emission writer as Phong.
@@ -406,6 +417,11 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
   writeReliefRows({data,stride},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,lighting.table?.relief);
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,roleColor,roleStrength);
   writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,lighting.shopLights,{channel:"exposure",profiles:shopEmissionProfiles,timedExposure});
+  // Every other material that glows (a calibration chart, or a table, stand or wall given a glowing
+  // material) is a light the controls own: scale it by the resolved glowing-materials level.
+  scaleMaterialGlow(data,stride,lighting.materialGlow??1,new Set([
+    ...Array.from({length:STUDIO_LIGHTS.length},(_,i)=>FIXTURE_MAT_BASE+i),
+    ...shopLightEmitterAllocations(lighting.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS).map(row=>row.materialId)]));
   const used=[...new Set([...Array.from({length:STUDIO_LIGHTS.length+1},(_,i)=>FIXTURE_MAT_BASE+i),
     ...parts.flatMap(p=>p.faces.map(f=>f[3]))])];
   const materialIndex=new Map(used.map((id,i)=>[id,i]));
