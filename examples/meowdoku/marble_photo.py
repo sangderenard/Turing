@@ -34,7 +34,7 @@ from PIL.PngImagePlugin import PngInfo
 
 from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, FOCUS_SEMANTICS, SPECTRAL_ROOT, apply_lens_selection
 
-from .marble_camera_back import apply_camera_back, rectilinear_field
+from .marble_camera_back import apply_camera_back, lens_projection, rectilinear_field
 
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_WITH_FIXTURES = 8 * 1024 * 1024
@@ -397,7 +397,7 @@ _CAMERA_POSE_FIELDS = frozenset((
     "eye_m", "target_m", "fov_degrees", "aperture_radius_m", "focus_distance_m",
     "aperture_blades", "aperture_rotation_radians", "lens_selection",
     "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode", "lens_extension_m",
-    "compound_focal_length_m", "compound_zoom", "compound_glass",
+    "lens_projection", "compound_focal_length_m", "compound_zoom", "compound_glass",
 ))
 
 
@@ -454,6 +454,13 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
     # Extension tubes or bellows between lens and film (metres); zero is the lens alone.
     if camera_in.get("lens_extension_m", 0):
         camera["lens_extension_m"] = _number(camera_in["lens_extension_m"], 0, math.inf, "camera.lens_extension_m")
+    # The analytical lens's projection family (marble_projection.py); absent is rectilinear.
+    if camera_in.get("lens_projection", "rectilinear") != "rectilinear":
+        camera["lens_projection"] = camera_in["lens_projection"]
+    try:
+        lens_projection(camera)
+    except ValueError as error:
+        raise PhotoError(str(error)) from None
     try:
         camera = apply_lens_selection(camera, camera_in.get("lens_selection"), spectral_root)
     except (ValueError, OSError) as error:

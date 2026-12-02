@@ -388,6 +388,8 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
       <label>Analytical focus-plane tilt (degrees) X<input id="photo-tilt-x" type="number" min="-30" max="30" step="0.1" value="0"></label>
       <label>Analytical focus-plane tilt (degrees) Y<input id="photo-tilt-y" type="number" min="-30" max="30" step="0.1" value="0"></label>
       <label class="wide">Extension tubes or bellows between lens and film (mm)<input id="photo-extension-mm" type="number" min="0" step="0.5" value="0"></label>
+      <label class="wide">Projection (thin lens)<select id="photo-lens-projection"><option value="rectilinear" selected>Rectilinear: straight lines stay straight, focus on a plane</option><option value="equidistant">Equidistant fisheye: r = v θ</option><option value="equisolid">Equisolid fisheye: r = 2v sin(θ/2)</option><option value="stereographic">Stereographic: r = 2v tan(θ/2)</option><option value="orthographic">Orthographic: r = v sin θ</option></select></label>
+      <p class="wide">Live and still rays use the chosen family; every family but rectilinear focuses on a sphere about the pupil and takes no tilt. The Phong preview stays rectilinear at the same film slope.</p>
       <p class="wide">Extension moves the lens away from the film: it focuses closer and can no longer reach far focus. Field, magnification and the light on the film follow the lens-to-film distance at every focus.</p>
       <p class="wide">Off-axis framing and tilted focus plane shared with the ray camera. Phong uses opaque-depth blur, not compound lens transport or glass depth.</p>
       </div></details>

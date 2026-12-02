@@ -9,13 +9,23 @@ axial distance u stands v = f u / (u - f) in front of the film. The field
 scene radiance (pi a^2 / v^2 for entrance pupil radius a) all follow v at every
 focus. Extension tubes or bellows add lens-to-film distance and so move the
 reachable focus range. web/marble_camera_back.js states the same law.
+
+The analytical lens may name a projection family other than rectilinear
+(``lens_projection``, marble_projection.py). The film point is then turned into
+a field angle by that family's law at the lens-to-film distance v, and the lens
+focuses on the sphere of radius focus_distance_m about the pupil, not on a
+plane. ``fov_degrees`` stays the film's slope angle, 2 atan(gate / 2v), which
+the shader turns back into film coordinates; the family's own horizontal,
+vertical and diagonal fields are reported in ``projection_fields``.
 """
 import math
+
+from .marble_projection import PROJECTIONS, gate_fields
 
 REFERENCE_GATE_HEIGHT_M = .024
 # Fields this resolver derives; a camera passed in again is resolved from its inputs, never from these.
 _DERIVED = ("camera_back", "sensor_gate", "back_reference_fov_degrees", "focal_length_m", "image_distance_m",
-            "working_f_number", "film_irradiance_ratio", "lens_magnification")
+            "working_f_number", "film_irradiance_ratio", "lens_magnification", "projection_fields")
 
 BACK_SCHEMA = "studio-camera-back-v1"
 BACK_PRESETS = {
@@ -79,6 +89,17 @@ def ring_focus(focal, focus, extension):
     return math.inf if ring <= focal * (1 + 1e-12) else focal * ring / (ring - focal)
 
 
+def lens_projection(camera):
+    """The analytical lens's projection family; rectilinear when the camera names none."""
+    projection = camera.get("lens_projection", "rectilinear")
+    if projection not in PROJECTIONS:
+        raise ValueError(f"unknown lens projection {projection!r}; the families are {', '.join(PROJECTIONS)}")
+    if projection != "rectilinear" and any(camera.get("lens_tilt") or ()):
+        # Tilt moves a focus plane; these families focus on a sphere about the pupil.
+        raise ValueError(f"a {projection} lens focuses on a sphere about its pupil and takes no lens tilt")
+    return projection
+
+
 def camera_back(value):
     if value is None:
         return None
@@ -112,8 +133,11 @@ def apply_camera_back(camera, back, aspect=1., reference_fov=None):
     reference = reference_fov if reference_fov is not None else camera.get("back_reference_fov_degrees", camera.get("fov_degrees"))
     for key in _DERIVED:
         result.pop(key, None)
+    projection = lens_projection(camera)
     if camera.get("optical_mode", "analytical") != "analytical":
         # A traced compound lens moves its own film and forms its own image; no back applies.
+        if projection != "rectilinear":
+            raise ValueError("a compound lens forms its own projection through its glass; it takes no lens_projection")
         if back is not None:
             raise ValueError("a compound lens uses its own physical film; it takes no camera back")
         return result
@@ -124,7 +148,8 @@ def apply_camera_back(camera, back, aspect=1., reference_fov=None):
         reference = rectilinear_field(reference, "reference field of view")
         focal = REFERENCE_GATE_HEIGHT_M / (2 * math.tan(math.radians(reference) / 2))
     gate = sensor_gate(back, aspect) if back is not None else None
-    height = gate["height_m"] if gate is not None else REFERENCE_GATE_HEIGHT_M
+    film = gate if gate is not None else sensor_gate(None, aspect)
+    height = film["height_m"]
     extension = lens_extension(camera)
     ring_focus(focal, camera.get("focus_distance_m"), extension)
     v = image_distance(focal, camera["focus_distance_m"])
@@ -133,6 +158,8 @@ def apply_camera_back(camera, back, aspect=1., reference_fov=None):
     result.update(back_reference_fov_degrees=math.degrees(2 * math.atan(REFERENCE_GATE_HEIGHT_M / (2 * focal))),
                   fov_degrees=fov, focal_length_m=focal, image_distance_m=v, lens_magnification=v / focal - 1,
                   working_f_number=v / (2 * a) if a > 0 else None, film_irradiance_ratio=math.pi * a * a / (v * v))
+    if projection != "rectilinear":
+        result["projection_fields"] = gate_fields(projection, film["width_m"], film["height_m"], v)
     if gate is not None:
         result.update(camera_back=back, sensor_gate=gate)
     return result

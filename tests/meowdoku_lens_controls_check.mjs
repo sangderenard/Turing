@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {cameraWithLens,cameraFocusDiagnostic,createStudioLensControls,fovFromFocal,focalFromFov,focusStepMm} from '../examples/meowdoku/web/marble_lens_controls.js';
 import {validatePhotoFocus,packMarblePhoto} from '../examples/meowdoku/web/marble_photo.js';
+import {cameraBack,cameraWithBack} from '../examples/meowdoku/web/marble_camera_back.js';
 const all=JSON.parse(fs.readFileSync(new URL('../examples/meowdoku/lens_contract_catalog.json',import.meta.url)));
 const profiles=all.contracts.filter(c=>c.kind==='authored-thin-profile');
 const references=all.contracts.filter(c=>c.kind!=='authored-thin-profile');
@@ -40,7 +41,20 @@ assert.deepEqual(wire.camera.lens_selection,valid.lens_selection);
  assert(Math.abs(close.image_distance_m-vMax)<1e-12);
  assert.throws(()=>cameraWithLens(base,{...extended,key:macro.key,focusMm:nearestM*1000-1},profiles),/Focus with this extension/);
  assert.throws(()=>cameraWithLens(base,{...extended,key:macro.key,focusMm:230},profiles),/Focus with this extension/);
- assert.equal(cameraWithLens(base,custom,profiles).lens_extension_m,undefined,'No extension, no field');}
+ // Zero extension and rectilinear are stated, never left out: a live update changes only the fields it names.
+ const plain=cameraWithLens(base,custom,profiles);
+ assert.equal(plain.lens_extension_m,0,'No extension is sent as zero');assert.equal(plain.lens_projection,'rectilinear');
+ assert.equal(plain.projection_fields,undefined);
+ // An equidistant fisheye keeps the film slope as fov_degrees and reports its own fields at v.
+ const fish=cameraWithLens(base,{...custom,focalMm:15,focusMm:500,projection:'equidistant',back:cameraBack('film_6x6')},profiles,1);
+ const v=.015*.5/(.5-.015);
+ assert(Math.abs(Math.tan(fish.fov_degrees*Math.PI/360)-.028/v)<1e-12);
+ assert(Math.abs(fish.projection_fields.vertical_degrees-2*(.028/v)*180/Math.PI)<1e-9);
+ assert.equal(fish.projection_fields.image_circle_radius_m,Math.PI*v);
+ const ortho=cameraWithLens(base,{...custom,focalMm:15,focusMm:500,projection:'orthographic',back:cameraBack('film_6x6')},profiles,1);
+ assert.equal(ortho.projection_fields.vertical_degrees,null,'6 x 6 film reaches past the orthographic image circle');
+ assert.throws(()=>cameraWithLens(base,{...custom,projection:'pinhole'},profiles),/Unknown lens projection/);
+ assert.throws(()=>cameraWithBack({...fish,lens_tilt:[.1,0]},cameraBack('film_6x6')),/sphere about its pupil/);}
 
 class Element{
  constructor(value=''){this.value=value;this.children=[];this.dataset={};this.listeners={};}

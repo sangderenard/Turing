@@ -1,4 +1,5 @@
 // Physical dimensions, independent of pixel resolution and tile allocation.
+import {PROJECTIONS, gateFields} from "./marble_projection.js";
 export const CAMERA_BACK_SCHEMA = "studio-camera-back-v1";
 export const CAMERA_BACK_PRESETS = Object.freeze([
   {key:"micro_four_thirds",label:"Micro Four Thirds",width_m:.0173,height_m:.013},
@@ -28,8 +29,17 @@ export function sensorGate(back, aspect=1) {
 }
 // Fields this resolver derives; a camera passed in again is resolved from its inputs, never from these.
 const THIN_LENS_FIELDS=["camera_back","sensor_gate","back_reference_fov_degrees","focal_length_m","image_distance_m",
-  "working_f_number","film_irradiance_ratio","lens_magnification"];
+  "working_f_number","film_irradiance_ratio","lens_magnification","projection_fields"];
 export const REFERENCE_GATE_HEIGHT_M=.024;
+// The analytical lens's projection family (marble_projection.js); rectilinear when the camera names none.
+// The other families focus on a sphere about the pupil, so they take no lens tilt.
+export function lensProjection(camera) {
+  const projection=camera.lens_projection??"rectilinear";
+  if(!PROJECTIONS.includes(projection))throw new RangeError(`Unknown lens projection ${projection}; the families are ${PROJECTIONS.join(", ")}.`);
+  if(projection!=="rectilinear"&&(camera.lens_tilt??[]).some(Boolean))
+    throw new RangeError(`A ${projection} lens focuses on a sphere about its pupil and takes no lens tilt.`);
+  return projection;
+}
 // Thin-lens conjugate: a lens of focal length f focused on a plane at axial distance u
 // stands v = f u / (u - f) in front of the film. Nothing nearer than f can be focused.
 export function imageDistance(focalLengthM, focusDistanceM) {
@@ -59,7 +69,8 @@ export function cameraWithBack(camera, back, aspect=1) {
   const f=camera.lens_selection?.focal_length_m ??
     REFERENCE_GATE_HEIGHT_M/(2*Math.tan(number(reference,Number.MIN_VALUE,179.999999,"Reference field of view")*Math.PI/360));
   const infinityReference=(2*Math.atan(REFERENCE_GATE_HEIGHT_M/(2*f)))*(180/Math.PI);
-  const gate=back?sensorGate(back,aspect):null,height=gate?.height_m??REFERENCE_GATE_HEIGHT_M;
+  const projection=lensProjection(camera);
+  const gate=back?sensorGate(back,aspect):null,film=gate??sensorGate(null,aspect),height=film.height_m;
   const extension=camera.lens_extension_m??0;
   number(extension,0,Infinity,"Lens extension (m)");
   const v=imageDistance(f,camera.focus_distance_m);
@@ -70,6 +81,9 @@ export function cameraWithBack(camera, back, aspect=1) {
   const fov=(2*Math.atan(height/(2*v)))*(180/Math.PI);
   if(!(fov>0&&fov<180))throw new RangeError("This back and lens give no rectilinear field of view.");
   const a=Number(camera.aperture_radius_m)||0;
+  // fov_degrees stays the film's slope angle for every family; the shader turns it back into film
+  // coordinates. A family other than rectilinear reports its own three fields beside it.
+  if(projection!=="rectilinear")result.projection_fields=gateFields(projection,film.width_m,film.height_m,v);
   return {...result,...(back?{camera_back:{...back},sensor_gate:gate}:{}),back_reference_fov_degrees:infinityReference,
     fov_degrees:fov,focal_length_m:f,image_distance_m:v,lens_magnification:v/f-1,
     working_f_number:a>0?v/(2*a):Infinity,film_irradiance_ratio:Math.PI*a*a/(v*v)};

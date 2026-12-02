@@ -7,7 +7,7 @@ import time
 from .marble_photo import PhotoError, _number, _finite_vectors, _DIGEST, _camera_movements, _camera_field
 from .marble_lens_contract import PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, apply_lens_selection
 
-from .marble_camera_back import apply_camera_back
+from .marble_camera_back import apply_camera_back, lens_projection
 
 # Physical lens setup and large scene validation can outlast short network
 # interruptions. Keep an owned live worker long enough for client reconnects.
@@ -156,6 +156,14 @@ def update_live(jobs, digest, value):
                     camera[key] = updates[key]
             if any(key in updates for key in ("tilt_shift", "lens_tilt")):
                 camera.update(_camera_movements({**camera, **updates}))
+            if "lens_projection" in updates:
+                camera.pop("lens_projection", None)
+                if updates["lens_projection"] != "rectilinear":
+                    camera["lens_projection"] = updates["lens_projection"]
+            try:
+                lens_projection(camera)
+            except ValueError as error:
+                raise PhotoError(str(error)) from None
             try:
                 selection = updates.get("lens_selection", camera.get("lens_selection"))
                 camera = (apply_lens_selection(camera, selection, jobs.spectral_root) if selection is not None

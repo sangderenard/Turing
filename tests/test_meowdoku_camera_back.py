@@ -195,6 +195,50 @@ def test_six_by_six_on_fifteen_mm_reaches_still_and_live(photo_payload, tmp_path
         update_live(jobs, live_digest, {"revision": 2, "camera": {"fov_degrees": 180}})
 
 
+def test_projection_family_keeps_film_slope_and_reports_its_own_fields():
+    from meowdoku.marble_projection import gate_fields
+    fish = apply_camera_back({**camera(.015, .5), "lens_projection": "equidistant"}, back("film_6x6"))
+    v = image_distance(.015, .5)
+    # fov_degrees stays the film's slope angle: the shader turns it back into film coordinates.
+    assert math.tan(math.radians(fish["fov_degrees"]) / 2) == pytest.approx(.028 / v)
+    assert fish["projection_fields"] == gate_fields("equidistant", .056, .056, v)
+    assert fish["projection_fields"]["vertical_degrees"] == pytest.approx(math.degrees(.056 / v))
+    assert apply_camera_back(fish, fish["camera_back"]) == fish
+    ortho = apply_camera_back({**camera(.015, .5), "lens_projection": "orthographic"}, back("film_6x6"))
+    assert ortho["projection_fields"]["vertical_degrees"] is None
+    assert "projection_fields" not in apply_camera_back(camera(), None)
+    with pytest.raises(ValueError, match="unknown lens projection"):
+        apply_camera_back({**camera(), "lens_projection": "pinhole"}, None)
+    with pytest.raises(ValueError, match="sphere about its pupil"):
+        apply_camera_back({**camera(), "lens_projection": "stereographic", "lens_tilt": [.1, 0]}, None)
+    with pytest.raises(ValueError, match="its own projection"):
+        apply_camera_back({"optical_mode": "compound-four-group", "fov_degrees": 20., "focus_distance_m": .3,
+                           "lens_projection": "equisolid"}, None)
+
+
+def test_still_and_live_carry_projection_and_clear_it_and_the_extension(photo_payload, tmp_path):
+    store, digest, vertices, normals, ids = photo_payload
+    c = {**camera(.015, .5), "resolution": 256, "lens_projection": "equisolid"}
+    still = decode_upload(_wire(digest, vertices, normals, ids, camera=c), store)[3]["camera"]
+    assert still["lens_projection"] == "equisolid" and still["projection_fields"]["projection"] == "equisolid"
+    plain = decode_upload(_wire(digest, vertices, normals, ids, camera={**c, "lens_projection": "rectilinear"}), store)[3]["camera"]
+    assert "lens_projection" not in plain and "projection_fields" not in plain
+    with pytest.raises(PhotoError, match="sphere about its pupil"):
+        decode_upload(_wire(digest, vertices, normals, ids, camera={**c, "lens_tilt": [.1, 0]}), store)
+    jobs, live_digest, directory = fake_jobs(tmp_path)
+    jobs.spectral_root = SPECTRAL_ROOT
+    read = lambda: json.loads((directory / "live-control.json").read_text(encoding="utf-8"))["camera"]
+    update_live(jobs, live_digest, {"revision": 1, "camera": {"lens_selection": lens(.05), "focus_distance_m": .09,
+                                                              "lens_projection": "equidistant", "lens_extension_m": .05}})
+    assert read()["lens_projection"] == "equidistant" and read()["lens_extension_m"] == .05
+    # The page states both on every update; zero and rectilinear clear them.
+    update_live(jobs, live_digest, {"revision": 2, "camera": {"lens_projection": "rectilinear", "lens_extension_m": 0,
+                                                              "focus_distance_m": .11}})
+    cleared = read()
+    assert "lens_projection" not in cleared and "projection_fields" not in cleared and "lens_extension_m" not in cleared
+    assert cleared["image_distance_m"] == pytest.approx(image_distance(.05))
+
+
 def test_fresh_export_contains_back_module():
     source = (Path(__file__).resolve().parents[1]/"examples/meowdoku/web_export.py").read_text(encoding="utf-8")
     assert '"marble_camera_back.js"' in source
