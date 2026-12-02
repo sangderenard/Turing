@@ -193,7 +193,12 @@ class OAuthMCP:
             name, redirects = data.get("client_name"), data.get("redirect_uris")
             if not isinstance(name, str) or not 1 <= len(name) <= 100 or not isinstance(redirects, list) or not 1 <= len(redirects) <= 8:
                 raise ValueError("invalid client metadata")
-            if data.get("token_endpoint_auth_method", "none") != "none" or data.get("grant_types", ["authorization_code"]) != ["authorization_code"]:
+            # A client may ASK for refresh_token as well (ChatGPT registers ["authorization_code", "refresh_token"] and was
+            # refused with invalid_client_metadata, 2026-12-01). RFC 7591 lets the server register fewer grants than asked;
+            # the answer below names the one this server issues, authorization_code. Anything else is still refused.
+            grants = data.get("grant_types", ["authorization_code"])
+            if (data.get("token_endpoint_auth_method", "none") != "none" or not isinstance(grants, list) or
+                "authorization_code" not in grants or not set(grants) <= {"authorization_code", "refresh_token"}):
                 raise ValueError("unsupported client metadata")
             for uri in redirects:
                 parsed = urllib.parse.urlsplit(uri) if isinstance(uri, str) else None
