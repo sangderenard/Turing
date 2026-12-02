@@ -11305,10 +11305,73 @@ def compile_fortran_module_c_shell(
     state_bytes = bytearray()
     opaque_input_payloads: dict[str, bytes] = {}
     if not library:
+        # Issue e3b95817: an authored ``str`` formal reaches the ABI as a
+        # utf8 sequence table whose column, length address and capacity all
+        # carry the same source name.  Resolve those parameters through the
+        # published sequence_runtime_bindings from one Python ``str``, encoded
+        # to UTF-8 once, instead of looking each one up as inputs[source].
+        api_metadata = dict(getattr(module.api, "metadata", {}) or {})
+        utf8_tables = {
+            int(table.get("sequence_id", -1)): table
+            for table in (api_metadata.get("sequence_tables") or {}).get(
+                entry.name, ()
+            )
+            if table.get("source_transform") == "utf8" and table.get("source_name")
+        }
+        input_by_name = {str(item.name): item for item in input_parameters}
+        sequence_values: dict[str, np.ndarray] = {}
+        for binding in (api_metadata.get("sequence_runtime_bindings") or {}).get(
+            entry.name, ()
+        ):
+            table = utf8_tables.get(int(binding.get("sequence_id", -1)))
+            if table is None:
+                continue
+            source_name = str(table["source_name"])
+            columns = tuple(
+                input_by_name.get(str(name))
+                for name in binding.get("column_parameters") or ()
+            )
+            length = input_by_name.get(str(binding.get("length_parameter") or ""))
+            capacity = input_by_name.get(
+                str(binding.get("capacity_parameter") or "")
+            )
+            if len(columns) != 1 or columns[0] is None or length is None:
+                raise ValueError(
+                    f"utf8 input {source_name!r} has no single input column "
+                    "and length address in its sequence runtime binding"
+                )
+            if source_name not in inputs:
+                continue
+            supplied_text = inputs[source_name]
+            if not isinstance(supplied_text, str):
+                raise ValueError(
+                    f"utf8 sequence input {source_name!r} must be a str, "
+                    f"not {type(supplied_text).__name__}"
+                )
+            encoded_text = supplied_text.encode("utf-8")
+            column_cells = _element_count(columns[0], extents)
+            if len(encoded_text) > column_cells:
+                raise ValueError(
+                    f"utf8 input {source_name!r} is {len(encoded_text)} bytes; "
+                    f"it exceeds its capacity {column_cells}"
+                )
+            column_value = np.zeros(column_cells, dtype=np.int64)
+            column_value[:len(encoded_text)] = np.frombuffer(
+                encoded_text, dtype=np.uint8
+            )
+            sequence_values[columns[0].name] = column_value
+            sequence_values[length.name] = np.full(
+                _element_count(length, extents), len(encoded_text), dtype=np.int64
+            )
+            if capacity is not None:
+                sequence_values[capacity.name] = np.full(
+                    _element_count(capacity, extents), column_cells, dtype=np.int64
+                )
         missing = {
             _source_name(parameter)
             for parameter in input_parameters
             if parameter.name not in system_parameters
+            if parameter.name not in sequence_values
             if _source_name(parameter) not in inputs
         }
         if missing:
@@ -11332,7 +11395,12 @@ def compile_fortran_module_c_shell(
             dtype = _NUMPY_DTYPES.get(str(parameter.dtype).casefold())
             if dtype is None:
                 raise ValueError(f"unsupported C-shell dtype {parameter.dtype!r}")
-            value = np.asarray(inputs[source_name], dtype=dtype)
+            value = np.asarray(
+                sequence_values[parameter.name]
+                if parameter.name in sequence_values
+                else inputs[source_name],
+                dtype=dtype,
+            )
             expected = _element_count(parameter, extents)
             if value.size != expected:
                 raise ValueError(
