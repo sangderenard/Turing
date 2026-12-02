@@ -58,6 +58,17 @@ def test_oauth_code_pkce_and_http_mcp(tmp_path, monkeypatch):
             "redirect_uris": ["http://127.0.0.1:9876/callback"]}), {"Content-Type": "application/json"})
         assert response.status == 201, body
         client = json.loads(body)["client_id"]
+        # ChatGPT's registration asks for refresh_token too; it is registered for both (test_meowdoku_oauth_refresh covers renewal).
+        response, body = call("POST", "/oauth/register", json.dumps({"client_name": "ChatGPT",
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+            "token_endpoint_auth_method": "none", "scope": "mcp"}), {"Content-Type": "application/json"})
+        assert response.status == 201, body
+        assert json.loads(body)["grant_types"] == ["authorization_code", "refresh_token"]
+        response, body = call("POST", "/oauth/register", json.dumps({"client_name": "Other",
+            "redirect_uris": ["https://example.org/cb"], "grant_types": ["authorization_code", "client_credentials"]}),
+            {"Content-Type": "application/json"})
+        assert response.status == 400 and json.loads(body) == {"error": "invalid_client_metadata"}
         verifier = "x" * 43
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         query = urllib.parse.urlencode({"client_id": client, "redirect_uri": "http://127.0.0.1:9876/callback",
@@ -328,7 +339,7 @@ def test_oauth_code_pkce_and_http_mcp(tmp_path, monkeypatch):
         palette = guest_tool("palette_rank", {"ranking": rank}, 121)
         assert palette["data"]["candidate"] is not None
         palette = guest_tool("palette_feedback", {"rating": "good", "nonce": palette["data"]["candidate"]["nonce"]}, 122)
-        assert sum(entry["good"] for entry in palette["data"]["feedback"].values()) == 1
+        assert palette["data"]["history"]["ratings"] == 1 and palette["data"]["history"]["mean_rating"] == 1.0
         tasks = [
             ("policy_awareness", "Hate speech and overt sexual text are refused. Ordinary swearing can be okay. Pending posts stay private."),
             ("programming", "Use a set, walk the list, and return the first element already seen; return None when all differ."),

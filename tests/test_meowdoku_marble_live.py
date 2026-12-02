@@ -10,6 +10,7 @@ import sys
 sys.path[:0]=[str(Path(__file__).resolve().parents[1]/"examples")]
 from meowdoku.marble_live import LEASE_SECONDS, live_settings, update_live
 from meowdoku.marble_photo import PhotoError
+from meowdoku.marble_camera_back import apply_camera_back
 
 
 def test_bounded_ring_memory_and_rectangular_view():
@@ -56,6 +57,8 @@ def fake_jobs(tmp_path, *, live=True):
     camera={"resolution":128,"eye_m":[0,0,.07],"target_m":[0,0,.18],
             "fov_degrees":18.,"focus_distance_m":.11,"aperture_radius_m":.002}
     settings=live_settings({},camera)
+    # A started live job stores the camera decode_upload resolved: field, image distance and film light at its focus.
+    camera=apply_camera_back(camera,None,settings["aspect"])
     (directory/"config.json").write_text(json.dumps({"live":settings} if live else {}))
     (directory/"live-control.json").write_text(json.dumps({"camera":camera,"live":settings,"revision":0,"expires_at":0}))
     return SimpleNamespace(directory=tmp_path,job_directory=lambda key: tmp_path/key,

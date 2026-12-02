@@ -1,5 +1,6 @@
 """Explicit sequence admission reuses the still-camera optics authorities."""
 import copy
+import math
 import os
 from pathlib import Path
 import sys
@@ -29,7 +30,10 @@ def test_pose_overrides_are_resolved_ordered_and_do_not_mutate_input():
     first, second = result["camera_poses"]
     assert first["eye_m"] == poses[0]["eye_m"] and first["target_m"] == [0, 0, .18]
     assert second["eye_m"] == [0, 0, .07] and second["target_m"] == poses[1]["target_m"]
-    assert second["fov_degrees"] == 50 and second["focus_distance_m"] == .2
+    # A bare 50 degree field is the lens at infinity; focused at 0.2 m it stands v = f u/(u - f) from the film.
+    f = .024 / (2 * math.tan(math.radians(25)))
+    assert second["back_reference_fov_degrees"] == pytest.approx(50) and second["focus_distance_m"] == .2
+    assert math.tan(math.radians(second["fov_degrees"]) / 2) == pytest.approx(.024 / (2 * f * .2 / (.2 - f)))
     assert all(p["resolution"] == 512 and p["aperture_radius_m"] == .004 for p in result["camera_poses"])
     assert "camera_poses" not in config()
     assert len(config(camera_poses=[{}] * 32)["camera_poses"]) == 32
@@ -64,12 +68,14 @@ def test_lens_and_back_resolve_once_per_pose():
     first, second = result["camera_poses"]
     expected = apply_camera_back(apply_lens_selection(result["camera"], lens, SPEC), BACK, 1.)
     assert first == expected
-    assert second["back_reference_fov_degrees"] == 48 and second["sensor_gate"]["output_aspect"] == 1.
+    assert second["back_reference_fov_degrees"] == pytest.approx(48) and second["sensor_gate"]["output_aspect"] == 1.
     # A browser has already resolved the back once. Reapplying it must keep
     # the reference field, except when a pose deliberately replaces that FOV.
     resolved = result["camera"]
     again = config(camera=resolved, camera_poses=[{}, {"fov_degrees": 48}, {"camera_back": None}])["camera_poses"]
     assert again[0] == resolved
     assert again[1] == second
-    assert again[2]["fov_degrees"] == resolved["back_reference_fov_degrees"]
+    # Removing the back restores the reference lens; its field still follows the pose's focus.
+    assert again[2]["back_reference_fov_degrees"] == pytest.approx(resolved["back_reference_fov_degrees"])
+    assert math.tan(math.radians(again[2]["fov_degrees"]) / 2) == pytest.approx(.024 / (2 * again[2]["image_distance_m"]))
     assert "camera_back" not in again[2]

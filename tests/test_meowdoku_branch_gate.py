@@ -531,8 +531,8 @@ def test_branches_closed_out_of_a_bundle_are_removed_by_the_cleaner_as_their_clo
     unpushed = commit(trees / "dead", "unpushed.txt")                 # a commit only this computer has
     (trees / "dead" / "scratch.txt").write_text("uncommitted in dead", encoding="utf-8")
     (trees / "gone" / "scratch.txt").write_text("uncommitted in gone", encoding="utf-8")
-    db.execute("CREATE TABLE checkouts (repository TEXT, branch TEXT, username TEXT, base TEXT, created_at REAL)")
-    db.execute("INSERT INTO checkouts VALUES ('work', 'dead', 'ann', 'main', 10.0)")
+    db.execute("CREATE TABLE checkouts (repository TEXT, branch TEXT, username TEXT, base TEXT, created_at REAL, path TEXT)")
+    db.execute("INSERT INTO checkouts VALUES ('work', 'dead', 'ann', 'main', 10.0, ?)", (str(trees / "dead"),))
     made = review_bundles.flag(db, user_id=ADMIN, username="admin", repository="work", branches=["dead", "gone", "kept"],
                                reason="old work", known=["work"], now=20.0)["bundle"]
     review_bundles.close(db, made["id"], "dead", user_id=ADMIN, username="admin", reason="abandoned on purpose",
@@ -581,6 +581,27 @@ def test_a_branch_deleted_outside_any_bundle_is_removed_by_the_cleaner(world):
     assert remote_has(world, "archive/stale") == head
     assert review_bundles.removals_pending(db) == []
     assert "already landed" in {n["branch"]: n for n in branch_review.removed(db)}["stale"]["reason"]
+
+
+def test_discard_waits_for_the_unregistered_central_folder(world):
+    from meowdoku import central_checkout, review_bundles
+    work, db, policy = world["work"], world["db"], world["policy"]
+    root = work.parent / "checkouts"
+    central_checkout.run(db, policy, root, user_id=ANN, username="ann", operation="open",
+                         body={"repository": "work", "branch": "ann/stale"})
+    folder = Path(db.execute("SELECT path FROM checkouts").fetchone()[0])
+    run(work, "worktree", "remove", str(folder))
+    folder.mkdir()
+    review_bundles.delete_branch(db, user_id=ADMIN, username="admin", repository="work", branch="ann/stale",
+                                 reason="finished", work="discard", known=["work"], now=20.0)
+    def clean():
+        return branch_gate.carry_closures(policy, db, apply=True, actor=CLEANER, log=lambda line: None)[0]
+    held = clean()
+    assert held["action"] == "keep" and str(folder) in held["reason"]
+    assert db.execute("SELECT path FROM checkouts").fetchone()[0] == str(folder)
+    folder.rmdir()
+    assert clean()["action"] == "removed"
+    assert db.execute("SELECT path FROM checkouts").fetchone() is None
 
 
 def test_a_dirty_worktree_waits_for_a_reviewers_verdict(world):

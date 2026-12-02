@@ -56,3 +56,22 @@ resolution remained 512 × 512. Visual inspection found a binary-float label
 physical arithmetic. Screenshot: build/camera-back-controls.png. The full
 integrated WebGL scene and a live GPU exposure were not exercised by this UI
 fixture. The temporary server and browser tab were closed.
+
+## Amendment, 2026-12-02: a tripod camera, field at every focus
+
+The field no longer uses the focal length. A lens focused at axial distance u
+stands v = f u / (u - f) from the film; the field is 2 atan(h / 2v), the film
+receives pi a^2 / v^2 of the scene radiance, and nothing nearer than f focuses.
+Extension tubes or bellows (camera.lens_extension_m) add to v and move the
+focus range. See docs/hazards/20261202T020000Z_claude-studio-tripod-thin-lens-conjugates.md.
+
+## Amendment, 2026-12-01: the back's field has no 100-degree bound
+
+The "100-degree field bound" above no longer applies to a selected back. The
+analytical camera's ray slope is tan(FOV/2) = h/(2*f), finite for every
+positive finite focal length, and its housing sits behind the pupil, so the
+only geometric limit is the rectilinear projection's own 180 degrees. A 6 × 6
+back on the 15 mm profile is a 123.6-degree field and now starts. The 24 mm
+reference range without a back, and the 10.07 mm focal-length floor it implies,
+are unchanged. Coverage is still not modelled: no profile carries an image
+circle, so a lens that would not cover a large back in reality fills it evenly.

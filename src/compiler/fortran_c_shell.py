@@ -9602,6 +9602,54 @@ static char *turing_file_span_string(const uint8_t *data, int64_t length) {
     return text;
 }
 
+#if defined(_WIN32)
+/* Issue 285a8791: a path span is UTF-8 (a lowered str is a utf8 sequence).
+ * The narrow CRT calls read it in the ANSI code page, so a non-ASCII name
+ * opens a mojibake file.  Convert it to UTF-16 and use the wide calls.
+ * Invalid UTF-8 and an embedded NUL fail instead of naming another file. */
+static wchar_t *turing_file_span_wide(const uint8_t *data, int64_t length) {
+    wchar_t *text;
+    int count;
+    if (data == NULL || length <= 0 || length > 0x7fffffff) return NULL;
+    if (memchr(data, 0, (size_t)length) != NULL) return NULL;
+    count = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, (int)length, NULL, 0
+    );
+    if (count <= 0) return NULL;
+    text = (wchar_t *)malloc(((size_t)count + 1) * sizeof(wchar_t));
+    if (text == NULL) return NULL;
+    if (MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, (int)length,
+            text, count) != count) {
+        free(text);
+        return NULL;
+    }
+    text[count] = L'\0';
+    return text;
+}
+#endif
+
+static FILE *turing_file_open_path(
+    const uint8_t *path_data, int64_t path_length, const char *mode
+) {
+    FILE *stream = NULL;
+#if defined(_WIN32)
+    wchar_t *path = turing_file_span_wide(path_data, path_length);
+    wchar_t *wide_mode = turing_file_span_wide(
+        (const uint8_t *)mode, (int64_t)strlen(mode)
+    );
+    if (path != NULL && wide_mode != NULL) stream = _wfopen(path, wide_mode);
+    free(wide_mode);
+#else
+    char *path = turing_file_span_string(path_data, path_length);
+    if (path != NULL && memchr(path_data, 0, (size_t)path_length) == NULL) {
+        stream = fopen(path, mode);
+    }
+#endif
+    free(path);
+    return stream;
+}
+
 static FILE *turing_file_handle(int64_t handle) {
     if (handle < 1 || handle >= TURING_FILE_HANDLE_CAPACITY) return NULL;
     return turing_file_handles[handle];
@@ -9611,14 +9659,12 @@ int64_t turing_shell_file_open(
     const uint8_t *path_data, int64_t path_length,
     const uint8_t *mode_data, int64_t mode_length
 ) {
-    char *path = turing_file_span_string(path_data, path_length);
     char *mode = turing_file_span_string(mode_data, mode_length);
     FILE *stream = NULL;
     int64_t handle;
-    if (path != NULL && mode != NULL && mode_length > 0 && mode_length < 8) {
-        stream = fopen(path, mode);
+    if (mode != NULL && mode_length > 0 && mode_length < 8) {
+        stream = turing_file_open_path(path_data, path_length, mode);
     }
-    free(path);
     free(mode);
     if (stream == NULL) return 0;
     for (handle = 1; handle < TURING_FILE_HANDLE_CAPACITY; ++handle) {
@@ -9688,12 +9734,8 @@ int32_t turing_shell_file_close(int64_t handle) {
 int64_t turing_shell_file_stat_size(
     const uint8_t *path_data, int64_t path_length
 ) {
-    char *path = turing_file_span_string(path_data, path_length);
-    FILE *stream;
+    FILE *stream = turing_file_open_path(path_data, path_length, "rb");
     int64_t size = -1;
-    if (path == NULL) return -1;
-    stream = fopen(path, "rb");
-    free(path);
     if (stream == NULL) return -1;
 #if defined(_WIN32)
     if (_fseeki64(stream, 0, SEEK_END) == 0) size = (int64_t)_ftelli64(stream);
@@ -9707,10 +9749,21 @@ int64_t turing_shell_file_stat_size(
 int32_t turing_shell_file_remove(
     const uint8_t *path_data, int64_t path_length
 ) {
+#if defined(_WIN32)
+    wchar_t *path = turing_file_span_wide(path_data, path_length);
+    int status;
+    if (path == NULL) return 0;
+    status = _wremove(path);
+#else
     char *path = turing_file_span_string(path_data, path_length);
     int status;
     if (path == NULL) return 0;
+    if (memchr(path_data, 0, (size_t)path_length) != NULL) {
+        free(path);
+        return 0;
+    }
     status = remove(path);
+#endif
     free(path);
     return status == 0;
 }
@@ -9719,17 +9772,34 @@ int32_t turing_shell_file_rename(
     const uint8_t *source_data, int64_t source_length,
     const uint8_t *destination_data, int64_t destination_length
 ) {
+#if defined(_WIN32)
+    wchar_t *source = turing_file_span_wide(source_data, source_length);
+    wchar_t *destination = turing_file_span_wide(
+        destination_data, destination_length
+    );
+#else
     char *source = turing_file_span_string(source_data, source_length);
     char *destination = turing_file_span_string(
         destination_data, destination_length
     );
+#endif
     int status;
     if (source == NULL || destination == NULL) {
         free(source);
         free(destination);
         return 0;
     }
+#if defined(_WIN32)
+    status = _wrename(source, destination);
+#else
+    if (memchr(source_data, 0, (size_t)source_length) != NULL ||
+        memchr(destination_data, 0, (size_t)destination_length) != NULL) {
+        free(source);
+        free(destination);
+        return 0;
+    }
     status = rename(source, destination);
+#endif
     free(source);
     free(destination);
     return status == 0;
@@ -9806,6 +9876,47 @@ def _native_shell_boundary_lines(
     }
     literal_index = 0
 
+    # Issue aea3cc6c: an authored ``str`` entry formal reaches the ABI as a
+    # read-only sequence table (``source_transform == "utf8"``): one int64
+    # column holding one UTF-8 byte per cell, plus its int64 length address.
+    # The shell narrows those cells into a uint8 span; it never re-encodes.
+    metadata = dict(getattr(module.api, "metadata", {}) or {})
+    tables = {
+        int(table.get("sequence_id", -1)): table
+        for table in (metadata.get("sequence_tables") or {}).get(entry.name, ())
+    }
+    parameters_by_name = {str(parameter.name): parameter for parameter in values}
+    utf8_sequences: dict[str, tuple[Any, Any] | None] = {}
+    for binding in (metadata.get("sequence_runtime_bindings") or {}).get(
+        entry.name, ()
+    ):
+        table = tables.get(int(binding.get("sequence_id", -1)))
+        if (
+            table is None
+            or table.get("source_transform") != "utf8"
+            or not table.get("source_name")
+        ):
+            continue
+        columns = tuple(binding.get("column_parameters") or ())
+        column = (
+            parameters_by_name.get(str(columns[0])) if len(columns) == 1 else None
+        )
+        length = parameters_by_name.get(str(binding.get("length_parameter") or ""))
+        source = str(table["source_name"])
+        if (
+            column is None or length is None
+            or column.role not in {"input", "inout"}
+            or str(column.c_type) != "int64_t"
+            or column.passing != "reference"
+            or str(length.c_type) != "int64_t"
+            or length.passing != "reference"
+        ):
+            continue
+        # Two tables naming one source are ambiguous: refuse below.
+        utf8_sequences[source] = (
+            None if source in utf8_sequences else (column, length)
+        )
+
     def local(name: str) -> str:
         key = str(name)
         existing = locals_by_name.get(key)
@@ -9865,6 +9976,28 @@ def _native_shell_boundary_lines(
             if str(parameter.c_type) == "uint8_t"
             and parameter.passing == "reference"
         ), None)
+        if data is None and utf8_sequences.get(source_name) is not None:
+            column, length = utf8_sequences[source_name]
+            capacity = _element_count(column, extents)
+            literal_index += 1
+            buffer = f"turing_shell_utf8_{literal_index}"
+            count = f"turing_shell_utf8_length_{literal_index}"
+            column_slot = slot_by_parameter[column.name]
+            length_slot = slot_by_parameter[length.name]
+            globals_.append(f"static uint8_t {buffer}[{max(int(capacity), 1)}];")
+            declarations.append(f"    int64_t {count} = 0;")
+            actions.extend((
+                f"        {count} = *((const int64_t *)slots[{length_slot}]);",
+                f"        if ({count} < 0 || {count} > {int(capacity)}) "
+                "return turing_shell_file_fail(17);",
+                f"        for (int64_t turing_shell_index = 0; turing_shell_index < {count}; ++turing_shell_index) {{",
+                f"            int64_t turing_shell_byte = ((const int64_t *)slots[{column_slot}])[turing_shell_index];",
+                "            if (turing_shell_byte < 0 || turing_shell_byte > 255) "
+                "return turing_shell_file_fail(17);",
+                f"            {buffer}[turing_shell_index] = (uint8_t)turing_shell_byte;",
+                "        }",
+            ))
+            return f"(const uint8_t *){buffer}", count
         if data is None:
             raise ValueError(
                 f"shell boundary name {source_name!r} has no uint8 span parameter"
@@ -11242,10 +11375,73 @@ def compile_fortran_module_c_shell(
     state_bytes = bytearray()
     opaque_input_payloads: dict[str, bytes] = {}
     if not library:
+        # Issue e3b95817: an authored ``str`` formal reaches the ABI as a
+        # utf8 sequence table whose column, length address and capacity all
+        # carry the same source name.  Resolve those parameters through the
+        # published sequence_runtime_bindings from one Python ``str``, encoded
+        # to UTF-8 once, instead of looking each one up as inputs[source].
+        api_metadata = dict(getattr(module.api, "metadata", {}) or {})
+        utf8_tables = {
+            int(table.get("sequence_id", -1)): table
+            for table in (api_metadata.get("sequence_tables") or {}).get(
+                entry.name, ()
+            )
+            if table.get("source_transform") == "utf8" and table.get("source_name")
+        }
+        input_by_name = {str(item.name): item for item in input_parameters}
+        sequence_values: dict[str, np.ndarray] = {}
+        for binding in (api_metadata.get("sequence_runtime_bindings") or {}).get(
+            entry.name, ()
+        ):
+            table = utf8_tables.get(int(binding.get("sequence_id", -1)))
+            if table is None:
+                continue
+            source_name = str(table["source_name"])
+            columns = tuple(
+                input_by_name.get(str(name))
+                for name in binding.get("column_parameters") or ()
+            )
+            length = input_by_name.get(str(binding.get("length_parameter") or ""))
+            capacity = input_by_name.get(
+                str(binding.get("capacity_parameter") or "")
+            )
+            if len(columns) != 1 or columns[0] is None or length is None:
+                raise ValueError(
+                    f"utf8 input {source_name!r} has no single input column "
+                    "and length address in its sequence runtime binding"
+                )
+            if source_name not in inputs:
+                continue
+            supplied_text = inputs[source_name]
+            if not isinstance(supplied_text, str):
+                raise ValueError(
+                    f"utf8 sequence input {source_name!r} must be a str, "
+                    f"not {type(supplied_text).__name__}"
+                )
+            encoded_text = supplied_text.encode("utf-8")
+            column_cells = _element_count(columns[0], extents)
+            if len(encoded_text) > column_cells:
+                raise ValueError(
+                    f"utf8 input {source_name!r} is {len(encoded_text)} bytes; "
+                    f"it exceeds its capacity {column_cells}"
+                )
+            column_value = np.zeros(column_cells, dtype=np.int64)
+            column_value[:len(encoded_text)] = np.frombuffer(
+                encoded_text, dtype=np.uint8
+            )
+            sequence_values[columns[0].name] = column_value
+            sequence_values[length.name] = np.full(
+                _element_count(length, extents), len(encoded_text), dtype=np.int64
+            )
+            if capacity is not None:
+                sequence_values[capacity.name] = np.full(
+                    _element_count(capacity, extents), column_cells, dtype=np.int64
+                )
         missing = {
             _source_name(parameter)
             for parameter in input_parameters
             if parameter.name not in system_parameters
+            if parameter.name not in sequence_values
             if _source_name(parameter) not in inputs
         }
         if missing:
@@ -11269,7 +11465,12 @@ def compile_fortran_module_c_shell(
             dtype = _NUMPY_DTYPES.get(str(parameter.dtype).casefold())
             if dtype is None:
                 raise ValueError(f"unsupported C-shell dtype {parameter.dtype!r}")
-            value = np.asarray(inputs[source_name], dtype=dtype)
+            value = np.asarray(
+                sequence_values[parameter.name]
+                if parameter.name in sequence_values
+                else inputs[source_name],
+                dtype=dtype,
+            )
             expected = _element_count(parameter, extents)
             if value.size != expected:
                 raise ValueError(

@@ -151,6 +151,83 @@ def test_a_junction_inside_the_working_folder_is_not_followed(world, tmp_path):
     assert "door" not in [e["name"] for e in call(world, "files", branch="ann/junction")["entries"]]
 
 
+def test_partial_removal_preserves_residual_files_until_close_can_finish(world):
+    branch = "ann/partial"
+    call(world, "open", branch=branch)
+    folder = Path(world["db"].execute("SELECT path FROM checkouts").fetchone()[0])
+    run(world["work"], "worktree", "remove", str(folder))
+    folder.mkdir()
+    receipt = folder / "notes.txt"
+    receipt.write_text("keep until inspected")
+    for operation in ("open", "status", "close"):
+        with pytest.raises(central_checkout.CheckoutError, match="incomplete working folder"):
+            call(world, operation, branch=branch)
+    assert receipt.read_text() == "keep until inspected"
+    receipt.unlink()
+    folder.rmdir()
+    assert call(world, "close", branch=branch)["closed"]
+    assert world["db"].execute("SELECT COUNT(*) FROM checkouts").fetchone()[0] == 0
+
+
+def test_close_git_failure_after_deregistration_preserves_row_loan_and_residue(world, monkeypatch):
+    from meowdoku import branch_servers
+    monkeypatch.setattr(branch_servers, "SERVED", ("work",))
+    branch = "ann/interrupted"
+    opened = call(world, "open", branch=branch)
+    assert opened["server"].get("instance"), opened["server"]
+    db = world["db"]
+    folder = Path(db.execute("SELECT path FROM checkouts WHERE repository = 'work' AND branch = ?", (branch,)).fetchone()[0])
+    original_git = branch_gate.git
+    residue = folder / "unreadable-cache.txt"
+
+    def interrupted_git(path, *args, **kwargs):
+        if args[:2] == ("worktree", "remove"):
+            original_git(path, *args, **kwargs)
+            folder.mkdir()
+            residue.write_text("preserve this file", encoding="utf-8")
+            raise branch_gate.GateError("Git stopped after deregistering the worktree")
+        return original_git(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(branch_gate, "git", interrupted_git)
+        with pytest.raises(central_checkout.CheckoutError, match="Git stopped") as refused:
+            call(world, "close", branch=branch)
+    assert refused.value.status == 409
+    assert residue.read_text(encoding="utf-8") == "preserve this file"
+    assert db.execute("SELECT path FROM checkouts WHERE repository = 'work' AND branch = ?", (branch,)).fetchone()[0] == str(folder)
+    assert db.execute("SELECT COUNT(*) FROM branch_servers WHERE repository = 'work' AND branch = ?", (branch,)).fetchone()[0] == 1
+    with pytest.raises(central_checkout.CheckoutError, match="incomplete working folder") as status:
+        call(world, "status", branch=branch)
+    assert status.value.status == 409
+    assert residue.exists() and db.execute("SELECT COUNT(*) FROM checkouts WHERE branch = ?", (branch,)).fetchone()[0] == 1
+    residue.unlink()
+    folder.rmdir()
+    assert call(world, "close", branch=branch)["closed"]
+    assert db.execute("SELECT COUNT(*) FROM checkouts WHERE branch = ?", (branch,)).fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM branch_servers WHERE branch = ?", (branch,)).fetchone()[0] == 0
+
+
+def test_unreadable_cache_stops_close_before_git_can_deregister(world, monkeypatch):
+    branch = "ann/cache"
+    call(world, "open", branch=branch)
+    folder = Path(world["db"].execute("SELECT path FROM checkouts").fetchone()[0])
+    cache = folder / ".pytest_cache"
+    cache.mkdir()
+    scan = os.scandir
+
+    def checked_scan(path):
+        if Path(path) == cache:
+            raise PermissionError(13, "Permission denied", str(cache))
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", checked_scan)
+        with pytest.raises(central_checkout.CheckoutError, match="cannot inspect"):
+            call(world, "close", branch=branch)
+    assert (folder / ".git").is_file() and not call(world, "status", branch=branch)["changes"]
+    assert call(world, "close", branch=branch)["closed"]
+
+
 def test_one_account_never_reaches_anothers_checkout_or_branch(world):
     call(world, "open", branch="ann/mine")
     call(world, "write", branch="ann/mine", path="a.txt", text="ann's")

@@ -1,12 +1,35 @@
 """Relay an already proved single bytes return through a reached source call."""
 
 from .concordance_declarations import (
-    CANONICAL_VALUE, FUNCTION_ADDRESS, REDUCTION, SEMANTIC_OUTPUT,
+    CANONICAL_VALUE, FUNCTION_ADDRESS, REDUCTION, RETURN_SITE_CONTAINER,
+    RETURN_SITE_SLOT, RETURN_SITE_UNREACHABLE, SEMANTIC_OUTPUT,
     SOURCE_ACTIVITY_SCOPE, SOURCE_CALL_RESULT_IDENTITY,
     SOURCE_FUNCTION_REACHABILITY, SOURCE_VALUE_CLASS,
 )
-from .identity_concordance import Derived, Mode
+from .identity_concordance import Derived, Mode, Unresolved
 from .source_bytes_concat_class import _class_matches_operand
+
+
+def has_multiple_live_return_sites(book, read_scope):
+    """Check authored return sites, honoring an existing unreachable proof."""
+
+    containers = book.page(RETURN_SITE_CONTAINER)
+    slots = book.page(RETURN_SITE_SLOT)
+    slots_by_site = {}
+    for row in slots.scope_rows(read_scope):
+        slots_by_site.setdefault(row[1], []).append(slots.latest(row))
+    live = 0
+    for row in containers.scope_rows(read_scope):
+        site_slots = slots_by_site.get(row[1], ())
+        if site_slots and all(
+            isinstance(fact, Unresolved) and fact.reason == RETURN_SITE_UNREACHABLE
+            for fact in site_slots
+        ):
+            continue
+        live += 1
+        if live > 1:
+            return True
+    return False
 
 
 def post_reached_bytes_return_classes(function_table, book) -> int:
@@ -78,7 +101,8 @@ def post_reached_bytes_return_classes(function_table, book) -> int:
             if scope_page.latest(scope_row) != callee_scope:
                 continue
             output_rows = tuple(output_page.scope_rows(read_scope))
-            if output_rows != ((read_scope, 0),):
+            if (output_rows != ((read_scope, 0),)
+                    or has_multiple_live_return_sites(book, read_scope)):
                 continue
             output = book.latest_ref(SEMANTIC_OUTPUT, output_rows[0])
             output_fact = output_page.cell(output.row, output.column)

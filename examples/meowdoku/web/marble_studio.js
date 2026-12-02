@@ -2,6 +2,7 @@ import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marbl
 import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
+import {cameraWithBack} from './marble_camera_back.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
 const publishedStudio = document.documentElement.dataset.meowdokuStatic === "studio";
@@ -56,7 +57,8 @@ import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
 import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
 import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
-import {createStudioDof,dofCameraFromView,focusLensOnPoint} from "./marble_studio_dof.js";
+import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio,phongCubeLayout} from "./marble_studio_dof.js";
+import {createViewerEye,meterImage} from "./viewer_eye.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
 import {mountStudioCameraToolbox} from "./marble_camera_toolbox_mount.js";
 import {PhotographicCameraBinding,mountPhotographicCameraBinding,linkedPhotoOrbit,studioDisplayedSubjectCenter} from "./marble_camera_binding.js";
@@ -132,6 +134,25 @@ const photographicCameraControls=mountPhotographicCameraBinding({doc:document,bi
 // presented and cleared -- when the drawing buffer is preserved.
 const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, preserveDrawingBuffer: true });
 const studioDof=gl?createStudioDof(gl):null;
+// The viewer's eye adapts to the light the camera puts on the film. It meters the finished
+// Phong image a few times a second; recordings hold it so a recorded take keeps one exposure.
+const viewerEye=createViewerEye();
+const eyeMeter={at:0,canvas:document.createElement("canvas")};
+eyeMeter.context=eyeMeter.canvas.getContext?.("2d",{willReadFrequently:true})??null;
+for(const [id,apply] of [["viewer-eye-adapting",el=>{viewerEye.adapting=el.checked;}],
+  ["viewer-eye-preference",el=>{const v=Number(el.value);if(Number.isFinite(v))viewerEye.preferenceStops=Math.max(-6,Math.min(6,v));}]]){
+  const el=$(id);if(el){apply(el);el.addEventListener(el.type==="checkbox"?"change":"input",()=>apply(el));}
+}
+function meterViewerEye(recording){
+  const now=performance.now()/1000;
+  if(recording||!viewerEye.adapting||!eyeMeter.context||now-eyeMeter.at<.2)return;
+  const scale=96/Math.max(canvas.width,canvas.height),w=Math.max(3,Math.round(canvas.width*scale)),h=Math.max(3,Math.round(canvas.height*scale));
+  if(eyeMeter.canvas.width!==w)eyeMeter.canvas.width=w;
+  if(eyeMeter.canvas.height!==h)eyeMeter.canvas.height=h;
+  eyeMeter.context.drawImage(canvas,0,0,w,h);
+  viewerEye.adapt(meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),eyeMeter.at?Math.min(1,now-eyeMeter.at):0);
+  eyeMeter.at=now;
+}
 const phongCapture=mountPhongCapture({doc:document,canvas,gl,
   lensForFrame:({camera,view,subjectCenterM})=>focusLensOnPoint(camera,view,subjectCenterM)});
 export function startStudioPhongRecording(options){return phongCapture.start({lockstep:true,...options});}
@@ -665,7 +686,7 @@ function frameImportedScene(){
   const subjectPosition=studioDisplayedSubjectCenter(subject,rollState?.position??null);
   const radius=$('scene-placement').value==='place'?
     Math.max(sceneRadius,Math.hypot(...center.map((x,i)=>x-subjectPosition[i]))+subject.subjectRadius):sceneRadius;
-  const framed={...subject,subjectRadius:radius,fovDegrees:photo.lensFov(subject.fovDegrees)};
+  const framed={...subject,subjectRadius:radius,fovDegrees:photo.lensFov(subject.fovDegrees),focalLengthM:photo.lensFocalLength(subject.fovDegrees)};
   const nextDistance=studioFrameDistance(framed,Math.min(1,canvas.clientWidth/canvas.clientHeight),photo.lensMinimumFocus());
   freeCameraEye=null;$('studio-orbit-lock').checked=true;$('studio-camera-height').value='';
   studioOrbitTarget=[...center];distance=nextDistance;
@@ -1130,7 +1151,7 @@ function framePhotographicCamera() {
   const saved=$("photo-auto-snapshot")?.checked===false,subject=studioSubjectTransform(saved,"exposure");
   const current=studioPhotoCamera(saved).camera,delta=current.eye_m.map((v,i)=>v-current.target_m[i]);
   const radius=Math.hypot(...delta),photoYaw=Math.atan2(-delta[0],delta[2]),photoPitch=Math.asin(delta[1]/radius);
-  const nextDistance=studioFrameDistance({...subject,fovDegrees:photo.lensFov(subject.fovDegrees)},1,photo.lensMinimumFocus());
+  const nextDistance=studioFrameDistance({...subject,fovDegrees:photo.lensFov(subject.fovDegrees),focalLengthM:photo.lensFocalLength(subject.fovDegrees)},1,photo.lensMinimumFocus());
   photo.focusLensAt(nextDistance*subject.unitM);
   const scene=photoCameraFromStudio(photoYaw,photoPitch,nextDistance,subject.unitM,subject.fovDegrees,subject.subjectCenter);
   scene.camera=photo.applyLensCamera(scene.camera);return scene;
@@ -1708,7 +1729,7 @@ function controls() {
     try {
       if(isMarbleChase()){chaseCamera.recenter(performance.now()/1000);driveGravity();return;}
       const subject = studioSubjectTransform(false, "studio");
-      const framed = {...subject, fovDegrees:photo.lensFov(subject.fovDegrees)};
+      const framed = {...subject, fovDegrees:photo.lensFov(subject.fovDegrees), focalLengthM:photo.lensFocalLength(subject.fovDegrees)};
       const nextDistance = studioFrameDistance(framed, Math.min(1, canvas.clientWidth / canvas.clientHeight), photo.lensMinimumFocus());
       if(photographicCameraBinding.followUser)photo.focusLensAt(nextDistance * subject.unitM);
       studioOrbitTarget = studioDisplayedSubjectCenter(subject,rollState?.position??null);
@@ -1892,9 +1913,10 @@ async function frame(now=0) {
   if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
   let dofActive=false,secondaryActive=false;
   const ordinaryPrimary=P;
-  const wantsSecondary=!!(P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked);
+  const wantsSecondary=!!(P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked&&photo.lensProjection()==="rectilinear");
   const recordingLens=phongCapture.trackingLens;
-  if(P&&interior&&($("studio-dof")?.checked||recordingLens))try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
+  // The lens pass always runs: an aperture always dims, even when its blur preview is off.
+  if(P&&interior&&studioDof)try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
   catch(error){$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);if(recordingLens)phongCapture.fail(error);}
   try {
   if(wantsSecondary) {
@@ -1952,8 +1974,9 @@ async function frame(now=0) {
     let dofCamera=dofCameraFromView(view,{unitM:subject.unitM,targetDistance:cameraDistance,
       fovDegrees:simOn?360/7:subject.fovDegrees});
     let opticsError=null;
-    try {dofCamera=photo.applyLensCamera(dofCamera,w/h);lastDofOptics={fov_degrees:dofCamera.fov_degrees,
-      focus_distance_m:dofCamera.focus_distance_m,aperture_radius_m:dofCamera.aperture_radius_m};}
+    const resolvedOptics=camera=>({fov_degrees:camera.fov_degrees,focus_distance_m:camera.focus_distance_m,
+      aperture_radius_m:camera.aperture_radius_m,film_irradiance_ratio:camera.film_irradiance_ratio});
+    try {dofCamera=photo.applyLensCamera(dofCamera,w/h);lastDofOptics=resolvedOptics(dofCamera);}
     catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
     if(recordingLens){
       if(opticsError)throw Error(opticsError);
@@ -1963,13 +1986,32 @@ async function frame(now=0) {
         subjectPointM:local=>transformPoint(model,local).map(x=>x*subject.unitM),
         subjectGeometry:simOn?null:lastGeometry});
     }else dofCamera=autofocus.camera(dofCamera);
+    // Autofocus and recorded shots move the focus: the lens moves with it, so the field and
+    // the light on the film follow the focus actually used for this frame.
+    if(dofCamera.focal_length_m&&!opticsError){
+      try{dofCamera=cameraWithBack(dofCamera,dofCamera.camera_back??null,w/h);lastDofOptics=resolvedOptics(dofCamera);}
+      catch(error){opticsError=error.message;if(lastDofOptics)dofCamera={...dofCamera,...lastDofOptics};}
+    }
     const viewFovDegrees=dofCamera.fov_degrees;
+    // A projection family other than rectilinear: Phong draws the cube about the pupil into the
+    // lens pass's atlas and the lens pass resamples it by direction, over the whole sphere.
+    // Frame records keep the camera's own fov_degrees.
+    let phongCube=null;
+    if(dofActive&&!opticsError&&!secondaryActive)try{
+      phongCube=phongCubeLayout(dofCamera,w/h,h,{maxTexture:gl.getParameter(gl.MAX_TEXTURE_SIZE)});
+      if(phongCube){studioDof.cancel();studioDof.begin(3*phongCube.faceSize,2*phongCube.faceSize,{singleSample:true});}
+    }catch(error){if(phongCube){studioDof.cancel();dofActive=false;}phongCube=null;opticsError=error.message;}
     const clip=studioCameraClip(subject,cameraDistance,studioRoomBounds(studioRoomScale(),studioFloorDrop()),studioOrbitTarget);
     const viewFar=simOn?30:clip.far,viewNear=chase?Math.min(.01,chase.radius*.2):simOn ? .01 : clip.near;
     let drawingProgram=P;
-    const setTransform=(matrix)=>{ gl.uniformMatrix4fv(loc(drawingProgram,"uMV"),false,matrix);
-      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(shiftedProjection(perspective(w/h,viewFovDegrees,
-        viewFar,viewNear),dofCamera),matrix)); };
+    // While a cube face is drawn every view-space matrix turns into that face's camera, and the
+    // projection is the face's 90 degree square; otherwise this is the camera's own projection.
+    let faceRotation=null;
+    const faced=matrix=>faceRotation?multiply(faceRotation,matrix):matrix;
+    const cameraProjection=shiftedProjection(perspective(w/h,viewFovDegrees,viewFar,viewNear),dofCamera);
+    const faceProjection=perspective(1,90,viewFar,viewNear);
+    const setTransform=(matrix)=>{ const m=faced(matrix);gl.uniformMatrix4fv(loc(drawingProgram,"uMV"),false,m);
+      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(faceRotation?faceProjection:cameraProjection,m)); };
     const opaqueDraws=[],transparentDraws=[];
     let scalarFieldActive=false;
     const setFieldCategory=category=>{
@@ -1986,7 +2028,7 @@ async function frame(now=0) {
     };
     const drawOwnedTransparent=(resource,matrix,category=null)=>{
       if(secondaryActive)lightField.bindResponseLineage(resource);
-      return drawTransparent(resource,matrix,secondaryActive||scalarFieldActive?group=>setFieldCategory(group??category):null);
+      return drawTransparent(resource,faced(matrix),secondaryActive||scalarFieldActive?group=>setFieldCategory(group??category):null);
     };
     const drawOpaqueMesh=(resource,matrix,emissionDirect=false,category=null)=>{
       if(!resource?.count)return;
@@ -2000,7 +2042,6 @@ async function frame(now=0) {
       setTransform(matrix);if(sorted)drawOwnedTransparent(resource,matrix,category);
       else drawOwnedMesh(resource,category);
     };
-    setTransform(mv);
     // Real room fixtures, each a fixed scene object nailed in place in the
     // room, exactly like the checkerboard backdrop/floor -- none of them
     // move with the camera. Positions/colours shared with studioLightRig()
@@ -2052,16 +2093,19 @@ async function frame(now=0) {
         mat:emitter.groupId,shape:"bare",strength:1,
         color:Array.from(tables.pbr.data.slice(emitter.materialId*tables.pbr.table.floats_per_record+8,
           emitter.materialId*tables.pbr.table.floats_per_record+11))}))];
+    const setLights=()=>{
+    const lightView=faced(view);
+    lightPos.length=lightColor.length=lightIntensity.length=lightGroup.length=lightSpotDir.length=lightSpotCone.length=0;
     for (const role of registeredFixtures) {
       const area=role.area??(role.round?Math.PI*role.radius*role.radius:4*role.halfW*role.halfH);
-      lightPos.push(transformPoint(view, role.pos));
+      lightPos.push(transformPoint(lightView, role.pos));
       lightColor.push(role.color);
       lightIntensity.push(area*role.strength);
       lightGroup.push(role.mat);
       const cone=coneAngles[role.shape];
       if (cone) {
-        const d=role.dir, viewDir=[view[0]*d[0]+view[4]*d[1]+view[8]*d[2],
-          view[1]*d[0]+view[5]*d[1]+view[9]*d[2], view[2]*d[0]+view[6]*d[1]+view[10]*d[2]];
+        const d=role.dir, viewDir=[lightView[0]*d[0]+lightView[4]*d[1]+lightView[8]*d[2],
+          lightView[1]*d[0]+lightView[5]*d[1]+lightView[9]*d[2], lightView[2]*d[0]+lightView[6]*d[1]+lightView[10]*d[2]];
         lightSpotDir.push(viewDir);
         lightSpotCone.push([Math.cos(cone[1]*Math.PI/180), Math.cos(cone[0]*Math.PI/180)]);
       } else { lightSpotDir.push([0,0,0]); lightSpotCone.push([0,0]); }
@@ -2075,8 +2119,35 @@ async function frame(now=0) {
       gl.uniform3fv(loc(P,`uLightSpotDir[${i}]`),lightSpotDir[i]);
       gl.uniform2fv(loc(P,`uLightSpotCone[${i}]`),lightSpotCone[i]);
     }
+    };
+    // Fixture geometry and its material rows are built once per frame, before any face is drawn.
+    {
+      const pbrStride=tables.pbr.table.floats_per_record;
+      writeStudioFixtureRows(tables.pbr.data,pbrStride,FIXTURE_MAT_BASE,roleColor,roleStrength);
+      tables.pbr.update();
+    }
+    const fixtureFaces=buildFixtureFaces(fixtureRoles, FIXTURE_HOUSING_MAT);
+    // Debug-only coordinate labels: real extruded glyph geometry (not an
+    // HTML overlay) floated above each fixture, spelling its world X/Y/Z so
+    // the position is readable directly off the rendered scene. No
+    // minus-sign glyph exists in the exported alphabet, so a negative value
+    // is spelled with a leading "N" (e.g. "Y" "N34" means Y = -34).
+    if ($("debug-coords") && $("debug-coords").checked) {
+      const fmt=(n)=>(n<0?"N":"")+String(Math.round(Math.abs(n)));
+      for (const role of fixtureRoles) {
+        const labelPos=role.pos.map((x,i)=>x+(i===1?0.6:0));
+        const text=`X${fmt(role.pos[0])}Y${fmt(role.pos[1])}Z${fmt(role.pos[2])}`;
+        fixtureFaces.push(...stringFaces(text, labelPos, role.dir, 0.3, FIXTURE_LABEL_MAT));
+      }
+    }
+    if (fixtureMeshes) dispose(fixtureMeshes);
+    fixtureMeshes=mesh(fixtureFaces);
+    // One view of the scene: the camera's, or one cube face.
+    const drawScene=()=>{
+    opaqueDraws.length=0;transparentDraws.length=0;scalarFieldActive=false;
+    setTransform(mv);setLights();
     field(P,"uLightCalibration",1); field(P,"uExposure",2**Number(phongExposure?.value??0)); field(P,"uFieldGain",0);
-    if(!secondaryActive&&lightField?.hasReceivers)scalarFieldActive=lightField.bind(P,view,subject.unitM,OBJECT_CENTER);
+    if(!secondaryActive&&lightField?.hasReceivers)scalarFieldActive=lightField.bind(P,faced(view),subject.unitM,OBJECT_CENTER);
     field(P,"uAmbientFloorGain",0); // no invisible indirect-light floor: pure emitter lighting only
     gl.uniformMatrix3fv(loc(P,"uCatCcmMatrix"),false,new Float32Array([1,0,0,0,1,0,0,0,1]));
     integer(P,"uEnableSpecular",1); integer(P,"uEnableEmissionDirect",0); integer(P,"uRenderPass",0);
@@ -2118,27 +2189,6 @@ async function frame(now=0) {
     // "the lights" -- not an invisible point the uLightPos/uLightIntensity
     // uniforms above still separately drive for the marble's own shading.
     // Each panel faces the subject at the room's origin (aimAt below).
-    {
-      const pbrStride=tables.pbr.table.floats_per_record;
-      writeStudioFixtureRows(tables.pbr.data,pbrStride,FIXTURE_MAT_BASE,roleColor,roleStrength);
-      tables.pbr.update();
-    }
-    const fixtureFaces=buildFixtureFaces(fixtureRoles, FIXTURE_HOUSING_MAT);
-    // Debug-only coordinate labels: real extruded glyph geometry (not an
-    // HTML overlay) floated above each fixture, spelling its world X/Y/Z so
-    // the position is readable directly off the rendered scene. No
-    // minus-sign glyph exists in the exported alphabet, so a negative value
-    // is spelled with a leading "N" (e.g. "Y" "N34" means Y = -34).
-    if ($("debug-coords") && $("debug-coords").checked) {
-      const fmt=(n)=>(n<0?"N":"")+String(Math.round(Math.abs(n)));
-      for (const role of fixtureRoles) {
-        const labelPos=role.pos.map((x,i)=>x+(i===1?0.6:0));
-        const text=`X${fmt(role.pos[0])}Y${fmt(role.pos[1])}Z${fmt(role.pos[2])}`;
-        fixtureFaces.push(...stringFaces(text, labelPos, role.dir, 0.3, FIXTURE_LABEL_MAT));
-      }
-    }
-    if (fixtureMeshes) dispose(fixtureMeshes);
-    fixtureMeshes=mesh(fixtureFaces);
     integer(P,"uEnableEmissionDirect",1);
     // key/background/kickerL/kickerR/fill are real world-space coordinates
     // (fixed room constants, or the live camera axis for fill), exactly
@@ -2197,6 +2247,20 @@ async function frame(now=0) {
       }
     }
     gl.depthMask(true); gl.disable(gl.BLEND); gl.bindVertexArray(null);
+    };
+    if(phongCube){
+      // Each face draws into its own tile of the atlas; faces the frame never reaches stay cleared.
+      const N=phongCube.faceSize;gl.enable(gl.SCISSOR_TEST);
+      try{
+        for(const face of phongCube.faces){
+          const x=face.tile[0]*N,y=face.tile[1]*N;gl.viewport(x,y,N,N);gl.scissor(x,y,N,N);
+          gl.depthMask(true);gl.colorMask(true,true,true,true);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+          if(!face.needed)continue;
+          faceRotation=face.matrix;drawScene();
+        }
+      }finally{faceRotation=null;gl.disable(gl.SCISSOR_TEST);gl.viewport(0,0,w,h);}
+      setTransform(mv);
+    } else drawScene();
     const lighting=studioRenderState("studio");
     if(lastStudioFrame&&(lastStudioFrame.geometry!==lastGeometry||
         !sameStudioTransitionState(lastStudioFrame.lighting,lighting)))studioSceneRevision++;
@@ -2212,12 +2276,18 @@ async function frame(now=0) {
       orbit:{yaw,pitch,distance,target:[...studioOrbitTarget]},
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
     if(dofActive)try {
-      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar});
-      dofStatus(opticsError?`Showing last valid Phong optics: ${opticsError}`:
-        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Nearest-surface depth; 64 px blur-radius limit.`);
+      const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEye.gain(film);
+      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,cube:phongCube,output:[w,h]});
+      meterViewerEye(recordingLens);
+      const lightText=film>0?`Film light ${Math.log2(film).toFixed(2)} stops of scene radiance (π a²/v²${dofCamera.working_f_number?`, working f/${dofCamera.working_f_number.toFixed(2)}`:""}); viewer's eye ${(viewerEye.stops??0).toFixed(2)} stops, ${viewerEye.adapting&&!recordingLens?"adapting":"held"}.`:"No pupil: no light reaches the film.";
+      const eyeStatus=$("viewer-eye-status");if(eyeStatus&&eyeStatus.textContent!==lightText)eyeStatus.textContent=lightText;
+      const warpText=phongCube?` Preview resampled to the ${phongCube.projection} projection from ${phongCube.faces.filter(f=>f.needed).length} cube faces of ${phongCube.faceSize} px about the pupil.`:"";
+      dofStatus((opticsError?`Showing last valid Phong optics: ${opticsError}`:blur?
+        `Phong DOF: focus ${(dofCamera.focus_distance_m*1000).toFixed(1)} mm, pupil diameter ${(dofCamera.aperture_radius_m*2000).toFixed(2)} mm. Nearest-surface depth; 64 px blur-radius limit.`:
+        "Phong DOF blur off; the aperture still sets the light on the film. Photos and live rays retain their lens settings.")+warpText);
     }catch(error){studioDof.cancel();$("studio-dof").checked=false;if(recordingLens)throw error;dofStatus(`Phong DOF unavailable: ${error.message}`);}
     else if(!$("studio-dof")?.checked&&!$("studio-dof-status")?.textContent.startsWith("Phong DOF unavailable"))dofStatus("Phong DOF off. Photos and live rays retain their lens settings.");
-    if(dofActive && !opticsError && !recordingLens)autofocus.frame(dofCamera);
+    if(dofActive && $("studio-dof")?.checked && !opticsError && !recordingLens)autofocus.frame(dofCamera);
   }
     // Copies the finished primary/secondary/DOF output, never the ray overlay.
     if(P&&interior)await phongCapture.frame(recordingSample);

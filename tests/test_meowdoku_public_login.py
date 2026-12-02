@@ -107,6 +107,39 @@ def test_read_only_preview_can_be_kept_with_a_unique_chosen_password(server):
     assert _login(server, "keeper", PASSWORD)[0] == 200
 
 
+def test_preview_submits_a_newsletter_article_that_waits_for_review(server):
+    """A look (preview) account may submit to the newsletter; the article is moderated like any member's."""
+    _account(server, "opal", "operator")
+    status, _, cookies, body = _call(server.port, "/api/account/preview", "POST", {**OUTSIDE, "X-Meowdoku-Preview": "1"}, {})
+    assert status == 201
+    cookie = next(c.split(";")[0] for c in cookies if c.startswith(srv.ACCOUNT_COOKIE + "="))
+    preview = {**OUTSIDE, "Cookie": cookie}
+    status, _, _, made = _call(server.port, "/api/newsletter", "POST", preview, {"title": "From a preview", "body": "Text."})
+    assert status == 200 and made["article"]["status"] == "pending" and made["key"]
+    article, key = made["article"]["id"], made["key"]
+    assert [a["id"] for a in _call(server.port, "/api/newsletter", headers=preview)[3]["mine"]] == [article]
+    assert _call(server.port, "/api/newsletter", headers=OUTSIDE)[3]["published"] == []      # not published by submitting
+    assert _call(server.port, f"/api/newsletter/{article}", headers=OUTSIDE)[0] == 404
+    assert _call(server.port, f"/api/newsletter/{article}/verify", "POST", preview, {"key": key})[0] == 200
+    # A preview cannot publish, and the rest of the site stays read-only for it.
+    assert _call(server.port, f"/api/newsletter/{article}/decide", "POST", preview, {"decision": "published"})[0] == 403
+    assert _call(server.port, f"/api/newsletter/{article}", headers=preview)[3]["article"]["status"] == "pending"
+    assert _call(server.port, "/api/newsletter/decide", "POST", preview, {"decision": "published"})[0] == 403
+    assert _call(server.port, "/api/reports", "POST", preview, {"title": "blocked"})[0] == 403
+    # The operator's review is what publishes it.
+    operator = {**OUTSIDE, "Cookie": _login(server, "opal")[2]}
+    status, _, _, decided = _call(server.port, f"/api/newsletter/{article}/decide", "POST", operator, {"decision": "published"})
+    assert status == 200 and decided["article"]["status"] == "published"
+    assert [a["id"] for a in _call(server.port, "/api/newsletter", headers=OUTSIDE)[3]["published"]] == [article]
+    # The author's key edits it (a pending version, the published text stays) and takes that version back.
+    status, _, _, edited = _call(server.port, f"/api/newsletter/{article}/edit", "POST", preview,
+                                 {"key": key, "title": "From a preview", "body": "New text."})
+    assert status == 200 and edited["article"]["status"] == "pending" and edited["article"]["revision_of"] == article
+    assert _call(server.port, f"/api/newsletter/{article}", headers=OUTSIDE)[3]["article"]["body"] == "Text."
+    status, _, _, withdrawn = _call(server.port, f"/api/newsletter/{edited['article']['id']}/withdraw", "POST", preview, {"key": key})
+    assert status == 200 and withdrawn["article"]["status"] == "withdrawn"
+
+
 def test_preview_expires_after_seven_days(server):
     headers = {**OUTSIDE, "X-Meowdoku-Preview": "1"}
     status, _, cookies, body = _call(server.port, "/api/account/preview", "POST", headers, {})

@@ -4,10 +4,10 @@ import math
 import os
 import time
 
-from .marble_photo import PhotoError, _number, _finite_vectors, _DIGEST, _camera_movements
-from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, apply_lens_selection
+from .marble_photo import PhotoError, _number, _finite_vectors, _DIGEST, _camera_movements, _camera_field
+from .marble_lens_contract import PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, apply_lens_selection
 
-from .marble_camera_back import apply_camera_back
+from .marble_camera_back import apply_camera_back, lens_projection
 
 # Physical lens setup and large scene validation can outlast short network
 # interruptions. Keep an owned live worker long enough for client reconnects.
@@ -128,7 +128,20 @@ def update_live(jobs, digest, value):
             for key in ("eye_m", "target_m"):
                 if key in updates:
                     camera[key] = _finite_vectors(updates[key], 3, "camera." + key)
-            for key, bounds in {"fov_degrees": (.001 if updates.get("camera_back", camera.get("camera_back")) is not None else FOV_MIN_DEGREES,100), "focus_distance_m": (FOCUS_MIN_M,FOCUS_MAX_M),
+            if "fov_degrees" in updates:
+                camera["fov_degrees"] = _camera_field(updates["fov_degrees"],
+                    updates.get("camera_back", camera.get("camera_back")) is not None
+                    or updates.get("back_reference_fov_degrees", camera.get("back_reference_fov_degrees")) is not None,
+                    "camera.fov_degrees")
+                # A bare field is a new lens at infinity focus, as in photo poses; a resolved one carries its anchor.
+                if "back_reference_fov_degrees" not in updates:
+                    camera.pop("back_reference_fov_degrees", None)
+            if "lens_extension_m" in updates:
+                extension = _number(updates["lens_extension_m"], 0, math.inf, "camera.lens_extension_m")
+                camera.pop("lens_extension_m", None)
+                if extension:
+                    camera["lens_extension_m"] = extension
+            for key, bounds in {"focus_distance_m": (FOCUS_MIN_M,FOCUS_MAX_M),
                                 "aperture_radius_m": (1e-5,PUPIL_RADIUS_MAX_M)}.items():
                 if key in updates:
                     camera[key] = _number(updates[key], *bounds, "camera." + key)
@@ -143,6 +156,14 @@ def update_live(jobs, digest, value):
                     camera[key] = updates[key]
             if any(key in updates for key in ("tilt_shift", "lens_tilt")):
                 camera.update(_camera_movements({**camera, **updates}))
+            if "lens_projection" in updates:
+                camera.pop("lens_projection", None)
+                if updates["lens_projection"] != "rectilinear":
+                    camera["lens_projection"] = updates["lens_projection"]
+            try:
+                lens_projection(camera)
+            except ValueError as error:
+                raise PhotoError(str(error)) from None
             try:
                 selection = updates.get("lens_selection", camera.get("lens_selection"))
                 camera = (apply_lens_selection(camera, selection, jobs.spectral_root) if selection is not None

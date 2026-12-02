@@ -48,6 +48,7 @@
   #retouch-profile-warning { color:#ffd18c; }
   #photo-focus-diagnostic[data-warning=true] { color:#ffe1aa; border-left:4px solid #ffb454; padding-left:8px; }
   #photo-lens-controls[data-focus-warning=true] > summary::after { content:" · Focus mismatch"; color:#ffbf7b; font-weight:700; }
+  #photo-lens-advanced > summary { cursor:pointer; color:var(--palette-ink,#b5e7ff); }
   #chart-report { margin-top:8px; padding-top:7px; border-top:1px solid var(--palette-line,#536b82); font-size:11px; }
   #chart-report table { width:100%; border-collapse:collapse; }
   #chart-report th, #chart-report td { padding:2px 4px; text-align:left; border-bottom:1px solid var(--palette-line,#26384a); }
@@ -329,7 +330,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <label class="wide">Live exposure (stops) <output id="live-exposure-out">0.00</output><input id="live-exposure" type="range" min="-600" max="600" step="5" value="0"></label>
     <label class="wide">White balance (cool to warm) <output id="live-whitebalance-out">0.00</output><input id="live-whitebalance" type="range" min="-300" max="300" step="5" value="0"></label>
     <label class="wide">Tint (green to magenta) <output id="live-tint-out">0.00</output><input id="live-tint" type="range" min="-300" max="300" step="5" value="0"></label>
-    <label>Normalizer<select id="live-normalization"><option value="auto99">Auto: 99th percentile (default)</option><option value="percentile">Adjustable percentile</option><option value="specular">Specular shot: clipped highlights</option><option value="manual">Manual white reference</option></select></label>
+    <label>Normalizer<select id="live-normalization"><option value="eye" selected>Viewer's eye: the lens's film light, adapting (default)</option><option value="auto99">Auto: 99th percentile</option><option value="percentile">Adjustable percentile</option><option value="specular">Specular shot: clipped highlights</option><option value="manual">Manual white reference</option></select></label>
     <label>White percentile <output id="live-normalization-percentile-out">99%</output><input id="live-normalization-percentile" type="range" min="1" max="100" step="0.1" value="99" aria-describedby="live-normalization-help" disabled></label>
     <p id="live-normalization-help" class="wide">Adjustable percentile chooses the white from 1 to 100. Specular shot starts at 95 and clips luminance above that white with a linear tone curve. Auto retains 99 and exponential tone. Display edits preserve the raw ray history and checkpoint sums.</p>
     <label>White reference<input id="live-normalization-white" type="number" min="0.000001" max="1000000000000" step="any" value="1" disabled></label>
@@ -361,15 +362,12 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <p class="wide" id="photo-geometry-help">The budget is a hard limit on actual scene triangles, including interiors and fixtures. An over-budget scene is rejected, never silently simplified. Exact analytic spheres uses continuous boundaries for saved, uniform, nonemissive spherical marbles and their declared bubbles. Save older designs again to record exact sphere metadata. Coatings, painted bands and non-spherical shapes are unsupported: choose Saved triangle mesh explicitly for these designs. There is no automatic fallback. Changes apply to the next photo or restart live rays; an active photograph is unchanged.</p>
     <p class="wide" id="photo-geometry-diagnostic" role="status" aria-live="polite">Geometry counts will be reported by the next photo or live scene.</p>
     <details id="photo-lens-controls" class="wide"><summary>Lens collection · focus, focal length &amp; aperture</summary><div class="grid">
-      <label class="wide">Optical camera<select id="photo-optical-mode"><option value="analytical" selected>Analytical thin lens</option><option value="compound-manifest-four-group">Original Spectral four-group thick lens · RGB</option><option value="compound-four-group" hidden>Scaled four-group compatibility</option></select></label>
-      <p id="photo-optical-control-info" class="wide"></p>
-      <label id="photo-compound-glass-label" class="wide" hidden>Physical lens glass<select id="photo-compound-glass"><option value="BK7" selected>BK7 crown glass</option><option value="SiO2">Fused silica</option></select></label>
       <label id="photo-analytical-lens-label" class="wide">Analytical lens<select id="photo-lens"><option value="unchanged" selected>Original camera settings (no overrides)</option><option value="custom">Custom analytical lens</option></select></label>
       <label id="photo-back-label" class="wide">Camera back geometry<select id="photo-camera-back" aria-describedby="photo-back-status"><option value="reference" selected>Original 24 mm reference height</option><option value="custom">Custom physical back</option></select></label>
       <label id="photo-back-width-label">Back width (mm)<input id="photo-back-width-mm" type="number" min="1" max="300" step="any" value="36" disabled></label>
       <label id="photo-back-height-label">Back height (mm)<input id="photo-back-height-mm" type="number" min="1" max="300" step="any" value="24" disabled></label>
       <p id="photo-back-status" class="wide" role="status" aria-live="polite">Physical geometry only. Output sizes and tiling remain independent.</p>
-      <label>Axial focus distance (mm)<input id="photo-focus-mm" type="number" min="1" max="10000" step="any" value="110" disabled><input id="photo-focus-slider" aria-label="Axial focus distance, logarithmic slider" type="range" min="0" max="4" step="0.001" value="2.041392685" disabled></label>
+      <label>Axial focus distance (mm)<input id="photo-focus-mm" type="number" min="1" max="10000" step="1" aria-describedby="photo-focus-step-help" value="110" disabled><input id="photo-focus-slider" aria-label="Axial focus distance, logarithmic slider" type="range" min="0" max="4" step="0.001" value="2.041392685" disabled></label>
       <label>Effective focal length (mm)<input id="photo-focal-mm" type="number" min="10.069" max="500" step="any" value="75.76501818" disabled><input id="photo-focal-slider" aria-label="Effective focal length" type="range" min="10.07" max="500" step="any" value="75.76501818" disabled></label>
       <label>Aperture (f-number)<input id="photo-f-number" type="number" min="1" max="64" step="any" value="18.94125455" disabled><input id="photo-aperture-slider" aria-label="Aperture f-number, logarithmic slider" type="range" min="0" max="6" step="0.001" value="4.24346" disabled></label>
       <button id="photo-frame-focus" type="button" class="wide">Frame &amp; focus marble</button>
@@ -380,12 +378,25 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
       </div>
       <button id="photo-focus-target" type="button" class="wide">Focus camera target (Custom analytical)</button>
       <p id="photo-focus-diagnostic" class="wide" role="status" aria-live="polite"></p>
+      <p id="photo-focus-step-help" class="wide">Focus steps follow the distance: 0.01 mm below 10 mm, 0.1 mm below 100 mm, 1 mm below 1 m and 10 mm beyond. Typed values are kept as entered.</p>
+      <details id="photo-lens-advanced" class="wide"><summary>Advanced lens configuration · <output id="photo-lens-advanced-state"></output></summary><div class="grid">
+      <label class="wide">Optical camera<select id="photo-optical-mode"><option value="analytical" selected>Analytical thin lens</option><option value="compound-manifest-four-group">Original Spectral four-group thick lens · RGB</option><option value="compound-four-group" hidden>Scaled four-group compatibility</option></select></label>
+      <p id="photo-optical-control-info" class="wide"></p>
+      <label id="photo-compound-glass-label" class="wide" hidden>Physical lens glass<select id="photo-compound-glass"><option value="BK7" selected>BK7 crown glass</option><option value="SiO2">Fused silica</option></select></label>
       <label>Shift (sensor half-size) X<input id="photo-shift-x" type="number" min="-1" max="1" step="0.01" value="0"></label>
       <label>Shift (sensor half-size) Y<input id="photo-shift-y" type="number" min="-1" max="1" step="0.01" value="0"></label>
       <label>Analytical focus-plane tilt (degrees) X<input id="photo-tilt-x" type="number" min="-30" max="30" step="0.1" value="0"></label>
       <label>Analytical focus-plane tilt (degrees) Y<input id="photo-tilt-y" type="number" min="-30" max="30" step="0.1" value="0"></label>
-<p class="wide">Off-axis framing and tilted focus plane shared with the ray camera. Phong uses opaque-depth blur, not compound lens transport or glass depth.</p>
+      <label class="wide">Extension tubes or bellows between lens and film (mm)<input id="photo-extension-mm" type="number" min="0" step="0.5" value="0"></label>
+      <label class="wide">Projection (thin lens)<select id="photo-lens-projection"><option value="rectilinear" selected>Rectilinear: straight lines stay straight, focus on a plane</option><option value="equidistant">Equidistant fisheye: r = v θ</option><option value="equisolid">Equisolid fisheye: r = 2v sin(θ/2)</option><option value="stereographic">Stereographic: r = 2v tan(θ/2)</option><option value="orthographic">Orthographic: r = v sin θ</option></select></label>
+      <p class="wide">Live and still rays use the chosen family; every family but rectilinear focuses on a sphere about the pupil and takes no tilt. The Phong preview stays rectilinear at the same film slope.</p>
+      <p class="wide">Extension moves the lens away from the film: it focuses closer and can no longer reach far focus. Field, magnification and the light on the film follow the lens-to-film distance at every focus.</p>
+      <p class="wide">Off-axis framing and tilted focus plane shared with the ray camera. Phong uses opaque-depth blur, not compound lens transport or glass depth.</p>
+      </div></details>
       <label class="wide"><input id="studio-dof" type="checkbox" checked> Phong depth-of-field preview</label>
+      <label class="wide"><input id="viewer-eye-adapting" type="checkbox" checked> Viewer's eye adapts to the light on the film</label>
+      <label>Eye brightness preference (stops)<input id="viewer-eye-preference" type="number" min="-6" max="6" step="0.25" value="0"></label>
+      <output id="viewer-eye-status" class="wide" role="status">The aperture and the lens-to-film distance set the light on the film; the viewer's eye adapts to it.</output>
       <output id="studio-dof-status" class="wide" role="status">Preparing depth-buffer focus blur.</output>
       <p class="wide">Aperture and focus blur the actual Phong image, including the player camera, using 48 dithered depth samples with a 64-pixel radius limit. This screen-space approximation uses opaque depth: glass, refraction, reflections and hidden surfaces need the ray tracer. Photos and live rays are unchanged.</p>
       <p id="photo-lens-status" class="wide" role="status" aria-live="polite"></p><p id="photo-lens-inventory" class="wide">Loading the source lens collection…</p>

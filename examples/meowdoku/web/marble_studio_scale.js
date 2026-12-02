@@ -40,8 +40,22 @@ export function studioFrameDistance(transform, aspect = 1, minimumFocusM = FOCUS
   if (!Number.isFinite(aspect) || aspect <= 0) throw new RangeError('Invalid camera aspect ratio');
   if (!Number.isFinite(minimumFocusM) || minimumFocusM < FOCUS_MIN_M || minimumFocusM > FOCUS_MAX_M)
     throw new RangeError('Invalid lens focus bound');
-  const halfFov = Math.atan(Math.tan(transform.fovDegrees * Math.PI / 360) * Math.min(1, aspect));
-  let distance = Math.max(minimumFocusM / transform.unitM, transform.subjectRadius * 1.2 / Math.sin(halfFov));
+  const tangent = Math.tan(transform.fovDegrees * Math.PI / 360) * Math.min(1, aspect), need = transform.subjectRadius * 1.2;
+  let distance;
+  const f = transform.focalLengthM;
+  if (f == null) distance = Math.max(minimumFocusM / transform.unitM, need / Math.sin(Math.atan(tangent)));
+  else {
+    // A tripod camera focused at D stands v = f D / (D - f) from the film, so the half field at
+    // that focus has tangent (gate/2f)(1 - f/D): the closer it focuses, the tighter it frames.
+    // fovDegrees is the lens's field at infinity focus. Find the nearest focus that fits.
+    if (!(f > 0) || !Number.isFinite(f)) throw new RangeError('Invalid lens focal length');
+    const fits = d => d * Math.sin(Math.atan(tangent * (1 - f / (d * transform.unitM)))) >= need;
+    let lo = Math.max(minimumFocusM, f) / transform.unitM, hi = Math.max(lo * 2, (f + need * transform.unitM / Math.sin(Math.atan(tangent))) / transform.unitM);
+    while (!fits(hi)) { hi *= 2; if (hi * transform.unitM > FOCUS_MAX_M * 4) break; }
+    if (fits(lo)) hi = lo;
+    for (let i = 0; i < 200 && hi - lo > hi * 1e-15; i++) { const mid = (lo + hi) / 2; if (fits(mid)) hi = mid; else lo = mid; }
+    distance = Math.max(minimumFocusM / transform.unitM, hi);
+  }
   // Round outward if metres -> scene units -> metres crosses a strict lower bound.
   if (distance * transform.unitM < minimumFocusM) distance *= 1 + Number.EPSILON;
   if (distance * transform.unitM > FOCUS_MAX_M) throw new RangeError('The subject cannot fit inside the current lens 10 m focus range. Use a wider focal length.');

@@ -107,7 +107,7 @@ nodes['radius-mm'].dispatchEvent=event=>{assert.equal(event.type,'input');assert
 context.Event=class {constructor(type,options){this.type=type;Object.assign(this,options);}};
 context.radiusFromSlider=radiusFromSlider;context.canvas={clientWidth:400,clientHeight:800};
 context.liveRay={cameraChanged:()=>cameraChanges++};context.photo={applyLensCamera:camera=>camera,
-  lensFov:value=>value,lensMinimumFocus:()=>.001,focusLensAt:value=>{context.focusedAt=value;},status:message=>{context.photoStatus=message;}};
+  lensFov:value=>value,lensFocalLength:value=>.024/(2*Math.tan(value*Math.PI/360)),lensMinimumFocus:()=>.001,focusLensAt:value=>{context.focusedAt=value;},status:message=>{context.photoStatus=message;}};
 nodes['photo-camera']={value:'builtin'};
 nodes['studio-orbit-lock']={checked:false,addEventListener(){}};
 nodes['studio-camera-height']={value:'',addEventListener(){}};
