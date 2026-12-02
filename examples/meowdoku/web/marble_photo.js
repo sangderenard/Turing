@@ -217,6 +217,8 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
     exposure_substeps: options.exposureSubsteps ?? Math.ceil((options.seconds ?? 30)*60),
     oversampling: options.oversampling ?? 1,
     orbit_frames: options.orbitFrames ?? 1,
+    // The registered calibration mode this exposure serves (/api/marble_photo/calibration_modes).
+    ...(options.calibrationMode ? {calibration_mode: options.calibrationMode} : {}),
     transport: options.transport ?? "fixed:3",
     gamma: options.gamma ?? 1.0,
     max_bounces: options.maxBounces ?? 4,

@@ -250,7 +250,8 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <button id="load-object" class="wide">Load selected design</button>
     <output id="object-status" class="wide" role="status">Saved designs are shared with the particle simulator.</output>
   </div>
-  <h2>Colour calibration</h2><div class="grid" id="calibration-controls">
+  <h2>Calibration</h2><div class="grid" id="calibration-controls">
+    <div id="calibration-modes" class="wide" aria-label="Calibration modes">Loading calibration modes…</div>
     <button id="calibration-exposure-preset" type="button" class="wide">Set up 500 mock lux exposure calibration</button>
     <p class="wide">Adds a 64 mm reflective black, 18% grey and white ring card with a matte color cross behind the marble. The static sweep captures the main RGB view and a monochrome thin-lens meter pose beside the subject. Mock lux is a declared Studio scale at the card, not a measured lamp output. The log image presents unchanged linear sensor data; fitted curves remain candidates until verified. Dynamic scenes need paired readings at each timeline slice.</p>
     <label class="wide">Calibration recipe (YAML)<input id="calibration-yaml-upload" type="file" accept=".yaml,.yml,text/yaml"></label>

@@ -4087,6 +4087,14 @@ def make_handler(sessions: Sessions):
                 keys, account = self._job_identity()
                 digests = sessions.accounts.assets_for_user(account["id"], "marble_photo") if account else ()
                 return self._json(job_library.entries(sessions.marble_photos, keys, digests))
+            if path == "/api/marble_photo/calibration_modes":
+                if not self._require("photo_read"):
+                    return
+                from meowdoku.marble_photo import PhotoError, calibration_modes
+                try:
+                    return self._json(calibration_modes(sessions.marble_photos.spectral_root))
+                except PhotoError as error:
+                    return self._json({"error": str(error)}, HTTPStatus.SERVICE_UNAVAILABLE)
             if path == "/api/marble_photo/lenses":
                 if not self._require("photo_read"):
                     return
