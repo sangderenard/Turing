@@ -128,5 +128,9 @@ export async function detectCalibrationQr(image,photoUrl=null) {
   const codes=await detector.detect(image);
   const code=codes.find(item=>item.rawValue===QR.payload);
   if(!code||code.cornerPoints?.length!==4)throw Error('Exposure target QR was not found at readable scale');
-  return code.cornerPoints.map(({x,y})=>({x,y}));
+  // BarcodeDetector reports the symbol's corners; calibrationImageMap and the server path
+  // register the complete quiet-zone square, so carry the detected corners out by the quiet zone.
+  const {n,quiet,total}=qrWallLayout(qrMatrix(QR.payload));
+  const toImage=qrCardToImage(code.cornerPoints.map(({x,y})=>({x,y})),[quiet,quiet,quiet+n,quiet+n]);
+  return [[0,total],[total,total],[total,0],[0,0]].map(([u,v])=>toImage(u,v));
 }
