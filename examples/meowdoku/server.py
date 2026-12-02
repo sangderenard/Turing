@@ -377,6 +377,10 @@ PLAYER_COOKIE_SECONDS = 2 * 365 * 24 * 3600
 SESSION_IDLE_SECONDS = 2 * 3600
 # [LOGIN] the tier a signed-in account lifts a shader-tier request to, by its role (_classify; account_admin uses it too)
 SHADER_LIFT = {"member": "play", "dev": "dev", "service": "play", "operator": "dev", "intern": "play", "admin": "edit"}
+# [NEWSLETTER] the writes a read-only preview (trial) account may make there: submit, and with the article's key edit,
+# withdraw or verify. A preview is never an operator, so newsletter.py keeps every such article pending for review;
+# decide stays outside this pattern and is refused with the other preview writes.
+_TRIAL_NEWSLETTER_POST = re.compile(r"/api/newsletter(?:/[0-9a-f]{32}/(?:edit|withdraw|verify))?")
 ACCOUNT_COOKIE = "meowdoku_account"    # a real login session token (accounts.py) -- distinct from
 PREVIEW_RECOVERY_COOKIE = "meowdoku_look_return"
                                        # both COOKIE (game-table) and PLAYER_COOKIE (passwordless name)
@@ -4534,7 +4538,7 @@ def make_handler(sessions: Sessions):
             if self._principal().role == "trial" and path0 not in (
                     "/api/account/keep", "/api/account/recover", "/api/account/logout", "/api/account/login", "/api/account/signup",
                     "/api/guest/tests", "/api/guest/submissions", "/api/guest/inbound-request", "/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
-                    "/api/palette/round", "/api/palette/clear", "/api/scratch"):
+                    "/api/palette/round", "/api/palette/clear", "/api/scratch") and not _TRIAL_NEWSLETTER_POST.fullmatch(path0):
                 return self._json({"error": "preview accounts are read-only; keep this account to participate"}, HTTPStatus.FORBIDDEN)
             if self._kiosk_gate(path0, "POST"):
                 return
