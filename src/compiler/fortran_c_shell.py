@@ -9602,6 +9602,54 @@ static char *turing_file_span_string(const uint8_t *data, int64_t length) {
     return text;
 }
 
+#if defined(_WIN32)
+/* Issue 285a8791: a path span is UTF-8 (a lowered str is a utf8 sequence).
+ * The narrow CRT calls read it in the ANSI code page, so a non-ASCII name
+ * opens a mojibake file.  Convert it to UTF-16 and use the wide calls.
+ * Invalid UTF-8 and an embedded NUL fail instead of naming another file. */
+static wchar_t *turing_file_span_wide(const uint8_t *data, int64_t length) {
+    wchar_t *text;
+    int count;
+    if (data == NULL || length <= 0 || length > 0x7fffffff) return NULL;
+    if (memchr(data, 0, (size_t)length) != NULL) return NULL;
+    count = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, (int)length, NULL, 0
+    );
+    if (count <= 0) return NULL;
+    text = (wchar_t *)malloc(((size_t)count + 1) * sizeof(wchar_t));
+    if (text == NULL) return NULL;
+    if (MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, (int)length,
+            text, count) != count) {
+        free(text);
+        return NULL;
+    }
+    text[count] = L'\0';
+    return text;
+}
+#endif
+
+static FILE *turing_file_open_path(
+    const uint8_t *path_data, int64_t path_length, const char *mode
+) {
+    FILE *stream = NULL;
+#if defined(_WIN32)
+    wchar_t *path = turing_file_span_wide(path_data, path_length);
+    wchar_t *wide_mode = turing_file_span_wide(
+        (const uint8_t *)mode, (int64_t)strlen(mode)
+    );
+    if (path != NULL && wide_mode != NULL) stream = _wfopen(path, wide_mode);
+    free(wide_mode);
+#else
+    char *path = turing_file_span_string(path_data, path_length);
+    if (path != NULL && memchr(path_data, 0, (size_t)path_length) == NULL) {
+        stream = fopen(path, mode);
+    }
+#endif
+    free(path);
+    return stream;
+}
+
 static FILE *turing_file_handle(int64_t handle) {
     if (handle < 1 || handle >= TURING_FILE_HANDLE_CAPACITY) return NULL;
     return turing_file_handles[handle];
@@ -9611,14 +9659,12 @@ int64_t turing_shell_file_open(
     const uint8_t *path_data, int64_t path_length,
     const uint8_t *mode_data, int64_t mode_length
 ) {
-    char *path = turing_file_span_string(path_data, path_length);
     char *mode = turing_file_span_string(mode_data, mode_length);
     FILE *stream = NULL;
     int64_t handle;
-    if (path != NULL && mode != NULL && mode_length > 0 && mode_length < 8) {
-        stream = fopen(path, mode);
+    if (mode != NULL && mode_length > 0 && mode_length < 8) {
+        stream = turing_file_open_path(path_data, path_length, mode);
     }
-    free(path);
     free(mode);
     if (stream == NULL) return 0;
     for (handle = 1; handle < TURING_FILE_HANDLE_CAPACITY; ++handle) {
@@ -9688,12 +9734,8 @@ int32_t turing_shell_file_close(int64_t handle) {
 int64_t turing_shell_file_stat_size(
     const uint8_t *path_data, int64_t path_length
 ) {
-    char *path = turing_file_span_string(path_data, path_length);
-    FILE *stream;
+    FILE *stream = turing_file_open_path(path_data, path_length, "rb");
     int64_t size = -1;
-    if (path == NULL) return -1;
-    stream = fopen(path, "rb");
-    free(path);
     if (stream == NULL) return -1;
 #if defined(_WIN32)
     if (_fseeki64(stream, 0, SEEK_END) == 0) size = (int64_t)_ftelli64(stream);
@@ -9707,10 +9749,21 @@ int64_t turing_shell_file_stat_size(
 int32_t turing_shell_file_remove(
     const uint8_t *path_data, int64_t path_length
 ) {
+#if defined(_WIN32)
+    wchar_t *path = turing_file_span_wide(path_data, path_length);
+    int status;
+    if (path == NULL) return 0;
+    status = _wremove(path);
+#else
     char *path = turing_file_span_string(path_data, path_length);
     int status;
     if (path == NULL) return 0;
+    if (memchr(path_data, 0, (size_t)path_length) != NULL) {
+        free(path);
+        return 0;
+    }
     status = remove(path);
+#endif
     free(path);
     return status == 0;
 }
@@ -9719,17 +9772,34 @@ int32_t turing_shell_file_rename(
     const uint8_t *source_data, int64_t source_length,
     const uint8_t *destination_data, int64_t destination_length
 ) {
+#if defined(_WIN32)
+    wchar_t *source = turing_file_span_wide(source_data, source_length);
+    wchar_t *destination = turing_file_span_wide(
+        destination_data, destination_length
+    );
+#else
     char *source = turing_file_span_string(source_data, source_length);
     char *destination = turing_file_span_string(
         destination_data, destination_length
     );
+#endif
     int status;
     if (source == NULL || destination == NULL) {
         free(source);
         free(destination);
         return 0;
     }
+#if defined(_WIN32)
+    status = _wrename(source, destination);
+#else
+    if (memchr(source_data, 0, (size_t)source_length) != NULL ||
+        memchr(destination_data, 0, (size_t)destination_length) != NULL) {
+        free(source);
+        free(destination);
+        return 0;
+    }
     status = rename(source, destination);
+#endif
     free(source);
     free(destination);
     return status == 0;
