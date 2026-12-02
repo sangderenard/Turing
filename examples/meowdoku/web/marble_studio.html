@@ -398,6 +398,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
       <label class="wide"><input id="viewer-eye-curve" type="checkbox" checked> Eye slowly learns its own curve (darks, mids, highs)</label>
       <label>Eye brightness preference (stops)<input id="viewer-eye-preference" type="number" min="-6" max="6" step="0.25" value="0"></label>
       <output id="viewer-eye-status" class="wide" role="status">The aperture and the lens-to-film distance set the light on the film; the viewer's eye adapts to it.</output>
+      <details class="wide" id="vision-probe-calibration"><summary>Eye-chart calibration (frozen probes, arrows only)</summary><div id="vision-probe-panel"></div></details>
       <output id="studio-dof-status" class="wide" role="status">Preparing depth-buffer focus blur.</output>
       <p class="wide">Aperture and focus blur the actual Phong image, including the player camera, using 48 dithered depth samples with a 64-pixel radius limit. This screen-space approximation uses opaque depth: glass, refraction, reflections and hidden surfaces need the ray tracer. Photos and live rays are unchanged.</p>
       <p id="photo-lens-status" class="wide" role="status" aria-live="polite"></p><p id="photo-lens-inventory" class="wide">Loading the source lens collection…</p>

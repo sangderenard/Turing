@@ -59,6 +59,7 @@ import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marbl
 import {studioDisplayedRuntimePose} from "./marble_studio_dynamic.js";
 import {createStudioDof,dofCameraFromView,focusLensOnPoint,filmIrradianceRatio,phongCubeLayout} from "./marble_studio_dof.js";
 import {createViewerEye,createEyeCurve,meterImage} from "./viewer_eye.js";
+import {mountVisionProbePanel} from "./marble_vision_probe_panel.js";
 import {hexToLinearRgb,linearRgbToHex} from "./colour_encoding.js";
 import {materialLabel,registerMaterialFeatures} from "./marble_material_labels.js";
 import {mountPhongCapture} from "./marble_phong_capture.js";
@@ -139,6 +140,7 @@ const studioDof=gl?createStudioDof(gl):null;
 // The viewer's eye adapts to the light the camera puts on the film. It meters the finished
 // Phong image a few times a second; recordings hold it so a recorded take keeps one exposure.
 const viewerEye=createViewerEye(),eyeCurve=createEyeCurve();
+if($("vision-probe-panel")&&canvas)mountVisionProbePanel(document,$("vision-probe-panel"),{canvas,viewerEye,eyeCurve});
 const eyeMeter={at:0,canvas:document.createElement("canvas")};
 eyeMeter.context=eyeMeter.canvas.getContext?.("2d",{willReadFrequently:true})??null;
 for(const [id,apply] of [["viewer-eye-adapting",el=>{viewerEye.adapting=el.checked;}],

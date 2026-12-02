@@ -140,7 +140,9 @@ export function studioEyeChartArtwork() {
   }
   return {artwork:{version:1,rectangles},reference:{role:'acuity-chart',widthMm:64,heightMm:64,
     logMarStep:.1,optotype:'tumbling-E 5x5',optotypes,
-    qr:{payload,bounds:[qrX-qrSize/2,qrY-qrSize/2,qrX+qrSize/2,qrY+qrSize/2],modules:layout.total}}};
+    qr:{payload,bounds:[qrX-qrSize/2,qrY-qrSize/2,qrX+qrSize/2,qrY+qrSize/2],modules:layout.total,quietModules:4,
+      // The symbol square without its quiet zone: what BarcodeDetector's cornerPoints outline.
+      symbolBounds:[qrX-qrSize/2+4*pitch,qrY-qrSize/2+4*pitch,qrX+qrSize/2-4*pitch,qrY+qrSize/2-4*pitch]}}};
 }
 
 export function defaultStudioGrid() {

@@ -129,6 +129,8 @@ export function createEyeCurve({learning = true, seconds = EYE_CURVE_SECONDS} = 
     learning, seconds,
     get weights() { return [...weights]; },
     reset() { weights.fill(0); },
+    // An explicit move of one unit (the probe tool's Step), within the same bound.
+    nudge(k, delta) { if (k >= 0 && k < 3 && Number.isFinite(delta)) weights[k] = Math.max(-EYE_CURVE_LIMIT, Math.min(EYE_CURVE_LIMIT, weights[k] + delta)); },
     // One learning step from a meterImage result (the displayed image); dt in seconds.
     learn(meter, dt) {
       if (!curve.learning || !(dt > 0) || !meter?.stops?.length) return [0, 0, 0];
