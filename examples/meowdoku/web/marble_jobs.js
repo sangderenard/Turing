@@ -77,7 +77,9 @@ export function mountJobs(root, {doc = document, fetcher = (...args) => globalTh
         if (joining || disposed) return; joining = true; joinButton.disabled = true;
         try {
           const response = await fetcher('/api/client_rays/join', {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Meowdoku-Rays':'1'},body:JSON.stringify({job:job.digest})});
-          const join = await response.json(); if (!response.ok) throw Error(join.error || `HTTP ${response.status}`);
+          let join; try { join = await response.json(); } catch { if (response.ok) throw Error('The participation answer was not JSON.'); join = {}; }
+          if (!response.ok) throw Error(join?.error || `HTTP ${response.status}`);
+          if (!join || typeof join !== 'object') throw Error('The participation answer was empty.');
           if (disposed) return;
           if (join.job !== job.digest) throw Error('Participation connection belongs to a different job.');
           participant?.destroy(); participant = null; participantDigest = null;
@@ -93,7 +95,8 @@ export function mountJobs(root, {doc = document, fetcher = (...args) => globalTh
         if (cancelling) return; cancelling = true; cancel.disabled = true;
         try {
           const response = await fetcher('/api/marble_photo/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({digest:job.digest})});
-          const value = await response.json(); if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+          let value; try { value = await response.json(); } catch { if (response.ok) throw new Error('The cancel answer was not JSON.'); value = {}; }
+          if (!response.ok) throw new Error(value?.error || `HTTP ${response.status}`);
           status.textContent = 'Cancellation requested.'; await refresh();
         } catch (error) { status.textContent = `Could not cancel job: ${error.message}`; }
         finally { cancelling = false; if (!disposed) show(); }
@@ -104,8 +107,9 @@ export function mountJobs(root, {doc = document, fetcher = (...args) => globalTh
     if (disposed || loading) return; loading = true; refreshButton.disabled = true;
     try {
       const response = await fetcher('/api/marble_photo/jobs',{cache:'no-store',credentials:'same-origin'});
-      const value = await response.json(); if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
-      if (!Array.isArray(value.entries)) throw new Error('Invalid jobs response');
+      let value; try { value = await response.json(); } catch { if (response.ok) throw new Error('The jobs answer was not JSON.'); value = {}; }
+      if (!response.ok) throw new Error(value?.error || `HTTP ${response.status}`);
+      if (!Array.isArray(value?.entries)) throw new Error('Invalid jobs response');
       if (disposed) return;
       selected = select.value || selected; entries = value.entries;
       if (participant && !entries.some(job => job.digest === participantDigest && ACTIVE.has(job.state) && job.can_cancel !== false)) { participant.destroy(); participant = null; participantDigest = null; }

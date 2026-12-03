@@ -644,8 +644,9 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ digest: request.digest, ...request.params }),
         });
-        const value = await response.json();
-        if (!response.ok || value.ok !== true) throw new Error(value.error || `retouch HTTP ${response.status}`);
+        let value;
+        try { value = await response.json(); } catch { if (response.ok) throw new Error("retouch answer was not JSON"); value = {}; }
+        if (!response.ok || value?.ok !== true) throw new Error(value?.error || `retouch HTTP ${response.status}`);
         if (currentRetouch(request)) await poll(request.digest, request.generation, request);
       } catch (error) {
         if (currentRetouch(request)) {
@@ -868,8 +869,10 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     try {
       // A status read that hangs is abandoned and the next tick asks again.
       const response = await fetch(`/api/marble_photo?digest=${digest}`, { cache: "no-store", signal: AbortSignal.timeout(60000) });
-      const value = await response.json();
-      if (!response.ok) throw new Error(value.error || `photo status HTTP ${response.status}`);
+      let value;
+      try { value = await response.json(); } catch { if (response.ok) throw new Error("photo status answer was not JSON"); value = {}; }
+      if (!response.ok) throw new Error(value?.error || `photo status HTTP ${response.status}`);
+      if (!value || typeof value !== "object") throw new Error("photo status answer was empty");
       if (!current() || requestNumber < state.appliedStatusRequest) return;
       state.appliedStatusRequest = requestNumber;
       void fieldView?.observe(value,digest);
