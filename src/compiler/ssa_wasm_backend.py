@@ -2137,16 +2137,25 @@ def emit_ssa_module_to_wasm_core(
                     "its declared output_ids",
                 ))
                 return
-            members = {}
-            # Results come back top of stack last: bind them in reverse.
+            members = env.aggregate_members.get(int(result.id), {})
+            # Results come back top of stack last.  Use the locals booked
+            # before block emission so earlier-rendered consumers read them.
             for position in reversed(range(len(declared))):
                 kind = result_kinds[position]
-                held = builder.declare_local(kind)
+                member = members.get(declared[position])
+                if member is None:
+                    held = builder.declare_local(kind)
+                    element = (_callee_element_kind(callee, returned[position])
+                               if kind == "i32" and position < len(returned) else None)
+                    member = (held, kind, element)
+                    members[declared[position]] = member
+                held, held_kind, _element = member
+                if held_kind != kind:
+                    shortfalls.append(WasmEmissionShortfall(
+                        "Call", f"callee {callee_name!r} output kind changed after booking",
+                    ))
+                    return
                 builder.local_set(held)
-                element = None
-                if kind == "i32" and position < len(returned):
-                    element = _callee_element_kind(callee, returned[position])
-                members[declared[position]] = (held, kind, element)
             env.aggregate_members[int(result.id)] = members
             env.aggregate_order[int(result.id)] = declared
             return
@@ -2185,6 +2194,88 @@ def emit_ssa_module_to_wasm_core(
         if spelling in _I32_DTYPES:
             return "i32"
         return None
+
+    def prepare_aggregate_projections(function, env) -> None:
+        """Book exact call-result locals before block-order code emission.
+
+        The CFG dispatcher may render a consumer block before its producer,
+        although control reaches the producer first.  Aggregate projections
+        are aliases of returned locals, not memory loads, so their identities
+        must be available when that earlier block is rendered.
+        """
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                if str(instruction.op) not in {"Call", "call"} or instruction.res is None:
+                    continue
+                callee_name = str(instruction.attributes.get("callee") or "")
+                callee = module.functions.get(callee_name)
+                if callee is None:
+                    continue
+                declared = tuple(int(value_id) for value_id in
+                                 instruction.attributes.get("output_ids", ()))
+                if not (declared or
+                        instruction.attributes.get("result_convention") == "ssa.aggregate" or
+                        str(instruction.res.dtype or "").casefold() == "ssa.aggregate"):
+                    continue
+                _, result_kinds = signatures[callee_name]
+                callee_ids = tuple(int(value_id) for value_id in
+                                   instruction.attributes.get("callee_output_ids", declared))
+                returns = [
+                    tuple(int(value.id) for value in item.args)
+                    for body in callee.blocks.values() for item in body.instrs
+                    if str(item.op) in {"Ret", "Return"}
+                ]
+                if (len(declared) != len(result_kinds) or not returns or
+                        any(ids != callee_ids for ids in returns)):
+                    continue  # emit_call reports the existing precise refusal.
+                members = {}
+                returned = next(
+                    item.args for body in callee.blocks.values() for item in body.instrs
+                    if str(item.op) in {"Ret", "Return"}
+                )
+                for position, source_id in enumerate(declared):
+                    kind = result_kinds[position]
+                    local = builder.declare_local(kind)
+                    element = (_callee_element_kind(callee, returned[position])
+                               if kind == "i32" else None)
+                    members[source_id] = (local, kind, element)
+                result_id = int(instruction.res.id)
+                env.aggregate_members[result_id] = members
+                env.aggregate_order[result_id] = declared
+
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                if (str(instruction.op) != "GetElementPtr" or
+                        instruction.res is None or not instruction.args):
+                    continue
+                aggregate_id = int(instruction.args[0].id)
+                members = env.aggregate_members.get(aggregate_id)
+                if members is None:
+                    continue
+                source_id = instruction.attributes.get("source_output_id")
+                if source_id is None:
+                    position = instruction.attributes.get("aggregate_index")
+                    order = env.aggregate_order.get(aggregate_id, ())
+                    if type(position) is int and 0 <= position < len(order):
+                        source_id = order[position]
+                member = None if source_id is None else members.get(int(source_id))
+                if member is not None:
+                    env.direct_pointer_values[int(instruction.res.id)] = member
+
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                if (str(instruction.op) != "Load" or instruction.res is None or
+                        not instruction.args):
+                    continue
+                member = env.direct_pointer_values.get(int(instruction.args[0].id))
+                if member is None:
+                    continue
+                local, kind, element = member
+                result_id = int(instruction.res.id)
+                env.slots[result_id] = local
+                env.kinds[result_id] = kind
+                if kind == "i32" and element is not None:
+                    env.pointer_element_kind[result_id] = element
 
     def phi_kind(instruction) -> str:
         return value_kind(instruction.res) or next((
@@ -2330,6 +2421,7 @@ def emit_ssa_module_to_wasm_core(
             elif push_as(root_env, returned, "f64", "Ret"):
                 builder.store()
 
+    prepare_aggregate_projections(root, root_env)
     emit_cfg(root, root_env, root_return)
     root_builder = builder
 
@@ -2357,6 +2449,7 @@ def emit_ssa_module_to_wasm_core(
                 if not push_as(env, value, kind, "Ret", _INDEX_CONVERSIONS):
                     return
 
+        prepare_aggregate_projections(function, env)
         emit_cfg(function, env, callee_return)
         further.append(WasmFunction(
             name=fname, parameter_types=tuple(param_kinds), body=builder,

@@ -81,6 +81,40 @@ def test_four_block_callee_phi_loop_executes_in_direct_core():
         end_identity_book(token)
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node executes Wasm")
+def test_aggregate_projection_survives_block_storage_order():
+    module, output_id = _counted_module()
+    root = module.functions["root"]
+    call, index, projection, loaded, returned = root.blocks["entry"].instrs
+    module.functions["root"] = Function("root", root.args, {
+        "entry": BasicBlock("entry", [
+            Instr("Br", [], None, attributes={"target": "producer"}),
+        ]),
+        "consumer": BasicBlock("consumer", [returned]),
+        "projection": BasicBlock("projection", [
+            index, projection, loaded,
+            Instr("Br", [], None, attributes={"target": "consumer"}),
+        ]),
+        "producer": BasicBlock("producer", [
+            call, Instr("Br", [], None, attributes={"target": "projection"}),
+        ]),
+    })
+    book, token = begin_identity_book()
+    try:
+        publish_authored_ssa(module.functions)
+        module.metadata["identity_book"] = book
+        assert not CorrelationTable.build(module).findings(module)
+        artifact = emit_ssa_module_to_wasm_core(module, "root")
+        assert artifact.complete, artifact.shortfalls
+        execution = prepare_wasm_core_execution(artifact, {0: 7})
+        try:
+            assert int(execution.run().buffers[output_id][0]) == 7
+        finally:
+            execution.close()
+    finally:
+        end_identity_book(token)
+
+
 def test_callee_exit_ids_must_match_declared_aggregate_output():
     module, _output_id = _counted_module()
     callee = module.functions["counted"]
