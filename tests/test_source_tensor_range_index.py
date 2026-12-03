@@ -1,0 +1,82 @@
+"""A declared range counter may select rows of a resident tensor in a called function."""
+from pathlib import Path
+
+import numpy as np
+
+from src.common.tensors.abstraction import AbstractTensor
+from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+    c_backend_repository_ssa_reference,
+)
+from src.compiler.extraction_contract import ExtractionContract
+from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+from src.compiler.ssa_llvm_backend import (
+    compile_artifact,
+    emit_ssa_function_to_llvm,
+    prepare_artifact_execution,
+)
+
+
+def test_native_called_range_counter_selects_each_matrix_row(tmp_path):
+    source = """def interval(points, unit):
+    first = points[0]
+    low = high = first[0]*unit[0] + first[1]*unit[1] + first[2]*unit[2]
+    for point_index in range(1, 8):
+        point = points[point_index]
+        projection = point[0]*unit[0] + point[1]*unit[1] + point[2]*unit[2]
+        low = T.where(projection < low, projection, low)
+        high = T.where(projection > high, projection, high)
+    return high - low
+
+def root(axes, points):
+    total = 0.0
+    for a, b, c in axes:
+        unit = (a, b, c)
+        total = total + interval(points, unit)
+    return total
+"""
+    contract = ExtractionContract(
+        Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "root", "parameter": name, "storage": "span",
+             "dtype": "float32", "rank": 2, "shape": [count, 3],
+             "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+            for name, count in (("axes", 4), ("points", 8))
+        ],
+    })
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "root", name="native_range_matrix_row",
+        extraction_contract=contract,
+        python_bindings={"T": AbstractTensor}, runtime_closure_only=True,
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        progress=lambda _: None, progress_bars=False,
+    )
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, [str(shortfall) for shortfall in artifact.shortfalls]
+    native = compile_artifact(artifact, directory=tmp_path)
+    root = module.functions[exports[0]]
+    ids = dict(root.metadata["parameter_names"])
+    output, = (
+        value.id
+        for block in root.blocks.values()
+        for instruction in block.instrs
+        if str(instruction.op) == "Ret"
+        for value in instruction.args
+    )
+    axes = np.asarray([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0]], np.float32)
+    for points in (
+        np.asarray([[0, 0, 0], [1, 0, 0], [0, 2, 0], [0, 0, 3],
+                    [4, 5, 6], [-1, 2, 0], [2, -3, 1], [1, 2, 3]], np.float32),
+        np.asarray([[90, 90, 90], [0, 3, 0], [4, 0, 0], [0, 0, -2],
+                    [1, 2, 3], [5, -1, 0], [0, 4, 1], [-3, 1, 2]], np.float32),
+    ):
+        execution = prepare_artifact_execution(
+            native, {ids["axes"]: axes, ids["points"]: points}
+        ).run()
+        projections = axes @ points.T
+        expected = float(np.sum(np.max(projections, axis=1) -
+                                np.min(projections, axis=1)))
+        np.testing.assert_allclose(
+            np.asarray(execution.buffers[output]).item(), expected,
+            rtol=1e-6, atol=1e-5,
+        )
