@@ -191,6 +191,7 @@ state=`$(/srv/powershell/srv/service-venv/bin/python -c 'import json,sys; print(
 op=$OracleOperator
 sudo -u nodus env MEOWDOKU_OPERATOR="`$op" MEOWDOKU_STATE_DIR="`$state" bash "`$stm" publish --oracle-site
 sudo env MEOWDOKU_OPERATOR="`$op" MEOWDOKU_STATE_DIR="`$state" bash "`$stm" front
+# PowerShell appends CRLF to a piped string; keep that CR on a shell comment, not on the front argument.
 "@ -replace "`r", ''
     $global:LASTEXITCODE = 0
     $script | & ssh -i $OracleKey -o ConnectTimeout=20 -o BatchMode=yes $OracleHost 'bash -s' | Out-Host
