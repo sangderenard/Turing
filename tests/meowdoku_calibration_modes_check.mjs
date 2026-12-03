@@ -52,6 +52,9 @@ assert.ok(html.includes('id="calibration-modes"'));
 const served = {schema: 'studio-calibration-modes-v1', modes: [{calibration_mode: 'studio-per-light'}]};
 assert.deepEqual(await loadCalibrationModes(async () => ({ok: true, json: async () => served})), served.modes);
 await assert.rejects(loadCalibrationModes(async () => ({ok: false, status: 503, json: async () => ({error: 'down'})})), /down/);
+// JSON null bodies (review 7b5cec72, codex): the status and the contract error survive.
+await assert.rejects(loadCalibrationModes(async () => ({ok: false, status: 503, json: async () => null})), /calibration modes HTTP 503/);
+await assert.rejects(loadCalibrationModes(async () => ({ok: true, json: async () => null})), /Unknown calibration modes contract/);
 console.log('calibration modes: panel contract, per-light enumeration, solo fixtures and gates passed');
 
 // Line-chart registration through the gobo pose and the ray camera law.

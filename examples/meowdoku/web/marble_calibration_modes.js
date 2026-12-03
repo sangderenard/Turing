@@ -13,7 +13,8 @@ export const CARD_ACTIONS = Object.freeze({
 
 export async function loadCalibrationModes(fetcher = fetch) {
   const response = await fetcher('/api/marble_photo/calibration_modes', {cache: 'no-store'});
-  const value = await response.json().catch(() => ({}));
+  // A JSON null body is no manifest: read it as an empty object so the status or contract error shows.
+  const value = (await response.json().catch(() => null)) ?? {};
   if (!response.ok) throw Error(value.error || `calibration modes HTTP ${response.status}`);
   if (value.schema !== 'studio-calibration-modes-v1' || !Array.isArray(value.modes)) throw Error('Unknown calibration modes contract');
   return value.modes;
