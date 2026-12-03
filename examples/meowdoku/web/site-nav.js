@@ -806,11 +806,13 @@ async function main() {
   if (!new URLSearchParams(location.search).has("viewer")) {
     // Tickets is a small menu: the account's issue tickets, and (dev_ui) the change reviews an admin approves.
     const ticketsChip = el("button", { class: "chip", type: "button", "aria-haspopup": "true", "aria-expanded": "false",
-      text: "Tickets ▾", title: "Issue tickets and change reviews" });
+      text: "Tickets ▾", title: "Issue tickets, research, reports and change reviews" });
     const ticketsMenu = el("div", { class: "menu", role: "menu", hidden: "" });
     ticketsMenu.append(el("a", { href: "/issues.html", role: "menuitem", text: "Issue tickets" }));
     ticketsMenu.append(el("a", { href: "/research.html", role: "menuitem", text: "Research" }));
     ticketsMenu.append(el("a", { href: "/development.html", role: "menuitem", text: "Development" }));
+    // [REPORTS] the report reader (reports.html): public signed-off reports, the account's own and its group spaces.
+    ticketsMenu.append(el("a", { href: "/reports.html", role: "menuitem", text: "Reports" }));
     if (caps.has("dev_ui")) ticketsMenu.append(el("a", { href: "/reviews.html", role: "menuitem",
       text: who.role === "admin" ? "Change reviews (approve)" : "Change reviews" }));
     const dismissTickets = () => setTicketsOpen(false);
