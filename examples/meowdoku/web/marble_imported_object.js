@@ -28,7 +28,8 @@ export async function ensureObjAsset(digest,{fetcher=globalThis.fetch}={}) {
   if(assets.has(digest))return assets.get(digest);
   const response=await fetcher(`/api/obj_assets/${digest}`,{cache:'no-store'});
   if(!response.ok)throw new Error(`OBJ asset unavailable (${response.status})`);
-  const asset=await response.json();
+  let asset;try{asset=await response.json();}catch{throw new Error('OBJ asset answer was not JSON');}
+  if(!asset||typeof asset!=='object'||Array.isArray(asset))throw new Error('OBJ asset answer was empty');
   if(asset.digest!==digest)throw new Error('OBJ asset identity mismatch');
   return registerObjAsset(asset);
 }

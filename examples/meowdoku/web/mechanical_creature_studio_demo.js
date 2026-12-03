@@ -36,7 +36,8 @@ try {
   const assetUrl=new URL(script?.dataset.studioGameAsset??'./studio-cat-eye.game-asset.json',location.href);
   if(assetUrl.origin!==location.origin)throw Error('The chosen asset must be hosted with this game.');
   const response=await fetch(assetUrl);if(!response.ok)throw Error('Studio asset HTTP '+response.status);
-  const asset=await response.json();
+  let asset;try{asset=await response.json();}catch{throw Error('Studio asset was not JSON.');}
+  if(!asset||typeof asset!=='object'||Array.isArray(asset))throw Error('Studio asset was empty.');
   collection=await installStudioCollection({assets:[{asset,quantity:12}],onStatus:value=>{
     if(value.state==='ready'||value.state==='partial')refreshChoices();
     status.dataset.state=value.state;
