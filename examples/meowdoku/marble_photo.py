@@ -341,6 +341,22 @@ def _directional_contract(root):
 
 
 @lru_cache(maxsize=4)
+def calibration_modes(spectral_root: Path = SPECTRAL_ROOT) -> dict:
+    """The Studio's calibration modes, served from Spectral's registry
+    (camera_software/calibration_modes.py, surface "marble-studio"; calibration round-up
+    2026-12-02). The page builds its calibration controls from this, not a list of its own."""
+    import importlib
+    root = str(Path(spectral_root))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        module = importlib.import_module("camera_software.calibration_modes")
+    except ImportError as error:
+        raise PhotoError(f"Spectral calibration modes are unavailable: {error}", 503) from error
+    return {"schema": "studio-calibration-modes-v1", "modes": module.calibration_modes_manifest("marble-studio")}
+
+
+@lru_cache(maxsize=4)
 def _tile_contract(root):
     path = Path(root) / "camera_designer" / "marble_tiles.py"
     spec = importlib.util.spec_from_file_location("studio_source_tile_contract", path)
@@ -564,6 +580,12 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     orbit_frames = value.get("orbit_frames", 1)
     if type(orbit_frames) is not int or orbit_frames not in (1, 8, 16, 32):
         raise PhotoError("orbit_frames must be 1, 8, 16, or 32")
+    # Which registered calibration mode this exposure serves (optional; recorded with the job).
+    calibration_mode = value.get("calibration_mode")
+    if calibration_mode is not None:
+        known = {mode["calibration_mode"] for mode in calibration_modes(spectral_root)["modes"]}
+        if not isinstance(calibration_mode, str) or calibration_mode not in known:
+            raise PhotoError("calibration_mode must be one of " + ", ".join(sorted(known)))
     poses_in = value.get("camera_poses")
     lanes_in = value.get("sensor_lanes")
     if "camera_poses" in value:
@@ -755,6 +777,7 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         "exposure_seconds": seconds,
         "exposure_substeps": substeps,
         "orbit_frames": orbit_frames,
+        **({"calibration_mode": calibration_mode} if calibration_mode is not None else {}),
         "transport": transport,
         **({"optical_outside_policy":"game-transparent-outside-authored-v1"} if transport=="fixed:8" else {}),
         "gamma": gamma,

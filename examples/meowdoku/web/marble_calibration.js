@@ -7,6 +7,9 @@
 import { packMarblePhoto } from "./marble_photo.js";
 import { parseNpz } from "./npz.js";
 import {STUDIO_LIGHTS} from './marble_light_strengths.js';
+import {PER_LIGHT_MODE,sceneLights,soloFixtures,perLightGates} from './marble_calibration_per_light.js';
+import {loadCalibrationModes,mountCalibrationModes} from './marble_calibration_modes.js';
+import {isLineChart,assertRegistrable,chartCorners,matchedLensTilt,readLineChart,focalPlaneGate} from './marble_calibration_line_chart.js';
 import {calibrationImageMap,measureCalibrationMap,detectCalibrationQr,calibrationSparseRuns} from './marble_calibration_map.js';
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -249,7 +252,7 @@ export function fitExposureControls(records) {
     policy:'candidate response calibration; no control changes until held-out readings are verified'};
 }
 
-const EXPOSURE_RECIPE={name:'500 mock lux Studio reference',dual_camera:true,
+const EXPOSURE_RECIPE={name:'500 mock lux Studio reference',dual_camera:true,calibration_mode:'studio-exposure',
   transport:'fixed:8',
   time_model:'static-case',
   description:'Fixed reflective card, RGB scene camera and monochrome thin-lens peanut sensor in disjoint forward lanes of the same captured state slice.',
@@ -430,6 +433,7 @@ async function exposeCase(geometry, baseDigest, calib, kase, cameraOptions, tran
     orbitFrames: 1,
     ...cameraOptions,
     ...(kase.exposure_iso?{exposureIso:kase.exposure_iso}:{}),
+    ...(calib.calibration_mode?{calibrationMode:calib.calibration_mode}:{}),
   };
   if(calib.dual_camera)options.exposureSubsteps=Math.ceil(seconds*10);
   if(peanutOptions){
@@ -760,6 +764,88 @@ export function mountCalibrationWatch(doc,container,{fixedLane=null,laneCount=2}
   },stop(){clearInterval(timer);detail.textContent='Calibration watcher stopped.';}};
 }
 
+// A completed photo's raw linear sensor array [H,W,3] (650/550/450 nm).
+async function fetchSensor(status,label){
+  const response=await fetch(`/api/marble_photo/hdr?digest=${status.digest}&name=${encodeURIComponent(status.hdr)}&lane=0`,{cache:'no-store'});
+  if(!response.ok)throw Error(`${label}: HDR fetch HTTP ${response.status}`);
+  return (await parseNpz(await response.arrayBuffer(),['linear_rgb_exposure'])).get('linear_rgb_exposure');
+}
+
+// Line chart on a ray photo of the present scene (studio-lines), or swept through lens tilt
+// (studio-focal-plane). The chart is registered through its pose and the camera law.
+const LINE_LIMIT_MM=.05;
+async function lineChartShot(ctx,mode,lensTilt,{resolution=512,seconds=12,maxBounces=4}={}){
+  const baseDigest=await ctx.saveObject(),geometry=ctx.getGeometry();
+  if(!baseDigest||!geometry)throw Error('Save the present scene first');
+  const options=ctx.getCameraOptions(),camera={eye_m:[0,0,.07],target_m:[0,0,.18],fov_degrees:18,
+    ...options.camera,resolution,...(lensTilt?{lens_tilt:lensTilt}:{})};
+  assertRegistrable(camera);
+  const status=await exposeCase(geometry,baseDigest,{resolution,exposure_seconds:seconds,max_bounces:maxBounces,
+    transport:'fixed:3',calibration_mode:mode},{},{...options,camera});
+  if(status.state!=='complete')throw Error(status.error||status.state);
+  return {status,camera,sensor:await fetchSensor(status,'line chart')};
+}
+function lineChartPose(ctx){
+  const pose=ctx.getLineChartPose?.();
+  if(!pose||!isLineChart(pose.gobo))throw Error('Add the line chart (and keep it enabled) first');
+  return pose;
+}
+export async function runLineChart(ctx,report=()=>{}){
+  ctx.assertStaticCalibrationScene?.();
+  const pose=lineChartPose(ctx);report('Exposing the line chart…');
+  const {status,camera,sensor}=await lineChartShot(ctx,'studio-lines');
+  const reading=readLineChart(sensor,chartCorners(pose,camera)),mm=reading.distortion.rmsMm;
+  return `Distortion ${mm.toFixed(3)} mm rms (limit ${LINE_LIMIT_MM} mm) — ${mm<=LINE_LIMIT_MM?'pass':'FAIL'}; `+
+    `mean grating sharpness ${reading.meanSharpness.toFixed(2)}; star resolved to ${reading.resolvedRadius.toFixed(3)} of the card. Photo ${status.digest.slice(0,8)}.`;
+}
+export async function runFocalPlaneSweep(ctx,report=()=>{},scales=[-1,0,.5,1,1.5]){
+  ctx.assertStaticCalibrationScene?.();
+  const pose=lineChartPose(ctx),probe={eye_m:[0,0,.07],target_m:[0,0,.18],fov_degrees:18,...ctx.getCameraOptions().camera};
+  const matched=matchedLensTilt(pose,probe),deg=v=>v*180/Math.PI;
+  if(Math.max(...matched.map(Math.abs))<5*Math.PI/180)
+    throw Error('Turn the line chart at least 5° to the camera (yaw or pitch) so the sweep has a plane to find');
+  const limit=30*Math.PI/180,runs=[];
+  for(const scale of scales){
+    const tilt=matched.map(v=>Math.max(-limit,Math.min(limit,v*scale)));
+    report(`Lens tilt ${tilt.map(v=>deg(v).toFixed(1)).join('°, ')}° (${runs.length+1} of ${scales.length})…`);
+    const {camera,sensor}=await lineChartShot(ctx,'studio-focal-plane',tilt);
+    runs.push({scale,reading:readLineChart(sensor,chartCorners(pose,camera))});
+  }
+  const gate=focalPlaneGate(runs);
+  return `Chart at ${matched.map(v=>deg(v).toFixed(1)).join('°, ')}° (tilt x, y). Outer columns sharpest at `+
+    gate.peaks.map(p=>`${(p.peakScale*100).toFixed(0)}%`).join(', ')+` of the matched tilt — ${gate.passed?'pass':'FAIL'}. `+
+    `Mean sharpness by tilt: ${runs.map(r=>`${(r.scale*100).toFixed(0)}% ${r.reading.meanSharpness.toFixed(2)}`).join(', ')}.`;
+}
+
+// Present scene, one light at a time (mode studio-per-light): the scene as it stands, one ray
+// photo per light that is on plus one with all of them, then the additivity and per-light
+// colour gates over the raw sensor arrays.
+export async function runPresentScenePerLight(ctx, report=()=>{}, {resolution=256,seconds=8,maxBounces=4}={}) {
+  ctx.assertStaticCalibrationScene?.();
+  const baseDigest=await ctx.saveObject(),geometry=ctx.getGeometry();
+  if(!baseDigest||!geometry)throw Error('Save the present scene first');
+  const cameraOptions=ctx.getCameraOptions(),fixtures=cameraOptions.fixtures,lights=sceneLights(fixtures);
+  if(!lights.length)throw Error('No light is on in the present scene');
+  const calib={resolution,exposure_seconds:seconds,max_bounces:maxBounces,transport:'fixed:3',calibration_mode:PER_LIGHT_MODE};
+  const sceneRevision=ctx.getSceneRevision?.(),frames=[];
+  for(const [index,light] of [...lights,{material:null,label:'All lights'}].entries()){
+    report(`Exposing ${light.label} (${index+1} of ${lights.length+1})…`);
+    const status=await exposeCase(geometry,baseDigest,calib,{},{...cameraOptions,fixtures:soloFixtures(fixtures,light.material)});
+    if(status.state!=='complete')throw Error(`${light.label}: ${status.error||status.state}`);
+    if(ctx.getSceneRevision?.()!==sceneRevision)throw Error('The scene changed during the one-light exposures');
+    const sensor=await fetchSensor(status,light.label);
+    const white=status.color_profile?.white_balance?.lines_650_550_450;
+    if(!sensor||!Array.isArray(white))throw Error(`${light.label}: the frame has no sensor array or as-shot white`);
+    frames.push({light,digest:status.digest,sensor,white});
+  }
+  const solos=frames.slice(0,-1),all=frames.at(-1);
+  const gates=perLightGates(solos.map(f=>f.sensor),all.sensor,solos.map(f=>f.white));
+  const pct=v=>`${(100*v).toFixed(1)}%`;
+  return [`Additivity: one-light frames sum to the all-on frame within ${pct(gates.additivity.error)} (limit ${pct(gates.additivity.limit)}) — ${gates.additivity.passed?'pass':'FAIL'}.`,
+    ...solos.map((f,k)=>{const g=gates.lights[k];return `${f.light.label}: typical pixel off its lamp by ${pct(g.medianError)} — ${g.passed?'pass':'FAIL'}; all light ${pct(g.meanError)} off`+(g.meanError>gates.colourLimit&&g.passed?' (estimator bias)':'')+`. Photo ${f.digest.slice(0,8)}.`}),
+    `All lights: photo ${all.digest.slice(0,8)}.`].join(' ');
+}
+
 export function initCalibration(doc, ctx) {
   const upload = doc.getElementById("calibration-yaml-upload");
   const runButton = doc.getElementById("calibration-run");
@@ -772,6 +858,20 @@ export function initCalibration(doc, ctx) {
   const watchView=doc.getElementById('calibration-watch-view');
   let calib = null, lastDataset = null;
   let watcher=null,watchDigest=null,stopRequested=false;
+  // Calibration modes (calibration round-up, 2026-12-02): one row per registered mode; the
+  // routines are the existing controls and drivers.
+  const modesPanel=doc.getElementById('calibration-modes');
+  const clickWhenReady=async(id)=>{const button=doc.getElementById(id);
+    if(!button||button.disabled)throw Error(`The ${id} control is not available`);button.click();};
+  if(modesPanel)loadCalibrationModes().then(modes=>mountCalibrationModes(doc,modesPanel,modes,{
+    'exposure-set':async()=>{builtIn.click();await clickWhenReady('calibration-run');
+      return 'The 500 mock lux sweep is running; its report appears below.';},
+    'vision-probes':async()=>{const details=doc.getElementById('vision-probe-calibration');if(details)details.open=true;
+      await clickWhenReady('vision-probe-read');return 'Eye-chart probes read; arrows are in the eye-chart panel.';},
+    'per-light':(mode,report)=>runPresentScenePerLight(ctx,report),
+    'line-chart-probes':(mode,report)=>runLineChart(ctx,report),
+    'tilt-sweep':(mode,report)=>runFocalPlaneSweep(ctx,report),
+  })).catch(error=>{modesPanel.textContent=`Calibration modes unavailable: ${error.message||error}`;});
   builtIn?.addEventListener('click',()=>{
     calib=structuredClone(EXPOSURE_RECIPE);
     if(!ctx.getGobos?.().gobos.some(g=>g.artwork?.rectangles?.[0]?.id.startsWith('exposure-')))
