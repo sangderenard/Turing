@@ -118,6 +118,7 @@ def test_positional_classes_follow_exact_call_forks_and_return_ordinals(
         assert len(proofs) == 4
         assert len({entry[-1].graph["lexical_read_scope"] for entry in proofs.values()}) == 2
         assert set(all_targets) == {0, 5}
+        # Node 2 is the `modulus` target of `for modulus in _MODULI`.
         modulus_abi = book.latest_ref(VALUE_TYPE_ABI, (scope, 2))
         if not scalar_proved:
             assert modulus_abi is None
@@ -127,8 +128,9 @@ def test_positional_classes_follow_exact_call_forks_and_return_ordinals(
                 modulus_abi.row, modulus_abi.column,
             ).physical_alternatives
             assert (modulus_arm.identity, modulus_arm.storage,
-                    modulus_arm.dtype, modulus_arm.rank) == (
-                "builtins.int", "scalar", "int64", 0,
+                    modulus_arm.dtype, modulus_arm.rank,
+                    modulus_arm.metadata_state) == (
+                "builtins.int", "scalar", "int64", 0, "static",
             )
             modulus_causes = {source for source, _ in book.edges_into(modulus_abi)}
             modulus_class, = (

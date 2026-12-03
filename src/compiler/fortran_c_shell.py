@@ -33605,6 +33605,7 @@ def _class_surface_ssa_program(
                     or preflight_arms[0].storage != "scalar"
                     or preflight_arms[0].dtype != "int64"
                     or preflight_arms[0].rank != 0
+                    or preflight_arms[0].metadata_state != "static"
                 ):
                     continue
                 sources = tuple(dict.fromkeys((
@@ -33626,6 +33627,7 @@ def _class_surface_ssa_program(
                     len(arms) != 1 or arms[0].identity != identity
                     or arms[0].storage != "scalar"
                     or arms[0].dtype != "int64" or arms[0].rank != 0
+                    or arms[0].metadata_state != "static"
                 ):
                     raise ValueError(
                         "projected literal integer ABI changed after preflight"
