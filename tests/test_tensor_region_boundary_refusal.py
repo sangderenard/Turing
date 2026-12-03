@@ -7,6 +7,7 @@ emit and failing in dtype_layout with "no dtype layout declared".
 """
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -64,3 +65,17 @@ def test_a_loaded_tensor_returned_from_root_is_a_named_lowering_refusal():
     assert "external-reference-result" in message
     assert "tensor_region result has no stated element dtype" in message
     assert "no dtype layout declared" not in message
+    # The finding must name where the load is: the function that holds the
+    # call and the callsite whose result has no stated element dtype.
+    shortfalls = [
+        shortfall for _function, shortfall in refused.value.failures
+        if shortfall.name == "external-reference-result"
+    ]
+    assert len(shortfalls) == 1
+    shortfall = shortfalls[0]
+    assert re.fullmatch(r"tensor_region_w6___load__specialized_[0-9a-f]+", shortfall.location)
+    assert re.match(
+        r"source output value \d+ is the result of callsite \d+: native boundary tensor_region "
+        r"result has no stated element dtype",
+        shortfall.reason,
+    )
