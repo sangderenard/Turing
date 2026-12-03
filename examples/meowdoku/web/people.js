@@ -109,7 +109,9 @@ async function open(username) {
           const response = await fetch("/api/account/admin/purge", { method: "POST", credentials: "same-origin", cache: "no-store",
             headers: { "Content-Type": "application/json", "X-Meowdoku-Account-Purge": "1" },
             body: JSON.stringify({ username: person.username, password }) });
-          const result = await response.json();
+          let result;
+          try { result = await response.json(); }
+          catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); result = {}; }
           if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
           status(`Purged ${person.username}.`); await load();
         } catch (error) { status(error.message); purge.disabled = false; }
