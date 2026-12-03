@@ -872,7 +872,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       let value;
       try { value = await response.json(); } catch { if (response.ok) throw new Error("photo status answer was not JSON"); value = {}; }
       if (!response.ok) throw new Error(value?.error || `photo status HTTP ${response.status}`);
-      if (!value || typeof value !== "object") throw new Error("photo status answer was empty");
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("photo status answer was empty");
       if (!current() || requestNumber < state.appliedStatusRequest) return;
       state.appliedStatusRequest = requestNumber;
       void fieldView?.observe(value,digest);

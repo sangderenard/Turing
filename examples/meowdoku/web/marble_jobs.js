@@ -79,7 +79,7 @@ export function mountJobs(root, {doc = document, fetcher = (...args) => globalTh
           const response = await fetcher('/api/client_rays/join', {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Meowdoku-Rays':'1'},body:JSON.stringify({job:job.digest})});
           let join; try { join = await response.json(); } catch { if (response.ok) throw Error('The participation answer was not JSON.'); join = {}; }
           if (!response.ok) throw Error(join?.error || `HTTP ${response.status}`);
-          if (!join || typeof join !== 'object') throw Error('The participation answer was empty.');
+          if (!join || typeof join !== 'object' || Array.isArray(join)) throw Error('The participation answer was empty.');
           if (disposed) return;
           if (join.job !== job.digest) throw Error('Participation connection belongs to a different job.');
           participant?.destroy(); participant = null; participantDigest = null;
