@@ -22453,9 +22453,14 @@ class _ControlSSABuilder(TiledObject):
         self.branch(header)
 
         loop_cell = self._construct_cell(loop.source_loop_node_id)
+        # The range counter is a scalar with the declared int64 arithmetic
+        # width above. Post that physical fact at its Phi producer so an
+        # indexed tensor row may use the same counter without guessing its
+        # selector layout in the backend.
         induction = self.fresh_value(
             dtype=induction_dtype, transform=PHI_LOOP_HEADER,
             operands=(start, stop, step, loop_cell),
+            physical={"physical_dtype": induction_dtype, "storage": "scalar", "rank": 0},
         )
         next_induction = self.fresh_value(
             dtype=induction_dtype, transform=CONTROL_EXPRESSION,
