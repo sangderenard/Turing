@@ -14,6 +14,7 @@
     link.textContent = "Paste an invitation link or code";
     lead.appendChild(link);
     lead.appendChild(document.createTextNode("."));
+    return link;
   }
   function post(path, body) {
     return fetch(path, { method: "POST", credentials: "same-origin", cache: "no-store",
@@ -47,7 +48,12 @@
     post("/api/invitations/redeem", { code: code, username: $("username").value.trim(), password: $("password").value })
       .then(function (answer) {
         $("submit").disabled = false;
-        if (answer.status === 404) { $("password").value = ""; $("password2").value = ""; $("finish").hidden = true; say(""); return deadEnd(answer.error || "This invitation is no longer valid."); }
+        if (answer.status === 404) {
+          $("password").value = ""; $("password2").value = ""; $("finish").hidden = true; say("");
+          // The hidden form held keyboard focus: move it to the recovery link so it stays reachable.
+          deadEnd(answer.error || "This invitation is no longer valid.").focus();
+          return;
+        }
         if (answer.status !== 201) return say(answer.error || "Not registered.", "bad");
         $("password").value = ""; $("password2").value = "";
         $("finish").hidden = true;
