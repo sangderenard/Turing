@@ -17236,16 +17236,46 @@ def _native_boundary_contract(data: Mapping[str, Any]) -> dict:
     )
 
 
+def _unstated_tensor_region_result(parameters: Mapping[str, Any]) -> str | None:
+    """Why a boundary's ``tensor_region`` result cannot be placed, or None.
+
+    Program: ``def _load(p):`` ``with open(p, 'rb') as h: return
+    pickle.load(h)`` returned from ``root`` (ticket e0682ba2, case
+    9b4f2402, W6).  Wrong record: the receipt declares ``result_dtype
+    tensor_region`` (python_special_cases.TENSOR_PAYLOAD_RESULTS) and the
+    boundary was installed, so lowering passed and emit stopped in
+    dtype_layout with KeyError "no dtype layout declared for
+    'tensor_region'", which names no callsite.  Rule: a tensor region is a
+    caller-owned region of one element dtype (tensor_payload.load_into); the
+    receipt must state that dtype as ``result_element_dtype``.  When it is
+    absent the boundary is left unplaced with this reason, which becomes the
+    named external-reference-result shortfall; the dtype is never guessed.
+    """
+
+    if str(parameters.get("result_dtype") or "") != "tensor_region":
+        return None
+    if parameters.get("result_element_dtype"):
+        return None
+    return (
+        "native boundary tensor_region result has no stated element dtype "
+        "(result_element_dtype); a caller-owned region needs one "
+        "(case 9b4f2402)"
+    )
+
+
 def _installable_native_boundary(data: Mapping[str, Any]) -> bool:
     """Whether ``_install_external_reference_calls`` retains this node as an
     ``ExternalReferenceCallBlock``: a ``use_native`` call whose contract
-    records its result dtype.  One without it is left unplaced there."""
+    records its result dtype (and, for a ``tensor_region`` result, its
+    element dtype).  One without it is left unplaced there."""
 
     contract = _native_boundary_contract(data)
+    parameters = contract.get("parameters") or {}
     return (
         isinstance(data.get("expr_obj"), ast.Call)
         and contract.get("action") == "use_native"
-        and (contract.get("parameters") or {}).get("result_dtype") is not None
+        and parameters.get("result_dtype") is not None
+        and _unstated_tensor_region_result(parameters) is None
     )
 
 
@@ -17439,6 +17469,10 @@ def _install_external_reference_calls(control: Any, graph: Any, dispatch_subgrap
             result_dtype = process_fact[2]
         if result_dtype is None:
             unplaced.append((int(node_id), "native boundary has no recorded result_dtype"))
+            continue
+        region_refusal = None if dispatch else _unstated_tensor_region_result(parameters)
+        if region_refusal is not None:
+            unplaced.append((int(node_id), region_refusal))
             continue
 
         parents = (local_operands(graph, int(node_id))[0] if dispatch
