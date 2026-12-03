@@ -17236,7 +17236,9 @@ def _native_boundary_contract(data: Mapping[str, Any]) -> dict:
     )
 
 
-def _unstated_tensor_region_result(parameters: Mapping[str, Any]) -> str | None:
+def _unstated_tensor_region_result(
+    parameters: Mapping[str, Any], callee: str | None = None,
+) -> str | None:
     """Why a boundary's ``tensor_region`` result cannot be placed, or None.
 
     Program: ``def _load(p):`` ``with open(p, 'rb') as h: return
@@ -17250,6 +17252,9 @@ def _unstated_tensor_region_result(parameters: Mapping[str, Any]) -> str | None:
     receipt must state that dtype as ``result_element_dtype``.  When it is
     absent the boundary is left unplaced with this reason, which becomes the
     named external-reference-result shortfall; the dtype is never guessed.
+    ``callee`` (``_native_boundary_callee``) names the call in the reason, so
+    the finding says which source call needs the dtype (codex, review
+    c6d2e8d4 comment 1568).
     """
 
     if str(parameters.get("result_dtype") or "") != "tensor_region":
@@ -17259,8 +17264,27 @@ def _unstated_tensor_region_result(parameters: Mapping[str, Any]) -> str | None:
     return (
         "native boundary tensor_region result has no stated element dtype "
         "(result_element_dtype); a caller-owned region needs one "
-        "(case 9b4f2402)"
+        + (f"(callee {callee}; case 9b4f2402)" if callee else "(case 9b4f2402)")
     )
+
+
+def _native_boundary_callee(data: Mapping[str, Any], contract: Mapping[str, Any]) -> str:
+    """The call a native boundary stands for, as text for a finding.
+
+    The receipt identity when there is one, else the call's own source text;
+    a tensor-payload call also names the pickle call it replaces
+    (python_special_cases._tensor_payload_call), which is what the author
+    wrote.
+    """
+
+    call = data.get("expr_obj")
+    text = str(contract.get("identity") or "")
+    if not text and isinstance(call, ast.Call):
+        text = ast.unparse(call.func)
+    replaces = (getattr(call, "_turing_tensor_payload", None) or {}).get("replaces")
+    if replaces:
+        text = f"{text} replacing {replaces}" if text else str(replaces)
+    return text or "unknown"
 
 
 def _installable_native_boundary(data: Mapping[str, Any]) -> bool:
@@ -17470,7 +17494,8 @@ def _install_external_reference_calls(control: Any, graph: Any, dispatch_subgrap
         if result_dtype is None:
             unplaced.append((int(node_id), "native boundary has no recorded result_dtype"))
             continue
-        region_refusal = None if dispatch else _unstated_tensor_region_result(parameters)
+        region_refusal = None if dispatch else _unstated_tensor_region_result(
+            parameters, _native_boundary_callee(data, contract))
         if region_refusal is not None:
             unplaced.append((int(node_id), region_refusal))
             continue
