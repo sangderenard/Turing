@@ -20,7 +20,7 @@ def test_native_called_range_counter_selects_each_matrix_row(tmp_path):
     source = """def interval(points, unit):
     first = points[0]
     low = high = first[0]*unit[0] + first[1]*unit[1] + first[2]*unit[2]
-    for point_index in range(1, 8):
+    for point_index in range(1, len(points)):
         point = points[point_index]
         projection = point[0]*unit[0] + point[1]*unit[1] + point[2]*unit[2]
         low = T.where(projection < low, projection, low)
