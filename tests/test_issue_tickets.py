@@ -75,7 +75,9 @@ class IssueTests(unittest.TestCase):
         self.assertEqual(row['status'],'open');self.assertEqual(row['version'],3)
         self.assertEqual([e['actor_id'] for e in row['events']],[1,1,3])
         names={uid:self.accounts._conn.execute('SELECT username FROM users WHERE id=?',(uid,)).fetchone()[0] for uid in (1,3)}
-        self.assertEqual([e['actor_username'] for e in row['events']],[names[1],names[1],names[3]])
+        self.assertEqual([e['actor_username'] for e in row['events']],[names[1],names[1],'administrator'])
+        admin_view=self.service.get('fixture-token-3',ticket)['ticket']
+        self.assertEqual([e['actor_username'] for e in admin_view['events']],[names[1],names[1],names[3]])
         self.assertEqual(row['description'],'Observed failure, not yet resolved.')
 
     def test_stale_version_and_owner_spoof_refused(self):
