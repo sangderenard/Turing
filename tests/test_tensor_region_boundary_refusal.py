@@ -79,3 +79,26 @@ def test_a_loaded_tensor_returned_from_root_is_a_named_lowering_refusal():
         r"result has no stated element dtype",
         shortfall.reason,
     )
+    # And which call it is: the payload load, and the pickle call the author
+    # wrote (codex, review c6d2e8d4 comment 1568).
+    assert (
+        "callee src.common.tensors.compression.tensor_payload.load replacing _pickle.load"
+        in shortfall.reason
+    )
+
+
+def test_the_callee_text_names_the_receipt_and_the_replaced_pickle_call():
+    from src.compiler.fortran_c_shell import _native_boundary_callee
+    from src.transmogrifier.graph.python_special_cases import _tensor_payload_call
+
+    source = ast.parse("pickle.load(h)", mode="eval").body
+    call = _tensor_payload_call("load", [ast.Name(id="p", ctx=ast.Load())], source)
+    data = {"expr_obj": call}
+    assert _native_boundary_callee(data, call._extraction_contract) == (
+        "src.common.tensors.compression.tensor_payload.load replacing _pickle.load"
+    )
+    plain = {"expr_obj": ast.parse("lib.f(x)", mode="eval").body}
+    assert _native_boundary_callee(plain, {}) == "lib.f"
+    reason = _unstated_tensor_region_result(
+        call._extraction_contract["parameters"], "lib.f")
+    assert reason.endswith("(callee lib.f; case 9b4f2402)")
