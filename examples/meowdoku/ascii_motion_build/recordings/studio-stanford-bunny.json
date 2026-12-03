@@ -7,7 +7,7 @@
   "orbitSteps": 144,
   "width": 1280,
   "height": 960,
-  "exposureEV": -1.5,
+  "exposureEV": 10,
   "apertureRadiusM": 0.0001,
   "shell": "stone_jade"
 }

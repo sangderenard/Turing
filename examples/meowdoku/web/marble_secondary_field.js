@@ -100,7 +100,7 @@ export function createStudioSecondaryField({gl,primary,secondary,maxTargetBytes=
       return true;
     }catch(error){restore();throw error;}
   }
-  function finish({bind,drawOpaque,drawTransparent}) {
+  function finish({bind,drawOpaque,drawTransparent,linearOutput=false}) {
     if(!saved)throw Error('Begin the primary linear frame before its secondary passes.');
     if([bind,drawOpaque,drawTransparent].some(fn=>typeof fn!=='function'))throw Error('Explicit field and scene draw callbacks are required.');
     try {
@@ -149,7 +149,8 @@ export function createStudioSecondaryField({gl,primary,secondary,maxTargetBytes=
       // triangle, even though the fragment resolve skips material fetches.
       gl.vertexAttribI4i(2,0,0,0,0);
       gl.vertexAttribI4ui(7,0,0,0,0);
-      uniform('uSecondaryPass',3);uniform('uFieldResolvedColor',14);uniform('uFieldResolvedVolume',15);
+      uniform('uSecondaryPass',3);uniform('uLinearOutput',Number(linearOutput));
+      uniform('uFieldResolvedColor',14);uniform('uFieldResolvedVolume',15);
       gl.uniformMatrix4fv(location(secondary,'uMV'),false,IDENTITY);gl.uniformMatrix4fv(location(secondary,'uMVP'),false,IDENTITY);
       gl.activeTexture(gl.TEXTURE0+14);gl.bindSampler(14,null);gl.bindTexture(gl.TEXTURE_2D,target.color);
       gl.activeTexture(gl.TEXTURE0+15);gl.bindSampler(15,null);gl.bindTexture(gl.TEXTURE_2D,target.volume);

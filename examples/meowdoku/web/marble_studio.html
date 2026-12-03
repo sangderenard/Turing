@@ -276,7 +276,7 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
 
     <output id="phong-ascii-status" class="wide" role="status"></output>
     <button type="button" id="phong-capture-photo" disabled>Take Phong PNG</button>
-    <label>Phong exposure compensation <output id="phong-exposure-out" for="phong-exposure">0 EV</output><input id="phong-exposure" type="range" min="-12" max="6" step="0.25" value="0" aria-describedby="phong-exposure-help"></label>
+    <label>Phong exposure compensation <output id="phong-exposure-out" for="phong-exposure">0 EV</output><input id="phong-exposure" type="range" min="-12" max="12" step="0.25" value="0" aria-describedby="phong-exposure-help"></label>
     <p class="wide" id="phong-exposure-help">Lower exposure to retain highlight detail. Each stop halves or doubles linear light before the ACES display curve. Applies to the Phong preview, PNG and video.</p>
     <label>Video playback frame rate<select id="phong-capture-fps"><option value="24">24 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></label>
     <button type="button" id="phong-capture-start" disabled>Record Phong video</button><button type="button" id="phong-capture-stop" disabled>Stop recording</button>
