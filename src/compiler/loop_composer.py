@@ -6270,6 +6270,31 @@ def analyze_shader_loop_reductions(
             return f"u_control_{node_id}", (node_id,)
 
         parents = tuple(data.get("parents") or ())
+        # A counted loop can use len(points) as its bound when points is a
+        # declared tensor span.  The builtin call's result is not a root
+        # scalar: read the span's existing iterable extent in the preheader.
+        # Other len() receivers keep their incumbent control binding.
+        if (
+            data.get("type") == "Call"
+            and (data.get("attributes") or {}).get("extraction_identity")
+            == "builtins.len"
+            and len(parents) == 2
+        ):
+            arguments = [
+                int(parent) for parent, role in parents if role == "arg:0"
+            ]
+            if len(arguments) == 1:
+                receiver_id = arguments[0]
+                receiver = graph.G.nodes[receiver_id]
+                receiver_attributes = receiver.get("attributes") or {}
+                if (
+                    receiver.get("type") == "Input"
+                    and receiver_attributes.get("binding_kind") == "parameter"
+                    and receiver_attributes.get("program_abi_storage") == "span"
+                    and int(receiver_attributes.get("program_abi_rank") or 0) > 0
+                ):
+                    source_id = int(receiver.get("value_id", receiver_id))
+                    return f"__iterable_extent_{source_id}__", ()
         binary = {
             "add": "+",
             "sub": "-",

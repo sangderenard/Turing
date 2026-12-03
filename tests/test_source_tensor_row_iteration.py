@@ -229,3 +229,42 @@ def test_native_runtime_row_selector_keeps_every_component_and_checks_bounds(tmp
     for index in (4,-5):
         with pytest.raises(IndexError):
             prepare_artifact_execution(native,{ids["data"]:data,ids["index"]:np.int32(index)}).run()
+
+
+def test_native_called_tensor_span_len_is_loop_bound(tmp_path):
+    import numpy as np
+    from src.compiler.ssa_llvm_backend import emit_ssa_function_to_llvm,compile_artifact,prepare_artifact_execution
+
+    source="""def count_rows(points):
+    first = points[0,0]
+    total = first * 0.0
+    for index in range(1, len(points)):
+        total = total + first
+    return total
+
+def root(points):
+    return count_rows(points)
+"""
+    contract=ExtractionContract(Path(__file__).resolve().parents[1]/"extraction_contracts/program_extraction.yaml").with_program_abi({
+        "records":{},"bindings":[],"values":[
+            {"function":"root","parameter":"points","storage":"span","dtype":"float32","rank":2,
+             "shape":[8,3],"python_type":"src.common.tensors.abstraction.AbstractTensor"}]})
+    module,_,exports=lower_ast_source_to_ssa(source,"root",name="native_span_len_loop",
+        extraction_contract=contract,progress=lambda _:None,progress_bars=False)
+    callee=next(function for name,function in module.functions.items()
+                if "__count_rows__specialized_" in name and "__planned_region_" not in name)
+    assert any(instruction.attributes.get("tensor_operation")=="extent"
+               and instruction.attributes.get("source_value_id") is not None
+               for instruction in callee.blocks["entry"].instrs)
+    artifact=emit_ssa_function_to_llvm(module,exports[0])
+    assert artifact.complete,[str(shortfall) for shortfall in artifact.shortfalls]
+    native=compile_artifact(artifact,directory=tmp_path)
+    root=module.functions[exports[0]]
+    ids=dict(root.metadata["parameter_names"])
+    output,=(value.id for block in root.blocks.values() for instruction in block.instrs
+             if str(instruction.op)=="Ret" for value in instruction.args)
+    for first in (np.float32(2.0),np.float32(-3.5)):
+        points=np.zeros((8,3),np.float32)
+        points[0,0]=first
+        execution=prepare_artifact_execution(native,{ids["points"]:points}).run()
+        assert np.asarray(execution.buffers[output]).item()==float(first*7)
