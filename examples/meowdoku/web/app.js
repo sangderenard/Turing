@@ -1897,6 +1897,7 @@ async function refreshSavedParticleList() {
     const response = await fetch("/api/marble_objects", { cache: "no-store" });
     if (!response.ok) throw new Error(`library HTTP ${response.status}`);
     const listing = await response.json();
+    if (!listing || typeof listing !== "object") throw new Error("library reply was not a JSON object or list");
     savedParticle.entries = Array.isArray(listing) ? listing : listing.entries || [];
     delete $("gamectl").dataset.key;
     renderGameControls(state.game);
@@ -1909,6 +1910,7 @@ async function selectSavedParticle(digest) {
   const response = await fetch(`/api/marble_objects/${encodeURIComponent(digest)}`, { cache: "no-store" });
   if (!response.ok) throw new Error(`saved object HTTP ${response.status}`);
   const snapshot = await response.json();
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) throw new Error("saved object reply was not a JSON object");
   if(snapshot.generator==="meowdoku-imported-object-v1")throw new Error("Supplied OBJ mechanics are not certified; sphere/disk particle laws are unavailable.");
   const { geometry, lods } = await verifySavedMarbleObject(snapshot);
   const physical = snapshot.physical;
@@ -5451,8 +5453,11 @@ document.getElementById("ticket-form")?.addEventListener("submit", async (event)
         description: note.trim() || "Game diagnostic report", diagnostics: JSON.parse(body), client_key: crypto.randomUUID().replaceAll("-", "") }) };
     }
     const response = await fetch("/api/issues", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Meowdoku-Issue": "1" }, body: pendingIssueReport.body });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+    let result;
+    try { result = await response.json(); }
+    catch { if (response.ok) throw new Error("ticket reply was not JSON"); result = {}; }
+    if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`);
+    if (!result || typeof result !== "object" || Array.isArray(result) || !result.id) throw new Error("ticket reply carried no ticket id");
     pendingIssueReport = null;
     resultLine.textContent = `Report sent. Ticket ${result.id}`;
   } catch (error) { resultLine.textContent = `No success confirmed: ${error.message}. Your report is kept; retry unchanged to avoid duplicates.`; }
@@ -6883,7 +6888,11 @@ function drawFlat(cam, casters) {
 // ---------------------------------------------------------------- server
 async function api(path, body) {
   const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
-  const data = await response.json();
+  let data;
+  try { data = await response.json(); }
+  catch { data = { error: response.ok ? `${path}: reply was not JSON` : `${path}: HTTP ${response.status}` }; }
+  if (!data || typeof data !== "object" || Array.isArray(data)) data = { error: `${path}: reply was not a JSON object` };
+  if (!response.ok && !data.error) data = { error: `${path}: HTTP ${response.status}` };
   if (data.error) { status.textContent = data.error; throw new Error(data.error); }
   return data;
 }
@@ -7521,7 +7530,11 @@ async function submitMove() {
   try {
     const response = await fetch("/api/action", { method: "POST", headers: { "Content-Type": "application/json" },
                                                   body: JSON.stringify({ type: "move", uci: text }) });
-    const data = await response.json();
+    let data;
+    try { data = await response.json(); }
+    catch { $("move-result").textContent = response.ok ? "failed: reply was not JSON" : `failed: HTTP ${response.status}`; return; }
+    if (!data || typeof data !== "object" || Array.isArray(data)) { $("move-result").textContent = "failed: reply was not a JSON object"; return; }
+    if (!response.ok && !data.error) { $("move-result").textContent = `failed: HTTP ${response.status}`; return; }
     if (data.error) { $("move-result").textContent = `refused: ${data.error}`; return; }
     box.value = "";
     $("move-result").textContent = `played ${text}`;
