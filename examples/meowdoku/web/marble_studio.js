@@ -711,6 +711,7 @@ function updateSceneMaterialRows(){
   if(!importedSceneAsset&&!previous)return;
   const count=importedSceneAsset?importedSceneAsset.geometry.pbr.length/16:0;
   const pbr=importedSceneAsset?.geometry.pbr||[];
+  const materialTerms=importedSceneAsset?.geometry.material_terms||[];
   const rows=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE+count;
   for(const table of Object.values(tables))table.ensureRows(rows);
   const base=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE;
@@ -720,6 +721,19 @@ function updateSceneMaterialRows(){
     tables.pbr.data.fill(0,p*ps,(p+1)*ps);
     if(i<count)tables.pbr.data.set(pbr.slice(i*16,i*16+16),p*ps);
     tables.phong.data.copyWithin(p*hs,ids.white_plaster*hs,(ids.white_plaster+1)*hs);
+    if(i<count){
+      if(hs<16)throw new Error('Imported MTL needs the 16-float Phong material row');
+      const term=materialTerms[i]||{},h=p*hs;
+      tables.phong.data.set(pbr.slice(i*16,i*16+3),h+4);
+      if(Number.isFinite(term.ns))tables.phong.data[h+2]=term.ns;
+      tables.phong.data.fill(0,h+8,h+16);
+      for(const [key,offset,flag] of [['ks',8,11],['ka',12,15]]){
+        if(Array.isArray(term[key])&&term[key].length===3&&term[key].every(Number.isFinite)){
+          tables.phong.data.set(term[key],h+offset);
+          tables.phong.data[h+flag]=1;
+        }
+      }
+    }
     tables.texstack.data.fill(0,p*ts,(p+1)*ts);
     tables.texstack.data[p*ts]=-1;tables.texstack.data[p*ts+1]=-1;
     tables.texstack.data[p*ts+3]=-1;tables.texstack.data[p*ts+8]=1;

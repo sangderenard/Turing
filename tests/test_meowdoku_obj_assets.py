@@ -24,6 +24,28 @@ def library(tmp_path):
     return obj_assets.Store(tmp_path / 'assets', accounts, SPECTRAL), alice, bob
 
 
+def test_coloured_mtl_terms_reach_private_asset_geometry(library):
+    store, alice, bob = library
+    obj = ('mtllib source.mtl\n'
+           'v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\n'
+           'usemtl coloured\nf 1 2 3\n'
+           'usemtl matte\nf 1 3 4\n')
+    mtl = ('newmtl matte\nKa 0.2 0.3 0.4\nKs 0 0 0\nNs 10\n'
+           'newmtl coloured\nKa 0.1 0.2 0.3\n'
+           'Kd 0.7 0.4 0.1\nKs 0.9 0.2 0.6\nNs 80\n')
+    digest = store.put({'name': 'Authored MTL', 'obj': obj, 'mtl': mtl}, alice)['digest']
+    geometry = store.get(digest, alice)['geometry']
+    names = geometry['material_names']
+    assert [names[index] for index in geometry['material_ids']] == ['coloured', 'matte']
+    assert geometry['material_terms'][names.index('coloured')]['ks'] == [0.9, 0.2, 0.6]
+    assert geometry['material_terms'][names.index('coloured')]['ka'] == [0.1, 0.2, 0.3]
+    assert geometry['material_terms'][names.index('matte')]['ks'] == [0.0, 0.0, 0.0]
+    assert geometry['material_terms'][names.index('matte')]['ns'] == 10.0
+    assert store.source(digest, alice, mtl=True) == mtl.encode()
+    with pytest.raises(obj_assets.AssetError):
+        store.get(digest, bob)
+
+
 def snapshot(store, owner):
     digest = store.put({'name': 'Triangle', 'obj': OBJ}, owner)['digest']
     asset = store.get(digest, owner)

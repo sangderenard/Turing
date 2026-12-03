@@ -22,7 +22,7 @@ const legacyNames = ('cat x_mark heart metal_gold metal_silver metal_copper meta
 const legacyIndex = Object.fromEntries(legacyNames.map((name, id) => [name, id]));
 const index = {...legacyIndex, white_gloss_paint:35, white_plaster:36, black_gloss_paint:37};
 const extra = {coated:32, paintA:33, paintB:34};
-const strides = {pbr:16, phong:8, enamel:8, texstack:16};
+const strides = {pbr:16, phong:16, enamel:8, texstack:16};
 function assetsFor(index, records, extras) {
   return {material_index:{...index}, ...(extras ? {material_extras:{...extras}} : {}),
     materials:Object.fromEntries(Object.entries(strides).map(([name,stride]) => [name, {
@@ -66,6 +66,12 @@ function savedTables(rows) {
     {stride,data:Array.from({length:rows*stride},(_,i) => Math.fround(0.2+i/2000))}]));
 }
 const legacyMaterials = {index:{...legacyIndex},extra:{...extra},tables:savedTables(41)};
+const legacyPhong8=copy(legacyMaterials);
+legacyPhong8.tables.phong={stride:8,data:Array.from({length:41},(_,id)=>
+  legacyMaterials.tables.phong.data.slice(id*16,id*16+8)).flat()};
+const migratedPhong=savedMaterialRows(legacyPhong8,index,extra,boot.tables).phong;
+assert.deepEqual(Array.from(migratedPhong[0].data.slice(0,8)),legacyPhong8.tables.phong.data.slice(0,8));
+assert.deepEqual(Array.from(migratedPhong[0].data.slice(8)),Array(8).fill(0));
 // Former eight-shop-slot snapshots remain readable after adding warm groups.
 assert.doesNotThrow(()=>savedMaterialRows({index:{...index},extra:{...extra},tables:savedTables(38+20)},index,extra,boot.tables));
 legacyMaterials.tables.enamel.data[32*8] = 360;

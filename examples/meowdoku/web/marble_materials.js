@@ -90,11 +90,14 @@ export function savedMaterialRows(materials, index, extra, tables) {
   let savedCount;
   for (const name of TABLE_NAMES) {
     const saved = materials.tables[name], live = tables[name], stride = live?.table?.floats_per_record;
-    if (!record(saved) || !Number.isSafeInteger(stride) || stride <= 0 || saved.stride !== stride ||
-        !Array.isArray(saved.data) || saved.data.length % stride ||
+    const savedStride=saved?.stride;
+    const legacyPhong=name==='phong'&&savedStride===8&&stride===16;
+    if (!record(saved) || !Number.isSafeInteger(stride) || stride <= 0 ||
+        (savedStride!==stride&&!legacyPhong) ||
+        !Array.isArray(saved.data) || saved.data.length % savedStride ||
         !live.data || live.data.length % stride || live.data.length < (Math.max(...currentIds, ...currentExtras)+1)*stride)
       throw new Error("saved material layout differs from this catalogue");
-    const count = saved.data.length / stride;
+    const count = saved.data.length / savedStride;
     // Old Studio allocated 32+9 rows, overlapping extras with three fixtures.
     // Accept the bytes as saved, but only restore named rows and extras 32..34.
     // Newer saved catalogues may still contain the former nine-row light rig.
@@ -104,8 +107,11 @@ export function savedMaterialRows(materials, index, extra, tables) {
     savedCount = count;
     if (!Array.from(saved.data).every(value => typeof value === "number" && Number.isFinite(Math.fround(value))))
       throw new Error("nonfinite saved material float");
-    staged[name] = authoredIds.map(id => ({offset:id*stride,
-      data:new Float32Array(saved.data.slice(id*stride, (id+1)*stride))}));
+    staged[name] = authoredIds.map(id => {
+      const data=new Float32Array(stride);
+      data.set(saved.data.slice(id*savedStride,(id+1)*savedStride));
+      return {offset:id*stride,data};
+    });
   }
   // No live table or saved snapshot was changed, even if a later table failed.
   return staged;
