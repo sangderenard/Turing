@@ -559,7 +559,8 @@ async function loadObject() {
   const loadRevision=objectAutosave.revision;
   const response=await fetch(`/api/marble_objects/${digest}`,{cache:"no-store",signal:AbortSignal.timeout(15000)});
   if(!response.ok)throw new Error(`load HTTP ${response.status}`);
-  const value=await response.json();
+  let value;try{value=await response.json();}catch{throw new Error('saved object answer was not JSON');}
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('saved object answer was empty');
   const restoredRows=savedMaterialRows(value.materials,ids,
     {coated:coatedId,paintA:paintAId,paintB:paintBId},tables);
   let verified=true,geometry;
@@ -1296,7 +1297,9 @@ function fabricStatus(message){const output=$('fabric-motion-status');if(output)
 async function fabricRequest(body){
   const response=await fetch('/api/studio/fabric',{method:'POST',headers:{'Content-Type':'application/json'},
     credentials:'same-origin',body:JSON.stringify(body)});
-  const result=await response.json();if(!response.ok)throw Error(result.error||`fabric service ${response.status}`);
+  let result;try{result=await response.json();}catch{if(response.ok)throw Error('fabric service answer was not JSON');result={};}
+  if(!response.ok)throw Error(result?.error||`fabric service ${response.status}`);
+  if(!result||typeof result!=='object'||Array.isArray(result))throw Error('fabric service answer was empty');
   return result;
 }
 async function stopFabricMotion(){
@@ -1322,7 +1325,9 @@ async function pollFabricMotion(session){
   while(fabricMotion===session){
     try{
       const response=await fetch(`/api/studio/fabric?token=${encodeURIComponent(session.token)}`,{credentials:'same-origin'});
-      const state=await response.json();if(!response.ok)throw Error(state.error||`fabric service ${response.status}`);
+      let state;try{state=await response.json();}catch{if(response.ok)throw Error('fabric service answer was not JSON');state={};}
+      if(!response.ok)throw Error(state?.error||`fabric service ${response.status}`);
+      if(!state||typeof state!=='object'||Array.isArray(state))throw Error('fabric service answer was empty');
       if(!state.running){fabricStatus('Native fabric row stopped.');break;}
       if(state.frame&&state.frame.frame!==session.frame){
         session.frame=state.frame.frame;
