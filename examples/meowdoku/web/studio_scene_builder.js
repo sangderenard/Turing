@@ -1,7 +1,7 @@
 // Studio's existing scene construction, shared by the page and non-browser callers.
 // Inputs are captured values. No page, controls, asset fetch, renderer or job.
 import {reliefFaces,writeReliefRows} from './marble_relief.js';
-import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
+import {STUDIO_RELIEF_MATERIAL_BASE,STUDIO_SCENE_MATERIAL_BASE} from './marble_materials.js';
 import {TABLE_TOP_Y} from './marble_studio_table.js';
 import {studioLightingRackGeometry} from './marble_lighting_racks.js';
 import {wallRelativeFixtureDefaults} from './marble_light_placement.js';
@@ -345,6 +345,36 @@ export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}
   return faces;
 }
 
+// Studio control override (lighting racks 'blackFelt'), a scientific light table: every opaque,
+// non-glowing surface outside the stage (the room group: room shell, backdrop holders, shop-light
+// and rack housings, an imported scene) and on the light fixtures' own bodies (housings, shrouds,
+// modifiers, light stands) reads as the catalogue's black felt. Emitters, glass, the stage
+// (table, relief, programmer), backdrop layers and gobos keep their authored materials. Faces are
+// copied (one copy per face, so a part and the returned list share it), never mutated: authored
+// rows, shared meshes and an imported scene stay intact. null when the override is off.
+export function studioBlackFeltMapper(lighting,materials){
+  if(!lighting?.blackFelt)return null;
+  const {ids,pbr:{data,stride},fixtureMaterialBase:base}=materials,felt=ids.black_felt;
+  if(!Number.isSafeInteger(felt)||felt<0)throw Error('The black felt override needs the catalogue black_felt material.');
+  const housing=base+STUDIO_LIGHTS.length,verdict=new Map(),copies=new WeakMap();
+  const reflective=id=>{
+    if(id===housing)return true;
+    // Light, shop-emitter and label rows are written per frame; relief belongs to the stage.
+    if(id>=base&&id<base+STUDIO_SCENE_MATERIAL_BASE)return false;
+    const b=id*stride;if(!(b+10<data.length))return false;
+    return data[b+7]>=0.999&&!(data[b+5]>0)&&!(data[b+8]>0||data[b+9]>0||data[b+10]>0);
+  };
+  const face=f=>{
+    let v=verdict.get(f[3]);if(v===undefined)verdict.set(f[3],v=reflective(f[3]));
+    if(!v)return f;
+    let c=copies.get(f);
+    if(!c){c=f.slice();c[3]=felt;if(f.responseSource)c.responseSource=f.responseSource;copies.set(f,c);}
+    return c;
+  };
+  const faces=list=>list.map(face);
+  return {faces,part:onPart=>onPart&&(part=>onPart({...part,faces:faces(part.faces)}))};
+}
+
 // The same calls previously owned by the page, with explicit captured values.
 export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions,importedScene=null}) {
   const {ids,fixtureMaterialBase}=materials,control=id=>lighting.controls[id];
@@ -358,6 +388,10 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
     const matB=ids[control(`${prefix}-material-b`)]??matA;
     return pattern==='checker'?((a+b)&1?matA:matB):matA;
   };
+  const felt=studioBlackFeltMapper(lighting,materials);
+  // The part callback is each builder's last declared parameter (fixtureRoles come first).
+  const offStage=build=>felt?(...args)=>{const k=build.length-1;args.length=Math.max(args.length,build.length);
+    args[k]=felt.part(args[k]);return felt.faces(build(...args));}:build;
   const roomFaces=onSurface=>studioRoomFaces({scale:Number(control('room-scale')||3),floorDrop:tableFloorDrop(table),
     windowOn:!!control('window-glass'),glassMaterial:ids.marble_clear_glass,material:surfaceMaterial,onSurface,
     windowThickness:WINDOW_GLASS_THICKNESS_MM/options.unitMm});
@@ -371,29 +405,31 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
   };
   const programmerFaces=onPart=>control('stage-programmer-enabled')?stageProgrammerFaces(bounds,table,ids,onPart):[];
   const goboFaces=onPart=>studioGoboFaces(lighting.gobos,ids,onPart);
-  const lightStandFaces=(fixtureRoles,onPart)=>{
+  const lightStandFaces=offStage((fixtureRoles,onPart)=>{
     const state=lighting.lightStands;if(!state?.enabled)return [];
     return studioLightStandFaces(state,fixtureRoles,ids,bounds.floorY,{...options,onPart,
       fixtureVertices:role=>buildStudioFixtureFaces([role],housingMat,undefined,ids).flatMap(face=>face.slice(0,3))});
-  };
-  const backdropHolderFaces=onPart=>{
+  });
+  const backdropHolderFaces=offStage(onPart=>{
     const state=lighting.lightStands;if(!state?.enabled||!state.backdropSupport)return [];
     return backdropSupportFaces(backdropRollFaces().flatMap(face=>face.slice(0,3)),bounds.floorY,ids[state.material],onPart,options);
-  };
+  });
   const shopLightGeometry=()=>{
     const state=lighting.shopLights;
     const geometry=studioShopLightGeometry(state,ids,shopLightEmitterAllocations(state,fixtureMaterialBase+STUDIO_FIXED_MATERIAL_ROWS),options);
     const rails=studioLightingRackGeometry(lighting.lightingRacks,ids,{...options,topMaterial:state?.topMaterial});
-    return {...geometry,faces:[...geometry.faces,...rails.faces],parts:[...geometry.parts,...rails.parts]};
+    const out={...geometry,faces:[...geometry.faces,...rails.faces],parts:[...geometry.parts,...rails.parts]};
+    return felt?{...out,faces:felt.faces(out.faces),parts:out.parts.map(part=>({...part,faces:felt.faces(part.faces)}))}:out;
   };
   const shopLightFaces=onPart=>{const geometry=shopLightGeometry();for(const part of geometry.parts)onPart?.(part);return geometry.faces;};
-  const importedSceneFaces=onPart=>{
+  const importedSceneFaces=offStage(onPart=>{
     if(!importedScene)return [];
     onPart?.({id:importedScene.digest,bodyId:`imported/${importedScene.digest}`,closed:false,convex:false,
       sourceAsset:importedScene.digest,faces:importedScene.faces});
     return importedScene.faces;
-  };
-  return {roomFaces,backdropRollFaces,tableFaces,programmerFaces,goboFaces,lightStandFaces,backdropHolderFaces,shopLightGeometry,shopLightFaces,importedSceneFaces};
+  });
+  const fixtureFaces=offStage((fixtureRoles,onPart)=>buildStudioFixtureFaces(fixtureRoles,housingMat,onPart,ids));
+  return {fixtureFaces,roomFaces:offStage(roomFaces),backdropRollFaces,tableFaces,programmerFaces,goboFaces,lightStandFaces,backdropHolderFaces,shopLightGeometry,shopLightFaces,importedSceneFaces};
 }
 // Canonical ownership shared by photo material-engine groups and raster receivers.
 export const STUDIO_SCENE_PART_GROUP=Object.freeze({
@@ -402,7 +438,6 @@ export const STUDIO_SCENE_PART_GROUP=Object.freeze({
 });
 export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,importedScene=null}) {
   const {ids,pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
-  const FIXTURE_HOUSING_MAT=FIXTURE_MAT_BASE+STUDIO_LIGHTS.length;
   const {fixtureRoles,roleColor,roleStrength}=computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition:subject.subjectCenter,solo,emissionProfiles:shopEmissionProfiles,
     unitMm:geometrySubject.unitM*1000});
   const geometry=createStudioSceneGeometry({lighting,materials,subject,geometrySubject,importedScene});
@@ -415,7 +450,7 @@ export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySub
     parts.push(...captured);return faces;
   };
   if(importedScene?.mode!=='replace'){
-    collect(STUDIO_SCENE_PART_GROUP.fixture,'Light fixture',cb=>buildStudioFixtureFaces(fixtureRoles,FIXTURE_HOUSING_MAT,cb,ids),'fixture');
+    collect(STUDIO_SCENE_PART_GROUP.fixture,'Light fixture',cb=>geometry.fixtureFaces(fixtureRoles,cb),'fixture');
     collect(STUDIO_SCENE_PART_GROUP.room,'Room',cb=>geometry.roomFaces(cb),'room');
     collect(STUDIO_SCENE_PART_GROUP.backdrop,'Backdrop',cb=>geometry.backdropRollFaces(cb),'backdrop');
     collect(STUDIO_SCENE_PART_GROUP.backdropHolder,'Backdrop holder',cb=>geometry.backdropHolderFaces(cb),'backdrop-holder');

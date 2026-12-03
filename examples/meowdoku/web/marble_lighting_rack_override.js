@@ -23,5 +23,8 @@ export function applyLightingRackOverrides(profile,value){
   // Glowing materials on scene surfaces are lights too: the Studio lights master and the
   // glowing-materials dimmer scale them, and All out or a solo on another bus turns them off.
   out.materialGlow=(racks.allOut||(racks.solo&&racks.solo!=='house'))?0:(racks.houseDimmer??1)*(racks.glowDimmer??1);
+  // Scientific light table: off-stage surfaces and the fixtures' own bodies read as black felt
+  // (studio_scene_builder studioBlackFeltMapper). The authored materials are untouched.
+  out.blackFelt=racks.blackFelt;
   return out;
 }

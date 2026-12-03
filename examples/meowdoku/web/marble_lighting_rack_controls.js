@@ -45,9 +45,13 @@ export function createLightingRackControls(container,{
   }
   for(const [key,label]of [['craneX','Crane across'],['craneZ','Crane along']])if(Object.hasOwn(getState(),key))slider(element,key,label,{read:s=>s[key],write:(s,v)=>{s[key]=v;},min:-1,max:1,fallback:0,clear:false});
   const allOut=button(element,'all-out','All out',()=>edit(s=>{s.allOut=!s.allOut;}));views.push(s=>allOut.setAttribute('aria-pressed',String(s.allOut)));
+  // Scientific light table: every opaque, non-glowing surface outside the stage and on the light
+  // fixtures' own bodies reads as black felt, so only the stage and the emitters shape the light.
+  const felt=button(element,'black-felt','Black felt room',()=>edit(s=>{s.blackFelt=!s.blackFelt;}));
+  views.push(s=>felt.setAttribute('aria-pressed',String(!!s.blackFelt)));
   const clearSolo=button(element,'clear-solo','Clear solo',()=>edit(s=>{s.solo=null;}));views.push(s=>{clearSolo.disabled=s.solo===null;});
   button(element,'clear-all','Clear all overrides',()=>edit(s=>{
-    s.shopDimmer=null;s.houseDimmer=null;s.glowDimmer=null;s.allOut=false;s.solo=null;
+    s.shopDimmer=null;s.houseDimmer=null;s.glowDimmer=null;s.allOut=false;s.solo=null;s.blackFelt=false;
     for(const bus of s.buses){bus.dimmer=null;bus.dropFeet=null;}
   }));
   if(typeof onBuildRacks==='function')button(element,'build','Build modular rack lights',()=>{
