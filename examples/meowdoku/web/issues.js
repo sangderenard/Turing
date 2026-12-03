@@ -136,7 +136,13 @@ async function show(id) {
       } catch (error) { feedback.textContent = error.message; }
       finally { older.disabled = false; }
     };
+    if (generation !== detailGeneration) return;
     byId("detail").replaceChildren(heading, meta, description, details, team, form, history);
+    const url = new URL(location.href);
+    if (url.searchParams.get("id") !== ticket.id) {
+      url.searchParams.set("id", ticket.id);
+      window.history.replaceState(window.history.state, "", url);
+    }
   } catch (error) { if (generation === detailGeneration) { byId("detail").replaceChildren(el("p", error.message)); status(error.message); } }
 }
 
