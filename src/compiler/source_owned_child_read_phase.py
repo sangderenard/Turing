@@ -300,9 +300,11 @@ def _read_phase(book, scope, sid, loop_source, target_id, positional_target_ids)
                 indexes = tuple(value for value, kind in operands if kind == "index")
                 if operation != "value:Indexed" or len(indexes) != 1:
                     return None
-                index = fact(book.latest_ref(VALUE_TYPE_ABI, indexes[0].row))
+                index_ref = book.latest_ref(VALUE_TYPE_ABI, indexes[0].row)
+                index = fact(index_ref)
                 physical = tuple(index.physical_alternatives)
-                output = fact(book.latest_ref(VALUE_TYPE_ABI, node.row))
+                output_ref = book.latest_ref(VALUE_TYPE_ABI, node.row)
+                output = fact(output_ref)
                 output_layouts = tuple(output.physical_alternatives)
                 if (len(physical) == 1 and physical[0].identity == "builtins.int"
                         and physical[0].rank == 0 and physical[0].storage == "scalar"
@@ -310,5 +312,22 @@ def _read_phase(book, scope, sid, loop_source, target_id, positional_target_ids)
                         and output_layouts[0].identity in {"builtins.int", "builtins.float", "builtins.bool"}
                         and output_layouts[0].rank == 0 and output_layouts[0].storage == "scalar"):
                     continue
+                # A rank-one selector of this exact projected member copies a
+                # tensor value. The late handoff ABI must cite both operands;
+                # shape agreement alone is not a source/lifetime proof.
+                if operand in targets and len(physical) == len(output_layouts) == 1:
+                    base_ref = book.latest_ref(VALUE_TYPE_ABI, operand.row)
+                    base = fact(base_ref)
+                    base_layouts = tuple(base.physical_alternatives)
+                    tensor = "src.common.tensors.abstraction.AbstractTensor"
+                    if (len(base_layouts) == 1
+                            and all(arm.identity == tensor and arm.storage == "span"
+                                    and arm.dtype == "int64" and arm.rank == 1
+                                    and arm.metadata_state == "dynamic"
+                                    for arm in (base_layouts[0], physical[0], output_layouts[0]))
+                            and {base_ref, index_ref} <= {
+                                parent for parent, _ in book.edges_into(output_ref)
+                            }):
+                        continue
             return None
     return tuple(sorted(proof, key=lambda cell: repr(cell.key)))
