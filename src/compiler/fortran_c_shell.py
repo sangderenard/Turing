@@ -33583,7 +33583,11 @@ def _class_surface_ssa_program(
                     members is _LATE_LITERAL_MISSING
                     or type(members) is not tuple or not members
                     or not literal_cells
-                    or any(type(member) is not int for member in members)
+                    or any(
+                        type(member) is not int
+                        or member < -(1 << 63) or member >= (1 << 63)
+                        for member in members
+                    )
                 ):
                     continue
                 identity = "builtins.int"

@@ -32,6 +32,7 @@ def root(octets: AbstractTensor, positions: AbstractTensor, safe: AbstractTensor
 
 @pytest.mark.parametrize("moduli, scalar_proved", [
     (_MODULI, True), ((2147483647, True), False),
+    ((2147483647, 1 << 63), False),
 ])
 def test_positional_classes_follow_exact_call_forks_and_return_ordinals(
     monkeypatch, moduli, scalar_proved,
