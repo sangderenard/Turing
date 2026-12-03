@@ -150,22 +150,28 @@ def test_positional_classes_follow_exact_call_forks_and_return_ordinals(monkeypa
         arguments = (book, scope, sequence, loop, target, all_targets)
         proof = pristine_phase(*arguments)
         assert proof
-        output = book.latest_ref(VALUE_TYPE_ABI, (scope, 13))
-        base = book.latest_ref(VALUE_TYPE_ABI, (scope, 0))
-        operands = book.page(PROCESS_GRAPH_OPERANDS).latest((scope, 13))
-        selector, = (source for source, role in operands if role == "index")
-        selector_abi = book.latest_ref(VALUE_TYPE_ABI, selector.row)
-        assert {base, selector_abi} <= {source for source, _ in book.edges_into(output)}
         original_edges = type(book).edges_into
-        for removed in (base, selector_abi):
-            def damaged_edges(self, ref):
-                edges = original_edges(self, ref)
-                if self is book and ref == output:
-                    return tuple((source, stage) for source, stage in edges if source != removed)
-                return edges
-            with monkeypatch.context() as damage:
-                damage.setattr(type(book), "edges_into", damaged_edges)
-                assert pristine_phase(*arguments) is None
+        for node, base_node in ((13, 0), (15, 5)):
+            output = book.latest_ref(VALUE_TYPE_ABI, (scope, node))
+            base = book.latest_ref(VALUE_TYPE_ABI, (scope, base_node))
+            operands = book.page(PROCESS_GRAPH_OPERANDS).latest((scope, node))
+            selector, = (source for source, role in operands if role == "index")
+            selector_abi = book.latest_ref(VALUE_TYPE_ABI, selector.row)
+            assert {base, selector_abi} <= {
+                source for source, _ in book.edges_into(output)
+            }
+            for removed in (base, selector_abi):
+                def damaged_edges(self, ref):
+                    edges = original_edges(self, ref)
+                    if self is book and ref == output:
+                        return tuple(
+                            (source, stage) for source, stage in edges
+                            if source != removed
+                        )
+                    return edges
+                with monkeypatch.context() as damage:
+                    damage.setattr(type(book), "edges_into", damaged_edges)
+                    assert pristine_phase(*arguments) is None
         checked_targets.append(target)
         raise ReadPhaseObserved
 

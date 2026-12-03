@@ -33737,6 +33737,23 @@ def _class_surface_ssa_program(
                             output_cell, operand_cell, base_cell, selector_cell,
                             base_abi, selector_abi, selector_source, state_cell, getitem_source,
                         )))
+                        contract = {
+                            "python_type": identity, "storage": "span",
+                            "dtype": "int64", "rank": 1, "shape": (),
+                            "metadata_state": "dynamic",
+                        }
+                        preflight_arms = _physical_type_arms(
+                            graph_obj, result_id, contract,
+                        )
+                        if (
+                            len(preflight_arms) != 1
+                            or preflight_arms[0].identity != identity
+                            or preflight_arms[0].storage != "span"
+                            or preflight_arms[0].rank != 1
+                            or preflight_arms[0].dtype != "int64"
+                            or preflight_arms[0].metadata_state != "dynamic"
+                        ):
+                            continue
                         _concord_source_value_class(
                             late_numeric_scope, result_id, identity,
                             source="positional tensor indexed result class",
@@ -33745,11 +33762,6 @@ def _class_surface_ssa_program(
                         class_cell = late_book.latest_ref(
                             _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, result_id),
                         )
-                        contract = {
-                            "python_type": identity, "storage": "span",
-                            "dtype": "int64", "rank": 1, "shape": (),
-                            "metadata_state": "dynamic",
-                        }
                         linked_value_type_source_cells_by_graph.setdefault(
                             id(graph_obj), {},
                         )[result_id] = (class_cell, *sources)
@@ -33760,7 +33772,9 @@ def _class_surface_ssa_program(
                             or arms[0].dtype != "int64"
                             or arms[0].metadata_state != "dynamic"
                         ):
-                            continue
+                            raise ValueError(
+                                "positional indexed ABI changed after preflight"
+                            )
                         fact = _LateValueTypeABIFact((identity,), (), arms)
                         late_book.post(
                             _LATE_VALUE_TYPE_ABI,
