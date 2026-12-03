@@ -142,8 +142,11 @@ async function clearQualification(id) {
       method: "POST", credentials: "same-origin", cache: "no-store",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }),
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || `Clear refused (${response.status})`);
+    // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
+    let result;
+    try { result = await response.json(); }
+    catch { if (response.ok) throw new Error("The server sent an unreadable answer"); result = {}; }
+    if (!response.ok) throw new Error(result?.error || `Clear refused (${response.status})`);
     await updateQualification();
   } catch (error) {
     clearError = `${error.message}. Refresh before retrying; the request may have reached the server.`;
@@ -221,8 +224,10 @@ async function requestTrainingControl(cancel = false, requestedAction = null, wo
         reason: "Paper market watch admin training control",
       }),
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || `Control refused (${response.status})`);
+    let result;
+    try { result = await response.json(); }
+    catch { if (response.ok) throw new Error("The supervisor sent an unreadable answer"); result = {}; }
+    if (!response.ok) throw new Error(result?.error || `Control refused (${response.status})`);
     $("training-control-state").textContent = `Request ${result.request.id}: ${result.request.state}. Waiting for supervisor state.`;
   } catch (error) {
     // A lost response is not proof the request failed. Never resend automatically.
@@ -329,8 +334,10 @@ function tickers(payload) {
 
 async function api(path) {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store" });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || `Market data request failed (${response.status})`);
+  let body;
+  try { body = await response.json(); }
+  catch { if (response.ok) throw new Error("Market data answer was unreadable. Refresh and try again."); body = {}; }
+  if (!response.ok) throw new Error(body?.error || `Market data request failed (${response.status})`);
   return body;
 }
 const stock = () => $("wildcard").value;
@@ -348,8 +355,10 @@ $("key-form").addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json", "X-Meowdoku-Secret": "1" },
       body: JSON.stringify({ key_id: $("key-id").value.trim(), secret_key: $("key-secret").value.trim() }),
     });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || "Could not save the paper key.");
+    let payload;
+    try { payload = await response.json(); }
+    catch { if (response.ok) throw new Error("The server sent an unreadable answer. Check the key state before retrying."); payload = {}; }
+    if (!response.ok) throw new Error(payload?.error || `Could not save the paper key (${response.status}).`);
     $("key-form").reset();
     await credentialState();
     await update();
@@ -418,7 +427,9 @@ $("dm-form").addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ verb, target, input }),
     });
-    const result = await response.json();
+    let result;
+    try { result = await response.json(); }
+    catch { if (response.ok) throw new Error("The DM sent an unreadable answer"); result = { error: "The server sent a non-JSON error page." }; }
     $("dm-output").textContent = JSON.stringify(result, null, 2);
     if (!response.ok) $("dm-output").textContent = `Command failed (${response.status})\n` + $("dm-output").textContent;
     const picture = $("dm-picture");
