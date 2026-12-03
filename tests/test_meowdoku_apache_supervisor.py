@@ -70,6 +70,143 @@ def test_hosted_task_timeout_is_logged_and_the_next_task_still_runs(tmp_path, mo
     assert any("'first task'" in line and "start" in line and "TimeoutExpired" in line for line in logged)
 
 
+def test_scheduler_stall_does_not_hold_instance_controls_or_poll(tmp_path, monkeypatch):
+    """A pending /Query or /Run cannot pin the manager's one-second loop."""
+    import threading
+    import pytest
+    from meowdoku import instance_control
+
+    if os.name != "nt":
+        pytest.skip("hosted tasks are Windows scheduled tasks")
+    for delayed_flag in ("/Query", "/Run"):
+        spec = importlib.util.spec_from_file_location("hosted_task_latency_supervisor", SUP)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        config = tmp_path / f"{delayed_flag[1:]}.json"
+        config.write_text(json.dumps({"instances": [], "hosted_tasks": ["hosted test"]}))
+        db_path = tmp_path / f"{delayed_flag[1:]}.db"
+        with sqlite3.connect(db_path, isolation_level=None) as db:
+            request_id = instance_control.request(
+                db, instance="child", action="restart", user_id=1,
+                username="tester", known=["child"], after_jobs=False,
+            )["id"]
+        supervisor = module.Supervisor(db_path, config, tmp_path / "state")
+        entered, release = threading.Event(), threading.Event()
+        handled, polled = threading.Event(), threading.Event()
+        commands, events, result, logs = [], [], [], []
+
+        class Child:
+            def __init__(self, spec, sup):
+                self.name, self.state, self.proc, self.spec = "child", "new", None, spec
+
+            def begin(self):
+                self.state = "running"
+
+            def poll(self):
+                polled.set()
+
+            def force_stop(self):
+                self.state = "stopped"
+                return "stopped"
+
+            def force_start(self):
+                self.state = "running"
+                handled.set()
+                return "started pid test"
+
+            def request_stop(self):
+                self.state = "stopped"
+
+            def finish_stop(self):
+                pass
+
+        def command(argv, **kwargs):
+            flag = argv[1]
+            commands.append(flag)
+            events.append(("enter", flag))
+            if flag == delayed_flag:
+                entered.set()
+                release.wait(5)
+            events.append(("complete", flag))
+            return type("Result", (), {"returncode": 0, "stdout": b"", "stderr": ""})()
+
+        monkeypatch.setattr(module, "load_instances", lambda path: [{"name": "child", "kind": "command"}])
+        monkeypatch.setattr(module, "instances_hosted_tasks", lambda path: ["hosted test"])
+        monkeypatch.setattr(module, "instances_system_events", lambda path: None)
+        monkeypatch.setattr(module, "instances_restart_account", lambda path: (None, ""))
+        monkeypatch.setattr(module, "tie_children_to_this_process", lambda: "test job")
+        monkeypatch.setattr(module, "Instance", Child)
+        monkeypatch.setattr(module.signal, "signal", lambda *args: None)
+        monkeypatch.setattr(module.subprocess, "run", command)
+        monkeypatch.setattr(module, "HOSTED_CHECK_S", 0.01)
+        monkeypatch.setattr(supervisor, "log", logs.append)
+        monkeypatch.setattr(supervisor, "reconcile_loans", lambda: None)
+        monkeypatch.setattr(supervisor, "announce", lambda item: None)
+
+        def run():
+            try:
+                result.append(supervisor.run(manage=True, reader_started=True))
+            except BaseException as error:
+                result.append(error)
+
+        manager = threading.Thread(target=run)
+        manager.start()
+        try:
+            assert entered.wait(1)
+            assert handled.wait(3), (result, logs)
+            assert polled.wait(1)
+            with sqlite3.connect(db_path) as db:
+                assert instance_control.get(db, request_id)["state"] == "done"
+            assert commands.count(delayed_flag) == 1
+            supervisor.stop.set()
+            assert "/End" not in commands
+        finally:
+            release.set()
+            supervisor.stop.set()
+            manager.join(4)
+        assert not manager.is_alive()
+        assert result == [0]
+        assert commands[-1] == "/End"
+        if delayed_flag == "/Query":
+            assert "/Run" not in commands
+        else:
+            assert events.index(("complete", "/Run")) < events.index(("enter", "/End"))
+        assert supervisor._hosted_worker is None
+
+
+def test_hosted_task_worker_reasserts_after_an_unexpected_command_error(tmp_path, monkeypatch):
+    import threading
+
+    spec = importlib.util.spec_from_file_location("hosted_task_retry_supervisor", SUP)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    supervisor = module.Supervisor(tmp_path / "accounts.db", tmp_path / "instances.json", tmp_path / "state")
+    supervisor.hosted_tasks = ["hosted test"]
+    monkeypatch.setattr(module, "HOSTED_CHECK_S", 0.01)
+    retried = threading.Event()
+    actions, logged = [], []
+
+    def command(action, *, quiet=False):
+        actions.append((action, quiet))
+        if action == "start" and len(actions) == 1:
+            raise UnicodeError("unreadable task response")
+        if action == "start":
+            retried.set()
+
+    monkeypatch.setattr(supervisor, "task_action", command)
+    monkeypatch.setattr(supervisor, "log", logged.append)
+    supervisor._start_hosted_task_worker()
+    try:
+        assert retried.wait(1)
+    finally:
+        supervisor.stop.set()
+        supervisor.shutdown()
+    assert actions[:2] == [("start", False), ("start", True)]
+    assert actions[-1] == ("stop", False)
+    assert any("unreadable task response" in line for line in logged)
+    assert supervisor._hosted_worker is None
+
+
 def test_disabled_hosted_task_is_a_state_logged_once(tmp_path, monkeypatch):
     """2026-11-27: a disabled "SpeakToMe gemma" was started and its refusal logged every 30 s all day."""
     import pytest
