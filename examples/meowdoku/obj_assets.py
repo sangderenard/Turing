@@ -179,7 +179,7 @@ class Store:
             spec.loader.exec_module(module)
             self._loader = module.load_obj
         try:
-            vertices, ids, pbr, names = self._loader(obj, mtl)
+            vertices, ids, pbr, names, material_terms = self._loader(obj, mtl, with_mtl_terms=True)
         except (ValueError, IndexError, OverflowError) as exc:
             raise AssetError(str(exc)) from exc
         if not len(vertices) or not np.isfinite(vertices).all() or not np.isfinite(pbr).all():
@@ -202,6 +202,7 @@ class Store:
             return None
         return {'vertices': vertices.reshape(-1).tolist(), 'material_ids': ids.tolist(),
                 'pbr': pbr.reshape(-1).tolist(), 'material_names': list(names),
+                'material_terms': list(material_terms),
                 'omitted_degenerate_triangles': omitted}
 
     def _record(self, digest):

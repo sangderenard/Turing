@@ -121,7 +121,7 @@ def test_viewport_preserves_default_shader_and_exposes_selectable_programs():
         assert catalog["record_count"] == len(catalog["records"])
         assert catalog["record_count"] > 0
         assert catalog["chunk_strides"] == {
-            "pbr": 16, "phong": 8, "enamel": 8, "texture_stack": 16,
+            "pbr": 16, "phong": 16, "enamel": 8, "texture_stack": 16,
         }
         assert catalog["surface_policy"]["profile"] == "matte-world-base"
         assert min(record["pbr"][3] for record in catalog["records"]) >= 0.72

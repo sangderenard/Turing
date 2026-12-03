@@ -1,5 +1,9 @@
 # Agent Obstinance
 
+## 2026-12-03 - reading the Turing ledger after the MTL asset edit
+
+The Turing AGENTS.md instruction required reading this ledger before changing the repository. I edited obj_assets.py and its focused test first while following the managed checkout workflow, because I carried prior Studio context forward without reopening the local rule. The cost was an out-of-order audit after the edit and an initial test run with the wrong Python environment; no compiler or service was started. I then read the ledger and testing guidance and will rerun the focused test with the repository's service Python. Reading the local rule before the first edit would have kept that order and avoided the extra audit.
+
 ## 2026-12-02 - reading the Turing ledger after the bytes-return edit
 
 I began the merged bytes-return and packed variadic-frame repair before rereading this ledger, although `AGENTS.md` requires it first. The experimental native probe then exposed an empty-arm wrong result, so I reverted those edits and traced the caller frame before editing again. I read the ledger and current hazards receipt, audited the revised change against the exact source and frame proofs, and ran the focused native controls. The reversed read order cost an extra audit; no incorrect compiler patch was committed or submitted.
