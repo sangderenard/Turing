@@ -10,7 +10,7 @@ import {applyFixtureSizes,defaultFixtureSizes} from './marble_fixture_sizes.js';
 import {resolveLightingPoses} from './marble_lighting.js';
 import {STUDIO_LIGHTS} from './marble_light_strengths.js';
 import {tableLightRoles,tableLightModifierFaces} from './marble_table_lights.js';
-import {studioRoomBounds,studioRoomFaces} from './marble_room.js';
+import {studioRoomBounds,studioRoomFaces,WINDOW_GLASS_THICKNESS_MM} from './marble_room.js';
 import {stageProgrammerFaces} from './marble_stage_programmer.js';
 import {defaultStudioTable,tableFloorDrop,studioTableFaces,FLOOR_FIXTURE_INDICES} from './marble_studio_table.js';
 import {studioGoboFaces} from './marble_studio_gobos.js';
@@ -359,7 +359,8 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
     return pattern==='checker'?((a+b)&1?matA:matB):matA;
   };
   const roomFaces=onSurface=>studioRoomFaces({scale:Number(control('room-scale')||3),floorDrop:tableFloorDrop(table),
-    windowOn:!!control('window-glass'),glassMaterial:ids.marble_clear_glass,material:surfaceMaterial,onSurface});
+    windowOn:!!control('window-glass'),glassMaterial:ids.marble_clear_glass,material:surfaceMaterial,onSurface,
+    windowThickness:WINDOW_GLASS_THICKNESS_MM/options.unitMm});
   const backdropRollFaces=onPart=>backdropFaces({count:Number(control('backdrop-layers')),material:control('backdrop-material'),
     sweep:control('backdrop-sweep'),layers:lighting.backdrops??defaultBackdropLayers(),wallZ:bounds.backZ,floorY:bounds.floorY,table,
     fabricPositions},ids,onPart);
