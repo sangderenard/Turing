@@ -22,6 +22,6 @@
     "kicker-left": 90, "kicker-right": 90,
     "fill-upper": 95, "fill-lower": 38, "underlight": 18
   },
-  "exposureEV": -2.75,
+  "exposureEV": 9,
   "apertureRadiusM": 0.00010
 }

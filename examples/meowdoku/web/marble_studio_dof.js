@@ -151,6 +151,8 @@ uniform vec4 uPlane; // tan(tiltY), tan(tiltX), tan(fov/2)*aspect, tan(fov/2)
 uniform vec2 uShift;
 uniform vec4 uOptics; // physical unit, focus metres, aperture*pixelScale, radius cap
 uniform float uGain;  // light on the film (pi a^2/v^2) times the viewer eye's gain; linear
+uniform float uExposure; // camera compensation, applied once to scene-linear film light
+uniform bool uSceneLinear;
 uniform vec3 uEyeCurve; // the viewer eye's learned curve: darks, mids, highs gains in stops (viewer_eye.js)
 vec3 eyeCurve(vec3 c){float l=dot(c,vec3(.2126,.7152,.0722));if(!(l>0.0))return c;
   vec3 d=(vec3(log2(l/.18))-vec3(-4.0,0.0,2.0))/2.0;return c*exp2(dot(uEyeCurve,exp(-.5*d*d)));}
@@ -159,12 +161,18 @@ float axial(vec2 uv){float d=texture(uDepth,uv).r;return uClip.x*uClip.y/(uClip.
 float coc(float z,vec2 uv){float d=max(.005,1.0-dot((2.0*uv-1.0+uShift)*uPlane.zw,uPlane.xy));return clamp(uOptics.z*(d/uOptics.y-1.0/z),-uOptics.w,uOptics.w);}
 vec3 linearColor(vec3 s){return mix(s/12.92,pow((s+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),s));}
 vec3 displayColor(vec3 s){return mix(s*12.92,1.055*pow(max(s,vec3(0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),s));}
+vec3 sourceColor(vec3 c){return uSceneLinear?c:linearColor(c);}
+vec3 resolveColor(vec3 c){
+  c=max(c*uGain,vec3(0.0));
+  if(uSceneLinear){c*=uExposure;c=clamp((c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14),0.0,1.0);}
+  return displayColor(eyeCurve(c));
+}
 void main(){
   vec2 uv=gl_FragCoord.xy/uSize;
   vec4 center=texture(uColor,uv);
   float z=axial(uv),c=coc(z,uv),r=abs(c);
-  if(r<0.5){color=vec4(displayColor(eyeCurve(linearColor(center.rgb)*uGain)),center.a);return;}
-  vec3 sum=linearColor(center.rgb);float total=1.0;
+  if(r<0.5){color=vec4(resolveColor(sourceColor(center.rgb)),center.a);return;}
+  vec3 sum=sourceColor(center.rgb);float total=1.0;
   // Stable per-pixel rotation breaks ring/banding artifacts without temporal
   // swimming. Forty-eight equal-area disk samples, not an image-wide blur.
   float rotation=6.28318530718*fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(0.06711056,0.00583715))));
@@ -181,9 +189,9 @@ void main(){
     if(qz>z+tolerance && c<0.0)continue;
     if(qz<z-tolerance && abs(qc)+0.5<dist)continue;
     float weight=1.0;
-    sum+=linearColor(texture(uColor,q).rgb)*weight;total+=weight;
+    sum+=sourceColor(texture(uColor,q).rgb)*weight;total+=weight;
   }
-  color=vec4(displayColor(eyeCurve(sum/total*uGain)),center.a);
+  color=vec4(resolveColor(sum/total),center.a);
 }`;
 
 // The lens pass for every projection family but rectilinear: look the screen pixel up in the
@@ -203,6 +211,8 @@ uniform int uProjection;
 uniform mat3 uFace[6]; // view -> face camera, PHONG_CUBE_FACES order
 uniform vec4 uOptics;  // physical unit, focus metres, aperture radius metres (0: no blur), radius cap px
 uniform float uGain;
+uniform float uExposure;
+uniform bool uSceneLinear;
 uniform vec3 uEyeCurve; // the viewer eye's learned curve: darks, mids, highs gains in stops (viewer_eye.js)
 vec3 eyeCurve(vec3 c){float l=dot(c,vec3(.2126,.7152,.0722));if(!(l>0.0))return c;
   vec3 d=(vec3(log2(l/.18))-vec3(-4.0,0.0,2.0))/2.0;return c*exp2(dot(uEyeCurve,exp(-.5*d*d)));}
@@ -230,6 +240,12 @@ vec2 atlas(vec3 d,out float cosine){
 float along(vec2 q,float cosine){float d=texture(uDepth,q).r;return uClip.x*uClip.y/(uClip.y-d*(uClip.y-uClip.x))*uOptics.x/cosine;}
 vec3 linearColor(vec3 s){return mix(s/12.92,pow((s+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),s));}
 vec3 displayColor(vec3 s){return mix(s*12.92,1.055*pow(max(s,vec3(0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),s));}
+vec3 sourceColor(vec3 c){return uSceneLinear?c:linearColor(c);}
+vec3 resolveColor(vec3 c){
+  c=max(c*uGain,vec3(0.0));
+  if(uSceneLinear){c*=uExposure;c=clamp((c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14),0.0,1.0);}
+  return displayColor(eyeCurve(c));
+}
 void main(){
   vec2 uv=gl_FragCoord.xy/uOutSize;
   vec2 film=(2.0*uv-1.0+uShift)*uFilm;float fr=length(film),th=projectionAngle(uProjection,fr);
@@ -240,9 +256,9 @@ void main(){
   vec2 sc=projectionScales(uProjection,th);
   float pxPerRad=uOutSize.y/(2.0*uFilm.y)*max(sc.x,sc.y),cap=uOptics.w/pxPerRad;
   float z=along(q,k),c=clamp(uOptics.z*(1.0/uOptics.y-1.0/z),-cap,cap),rad=abs(c);
-  if(rad*pxPerRad<0.5){color=vec4(displayColor(eyeCurve(linearColor(center.rgb)*uGain)),center.a);return;}
+  if(rad*pxPerRad<0.5){color=vec4(resolveColor(sourceColor(center.rgb)),center.a);return;}
   vec3 t1=normalize(cross(abs(d.z)<0.9?vec3(0,0,1):vec3(1,0,0),d)),t2=cross(d,t1);
-  vec3 sum=linearColor(center.rgb);float total=1.0;
+  vec3 sum=sourceColor(center.rgb);float total=1.0;
   float rotation=6.28318530718*fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(0.06711056,0.00583715))));
   for(int i=0;i<48;i++){
     float fraction=(float(i)+0.5)/48.0,dist=rad*sqrt(fraction),angle=rotation+float(i)*2.39996322973;
@@ -253,9 +269,9 @@ void main(){
     float tolerance=max(z*0.002,0.0000001);
     if(qz>z+tolerance && c<0.0)continue;
     if(qz<z-tolerance && abs(qc)+0.5/pxPerRad<dist)continue;
-    sum+=linearColor(texture(uColor,qq).rgb);total+=1.0;
+    sum+=sourceColor(texture(uColor,qq).rgb);total+=1.0;
   }
-  color=vec4(displayColor(eyeCurve(sum/total*uGain)),center.a);
+  color=vec4(resolveColor(sum/total),center.a);
 }`;
 
 function program(gl,fragment=FRAGMENT) {
@@ -283,12 +299,17 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
     gl.activeTexture(active);return {active,textures};}
   function restoreTextures(s){units.forEach((unit,i)=>{gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,s.textures[i].texture);gl.bindSampler(unit,s.textures[i].sampler);});gl.activeTexture(s.active);}
   function release(t){if(!t)return;for(const x of [t.color,t.depth])if(x)gl.deleteTexture(x);for(const x of [t.msColor,t.msDepth])if(x)gl.deleteRenderbuffer(x);for(const x of [t.fbo,t.msFbo])if(x)gl.deleteFramebuffer(x);}
-  function allocate(w,h){
+  function allocate(w,h,sceneLinear){
+    if(sceneLinear&&(!gl.getExtension('EXT_color_buffer_float')||!gl.getExtension('EXT_float_blend')))
+      throw new Error("Scene-linear recording needs floating-point color and blending.");
     const read=gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),draw=gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING),rb=gl.getParameter(gl.RENDERBUFFER_BINDING),tex=textureState();
-    const t={w,h,samples:Math.max(0,Math.min(Math.floor(samples),gl.getParameter(gl.MAX_SAMPLES)))};
+    const colorFormat=sceneLinear?gl.RGBA16F:gl.RGBA8;
+    const formatSamples=sceneLinear?Array.from(gl.getInternalformatParameter(gl.RENDERBUFFER,colorFormat,gl.SAMPLES)):null;
+    const sampleLimit=sceneLinear?Math.max(0,...formatSamples):gl.getParameter(gl.MAX_SAMPLES);
+    const t={w,h,sceneLinear,samples:Math.max(0,Math.min(Math.floor(samples),sampleLimit))};
     try {
       t.fbo=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,t.fbo);
-      for(const [key,format,attachment] of [["color",gl.RGBA8,gl.COLOR_ATTACHMENT0],["depth",gl.DEPTH_COMPONENT24,gl.DEPTH_ATTACHMENT]]){
+      for(const [key,format,attachment] of [["color",colorFormat,gl.COLOR_ATTACHMENT0],["depth",gl.DEPTH_COMPONENT24,gl.DEPTH_ATTACHMENT]]){
         t[key]=gl.createTexture();if(!t[key])throw new Error("Cannot allocate DOF textures");
         gl.activeTexture(gl.TEXTURE0+units[0]);gl.bindTexture(gl.TEXTURE_2D,t[key]);gl.texStorage2D(gl.TEXTURE_2D,1,format,w,h);
         gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
@@ -298,7 +319,7 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
       if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error("DOF color/depth target is incomplete");
       if(t.samples>1){
         t.msFbo=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,t.msFbo);
-        for(const [key,format,attachment] of [["msColor",gl.RGBA8,gl.COLOR_ATTACHMENT0],["msDepth",gl.DEPTH_COMPONENT24,gl.DEPTH_ATTACHMENT]]){
+        for(const [key,format,attachment] of [["msColor",colorFormat,gl.COLOR_ATTACHMENT0],["msDepth",gl.DEPTH_COMPONENT24,gl.DEPTH_ATTACHMENT]]){
           t[key]=gl.createRenderbuffer();gl.bindRenderbuffer(gl.RENDERBUFFER,t[key]);gl.renderbufferStorageMultisample(gl.RENDERBUFFER,t.samples,format,w,h);
           gl.framebufferRenderbuffer(gl.FRAMEBUFFER,attachment,gl.RENDERBUFFER,t[key]);
         }
@@ -309,7 +330,7 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
     finally{gl.bindFramebuffer(gl.READ_FRAMEBUFFER,read);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,draw);gl.bindRenderbuffer(gl.RENDERBUFFER,rb);restoreTextures(tex);}
   }
   // Caller has bound the draw framebuffer and saved state; finish() restores it.
-  function finishCube(camera,cube,output,{unitM,near,far,blur,gain,params,multisample}){
+  function finishCube(camera,cube,output,{unitM,near,far,blur,gain,exposure,params,multisample}){
     if(!Array.isArray(output)||output.length!==2||!output.every(v=>Number.isInteger(v)&&v>0))throw new Error("Cube lens pass needs the output size");
     if(target.w!==3*cube.faceSize||target.h!==2*cube.faceSize)throw new Error("Cube atlas size disagrees with its layout");
     if(!cubeProgram)cubeProgram=program(gl,CUBE_FRAGMENT);
@@ -324,19 +345,22 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
     const faces=new Float32Array(54);cube.faces.forEach((face,i)=>faces.set(face.matrix3,9*i));
     gl.uniformMatrix3fv(u("uFace[0]"),false,faces);
     gl.uniform4f(u("uOptics"),unitM,params.focus,blur?params.aperture:0,maxRadius);
-    gl.uniform1f(u("uGain"),gain);gl.uniform3f(u("uEyeCurve"),...eyeCurveWeights);
+    gl.uniform1f(u("uGain"),gain);gl.uniform1f(u("uExposure"),exposure);
+    gl.uniform1i(u("uSceneLinear"),Number(target.sceneLinear));gl.uniform3f(u("uEyeCurve"),...eyeCurveWeights);
     gl.drawArrays(gl.TRIANGLES,0,3);
-    return {samples:multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:"display-linearized",blur,gain,
+    return {samples:multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:target.sceneLinear?"scene-linear":"display-linearized",blur,gain,
       cube:{projection:cube.projection,faceSize:cube.faceSize,facesDrawn:cube.faces.filter(f=>f.needed).length},...params};
   }
   return {
     // The viewer eye's learned curve (viewer_eye.createEyeCurve); zeros are the identity.
     eyeCurve(weights){if(!Array.isArray(weights)||weights.length!==3||!weights.every(Number.isFinite))throw new Error('Eye curve needs three finite gains');eyeCurveWeights=[...weights];},
-    begin(width,height,{singleSample=false}={}){
+    begin(width,height,{singleSample=false,sceneLinear=false}={}){
       if(disposed||pending||gl.isContextLost())throw new Error("DOF renderer is not available");
       if(!Number.isInteger(width)||!Number.isInteger(height)||width<1||height<1||Math.max(width,height)>gl.getParameter(gl.MAX_TEXTURE_SIZE))throw new Error("Invalid DOF image size");
       if(!p){p=program(gl);vao=gl.createVertexArray();}
-      if(!target||target.w!==width||target.h!==height){const next=allocate(width,height);release(target);target=next;}
+      if(!target||target.w!==width||target.h!==height||target.sceneLinear!==!!sceneLinear){
+        const next=allocate(width,height,!!sceneLinear);release(target);target=next;
+      }
       // A secondary linear renderer resolves color and copies opaque depth to
       // this target. WebGL forbids single-sample -> multisample depth blits.
       pending={read:gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),draw:gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING),
@@ -346,8 +370,9 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
     // blur=false keeps the aperture's light (gain) and drops only its blur, so dimming always applies.
     // cube: phongCubeLayout(...) when the frame was drawn as cube faces into the atlas;
     // output: [width, height] of the screen it is resampled onto.
-    finish(camera,{unitM,near,far,blur=true,gain=1,cube=null,output=null}){
+    finish(camera,{unitM,near,far,blur=true,gain=1,exposure=1,cube=null,output=null}){
       if(typeof gain!=="number"||!Number.isFinite(gain)||gain<0)throw new Error("Invalid film light gain");
+      if(typeof exposure!=="number"||!Number.isFinite(exposure)||exposure<0)throw new Error("Invalid film exposure");
       if(!pending)throw new Error("DOF frame has not begun");
       const original=pending;pending=null;
       const saved={program:gl.getParameter(gl.CURRENT_PROGRAM),vao:gl.getParameter(gl.VERTEX_ARRAY_BINDING),viewport:gl.getParameter(gl.VIEWPORT),
@@ -358,19 +383,21 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
         if(original.multisample){gl.bindFramebuffer(gl.READ_FRAMEBUFFER,target.msFbo);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,target.fbo);
           gl.disable(gl.SCISSOR_TEST);gl.blitFramebuffer(0,0,target.w,target.h,0,0,target.w,target.h,gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT,gl.NEAREST);}
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,original.draw);
-        if(cube)return finishCube(camera,cube,output,{unitM,near,far,blur,gain,params,multisample:original.multisample});
+        if(cube)return finishCube(camera,cube,output,{unitM,near,far,blur,gain,exposure,params,multisample:original.multisample});
         gl.viewport(0,0,target.w,target.h);
         caps.forEach(x=>gl.disable(x));gl.depthMask(false);gl.colorMask(true,true,true,true);
         gl.useProgram(p);gl.bindVertexArray(vao);
         for(const [i,key,uniform] of [[0,"color","uColor"],[1,"depth","uDepth"]]){gl.activeTexture(gl.TEXTURE0+units[i]);gl.bindTexture(gl.TEXTURE_2D,target[key]);gl.bindSampler(units[i],null);gl.uniform1i(gl.getUniformLocation(p,uniform),units[i]);}
         gl.uniform2f(gl.getUniformLocation(p,"uSize"),target.w,target.h);gl.uniform2f(gl.getUniformLocation(p,"uClip"),near,far);
         gl.uniform4f(gl.getUniformLocation(p,"uOptics"),unitM,params.focus,blur?params.aperture*params.pixelScale:0,maxRadius);
-        gl.uniform1f(gl.getUniformLocation(p,"uGain"),gain);gl.uniform3f(gl.getUniformLocation(p,"uEyeCurve"),...eyeCurveWeights);
+        gl.uniform1f(gl.getUniformLocation(p,"uGain"),gain);gl.uniform1f(gl.getUniformLocation(p,"uExposure"),exposure);
+        gl.uniform1i(gl.getUniformLocation(p,"uSceneLinear"),Number(target.sceneLinear));
+        gl.uniform3f(gl.getUniformLocation(p,"uEyeCurve"),...eyeCurveWeights);
         const tilt=camera.lens_tilt??[0,0],shift=camera.tilt_shift??[0,0],t=Math.tan(camera.fov_degrees*Math.PI/360);
         gl.uniform4f(gl.getUniformLocation(p,"uPlane"),Math.tan(tilt[1]),Math.tan(tilt[0]),t*target.w/target.h,t);
         gl.uniform2f(gl.getUniformLocation(p,"uShift"),...shift);
         gl.drawArrays(gl.TRIANGLES,0,3);
-        return {samples:original.multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:"display-linearized",blur,gain,...params};
+        return {samples:original.multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:target.sceneLinear?"scene-linear":"display-linearized",blur,gain,...params};
       }finally{
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER,original.read);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,original.draw);
         gl.useProgram(saved.program);gl.bindVertexArray(saved.vao);gl.viewport(...saved.viewport);gl.depthMask(saved.depthMask);gl.colorMask(...saved.colorMask);

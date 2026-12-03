@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {createStudioSecondaryField,secondaryFieldFragment,SECONDARY_FIELD_PASSES,SECONDARY_TARGET_BUDGET,secondaryTargetBytes} from '../examples/meowdoku/web/marble_secondary_field.js';
 import {responseApplicationTexture,currentResponseQuery,matchResponseQuery} from '../examples/meowdoku/web/marble_response_application.js';
 
@@ -48,6 +49,7 @@ pipeline.begin(100,80);assert.equal(uniforms.get('primary:uLinearOutput'),1);ass
 const draws=[],targets=[],callback=(program,pass)=>{targets.push(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING));
  draws.push([program,pass,gl.getParameter(gl.DEPTH_FUNC),gl.getParameter(gl.DEPTH_WRITEMASK),gl.isEnabled(gl.BLEND),gl.getParameter(gl.BLEND_DST_RGB)]);};
 assert.deepEqual(pipeline.finish({bind:()=>true,drawOpaque:callback,drawTransparent:callback}).passes,SECONDARY_FIELD_PASSES);
+assert.equal(uniforms.get('secondary:uLinearOutput'),0,'ordinary secondary resolve remains display-encoded');
 assert.equal(uniforms.get('secondary:uEnableSpecular'),0,'application orchestration must not override copied ordinary material controls');
 assert.deepEqual(draws,[['secondary','volumetric',gl.EQUAL,false,false,null],['secondary','volumetric',gl.LEQUAL,true,false,null],
  ['secondary','reflectance',gl.EQUAL,false,true,gl.ONE_MINUS_SRC_ALPHA],['secondary','glass',gl.LEQUAL,false,true,gl.ONE_MINUS_SRC_ALPHA]]);
@@ -67,7 +69,8 @@ assert.equal(pipeline.active,false);
 // A resize reallocates only owned attachments, then DOF receives opaque depth.
 params.set(gl.DRAW_FRAMEBUFFER_BINDING,'dof-target');params.set(gl.READ_FRAMEBUFFER_BINDING,'dof-target');
 const previousBlits=events.filter(x=>x[0]==='blit').length;
-pipeline.begin(120,90);pipeline.finish({bind:()=>true,drawOpaque:callback,drawTransparent:callback});
+pipeline.begin(120,90);pipeline.finish({bind:()=>true,drawOpaque:callback,drawTransparent:callback,linearOutput:true});
+assert.equal(uniforms.get('secondary:uLinearOutput'),1,'recorded secondary resolve retains linear light for the lens');
 assert.equal(events.filter(x=>x[0]==='blit').length,previousBlits+2);assert.equal(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING),'dof-target');
 pipeline.begin(120,90);pipeline.cancel();assert.equal(pipeline.active,false);
 assert.throws(()=>pipeline.begin(0,90),/dimensions/);pipeline.dispose();assert.throws(()=>pipeline.begin(100,80),/closed/);
@@ -106,7 +109,9 @@ console.log('Secondary field orchestration passed: same-frame order, visibility,
  assert.equal(currentResponseQuery({...application,current_query_context_ids:[]},[1,2,3],2),-1,'cache order cannot infer current context');
  assert.equal(matchResponseQuery(application,query),6);
  assert.equal(matchResponseQuery(application,{...query,lens:{...query.lens,aperture_radius:.01}}),-1);
- const shader=readFileSync(new URL('../../spectral-analyzer/csrc/shaders/base_material.frag.glsl',import.meta.url),'utf8');
+ const shader=readFileSync(process.env.SPECTRAL_ROOT?
+   join(process.env.SPECTRAL_ROOT,'csrc/shaders/base_material.frag.glsl'):
+   new URL('../../spectral-analyzer/csrc/shaders/base_material.frag.glsl',import.meta.url),'utf8');
  assert(!shader.includes('direction_moment')&&!shader.includes('field_material_mask'));
  assert.match(shader,/float\(b\.w\) \/ float\(c\.x\)/);
  assert.match(shader,/linear_color\.rgb \+= texelFetch\(uFieldResolvedVolume/);

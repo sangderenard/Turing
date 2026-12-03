@@ -1959,8 +1959,9 @@ async function frame(now=0) {
   const ordinaryPrimary=P;
   const wantsSecondary=!!(P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked&&photo.lensProjection()==="rectilinear");
   const recordingLens=phongCapture.trackingLens;
+  const linearRecording=!!recordingLens;
   // The lens pass always runs: an aperture always dims, even when its blur preview is off.
-  if(P&&interior&&studioDof)try{studioDof.begin(w,h,{singleSample:wantsSecondary});dofActive=true;}
+  if(P&&interior&&studioDof)try{studioDof.begin(w,h,{singleSample:wantsSecondary,sceneLinear:linearRecording});dofActive=true;}
   catch(error){$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);if(recordingLens)phongCapture.fail(error);}
   try {
   if(wantsSecondary) {
@@ -2043,7 +2044,7 @@ async function frame(now=0) {
     let phongCube=null;
     if(dofActive&&!opticsError&&!secondaryActive)try{
       phongCube=phongCubeLayout(dofCamera,w/h,h,{maxTexture:gl.getParameter(gl.MAX_TEXTURE_SIZE)});
-      if(phongCube){studioDof.cancel();studioDof.begin(3*phongCube.faceSize,2*phongCube.faceSize,{singleSample:true});}
+      if(phongCube){studioDof.cancel();studioDof.begin(3*phongCube.faceSize,2*phongCube.faceSize,{singleSample:true,sceneLinear:linearRecording});}
     }catch(error){if(phongCube){studioDof.cancel();dofActive=false;}phongCube=null;opticsError=error.message;}
     const clip=studioCameraClip(subject,cameraDistance,studioRoomBounds(studioRoomScale(),studioFloorDrop()),studioOrbitTarget);
     const viewFar=simOn?30:clip.far,viewNear=chase?Math.min(.01,chase.radius*.2):simOn ? .01 : clip.near;
@@ -2191,6 +2192,7 @@ async function frame(now=0) {
     opaqueDraws.length=0;transparentDraws.length=0;scalarFieldActive=false;
     setTransform(mv);setLights();
     field(P,"uLightCalibration",1); field(P,"uExposure",2**Number(phongExposure?.value??0)); field(P,"uFieldGain",0);
+    integer(P,"uLinearOutput",Number(secondaryActive||linearRecording&&dofActive));
     if(!secondaryActive&&lightField?.hasReceivers)scalarFieldActive=lightField.bind(P,faced(view),subject.unitM,OBJECT_CENTER);
     field(P,"uAmbientFloorGain",0); // no invisible indirect-light floor: pure emitter lighting only
     gl.uniformMatrix3fv(loc(P,"uCatCcmMatrix"),false,new Float32Array([1,0,0,0,1,0,0,0,1]));
@@ -2265,7 +2267,8 @@ async function frame(now=0) {
       setTransform(view);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);drawGlassMesh(shopGlass,view);
     }
     if(secondaryActive) {
-      secondaryField.finish({bind:shader=>lightField.bindSecondary(shader,view,subject.unitM,OBJECT_CENTER),
+      secondaryField.finish({linearOutput:linearRecording&&dofActive,
+        bind:shader=>lightField.bindSecondary(shader,view,subject.unitM,OBJECT_CENTER),
         drawOpaque(shader){drawingProgram=shader;for(const {resource,matrix,emissionDirect,category}of opaqueDraws){
           integer(shader,"uEnableEmissionDirect",Number(emissionDirect));setTransform(matrix);
           drawOwnedMesh(resource,category);}},
@@ -2322,7 +2325,8 @@ async function frame(now=0) {
     if(dofActive)try {
       const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEyeHeld?(film>0?1/film:1):viewerEye.gain(film);
       studioDof.eyeCurve(eyeCurve.learning&&!viewerEyeHeld?eyeCurve.weights:[0,0,0]);
-      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,cube:phongCube,output:[w,h]});
+      studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,
+        exposure:2**Number(phongExposure?.value??0),cube:phongCube,output:[w,h]});
       meterViewerEye(recordingLens);
       const lightText=film>0?`Film light ${Math.log2(film).toFixed(2)} stops of scene radiance (π a²/v²${dofCamera.working_f_number?`, working f/${dofCamera.working_f_number.toFixed(2)}`:""}); viewer's eye ${(viewerEye.stops??0).toFixed(2)} stops, ${viewerEye.adapting&&!recordingLens?"adapting":"held"}${eyeCurve.learning?`; learned curve darks ${eyeCurve.weights.map(v=>(v>=0?"+":"")+v.toFixed(2)).join(", mids ").replace(/, mids ([^,]*), mids /,", mids $1, highs ")} stops`:""}.`:"No pupil: no light reaches the film.";
       const eyeStatus=$("viewer-eye-status");if(eyeStatus&&eyeStatus.textContent!==lightText)eyeStatus.textContent=lightText;
