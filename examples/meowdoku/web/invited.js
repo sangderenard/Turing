@@ -4,6 +4,17 @@
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
   function say(text, cls) { $("status").textContent = text || ""; $("status").className = cls || "mut"; }
+  // A dead end (no code, a code no longer valid) says why and links the Register page's invitation form, where a
+  // whole link or a bare code can be pasted again.
+  function deadEnd(text) {
+    var lead = $("lead"), link = document.createElement("a");
+    lead.textContent = text + " ";
+    lead.className = "bad";
+    link.href = "/register.html#code-form";
+    link.textContent = "Paste an invitation link or code";
+    lead.appendChild(link);
+    lead.appendChild(document.createTextNode("."));
+  }
   function post(path, body) {
     return fetch(path, { method: "POST", credentials: "same-origin", cache: "no-store",
                          headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
@@ -15,10 +26,11 @@
   if (hash.has("code") || query.has("code")) history.replaceState(null, "", location.pathname);   // the code leaves the address bar
 
   if (!code) {
-    $("lead").textContent = "This link has no invitation code. Ask the person who invited you for the whole link, or paste it on the Register page.";
+    deadEnd("This link has no invitation code. Ask the person who invited you for the whole link.");
     return;
   }
   post("/api/invitations/check", { code: code }).then(function (answer) {
+    if (answer.status === 404) return deadEnd(answer.error || "This invitation is not valid.");
     if (answer.status !== 200) { $("lead").textContent = answer.error || "This invitation could not be checked."; $("lead").className = "bad"; return; }
     $("lead").textContent = answer.inviter + " invited you. Choose a username and password to finish registering.";
     $("chain").textContent = "Invitation chain: " + answer.chain.slice().reverse().join(" → ") + " → you. " +
@@ -35,6 +47,7 @@
     post("/api/invitations/redeem", { code: code, username: $("username").value.trim(), password: $("password").value })
       .then(function (answer) {
         $("submit").disabled = false;
+        if (answer.status === 404) { $("password").value = ""; $("password2").value = ""; $("finish").hidden = true; say(""); return deadEnd(answer.error || "This invitation is no longer valid."); }
         if (answer.status !== 201) return say(answer.error || "Not registered.", "bad");
         $("password").value = ""; $("password2").value = "";
         $("finish").hidden = true;
