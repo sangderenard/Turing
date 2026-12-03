@@ -151,3 +151,59 @@ def test_native_nested_interval_uses_span_length_as_loop_bound(tmp_path):
             np.asarray(execution.buffers[output]).item(), expected,
             rtol=1e-6, atol=1e-5,
         )
+
+
+def test_native_called_span_topology_lengths_use_resident_inputs(tmp_path):
+    source = """def check(vertices, faces, edges, triangle):
+    if len(vertices) < 4 or len(triangle) != 3 or len(faces) == 0 or len(edges) == 0:
+        raise ValueError('topology')
+    return (len(vertices) * 10000 + len(faces) * 100 + len(edges) * 10
+            + len(triangle) + vertices[0, 0] + faces[0, 0]
+            + edges[0, 0] + triangle[0, 0])
+
+def root(vertices, faces, edges, triangle):
+    return check(vertices, faces, edges, triangle)
+"""
+    contract = ExtractionContract(
+        Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "root", "parameter": name, "storage": "span",
+             "dtype": dtype, "rank": 2, "shape": shape,
+             "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+            for name, dtype, shape in (
+                ("vertices", "float32", [8, 3]),
+                ("faces", "int32", [12, 3]),
+                ("edges", "int32", [18, 2]),
+                ("triangle", "float32", [3, 3]),
+            )
+        ],
+    })
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "root", name="native_called_span_topology_lengths",
+        extraction_contract=contract, python_bindings={"T": AbstractTensor},
+        runtime_closure_only=True,
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        progress=lambda _: None, progress_bars=False,
+    )
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, [str(shortfall) for shortfall in artifact.shortfalls]
+    root = module.functions[exports[0]]
+    assert not root.metadata.get("scalar_source_transforms")
+    assert len(root.args) == 4
+    ids = dict(root.metadata["parameter_names"])
+    output, = (
+        value.id
+        for block in root.blocks.values()
+        for instruction in block.instrs
+        if str(instruction.op) == "Ret"
+        for value in instruction.args
+    )
+    native = compile_artifact(artifact, directory=tmp_path)
+    result = prepare_artifact_execution(native, {
+        ids["vertices"]: np.ones((8, 3), np.float32),
+        ids["faces"]: np.zeros((12, 3), np.int32),
+        ids["edges"]: np.zeros((18, 2), np.int32),
+        ids["triangle"]: np.ones((3, 3), np.float32),
+    }).run()
+    assert np.asarray(result.buffers[output]).item() == 81385.0

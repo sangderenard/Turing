@@ -57106,6 +57106,69 @@ def _class_surface_ssa_program(
                         )
                         if (
                             scalar_transform is not None
+                            and scalar_transform[1] == "sequence_length"
+                        ):
+                            # A called tensor span already has a resident
+                            # argument in this exact call frame.  Its source
+                            # len() result is the first tensor extent, not
+                            # another public scalar for the root to supply.
+                            source_name = scalar_transform[0]
+                            tensor_formal_id = dict(
+                                callee.metadata.get("parameter_names", ())
+                            ).get(source_name)
+                            tensor_position = (
+                                None if tensor_formal_id is None
+                                else callee_argument_positions.get(
+                                    int(tensor_formal_id)
+                                )
+                            )
+                            if (
+                                tensor_position is not None
+                                and tensor_position < len(call_arguments)
+                                and (callee.args[tensor_position].accounting or {}).get(
+                                    "program_abi_storage"
+                                ) == "span"
+                                and int((callee.args[tensor_position].accounting or {}).get(
+                                    "program_abi_rank", 0
+                                )) > 0
+                            ):
+                                from .concordance_declarations import (
+                                    LOAD as _DERIVED_TENSOR_LENGTH,
+                                )
+
+                                tensor_argument = call_arguments[tensor_position]
+                                derived_length = SSAValue(
+                                    mint_compiler_value_id(
+                                        caller, _DERIVED_TENSOR_LENGTH, (
+                                            _frame_value_cell(
+                                                caller, int(tensor_argument.id)
+                                            ),
+                                            _frame_value_cell(
+                                                callee, int(argument.id)
+                                            ),
+                                        ),
+                                        dtype=str(argument.dtype or "int64"),
+                                    ),
+                                    dtype=str(argument.dtype or "int64"),
+                                    accounting={
+                                        "linked_scalar_source_transform": "sequence_length",
+                                        "source_name": source_name,
+                                    },
+                                )
+                                constants.append(Instr(
+                                    "extent", [tensor_argument], derived_length,
+                                    attributes={
+                                        "tensor_operation": "extent",
+                                        "extent_kind": "dim",
+                                        "axis": 0,
+                                        "binding": "linked_scalar_source_transform",
+                                        "source_transform": "sequence_length",
+                                    },
+                                ))
+                                call_arguments.append(derived_length)
+                                continue
+                        if (
+                            scalar_transform is not None
                             and scalar_transform[1] in {
                                 "materialized_length", "sequence_length",
                             }
