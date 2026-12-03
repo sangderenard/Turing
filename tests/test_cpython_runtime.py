@@ -232,10 +232,16 @@ void count_thunk(const int64_t *a0_data, const int64_t *a0_length,
 int main(void) {
     int64_t text[] = {0x68, 0xE9, 0x6C, 0x6C, 0x6F, 0x2713, 0x1F600}, n = 7, r = -1;
     int64_t hay[] = {0x61, 0x62, 0x61, 0x62}, hn = 4, sub[] = {0x61, 0x62}, sn = 2, start = 1;
-    int64_t bad[] = {0x110000}, bn = 1;
+    int64_t bad[] = {0x110000}, bn = 1, huge = (int64_t)1 << 62;
     len_thunk(text, &n, &r); printf("len=%lld\n", (long long)r);
     count_thunk(hay, &hn, sub, &sn, &start, &r); printf("count=%lld\n", (long long)r);
     r = -1; len_thunk(bad, &bn, &r); printf("bad=%lld\n", (long long)r);
+    /* A length whose uint32_t allocation overflows size_t is refused before
+       any cast, multiplication or read of data: data is a no-access page,
+       so reading it at all ends the process. */
+    int64_t *guard = (int64_t *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    if (guard == NULL) return 3;
+    r = -1; len_thunk(guard, &huge, &r); printf("huge=%lld\n", (long long)r);
     return 0;
 }
 '''
@@ -253,5 +259,6 @@ int main(void) {
 
     assert completed.returncode == 0, completed.stderr
     # Seven codepoints, one outside the BMP; the int after two texts is not
-    # shifted; an out-of-range codepoint takes the failed path.
-    assert completed.stdout.split() == ["len=7", "count=1", "bad=0"]
+    # shifted; an out-of-range codepoint and a length that cannot be
+    # allocated take the failed path.
+    assert completed.stdout.split() == ["len=7", "count=1", "bad=0", "huge=0"]

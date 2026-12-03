@@ -877,6 +877,7 @@ def emit_private_cpython_adapter(
         "    if (length == NULL || py.PyUnicode_FromKindAndData == NULL) return NULL;",
         "    count = *length;",
         "    if (count < 0 || (count > 0 && data == NULL)) return NULL;",
+        "    if ((uint64_t)count > (uint64_t)(SIZE_MAX / sizeof(uint32_t)) || (uint64_t)count > (uint64_t)INTPTR_MAX) return NULL;",
         "    units = (uint32_t *)malloc((size_t)(count > 0 ? count : 1) * sizeof(uint32_t));",
         "    if (units == NULL) return NULL;",
         "    for (index = 0; index < count; ++index) {",
