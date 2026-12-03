@@ -9,14 +9,18 @@
 # The mode is one line of deploy/branch_policy.json on the service; this file does not change when it flips.
 #
 # Copy to .github/workflows/review-gate.yml on the DEFAULT branch and set REPOSITORY to the repository's name in the
-# branch policy. pull_request_target runs the workflow file of the base branch, so a branch cannot edit its own
-# check. The job checks out nothing and runs no code from the change.
+# branch policy. The job checks out nothing and runs no code from the change.
+#
+# Trigger: pull_request, not pull_request_target. From 2026-12-02 GitHub refuses pull_request_target in a public
+# repository that has no Actions policy allowing it; every run ended in startup_failure. Under pull_request the
+# workflow file comes from the change's own branch, so a branch could edit its own check. The run on push to the
+# default branch still uses the default branch's file. Revisit this before the lock flips to "enforce".
 name: review-gate
 
 on:
   push:
     branches: [DEFAULT_BRANCH]
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
