@@ -235,7 +235,7 @@ async function importSunoRadio(confirmCredit) {
     let data;
     try { data = await response.json(); }
     catch { if (response.ok) throw Error("The server sent an unreadable answer. Refresh and try again."); data = {}; }
-    if (!response.ok) throw Error(data.error || `Import failed (HTTP ${response.status}).`);
+    if (!response.ok) throw Error(data?.error || `Import failed (HTTP ${response.status}).`);
     if (data.status === "requires_credit") {
       $("suno-radio-status").textContent = `Suno requires one download credit (${data.credits_remaining} remain). The song has not been imported.`;
       $("suno-radio-credit").hidden = false;

@@ -112,7 +112,7 @@ async function open(username) {
           let result;
           try { result = await response.json(); }
           catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); result = {}; }
-          if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+          if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`);
           status(`Purged ${person.username}.`); await load();
         } catch (error) { status(error.message); purge.disabled = false; }
       };

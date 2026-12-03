@@ -11,7 +11,7 @@ async function request(path, body) {
   let data;
   try { data = await response.json(); }
   catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); data = {}; }
-  if (!response.ok) throw Object.assign(new Error(data.error || `Request failed: ${response.status}`), {status: response.status});
+  if (!response.ok) throw Object.assign(new Error(data?.error || `Request failed: ${response.status}`), {status: response.status});
   return data;
 }
 

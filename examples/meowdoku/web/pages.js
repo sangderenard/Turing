@@ -7,7 +7,7 @@ async function request(path, options = {}) {
   let data;
   try { data = await response.json(); }
   catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); data = {}; }
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  if (!response.ok) throw new Error(data?.error || `Request failed (${response.status})`);
   return data;
 }
 const post = (path, body) => request(path, {

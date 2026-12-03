@@ -8,7 +8,7 @@ async function request(path, body) {
   let value;
   try { value = await response.json(); }
   catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); value = {}; }
-  if (!response.ok) throw new Error(value.error || `Request failed (${response.status})`);
+  if (!response.ok) throw new Error(value?.error || `Request failed (${response.status})`);
   return value;
 }
 function team(name = "") {
