@@ -1,0 +1,7 @@
+# 2026-12-03 ORACLE LINUX PUBLISH PARITY (Windows checkout, base 04c9f2ce)
+
+The owner wants Oracle to be a full host operated through the same reviewed merge/publish workflow as Windows. The existing Linux `publish.sh` already gated fast-forward and page export, but `stm.sh` lacked the Windows `merge` verb and Linux had no equivalent of `-MoveIdenticalUntracked`. The active Oracle `/srv/svc/turing` is a separate detached serving tree with old local additions; this branch does not modify or clean it. The intended full workspace is `/srv/powershell`, and its state copy is staged separately pending the site switch.
+
+`stm.sh merge` now calls the existing publisher without forced export, and `stm.sh publish` requests export even when no checkout moves. `publish.sh --move-identical` checks incoming added paths on a proven fast-forward, backs up only untracked regular files whose raw Git blob matches the landed blob, and leaves any differing file or symlink in place with a blocked row. Backups use unique private directories under the state root; the ordinary operator gate and Oracle site preflight remain in place.
+
+`bash -n` passed on both scripts, `stm.sh help` showed the new verbs and option, and `git diff --check` was clean. Runtime Linux collision and deployment verification remain after landing. This branch does not grant publication permission, move Oracle state, change Apache, or establish account/mesh convergence.
