@@ -166,6 +166,7 @@ function meterViewerEye(recording){
 const phongCapture=mountPhongCapture({doc:document,canvas,gl,
   lensForFrame:({camera,view,subjectCenterM})=>focusLensOnPoint(camera,view,subjectCenterM)});
 export function startStudioPhongRecording(options){return phongCapture.start({lockstep:true,...options});}
+export function studioPhongRecordingState(){return phongCapture.state;}
 let phongRecordingClock=null;
 let lastDofOptics=null;
 function dofStatus(text){const out=$("studio-dof-status");if(out&&out.textContent!==text)out.textContent=text;}
