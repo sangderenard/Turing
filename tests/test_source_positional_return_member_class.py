@@ -104,6 +104,10 @@ def test_positional_classes_follow_exact_call_forks_and_return_ordinals(monkeypa
         return proof
 
     checked_targets = []
+
+    class ReadPhaseObserved(Exception):
+        pass
+
     def check_phase(book, scope, sequence, loop, target, all_targets):
         assert len(proofs) == 4
         assert len({entry[-1].graph["lexical_read_scope"] for entry in proofs.values()}) == 2
@@ -125,12 +129,45 @@ def test_positional_classes_follow_exact_call_forks_and_return_ordinals(monkeypa
                 cell for (site, column), arguments in proofs.items() if column == ordinal
                 for cell in probe(*arguments) if cell.page == SOURCE_VALUE_CLASS
             }
-        assert all(
-            book.latest_ref(VALUE_TYPE_ABI, (scope, node)) is None
-            for node in (13, 14, 15, 20, 21, 22)
-        )
+        for node in (13, 14, 15, 20, 21, 22):
+            ref = book.latest_ref(VALUE_TYPE_ABI, (scope, node))
+            assert ref is not None, node
+            arm, = book.page(VALUE_TYPE_ABI).cell(ref.row, ref.column).physical_alternatives
+            assert (arm.identity, arm.storage, arm.dtype, arm.rank, arm.metadata_state) == (
+                tensor, "span", "int64", 1, "dynamic",
+            )
+            operands = book.page(PROCESS_GRAPH_OPERANDS).latest((scope, node))
+            selector, = (source for source, role in operands if role == "index")
+            selector_ref = book.latest_ref(VALUE_TYPE_ABI, selector.row)
+            assert selector_ref is not None, (node, selector.row)
+            selector_arm, = book.page(VALUE_TYPE_ABI).cell(
+                selector_ref.row, selector_ref.column,
+            ).physical_alternatives
+            assert (selector_arm.identity, selector_arm.storage, selector_arm.dtype,
+                    selector_arm.rank, selector_arm.metadata_state) == (
+                tensor, "span", "int64", 1, "dynamic",
+            )
+        arguments = (book, scope, sequence, loop, target, all_targets)
+        proof = pristine_phase(*arguments)
+        assert proof
+        output = book.latest_ref(VALUE_TYPE_ABI, (scope, 13))
+        base = book.latest_ref(VALUE_TYPE_ABI, (scope, 0))
+        operands = book.page(PROCESS_GRAPH_OPERANDS).latest((scope, 13))
+        selector, = (source for source, role in operands if role == "index")
+        selector_abi = book.latest_ref(VALUE_TYPE_ABI, selector.row)
+        assert {base, selector_abi} <= {source for source, _ in book.edges_into(output)}
+        original_edges = type(book).edges_into
+        for removed in (base, selector_abi):
+            def damaged_edges(self, ref):
+                edges = original_edges(self, ref)
+                if self is book and ref == output:
+                    return tuple((source, stage) for source, stage in edges if source != removed)
+                return edges
+            with monkeypatch.context() as damage:
+                damage.setattr(type(book), "edges_into", damaged_edges)
+                assert pristine_phase(*arguments) is None
         checked_targets.append(target)
-        return pristine_phase(book, scope, sequence, loop, target, all_targets)
+        raise ReadPhaseObserved
 
     full_inventory = materialization.complete_positional_tensor_row_producers
     checked_inventory = []
@@ -160,7 +197,7 @@ def test_positional_classes_follow_exact_call_forks_and_return_ordinals(monkeypa
         ],
         "records": {}, "bindings": [],
     })
-    with pytest.raises(ValueError, match="positional tensor projection lacks exact closed read phase"):
+    with pytest.raises(ReadPhaseObserved):
         lower_ast_source_to_ssa(
             SOURCE, "root", name="positional_return_leaf_class",
             python_bindings={name: globals()[name] for name in (
