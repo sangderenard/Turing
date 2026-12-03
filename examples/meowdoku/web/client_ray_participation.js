@@ -20,7 +20,9 @@ export class ClientRayParticipation {
   try {
    const response=await this.fetcher('/api/client_rays/'+action,{method:'POST',credentials:'same-origin',cache:'no-store',signal:timeout.signal,
     headers:{'Content-Type':'application/json','X-Meowdoku-Rays':'1',Authorization:'Bearer '+this.credential},body:JSON.stringify({job:this.job,...body})});
-   const value=await response.json();if(!response.ok){const error=Error(value.error||'Ray relay '+response.status);error.status=response.status;error.action=action;throw error;}return value;
+   let value;try{value=await response.json();}catch{if(response.ok)throw Error('Ray relay reply was not JSON');value={};}
+   if(!response.ok){const error=Error(value?.error||'Ray relay '+response.status);error.status=response.status;error.action=action;throw error;}
+   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('Ray relay reply was not an object');return value;
   } finally {clearTimeout(timer);signal?.removeEventListener('abort',abort);}
  }
  async tick(){

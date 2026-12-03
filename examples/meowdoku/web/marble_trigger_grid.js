@@ -88,8 +88,10 @@ export function mountMarbleTriggerGrid({doc,getReceivers}) {
   const request=async body=>{
     const response=await fetch('/api/marble_camera/trigger_grid',{method:'POST',
       headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    const value=await response.json();
-    if(!response.ok)throw Error(value.error||`routing HTTP ${response.status}`);
+    let value;
+    try{value=await response.json();}catch{if(response.ok)throw Error('routing reply was not JSON');value={};}
+    if(!response.ok)throw Error(value?.error||`routing HTTP ${response.status}`);
+    if(!value||typeof value!=='object'||Array.isArray(value))throw Error('routing reply was not an object');
     return value;
   };
   const show=value=>{

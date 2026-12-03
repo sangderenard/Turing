@@ -14,8 +14,11 @@ export class ActionBatchClient {
       headers: {'Content-Type': 'application/json', 'X-Meowdoku-Batch': '1'},
       body: JSON.stringify(body),
     });
-    const value = await response.json();
-    if (!response.ok) throw new Error(value.error || `Batch HTTP ${response.status}`);
+    let value;
+    try { value = await response.json(); }
+    catch { if (response.ok) throw new Error('Batch reply was not JSON'); value = {}; }
+    if (!response.ok) throw new Error(value?.error || `Batch HTTP ${response.status}`);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Batch reply was not an object');
     return value;
   }
   async describe() {
