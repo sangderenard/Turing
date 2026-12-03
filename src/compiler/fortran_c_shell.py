@@ -17237,7 +17237,8 @@ def _native_boundary_contract(data: Mapping[str, Any]) -> dict:
 
 
 def _unstated_tensor_region_result(
-    parameters: Mapping[str, Any], callee: str | None = None,
+    parameters: Mapping[str, Any],
+    callee: str | Callable[[], str] | None = None,
 ) -> str | None:
     """Why a boundary's ``tensor_region`` result cannot be placed, or None.
 
@@ -17254,13 +17255,17 @@ def _unstated_tensor_region_result(
     named external-reference-result shortfall; the dtype is never guessed.
     ``callee`` (``_native_boundary_callee``) names the call in the reason, so
     the finding says which source call needs the dtype (codex, review
-    c6d2e8d4 comment 1568).
+    c6d2e8d4 comment 1568).  A callable is called only when the result is
+    refused, so a valid boundary never formats the callee (codex, review
+    7a6036b1 comment 1576).
     """
 
     if str(parameters.get("result_dtype") or "") != "tensor_region":
         return None
     if parameters.get("result_element_dtype"):
         return None
+    if callable(callee):
+        callee = callee()
     return (
         "native boundary tensor_region result has no stated element dtype "
         "(result_element_dtype); a caller-owned region needs one "
@@ -17495,7 +17500,7 @@ def _install_external_reference_calls(control: Any, graph: Any, dispatch_subgrap
             unplaced.append((int(node_id), "native boundary has no recorded result_dtype"))
             continue
         region_refusal = None if dispatch else _unstated_tensor_region_result(
-            parameters, _native_boundary_callee(data, contract))
+            parameters, lambda: _native_boundary_callee(data, contract))
         if region_refusal is not None:
             unplaced.append((int(node_id), region_refusal))
             continue

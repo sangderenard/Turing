@@ -102,3 +102,19 @@ def test_the_callee_text_names_the_receipt_and_the_replaced_pickle_call():
     reason = _unstated_tensor_region_result(
         call._extraction_contract["parameters"], "lib.f")
     assert reason.endswith("(callee lib.f; case 9b4f2402)")
+
+
+def test_the_callee_is_formatted_only_for_a_refused_result():
+    calls = []
+
+    def callee():
+        calls.append(1)
+        return "lib.f"
+
+    stated = dict(_tensor_payload_receipt("load")["parameters"], result_element_dtype="float32")
+    assert _unstated_tensor_region_result(stated, callee) is None
+    assert _unstated_tensor_region_result(_tensor_payload_receipt("save")["parameters"], callee) is None
+    assert calls == []
+    reason = _unstated_tensor_region_result(_tensor_payload_receipt("load")["parameters"], callee)
+    assert calls == [1]
+    assert reason.endswith("(callee lib.f; case 9b4f2402)")
