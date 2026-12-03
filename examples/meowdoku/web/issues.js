@@ -159,6 +159,11 @@ byId("create-form").onsubmit = async event => {
     const result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
+    const url = new URL(location.href);
+    if (url.searchParams.get("new") === "1") {
+      url.searchParams.delete("new");
+      window.history.replaceState(window.history.state, "", url);
+    }
     await load(); await show(result.id); status(`Ticket ${result.id} submitted.`);
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; }
   finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
