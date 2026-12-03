@@ -482,7 +482,9 @@ const objectStatus=(message)=>{$("object-status").textContent=message;};
 async function refreshObjects(selected="", valid=()=>true) {
   const response=await fetch("/api/marble_objects",{cache:"no-store"});
   if(!response.ok)throw new Error(`object library HTTP ${response.status}`);
-  const entries=(await response.json()).entries||[],box=$("saved-object");
+  let library;try{library=await response.json();}catch{throw new Error('object library answer was not JSON');}
+  if(!library||typeof library!=='object'||Array.isArray(library))throw new Error('object library answer was empty');
+  const entries=library.entries||[],box=$("saved-object");
   if(!valid())return entries.length;
   box.textContent="";
   const empty=document.createElement("option");empty.value="";empty.textContent="Choose a saved object";box.append(empty);
@@ -534,8 +536,9 @@ function objectEdited() {
 async function storeObjectSnapshot({value}) {
   const response=await fetch("/api/marble_objects",{method:"POST",
     headers:{"Content-Type":"application/json","X-Meowdoku-Marble":"1"},body:JSON.stringify(value),signal:AbortSignal.timeout(15000)});
-  const result=await response.json().catch(()=>({}));
-  if(!response.ok)throw new Error(result.error||`save HTTP ${response.status}`);
+  let result;try{result=await response.json();}catch{if(response.ok)throw new Error('save answer was not JSON');result={};}
+  if(!response.ok)throw new Error(result?.error||`save HTTP ${response.status}`);
+  if(!result||typeof result!=='object'||Array.isArray(result))throw new Error('save answer was empty');
   return result;
 }
 function acceptSavedObject(result,prepared) {
@@ -671,7 +674,9 @@ function setupReliefControls(run){
 async function refreshObjSubjects(selected='') {
   const response=await fetch('/api/obj_assets',{cache:'no-store'});
   if(!response.ok)throw new Error(`OBJ library HTTP ${response.status}`);
-  const {entries=[]}=await response.json(),select=$('obj-asset');select.textContent='';
+  let library;try{library=await response.json();}catch{throw new Error('OBJ library answer was not JSON');}
+  if(!library||typeof library!=='object'||Array.isArray(library))throw new Error('OBJ library answer was empty');
+  const {entries=[]}=library,select=$('obj-asset');select.textContent='';
   const empty=document.createElement('option');empty.value='';empty.textContent='Choose a supplied OBJ';select.append(empty);
   for(const item of entries) {
     const option=document.createElement('option');option.value=item.digest;
@@ -785,7 +790,8 @@ function setupObjSubjects(run) {
       if(!response.headers.get('content-type')?.toLowerCase().includes('application/json'))
         throw new Error(`OBJ upload HTTP ${response.status}: the server or proxy returned a non-JSON response`);
       const result=await response.json();
-      if(!response.ok)throw new Error(result.error||`OBJ upload HTTP ${response.status}`);
+      if(!response.ok)throw new Error(result?.error||`OBJ upload HTTP ${response.status}`);
+      if(!result||typeof result!=='object'||Array.isArray(result))throw new Error('OBJ upload answer was empty');
       return result;
     };
     const {token,chunkBytes}=await request('begin',{body:JSON.stringify({name:payload.name,objBytes:obj.size,mtlBytes:mtl?.size||0})});

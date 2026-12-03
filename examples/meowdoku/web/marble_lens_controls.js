@@ -248,8 +248,10 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
     if (doc.documentElement?.dataset?.meowdokuStatic === "studio") return;
     try {
       const response = await fetcher("/api/marble_photo/lenses");
-      const catalog = await response.json();
-      if (!response.ok || catalog.schema !== "studio-lens-catalog-v1") throw new Error(catalog.error || "Lens collection could not load.");
+      let catalog;
+      try { catalog = await response.json(); } catch { if (response.ok) throw new Error("Lens collection answer was not JSON."); catalog = {}; }
+      if (!response.ok) throw new Error(catalog?.error || `Lens collection HTTP ${response.status}.`);
+      if (!catalog || typeof catalog !== "object" || catalog.schema !== "studio-lens-catalog-v1") throw new Error(catalog?.error || "Lens collection could not load.");
       profiles = catalog.profiles;
       for (const p of profiles) { const option = doc.createElement("option"); option.value = p.key; option.textContent = `${p.key} (authored approximation)`; select.append(option); }
       for (const p of catalog.references ?? []) {const option = doc.createElement("option"); option.disabled = true; option.value = p.key; option.textContent = `${p.key.split(":").at(-1)} (reference only)`; select.append(option);}

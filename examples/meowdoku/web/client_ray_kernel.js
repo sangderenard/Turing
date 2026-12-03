@@ -37,8 +37,8 @@ export class ClientSphereQuery {
   static async create(base=new URL("./",import.meta.url),canvas=null) {
     const response=await fetch(new URL("client_ray_sphere.manifest.json",base),{cache:"no-store"});
     if(!response.ok)throw new Error(`Query manifest ${response.status}`);
-    const m=await response.json();
-    if(m.schema!=="turing.client-sphere-query.v1"||m.maximum_batch!==4096||m.maximum_spheres!==65)throw new Error("Unsupported query ABI.");
+    let m;try{m=await response.json();}catch{throw new Error("Query manifest was not JSON.");}
+    if(!m||typeof m!=="object"||m.schema!=="turing.client-sphere-query.v1"||m.maximum_batch!==4096||m.maximum_spheres!==65)throw new Error("Unsupported query ABI.");
     const texts=await Promise.all(["vert","frag"].map(k=>verifiedText(new URL(m.artifacts[k].file,base),m.artifacts[k].sha256)));
     return new ClientSphereQuery(canvas||new OffscreenCanvas(1,1),texts,m);
   }
