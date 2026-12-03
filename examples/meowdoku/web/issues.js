@@ -123,7 +123,8 @@ async function show(id) {
     const history = document.createElement("div"), entries = document.createElement("div"), older = el("button", "Load older history");
     older.type = "button"; older.hidden = ticket.next_before_version === null;
     let before = ticket.next_before_version;
-    const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · account ${event.actor_id}\n${event.note}`); entry.className = "history"; return entry; };
+    const actorName = event => event.actor_username || `account ${event.actor_id}`;
+    const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
     history.append(el("h3", "History"), older, entries);
     for (const event of ticket.events) entries.append(historyEntry(event));
     older.onclick = async () => {
