@@ -4,8 +4,11 @@ const status = message => $("status").textContent = message;
 async function request(path, body) {
   const response = await fetch(path, {credentials:"same-origin",cache:"no-store",...(body === undefined ? {} :
     {method:"POST",headers:{"Content-Type":"application/json","X-Meowdoku-Arena":"1"},body:JSON.stringify(body)})});
-  const value = await response.json();
-  if (!response.ok) throw new Error(value.error || `Request failed (${response.status})`);
+  // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
+  let value;
+  try { value = await response.json(); }
+  catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); value = {}; }
+  if (!response.ok) throw new Error(value?.error || `Request failed (${response.status})`);
   return value;
 }
 function team(name = "") {
