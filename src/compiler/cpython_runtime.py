@@ -623,10 +623,44 @@ def emit_private_cpython_adapter(
         if positional_count < 0:
             raise ValueError(f"external thunk {symbol!r} has too many keyword names")
         result_dtype = str(thunk.get("result_dtype") or "opaque_ref")
-        parameters = [
-            f"{('double' if dtype in {'float32', 'float64'} else 'int64_t')} *a{index}"
-            for index, dtype in enumerate(argument_dtypes)
-        ]
+        # Program: ``tensor_payload.load(path)`` (case 9b4f2402), whose
+        # receipt declares the path as a unicode-codepoints sequence.  Wrong
+        # record: the Fortran caller passes a declared sequence argument as
+        # (data, length) (ssa_fortran_backend._external_reference_call), but
+        # this adapter declared one ``int64_t *aN`` and read ``*aN`` as an
+        # int, so the path became its first codepoint and every later
+        # argument shifted by one.  Rule: a declared sequence argument
+        # crosses as the same (data, length) pair the native adapter takes
+        # (shell_external_references), and an encoding this adapter cannot
+        # carry is refused here instead of being emitted as a scalar.
+        sequences = {
+            int(item["position"]): str(item["encoding"])
+            for item in thunk.get("argument_sequences") or ()
+        }
+        for position, encoding in sorted(sequences.items()):
+            if not 0 <= position < len(argument_dtypes):
+                raise ValueError(
+                    f"external thunk {symbol!r} declares a sequence at "
+                    f"position {position} but has {len(argument_dtypes)} "
+                    "arguments"
+                )
+            if encoding != "unicode-codepoints":
+                raise ValueError(
+                    f"CPython external thunk {symbol!r} ({identity}) has no "
+                    f"carrier for sequence argument {position} encoded "
+                    f"{encoding!r}"
+                )
+        parameters = []
+        for index, dtype in enumerate(argument_dtypes):
+            if index in sequences:
+                parameters.extend((
+                    f"const int64_t *a{index}_data",
+                    f"const int64_t *a{index}_length",
+                ))
+            else:
+                parameters.append(
+                    f"{('double' if dtype in {'float32', 'float64'} else 'int64_t')} *a{index}"
+                )
         if result_dtype == "utf8_sequence":
             parameters.extend((
                 "int64_t *result_data",
@@ -643,7 +677,9 @@ def emit_private_cpython_adapter(
             parameters.append(f"{result_c} *result")
         argument_lines = []
         for index, dtype in enumerate(argument_dtypes):
-            if dtype == "opaque_ref":
+            if index in sequences:
+                expression = f"turing_python_text(a{index}_data, a{index}_length)"
+            elif dtype == "opaque_ref":
                 expression = f"turing_python_handle(*a{index})"
             elif dtype in {"float32", "float64"}:
                 expression = f"turing_python_float(*a{index})"
@@ -754,6 +790,7 @@ def emit_private_cpython_adapter(
         "    int (*PyObject_IsTrue)(TuringPyObject *);",
         "    TuringPyObject *(*PyBytes_FromStringAndSize)(const char *, size_t);",
         "    const char *(*PyUnicode_AsUTF8AndSize)(TuringPyObject *, TuringPySsizeT *);",
+        "    TuringPyObject *(*PyUnicode_FromKindAndData)(int, const void *, TuringPySsizeT);",
         "    void (*Py_DecRef)(TuringPyObject *); void (*Py_IncRef)(TuringPyObject *);",
         "    void (*PyErr_Print)(void);",
         "    int *Py_IsolatedFlag; int *Py_IgnoreEnvironmentFlag;",
@@ -781,7 +818,7 @@ def emit_private_cpython_adapter(
         "        TURING_PY_LOAD(PyLong_AsLongLong); TURING_PY_LOAD(PyFloat_FromDouble);",
         "        TURING_PY_LOAD(PyFloat_AsDouble); TURING_PY_LOAD(PyBool_FromLong);",
         "        TURING_PY_LOAD(PyObject_IsTrue); TURING_PY_LOAD(PyBytes_FromStringAndSize);",
-        "        TURING_PY_LOAD(PyUnicode_AsUTF8AndSize);",
+        "        TURING_PY_LOAD(PyUnicode_AsUTF8AndSize); TURING_PY_LOAD(PyUnicode_FromKindAndData);",
         "        TURING_PY_LOAD(Py_DecRef); TURING_PY_LOAD(Py_IncRef); TURING_PY_LOAD(PyErr_Print);",
         "        TURING_PY_LOAD(Py_IsolatedFlag); TURING_PY_LOAD(Py_IgnoreEnvironmentFlag);",
         "        TURING_PY_LOAD(Py_NoSiteFlag); TURING_PY_LOAD(Py_DontWriteBytecodeFlag);",
@@ -835,6 +872,21 @@ def emit_private_cpython_adapter(
         "static TuringPyObject *turing_python_int(int64_t value) { return py.PyLong_FromLongLong(value); }",
         "static TuringPyObject *turing_python_float(double value) { return py.PyFloat_FromDouble(value); }",
         "static TuringPyObject *turing_python_bool(int value) { return py.PyBool_FromLong(value); }",
+        "static TuringPyObject *turing_python_text(const int64_t *data, const int64_t *length) {",
+        "    TuringPyObject *value; uint32_t *units; int64_t count, index;",
+        "    if (length == NULL || py.PyUnicode_FromKindAndData == NULL) return NULL;",
+        "    count = *length;",
+        "    if (count < 0 || (count > 0 && data == NULL)) return NULL;",
+        "    units = (uint32_t *)malloc((size_t)(count > 0 ? count : 1) * sizeof(uint32_t));",
+        "    if (units == NULL) return NULL;",
+        "    for (index = 0; index < count; ++index) {",
+        "        if (data[index] < 0 || data[index] > 0x10FFFF) { free(units); return NULL; }",
+        "        units[index] = (uint32_t)data[index];",
+        "    }",
+        "    value = py.PyUnicode_FromKindAndData(4, units, (TuringPySsizeT)count);",
+        "    free(units);",
+        "    return value;",
+        "}",
         "TURING_PY_EXPORT int64_t turing_cpython_retain_bytes(const uint8_t *data, size_t length) {",
         "    TuringPyObject *value; if (!turing_python_start()) return 0;",
         "    value = py.PyBytes_FromStringAndSize((const char *)data, length);",

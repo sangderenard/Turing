@@ -157,3 +157,101 @@ def test_standalone_fortran_c_shell_calls_private_cpython_runtime(tmp_path):
     assert (tmp_path / "cpython-runtime.json").is_file()
     assert "private_cpython_runtime:" in published
     assert "Py_Initialize" in artifact.c_source_path.read_text(encoding="utf-8")
+
+
+_TEXT_THUNKS = (
+    {
+        "symbol": "len_thunk", "identity": "builtins.len",
+        "argument_dtypes": ["int64"],
+        "argument_sequences": [{"position": 0, "encoding": "unicode-codepoints"}],
+        "result_dtype": "int64",
+    },
+    {
+        "symbol": "count_thunk", "identity": "builtins.str.count",
+        "argument_dtypes": ["int64", "int64", "int64"],
+        "argument_sequences": [
+            {"position": 0, "encoding": "unicode-codepoints"},
+            {"position": 1, "encoding": "unicode-codepoints"},
+        ],
+        "result_dtype": "int64",
+    },
+)
+
+
+def test_private_cpython_adapter_takes_declared_text_as_data_and_length():
+    # Case 9b4f2402: the Fortran caller passes a declared sequence argument
+    # as (data, length); the thunk must take the same pair, not one scalar.
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    source = emit_private_cpython_adapter(_TEXT_THUNKS, runtime_dll="python311.dll")
+
+    assert (
+        "void len_thunk(const int64_t *a0_data, const int64_t *a0_length, "
+        "int64_t *result)"
+    ) in source
+    assert (
+        "void count_thunk(const int64_t *a0_data, const int64_t *a0_length, "
+        "const int64_t *a1_data, const int64_t *a1_length, int64_t *a2, "
+        "int64_t *result)"
+    ) in source
+    assert "turing_python_text(a0_data, a0_length)" in source
+    assert "turing_python_int(*a2)" in source
+
+
+def test_private_cpython_adapter_refuses_a_sequence_encoding_it_cannot_carry():
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    with pytest.raises(ValueError, match="no carrier for sequence argument 1 encoded 'tensor-region'"):
+        emit_private_cpython_adapter(({
+            "symbol": "save_thunk",
+            "identity": "src.common.tensors.compression.tensor_payload.save",
+            "argument_dtypes": ["int64", "int64"],
+            "argument_sequences": [
+                {"position": 0, "encoding": "unicode-codepoints"},
+                {"position": 1, "encoding": "tensor-region"},
+            ],
+            "result_dtype": "int64",
+        },), runtime_dll="python311.dll")
+
+
+def test_compiled_cpython_adapter_reads_codepoint_arguments(tmp_path):
+    import shutil
+    import subprocess
+
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    compiler = shutil.which("gcc")
+    if compiler is None or os.name != "nt":
+        pytest.skip("needs gcc on Windows to load the active python DLL")
+    runtime = discover_cpython_runtime(environment={"PATH": ""})
+    harness = r'''
+void len_thunk(const int64_t *a0_data, const int64_t *a0_length, int64_t *result);
+void count_thunk(const int64_t *a0_data, const int64_t *a0_length,
+                 const int64_t *a1_data, const int64_t *a1_length,
+                 int64_t *a2, int64_t *result);
+int main(void) {
+    int64_t text[] = {0x68, 0xE9, 0x6C, 0x6C, 0x6F, 0x2713, 0x1F600}, n = 7, r = -1;
+    int64_t hay[] = {0x61, 0x62, 0x61, 0x62}, hn = 4, sub[] = {0x61, 0x62}, sn = 2, start = 1;
+    int64_t bad[] = {0x110000}, bn = 1;
+    len_thunk(text, &n, &r); printf("len=%lld\n", (long long)r);
+    count_thunk(hay, &hn, sub, &sn, &start, &r); printf("count=%lld\n", (long long)r);
+    r = -1; len_thunk(bad, &bn, &r); printf("bad=%lld\n", (long long)r);
+    return 0;
+}
+'''
+    source = tmp_path / "harness.c"
+    source.write_text(
+        emit_private_cpython_adapter(_TEXT_THUNKS, runtime_dll=str(runtime.dll)) + harness,
+        encoding="utf-8",
+    )
+    executable = tmp_path / "harness.exe"
+    subprocess.run([compiler, "-O0", "-o", str(executable), str(source)], check=True)
+    completed = subprocess.run(
+        [str(executable)], capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONHOME": "", "PYTHONPATH": ""},
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    # Seven codepoints, one outside the BMP; the int after two texts is not
+    # shifted; an out-of-range codepoint takes the failed path.
+    assert completed.stdout.split() == ["len=7", "count=1", "bad=0"]
