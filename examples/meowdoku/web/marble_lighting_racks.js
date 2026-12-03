@@ -7,16 +7,16 @@ export const LIGHTING_BUSES=Object.freeze([
   {id:'edge',label:'Outer perimeter rack'}, {id:'near-edge',label:'Inner perimeter rack'},
   {id:'center',label:'Sliding center crane'},
 ].map(Object.freeze));
-export function defaultLightingRacks(){return {version:1,buses:LIGHTING_BUSES.map(({id})=>({id,enabled:false,dropFeet:null,dimmer:null})),shopDimmer:.15,houseDimmer:1,glowDimmer:null,allOut:false,solo:null,craneX:0,craneZ:0};}
+export function defaultLightingRacks(){return {version:1,buses:LIGHTING_BUSES.map(({id})=>({id,enabled:false,dropFeet:null,dimmer:null})),shopDimmer:.15,houseDimmer:1,glowDimmer:null,allOut:false,solo:null,craneX:0,craneZ:0,blackFelt:false};}
 const finite=v=>typeof v==='number'&&Number.isFinite(v);
 const dimmer=v=>v===null||(finite(v)&&v>=0&&v<=1);
 export function validateLightingRacks(value){
   if(value===undefined)return defaultLightingRacks();
-  if(!value||value.version!==1||!Array.isArray(value.buses)||value.buses.length!==LIGHTING_BUSES.length||!dimmer(value.shopDimmer)||!dimmer(value.houseDimmer)||!dimmer(value.glowDimmer??null)||typeof value.allOut!=='boolean'||!['craneX','craneZ'].every(k=>finite(value[k]??0)&&Math.abs(value[k]??0)<=1)||!(value.solo===null||LIGHTING_BUSES.some(b=>b.id===value.solo)||value.solo==='house'||value.solo==='shop'))throw Error('Invalid lighting rack controls');
+  if(!value||value.version!==1||!Array.isArray(value.buses)||value.buses.length!==LIGHTING_BUSES.length||!dimmer(value.shopDimmer)||!dimmer(value.houseDimmer)||!dimmer(value.glowDimmer??null)||typeof value.allOut!=='boolean'||typeof (value.blackFelt??false)!=='boolean'||!['craneX','craneZ'].every(k=>finite(value[k]??0)&&Math.abs(value[k]??0)<=1)||!(value.solo===null||LIGHTING_BUSES.some(b=>b.id===value.solo)||value.solo==='house'||value.solo==='shop'))throw Error('Invalid lighting rack controls');
   const seen=new Set();const buses=value.buses.map(b=>{
     if(!b||!LIGHTING_BUSES.some(v=>v.id===b.id)||seen.has(b.id)||typeof b.enabled!=='boolean'||!(b.dropFeet===null||(finite(b.dropFeet)&&b.dropFeet>=0))||!dimmer(b.dimmer))throw Error('Invalid lighting rack bus');
     seen.add(b.id);return {id:b.id,enabled:b.enabled,dropFeet:b.dropFeet,dimmer:b.dimmer};
-  });return {version:1,buses,shopDimmer:value.shopDimmer,houseDimmer:value.houseDimmer,glowDimmer:value.glowDimmer??null,allOut:value.allOut,solo:value.solo,craneX:value.craneX??0,craneZ:value.craneZ??0};
+  });return {version:1,buses,shopDimmer:value.shopDimmer,houseDimmer:value.houseDimmer,glowDimmer:value.glowDimmer??null,allOut:value.allOut,solo:value.solo,craneX:value.craneX??0,craneZ:value.craneZ??0,blackFelt:value.blackFelt??false};
 }
 function dimensions(bounds,unitMm){
   if(!bounds||!['leftX','rightX','backZ','frontZ','floorY','ceilingY'].every(k=>finite(bounds[k]))||bounds.leftX>=bounds.rightX||bounds.backZ>=bounds.frontZ||bounds.floorY>=bounds.ceilingY||!finite(unitMm)||unitMm<=0)throw Error('Racks require the real room bounds and Studio unit');

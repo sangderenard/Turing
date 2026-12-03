@@ -3,7 +3,7 @@ import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
 import {cameraWithBack} from './marble_camera_back.js';
-import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows} from './studio_scene_builder.js';
+import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows,studioBlackFeltMapper} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
 const publishedStudio = document.documentElement.dataset.meowdokuStatic === "studio";
 if (!publishedStudio) await import("./loading_panel.js");
@@ -753,11 +753,15 @@ function refreshSceneMesh(){
     importedSceneMesh=null;importedSceneTransparentFaces=[];importedSceneKey='';sceneGlassKey=null;return;}
   const table=studioTableState('studio');
   const key=JSON.stringify([importedSceneAsset.digest,$('scene-placement').value,$('scene-width').value,
-    table.enabled,tableFloorDrop(table),studioRoomScale()]);
+    table.enabled,tableFloorDrop(table),studioRoomScale(),!!studioRenderState("studio")?.blackFelt]);
   if(key===importedSceneKey)return;
   const geometry=sceneGeometry(),opaque=[],glass=[];
+  // The black felt override (lighting racks) covers an imported scene: it sits outside the stage.
+  const felt=studioBlackFeltMapper(studioBuilderLighting("studio"),
+    {ids,fixtureMaterialBase:FIXTURE_MAT_BASE,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record}});
   const base=FIXTURE_MAT_BASE+STUDIO_SCENE_MATERIAL_BASE;
-  for(const face of geometry.faces){
+  for(const face of felt?felt.faces(geometry.faces):geometry.faces){
+    if(felt&&face[3]===ids.black_felt){opaque.push(face);continue;}
     const row=face[3]-base,pbr=importedSceneAsset.geometry.pbr.slice(row*16,row*16+16);
     (isOpaquePreviewMaterial(pbr[5],pbr[7])?opaque:glass).push(face);
   }
@@ -1214,7 +1218,7 @@ function backdropSupportFacesForStudio(channel="studio",onPart) {
 function rebuildStandMeshes(fixtureRoles) {
   const state=studioRenderState("studio")?.lightStands??studioLighting?.lightStands?.getState();
   const material=state?.enabled?ids[state.material]:undefined;
-  const key=JSON.stringify([state,fixtureRoles,studioRoomScale(),studioFloorDrop(),studioSubjectTransform(false).unitM,
+  const key=JSON.stringify([state,fixtureRoles,studioRoomScale(),studioFloorDrop(),studioSubjectTransform(false).unitM,!!studioRenderState("studio")?.blackFelt,
     studioRenderState("studio")?.backdrops??studioLighting?.backdrops?.getState(),
     ["backdrop-layers","backdrop-material","backdrop-sweep"].map(id=>studioControlValue(id)),
     material===undefined?null:[read("pbr",material,5),read("pbr",material,7)]]);
@@ -1404,7 +1408,13 @@ function computeFixtureRoles(subjectPosition = [0,0,0], strengthChannel = "studi
 // which material ID the housing/label faces carry; frame() passes the live
 // FIXTURE_HOUSING_MAT, the photo bridge passes its own compact table index.
 function buildFixtureFaces(fixtureRoles, housingMat, onPart) {
-  return buildStudioFixtureFaces(fixtureRoles,housingMat,responsePartCallback('fixture',onPart),ids);
+  const callback=responsePartCallback('fixture',onPart);
+  // The black felt override (lighting racks) covers the fixtures' own bodies; vertex-only
+  // callers pass another housing row and need no materials.
+  const felt=housingMat===FIXTURE_HOUSING_MAT?studioBlackFeltMapper(studioBuilderLighting("studio"),
+    {ids,fixtureMaterialBase:FIXTURE_MAT_BASE,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record}}):null;
+  if(!felt)return buildStudioFixtureFaces(fixtureRoles,housingMat,callback,ids);
+  return felt.faces(buildStudioFixtureFaces(fixtureRoles,housingMat,felt.part(callback),ids));
 }
 // The ray-traced photo's entire non-marble scene, as one buffer, captured
 // from the exact same pure face-builders frame() itself calls right now --
