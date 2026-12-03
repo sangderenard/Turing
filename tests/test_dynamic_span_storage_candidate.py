@@ -9,13 +9,15 @@ from src.compiler.concordance_declarations import (
     ValueTypeABIAlternative, ValueTypeABIFact,
 )
 from src.compiler.identity_concordance import (
-    Derived, Mode, Novel, SHAPE_STATE_PAGE, begin_identity_book,
+    Derived, Mode, Novel, SHAPE_EDGE_PAGE, SHAPE_STATE_PAGE, begin_identity_book,
     end_identity_book, record_shape_transformation,
 )
 from src.compiler.precompile_to_ssa import _concordant_span_payload_exclusion
 
 
-@pytest.mark.parametrize("poison", (None, "wrong_identity", "wrong_rank", "wrong_operation"))
+@pytest.mark.parametrize("poison", (
+    None, "wrong_identity", "wrong_rank", "wrong_operation", "missing_state_link",
+))
 def test_linked_formal_span_cites_its_own_input_descriptor(poison):
     from src.compiler.fortran_c_shell import _bind_linked_span_sources
 
@@ -29,13 +31,32 @@ def test_linked_formal_span_cites_its_own_input_descriptor(poison):
             for row in ((scope, 3), (("factory_reads", 15), 7))
         )
         state = ((), "int64", 1, "dynamic", None)
-        record_shape_transformation(
-            shapes, ("descriptor_root", 3), shapes, 3,
-            stage="graph_tensor_descriptor",
-            operation="Indexed" if poison == "wrong_operation" else "input",
-            role="root", source_state=None, target_state=state,
-            source_cells=(factory if poison == "wrong_identity" else canonical,),
+        edge = (
+            shapes, 3, shapes, ("descriptor_root", 3),
+            "graph_tensor_descriptor",
+            "Indexed" if poison == "wrong_operation" else "input", "root",
         )
+        if poison == "missing_state_link":
+            # The descriptor and canonical-to-root link still match. Only
+            # root-to-state provenance is absent.
+            root = book.post(
+                SHAPE_EDGE_PAGE, edge, (None, state), stage=INGESTION,
+                provenance=Derived((canonical,)), mode=Mode.CONCORD,
+            )
+            book.post(
+                SHAPE_STATE_PAGE, (shapes, 3), ("resolved", state, edge),
+                stage=INGESTION, provenance=Novel(INGEST_SOURCE, ()),
+                mode=Mode.CONCORD,
+            )
+            assert canonical in {source for source, _ in book.edges_into(root)}
+        else:
+            record_shape_transformation(
+                shapes, ("descriptor_root", 3), shapes, 3,
+                stage="graph_tensor_descriptor",
+                operation="Indexed" if poison == "wrong_operation" else "input",
+                role="root", source_state=None, target_state=state,
+                source_cells=(factory if poison == "wrong_identity" else canonical,),
+            )
         arm = ValueTypeABIAlternative(
             "AbstractTensor", "span", "int64", (),
             2 if poison == "wrong_rank" else 1, (), (factory,),
@@ -43,6 +64,8 @@ def test_linked_formal_span_cites_its_own_input_descriptor(poison):
         )
         bound = _bind_linked_span_sources(book, arm, canonical, shapes)
         assert factory in bound.source_cells
+        if poison == "missing_state_link":
+            assert bound.source_cells == arm.source_cells
         book.post(
             VALUE_TYPE_ABI, (scope, 3), ValueTypeABIFact((arm.identity,), (), (bound,)),
             stage=INGESTION, provenance=Derived(bound.source_cells), mode=Mode.CONCORD,
