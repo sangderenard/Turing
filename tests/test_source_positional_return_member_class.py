@@ -11,8 +11,8 @@ from src.common.tensors.topological_reducer import _source_numeric_scope
 from src.compiler import resident_sequence_materialization as materialization
 from src.compiler import source_owned_child_read_phase as read_phase
 from src.compiler.concordance_declarations import (
-    PLANNER_SPECIALIZATION_PAGE, PROCESS_GRAPH_OPERANDS, RETURN_SITE_SLOT,
-    SOURCE_VALUE_CLASS, VALUE_TYPE_ABI,
+    CONTROL_PROGRAM, PLANNER_SPECIALIZATION_PAGE, PROCESS_GRAPH_OPERANDS,
+    RETURN_SITE_SLOT, SOURCE_LITERAL_VALUE, SOURCE_VALUE_CLASS, VALUE_TYPE_ABI,
 )
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
@@ -30,7 +30,12 @@ def root(octets: AbstractTensor, positions: AbstractTensor, safe: AbstractTensor
 """
 
 
-def test_positional_classes_follow_exact_call_forks_and_return_ordinals(monkeypatch):
+@pytest.mark.parametrize("moduli, scalar_proved", [
+    (_MODULI, True), ((2147483647, True), False),
+])
+def test_positional_classes_follow_exact_call_forks_and_return_ordinals(
+    monkeypatch, moduli, scalar_proved,
+):
     tensor = "src.common.tensors.abstraction.AbstractTensor"
     probe = materialization.positional_tensor_return_member_class_sources
     pristine_phase = read_phase._read_phase
@@ -112,6 +117,34 @@ def test_positional_classes_follow_exact_call_forks_and_return_ordinals(monkeypa
         assert len(proofs) == 4
         assert len({entry[-1].graph["lexical_read_scope"] for entry in proofs.values()}) == 2
         assert set(all_targets) == {0, 5}
+        modulus_abi = book.latest_ref(VALUE_TYPE_ABI, (scope, 2))
+        if not scalar_proved:
+            assert modulus_abi is None
+        else:
+            assert modulus_abi is not None
+            modulus_arm, = book.page(VALUE_TYPE_ABI).cell(
+                modulus_abi.row, modulus_abi.column,
+            ).physical_alternatives
+            assert (modulus_arm.identity, modulus_arm.storage,
+                    modulus_arm.dtype, modulus_arm.rank) == (
+                "builtins.int", "scalar", "int64", 0,
+            )
+            modulus_causes = {source for source, _ in book.edges_into(modulus_abi)}
+            modulus_class, = (
+                source for source in modulus_causes
+                if source.page == SOURCE_VALUE_CLASS and source.row[1] == 2
+            )
+            assert book.page(SOURCE_VALUE_CLASS).cell(
+                modulus_class.row, modulus_class.column,
+            )[0] == "builtins.int"
+            assert any(source.page == CONTROL_PROGRAM for source in modulus_causes)
+            assert any(
+                source.page == SOURCE_LITERAL_VALUE
+                and book.page(SOURCE_LITERAL_VALUE).cell(
+                    source.row, source.column,
+                ) == (2147483647, 2147483629)
+                for source in modulus_causes
+            )
         for ordinal, value in enumerate(all_targets):
             ref = book.latest_ref(VALUE_TYPE_ABI, (scope, value))
             arm, = book.page(VALUE_TYPE_ABI).cell(ref.row, ref.column).physical_alternatives
@@ -206,9 +239,12 @@ def test_positional_classes_follow_exact_call_forks_and_return_ordinals(monkeypa
     with pytest.raises(ReadPhaseObserved):
         lower_ast_source_to_ssa(
             SOURCE, "root", name="positional_return_leaf_class",
-            python_bindings={name: globals()[name] for name in (
-                "AbstractTensor", "_int", "_MODULI", "_prefix_hashes", "_tensor",
-            )},
+            python_bindings={
+                **{name: globals()[name] for name in (
+                    "AbstractTensor", "_int", "_prefix_hashes", "_tensor",
+                )},
+                "_MODULI": moduli,
+            },
             extraction_contract=contract,
             tensor_ssa_reference=c_backend_repository_ssa_reference(),
             progress=lambda _: None, progress_bars=False,
