@@ -33553,6 +33553,98 @@ def _class_surface_ssa_program(
                 programme_dispatch=program_abi.get("tensor_index_dispatch") or (),
             )
 
+            # A direct loop target over a concorded finite integer tuple
+            # has the class and scalar ABI of each literal member.  Resolve
+            # the tuple through the source value's canonical identity; a
+            # coincident numeric ID in another scope is not evidence.
+            from .concorded_literals import (
+                MISSING as _LATE_LITERAL_MISSING,
+                literal_from_identity as _late_literal_from_identity,
+            )
+            for source, target, _, projection in control.projected_iterable_bindings:
+                if projection is not None or int(target) in native_value_type_abi:
+                    continue
+                source_id, target_id = int(source), int(target)
+                relation = concordant_projected_iterable_binding(graph, target_id)
+                source_cell = _identity_cell(graph_obj, source_id)
+                target_cell = _identity_cell(graph_obj, target_id)
+                if (
+                    relation is None or relation[:2] != (source_id, None)
+                    or source_cell is None or target_cell is None
+                    or late_book.latest_ref(
+                        _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, target_id),
+                    ) is not None
+                ):
+                    continue
+                members, literal_cells = _late_literal_from_identity(
+                    late_book, source_cell,
+                )
+                if (
+                    members is _LATE_LITERAL_MISSING
+                    or type(members) is not tuple or not members
+                    or not literal_cells
+                    or any(
+                        type(member) is not int
+                        or member < -(1 << 63) or member >= (1 << 63)
+                        for member in members
+                    )
+                ):
+                    continue
+                identity = "builtins.int"
+                contract = {
+                    "python_type": identity, "storage": "scalar",
+                    "dtype": "int64", "rank": 0, "shape": (),
+                    "metadata_state": "static",
+                }
+                preflight_arms = _physical_type_arms(
+                    graph_obj, target_id, contract,
+                )
+                if (
+                    len(preflight_arms) != 1
+                    or preflight_arms[0].identity != identity
+                    or preflight_arms[0].storage != "scalar"
+                    or preflight_arms[0].dtype != "int64"
+                    or preflight_arms[0].rank != 0
+                    or preflight_arms[0].metadata_state != "static"
+                ):
+                    continue
+                sources = tuple(dict.fromkeys((
+                    source_cell, target_cell, relation[2], *literal_cells,
+                )))
+                _concord_source_value_class(
+                    late_numeric_scope, target_id, identity,
+                    source="projected literal integer member class",
+                    provenance=_LateDerived(sources),
+                )
+                class_cell = late_book.latest_ref(
+                    _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, target_id),
+                )
+                linked_value_type_source_cells_by_graph.setdefault(
+                    id(graph_obj), {},
+                )[target_id] = (class_cell, *sources)
+                arms = _physical_type_arms(graph_obj, target_id, contract)
+                if (
+                    len(arms) != 1 or arms[0].identity != identity
+                    or arms[0].storage != "scalar"
+                    or arms[0].dtype != "int64" or arms[0].rank != 0
+                    or arms[0].metadata_state != "static"
+                ):
+                    raise ValueError(
+                        "projected literal integer ABI changed after preflight"
+                    )
+                fact = _LateValueTypeABIFact((identity,), (), arms)
+                late_book.post(
+                    _LATE_VALUE_TYPE_ABI,
+                    (tuple(late_type_scope), target_id), fact,
+                    stage=SHELL_HANDOFF,
+                    provenance=_LateDerived((class_cell, *sources)),
+                    mode=Mode.CONCORD,
+                )
+                native_value_type_abi[target_id] = fact
+                graph_obj.graph.setdefault("linked_value_abi", {})[
+                    target_id
+                ] = contract
+
             projected_bindings = tuple(
                 (int(source), int(target), int(ordinal))
                 for source, target, _, ordinal in control.projected_iterable_bindings
@@ -33620,6 +33712,171 @@ def _class_surface_ssa_program(
                     )
                     native_value_type_abi[target] = fact
                     graph_obj.graph.setdefault("linked_value_abi", {})[target] = contract
+
+                # A positional member becomes a typed tensor only at this
+                # handoff. Its source Indexed readers were visited by the
+                # earlier numeric class pass before that member was typed.
+                # Reuse the incumbent one-axis descriptor and the authored
+                # __getitem__ declaration for only exact reads of these
+                # newly settled member values.
+                from .concordance_declarations import (
+                    PROCESS_GRAPH_OPERANDS as _LATE_PROCESS_GRAPH_OPERANDS,
+                )
+                from .identity_concordance import (
+                    SHAPE_STATE_PAGE as _LATE_SHAPE_STATE_PAGE,
+                    shape_scope_of as _late_shape_scope_of,
+                )
+                from ..common.tensors.abstraction import AbstractTensor as _LateAbstractTensor
+                from ..common.tensors.topological_reducer import (
+                    _static_symbol_definition_cell as _late_static_definition,
+                )
+
+                indexed_owner = planned_process_graphs_by_graph.get(id(graph_obj))
+                getitem_source = _late_static_definition(_LateAbstractTensor.__getitem__)
+                settled_targets = {
+                    int(target) for _source, target, _ordinal in projected_bindings
+                    if int(target) in native_value_type_abi
+                }
+                if indexed_owner is not None and getitem_source is not None:
+                    for indexed_id, indexed_data in graph_obj.nodes(data=True):
+                        if str(indexed_data.get("type") or "") != "Indexed":
+                            continue
+                        parent_ids = tuple(indexed_data.get("parents") or ())
+                        if len(parent_ids) != 2 or {role for _, role in parent_ids} != {"base", "index"}:
+                            continue
+                        parents = {role: int(value) for value, role in parent_ids}
+                        base_id, selector_id = parents["base"], parents["index"]
+                        result_id = int(indexed_data.get("value_id", indexed_id))
+                        if base_id not in settled_targets or result_id in native_value_type_abi:
+                            continue
+                        base_cell = late_book.latest_ref(
+                            _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, base_id),
+                        )
+                        selector_cell = late_book.latest_ref(
+                            _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, selector_id),
+                        )
+                        base_abi = late_book.latest_ref(
+                            _LATE_VALUE_TYPE_ABI, (tuple(late_type_scope), base_id),
+                        )
+                        selector_abi = late_book.latest_ref(
+                            _LATE_VALUE_TYPE_ABI, (tuple(late_type_scope), selector_id),
+                        )
+                        output_cell = _identity_cell(graph_obj, result_id)
+                        selector_source = _identity_cell(graph_obj, selector_id)
+                        operand_cell = late_book.latest_ref(
+                            _LATE_PROCESS_GRAPH_OPERANDS,
+                            (tuple(late_type_scope), result_id),
+                        )
+                        if any(cell is None for cell in (
+                            base_cell, selector_cell, base_abi, selector_abi,
+                            output_cell, selector_source, operand_cell,
+                        )):
+                            continue
+                        selector_arms = tuple(
+                            late_book.page(_LATE_VALUE_TYPE_ABI).cell(
+                                selector_abi.row, selector_abi.column,
+                            ).physical_alternatives
+                        )
+                        if (
+                            len(selector_arms) != 1
+                            or selector_arms[0].identity != "src.common.tensors.abstraction.AbstractTensor"
+                            or selector_arms[0].storage != "span"
+                            or selector_arms[0].dtype != "int64"
+                            or selector_arms[0].rank != 1
+                            or selector_arms[0].metadata_state != "dynamic"
+                        ):
+                            continue
+                        if any(
+                            late_book.page(_LATE_SOURCE_VALUE_CLASS).cell(
+                                cell.row, cell.column,
+                            )[0] != "src.common.tensors.abstraction.AbstractTensor"
+                            for cell in (base_cell, selector_cell)
+                        ):
+                            continue
+                        operands = late_book.page(_LATE_PROCESS_GRAPH_OPERANDS).cell(
+                            operand_cell.row, operand_cell.column,
+                        )
+                        if set(operands) != {
+                            (_identity_cell(graph_obj, base_id), "base"),
+                            (selector_source, "index"),
+                        }:
+                            continue
+                        base_descriptor = _tensor_descriptor(indexed_owner, base_id)
+                        selector_descriptor = _tensor_descriptor(indexed_owner, selector_id)
+                        result_descriptor = _tensor_descriptor(indexed_owner, result_id)
+                        if any(descriptor is None for descriptor in (
+                            base_descriptor, selector_descriptor, result_descriptor,
+                        )):
+                            continue
+                        if any(
+                            descriptor.get("dtype") != "int64"
+                            or int(descriptor.get("rank", 0)) != 1
+                            or tuple(descriptor.get("shape") or ()) != ()
+                            or descriptor.get("metadata_state") != "dynamic"
+                            for descriptor in (
+                                base_descriptor, selector_descriptor, result_descriptor,
+                            )
+                        ):
+                            continue
+                        state_cell = late_book.latest_ref(
+                            _LATE_SHAPE_STATE_PAGE,
+                            (_late_shape_scope_of(indexed_owner), result_id),
+                        )
+                        if state_cell is None:
+                            continue
+                        identity = "src.common.tensors.abstraction.AbstractTensor"
+                        sources = tuple(dict.fromkeys((
+                            output_cell, operand_cell, base_cell, selector_cell,
+                            base_abi, selector_abi, selector_source, state_cell, getitem_source,
+                        )))
+                        contract = {
+                            "python_type": identity, "storage": "span",
+                            "dtype": "int64", "rank": 1, "shape": (),
+                            "metadata_state": "dynamic",
+                        }
+                        preflight_arms = _physical_type_arms(
+                            graph_obj, result_id, contract,
+                        )
+                        if (
+                            len(preflight_arms) != 1
+                            or preflight_arms[0].identity != identity
+                            or preflight_arms[0].storage != "span"
+                            or preflight_arms[0].rank != 1
+                            or preflight_arms[0].dtype != "int64"
+                            or preflight_arms[0].metadata_state != "dynamic"
+                        ):
+                            continue
+                        _concord_source_value_class(
+                            late_numeric_scope, result_id, identity,
+                            source="positional tensor indexed result class",
+                            provenance=_LateDerived(sources),
+                        )
+                        class_cell = late_book.latest_ref(
+                            _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, result_id),
+                        )
+                        linked_value_type_source_cells_by_graph.setdefault(
+                            id(graph_obj), {},
+                        )[result_id] = (class_cell, *sources)
+                        arms = _physical_type_arms(graph_obj, result_id, contract)
+                        if (
+                            len(arms) != 1 or arms[0].identity != identity
+                            or arms[0].storage != "span" or arms[0].rank != 1
+                            or arms[0].dtype != "int64"
+                            or arms[0].metadata_state != "dynamic"
+                        ):
+                            raise ValueError(
+                                "positional indexed ABI changed after preflight"
+                            )
+                        fact = _LateValueTypeABIFact((identity,), (), arms)
+                        late_book.post(
+                            _LATE_VALUE_TYPE_ABI,
+                            (tuple(late_type_scope), result_id), fact,
+                            stage=SHELL_HANDOFF,
+                            provenance=_LateDerived((class_cell, *sources)),
+                            mode=Mode.CONCORD,
+                        )
+                        native_value_type_abi[result_id] = fact
+                        graph_obj.graph.setdefault("linked_value_abi", {})[result_id] = contract
 
             for sequence_id, _policy, _columns, _writable in (
                 sequence_declarations
