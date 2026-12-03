@@ -80,3 +80,74 @@ def root(axes, points):
             np.asarray(execution.buffers[output]).item(), expected,
             rtol=1e-6, atol=1e-5,
         )
+
+
+def test_native_nested_interval_uses_span_length_as_loop_bound(tmp_path):
+    source = """def root(axes, points):
+    total = axes[0,0] * 0.0
+    for a, b, c in axes:
+        unit = (a, b, c)
+        def interval(points):
+            low = high = points[0,0]*unit[0] + points[0,1]*unit[1] + points[0,2]*unit[2]
+            for index in range(1, len(points)):
+                projection = points[index,0]*unit[0] + points[index,1]*unit[1] + points[index,2]*unit[2]
+                low = T.where(projection < low, projection, low)
+                high = T.where(projection > high, projection, high)
+            return high - low
+        total = total + interval(points)
+    return total
+"""
+    contract = ExtractionContract(
+        Path(__file__).resolve().parents[1] / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "root", "parameter": name, "storage": "span",
+             "dtype": "float32", "rank": 2, "shape": [count, 3],
+             "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+            for name, count in (("axes", 4), ("points", 8))
+        ],
+    })
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "root", name="native_nested_interval_span_len",
+        extraction_contract=contract, python_bindings={"T": AbstractTensor},
+        runtime_closure_only=True,
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        progress=lambda _: None, progress_bars=False,
+    )
+    callee = next(
+        function for name, function in module.functions.items()
+        if "__interval__specialized_" in name and "__planned_region_" not in name
+    )
+    assert any(
+        instruction.attributes.get("tensor_operation") == "extent"
+        for instruction in callee.blocks["entry"].instrs
+    )
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, [str(shortfall) for shortfall in artifact.shortfalls]
+    native = compile_artifact(artifact, directory=tmp_path)
+    root = module.functions[exports[0]]
+    ids = dict(root.metadata["parameter_names"])
+    output, = (
+        value.id
+        for block in root.blocks.values()
+        for instruction in block.instrs
+        if str(instruction.op) == "Ret"
+        for value in instruction.args
+    )
+    axes = np.asarray([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0]], np.float32)
+    for points in (
+        np.asarray([[0, 0, 0], [1, 0, 0], [0, 2, 0], [0, 0, 3],
+                    [4, 5, 6], [-1, 2, 0], [2, -3, 1], [1, 2, 3]], np.float32),
+        np.asarray([[90, 90, 90], [0, 3, 0], [4, 0, 0], [0, 0, -2],
+                    [1, 2, 3], [5, -1, 0], [0, 4, 1], [-3, 1, 2]], np.float32),
+    ):
+        execution = prepare_artifact_execution(
+            native, {ids["axes"]: axes, ids["points"]: points}
+        ).run()
+        projections = axes @ points.T
+        expected = float(np.sum(np.max(projections, axis=1) -
+                                np.min(projections, axis=1)))
+        np.testing.assert_allclose(
+            np.asarray(execution.buffers[output]).item(), expected,
+            rtol=1e-6, atol=1e-5,
+        )
