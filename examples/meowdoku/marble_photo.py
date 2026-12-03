@@ -356,6 +356,7 @@ def calibration_modes(spectral_root: Path = SPECTRAL_ROOT) -> dict:
     return {"schema": "studio-calibration-modes-v1", "modes": module.calibration_modes_manifest("marble-studio")}
 
 
+@lru_cache(maxsize=4)
 def _tile_contract(root):
     path = Path(root) / "camera_designer" / "marble_tiles.py"
     spec = importlib.util.spec_from_file_location("studio_source_tile_contract", path)

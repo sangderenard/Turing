@@ -32,9 +32,26 @@ def test_modes_are_the_registry_studio_surface():
 
 def test_jobs_accept_only_registered_modes():
     _modes()
-    source = (ROOT / "examples" / "meowdoku" / "marble_photo.py").read_text(encoding="utf-8")
-    assert '"calibration_mode": calibration_mode' in source
-    # The job check is the registry's key set.
-    known = {mode["calibration_mode"] for mode in calibration_modes(SPECTRAL)["modes"]}
-    assert "studio-lines" in known and "off" not in known
+    saved = {"digest": "a" * 64, "geometry_sha256": "b" * 64, "physical": {"radius-mm": 10}}
+    config = lambda **kw: marble_photo._config({"object_digest": saved["digest"], "transport": "fixed:3", **kw}, saved, SPECTRAL)[0]
+    assert config(calibration_mode="studio-lines")["calibration_mode"] == "studio-lines"
+    assert "calibration_mode" not in config()
+    for bad in ("off", 3, ""):
+        with pytest.raises(PhotoError, match="calibration_mode must be one of"):
+            config(calibration_mode=bad)
 
+
+def test_tile_contract_is_loaded_once_per_root(monkeypatch):
+    # 588ae938 moved the decorator to calibration_modes and left _tile_contract uncached
+    # (review 21575f9f, codex): a repeated lookup of one root must execute marble_tiles.py once.
+    marble_photo._tile_contract.cache_clear()
+    executed = []
+    real = marble_photo.importlib.util.spec_from_file_location
+    def counting(name, path, *args, **kwargs):
+        if name == "studio_source_tile_contract":
+            executed.append(path)
+        return real(name, path, *args, **kwargs)
+    monkeypatch.setattr(marble_photo.importlib.util, "spec_from_file_location", counting)
+    first = marble_photo._tile_contract(str(SPECTRAL))
+    assert marble_photo._tile_contract(str(SPECTRAL)) is first
+    assert len(executed) == 1
