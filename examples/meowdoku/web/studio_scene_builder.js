@@ -26,6 +26,15 @@ import {validateStudioLighting} from './marble_studio_lighting.js';
 import {studioLightingFields} from './studio_lighting_fields.js';
 import {RESPONSE_INFORMATION,fixtureResponseLineage} from './marble_response_lineage.js';
 import {hexToLinearRgb} from './colour_encoding.js';
+import {solidifySheet} from './marble_sheet_thickness.js';
+
+// Two sides plus thickness: fixture housings and shrouds are sheet metal, not zero-thickness
+// sheets. The authored (inner, reflecting) surface stays where it was; the shell grows outward.
+export const FIXTURE_SHEET_THICKNESS_MM=1;
+export function fixtureSheetThickness(unitMm){
+  if(!(typeof unitMm==='number'&&Number.isFinite(unitMm)&&unitMm>0))throw RangeError('Fixture sheet thickness needs a positive Studio unit in millimetres');
+  return FIXTURE_SHEET_THICKNESS_MM/unitMm;
+}
 // Filter pickers are sRGB-encoded; light colours are linear (colour_encoding.js).
 const rgb = hexToLinearRgb;
 
@@ -171,7 +180,7 @@ export function snootTube(center, dir, radius, length, materialId, groupId=0, se
 // exported for chess/wordle tiles, assets.meshes) placed at a world
 // position, for marking fixture coordinates directly in the scene instead
 // of guessing from screenshots.
-export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subjectPosition=[0,0,0],solo=null,emissionProfiles=null}) {
+export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subjectPosition=[0,0,0],solo=null,emissionProfiles=null,unitMm=null}) {
   const FIXTURE_MAT_BASE=fixtureMaterialBase,control=id=>lighting.controls[id];
   const keyMagX=Math.abs(+control("light-x")/100), keyY=+control("light-y")/100, keyZ=+control("light-z")/100;
   const keyLeft=[-keyMagX, keyY, keyZ], keyRight=[keyMagX, keyY, keyZ];
@@ -219,6 +228,8 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
   const sizes=lighting.fixtureSizes??defaultFixtureSizes();
   fixtureRoles=applyFixtureSizes(fixtureRoles,sizes);
   fixtureRoles=applyLightTools(fixtureRoles,lighting.lightTools??defaultLightTools(sizes),sizes,keyShape);
+  // Every consumer of the roles (Phong, ray photo, placement, light stands) builds the same solid shells.
+  if(unitMm!==null){const sheetThickness=fixtureSheetThickness(unitMm);fixtureRoles=fixtureRoles.map(role=>({...role,sheetThickness}));}
   if (lighting.poses) {
     const poses=resolveLightingPoses(lighting.poses,STUDIO_LIGHTS.map(light=>light.id),subjectPosition);
     for (const [i,role] of fixtureRoles.entries()) {
@@ -256,18 +267,26 @@ export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}
     // actual containing body, not a bigger disk floating in the same
     // emission lobe.
     const depth=role.housingDepth??size*1.4;
+    // Sheet-metal thickness (Studio units) and the cavity point the inner surface faces: a point on
+    // the axis `back` units behind the opening (negative: in front of it, inside a shroud).
+    const thick=role.sheetThickness??0,cavity=back=>role.pos.map((v,i)=>v-role.dir[i]*back/2);
     // quadFace/circleFace historically wound opposite their explicit normals.
     // Spectral derives emission direction from winding, not those normals:
     // swap emitter vertices so all ten photo sources face their authored aim.
     // Positions, materials, powers and the non-emissive housing stay unchanged.
     if (role.round) {
-      const housingStart=faces.length;
-      faces.push(...tubeHousing(role.pos, role.dir, role.radius*1.25, depth, housingMat, role.mat));
-      describe("housing/back",housingStart,12,"circleFace","triangle-fan",
-        {center:role.pos.map((v,i)=>v+role.dir[i]*(-depth)),dir:role.dir,radius:role.radius*1.25,segments:12});
-      for(let i=0;i<12;i++)describe(`housing/wall-${i}`,housingStart+12+i*2,2,"tubeHousing/rim","quad-strip");
-      if(onPart)componentGroups.push({id:"housing",firstTriangle:housingStart-first,triangleCount:36,sourceConstruction:"tubeHousing",
-        intendedShape:"open-front-polygonal-tube",constructionArguments:{center:role.pos,dir:role.dir,radius:role.radius*1.25,depth,segments:12},
+      const housingStart=faces.length,housing=tubeHousing(role.pos, role.dir, role.radius*1.25, depth, housingMat, role.mat);
+      if(thick){
+        faces.push(...solidifySheet(housing,{thickness:thick,inside:cavity(depth)}));
+        describe("housing/solid",housingStart,faces.length-housingStart,"solidifySheet(tubeHousing)","solid-open-front-polygonal-tube");
+      }else{
+        faces.push(...housing);
+        describe("housing/back",housingStart,12,"circleFace","triangle-fan",
+          {center:role.pos.map((v,i)=>v+role.dir[i]*(-depth)),dir:role.dir,radius:role.radius*1.25,segments:12});
+        for(let i=0;i<12;i++)describe(`housing/wall-${i}`,housingStart+12+i*2,2,"tubeHousing/rim","quad-strip");
+      }
+      if(onPart)componentGroups.push({id:"housing",firstTriangle:housingStart-first,triangleCount:faces.length-housingStart,sourceConstruction:thick?"solidifySheet(tubeHousing)":"tubeHousing",
+        intendedShape:thick?"solid-open-front-polygonal-tube":"open-front-polygonal-tube",constructionArguments:{center:role.pos,dir:role.dir,radius:role.radius*1.25,depth,segments:12,...(thick?{thickness:thick}:{})},
         contactAdmission:"unverified"});
       const emitter=circleFace(role.pos, role.dir, role.radius, role.mat, 12, role.mat);
       const emitterStart=faces.length;
@@ -277,24 +296,34 @@ export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}
         const shroudStart=faces.length,radius=role.shroudRadius??role.radius*1.1,length=role.shroudLength??size*2.2;
         const offset=role.shroudOffset??0,exitRadius=role.shroudExitRadius??radius;
         // An axial mount extension is a real opaque collar, not an open gap.
-        if(offset>0){
-          faces.push(...snootTube(role.pos,role.dir,radius,offset,housingMat,role.mat));
-          for(let i=0;i<12;i++)describe(`shroud/mount-wall-${i}`,shroudStart+i*2,2,"snootTube/rim","quad-strip");
+        const mount=offset>0?snootTube(role.pos,role.dir,radius,offset,housingMat,role.mat):[];
+        const center=offset>0?role.pos.map((v,i)=>v+role.dir[i]*offset):role.pos;
+        const taper=snootTube(center,role.dir,radius,length,housingMat,role.mat,12,exitRadius);
+        if(thick){
+          faces.push(...solidifySheet([...mount,...taper],{thickness:thick,inside:cavity(-(offset+length))}));
+          describe("shroud/solid",shroudStart,faces.length-shroudStart,"solidifySheet(snootTube)","solid-open-ended-polygonal-tube");
+        }else{
+          faces.push(...mount);
+          for(let i=0;i<mount.length/2;i++)describe(`shroud/mount-wall-${i}`,shroudStart+i*2,2,"snootTube/rim","quad-strip");
+          const taperStart=faces.length;faces.push(...taper);
+          for(let i=0;i<12;i++)describe(`shroud/wall-${i}`,taperStart+i*2,2,"snootTube/rim","quad-strip");
         }
-        const center=offset>0?role.pos.map((v,i)=>v+role.dir[i]*offset):role.pos,taperStart=faces.length;
-        faces.push(...snootTube(center,role.dir,radius,length,housingMat,role.mat,12,exitRadius));
-        for(let i=0;i<12;i++)describe(`shroud/wall-${i}`,taperStart+i*2,2,"snootTube/rim","quad-strip");
-        if(onPart)componentGroups.push({id:"shroud",firstTriangle:shroudStart-first,triangleCount:faces.length-shroudStart,sourceConstruction:"snootTube",
-          intendedShape:exitRadius===radius?"open-ended-polygonal-tube":"open-ended-polygonal-frustum",constructionArguments:{center:role.pos,dir:role.dir,radius,
-            length,offset,exitRadius,segments:12,toolId:role.shroudToolId},contactAdmission:"unverified"});
+        if(onPart)componentGroups.push({id:"shroud",firstTriangle:shroudStart-first,triangleCount:faces.length-shroudStart,sourceConstruction:thick?"solidifySheet(snootTube)":"snootTube",
+          intendedShape:(thick?"solid-":"")+(exitRadius===radius?"open-ended-polygonal-tube":"open-ended-polygonal-frustum"),constructionArguments:{center:role.pos,dir:role.dir,radius,
+            length,offset,exitRadius,segments:12,toolId:role.shroudToolId,...(thick?{thickness:thick}:{})},contactAdmission:"unverified"});
       }
     } else {
-      const housingStart=faces.length;
-      faces.push(...boxHousing(role.pos, role.dir, role.halfW*1.25, role.halfH*1.25, depth, housingMat, role.mat));
-      for(const [i,name]of ["back","right","left","top","bottom"].entries())
-        describe(`housing/${name}`,housingStart+i*2,2,"boxHousing/face","quad-sheet");
-      if(onPart)componentGroups.push({id:"housing",firstTriangle:housingStart-first,triangleCount:10,sourceConstruction:"boxHousing",
-        intendedShape:"open-front-box",constructionArguments:{center:role.pos,dir:role.dir,halfW:role.halfW*1.25,halfH:role.halfH*1.25,depth},
+      const housingStart=faces.length,housing=boxHousing(role.pos, role.dir, role.halfW*1.25, role.halfH*1.25, depth, housingMat, role.mat);
+      if(thick){
+        faces.push(...solidifySheet(housing,{thickness:thick,inside:cavity(depth)}));
+        describe("housing/solid",housingStart,faces.length-housingStart,"solidifySheet(boxHousing)","solid-open-front-box");
+      }else{
+        faces.push(...housing);
+        for(const [i,name]of ["back","right","left","top","bottom"].entries())
+          describe(`housing/${name}`,housingStart+i*2,2,"boxHousing/face","quad-sheet");
+      }
+      if(onPart)componentGroups.push({id:"housing",firstTriangle:housingStart-first,triangleCount:faces.length-housingStart,sourceConstruction:thick?"solidifySheet(boxHousing)":"boxHousing",
+        intendedShape:thick?"solid-open-front-box":"open-front-box",constructionArguments:{center:role.pos,dir:role.dir,halfW:role.halfW*1.25,halfH:role.halfH*1.25,depth,...(thick?{thickness:thick}:{})},
         contactAdmission:"unverified"});
       const emitter=quadFace(role.pos, role.dir, role.halfW, role.halfH, role.mat, role.mat);
       const emitterStart=faces.length;
@@ -373,7 +402,8 @@ export const STUDIO_SCENE_PART_GROUP=Object.freeze({
 export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,importedScene=null}) {
   const {ids,pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
   const FIXTURE_HOUSING_MAT=FIXTURE_MAT_BASE+STUDIO_LIGHTS.length;
-  const {fixtureRoles,roleColor,roleStrength}=computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition:subject.subjectCenter,solo,emissionProfiles:shopEmissionProfiles});
+  const {fixtureRoles,roleColor,roleStrength}=computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition:subject.subjectCenter,solo,emissionProfiles:shopEmissionProfiles,
+    unitMm:geometrySubject.unitM*1000});
   const geometry=createStudioSceneGeometry({lighting,materials,subject,geometrySubject,importedScene});
   const parts=[];
   const collect=(group,prefix,builder,sourcePrefix)=>{

@@ -24,7 +24,7 @@ const contract=sceneMaterialEngineContract({...opts,engines:auto});
 assert.deepEqual(contract.groups.map(g=>g.engine),['dielectric','dielectric'],'auto is sent as Dielectric so metals take the conductor path');
 assert.equal(contract.volumes.length,5,'qualifying table glass still becomes volumes');
 const warnings=sceneMaterialEngineWarnings({...opts,engines:auto});
-assert.ok(warnings.some(w=>/open or mixed-material glass: stays Legacy/.test(w.reason)),'mixed gobo glass is reported, not thrown');
+assert.ok(warnings.some(w=>/^mixed-material glass: stays Legacy/.test(w.reason)),'mixed gobo glass is reported, not thrown');
 assert.ok(warnings.some(w=>w.part==='brass wall'&&/partly metallic/.test(w.reason)));
 assert.ok(!warnings.some(w=>w.part==='gold wall'),'a full metal under auto is on the conductor path');
 const legacy=sceneMaterialEngineWarnings({...opts,parts:parts,engines:{version:1,stage:'legacy',room:'legacy'}});

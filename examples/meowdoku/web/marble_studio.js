@@ -1365,7 +1365,11 @@ async function startFabricMotion(){
 function computeFixtureRoles(subjectPosition = [0,0,0], strengthChannel = "studio", poseOverride = null, sizeOverride = null, toolsOverride = null) {
   const lighting={...studioBuilderLighting(strengthChannel)};
   if(poseOverride)lighting.poses=poseOverride;if(sizeOverride)lighting.fixtureSizes=sizeOverride;if(toolsOverride)lighting.lightTools=toolsOverride;
-  return computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition,solo:studioLighting?.strengths.getSolo?.(strengthChannel),emissionProfiles:shopEmissionProfiles});
+  // The same Studio unit as createStudioSceneGeometry's geometrySubject, so Phong and the ray photo
+  // build the same sheet-metal shells (a partly typed radius keeps the last valid unit).
+  let unitMm;try{unitMm=studioSubjectTransform(false,strengthChannel).unitM*1000;}catch{unitMm=(lastPreviewSubjectTransform?.unitM??NaN)*1000;}
+  return computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition,solo:studioLighting?.strengths.getSolo?.(strengthChannel),emissionProfiles:shopEmissionProfiles,
+    unitMm:Number.isFinite(unitMm)&&unitMm>0?unitMm:null});
 }
 // Pure (no WebGL calls) fixture mesh builder: the real 3D housing (box or
 // tube) plus the glowing panel/disc face for each role, shared by frame()'s

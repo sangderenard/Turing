@@ -69,7 +69,7 @@ function sceneMaterialEngines({engines,parts,materialIndex,pbr,getOpticalRecord}
       for(const id of transmissive)warnings.push({part:label(part),material:id,reason:'glass on the Legacy engine: no dielectric volume'});
     if(engine==='auto'&&transmissive.length) {
       const id=materials[0],r=getOpticalRecord?.(id);
-      const why=!part.closed||materials.length!==1?'open or mixed-material glass':!r?'no internal transmittance entered':null;
+      const why=!part.closed?'open glass sheet with no thickness':materials.length!==1?'mixed-material glass':!r?'no internal transmittance entered':null;
       let failed=why;
       if(!failed){const {ior,...record}=r;
         try{authoredOpticalMedia([{...record,material:materialIndex.get(id)}],{regions:[{material:materialIndex.get(id)}]});}
@@ -78,7 +78,7 @@ function sceneMaterialEngines({engines,parts,materialIndex,pbr,getOpticalRecord}
     }
     if(group.engine==='dielectric'&&transmissive.length) {
       if(!part.closed||materials.length!==1)
-        throw new Error(`${part.label??part.id}: Dielectric needs a closed, single-material volume. Open sheets and mixed-material solids cannot silently use Legacy.`);
+        throw new Error(`${part.label??part.id}: Dielectric needs a closed, single-material volume; `+(part.closed?'mixed-material solids':'an open sheet has no inside, so give it two sides and a thickness (marble_sheet_thickness.js). Open sheets')+' cannot silently use Legacy.');
       const id=materials[0],local=materialIndex.get(id),r=getOpticalRecord?.(id);
       if(!r)throw new Error(`${part.label??part.id}: enter internal transmittance and reference thickness in the shared material editor before Dielectric capture.`);
       const {ior,...record}=r;
