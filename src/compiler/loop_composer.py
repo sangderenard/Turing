@@ -6274,10 +6274,18 @@ def analyze_shader_loop_reductions(
         # declared tensor span.  The builtin call's result is not a root
         # scalar: read the span's existing iterable extent in the preheader.
         # Other len() receivers keep their incumbent control binding.
+        attributes = data.get("attributes") or {}
+        identity_program = attributes.get("python_identity_program") or {}
         if (
             data.get("type") == "Call"
-            and (data.get("attributes") or {}).get("extraction_identity")
-            == "builtins.len"
+            and (
+                attributes.get("extraction_identity") == "builtins.len"
+                or (
+                    attributes.get("python_replacement_kind") == "program"
+                    and identity_program.get("kind") == "program"
+                    and tuple(identity_program.get("identities") or ())
+                    == ("builtins.len",))
+            )
             and len(parents) == 2
         ):
             arguments = [
