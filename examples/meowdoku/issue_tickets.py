@@ -211,7 +211,12 @@ class Service:
             row.pop('request_digest');row.pop('client_key')
             row['diagnostics']=json.loads(row['diagnostics'])
             row['assignees']=self.assignees(db,ticket_id)
-            events=db.execute('SELECT actor_id,created_at,status,note,version FROM issue_ticket_events WHERE ticket_id=? AND (? IS NULL OR version<?) ORDER BY version DESC LIMIT 21',(ticket_id,before_version,before_version)).fetchall()
+            # Name the actor: the history is read by people, and the page showed "account 5".
+            # Only the owner, an assigned operator (already named in the ticket team) or an
+            # administrator can write an event, and each reader may already see the ticket.
+            events=db.execute('SELECT e.actor_id,users.username AS actor_username,e.created_at,e.status,e.note,e.version '
+                              'FROM issue_ticket_events AS e LEFT JOIN users ON users.id=e.actor_id '
+                              'WHERE e.ticket_id=? AND (? IS NULL OR e.version<?) ORDER BY e.version DESC LIMIT 21',(ticket_id,before_version,before_version)).fetchall()
             row['events']=[dict(r) for r in reversed(events[:20])]
             row['next_before_version']=events[19]['version'] if len(events)>20 else None
             return {'ticket':row,'can_review_all':admin,'can_assign':admin,'max_assignees':MAX_ASSIGNEES}
