@@ -119,8 +119,9 @@ export async function detectCalibrationQr(image,photoUrl=null) {
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({digest:query.get('digest'),name:query.get('name'),
         lane:Number(query.get('lane')??0),modules})});
-    const result=await response.json();
-    if(!response.ok)throw Error(result.error||`QR registration HTTP ${response.status}`);
+    let result;try{result=await response.json();}catch{if(response.ok)throw Error('QR registration answer was not JSON');result={};}
+    if(!response.ok)throw Error(result?.error||`QR registration HTTP ${response.status}`);
+    if(!result||typeof result!=='object'||Array.isArray(result))throw Error('QR registration answer was empty');
     return result.corners;
   }
   if(typeof BarcodeDetector==='undefined')throw Error('The Phong canvas needs browser QR detection');
