@@ -36852,6 +36852,23 @@ def _fold_callsite_structural_values(
                                 int(descriptor.get("rank") or 0)
                                 for descriptor in parent_descriptors
                             )
+                            # A rank-zero tensor still follows tensor weak-
+                            # scalar promotion. Only proven Python scalar
+                            # values use the host arithmetic width rule.
+                            and all(
+                                isinstance(source_class, tuple)
+                                and source_class
+                                and str(source_class[0]) in {
+                                    "builtins.bool", "builtins.int",
+                                    "builtins.float",
+                                }
+                                for parent in numerical_parents
+                                for source_class in (
+                                    source_value_class_page.latest((
+                                        source_value_class_scope, parent,
+                                    )),
+                                )
+                            )
                             and semantic_operation
                             not in comparison_operations
                             and operation in {
