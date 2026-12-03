@@ -526,6 +526,7 @@ function mountRadio(wrap, host, canControl = false) {
       try { data = await response.json(); }
       catch { if (response.ok) throw new Error("The playlist queue answer was unreadable; check the job before retrying"); data = {}; }
       if (!response.ok) throw new Error(data?.error || "HTTP " + response.status);
+      if (!data || typeof data !== "object") throw new Error("The playlist queue answer was unreadable; check the job before retrying");
       sunoBusy = false;
       showSunoJob(data.job);
       clearTimeout(sunoTimer); pollSunoJob(generation);
