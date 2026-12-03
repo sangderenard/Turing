@@ -262,3 +262,90 @@ int main(void) {
     # shifted; an out-of-range codepoint and a length that cannot be
     # allocated take the failed path.
     assert completed.stdout.split() == ["len=7", "count=1", "bad=0", "huge=0"]
+
+
+def test_private_cpython_adapter_refuses_a_tensor_region_result_without_a_carrier():
+    # Case 9b4f2402: the scalar fall-through would read the returned tensor
+    # with PyLong_AsLongLong; a tensor_region result is refused by name.
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    with pytest.raises(ValueError, match="no carrier for a tensor_region result yet"):
+        emit_private_cpython_adapter(({
+            "symbol": "load_thunk",
+            "identity": "src.common.tensors.compression.tensor_payload.load",
+            "argument_dtypes": ["int64"],
+            "argument_sequences": [{"position": 0, "encoding": "unicode-codepoints"}],
+            "result_dtype": "tensor_region",
+            "result_element_dtype": "float64",
+        },), runtime_dll="python311.dll")
+
+
+def test_compiled_tensor_region_handle_reads_load_into_handles(tmp_path):
+    # Case 9b4f2402 piece 1b-ii: the handle load_into writes
+    # (rank, *extents, *c_strides(extents)) becomes (shape, element_count)
+    # only when it matches the stated rank, the C order and the capacity.
+    import shutil
+    import subprocess
+
+    from src.common.tensors.compression.tensor_payload import c_strides, region_length
+    from src.compiler.cpython_runtime import tensor_region_handle_c
+
+    compiler = shutil.which("gcc")
+    if compiler is None:
+        pytest.skip("needs gcc")
+    big = 1 << 62
+    accepted = [(3, 4), (0, 5), (2, 1, 3), (), (7,), (1, 1, 1, 1)]
+    cases = [
+        # (label, stated rank, handle, capacity)
+        *(
+            (f"ok{index}", len(shape), [len(shape), *shape, *c_strides(shape)],
+             region_length(shape))
+            for index, shape in enumerate(accepted)
+        ),
+        ("rank", 2, [3, 3, 4, 1, 4, 4, 1], 48),
+        ("fortran", 2, [2, 3, 4, 1, 3], 12),
+        ("capacity", 2, [2, 3, 4, 4, 1], 11),
+        ("negative", 2, [2, -3, 4, 4, 1], 12),
+        ("overflow", 2, [2, big, 4, 4, 1], big),
+        ("stride0", 2, [2, 0, 5, 0, 1], 0),
+    ]
+    lines = []
+    for label, rank, handle, capacity in cases:
+        values = ", ".join(f"{int(value)}LL" for value in handle)
+        lines.append(
+            "    { int64_t h[] = {" + values + "}; int64_t s[8] = {-7,-7,-7,-7,-7,-7,-7,-7}; int64_t n = -1;\n"
+            f"      int64_t st = turing_tensor_region_handle(h, {rank}, {capacity}LL, s, &n);\n"
+            f"      printf(\"{label} %lld %lld\", (long long)st, (long long)n);\n"
+            f"      for (int i = 0; i < {max(rank, 1)}; ++i) printf(\" %lld\", (long long)s[i]);\n"
+            "      printf(\"\\n\"); }"
+        )
+    source = tmp_path / "handle.c"
+    source.write_text(
+        "#include <stdint.h>\n#include <stdio.h>\n"
+        + tensor_region_handle_c()
+        + "\nint main(void) {\n" + "\n".join(lines) + "\n    return 0;\n}\n",
+        encoding="utf-8",
+    )
+    executable = tmp_path / "handle.exe"
+    subprocess.run(
+        [compiler, "-std=c11", "-Wall", "-Werror", "-O0", "-o", str(executable), str(source)],
+        check=True,
+    )
+    completed = subprocess.run([str(executable)], capture_output=True, text=True, timeout=60)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines() == [
+        "ok0 1 12 3 4",
+        "ok1 1 0 0 5",
+        "ok2 1 6 2 1 3",
+        "ok3 1 1 -7",
+        "ok4 1 7 7",
+        "ok5 1 1 1 1 1 1",
+        # Refused: shape untouched (-7), count 0.
+        "rank 3 0 -7 -7",
+        "fortran 3 0 -7 -7",
+        "capacity 3 0 -7 -7",
+        "negative 3 0 -7 -7",
+        "overflow 3 0 -7 -7",
+        "stride0 3 0 -7 -7",
+    ]

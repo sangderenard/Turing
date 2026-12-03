@@ -600,6 +600,61 @@ def _posix_cpython_loader(runtime_dll: str) -> tuple[str, ...]:
     )
 
 
+def tensor_region_handle_c() -> str:
+    """C helper: the handle ``tensor_payload.load_into`` filled, read back.
+
+    Case 9b4f2402, piece 1b-ii (design: PIECE 3 on the case).  A
+    ``tensor_region`` result is one dynamic SSATensorDescriptor: a region
+    arena, a shape arena of static rank R, a rank and an element count.  The
+    thunk calls ``load_into(path, region, handle)`` with ``strides=None``,
+    so the region is dense row-major, and keeps the handle
+    ``int64[1 + 2R]`` = ``rank, *extents, *c_strides(extents)`` as a local
+    buffer.  After status 1 this helper is the only reader of that buffer:
+
+    - ``handle[0]`` must be the rank the caller stated (R); a payload of
+      another rank is status 3, never reshaped or guessed;
+    - every extent must be >= 0, and their product (the element count) must
+      fit int64 and the region capacity the caller provided;
+    - the strides must be ``c_strides(extents)`` exactly (an extent of 0 or 1
+      steps by 1, as in tensor_payload.c_strides), since the descriptor's
+      layout is dense-row-major and carries no strides;
+    - only then are the extents copied into ``shape[0..R-1]`` and the count
+      into ``*element_count``; on status 3 the shape arena is untouched and
+      the count is 0.
+
+    The status values are tensor_payload's (1 complete, 3 failed).
+    """
+
+    return "\n".join((
+        "static int64_t turing_tensor_region_handle(",
+        "    const int64_t *handle, int64_t rank, int64_t capacity,",
+        "    int64_t *shape, int64_t *element_count) {",
+        "    int64_t axis, extent, count = 1, stride = 1;",
+        "    if (element_count != NULL) *element_count = 0;",
+        "    if (handle == NULL || element_count == NULL || (rank > 0 && shape == NULL)) return 3;",
+        "    if (rank < 0 || rank > (INT64_MAX - 1) / 2 || handle[0] != rank) return 3;",
+        "    for (axis = 0; axis < rank; ++axis) {",
+        "        extent = handle[1 + axis];",
+        "        if (extent < 0) return 3;",
+        "        if (count != 0 && extent != 0 && count > INT64_MAX / extent) return 3;",
+        "        count *= extent;",
+        "    }",
+        "    for (axis = rank - 1; axis >= 0; --axis) {",
+        "        extent = handle[1 + axis];",
+        "        if (handle[1 + rank + axis] != stride) return 3;",
+        "        if (axis > 0 && extent > 1) {",
+        "            if (stride > INT64_MAX / extent) return 3;",
+        "            stride *= extent;",
+        "        }",
+        "    }",
+        "    if (count > capacity) return 3;",
+        "    for (axis = 0; axis < rank; ++axis) shape[axis] = handle[1 + axis];",
+        "    *element_count = count;",
+        "    return 1;",
+        "}",
+    ))
+
+
 def emit_private_cpython_adapter(
     thunks: Iterable[Mapping[str, object]],
     *,
@@ -623,6 +678,16 @@ def emit_private_cpython_adapter(
         if positional_count < 0:
             raise ValueError(f"external thunk {symbol!r} has too many keyword names")
         result_dtype = str(thunk.get("result_dtype") or "opaque_ref")
+        # Case 9b4f2402: a ``tensor_region`` result is a region, a shape
+        # and a count (tensor_region_handle_c), not one scalar.  Until its
+        # carrier is emitted (piece 1b-ii), it is refused here; the scalar
+        # fall-through below would read the returned tensor with
+        # PyLong_AsLongLong and hand the caller a meaningless int.
+        if result_dtype == "tensor_region":
+            raise ValueError(
+                f"CPython external thunk {symbol!r} ({identity}) has no "
+                "carrier for a tensor_region result yet (case 9b4f2402)"
+            )
         # Program: ``tensor_payload.load(path)`` (case 9b4f2402), whose
         # receipt declares the path as a unicode-codepoints sequence.  Wrong
         # record: the Fortran caller passes a declared sequence argument as
