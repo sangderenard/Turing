@@ -539,6 +539,7 @@ async function storeObjectSnapshot({value}) {
   let result;try{result=await response.json();}catch{if(response.ok)throw new Error('save answer was not JSON');result={};}
   if(!response.ok)throw new Error(result?.error||`save HTTP ${response.status}`);
   if(!result||typeof result!=='object'||Array.isArray(result))throw new Error('save answer was empty');
+  if(typeof result.digest!=='string'||!result.digest)throw new Error('save answer had no digest');
   return result;
 }
 function acceptSavedObject(result,prepared) {
