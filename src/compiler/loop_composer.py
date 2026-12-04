@@ -2129,6 +2129,27 @@ def evaporate_unrolled_loops(
             for node_id in plan.loop.body_nodes
         ):
             continue
+        # Program: ``def bump(xs: list[int], n: int) -> None: for i in
+        # range(4): xs[i % 2] += n`` called as ``bump(xs, n)`` (corpus c375).
+        # Wrong record: an in-place store into a list the loop does not
+        # rebind (a formal, or any list whose store is no carried binding's
+        # update) is neither a carried value nor a state effect, so nothing
+        # seeded the store for cloning; the ancestry pruning then deleted the
+        # whole body, ``bump`` lowered to a bare ``Ret`` and the caller's
+        # call was dropped (1011 for -4995).  Rule: a loop whose body holds
+        # an indexed store that no carried binding owns is not unrolled; the
+        # retained loop runs the store where the body states it.
+        carried_store_updates = {
+            int(updated)
+            for _name, _initial, updated in plan.loop.carried_bindings
+        }
+        if any(
+            int(node_id) in graph.G
+            and graph.G.nodes[int(node_id)].get("type") == "IndexedStore"
+            and int(node_id) not in carried_store_updates
+            for node_id in plan.loop.body_nodes
+        ):
+            continue
         group = nested_groups.get(loop_id)
         if group is not None and plan is not group[0]:
             continue
