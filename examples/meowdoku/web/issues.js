@@ -146,6 +146,16 @@ async function show(id) {
   } catch (error) { if (generation === detailGeneration) { byId("detail").replaceChildren(el("p", error.message)); status(error.message); } }
 }
 
+// ?new=1 asks the page to open the form once. Leaving the form (submit or Cancel)
+// drops it, so a reload does not reopen the form; other parameters such as id stay.
+function consumeNewFlag() {
+  const url = new URL(location.href);
+  if (url.searchParams.get("new") === "1") {
+    url.searchParams.delete("new");
+    window.history.replaceState(window.history.state, "", url);
+  }
+}
+
 byId("create-form").onsubmit = async event => {
   event.preventDefault(); if (sending) return;
   const content = { title: byId("title").value, description: byId("description").value,
@@ -159,17 +169,13 @@ byId("create-form").onsubmit = async event => {
     const result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
-    const url = new URL(location.href);
-    if (url.searchParams.get("new") === "1") {
-      url.searchParams.delete("new");
-      window.history.replaceState(window.history.state, "", url);
-    }
+    consumeNewFlag();
     await load(); await show(result.id); status(`Ticket ${result.id} submitted.`);
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; }
   finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
 };
 byId("new-ticket").onclick = openForm;
-byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; byId("new-ticket").focus(); } };
+byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
 byId("refresh").onclick = async () => { await load(); if (selected) await show(selected); };
 byId("scope").onchange = byId("filter").onchange = () => load();
 byId("more").onclick = () => load(true);

@@ -54,6 +54,19 @@ class StudioWebExports(unittest.TestCase):
         self.assertIn("try { result = await response.json(); }", request)
         self.assertIn("HTTP ${response.status}", request)
 
+    def test_leaving_the_issue_form_drops_the_new_flag(self):
+        # ?new=1 opens the form once; after Submit or Cancel a reload must not reopen it,
+        # and only "new" is removed (id and other parameters stay).
+        source = (WEB / "issues.js").read_text(encoding="utf-8")
+        helper = source[source.index("function consumeNewFlag("):source.index('byId("create-form").onsubmit')]
+        self.assertIn('url.searchParams.delete("new")', helper)
+        self.assertIn("window.history.replaceState(", helper)
+        self.assertNotIn("searchParams.set(", helper)
+        submit = source[source.index('byId("create-form").onsubmit'):source.index('byId("new-ticket").onclick')]
+        self.assertIn("consumeNewFlag();", submit[:submit.index("catch (error)")])
+        cancel = source[source.index('byId("cancel").onclick'):source.index('byId("refresh").onclick')]
+        self.assertIn("consumeNewFlag();", cancel)
+
 
 if __name__ == "__main__":
     unittest.main()
