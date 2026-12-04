@@ -52123,7 +52123,44 @@ def _class_surface_ssa_program(
                 # tag formal is not frame storage; the call's tag is the
                 # subject actual's own (forwarded, remapped, or the exact
                 # constant), which native call linking binds.
-                pass
+                #
+                # Program: ``def f(n, fp: tuple[int, int] | None = None)``
+                # called as ``f(n)`` or ``f(n, None)`` (corpus c795, c796;
+                # issue cf3ca9ed).  Wrong record: the copy specialized for
+                # the None actual folded ``fp`` to a structural Constant
+                # None, so ``fp`` is no longer a formal and no actual
+                # carries its tag; the tag formal stayed unbound and the
+                # call was refused as ``unbound_callee_formal``, leaving
+                # its ``__plan_callsite_N__`` marker for C emission.  Rule:
+                # when the subject is not a formal and the callee's own
+                # graph proves it the constant None, the tag is that
+                # callee's recorded NoneType ordinal, nothing else.
+                tag_accounting = dict(value.accounting or {})
+                subject_id = int(tag_accounting["native_type_tag_for_value_id"])
+                none_ordinal = dict(
+                    tag_accounting.get("native_type_tags") or ()
+                ).get("builtins.NoneType")
+                subject_node = (
+                    None if child_graph is None
+                    else child_graph.nodes.get(subject_id)
+                )
+                if (
+                    none_ordinal is not None
+                    and subject_node is not None
+                    and str(subject_node.get("type")) in {
+                        "Constant", "Const", "const",
+                    }
+                    and (subject_node.get("attributes") or {}).get(
+                        "value", subject_node.get("constant"),
+                    ) is None
+                    and not any(
+                        int(formal.id) == subject_id
+                        for formal in callee_function.args
+                    )
+                ):
+                    frame_bindings.append((
+                        value_id, "default_literal", int(none_ordinal),
+                    ))
             elif "record_instance" in dict(value.accounting or {}):
                 # Storage introduced while constructing an object remains
                 # part of that function's physical ABI even when it is not a
