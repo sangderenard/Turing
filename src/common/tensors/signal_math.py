@@ -118,6 +118,10 @@ HALF_PI = 0.5 * math.pi
 QUARTER_PI = 0.25 * math.pi
 LN2 = _derived("ln2")
 LN10 = _derived("ln10")
+E = _derived("e")
+
+#: Halley steps ``lambertw`` takes from its seeds (cubic convergence).
+LAMBERTW_HALLEY_STEPS = 3
 
 #: The smallest set that implies the whole surface, used by ``implied`` mode.
 PRIMITIVES = ("sin", "cos", "atan", "exp", "log", "sqrt")
@@ -1756,6 +1760,79 @@ class SignalMath:
         exact_one = (delta >= 0.0) * (delta <= 0.0) > 0.0
         safe = _where(exact_one, delta * 0.0 + 1.0, delta)
         return _where(exact_one, value, self.log(shifted) * (value / safe))
+
+    # -- Lambert W --------------------------------------------------------
+
+    def lambertw(self, value: Any) -> Any:
+        """Lambert W, principal branch, real: the ``w`` with ``w * exp(w) = x``, ``x >= -1/e``.
+
+        Defined by that equation and solved from it by Halley's iteration on
+        ``f(w) = w e^w - x``, every step divided through by ``e^w`` so nothing
+        overflows at large ``x``: with ``r = w - x e^-w``,
+        ``w <- w - r / ((w + 1) - (w + 2) r / (2 (w + 1)))``. The surface's own
+        ``exp``, ``log`` and ``log1p`` carry it, so a caller that brings a wide
+        argument (``Precision``) gets the same equation at its width -- which
+        is what the branch point needs: there ``e x + 1`` cancels.
+
+        Seeds, each from the equation's own expansion where it is selected:
+        near ``x = -1/e`` the branch series ``-1 + p - p^2/3 + 11 p^3/72`` in
+        ``p = sqrt(2 (e x + 1))``; above ``e``, ``L - log L`` with ``L = log x``;
+        between, ``log(1 + x)``. Below ``-1/e`` there is no real W: NaN.
+        """
+
+        from .extended_precision import Precision
+
+        wide = isinstance(value, Precision)
+        if wide:
+            from .signal_symbolic import constant_limbs
+
+            e = Precision.constant(value, constant_limbs("e", value.limbs))
+            plain = value.collapse
+            # Precision's log1p is its bare core (|x| <= 1/4); its log is
+            # range-reduced, so the seed log(1 + x) goes through log.
+            exp, log, log1p, sqrt = (
+                lambda t: t.exp(), lambda t: t.log(),
+                lambda t: (t + 1.0).log(), lambda t: t.sqrt(),
+            )
+
+            def where(mask, chosen, other):
+                return chosen._select(other, mask)
+        else:
+            value = _tensor(value)
+            e = E
+
+            def plain():
+                return value
+
+            exp, log, log1p, sqrt, where = (
+                self.exp, self.log, self.log1p, self.sqrt, _where,
+            )
+        lead = plain()
+        branch = lead < -0.25
+        large = lead > E
+        one = value * 0.0 + 1.0
+        # Each seed's argument is selected BEFORE its arithmetic: a lane the
+        # seed does not serve gets a value inside its domain, so no overflow
+        # or NaN is ever made there for the selection to carry (NaN * 0 is NaN).
+        seated = where(branch, value, value * 0.0 - 0.25)
+        p = sqrt((seated * e + 1.0) * 2.0)
+        near = ((p * (11.0 / 72.0) - 1.0 / 3.0) * p + 1.0) * p - 1.0
+        logged = log(where(large, value, value * 0.0 + e))
+        far = logged - log(logged)
+        middle = log1p(where(branch, value * 0.0, value))
+        w = where(branch, near, where(large, far, middle))
+        # Halley triples the digits per step: one more step per extra limb.
+        steps = LAMBERTW_HALLEY_STEPS + (value.limbs - 1 if wide else 0)
+        for _ in range(steps):
+            residual = w - value * exp(-w)
+            slope = w + 1.0
+            settled = (residual.collapse() if wide else residual) == 0.0
+            flat = (slope.collapse() if wide else slope) == 0.0
+            slope = where(flat, one, slope)
+            denominator = slope - (w + 2.0) * residual / (slope * 2.0)
+            denominator = where(settled, one, denominator)
+            w = w - where(settled, residual * 0.0, residual / denominator)
+        return w
 
     def log10(self, value: Any) -> Any:
         return self.log(value) * (1.0 / LN10)

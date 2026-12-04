@@ -126,7 +126,7 @@ _declare("materialize",
          # transcendental and nonlinear elementwise
          "exp", "log", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
          "asinh", "acosh", "atanh", "sigmoid", "erf", "sinc", "softmax", "log_softmax",
-         "coth", "cot", "csch", "csc", "sec", "sech",
+         "coth", "cot", "csch", "csc", "sec", "sech", "lambertw",
          # rounding, integer arithmetic, bit patterns, integer and boolean casts
          "floor", "ceil", "round", "trunc", "int_trunc", "floordiv", "mod",
          "bitand", "bitor", "bitxor", "shl", "shr", "invert",

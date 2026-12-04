@@ -106,6 +106,16 @@ SYMPY_PROCESS_GRAPH_TRANSLATIONS: Mapping[object, SympyProcessGraphRule] = (
 )
 
 
+#: SymPy functions whose AbstractTensor method has another name, by the SymPy
+#: class (never by spelling). Each is a Call whose callee is the method, so
+#: the materializer writes ``x.<method>()``. ``LambertW`` is the principal
+#: branch only (``AbstractTensor.lambertw``, its defining equation solved on
+#: the signal-math surface); another branch is refused where it is met.
+SYMPY_TENSOR_METHODS: Mapping[object, str] = MappingProxyType({
+    sympy.LambertW: "lambertw",
+})
+
+
 @dataclass(frozen=True)
 class SymbolicReductionReport:
     source_nodes: int
@@ -1686,7 +1696,13 @@ def ingest_sympy_expression(
             roles = tuple(f"arg:{index}" for index in range(len(arguments)))
         attributes: dict[str, Any] = {}
         if rule.operation == "Call":
-            attributes["callee"] = function_name or type(value).__name__
+            method = SYMPY_TENSOR_METHODS.get(type(value))
+            if isinstance(value, sympy.LambertW) and len(value.args) != 1:
+                raise ValueError(
+                    f"{value}: only the principal branch of LambertW lowers "
+                    "(AbstractTensor.lambertw); another branch has no definition"
+                )
+            attributes["callee"] = method or function_name or type(value).__name__
             if isinstance(value, AppliedUndef):
                 # Declared by what SymPy says the node is: a call to an
                 # external the host supplies (``external_functions``).
