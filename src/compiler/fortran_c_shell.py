@@ -3697,6 +3697,30 @@ def _is_call_bound_type_tag_formal(formal: Any) -> bool:
     )
 
 
+def _graph_node_records_constant_none(node: Any) -> bool:
+    """Whether a graph node is a Constant that explicitly records None.
+
+    Program: a ``tuple[int, int] | None`` formal specialized for a None
+    actual (issue cf3ca9ed).  Wrong record: a Constant node with no value
+    payload at all was read as None (``.get(...) is None``), so a missing
+    payload proved None.  Rule: the node is a Constant and its
+    ``attributes`` carry the key ``value`` holding None.  The top-level
+    ``constant`` slot is not proof: rewrites set it to None on Input and
+    logical nodes too.
+    """
+
+    if not isinstance(node, Mapping):
+        return False
+    if str(node.get("type")) not in {"Constant", "Const", "const"}:
+        return False
+    attributes = node.get("attributes")
+    return (
+        isinstance(attributes, Mapping)
+        and "value" in attributes
+        and attributes["value"] is None
+    )
+
+
 def _restore_linked_sequence_member(
     caller: Any, values: dict, member_id: int, callee_formal: Any,
     callee_symbol: str, callsite_id: int,
@@ -52146,13 +52170,7 @@ def _class_surface_ssa_program(
                 )
                 if (
                     none_ordinal is not None
-                    and subject_node is not None
-                    and str(subject_node.get("type")) in {
-                        "Constant", "Const", "const",
-                    }
-                    and (subject_node.get("attributes") or {}).get(
-                        "value", subject_node.get("constant"),
-                    ) is None
+                    and _graph_node_records_constant_none(subject_node)
                     and not any(
                         int(formal.id) == subject_id
                         for formal in callee_function.args

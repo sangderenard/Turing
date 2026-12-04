@@ -16,6 +16,8 @@ def g(n: int) -> int:
 
 
 def root(n: int):
-    return g(n) + g(n + 1) * 100 + f(n, (n, 2)) * 10000
+    # ``f(n, None)``: the explicit None actual takes the same path as the
+    # omitted default.
+    return g(n) + g(n + 1) * 100 + f(n, (n, 2)) * 10000 + f(n, None) * 1000000
 
 # INPUTS [{'n': 3}, {'n': 0}, {'n': 7}]
