@@ -767,6 +767,81 @@ def settle_call_result_types(functions, emit_outputs, function_values):
                     'callee_output', callee.name,
                     int(source.id))
             exact_values.add(id(target))
+        # Late physical carriage, inside this fixed point.  Program:
+        # tests/native_semantics_corpus/c777_bit_xor_then_mod_tuple_return.py
+        # (``first_high, first_low = fnv_step(...)`` re-bound in a while loop).
+        # Wrong record: the loop-header Phis were minted while the unpacked
+        # call results still had no physical dtype; this loop settled the call
+        # results later, but nothing carried that settlement onward, so the
+        # Phis and the specialized callee's formals they feed kept
+        # ``missing_physical_dtype`` and C emission refused
+        # (``scalar-physical-layout-unproven``).  Rule (the ``_phi_physical``
+        # rule, applied late): a Phi, or a callee formal, with no posted
+        # physical dtype takes the physical fields that every incoming row
+        # (every call site's actual) has posted and agrees on, with the same
+        # dtype and no contradicting posted storage or rank.  A disagreement
+        # or any unposted incoming row leaves it untouched.
+        from .concordance_declarations import FRAME_LINK
+        from .ssa_record_return_state import publish_ssa_value_type
+
+        def agreed_physical(target_function, target, pairs):
+            if not pairs or any(not hasattr(value, 'id') for _f, value in pairs):
+                return None
+            if any(str(value.dtype) != str(target.dtype) for _f, value in pairs):
+                return None
+            rows = [_row_physical(owner, value) for owner, value in pairs]
+            if not all(row.get('physical_dtype') for row in rows):
+                return None
+            layouts = {
+                (row.get('physical_dtype'), row.get('storage'), row.get('rank'))
+                for row in rows
+            }
+            if len(layouts) != 1:
+                return None
+            physical_dtype, storage, rank = next(iter(layouts))
+            own = _row_physical(target_function, target)
+            if own.get('storage') not in {None, storage}:
+                return None
+            if own.get('rank') not in {None, rank}:
+                return None
+            return {'physical_dtype': physical_dtype, 'storage': storage, 'rank': rank}
+
+        def carry_physical(target_function, target, pairs):
+            if _row_physical(target_function, target).get('physical_dtype'):
+                return False
+            physical = agreed_physical(target_function, target, pairs)
+            if physical is None:
+                return False
+            publish_ssa_value_type(
+                target_function, target, dtype=target.dtype,
+                shape=tuple(target.shape), stage=FRAME_LINK,
+                sources=_value_cells(*pairs), physical=physical,
+            )
+            return True
+
+        call_sites = {}
+        for owner in functions.values():
+            for block in owner.blocks.values():
+                for instruction in block.instrs:
+                    if instruction.op in {'Call', 'call'}:
+                        callee = functions.get(str(instruction.attributes.get('callee') or ''))
+                        if callee is not None and not accepted_ssa_component(callee):
+                            call_sites.setdefault(callee.name, []).append((owner, instruction))
+                    if (instruction.op == 'Phi' and instruction.res is not None
+                            and not accepted_ssa_component(owner)):
+                        if carry_physical(owner, instruction.res, [
+                                (owner, value) for value in instruction.args]):
+                            changed = True
+        for callee_name, calls in call_sites.items():
+            callee = functions[callee_name]
+            # As in the settled-call-value loop: a call whose actuals were not
+            # realigned to the formals is no positional correspondence.
+            if any(len(call.args) != len(callee.args) for _owner, call in calls):
+                continue
+            for position, formal in enumerate(callee.args):
+                if carry_physical(callee, formal, [
+                        (owner, call.args[position]) for owner, call in calls]):
+                    changed = True
         changed = settle_guard.round(
             changed, changed_ids=changed_ids,
             state=tuple(sorted(published.items(), key=repr)),
