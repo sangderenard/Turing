@@ -2129,6 +2129,10 @@ def evaporate_unrolled_loops(
             for node_id in plan.loop.body_nodes
         ):
             continue
+        group = nested_groups.get(loop_id)
+        if group is not None and plan is not group[0]:
+            continue
+        selected_plans = group or (plan,)
         # Program: ``def bump(xs: list[int], n: int) -> None: for i in
         # range(4): xs[i % 2] += n`` called as ``bump(xs, n)`` (corpus c375).
         # Wrong record: an in-place store into a list the loop does not
@@ -2138,22 +2142,20 @@ def evaporate_unrolled_loops(
         # whole body, ``bump`` lowered to a bare ``Ret`` and the caller's
         # call was dropped (1011 for -4995).  Rule: a loop whose body holds
         # an indexed store that no carried binding owns is not unrolled; the
-        # retained loop runs the store where the body states it.
-        carried_store_updates = {
-            int(updated)
-            for _name, _initial, updated in plan.loop.carried_bindings
-        }
+        # retained loop runs the store where the body states it.  Every
+        # member of a nested group is checked against its own carried
+        # bindings, since the group unrolls jointly from its first member.
         if any(
             int(node_id) in graph.G
             and graph.G.nodes[int(node_id)].get("type") == "IndexedStore"
-            and int(node_id) not in carried_store_updates
-            for node_id in plan.loop.body_nodes
+            and int(node_id) not in {
+                int(updated)
+                for _name, _initial, updated in member.loop.carried_bindings
+            }
+            for member in selected_plans
+            for node_id in member.loop.body_nodes
         ):
             continue
-        group = nested_groups.get(loop_id)
-        if group is not None and plan is not group[0]:
-            continue
-        selected_plans = group or (plan,)
         loop = selected_plans[0].loop
         # Guarded terminal edges still need their iterative owner. Authored
         # calls do not: ``add_clone`` gives every unrolled occurrence a fresh
