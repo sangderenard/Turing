@@ -139,6 +139,8 @@ def find_tensor_core_library(explicit: str | os.PathLike | None = None) -> Path:
         roots.append(candidate)
     workspace = Path(__file__).resolve().parents[5]
     nodus = workspace / "nodus"
+    if sys.platform.startswith("linux"):
+        roots.append(nodus / "build-linux")  # bootstrap_linux.sh builds here
     roots.extend(
         (nodus / "build" / "Release", nodus / "build" / "Debug", nodus / "build")
     )
