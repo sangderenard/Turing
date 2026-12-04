@@ -896,7 +896,17 @@ def tensor_annotation_identity(
         else annotation.attr if isinstance(annotation, ast.Attribute)
         else ""
     )
-    return "AbstractTensor" if name in {"Tensor", "AbstractTensor"} else None
+    return (
+        FRONTEND_TENSOR_IDENTITY
+        if name in {"Tensor", "AbstractTensor"} else None
+    )
+
+
+# The abstract identity a tensor annotation states (``tensor_annotation_
+# identity``).  It names the repository's ``AbstractTensor`` class without
+# importing it; consumers that key classes by defining identity resolve it
+# through ``fortran_c_shell._canonical_program_abi_type_identity``.
+FRONTEND_TENSOR_IDENTITY = "AbstractTensor"
 
 
 def is_reduction_operation(name: str) -> bool:

@@ -7722,6 +7722,28 @@ def _canonical_program_abi_type_identity(
     # resolve through the record table.
     if canonical in _BUILTIN_PRIMITIVE_TYPE_IDENTITIES:
         return canonical
+    # Program: an entry ``solve_sys(matrix, rhs)`` calling linalg ``solve(A:
+    # AbstractTensor, b: AbstractTensor)`` under a ProgramABI whose tensor
+    # ``python_type`` is ``src.common.tensors.abstraction.AbstractTensor``
+    # (the spelling of electrical_llvm, native_law_kernels and
+    # external_functions).  Wrong record: ``solve``'s own annotation receipt
+    # (authored_parameter_abi) carries the frontend identity
+    # ``AbstractTensor`` from ``tensor_annotation_identity``, the caller's
+    # actual carries the defining identity, and the arm join keyed them as two
+    # classes: a two-arm native union whose type-tag formal no caller binds
+    # ("unbound_callee_formal", ``solve`` and ``_lu_decompose_inplace`` formal
+    # A; LLVM then met an unlinked ``__plan_callsite_N__``).  Rule: the
+    # declared frontend tensor identity IS the repository AbstractTensor
+    # class, keyed by its defining identity as the reducer's source classes
+    # key it (topological_reducer ``_abstract_tensor_operator_class``).
+    from ..transmogrifier.graph.node_special_cases import (
+        FRONTEND_TENSOR_IDENTITY,
+    )
+
+    if canonical == FRONTEND_TENSOR_IDENTITY:
+        from ..common.tensors.abstraction import AbstractTensor
+
+        return f"{AbstractTensor.__module__}.{AbstractTensor.__qualname__}"
     # A retained external class with no ProgramABI record (``Precision``,
     # retained for a numeric annotation) is held by its
     # ``source_record_class`` row: the defining

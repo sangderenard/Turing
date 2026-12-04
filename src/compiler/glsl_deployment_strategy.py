@@ -9078,10 +9078,19 @@ def _build_shell_hierarchy_plan(
                 graph, int(value_id),
             ) not in {None, "unknown"}:
                 # ``_axis_index(n, U.get_dtype())``: the dtype of a tensor
-                # whose dtype is settled names a static choice exactly as
-                # the string literal above does (the callee copy is
-                # specialized on that name); it is not a value.
-                return None, ()
+                # whose dtype is settled names a static choice (the callee
+                # copy is specialized on that name); it is no numeric value.
+                # Program: linalg ``_lu_decompose_inplace``, ``dtype =
+                # U.get_dtype()`` read inside the retained ``for k`` loop by
+                # ``(index > k).to_dtype(dtype)``.  Wrong record: returning
+                # no record left the loop region's capture untyped ("region
+                # value 5 has no settled dtype"), while the same handle in
+                # ``_forward_substitute`` carried ``(4, (), 'opaque_ref')``
+                # and lowered.  Rule: a settled get_dtype is a dtype handle,
+                # recorded as ``opaque_ref`` like every other handle here.
+                return (record[0], record[1], "opaque_ref"), (
+                    _dtype_producer_cells(graph, int(value_id))
+                )
             if (
                 str(node.get("op") or node.get("type") or "").casefold()
                 == "slice"

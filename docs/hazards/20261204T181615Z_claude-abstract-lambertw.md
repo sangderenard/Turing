@@ -1,10 +1,9 @@
 2026-12-04 AbstractTensor linalg.solve native lane, work in progress (MEASURED, claude/abstract-lambertw on eb3212ac):
 
 Driver: symbolic_linalg.linear_solve(A, b) for 2x2 SymPy matrices, lowered by
-pieces_from_equations through lower_ast_source_to_ssa. It is the first program
-to put generic AbstractTensor helper bodies (rank-polymorphic helpers,
-loop-carried tensors, Tensor annotations, one value fed to several helpers)
-through the native lane. NOT YET COMPILING: SSA lowering completes; the
+pieces_from_equations through lower_ast_source_to_ssa. (CORRECTED by
+20261204T212419Z: not a first -- f1df34d52 compiled this solve natively on
+2026-10-04.) NOT YET COMPILING: SSA lowering completes; the
 full-native link gate refuses (see the open hazard below).
 
 Fixed refusals, each at its writer:
