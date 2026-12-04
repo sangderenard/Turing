@@ -82,7 +82,14 @@ foreach ($t in $trees) {
                         throw "the existing replacement backup for $($f.name) differs from the live file"
                     }
                 } else {
-                    Copy-Item -LiteralPath $target -Destination $backup
+                    # Publish only a complete backup. A failed copy must leave retry free to back up the live file.
+                    $pendingBackup = "$backup.$([guid]::NewGuid().ToString('N')).tmp"
+                    try {
+                        Copy-Item -LiteralPath $target -Destination $pendingBackup
+                        [IO.File]::Move($pendingBackup, $backup)
+                    } finally {
+                        [IO.File]::Delete($pendingBackup)
+                    }
                 }
                 $replaced += $f.name
             } else { $added += $f.name }
