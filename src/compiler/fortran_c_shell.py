@@ -3697,6 +3697,30 @@ def _is_call_bound_type_tag_formal(formal: Any) -> bool:
     )
 
 
+def _graph_node_records_constant_none(node: Any) -> bool:
+    """Whether a graph node is a Constant that explicitly records None.
+
+    Program: a ``tuple[int, int] | None`` formal specialized for a None
+    actual (issue cf3ca9ed).  Wrong record: a Constant node with no value
+    payload at all was read as None (``.get(...) is None``), so a missing
+    payload proved None.  Rule: the node is a Constant and its
+    ``attributes`` carry the key ``value`` holding None.  The top-level
+    ``constant`` slot is not proof: rewrites set it to None on Input and
+    logical nodes too.
+    """
+
+    if not isinstance(node, Mapping):
+        return False
+    if str(node.get("type")) not in {"Constant", "Const", "const"}:
+        return False
+    attributes = node.get("attributes")
+    return (
+        isinstance(attributes, Mapping)
+        and "value" in attributes
+        and attributes["value"] is None
+    )
+
+
 def _restore_linked_sequence_member(
     caller: Any, values: dict, member_id: int, callee_formal: Any,
     callee_symbol: str, callsite_id: int,
@@ -52123,7 +52147,38 @@ def _class_surface_ssa_program(
                 # tag formal is not frame storage; the call's tag is the
                 # subject actual's own (forwarded, remapped, or the exact
                 # constant), which native call linking binds.
-                pass
+                #
+                # Program: ``def f(n, fp: tuple[int, int] | None = None)``
+                # called as ``f(n)`` or ``f(n, None)`` (corpus c795, c796;
+                # issue cf3ca9ed).  Wrong record: the copy specialized for
+                # the None actual folded ``fp`` to a structural Constant
+                # None, so ``fp`` is no longer a formal and no actual
+                # carries its tag; the tag formal stayed unbound and the
+                # call was refused as ``unbound_callee_formal``, leaving
+                # its ``__plan_callsite_N__`` marker for C emission.  Rule:
+                # when the subject is not a formal and the callee's own
+                # graph proves it the constant None, the tag is that
+                # callee's recorded NoneType ordinal, nothing else.
+                tag_accounting = dict(value.accounting or {})
+                subject_id = int(tag_accounting["native_type_tag_for_value_id"])
+                none_ordinal = dict(
+                    tag_accounting.get("native_type_tags") or ()
+                ).get("builtins.NoneType")
+                subject_node = (
+                    None if child_graph is None
+                    else child_graph.nodes.get(subject_id)
+                )
+                if (
+                    none_ordinal is not None
+                    and _graph_node_records_constant_none(subject_node)
+                    and not any(
+                        int(formal.id) == subject_id
+                        for formal in callee_function.args
+                    )
+                ):
+                    frame_bindings.append((
+                        value_id, "default_literal", int(none_ordinal),
+                    ))
             elif "record_instance" in dict(value.accounting or {}):
                 # Storage introduced while constructing an object remains
                 # part of that function's physical ABI even when it is not a
