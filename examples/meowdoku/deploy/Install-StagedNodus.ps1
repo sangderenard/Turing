@@ -60,29 +60,71 @@ foreach ($t in $trees) {
     $commit = $stage.commit.Substring(0, 8)
     if ($Check) { Write-Host "${name}: would install $record (commit $commit, $(@($stage.files).Count) files) into $live; nothing holds them"; continue }
 
-    New-Item -ItemType Directory -Force -Path (Join-Path $recordDir 'replaced') | Out-Null
-    $replaced = @(); $added = @()
-    foreach ($f in $stage.files) {
-        $target = Join-Path $live $f.name
-        if (Test-Path -LiteralPath $target) {
-            Copy-Item -LiteralPath $target -Destination (Join-Path $recordDir "replaced\$($f.name)") -Force
-            $replaced += $f.name
-        } else { $added += $f.name }
+    $replaced = @(); $added = @(); $copied = @()
+    $installedPath = Join-Path $recordDir 'installed.json'
+    $current = Join-Path $t.FullName 'current.json'
+    $previous = Join-Path $t.FullName 'previous.json'
+    $publicationPaths = @($pointer, $current, $previous, $installedPath)
+    $before = @{}
+    foreach ($path in $publicationPaths) {
+        $before[$path] = if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllBytes($path) } else { $null }
     }
+
     try {
-        foreach ($f in $stage.files) { Copy-Item -LiteralPath (Join-Path $recordDir "files\$($f.name)") -Destination (Join-Path $live $f.name) -Force }
+        New-Item -ItemType Directory -Force -Path (Join-Path $recordDir 'replaced') | Out-Null
+        foreach ($f in $stage.files) {
+            $target = Join-Path $live $f.name
+            if (Test-Path -LiteralPath $target) {
+                $backup = Join-Path $recordDir "replaced\$($f.name)"
+                if (Test-Path -LiteralPath $backup) {
+                    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne
+                        (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash) {
+                        throw "the existing replacement backup for $($f.name) differs from the live file"
+                    }
+                } else {
+                    Copy-Item -LiteralPath $target -Destination $backup
+                }
+                $replaced += $f.name
+            } else { $added += $f.name }
+        }
+
+        foreach ($f in $stage.files) {
+            $copied += $f.name
+            Copy-Item -LiteralPath (Join-Path $recordDir "files\$($f.name)") -Destination (Join-Path $live $f.name) -Force
+        }
+        [ordered]@{ installed_at = (Get-Date).ToString('o'); replaced = $replaced; added = $added } | ConvertTo-Json |
+            Set-Content -LiteralPath $installedPath -Encoding utf8
+        if (Test-Path -LiteralPath $current) { Move-Item -LiteralPath $current -Destination $previous -Force }
+        Move-Item -LiteralPath $pointer -Destination $current -Force
     } catch {
-        # Half a tree is worse than the old one: put back what was there.
-        foreach ($f in $replaced) { Copy-Item -LiteralPath (Join-Path $recordDir "replaced\$f") -Destination (Join-Path $live $f) -Force -ErrorAction SilentlyContinue }
-        foreach ($f in $added) { Remove-Item -LiteralPath (Join-Path $live $f) -ErrorAction SilentlyContinue }
-        Write-Warning "${name}: install failed ($($_.Exception.Message)); the live tree was put back"
+        $failure = $_.Exception.Message
+        $restoreErrors = @()
+        foreach ($f in $copied) {
+            $target = Join-Path $live $f
+            try {
+                if ($replaced -contains $f) {
+                    Copy-Item -LiteralPath (Join-Path $recordDir "replaced\$f") -Destination $target -Force
+                } elseif (Test-Path -LiteralPath $target) {
+                    Remove-Item -LiteralPath $target -Force
+                }
+            } catch { $restoreErrors += "$($f): $($_.Exception.Message)" }
+        }
+        foreach ($path in $publicationPaths) {
+            try {
+                $oldBytes = $before[$path]
+                if ($null -eq $oldBytes) {
+                    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+                } elseif (-not (Test-Path -LiteralPath $path) -or
+                          [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne
+                          [Convert]::ToBase64String($oldBytes)) {
+                    [IO.File]::WriteAllBytes($path, $oldBytes)
+                }
+            } catch { $restoreErrors += "$($path): $($_.Exception.Message)" }
+        }
+        if ($restoreErrors) { throw "$($name): install failed ($failure); restoration incomplete: $($restoreErrors -join '; ')" }
+        Write-Warning "$($name): install failed ($failure); live files and pointers were put back"
         $refused = $true; continue
     }
-    [ordered]@{ installed_at = (Get-Date).ToString('o'); replaced = $replaced; added = $added } | ConvertTo-Json |
-        Set-Content -LiteralPath (Join-Path $recordDir 'installed.json') -Encoding utf8
-    $current = Join-Path $t.FullName 'current.json'
-    if (Test-Path -LiteralPath $current) { Move-Item -LiteralPath $current -Destination (Join-Path $t.FullName 'previous.json') -Force }
-    Move-Item -LiteralPath $pointer -Destination $current -Force
     Write-Host "${name}: installed $record (commit $commit, $(@($stage.files).Count) files) into $live"
 }
 if ($refused) { exit 2 }

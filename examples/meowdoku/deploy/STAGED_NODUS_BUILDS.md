@@ -28,8 +28,10 @@ A build is therefore staged while the stack runs and goes in place while the sta
      hold a live file it replaces.
    - The replaced files are copied to `<record>/replaced/`, then the staged files are copied in. `installed.json` records
      what was replaced and what was added. `next.json` becomes `current.json`, and the one before becomes `previous.json`.
-   - A refusal (a held file, a changed record) or a failed copy leaves the live folder as it was and `next.json` where it
-     is. The stack still starts, on the binaries it had, and the restart prints why.
+   - A refusal (a held file, a changed record) or a failed copy, receipt write, or pointer move restores the live
+     files and pointer bytes, keeps the original replacement backups, and leaves `next.json` retryable. The stack then
+     starts on the binaries it had, and the restart prints why. If restoration itself fails, the service start stops
+     for operator repair instead of starting on an unverified mixed tree.
 3. **Check and roll back.**
    - `Install-StagedNodus.ps1 -Check` says what would go in and whether anything holds it; it changes nothing.
      While the stack runs, it is expected to report the held files.

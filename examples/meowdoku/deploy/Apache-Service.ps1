@@ -36,12 +36,14 @@ if ($Start -or $Restart) {         # the declared inbound ports' firewall rules 
     try { & (Join-Path $PSScriptRoot 'Set-ServiceFirewall.ps1') } catch { Write-Warning "firewall: $($_.Exception.Message)" }
 }
 # Staged Nodus builds (STAGED_NODUS_BUILDS.md) go in while the stack is down: a restart is a stop, the install, a start.
-# Never fatal: a refused install leaves the live binaries and the staged record as they were, and the stack starts.
+# A refused install is nonfatal because it restored the old state. An incomplete restore must stop the start.
 function Install-Staged {
-    try {
-        & (Join-Path $PSScriptRoot 'Install-StagedNodus.ps1') | Out-Host
-        if ($LASTEXITCODE -eq 2) { Write-Warning 'staged Nodus builds: not installed (see above); the stack starts on the binaries it had' }
-    } catch { Write-Warning "staged Nodus builds: $($_.Exception.Message)" }
+    & (Join-Path $PSScriptRoot 'Install-StagedNodus.ps1') | Out-Host
+    if ($LASTEXITCODE -eq 2) {
+        Write-Warning 'staged Nodus builds: not installed (see above); the stack starts on the binaries it had'
+    } elseif ($LASTEXITCODE -ne 0) {
+        throw "staged Nodus builds: installer exited $LASTEXITCODE; the stack remains stopped"
+    }
 }
 if ($Start)   { Install-Staged; Invoke-Start { Start-Service -Name $Svc } }
 if ($Stop)    { Stop-Service -Name $Svc }
