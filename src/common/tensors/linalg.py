@@ -153,7 +153,7 @@ def det(A: AbstractTensor) -> AbstractTensor:
     # reduction along that axis.  The authored form collected the entries in a
     # Python list and multiplied them in a Python loop, which puts n tensor
     # values in a host container and the reduction in host control flow.
-    index = _axis_index(U, n)
+    index = _axis_index(n, U.get_dtype(), U.get_device())
     identity = (index.unsqueeze(-1) == index.unsqueeze(-2)).to_dtype(
         U.get_dtype()
     )
@@ -185,8 +185,15 @@ def _first_occurrence(mask: AbstractTensor, like: AbstractTensor) -> AbstractTen
     return mask * (mask.cumsum(dim=-1) == 1).cast_like(like)
 
 
-def _axis_index(like: AbstractTensor, n: int) -> AbstractTensor:
-    """``0 .. n-1`` along one axis, in ``like``'s own dtype and device.
+def _axis_index(n: int, dtype, device) -> AbstractTensor:
+    """``0 .. n-1`` along one axis, in the given dtype and device.
+
+    It takes the dtype and device it uses, not a tensor to read them from:
+    a tensor formal carried its caller's rank, which this function never
+    reads, and the native lane joined that formal across callsites (rank 1
+    from one, rank 2 from another, inside ``_lu_decompose_inplace``) into a
+    conflicting ProgramABI union. ``cast_like`` references stay tensors on
+    purpose: there the compiled program reads the dtype from the descriptor.
 
     Every position test below is a comparison against this vector.  A slice
     whose bound is a loop variable -- ``U[..., k:, k]``, ``LU[..., i, :i]`` --
@@ -195,15 +202,13 @@ def _axis_index(like: AbstractTensor, n: int) -> AbstractTensor:
     ordinary elementwise mask over the full axis, with a static shape.
     """
 
-    return AbstractTensor.arange(
-        n, dtype=like.get_dtype(), device=like.get_device()
-    )
+    return AbstractTensor.arange(n, dtype=dtype, device=device)
 
 
 def _one_hot_axis(like: AbstractTensor, n: int, position) -> AbstractTensor:
     """A one at ``position`` along an axis of length ``n``."""
 
-    return (_axis_index(like, n) == position).cast_like(like)
+    return (_axis_index(n, like.get_dtype(), like.get_device()) == position).cast_like(like)
 
 
 def _row(M: AbstractTensor, selector: AbstractTensor) -> AbstractTensor:
@@ -234,7 +239,7 @@ def _pivot_mask(M: AbstractTensor, k) -> AbstractTensor:
 
     rows = M.get_shape()[-2]
     columns = M.get_shape()[-1]
-    eligible = (_axis_index(M, rows) >= k).cast_like(M)
+    eligible = (_axis_index(rows, M.get_dtype(), M.get_device()) >= k).cast_like(M)
     column = abs(_column(M, _one_hot_axis(M, columns, k)))
     # Rows above k are pushed below every magnitude, and magnitudes are >= 0.
     candidates = column * eligible - (1 - eligible)
@@ -287,11 +292,16 @@ def _lu_decompose_inplace(A: AbstractTensor):
     U = A.clone()
     dtype = U.get_dtype()
     n = U.get_shape()[-1]
-    index = _axis_index(U, n)
-    # The identity, stated as a comparison rather than built by ``eye``, so it
-    # needs no batch shape: the masked exchange broadcasts it against whatever
-    # batch the pivot mask carries.
-    permutation = (index.unsqueeze(-1) == index.unsqueeze(-2)).to_dtype(dtype)
+    index = _axis_index(n, U.get_dtype(), U.get_device())
+    # The identity, stated as a comparison rather than built by ``eye``, at
+    # U's own (..., n, n) shape.  Left unbatched (n, n), the first masked
+    # exchange broadcast it to U's batch, so the loop carried a rank-2 value
+    # into a rank-3 update: one Python name, two storages, which the native
+    # lane refuses ("Phi operands name different physical storage").  ``U *
+    # 0`` supplies the batch exactly as ``sign`` below takes it.
+    permutation = U * 0 + (
+        index.unsqueeze(-1) == index.unsqueeze(-2)
+    ).to_dtype(dtype)
     sign = (U * 0 + 1).sum(dim=-1).sum(dim=-1) * 0 + 1
     for k in range(n):
         pivot = _pivot_mask(U, k)
@@ -326,7 +336,7 @@ def _forward_substitute(LU: AbstractTensor, b: AbstractTensor) -> AbstractTensor
     """
     dtype = LU.get_dtype()
     n = LU.get_shape()[-1]
-    index = _axis_index(LU, n)
+    index = _axis_index(n, LU.get_dtype(), LU.get_device())
     y = b.clone()
     for i in range(n):
         # i == 0 needs no special case: its prefix mask is empty, so the
@@ -347,7 +357,7 @@ def _back_substitute(LU: AbstractTensor, y: AbstractTensor) -> AbstractTensor:
     """Solve Ux = y where U is the upper part of LU."""
     dtype = LU.get_dtype()
     n = LU.get_shape()[-1]
-    index = _axis_index(LU, n)
+    index = _axis_index(n, LU.get_dtype(), LU.get_device())
     x = y.clone()
     for i in range(n - 1, -1, -1):
         hot_i = _one_hot_axis(LU, n, i)

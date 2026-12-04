@@ -702,6 +702,15 @@ def declare(expr, bindings=None):
             return Declaration(bound, expr, None, {"name": name, "arguments": expr.args})
         return Declaration(None, expr, None, {"name": name, "arguments": expr.args},
                            (f"whether {name} is a Table (sampled) or a Function (bound callee)",))
+    from ..common.tensors.symbolic_linalg import LinearSolve, LinearSolveComponent
+
+    if isinstance(expr, LinearSolve):
+        # A x = b, by AbstractTensor's solver (symbolic_linalg).
+        return Declaration(Tensor, expr, None, {
+            "operation": "solve", "matrix": expr.matrix, "rhs": expr.rhs})
+    if isinstance(expr, LinearSolveComponent):
+        return Declaration(Tensor, expr, None, {
+            "operation": "solve_component", "solve": expr.solve, "index": expr.index})
     if isinstance(expr, (sympy.KroneckerDelta, sympy.MatrixBase, sympy.MatrixExpr)):
         return Declaration(Tensor, expr, None, {"operation": type(expr).__name__})
     return None

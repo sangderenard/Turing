@@ -16,6 +16,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import sympy
 from sympy.matrices.expressions.matexpr import MatrixElement
+from ..common.tensors.symbolic_linalg import LinearSolve, LinearSolveComponent
 from sympy.core.function import AppliedUndef
 
 from ..common.tensors.topological_reducer import _set_operands
@@ -997,11 +998,85 @@ def lower_integral_declaration(declaration, graph, ingest) -> int:
     return result
 
 
+def lower_tensor_declaration(declaration, graph, ingest) -> int:
+    """A declared AbstractTensor linear-algebra construct (``symbolic_linalg``).
+
+    ``solve``: the system's entries are each ingested as ordinary law values
+    (shape ``(batch,)``) and placed by their one-hot basis constants,
+    ``A = sum a_ij E_ij`` of shape ``(batch, n, n)`` and ``b = sum b_i e_i``
+    of shape ``(batch, n)`` -- constants, ``unsqueeze``, multiply and add,
+    which the native law lane lowers (``AbstractTensor.stack`` over a tuple
+    of law values left its result's dtype unsettled there) -- and handed to
+    AbstractTensor's solver: one node per distinct system, since the
+    declaration is memoized by its structure. ``solve_component``: entry ``i`` of that solution, selected by
+    a one-hot contraction over its last axis (branch-free, as
+    ``linalg.py`` selects its rows).
+    """
+
+    operation = declaration.fields.get("operation")
+    if operation == "solve":
+        matrix, rhs = declaration.fields["matrix"], declaration.fields["rhs"]
+        n = int(rhs.rows)
+        def placed(entries, basis_of, rank):
+            terms, bindings = [], {}
+            for position, entry in enumerate(entries):
+                value = ingest.add_node(entry)
+                for _ in range(rank):
+                    value = ingest.op("unsqueeze", (value, ingest.literal(-1)))
+                v, e = sympy.Dummy(f"entry{position}"), sympy.Dummy(f"basis{position}")
+                bindings.update({v: value, e: basis_of(position)})
+                terms.append(v * e)
+            return ingest.bound(sympy.Add(*terms), bindings)
+
+        # Every basis is built from FLAT one-hot vectors, the literal form
+        # ``get_tensor`` already takes (the quadrature rule's node tuple).
+        # Program: ``linear_solve`` 2x2.  Wrong record: the matrix basis
+        # ``E_ij`` was one nested literal ``((1.0, 0.0), (0.0, 0.0))``; the
+        # region freeze records a nested tuple as a tuple of row handles
+        # (``int64``, no extent) while the descriptor read it as a (2, 2)
+        # float64 payload, and the entry region refused "region value 16 has
+        # no settled dtype".  ``E_ij = e_i.unsqueeze(-1) * e_j.unsqueeze(-2)``
+        # is the same matrix from n flat vectors.
+        hot = {}
+
+        def one_hot(position):
+            if position not in hot:
+                hot[position] = ingest.op("get_tensor", (ingest.literal(
+                    tuple(1.0 if each == position else 0.0 for each in range(n))),))
+            return hot[position]
+
+        def matrix_basis(k):
+            row = ingest.op("unsqueeze", (one_hot(k // n), ingest.literal(-1)))
+            column = ingest.op("unsqueeze", (one_hot(k % n), ingest.literal(-2)))
+            r, c = sympy.Dummy(f"row{k}"), sympy.Dummy(f"column{k}")
+            return ingest.bound(r * c, {r: row, c: column})
+
+        matrix_value = placed(tuple(matrix), matrix_basis, 2)
+        rhs_value = placed(tuple(rhs), one_hot, 1)
+        result = ingest.op("solve", (matrix_value, rhs_value))
+        ingest.transform(result, "linear_solve", f"abstract_tensor_solve_{n}x{n}",
+                         declaration.sympy)
+        return result
+    if operation == "solve_component":
+        solve = declaration.fields["solve"]
+        n, index = solve.size, declaration.fields["index"]
+        solution = ingest.add_node(solve)
+        hot = ingest.op("get_tensor", (ingest.literal(
+            tuple(1.0 if each == index else 0.0 for each in range(n))),))
+        x, h = sympy.Dummy("solution"), sympy.Dummy("hot")
+        term = ingest.bound(x * h, {x: solution, h: hot})
+        return ingest.op("sum", (term, ingest.literal(-1)))
+    raise TypeError(
+        f"{type(declaration.sympy).__name__}: the Tensor construct "
+        f"{operation!r} has no lowering ({declaration!r})")
+
+
 def _plug_reductions() -> None:
     from . import bitops
 
     bitops.plug(bitops.Sum, lower_sum_declaration)
     bitops.plug(bitops.Integral, lower_integral_declaration)
+    bitops.plug(bitops.Tensor, lower_tensor_declaration)
 
 
 _plug_reductions()
@@ -1546,6 +1621,13 @@ def ingest_sympy_expression(
                 )
             memo[value] = current
             return current
+
+        if isinstance(value, (LinearSolve, LinearSolveComponent)):
+            # Declared AbstractTensor linear algebra (symbolic_linalg): never
+            # a call, never expanded; lowered by ``lower_tensor_declaration``.
+            result_id = lower_declared(value)
+            memo[value] = result_id
+            return result_id
 
         respelled = _exact_respelling(value)
         if respelled is not None:
