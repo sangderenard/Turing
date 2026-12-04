@@ -1,4 +1,4 @@
-"""Disposable publication-failure controls for Install-StagedNodus.ps1."""
+"""Disposable installation-failure controls for Install-StagedNodus.ps1."""
 import hashlib
 import json
 import subprocess
@@ -62,14 +62,19 @@ def _run(script, state):
 @pytest.mark.parametrize("line", [
     "        [ordered]@{ installed_at = (Get-Date).ToString('o'); replaced = $replaced; added = $added }",
     "        Move-Item -LiteralPath $pointer -Destination $current -Force",
+    "                        Copy-Item -LiteralPath $target -Destination $pendingBackup",
 ])
-def test_publication_failure_restores_live_and_pointers_then_retries(tmp_path, line):
+def test_failed_install_restores_live_and_pointers_then_retries(tmp_path, line):
     state, live, tree, record, pointers = _fixture(tmp_path)
     source = INSTALLER.read_text(encoding="utf-8-sig")
     assert source.count(line) == 1
     injected = tmp_path / "injected-install.ps1"
-    injected.write_text(source.replace(line, "        throw 'fixture publication failure'\n" + line),
-                        encoding="utf-8")
+    backup_copy = "$pendingBackup" in line
+    fault = "        throw 'fixture publication failure'\n"
+    if backup_copy:
+        fault = ("                        [IO.File]::WriteAllBytes($pendingBackup, [byte[]](1, 2))\n"
+                 "                        throw 'fixture partial backup failure'\n")
+    injected.write_text(source.replace(line, fault + line), encoding="utf-8")
 
     failed = _run(injected, state)
     assert failed.returncode == 2, failed.stdout + failed.stderr
@@ -78,7 +83,12 @@ def test_publication_failure_restores_live_and_pointers_then_retries(tmp_path, l
     for name, content in pointers.items():
         assert (tree / name).read_bytes() == content
     assert not (record / "installed.json").exists()
-    assert (record / "replaced" / REPLACED).read_bytes() == OLD
+    backup = record / "replaced" / REPLACED
+    if backup_copy:
+        assert list(backup.parent.iterdir()) == []
+        assert "fixture partial backup failure" in failed.stdout
+    else:
+        assert backup.read_bytes() == OLD
 
     retried = _run(INSTALLER, state)
     assert retried.returncode == 0, retried.stdout + retried.stderr
