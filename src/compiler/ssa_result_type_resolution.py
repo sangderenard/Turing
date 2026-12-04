@@ -781,6 +781,12 @@ def settle_call_result_types(functions, emit_outputs, function_values):
         # (every call site's actual) has posted and agrees on, with the same
         # dtype and no contradicting posted storage or rank.  A disagreement
         # or any unposted incoming row leaves it untouched.
+        # Wrong record (review 005d7a18, comment 1605): a carry set
+        # ``changed`` without moving ``published``, so a round whose only
+        # progress was a carry handed ``settle_guard.round`` a state it had
+        # already seen and the guard refused (period 1).  Rule: each carry
+        # is recorded in ``changed_ids`` and ``published``; a target is
+        # carried at most once, so the state only grows.
         from .concordance_declarations import FRAME_LINK
         from .ssa_record_return_state import publish_ssa_value_type
 
@@ -812,6 +818,11 @@ def settle_call_result_types(functions, emit_outputs, function_values):
             physical = agreed_physical(target_function, target, pairs)
             if physical is None:
                 return False
+            carried = (str(target_function.name), 'physical-carry', int(target.id))
+            changed_ids.append(carried)
+            published[carried] = (
+                physical['physical_dtype'], physical['storage'], physical['rank'],
+            )
             publish_ssa_value_type(
                 target_function, target, dtype=target.dtype,
                 shape=tuple(target.shape), stage=FRAME_LINK,
