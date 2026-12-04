@@ -4,6 +4,8 @@ replaces them. From your home folder, in cmd (the SSH default) or PowerShell:  .
 
   status    read-only: Apache, the listeners, what would move, the agents, Llama, the condition card
   backup    snapshot the state root (Backup-State.ps1; safe while live)
+  stage     build Nodus beside the live build trees and stage what changed for the next restart, which installs it
+            (Stage-NodusBuild.ps1; safe while live; STAGED_NODUS_BUILDS.md). Run it after merge, before restart.
   merge     move each live checkout to what landed (Update-LiveCheckouts.ps1; pages republish if turing moved)
   publish   merge, and republish the pages even if nothing moved (Update-LiveCheckouts.ps1 -ExportWeb); then the same
             on the Oracle host (speaktome.dev) over SSH: its checkouts move to what landed, its pages re-export, the
@@ -29,7 +31,7 @@ merge, publish and full take -MoveIdentical: an untracked file in a live tree th
 agent wrote it there, then committed it through review) is moved to <state>\backups\untracked-<repo>-<time>\ and the
 fast-forward goes on (Update-LiveCheckouts.ps1 -MoveIdenticalUntracked). A file that differs still blocks.
 #>
-param([Parameter(Position = 0)][ValidateSet('status', 'backup', 'merge', 'publish', 'restart', 'stop', 'start', 'full', 'llama', 'agents', 'agent', 'help')]
+param([Parameter(Position = 0)][ValidateSet('status', 'backup', 'stage', 'merge', 'publish', 'restart', 'stop', 'start', 'full', 'llama', 'agents', 'agent', 'help')]
       [string]$Command = 'help',
       [Parameter(Position = 1)][ValidateSet('list', 'install', 'key', 'run', 'withdraw')][string]$Action = 'list',
       [Parameter(Position = 2)][string]$Name = '',
@@ -207,8 +209,10 @@ switch ($Command) {
         Step 'Start-AgentDay.ps1' @('Status')
         Step 'Start-HostedLlm.ps1' @('Status')
         Step 'Set-SiteCondition.ps1' @('Status')
+        Step 'Stage-NodusBuild.ps1' @('Status')
     }
     'backup'  { Step 'Backup-State.ps1' }
+    'stage'   { Step 'Stage-NodusBuild.ps1' }
     'merge'   { Step 'Update-LiveCheckouts.ps1' $Move }
     'publish' { Step 'Update-LiveCheckouts.ps1' (@('ExportWeb') + $Move); Invoke-OraclePublish }
     'restart' { Invoke-Restart }
