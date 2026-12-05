@@ -3848,7 +3848,9 @@ def emit_ssa_module_to_c(
                         existing,
                         projected_address
                         if tuple(output.shape or ())
-                        else storage_expression(output, projected_address),
+                        else storage_expression(
+                            output, projected_address, record.callee
+                        ),
                     )
                 else:
                     first_result_id = int(projections[0].value.id)
@@ -7474,7 +7476,9 @@ def emit_ssa_module_to_c(
                                 projected_expression = (
                                     destination
                                     if tuple(output.shape or ())
-                                    else storage_expression(output, destination)
+                                    else storage_expression(
+                                        output, destination, callee
+                                    )
                                 )
                                 projected_address = destination
                             elif not bound_formal_position and prebound_storage is not None:
