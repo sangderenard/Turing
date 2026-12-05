@@ -61422,9 +61422,33 @@ def _class_surface_ssa_program(
                     formal_physical = _frame_physical_fields(
                         caller, int(fed.id),
                     )
+                    # A planned region may consume an unsqueeze view while
+                    # its actual is the view's storage owner. The view's own
+                    # SSA row and source ABI declare its axes; the owner's
+                    # row supplies element/storage facts, never that rank.
+                    # The later frame-link pass makes this same distinction.
+                    formal_view = (formal.accounting or {}).get("ssa_storage_view")
+                    view_of_fed = (
+                        isinstance(formal_view, Mapping)
+                        and formal_view.get("storage_value_id") == int(fed.id)
+                    )
+                    if (
+                        isinstance(formal_physical, dict)
+                        and "rank" in formal_physical
+                        and view_of_fed
+                        and len(tuple(formal_view.get("view_shape") or ()))
+                        != int(formal_physical["rank"])
+                    ):
+                        formal_physical = {
+                            key: item for key, item in formal_physical.items()
+                            if key != "rank"
+                        }
                     formal.accounting = _frame_accounting_from_posted({
                         **dict(formal.accounting or {}), **accounting,
-                    }, formal_physical)
+                    }, {
+                        **formal_physical,
+                        **(_frame_physical_fields(callee, int(formal.id)) or {}),
+                    } if view_of_fed else formal_physical)
                     if formal.dtype in {None, "unknown"} and fed.dtype:
                         formal.dtype = fed.dtype
                     if isinstance(formal_physical, dict):
