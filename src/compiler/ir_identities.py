@@ -1817,7 +1817,11 @@ def carry_precision_through_ssa(functions) -> int:
     from .concordance_declarations import (
         PRECISION_CARRY, PRECISION_CHANNEL_SHAPE,
     )
-    from .identity_concordance import Derived, Mode, current_identity_book
+    from .identity_concordance import (
+        Derived, Mode, SHAPE_STATE_PAGE,
+        concordant_shape_transformation_state, current_identity_book,
+        shape_scope_of,
+    )
     from .ssa_record_return_state import identity_cells
 
     book = current_identity_book()
@@ -1856,6 +1860,26 @@ def carry_precision_through_ssa(functions) -> int:
         if resolved in _NARROW_LIMB_ELEMENTS and value.dtype != resolved:
             value.dtype = resolved
         existing = tuple(value.shape or ())
+        shape_row = (shape_scope_of(function), int(value.id))
+        shape_state = concordant_shape_transformation_state(
+            shape_row[0], shape_row[1], book=book,
+        )
+        shape_source = None
+        if not existing and shape_state is not None:
+            extents, _dtype, rank, metadata_state, _row_shape = shape_state
+            # The source graph already settled this value as a static span,
+            # but its SSA occurrence still has provisional shape (). The
+            # channel writer must carry that settled extent: otherwise
+            # collapse books () while its two limbs are (1,) and LLVM
+            # correctly refuses the non-broadcast Add.
+            if (
+                metadata_state == "static"
+                and extents
+                and rank == len(extents)
+                and (value.accounting or {}).get("program_abi_storage") != "reference"
+            ):
+                existing = tuple(extents)
+                shape_source = book.latest_ref(SHAPE_STATE_PAGE, shape_row)
         # ``limbs_of`` above is the idempotence fact.  Extent equality is
         # not: a logical vector may naturally have length equal to its limb
         # width.  Treating `(2,)` as though it already contained the channel
@@ -1878,6 +1902,7 @@ def carry_precision_through_ssa(functions) -> int:
             PRECISION_CHANNEL_SHAPE, row, proposed, stage=PRECISION_CARRY,
             provenance=Derived(tuple(dict.fromkeys((
                 *identity_cells(function, value, *instruction.args),
+                *((shape_source,) if shape_source is not None else ()),
                 *_source_precision_fact_cells(
                     book, function, value, *instruction.args,
                 ),
