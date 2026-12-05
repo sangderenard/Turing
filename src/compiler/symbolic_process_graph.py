@@ -107,16 +107,6 @@ SYMPY_PROCESS_GRAPH_TRANSLATIONS: Mapping[object, SympyProcessGraphRule] = (
 )
 
 
-#: SymPy functions whose AbstractTensor method has another name, by the SymPy
-#: class (never by spelling). Each is a Call whose callee is the method, so
-#: the materializer writes ``x.<method>()``. ``LambertW`` is the principal
-#: branch only (``AbstractTensor.lambertw``, its defining equation solved on
-#: the signal-math surface); another branch is refused where it is met.
-SYMPY_TENSOR_METHODS: Mapping[object, str] = MappingProxyType({
-    sympy.LambertW: "lambertw",
-})
-
-
 @dataclass(frozen=True)
 class SymbolicReductionReport:
     source_nodes: int
@@ -594,7 +584,57 @@ def _exact_respelling(value):
         return 1 / sympy.cos(value.args[0])
     if isinstance(value, sympy.csc):
         return 1 / sympy.sin(value.args[0])
+    if isinstance(value, sympy.LambertW):
+        return _lambertw_definition(value)
     return None
+
+
+def _lambertw_definition(value):
+    """``LambertW(x)`` as its defining equation ``w e^w = x``, solved in SymPy.
+
+    A subgraph of constructs every table already has (``exp``, ``log``,
+    ``Pow``, ``Piecewise``), so a law's Lambert W lowers wherever its
+    primitives do and is never a process of its own. The definition is
+    ``SignalMath.lambertw``'s, written over SymPy: principal real branch;
+    seeds from the equation's expansions -- the branch series in
+    ``p = sqrt(2 (e x + 1))`` below ``-1/4``, ``L - log L`` above ``e``,
+    ``log(1 + x)`` between, each argument selected BEFORE its arithmetic so
+    no lane makes a NaN for the selection to carry -- then
+    ``LAMBERTW_HALLEY_STEPS`` Halley steps on ``f(w) = w e^w - x`` divided
+    through by ``e^w`` (``r = w - x e^-w``), which converge in binary64 (worst
+    4 ulp above ``-0.36``; the branch point carries the cancellation in
+    ``e x + 1``). Not an exact identity like the entries above: the equation
+    solved to the working precision. ``AbstractTensor.lambertw`` is the same
+    equation on the signal-math surface and is what a law compiled FROM
+    AbstractTensor reaches; SymPy reaches this. Another branch (``LambertW(x,
+    k)``) has no definition here and is refused.
+    """
+    from ..common.tensors.signal_math import LAMBERTW_HALLEY_STEPS
+
+    if len(value.args) != 1:
+        raise ValueError(
+            f"{value}: only the principal branch of LambertW has a definition")
+    (x,) = value.args
+    e = sympy.Float(sympy.E, 17)
+    quarter = sympy.Rational(-1, 4)
+    branch, large = x < quarter, x > e
+    p = sympy.sqrt(2 * (e * sympy.Piecewise((x, branch), (quarter, True)) + 1))
+    near = ((p * sympy.Rational(11, 72) - sympy.Rational(1, 3)) * p + 1) * p - 1
+    logged = sympy.log(sympy.Piecewise((x, large), (e, True)))
+    far = logged - sympy.log(logged)
+    middle = sympy.log(1 + sympy.Piecewise((0, branch), (x, True)))
+    w = sympy.Piecewise((near, branch), (far, large), (middle, True))
+    # The steps are plain arithmetic. The AbstractTensor form guards two
+    # exact points with selections; here they are not needed and cost
+    # SymPy minutes per step to construct over the shared iterate. A settled
+    # lane (r = 0) already steps by 0 / denominator = 0, and the slope
+    # w + 1 vanishes only on an iterate of exactly -1, which the branch seed
+    # reaches only at x = -1/e exactly.
+    for _ in range(LAMBERTW_HALLEY_STEPS):
+        residual = w - x * sympy.exp(-w)
+        slope = w + 1
+        w = w - residual / (slope - (w + 2) * residual / (2 * slope))
+    return w
 
 
 #: Gauss-Legendre points used when an Integral survives symbolic
@@ -1778,13 +1818,7 @@ def ingest_sympy_expression(
             roles = tuple(f"arg:{index}" for index in range(len(arguments)))
         attributes: dict[str, Any] = {}
         if rule.operation == "Call":
-            method = SYMPY_TENSOR_METHODS.get(type(value))
-            if isinstance(value, sympy.LambertW) and len(value.args) != 1:
-                raise ValueError(
-                    f"{value}: only the principal branch of LambertW lowers "
-                    "(AbstractTensor.lambertw); another branch has no definition"
-                )
-            attributes["callee"] = method or function_name or type(value).__name__
+            attributes["callee"] = function_name or type(value).__name__
             if isinstance(value, AppliedUndef):
                 # Declared by what SymPy says the node is: a call to an
                 # external the host supplies (``external_functions``).
