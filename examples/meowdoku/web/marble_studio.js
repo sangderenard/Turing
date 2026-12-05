@@ -1899,7 +1899,7 @@ function controls() {
       const span=cameraSpan();if(span>0&&pinchSpan>0&&span!==pinchSpan)zoomCamera(Math.log(pinchSpan/span));pinchSpan=span;
     }else if(cameraGesture==="orbit"&&cameraPointers.size===1&&last){
       const dx=(event.clientX-last[0])*.008,dy=(event.clientY-last[1])*.008;
-      if(tableSetup.view)tableSetup.pan=panByPixels(tableSetup.view,{table:studioTableState(),dxPx:event.clientX-last[0],
+      if(tableSetup.view)tableSetup.pan=panByPixels(tableSetup.view,{table:studioTableState(),pan:tableSetup.pan,dxPx:event.clientX-last[0],
         dyPx:event.clientY-last[1],canvasHeightPx:Math.max(1,canvas.clientHeight)});
       else if(isMarbleChase())chaseCamera.orbit(dx,dy,performance.now()/1000);
       else {yaw+=dx;pitch=Math.max(-Math.PI/2+.001,Math.min(Math.PI/2-.001,pitch+dy));liveRay?.cameraChanged();}

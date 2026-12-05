@@ -58,6 +58,10 @@ assert(zoomByWheel(1,-100)>1&&zoomByWheel(1,100)<1);assert.equal(zoomByWheel(1,1
 const base=tableSetupView({table,aspect:2}),np=panByPixels(base,{table,dxPx:50,dyPx:0,canvasHeightPx:500});
 near(np[0],-50*base.unitsPerPixel(500));near(np[1],0);
 assert.deepEqual(panByPixels(base,{table,dxPx:1e9,dyPx:-1e9,canvasHeightPx:500}),[-table.width/2,table.length/2]);
+// Two pointer moves before one draw: the view (pixel scale) is stale, the pan state is not; both deltas count.
+let held=[0,0];
+for(let i=0;i<2;i++)held=panByPixels(base,{table,pan:held,dxPx:10,dyPx:0,canvasHeightPx:500});
+near(held[0],-20*base.unitsPerPixel(500));near(held[1],0);
 const [px,pz]=tableSetupPointAt(base,.5,.5);near(px,0);near(pz,0);
 const [cx,cz]=tableSetupPointAt(base,1,0);near(cx,base.halfWidth);near(cz,-base.halfHeight);
 assert.throws(()=>tableSetupView({table:{width:0,length:4},aspect:1}),RangeError);

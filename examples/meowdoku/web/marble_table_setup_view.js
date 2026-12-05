@@ -61,9 +61,11 @@ export function tableSetupPointAt(view,u,v) {
   return [view.target[0]+(2*u-1)*view.halfWidth,view.target[2]+(2*v-1)*view.halfHeight];
 }
 // A drag of (dxPx,dyPx) pixels moves the table with the cursor: the pan point moves opposite.
-export function panByPixels(view,{table,dxPx,dyPx,canvasHeightPx}) {
+// view gives the pixel scale (the last drawn frame); pan is the current pan state, which can be ahead
+// of view.pan when several pointer moves arrive before the next draw. It defaults to view.pan.
+export function panByPixels(view,{table,dxPx,dyPx,canvasHeightPx,pan=view.pan}) {
   const s=view.unitsPerPixel(canvasHeightPx);
-  return clampTableSetupPan([view.pan[0]-dxPx*s,view.pan[1]-dyPx*s],table);
+  return clampTableSetupPan([pan[0]-dxPx*s,pan[1]-dyPx*s],table);
 }
 export const zoomByWheel=(zoom,deltaY)=>clampTableSetupZoom(zoom*Math.exp(-deltaY*.001));
 
