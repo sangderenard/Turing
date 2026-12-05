@@ -3251,10 +3251,17 @@ class WideExpansionEmitter:
                 bool(shape),
             )
 
-        extent_like = max(
-            tuple(args) or (like,),
-            key=extent_strength,
+        # A Select's mask decides which arm wins; its data extents come
+        # from a span arm when one exists. Taking the first operand made
+        # wide Select results inherit a comparison's bool mask as their
+        # extent source, whose chain has no public data-span origin.
+        arm_sources = tuple(args[1:]) if op == "Select" else ()
+        extent_sources = (
+            arm_sources
+            if arm_sources and any(extent_strength(arm)[0] > 0 for arm in arm_sources)
+            else tuple(args) or (like,)
         )
+        extent_like = max(extent_sources, key=extent_strength)
         result = self.fresh(like, extent_like, operands=tuple(args) or (like,))
         self.emitted.append(Instr(op, list(args), result, attributes={
             PRECISION_SECTION_ATTRIBUTE: True,
@@ -3915,6 +3922,7 @@ class WideExpansionEmitter:
                 physical=self._physical_of((left, right), shape, "bool"),
             ),
             dtype="bool", shape=shape, device=left.device,
+            accounting={"precision_extent_source_id": int(left.id)},
         )
         self.emitted.append(Instr(op, [left, right], result, attributes={
             PRECISION_SECTION_ATTRIBUTE: True,
@@ -4341,6 +4349,7 @@ class WideExpansionEmitter:
                 physical=self._physical_of(tuple(args), shape, "bool"),
             ),
             dtype="bool", shape=shape, device=like.device,
+            accounting={"precision_extent_source_id": int(like.id)},
         )
         self.emitted.append(Instr(op, list(args), result, attributes={
             PRECISION_SECTION_ATTRIBUTE: True,
@@ -5845,31 +5854,6 @@ def lower_precision_operations(
                 # result reached here with runtime extents (shape ``()``,
                 # rank in accounting only) and no posted storage, and every
                 # elementwise reader of it was refused.
-                limb_storage = emitter._physical_of(
-                    parts_of, tuple(parts_of[0].shape or ()),
-                    parts_of[0].dtype,
-                )
-                if limb_storage is not None:
-                    from .ssa_record_return_state import (
-                        posted_ssa_value_fact as _posted_fact,
-                        revise_ssa_value as _revise_value,
-                        ssa_value_identity_cell as _value_cell,
-                    )
-
-                    recorded = _posted_fact(function, int(original.id))
-                    if recorded is not None and recorded.storage is None:
-                        _revise_value(
-                            function, int(original.id),
-                            dtype=recorded.dtype, shape=recorded.shape,
-                            stage=PRECISION_EXPANSION,
-                            sources=tuple(
-                                cell for cell in (
-                                    _value_cell(function, int(limb.id))
-                                    for limb in parts_of
-                                ) if cell is not None
-                            ),
-                            physical=limb_storage,
-                        )
                 # The limb channel the carry pass put on this value is now
                 # STALE and actively harmful. It described a value whose
                 # limbs lived on a trailing axis; lowering has just made
@@ -5918,6 +5902,46 @@ def lower_precision_operations(
                     original.shape = physical_shape[:-1]
                 else:
                     original.shape = physical_shape
+                # The channel-shape row owns the collapsed logical shape.
+                # Revise the SSA row too: later passes restamp this occurrence
+                # from the book, and an occurrence-only update loses (1,).
+                from .ssa_record_return_state import (
+                    posted_ssa_value_fact as _posted_fact,
+                    revise_ssa_value as _revise_value,
+                    ssa_value_identity_cell as _value_cell,
+                )
+
+                recorded = _posted_fact(function, int(original.id))
+                limb_storage = emitter._physical_of(
+                    parts_of, tuple(parts_of[0].shape or ()),
+                    parts_of[0].dtype,
+                )
+                if recorded is not None and (
+                    tuple(recorded.shape) != tuple(original.shape)
+                    or (recorded.storage is None and limb_storage is not None)
+                ):
+                    shape_cell = (
+                        book.latest_ref(PRECISION_CHANNEL_SHAPE, (
+                            str(function_name), int(original.id),
+                        )) if shape_fact is not None else None
+                    )
+                    _revise_value(
+                        function, int(original.id),
+                        dtype=recorded.dtype, shape=tuple(original.shape),
+                        stage=PRECISION_EXPANSION,
+                        sources=tuple(dict.fromkeys(
+                            cell for cell in (
+                                shape_cell,
+                                *(
+                                    _value_cell(function, int(limb.id))
+                                    for limb in parts_of
+                                ),
+                            ) if cell is not None
+                        )),
+                        **({"physical": limb_storage}
+                           if recorded.storage is None and limb_storage is not None
+                           else {}),
+                    )
                 if original.accounting:
                     original.accounting.pop("precision_limbs", None)
                     original.accounting.pop("precision_element", None)
@@ -5928,7 +5952,7 @@ def lower_precision_operations(
             addressed: dict[int, tuple] = {}
             # aggregate value id -> the region that returned it, and a field
             # pointer's id -> (its GetElementPtr, the field it addresses)
-            aggregates: dict[int, str] = {}
+            aggregates: dict[int, tuple[str, Instr]] = {}
             fields_of: dict[int, tuple] = {}
 
             def constant(number: int, like):
@@ -6018,23 +6042,35 @@ def lower_precision_operations(
                         ] = tuple(added_formal_ids)
                     appended = returned_limb_fields.get(callee)
                     if appended and instruction.res is not None:
-                        aggregates[int(instruction.res.id)] = callee
+                        aggregates[int(instruction.res.id)] = (callee, instruction)
                         if (
                             "output_ids" in instruction.attributes
                             and not instruction.attributes.get(
                                 "precision_result_limbs_bound"
                             )
                         ):
-                            instruction.attributes["output_ids"] = (
-                                *tuple(instruction.attributes["output_ids"]),
-                                *(
-                                    int(limb.id)
-                                    for _field, fields in sorted(
-                                        appended.items()
-                                    )
-                                    for _index, limb in fields
-                                ),
+                            original_outputs = tuple(instruction.attributes["output_ids"])
+                            additional = tuple(
+                                (int(index), int(limb.id))
+                                for _field, fields in sorted(appended.items())
+                                for index, limb in fields
                             )
+                            instruction.attributes["output_ids"] = (
+                                *original_outputs,
+                                *(callee_id for _index, callee_id in additional),
+                            )
+                            instruction.attributes["callee_output_ids"] = (
+                                *tuple(instruction.attributes.get(
+                                    "callee_output_ids", original_outputs,
+                                )),
+                                *(callee_id for _index, callee_id in additional),
+                            )
+                            for field in ("output_positions", "output_slots"):
+                                if field in instruction.attributes:
+                                    instruction.attributes[field] = (
+                                        *tuple(instruction.attributes[field]),
+                                        *(index for index, _callee_id in additional),
+                                    )
                             instruction.attributes[
                                 "precision_result_limbs_bound"
                             ] = True
@@ -6084,15 +6120,18 @@ def lower_precision_operations(
                         collapse(loaded_limbs, instruction.res)
                         continue
                     field = fields_of.get(int(instruction.args[0].id))
-                    callee = aggregates.get(int(where[0].id)) if where else None
+                    aggregate = aggregates.get(int(where[0].id)) if where else None
+                    callee = aggregate[0] if aggregate else None
                     appended = (
                         returned_limb_fields.get(callee, {}).get(field[1])
                         if callee and field else None
                     )
                     if appended:
-                        # The region returned this result's limbs in fields
-                        # of their own; read each one back under the id the
-                        # region gave it, as the head field already is.
+                        # The region returned each limb in a separate field.
+                        # Its SSA id belongs to the region's control scope;
+                        # the caller's Load needs a new identity in the
+                        # caller scope. Reusing the callee id made the final
+                        # indexing pass refuse its physical structure.
                         emitted.append(instruction)
                         pointer_instruction = field[0]
                         received = []
@@ -6113,15 +6152,16 @@ def lower_precision_operations(
                                     PRECISION_SECTION_ATTRIBUTE: True,
                                 },
                             ))
-                            value = SSAValue(
-                                int(limb.id), dtype=limb.dtype,
-                                shape=tuple(limb.shape or ()),
-                                device=limb.device,
-                                accounting={
-                                    "ssa_call_result_from": (
-                                        callee, int(limb.id),
-                                    ),
-                                },
+                            value = fresh(instruction.res)
+                            value.accounting["ssa_call_result_from"] = (
+                                callee, int(limb.id),
+                            )
+                            caller_outputs = list(
+                                aggregate[1].attributes["output_ids"]
+                            )
+                            caller_outputs[index] = int(value.id)
+                            aggregate[1].attributes["output_ids"] = tuple(
+                                caller_outputs
                             )
                             emitted.append(Instr(
                                 "Load", [pointer], value,

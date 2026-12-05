@@ -781,12 +781,23 @@ def publish_ssa_value_type(function, value, *, dtype, shape, sources, stage, boo
             f"SSA type change was not published: {function.name!r}/{value.id}"
         )
     value.dtype, value.shape = fact.dtype, fact.shape
+    # A logical bool selected by the repository's where_double occupies a
+    # double buffer. If only the defining occurrence gets that posted layout,
+    # a later Select reads its other occurrence as i1 from the first byte of
+    # 1.0 and takes the false arm. Every occurrence must read the same row.
+    from .frame_identity_book import _frame_accounting_from_posted
+
+    physical = {
+        name: getattr(fact, name)
+        for name in ("physical_dtype", "storage", "rank", "arena", "device")
+    }
+    value.accounting = _frame_accounting_from_posted(value.accounting, physical)
     # Program: ``xs = [3, 1, 4, 7]; return sum(xs) + n``.  Wrong record:
     # the folded list's Const result settled to int64 (4,) but the
     # ``sum`` operand, another occurrence of the same identity, kept the
     # provisional () and C reduced one element (7 for 19).  Rule: a
-    # published type is the identity's, so every occurrence of that
-    # identity is a view of the published row.
+    # published type and physical layout are the identity's, so every
+    # occurrence of that identity is a view of the published row.
     for block in function.blocks.values():
         for instruction in block.instrs:
             for occurrence in (*instruction.args, instruction.res):
@@ -795,9 +806,15 @@ def publish_ssa_value_type(function, value, *, dtype, shape, sources, stage, boo
                     and int(occurrence.id) == int(value.id)
                 ):
                     occurrence.dtype, occurrence.shape = fact.dtype, fact.shape
+                    occurrence.accounting = _frame_accounting_from_posted(
+                        occurrence.accounting, physical,
+                    )
     for occurrence in function.args:
         if occurrence is not value and int(occurrence.id) == int(value.id):
             occurrence.dtype, occurrence.shape = fact.dtype, fact.shape
+            occurrence.accounting = _frame_accounting_from_posted(
+                occurrence.accounting, physical,
+            )
     return cell
 
 

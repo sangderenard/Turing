@@ -51,6 +51,35 @@ def _native_scalar_buffers(artifact, values):
     return buffers, pointers, extents
 
 
+def test_static_span_select_writes_every_lane(tmp_path):
+    """A static Precision limb select must fill its whole span."""
+    mask = SSAValue(0, "bool", (4,))
+    true_arm = SSAValue(1, "float64", (4,))
+    false_arm = SSAValue(2, "float64", (4,))
+    selected = SSAValue(3, "float64", (4,))
+    function = Function("span_select", [mask, true_arm, false_arm], {
+        "entry": BasicBlock("entry", [
+            Instr("Select", [mask, true_arm, false_arm], selected),
+            Instr("Ret", [selected], None),
+        ]),
+    })
+    artifact = emit_ssa_function_to_llvm(IRModule({function.name: function}), function.name)
+    assert artifact.shortfalls == ()
+    assert artifact.buffer_order == (0, 1, 2, 3)
+    native = compile_artifact(artifact, directory=tmp_path / "span_select")
+    mask_values = np.asarray([True, False, True, False], dtype=np.bool_)
+    left = np.asarray([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    right = np.asarray([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    output = np.full(4, -99.0, dtype=np.float64)
+    pointers = (ctypes.c_void_p * 4)(*(
+        values.ctypes.data for values in (mask_values, left, right, output)
+    ))
+    entry = getattr(ctypes.CDLL(str(native.library_path)), artifact.name)
+    entry.restype = None
+    entry(pointers, None)
+    np.testing.assert_array_equal(output, [1.0, 20.0, 3.0, 40.0])
+
+
 def test_validation_runtime_does_not_hide_the_declared_llvm_entry(tmp_path):
     """An explicit runtime export must not suppress the product entry.
 

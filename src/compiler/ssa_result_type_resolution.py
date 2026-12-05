@@ -137,12 +137,14 @@ def _refresh_scope_occurrences(functions):
     the list's settled ``(3,)`` revised the row both functions read, while
     ``publish_ssa_value_type`` refreshed only the publishing function's own
     occurrences; the control function kept the provisional ``()`` and the
-    final concordance refused the disagreement.  Rule: a published type is
-    the identity's, so each same-scope function's occurrences take the row's
-    dtype and shape (the rule ``publish_ssa_value_type`` states)."""
+    final concordance refused the disagreement.  A bool stored by
+    ``where_double`` similarly kept a stale i1 consumer occurrence and took
+    the wrong branch. Rule: each same-scope occurrence takes the row's shape
+    and physical layout (the rule ``publish_ssa_value_type`` states)."""
     from .concordance_declarations import SSA_VALUE, SSAValueFact
     from .identity_concordance import current_identity_book
     from .ssa_record_return_state import accepted_ssa_component, function_scope_of
+    from .frame_identity_book import _frame_accounting_from_posted
 
     book = current_identity_book()
     for function in functions.values():
@@ -176,9 +178,16 @@ def _refresh_scope_occurrences(functions):
             if cell is None:
                 continue
             fact = book.page(SSA_VALUE).cell(cell.row, cell.column)
+            if not isinstance(fact, SSAValueFact):
+                continue
+            if value.dtype == fact.dtype:
+                value.accounting = _frame_accounting_from_posted(
+                    value.accounting,
+                    {name: getattr(fact, name)
+                     for name in ("physical_dtype", "storage", "rank", "arena", "device")},
+                )
             if (
-                isinstance(fact, SSAValueFact)
-                and fact.dtype not in (None, "", "unknown")
+                fact.dtype not in (None, "", "unknown")
                 and (value.dtype, tuple(value.shape or ()))
                 != (fact.dtype, tuple(fact.shape or ()))
                 and value.dtype == fact.dtype
