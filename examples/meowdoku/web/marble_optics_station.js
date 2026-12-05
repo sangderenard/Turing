@@ -1,0 +1,307 @@
+// The optics station: engine_toy's light-table machines, placed in the Studio.
+// assets.lightTableParts is engine_toy/studio_parts.py's export of
+// light_table_parts.LIGHT_TABLE_PARTS (schema below): each part's own
+// engine_mesh triangles in metres (Y up, optical axis +Z, origin on the face
+// it stands on), the Studio material the machine bridge declares for each
+// body, its ports, and its declarations (emitter, optic, apertures, context
+// spheres, screen). This module sizes, shapes and names nothing: it places
+// parts on the bench, on the product-stage table, or on another part's mount
+// port, and reads their declarations back out for Phong and the ray photo.
+import {shopLightBoxFaces} from './marble_shop_lights.js';
+import {writeStudioFixtureRows} from './marble_studio_scene.js';
+import {TABLE_TOP_Y} from './marble_studio_table.js';
+
+export const OPTICS_PARTS_SCHEMA='engine_toy.light-table-studio-parts.v1';
+// One emitter row per placed part (marble_materials.js STUDIO_OPTICS_MATERIAL_ROWS).
+export const MAX_OPTICS_PARTS=32;
+export const OPTICS_SUPPORTS=Object.freeze(['bench','table','part']);
+// Ports a part may stand on: the posts' and stands' fixture mount, the block's deck.
+export const OPTICS_MOUNT_ROLES=Object.freeze(['fixture-mount','deck']);
+const ID=/^[a-z0-9-]{1,40}$/;
+const finite=v=>typeof v==='number'&&Number.isFinite(v);
+const clone=v=>JSON.parse(JSON.stringify(v));
+
+export function defaultOpticsStation(){return {version:1,bench:false,parts:[]};}
+
+/** Structure only; catalogue membership is checked where the catalogue is. */
+export function validateOpticsStation(value){
+  if(value===undefined)return defaultOpticsStation();
+  if(!value||value.version!==1||typeof value.bench!=='boolean'||!Array.isArray(value.parts)||value.parts.length>MAX_OPTICS_PARTS)
+    throw Error(`The optics station holds a bench switch and at most ${MAX_OPTICS_PARTS} parts`);
+  const seen=new Set();
+  const parts=value.parts.map(p=>{
+    if(!p||typeof p.id!=='string'||!ID.test(p.id)||seen.has(p.id))throw Error('Optics parts need unique IDs (a-z, 0-9, -)');
+    seen.add(p.id);
+    if(typeof p.part!=='string'||!p.part||p.part.length>120)throw Error(`${p.id}: no catalogue part`);
+    if(typeof p.enabled!=='boolean'||!OPTICS_SUPPORTS.includes(p.support))throw Error(`${p.id}: invalid visibility or support`);
+    if(p.support==='part'?typeof p.mount!=='string'||!ID.test(p.mount):p.mount!==null)
+      throw Error(`${p.id}: a part on a mount names that part; on the bench or table it names none`);
+    for(const [key,low,high] of [['x',-64,64],['z',-64,64],['yaw',-180,180],['level',0,400]])
+      if(!finite(p[key])||p[key]<low||p[key]>high)throw Error(`${p.id}: ${key} must be between ${low} and ${high}`);
+    if(p.support==='part'&&(p.x!==0||p.z!==0))throw Error(`${p.id}: a part on a mount stands on its port; X and Z are zero`);
+    return {id:p.id,part:p.part,enabled:p.enabled,support:p.support,mount:p.mount,x:p.x,z:p.z,yaw:p.yaw,level:p.level};
+  });
+  const byId=new Map(parts.map(p=>[p.id,p]));
+  for(const p of parts){
+    const chain=new Set([p.id]);let q=p;
+    while(q.support==='part'){
+      q=byId.get(q.mount);
+      if(!q)throw Error(`${p.id}: its mount is not in the station`);
+      if(chain.has(q.id))throw Error(`${p.id}: mounts form a loop`);
+      chain.add(q.id);
+    }
+  }
+  return {version:1,bench:value.bench,parts};
+}
+
+/** The exported catalogue, checked once: keyed parts with flat typed triangles. */
+export function opticsCatalogue(value){
+  if(!value||value.schema!==OPTICS_PARTS_SCHEMA||value.unit!=='m'||!Array.isArray(value.parts))
+    throw Error('Light-table parts are missing from the Studio assets; re-export them from engine_toy (web_export.py).');
+  const parts=new Map();
+  for(const p of value.parts){
+    const t=p?.triangles,n=t?.body?.length;
+    if(typeof p?.key!=='string'||parts.has(p.key)||!Array.isArray(p.bodies)||!Array.isArray(p.ports)||
+       !Array.isArray(t?.vertices_m)||t.vertices_m.length!==9*n||t.normals?.length!==9*n||
+       !t.body.every(i=>Number.isInteger(i)&&i>=0&&i<p.bodies.length))
+      throw Error('Light-table part catalogue entry is malformed');
+    parts.set(p.key,{...p,vertices:Float64Array.from(t.vertices_m),normals:Float64Array.from(t.normals),body:Int32Array.from(t.body),
+      emitterBody:p.bodies.findIndex(b=>b.emitter)});
+  }
+  return parts;
+}
+
+// The bench is the stage programmer desk's twin across the room (front-left),
+// the same desk build in Studio units, where the parts wait off the stage.
+export function opticsBenchLayout(bounds,table){
+  const x=Math.max(bounds.leftX+1.05,Math.min(-3,table.enabled?-(table.width/2+1.05):-3));
+  const z=Math.min(bounds.frontZ-.72,Math.max(2.8,table.enabled?table.length/2+1.05:2.8));
+  return {x,z,top:bounds.floorY+.88,halfX:.85,halfZ:.43};
+}
+export function opticsBenchFaces(bounds,table,ids,onPart){
+  const {x,z,top}=opticsBenchLayout(bounds,table),faces=[],frame=ids.metal_steel,deck=ids.black_felt;
+  if(![frame,deck].every(id=>Number.isSafeInteger(id)&&id>=0))throw Error('The optics bench needs metal_steel and black_felt in the catalogue');
+  const add=(id,low,high,material)=>{const part=shopLightBoxFaces(low,high,material,material,0);
+    faces.push(...part);onPart?.({id,bodyId:'optics-bench',construction:'cuboid',closed:true,convex:true,faces:part});};
+  add('desktop',[x-.85,top-.09,z-.43],[x+.85,top-.01,z+.43],frame);
+  add('felt',[x-.84,top-.01,z-.42],[x+.84,top,z+.42],deck);
+  for(const dx of [-.72,.72])for(const dz of [-.31,.31])
+    add(`leg-${dx}-${dz}`,[x+dx-.055,bounds.floorY,z+dz-.055],[x+dx+.055,top-.09,z+dz+.055],frame);
+  return faces;
+}
+
+const yawMatrix=deg=>{const a=deg*Math.PI/180,c=Math.cos(a),s=Math.sin(a);return [[c,0,s],[0,1,0],[-s,0,c]];};
+const apply=(r,v)=>r.map(row=>row[0]*v[0]+row[1]*v[1]+row[2]*v[2]);
+
+/** Each enabled part's placement: origin in Studio units, rotation (part frame
+ * to world), and the catalogue entry. A part on a mount lands its ground
+ * anchor on the mount's single fixture-mount or deck port. */
+export function opticsPlacements(value,catalogue,{bounds,table,unitM}){
+  const state=validateOpticsStation(value);
+  if(!finite(unitM)||unitM<=0)throw RangeError('Optics placement needs the Studio metre conversion');
+  const byId=new Map(state.parts.map(p=>[p.id,p])),out=new Map();
+  const place=p=>{
+    if(out.has(p.id))return out.get(p.id);
+    const entry=catalogue.get(p.part);
+    if(!entry)throw Error(`${p.id}: ${p.part} is not in the light-table catalogue`);
+    const rotation=yawMatrix(p.yaw);let origin;
+    if(p.support==='table'){
+      if(!table.enabled)throw Error(`${p.id}: the product table is off`);
+      origin=[p.x,TABLE_TOP_Y,p.z];
+    }else if(p.support==='bench'){
+      if(!state.bench)throw Error(`${p.id}: waits on the bench, which is off`);
+      const b=opticsBenchLayout(bounds,table);
+      if(Math.abs(p.x)>b.halfX||Math.abs(p.z)>b.halfZ)throw Error(`${p.id}: off the bench top`);
+      origin=[b.x+p.x,b.top,b.z+p.z];
+    }else{
+      const support=place(byId.get(p.mount));
+      const ports=support.entry.ports.filter(q=>OPTICS_MOUNT_ROLES.includes(q.port_role));
+      if(ports.length!==1)throw Error(`${p.id}: ${support.entry.label} has ${ports.length} mount ports`);
+      origin=apply(support.rotation,ports[0].position.map(v=>v/unitM)).map((v,i)=>v+support.origin[i]);
+    }
+    const placed={part:p,entry,origin,rotation,unitM};out.set(p.id,placed);return placed;
+  };
+  for(const p of state.parts)place(p);
+  return state.parts.filter(p=>p.enabled&&(p.support!=='part'||chainEnabled(p,byId))).map(p=>out.get(p.id));
+}
+function chainEnabled(p,byId){let q=p;while(q.support==='part'){q=byId.get(q.mount);if(!q.enabled)return false;}return true;}
+
+export function opticsEmitterAllocations(value,firstRow){
+  if(!Number.isSafeInteger(firstRow)||firstRow<0)throw Error('Optics emitters need a valid first shared material row');
+  return validateOpticsStation(value).parts.map((p,i)=>({partId:p.id,materialId:firstRow+i,groupId:firstRow+i}));
+}
+
+/** The part standing on the product table under a table-plane point (Studio
+ * units), for arranging in the table setup view: the point lies within the
+ * part's own footprint radius (its mesh, or its optic, about its origin). */
+export function opticsTablePartAt(value,catalogue,[x,z],unitM){
+  let best=null;
+  for(const p of validateOpticsStation(value).parts){
+    if(!p.enabled||p.support!=='table')continue;
+    const entry=catalogue.get(p.part);if(!entry)continue;
+    let r=0;const v=entry.vertices;
+    for(let i=0;i<v.length;i+=3)r=Math.max(r,Math.hypot(v[i],v[i+2]));
+    for(const b of entry.bodies)for(const q of b.optic?.vertices_m??[])r=Math.max(r,Math.hypot(q[0],q[2]));
+    const d=Math.hypot(x-p.x,z-p.z);
+    if(d<=r/unitM&&(!best||d<best.d))best={id:p.id,d};
+  }
+  return best?.id??null;
+}
+
+/** The world point (Studio units) of a part-frame point in metres. */
+export function opticsWorldPoint(placed,p){return apply(placed.rotation,p.map(v=>v/placed.unitM)).map((v,i)=>v+placed.origin[i]);}
+
+/** Faces, draw parts, emitters and the placed declarations. */
+export function opticsStationGeometry(value,catalogue,ids,firstRow,{bounds,table,unitM}){
+  const placements=opticsPlacements(value,catalogue,{bounds,table,unitM});
+  const rows=new Map(opticsEmitterAllocations(value,firstRow).map(r=>[r.partId,r]));
+  const faces=[],parts=[],emitters=[],elements=[];
+  for(const placed of placements){
+    const {part:p,entry}=placed,row=rows.get(p.id);
+    const materials=entry.bodies.map((b,i)=>{
+      if(i===entry.emitterBody)return row.materialId;
+      if(b.studio_material===null)return null;
+      const id=ids[b.studio_material];
+      if(!Number.isSafeInteger(id)||id<0)throw Error(`${entry.label}: Studio material ${b.studio_material} is not in this catalogue; re-export the assets`);
+      return id;
+    });
+    const group=entry.emitterBody>=0?row.groupId:0,partFaces=[];
+    let area=0;const centroid=[0,0,0],emitterTriangles=[];
+    for(let t=0;t<entry.body.length;t++){
+      const v=[0,1,2].map(k=>opticsWorldPoint(placed,Array.from(entry.vertices.subarray(9*t+3*k,9*t+3*k+3))));
+      const n=[0,1,2].map(k=>apply(placed.rotation,Array.from(entry.normals.subarray(9*t+3*k,9*t+3*k+3))));
+      const material=materials[entry.body[t]];
+      if(material===null)throw Error(`${entry.label}: a meshed body has no Studio material`);
+      if(entry.body[t]===entry.emitterBody){
+        emitterTriangles.push(faces.length+partFaces.length);
+        const e1=v[1].map((x,i)=>x-v[0][i]),e2=v[2].map((x,i)=>x-v[0][i]);
+        const a=Math.hypot(e1[1]*e2[2]-e1[2]*e2[1],e1[2]*e2[0]-e1[0]*e2[2],e1[0]*e2[1]-e1[1]*e2[0])/2;
+        area+=a;for(let i=0;i<3;i++)centroid[i]+=a*(v[0][i]+v[1][i]+v[2][i])/3;
+      }
+      partFaces.push([v[0],v[1],v[2],material,n,group]);
+    }
+    if(entry.emitterBody>=0){
+      const d=entry.bodies[entry.emitterBody].emitter;
+      emitters.push({id:p.id,materialId:row.materialId,groupId:row.groupId,triangles:emitterTriangles,
+        position:centroid.map(v=>v/area),surfaceAreaStudio:area,surfaceAreaM2:area*placed.unitM**2,
+        direction:apply(placed.rotation,d.direction),profile:d.profile,gain:d.gain,coherent:!!d.coherent,level:p.level});
+    }
+    for(const b of entry.bodies)for(const key of ['optic','apertures','context_spheres','emitter','screen'])
+      if(b[key]!==undefined)elements.push({part:p.id,catalogue:entry.key,body:b.identity,kind:key,
+        frame:{origin:[...placed.origin],rotation:placed.rotation.map(r=>[...r])},declaration:clone(b[key])});
+    faces.push(...partFaces);
+    parts.push({id:p.id,bodyId:`optics-${p.id}`,construction:'engine_toy-machine',sourcePart:entry.key,
+      closed:false,convex:false,contactOwnership:'shared-body-union-required',faces:partFaces});
+  }
+  return {faces,parts,emitters,elements};
+}
+
+/** A named emitter profile record from assets.emitterProfiles (as Shop lights read it). */
+function profileRecord(key,profiles){
+  const record=(profiles?.records??[]).find(r=>r.key===key);
+  if(!record||!Array.isArray(record.preview_chromaticity)||!/^[a-f0-9]{64}$/i.test(record.revision??''))
+    throw Error(`Missing canonical emission profile: ${key}`);
+  return record;
+}
+/** Emitting rows for every placed emitter: the profile's colour at the part's
+ * level times its declared gain. gains: {partId: multiplier} (manual flash). */
+export function writeOpticsEmitterRows(data,stride,firstRow,value,catalogue,profiles,gains=null){
+  const state=validateOpticsStation(value),rows=opticsEmitterAllocations(state,firstRow);
+  if(data.length<(firstRow+MAX_OPTICS_PARTS)*stride)throw Error('Allocate the optics emitter rows before writing emission');
+  const written=[];
+  for(const [i,p] of state.parts.entries()){
+    const entry=catalogue.get(p.part);
+    const d=entry?.emitterBody>=0?entry.bodies[entry.emitterBody].emitter:null;
+    const color=d?[...profileRecord(d.profile,profiles).preview_chromaticity]:[0,0,0];
+    const strength=d&&p.enabled?p.level*d.gain*(gains?.[p.id]??1):0;
+    writeStudioFixtureRows(data,stride,rows[i].materialId,[color],[strength]);
+    if(d)written.push({...rows[i],profile:d.profile,strength});
+  }
+  return written;
+}
+/** emitter_profiles records for the ray photo, keyed by compact material index. */
+export function opticsEmissionRecords(value,catalogue,firstRow,materialIndex,profiles){
+  const state=validateOpticsStation(value),rows=opticsEmitterAllocations(state,firstRow),records=[];
+  for(const [i,p] of state.parts.entries()){
+    const entry=catalogue.get(p.part),d=entry?.emitterBody>=0?entry.bodies[entry.emitterBody].emitter:null;
+    const material=materialIndex.get(rows[i].materialId);
+    if(!d||material===undefined)continue;
+    const record=profileRecord(d.profile,profiles);
+    records.push({material,profile:record.key,revision:record.revision,gain:p.enabled?p.level*d.gain:0,filter:null});
+  }
+  return records;
+}
+/** Trigger-grid receivers: one per placed emitter, as Shop lights have. */
+export function opticsReceivers(value,catalogue){
+  return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
+}
+
+export function createOpticsStationControls(container,catalogue,onChange=()=>{}){
+  const doc=container.ownerDocument;
+  let state=defaultOpticsStation(),serial=0;const owned=new Set();
+  const el=(tag,id,text)=>{const n=doc.createElement(tag);if(id){n.id=id;owned.add(id);}if(text)n.textContent=text;return n;};
+  const benchLabel=el('label');const bench=el('input','optics-bench-enabled');bench.type='checkbox';
+  benchLabel.append(bench,' Optics bench in the front-left corner (parts wait here)');
+  const pick=el('select','optics-add-part');
+  for(const [key,entry] of catalogue){const o=el('option',null,entry.label+(key.includes('/')?` · ${key.split('/')[1]}`:''));o.value=key;pick.append(o);}
+  const add=el('button','optics-add','Take from the parts pile');add.type='button';
+  const status=el('p','optics-status');status.setAttribute('role','status');
+  const rows=el('div','optics-rows');
+  const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. Each waits on the bench until you put it on the product table (X/Z in Studio units, yaw in degrees) or on another part\'s post or deck. A laser glows in Phong and in ray photos with its named profile; patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
+  container.append(benchLabel,pick,add,status,rows,help);
+  const commit=(next,focus)=>{
+    try{const valid=validateOpticsStation(next);state=valid;render();onChange();if(focus)doc.getElementById(focus)?.focus?.();}
+    catch(error){status.textContent=`${error.message}. The scene keeps the last valid arrangement.`;}
+  };
+  const freeBenchX=()=>{const used=state.parts.filter(p=>p.support==='bench').map(p=>p.x);let x=-.7;while(used.some(u=>Math.abs(u-x)<.1)&&x<.7)x+=.2;return Math.min(x,.7);};
+  function render(){
+    owned.clear();['optics-bench-enabled','optics-add-part','optics-add'].forEach(id=>owned.add(id));
+    bench.checked=state.bench;rows.replaceChildren();
+    add.disabled=state.parts.length>=MAX_OPTICS_PARTS||!catalogue.size||!state.bench;
+    status.textContent=state.bench?`${state.parts.length} / ${MAX_OPTICS_PARTS} parts.`:'Turn the bench on to take parts from the pile.';
+    for(const [index,p] of state.parts.entries()){
+      const prefix=`optics-${p.id}`,entry=catalogue.get(p.part),row=el('fieldset');row.className='grid studio-gobo-row';
+      row.append(el('legend',null,`${p.id} · ${entry?.label??p.part}`));
+      const edit=(key,value)=>{const next=clone(state);next.parts[index][key]=value;commit(next);};
+      const enabledLabel=el('label');enabledLabel.className='lighting-pose-lock';
+      const enabled=el('input',`${prefix}-enabled`);enabled.type='checkbox';enabled.checked=p.enabled;
+      enabled.addEventListener('change',()=>edit('enabled',enabled.checked));enabledLabel.append(enabled,'Shown');row.append(enabledLabel);
+      const supportLabel=el('label',null,'Stands on'),support=el('select',`${prefix}-support`);
+      for(const [value,text] of [['bench','Bench'],['table','Product table'],...state.parts.filter(q=>q.id!==p.id&&catalogue.get(q.part)?.ports.some(port=>OPTICS_MOUNT_ROLES.includes(port.port_role))).map(q=>[`part:${q.id}`,`${q.id} mount`])]){
+        const o=el('option',null,text);o.value=value;support.append(o);
+      }
+      support.value=p.support==='part'?`part:${p.mount}`:p.support;
+      support.addEventListener('change',()=>{
+        const next=clone(state),q=next.parts[index],[kind,mount]=support.value.split(':');
+        Object.assign(q,kind==='part'?{support:'part',mount,x:0,z:0}:{support:kind,mount:null,x:kind==='bench'?freeBenchX():0,z:0});
+        commit(next,`${prefix}-support`);
+      });
+      supportLabel.append(support);row.append(supportLabel);
+      for(const [key,label] of [['x','X'],['z','Z'],['yaw','Yaw (deg)'],...(entry?.emitterBody>=0?[['level','Level']]:[])]){
+        if(p.support==='part'&&(key==='x'||key==='z'))continue;
+        const l=el('label',null,label),input=el('input',`${prefix}-${key}`);input.type='number';input.step='any';input.value=String(p[key]);
+        input.addEventListener('input',()=>{const v=input.value.trim()===''?NaN:Number(input.value);edit(key,v);});
+        l.append(input);row.append(l);
+      }
+      const remove=el('button',`${prefix}-remove`,'Return to the pile');remove.type='button';
+      remove.addEventListener('click',()=>commit({...state,parts:state.parts.filter(q=>q.id!==p.id&&q.mount!==p.id)},'optics-add'));
+      row.append(remove);rows.append(row);
+    }
+  }
+  bench.addEventListener('change',()=>commit({...state,bench:bench.checked}));
+  add.addEventListener('click',()=>{
+    if(add.disabled)return;
+    let id;do{serial++;id=`p${serial}`;}while(state.parts.some(p=>p.id===id));
+    commit({...state,parts:[...state.parts,{id,part:pick.value,enabled:true,support:'bench',mount:null,x:freeBenchX(),z:0,yaw:0,level:1}]},`optics-${id}-support`);
+  });
+  render();
+  return {getState:()=>clone(state),ownsControl:id=>owned.has(id),
+    // The table setup view moves a part on the table through the same commit as these controls.
+    placeOnTable(id,x,z){
+      const next=clone(state),q=next.parts.find(p=>p.id===id);
+      if(!q||q.support!=='table')throw Error(`${id}: not standing on the product table`);
+      if(q.x===x&&q.z===z)return;
+      Object.assign(q,{x,z});commit(next);
+    },
+    setState(value){state=validateOpticsStation(value);serial=Math.max(serial,...state.parts.map(p=>Number(p.id.slice(1))||0));render();}};
+}

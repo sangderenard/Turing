@@ -2,7 +2,7 @@ import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marbl
 import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
-import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom} from './marble_table_setup_view.js';
+import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt,snapToGrid} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows,studioBlackFeltMapper} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
@@ -47,6 +47,8 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
+import {opticsCatalogue,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt} from "./marble_optics_station.js";
+import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
 import { isOpaquePreviewMaterial, triangleCentres, transparentTriangleOrder, transparentDepthCategories } from "./marble_glass_preview.js";
 import { STUDIO_FIXED_MATERIAL_ROWS, STUDIO_RUNTIME_MATERIAL_ROWS, STUDIO_SCENE_MATERIAL_BASE, studioMaterialExtras, studioMaterialBase, savedMaterialRows } from "./marble_materials.js";
@@ -378,6 +380,8 @@ function controlledStudioPose(target=studioOrbitTarget) {
 }
 // Table setup view: a camera view only (never saved). view is the frame's table view while it is drawn.
 const tableSetup={pan:[0,0],zoom:1,view:null,grid:null,gridKey:null};
+// An optics part being moved on the table in the table setup view.
+let opticsDrag=null;
 function tableSetupGridMesh(view,heightPx,unitMm) {
   const table=studioTableState('studio'),pitchMm=Number($('studio-table-grid-pitch')?.value)||25.4,perPixel=view.unitsPerPixel(heightPx);
   // Lines closer than a few pixels merge into a solid; draw nothing rather than a black slab.
@@ -1067,7 +1071,13 @@ function studioBuilderLighting(channel="studio") {
     fixtureSizes:studioLighting?.fixtureSizes?.getState(),lightTools:studioLighting?.lightTools?.getState(),
     table:studioTableState(channel),scale:studioLighting?.scale?.getState()??defaultStudioScale(),
     gobos:studioLighting?.gobos?.getState(),lightStands:studioLighting?.lightStands?.getState(),shopLights:shopLightState(channel),
+    opticsStation:studioLighting?.optics?.getState(),
   };
+}
+// The light-table parts engine_toy exports (studio_parts.py), keyed by catalogue key.
+let opticsParts=new Map();
+function opticsStationState(channel="studio") {
+  return studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
 }
 function fieldSceneKey({saved=false}={}) {
   if($("preview-engine").value!=="visual"||$("preview-motion").value!=="off"||!$("inertia-lock").checked||
@@ -1097,6 +1107,7 @@ function fieldMaterialRows() {
   const {roleColor,roleStrength}=computeFixtureRoles(undefined,"studio");
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,roleColor,roleStrength);
   writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,shopLightState("studio"),{profiles:shopEmissionProfiles});
+  writeOpticsEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE,opticsStationState("studio"),opticsParts,shopEmissionProfiles);
   // Lookup identity follows the same opt-in projection used by saved/ray
   // snapshots. Never install these projected rows in the preview material
   // texture. Keep raw rows too: edits hidden by that projection still stale a
@@ -1124,7 +1135,7 @@ function studioBuilderOptions(channel="studio",saved=false) {
   const scene=sceneGeometry(channel);
   return {lighting,subject:studioSubjectTransform(saved,channel),geometrySubject:studioSubjectTransform(false,channel),
     materials:{ids,fixtureMaterialBase:FIXTURE_MAT_BASE,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record}},
-    fabricPositions:preview?fabricPositions:undefined,
+    fabricPositions:preview?fabricPositions:undefined,opticsParts,
     importedScene:scene?{...scene,digest:importedSceneAsset.digest,mode:$('scene-placement').value}:null};
 }
 function studioRoomScale(channel="studio") { return Number(studioControlValue("room-scale",channel) || 3); }
@@ -1227,6 +1238,9 @@ function programmerFaces(channel="studio",onPart) {
 function goboFaces(channel="studio",onPart) {
   return createStudioSceneGeometry(studioBuilderOptions(channel)).goboFaces(responsePartCallback('gobo',onPart));
 }
+function opticsFaces(channel="studio",onPart) {
+  return createStudioSceneGeometry(studioBuilderOptions(channel)).opticsFaces(responsePartCallback('optics',onPart));
+}
 function lightStandFacesForStudio(channel="studio",fixtureRoles,onPart) {
   return createStudioSceneGeometry(studioBuilderOptions(channel)).lightStandFaces(fixtureRoles,responsePartCallback('stand',onPart));
 }
@@ -1294,7 +1308,8 @@ function rebuildTable() {
   });
   for(const face of [...table,
     ...withSceneCategory(programmerFaces(),STUDIO_SCENE_PART_GROUP.programmer),
-    ...withSceneCategory(goboFaces(),STUDIO_SCENE_PART_GROUP.gobo)])
+    ...withSceneCategory(goboFaces(),STUDIO_SCENE_PART_GROUP.gobo),
+    ...withSceneCategory(opticsFaces(),STUDIO_SCENE_PART_GROUP.optics)])
     (isOpaquePreviewMaterial(read("pbr",face[3],5),read("pbr",face[3],7))?opaque:tableTransparentFaces).push(face);
   tableOpaque=mesh(opaque); sceneGlassKey=null;
 }
@@ -1886,6 +1901,18 @@ function controls() {
         (event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height);
       if(key){event.preventDefault();activateStageProgrammerKey(key);return;}
     }
+    // Table setup view: a part standing on the table is picked up and moved
+    // on the breadboard grid, instead of panning the view.
+    if(tableSetup.view&&cameraPointers.size===0){
+      const rect=canvas.getBoundingClientRect();
+      const point=tableSetupPointAt(tableSetup.view,(event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height);
+      const id=opticsTablePartAt(opticsStationState(),opticsParts,point,studioSubjectTransform().unitM);
+      if(id){
+        opticsDrag={pointerId:event.pointerId,id};
+        event.preventDefault();try{canvas.setPointerCapture(event.pointerId);}catch(_){}
+        return;
+      }
+    }
     cameraPointers.set(event.pointerId,[event.clientX,event.clientY]);
     if(cameraPointers.size===1){cameraGesture="orbit";last=[event.clientX,event.clientY];chaseCamera.drag(true,performance.now()/1000);}
     else if(cameraPointers.size===2&&cameraGesture==="orbit"){cameraGesture="pinch";pinchSpan=cameraSpan();last=null;}
@@ -1893,6 +1920,14 @@ function controls() {
     event.preventDefault();try{canvas.setPointerCapture(event.pointerId);}catch(_){/* Pointer may already have been canceled. */}
   });
   canvas.addEventListener("pointermove",event=>{
+    if(opticsDrag?.pointerId===event.pointerId&&tableSetup.view){
+      const rect=canvas.getBoundingClientRect();
+      const [x,z]=tableSetupPointAt(tableSetup.view,(event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height);
+      const [sx,sz]=snapToGrid(x,z,{table:studioTableState(),unitMm:studioSubjectTransform().unitM*1000,
+        pitchMm:Number($('studio-table-grid-pitch')?.value)||25.4});
+      studioLighting.optics.placeOnTable(opticsDrag.id,sx,sz);
+      event.preventDefault();return;
+    }
     if(!cameraPointers.has(event.pointerId))return;
     cameraPointers.set(event.pointerId,[event.clientX,event.clientY]);
     if(cameraGesture==="pinch"&&cameraPointers.size===2){
@@ -1908,6 +1943,11 @@ function controls() {
     event.preventDefault();
   });
   const releaseCameraPointer=event=>{
+    if(opticsDrag?.pointerId===event.pointerId){
+      opticsDrag=null;
+      try{if(canvas.hasPointerCapture(event.pointerId))canvas.releasePointerCapture(event.pointerId);}catch(_){}
+      return;
+    }
     if(!cameraPointers.delete(event.pointerId))return;
     last=null;pinchSpan=0;cameraGesture=cameraPointers.size?"dead":"idle";
     if(!cameraPointers.size)chaseCamera.drag(false,performance.now()/1000);
@@ -2157,6 +2197,14 @@ async function frame(now=0) {
       });
     }
     writeShopLightEmitterRows(tables.pbr.data,tables.pbr.table.floats_per_record,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,previewShops,{profiles:shopEmissionProfiles});
+    // Placed lasers glow on their emitting face. A laser patched in the
+    // trigger grid follows its routed signal; an unpatched one stays on.
+    const opticsState=opticsStationState();
+    const laserGains=manualFlash?Object.fromEntries(opticsReceivers(opticsState,opticsParts)
+      .filter(receiver=>manualFlash.active.has(receiver))
+      .map(receiver=>[receiver.slice('laser:'.length),manualFlash.gains[receiver]??0])):null;
+    writeOpticsEmitterRows(tables.pbr.data,tables.pbr.table.floats_per_record,FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE,
+      opticsState,opticsParts,shopEmissionProfiles,laserGains);
     const displayedShop=rebuildShopMeshes();
     // Real emitter registration (the same process spectral-analyzer's own
     // camera uses to derive lights from emissive material groups:
@@ -2402,6 +2450,7 @@ async function boot() {
       fetch("assets.json").then((r)=>{ if(!r.ok) throw Error(`materials ${r.status}`); return r.json(); })]);
     loading?.initializing("Marble Studio shaders and materials");
     shopEmissionProfiles=assets.emitterProfiles;
+    opticsParts=opticsCatalogue(assets.lightTableParts);
     ids=assets.material_index || {};
     glyphMeshes=assets.meshes||{};
     for (const name of ["marble_clear_glass","marble_milk_glass","marble_cat_eye_blue","marble_cat_eye_green","marble_cat_eye_amber"])
@@ -2443,7 +2492,10 @@ async function boot() {
     {
       const texStride=tables.texstack.table.floats_per_record;
       const texBase=(slot)=>(FIXTURE_MAT_BASE+slot)*texStride;
-      for (let slot=0;slot<STUDIO_RELIEF_MATERIAL_BASE;slot++) {
+      // Fixed, Shop and optics emitter rows; the relief rows between them keep their own init.
+      const emitterSlots=[...Array(STUDIO_RELIEF_MATERIAL_BASE).keys(),
+        ...Array.from({length:STUDIO_OPTICS_MATERIAL_ROWS},(_,i)=>STUDIO_OPTICS_MATERIAL_BASE+i)];
+      for (const slot of emitterSlots) {
         const b=texBase(slot);
         for (let i=0;i<texStride;i++) tables.texstack.data[b+i]=0;
         tables.texstack.data[b+0]=-1; tables.texstack.data[b+1]=-1; tables.texstack.data[b+3]=-1; // emit/color/remit layer: no UV texture
@@ -2471,7 +2523,7 @@ async function boot() {
       $(select).value=initial;
     }
     studioLighting=setupStudioLighting(document,computeFixtureRoles().fixtureRoles,names,{
-      captureMaterials:captureSceneMaterialEdits,restoreMaterials:restoreSceneMaterialEdits,
+      captureMaterials:captureSceneMaterialEdits,restoreMaterials:restoreSceneMaterialEdits,opticsParts,
       validateShopPlacement:profile=>{
         const subject=studioScaleTransform(profile.scale,Number($("radius-mm").value),profile.table.enabled);
         studioShopLightGeometry(profile.shopLights,ids,shopLightEmitterAllocations(profile.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS),{
@@ -2529,6 +2581,7 @@ async function boot() {
     if (!publishedStudio) triggerGrid=mountMarbleTriggerGrid({doc:document,getReceivers:()=>[
       ...STUDIO_LIGHTS.map((_,i)=>`studio:${i}`),
       ...shopLightState().fixtures.map(fixture=>`shop:${fixture.id}`),
+      ...opticsReceivers(opticsStationState(),opticsParts),
       ...STUDIO_LIGHTS.flatMap((_,i)=>['r','g','b'].map(channel=>`filter:studio:${i}:${channel}`))]});
     mountStageProgrammer();
     $('stage-programmer-enabled').addEventListener('change',()=>{

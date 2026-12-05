@@ -14,6 +14,8 @@ import {studioRoomBounds,studioRoomFaces,WINDOW_GLASS_THICKNESS_MM} from './marb
 import {stageProgrammerFaces} from './marble_stage_programmer.js';
 import {defaultStudioTable,tableFloorDrop,studioTableFaces,FLOOR_FIXTURE_INDICES} from './marble_studio_table.js';
 import {studioGoboFaces} from './marble_studio_gobos.js';
+import {opticsStationGeometry,opticsBenchFaces,opticsEmitterAllocations,writeOpticsEmitterRows,opticsEmissionRecords} from './marble_optics_station.js';
+import {STUDIO_OPTICS_MATERIAL_BASE} from './marble_materials.js';
 import {studioLightStandFaces} from './marble_light_stand_settings.js';
 import {backdropSupportFaces} from './marble_backdrop_supports.js';
 import {backdropFaces,defaultBackdropLayers} from './marble_backdrop.js';
@@ -376,7 +378,7 @@ export function studioBlackFeltMapper(lighting,materials){
 }
 
 // The same calls previously owned by the page, with explicit captured values.
-export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions,importedScene=null}) {
+export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions,importedScene=null,opticsParts=null}) {
   const {ids,fixtureMaterialBase}=materials,control=id=>lighting.controls[id];
   const table=lighting.table??defaultStudioTable();
   const bounds=studioRoomBounds(Number(control('room-scale')||3),tableFloorDrop(table));
@@ -429,18 +431,30 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
     return importedScene.faces;
   });
   const fixtureFaces=offStage((fixtureRoles,onPart)=>buildStudioFixtureFaces(fixtureRoles,housingMat,onPart,ids));
-  return {fixtureFaces,roomFaces:offStage(roomFaces),backdropRollFaces,tableFaces,programmerFaces,goboFaces,lightStandFaces,backdropHolderFaces,shopLightGeometry,shopLightFaces,importedSceneFaces};
+  // engine_toy's light-table machines on the bench, the table or each other's mounts.
+  const opticsGeometry=()=>{
+    const state=lighting.opticsStation;
+    if(!state?.bench&&!state?.parts?.length)return {faces:[],parts:[],emitters:[],elements:[]};
+    if(!opticsParts)throw Error('The optics station needs the light-table part catalogue (assets.lightTableParts).');
+    const station=opticsStationGeometry(state,opticsParts,ids,fixtureMaterialBase+STUDIO_OPTICS_MATERIAL_BASE,
+      {bounds,table,unitM:geometrySubject.unitM});
+    if(!state.bench)return station;
+    const benchParts=[],bench=opticsBenchFaces(bounds,table,ids,part=>benchParts.push(part));
+    return {...station,faces:[...station.faces,...bench],parts:[...station.parts,...benchParts]};
+  };
+  const opticsFaces=onPart=>{const geometry=opticsGeometry();for(const part of geometry.parts)onPart?.(part);return geometry.faces;};
+  return {fixtureFaces,roomFaces:offStage(roomFaces),backdropRollFaces,tableFaces,programmerFaces,goboFaces,lightStandFaces,backdropHolderFaces,shopLightGeometry,shopLightFaces,importedSceneFaces,opticsGeometry,opticsFaces};
 }
 // Canonical ownership shared by photo material-engine groups and raster receivers.
 export const STUDIO_SCENE_PART_GROUP=Object.freeze({
   fixture:'stage',room:'room',backdrop:'room',backdropHolder:'room',
-  table:'stage',programmer:'stage',gobo:'room',lightStand:'stage',shopLight:'room',
+  table:'stage',programmer:'stage',gobo:'room',lightStand:'stage',shopLight:'room',optics:'stage',
 });
-export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,importedScene=null}) {
+export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,importedScene=null,opticsParts=null}) {
   const {ids,pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
   const {fixtureRoles,roleColor,roleStrength}=computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition:subject.subjectCenter,solo,emissionProfiles:shopEmissionProfiles,
     unitMm:geometrySubject.unitM*1000});
-  const geometry=createStudioSceneGeometry({lighting,materials,subject,geometrySubject,importedScene});
+  const geometry=createStudioSceneGeometry({lighting,materials,subject,geometrySubject,importedScene,opticsParts});
   const parts=[];
   const collect=(group,prefix,builder,sourcePrefix)=>{
     const captured=[];const faces=builder(part=>captured.push({...part,group,label:`${prefix} ${part.id}`,
@@ -459,9 +473,11 @@ export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySub
     collect(STUDIO_SCENE_PART_GROUP.gobo,'Gobo',cb=>geometry.goboFaces(cb),'gobo');
     collect(STUDIO_SCENE_PART_GROUP.lightStand,'Light stand',cb=>geometry.lightStandFaces(fixtureRoles,cb),'stand');
     collect(STUDIO_SCENE_PART_GROUP.shopLight,'Shop light',cb=>geometry.shopLightFaces(cb),'shop');
+    collect(STUDIO_SCENE_PART_GROUP.optics,'Optics',cb=>geometry.opticsFaces(cb),'optics');
   }
   collect(STUDIO_SCENE_PART_GROUP.room,'Imported scene',cb=>geometry.importedSceneFaces(cb),'imported');
-  return packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure});
+  const optics=importedScene?.mode!=='replace'?{catalogue:opticsParts,elements:geometry.opticsGeometry().elements}:null;
+  return packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure,optics});
 }
 
 // Compact the actual authored parts. This is also the narrow packing seam for
@@ -477,19 +493,22 @@ export function scaleMaterialGlow(data,stride,level,lightRows) {
   return data;
 }
 
-export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure=false}) {
+export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure=false,optics=null}) {
   const {pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
   // Use the canonical buffer and the same per-light emission writer as Phong.
   // The compact upload only rekeys IDs. It never invents another material row.
   const stride=sourcePbr.stride,data=new Float32Array(sourcePbr.data);
+  const opticsBase=FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE;
   writeReliefRows({data,stride},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,lighting.table?.relief);
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,roleColor,roleStrength);
   writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,lighting.shopLights,{channel:"exposure",profiles:shopEmissionProfiles,timedExposure});
+  if(optics?.catalogue)writeOpticsEmitterRows(data,stride,opticsBase,lighting.opticsStation,optics.catalogue,shopEmissionProfiles);
   // Every other material that glows (a calibration chart, or a table, stand or wall given a glowing
   // material) is a light the controls own: scale it by the resolved glowing-materials level.
   scaleMaterialGlow(data,stride,lighting.materialGlow??1,new Set([
     ...Array.from({length:STUDIO_LIGHTS.length},(_,i)=>FIXTURE_MAT_BASE+i),
-    ...shopLightEmitterAllocations(lighting.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS).map(row=>row.materialId)]));
+    ...shopLightEmitterAllocations(lighting.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS).map(row=>row.materialId),
+    ...opticsEmitterAllocations(lighting.opticsStation,opticsBase).map(row=>row.materialId)]));
   const used=[...new Set([...Array.from({length:STUDIO_LIGHTS.length+1},(_,i)=>FIXTURE_MAT_BASE+i),
     ...parts.flatMap(p=>p.faces.map(f=>f[3]))])];
   const materialIndex=new Map(used.map((id,i)=>[id,i]));
@@ -516,6 +535,8 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
     emitter_profiles.records.push({material,profile:baseProfile.key,revision:baseProfile.revision,
       gain:roleStrength[i],filter:lighting.controls[`${filterId}-off`]?null:roleColor[i]});
   }
+  // Each placed laser launches its declared named profile (coherent bundles in the worker).
+  if(optics?.catalogue)emitter_profiles.records.push(...opticsEmissionRecords(lighting.opticsStation,optics.catalogue,opticsBase,materialIndex,shopEmissionProfiles));
   const markerProfile=(shopEmissionProfiles?.records??[]).find(row=>row.key==='studio_calibration_nir850');
   for(const [name,id]of Object.entries(materials.ids))if(name.endsWith('__nir850')){
     const material=materialIndex.get(id);
@@ -538,9 +559,20 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
     return fixture?.enabled&&material!==undefined?
       [{material,receiver:`shop:${fixture.id}`,gain:fixture.sourceLevel*fixture.dimmer}]:[];
   });
+  // A laser patched in the camera trigger grid fires at its own record's gain
+  // times the routed signal (the worker's frame_gain), like a Studio light.
+  const optics_receiver_candidates=timedExposure?opticsEmitterAllocations(lighting.opticsStation,opticsBase).flatMap(row=>{
+    const material=materialIndex.get(row.materialId);
+    return material!==undefined&&emitter_profiles.records.some(r=>r.material===material)?
+      [{material,receiver:`laser:${row.partId}`,frame_gain:true}]:[];
+  }):[];
+  // Placed optic, aperture and context declarations, in metres: the frame
+  // origin is the part's placed origin; declarations stay in the part frame.
+  const optical_elements=(optics?.elements??[]).map(e=>({...e,frame:{origin_m:toMeters(e.frame.origin),rotation:e.frame.rotation}}));
   const response_lineage=lightFieldInformation===RESPONSE_INFORMATION?fixtureResponseLineage(parts):null;
   return {vertices,material_ids:materialIds,pbr,material_engines,emitter_profiles,
-    ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates}:{}),...(response_lineage?{response_lineage}:{})};
+    ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates,optics_receiver_candidates}:{}),
+    ...(optical_elements.length?{optical_elements}:{}),...(response_lineage?{response_lineage}:{})};
 }
 export function initializeStudioFixtureRows(data,pbrStride,FIXTURE_MAT_BASE) {
     const base=(slot)=>(FIXTURE_MAT_BASE+slot)*pbrStride;
@@ -592,7 +624,7 @@ export function studioSceneMaterials(assets,objectSnapshot,lighting) {
  * camera and rayOriginM come from the existing photographic camera owner.
  * Object hashing/preparation and photo packing/submission remain caller-owned.
  */
-export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOriginM,shopEmissionProfiles,solo=null,timedExposure=false}) {
+export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOriginM,shopEmissionProfiles,solo=null,timedExposure=false,opticsParts=null}) {
   if(lighting?.version!==1||!lighting.controls||!lighting.poses||!lighting.table||!lighting.scale||!lighting.shopLights)
     throw new TypeError('A complete resolved Studio lighting profile is required.');
   if(!objectSnapshot?.geometry_sha256)throw new TypeError('A prepared object snapshot is required.');
@@ -612,6 +644,6 @@ export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOr
   lighting=validateStudioLighting(lighting,studioLightingFields(names),names);
   const subject=studioScaleTransform(lighting.scale,Number(objectSnapshot.physical['radius-mm']),lighting.table.enabled,lighting.table.relief);
   const records=new Map((lighting.materialEdits?.materials??[]).filter(m=>m.optical).map(m=>[materials.ids[m.name],m.optical]));
-  const fixtures=buildStudioPhotoFixtures({lighting,materials,subject,rayOriginM,shopEmissionProfiles,solo,timedExposure,getOpticalRecord:id=>records.get(id)});
+  const fixtures=buildStudioPhotoFixtures({lighting,materials,subject,rayOriginM,shopEmissionProfiles,solo,timedExposure,opticsParts,getOpticalRecord:id=>records.get(id)});
   return {fixtures,object_center_m:rayOriginM.map((v,i)=>v+subject.subjectCenter[i]*subject.unitM),camera:structuredClone(camera),objectSnapshot};
 }

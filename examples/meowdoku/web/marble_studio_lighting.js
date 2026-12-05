@@ -19,6 +19,7 @@ import {createStudioSurfaceControls, validateStudioSurfaces} from "./marble_stud
 import {createStudioTableControls, validateStudioTable, tableFloorDrop, FLOOR_FIXTURE_INDICES} from "./marble_studio_table.js";
 
 import {createStudioGoboControls, validateStudioGobos} from "./marble_studio_gobos.js";
+import {createOpticsStationControls, validateOpticsStation} from "./marble_optics_station.js";
 import {createStudioScaleControls, defaultStudioScale, validateStudioScale, studioScaleTransform} from "./marble_studio_scale.js";
 import {materialLabel} from "./marble_material_labels.js";
 
@@ -76,6 +77,7 @@ function validateStudioLightingBase(value, fields, materialNames) {
   return {version: 1, controls, poses, backdrops, fixtureSizes,lightTools,lightingRacks:validateLightingRacks(value.lightingRacks),
     sceneEngines:validateSceneEngines(value.sceneEngines),...(value.materialEdits===undefined?{}:{materialEdits:validateSceneMaterialEdits(value.materialEdits,materialNames)}),lightStands:validateLightStands(value.lightStands,materialNames),shopLights:validateShopLights(value.shopLights,materialNames),
     table, scale: validateStudioScale(value.scale), gobos: validateStudioGobos(value.gobos, materialNames),
+    opticsStation: validateOpticsStation(value.opticsStation),
     strengths: validateLightStrengths(value.strengths, fields),
     surfaces: validateStudioSurfaces(value.surfaces, fields, materialNames, {controls, backdrops, floorDrop:tableFloorDrop(table)})};
 }
@@ -111,7 +113,7 @@ export function validateStudioLighting(value, fields, materialNames) {
   return {...base,roomOverrides};
 }
 
-export function setupStudioLighting(doc, initialFixtures, materialNames, {onChange, onBackdropChange, onRoomChange, onGoboChange = () => {}, fixtureVertices = null, standWarnings = null, captureMaterials = () => undefined, restoreMaterials = () => {}, lightGuideRole = null, validateShopPlacement = () => {}}) {
+export function setupStudioLighting(doc, initialFixtures, materialNames, {onChange, onBackdropChange, onRoomChange, onGoboChange = () => {}, fixtureVertices = null, standWarnings = null, captureMaterials = () => undefined, restoreMaterials = () => {}, lightGuideRole = null, validateShopPlacement = () => {}, opticsParts = new Map()}) {
   let renderCache=null;
   const invalidateRenderState=()=>{renderCache=null;};
   const originalChange=onChange, originalRoom=onRoomChange, originalBackdrop=onBackdropChange, originalGobo=onGoboChange;
@@ -327,7 +329,7 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
   for(const fixture of freshShops.fixtures){fixture.sourceLevel=400;fixture.exposureMode='continuous';}
 
   const capture = () => validate({sceneEngines:{version:1,stage:$("scene-stage-engine")?.value??'legacy',room:$("scene-room-engine")?.value??'legacy'},
-    lightingRacks,materialEdits:captureMaterials(),fixtureSizes:fixtureSizes.getState(),lightTools:fixtureSizes.tools.getState(),lightStands:lightStands.getState(),shopLights:shopLights.state(),version: 1, poses: poses.getState(), backdrops: backdrops.getState(), strengths: strengths.getState(), surfaces: surfaces.getState(), table: table.getState(), scale: scale.getState(), gobos: gobos.getState(), roomOverrides,
+    lightingRacks,materialEdits:captureMaterials(),fixtureSizes:fixtureSizes.getState(),lightTools:fixtureSizes.tools.getState(),lightStands:lightStands.getState(),shopLights:shopLights.state(),version: 1, poses: poses.getState(), backdrops: backdrops.getState(), strengths: strengths.getState(), surfaces: surfaces.getState(), table: table.getState(), scale: scale.getState(), gobos: gobos.getState(), opticsStation: optics.getState(), roomOverrides,
     controls: Object.fromEntries(Object.entries(fields).map(([id, el]) => [id,
       el.type === "checkbox" ? el.checked : el.type === "range" ? Number(el.value) : el.value]))});
   const selectChannel = channel => {
@@ -366,7 +368,7 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
         lightStands.setState(valid.lightStands);
         shopLights.setState(valid.shopLights);
         strengths.setState(valid.strengths);
-        table.setState(valid.table); scale.setState(valid.scale); gobos.setState(valid.gobos);
+        table.setState(valid.table); scale.setState(valid.scale); gobos.setState(valid.gobos); optics.setState(valid.opticsStation);
         backdrops.setState(valid.backdrops); surfaces.setState(valid.surfaces); poses.setState(valid.poses);
         syncBackdropVisibility(); onRoomChange(); onBackdropChange(); onGoboChange();
         roomEditor?.refresh();
@@ -471,6 +473,10 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
         table.getState().enabled?-1+half:subject.subjectCenter[1],
         -subject.subjectRadius-.14]};
   }});
+  // engine_toy's light-table parts (assets.lightTableParts), placed like gobos: a stage change.
+  const optics = createOpticsStationControls($("studio-optics-controls"), opticsParts, () => {
+    onGoboChange(); onChange();
+  });
   const kickerGuides=lightGuideRole?createKickerHeightGuides(fixtureSizes.element,{
     getSnapshots:()=>{
       const tableState=table.getState(),subject=studioScaleTransform(scale.getState(),Number($("radius-mm").value),tableState.enabled);
@@ -555,7 +561,7 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
   for(const [kind,delta]of [['room-calibration-start',1],['room-calibration-end',-1]])$("lighting-profiles").addEventListener(kind,()=>{
     calibrationDepth=Math.max(0,calibrationDepth+delta);onRoomChange();onBackdropChange();onGoboChange();
   });
-  return {poses, backdrops, strengths, surfaces, table, gobos, scale, fixtureSizes, lightTools:fixtureSizes.tools, lightStands, shopLights, syncBackdropVisibility,
+  return {poses, backdrops, strengths, surfaces, table, gobos, optics, scale, fixtureSizes, lightTools:fixtureSizes.tools, lightStands, shopLights, syncBackdropVisibility,
     rackControls,invalidateRenderState,
     renderState:(channel='studio')=>{
       if(!renderCache){const base=capture(),exposure=resolveRackProfile(base,lightingRacks);renderCache={exposure,studio:calibrationDepth?exposure:resolveRackProfile(resolveRoomProfile(base,roomOverrides,validateBase),lightingRacks)};}
@@ -591,7 +597,7 @@ function createRoomOverrideControls(container,{capture,validateBase,fields,mater
         // Pair shortcuts are redundant views; positions use the actual pose owner.
         if(['controls/light-x','controls/light-y','controls/light-z'].includes(path))continue;
         const root=path.split('/')[0];
-        if(!groups.has(root)) {const group=doc.createElement('details');group.dataset.profileGroup=root;group.open=openGroups.has(root);const summary=doc.createElement('summary');summary.textContent={controls:'Light levels, filters and room surfaces',poses:'Light positions and directions',backdrops:'Backdrop layers',table:'Product table',scale:'Studio scale',gobos:'Gobos',fixtureSizes:'Fixture sizes',lightTools:'Attached light tools',lightStands:'Light supports',shopLights:'Ceiling shop lights'}[root];group.append(summary);rows.append(group);groups.set(root,group);}
+        if(!groups.has(root)) {const group=doc.createElement('details');group.dataset.profileGroup=root;group.open=openGroups.has(root);const summary=doc.createElement('summary');summary.textContent={controls:'Light levels, filters and room surfaces',poses:'Light positions and directions',backdrops:'Backdrop layers',table:'Product table',scale:'Studio scale',gobos:'Gobos',fixtureSizes:'Fixture sizes',lightTools:'Attached light tools',lightStands:'Light supports',shopLights:'Ceiling shop lights',opticsStation:'Optics station'}[root];group.append(summary);rows.append(group);groups.set(root,group);}
         const row=doc.createElement('label');row.className='grid';
         const lock=doc.createElement('input');lock.type='checkbox';if(lock.style)lock.style.width='auto';lock.checked=overrides.has(path);lock.id='room-unlock-'+path.replaceAll('/','-');
         lock.setAttribute('aria-label','Unlock Room '+pretty(path));

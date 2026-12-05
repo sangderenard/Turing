@@ -8,6 +8,7 @@ import {packMarblePhoto,OBJECT_CENTER,validatePhotoFocus} from './marble_photo.j
 import {validateStudioLighting} from './marble_studio_lighting.js';
 import {studioLightingFields} from './studio_lighting_fields.js';
 import {STUDIO_LIGHTS} from './marble_light_strengths.js';
+import {opticsCatalogue} from './marble_optics_station.js';
 
 export const STUDIO_AGENT_SCHEMA='turing.studio-agent-request.v1';
 const object=(value,label)=>{
@@ -40,9 +41,11 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
   if(settings.object.design?.['base-shape']==='obj'&&!(request.objAssets??[]).some(asset=>asset.digest===settings.object.design.source_asset))
     throw Error('Supply the referenced existing OBJ asset in objAssets');
   const prepared=await prepareObjectSnapshot(settings.object);
+  // The same engine_toy light-table parts the Studio page places.
+  const opticsParts=opticsCatalogue(assets.lightTableParts);
   const scene=buildStudioScene({lighting:settings.lighting,objectSnapshot:prepared.value,
     materials:studioSceneMaterials(assets,prepared.value,settings.lighting),camera,rayOriginM:OBJECT_CENTER,
-    shopEmissionProfiles:assets.emitterProfiles,timedExposure:request.operation==='ray-payload'});
+    shopEmissionProfiles:assets.emitterProfiles,timedExposure:request.operation==='ray-payload',opticsParts});
   finiteJSON(scene);
   if(request.operation==='scene'){
     if(request.photo!==undefined)throw Error('Photo options require ray-payload');
@@ -72,7 +75,7 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
     const lighting=validateStudioLighting(entry.lighting,studioLightingFields(materialNames),materialNames);
     const next=buildStudioScene({lighting,objectSnapshot:prepared.value,
       materials:studioSceneMaterials(assets,prepared.value,lighting),camera,rayOriginM:OBJECT_CENTER,
-      shopEmissionProfiles:assets.emitterProfiles,timedExposure:true}).fixtures;
+      shopEmissionProfiles:assets.emitterProfiles,timedExposure:true,opticsParts}).fixtures;
     states.push({tick:entry.tick,fixtures:next});
   }
   // Match recordStudioExposureFrames: a state slice always carries emitter

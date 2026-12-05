@@ -1053,8 +1053,9 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
         .filter(material=>receivers.has(`studio:${material}`)).map(material=>({material,
           receiver:`studio:${material}`,frame_gain:true}));
       const shop=options.fixtures.shop_receiver_candidates?.filter(item=>receivers.has(item.receiver))??[];
-      if(triggered.length||shop.length){
-        const byReceiver=new Map([...(options.fixtures.trigger_emitters??[]),...shop,...triggered]
+      const lasers=options.fixtures.optics_receiver_candidates?.filter(item=>receivers.has(item.receiver))??[];
+      if(triggered.length||shop.length||lasers.length){
+        const byReceiver=new Map([...(options.fixtures.trigger_emitters??[]),...shop,...lasers,...triggered]
           .map(item=>[item.receiver,item]));
         options.fixtures={...options.fixtures,trigger_emitters:[...byReceiver.values()]};
       }
