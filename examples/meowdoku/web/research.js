@@ -321,7 +321,7 @@ $("thread-form").onsubmit = async event => {
 try {
   who = await request("/api/whoami");
   if (!who.signed_in) { $("signin").hidden=false; status("Sign in to participate."); }
-  else { await loadCases(); setInterval(() => { if (current && state && !state.requires_affirmation) {
+  else { $("create-form").hidden = mode !== "research"; await loadCases(); setInterval(() => { if (current && state && !state.requires_affirmation) {
     loadChat(); loadThreads(); if (!["TEXTAREA","INPUT"].includes(document.activeElement?.tagName)) loadCase();
   } },15000); }
 } catch (error) { status(error.message); }
