@@ -5673,16 +5673,13 @@ def _emit_repository_call_module(
                 # through the same truthiness conversion every other target
                 # applies, so a numeric mask needs no separate opcode.
                 result_type = _value_llvm_type(result)
-                if _runtime_sized_span(result):
-                    # Program: declared ``Sum(k*x, (k, 1, n))``; its Boolean
-                    # mask keeps ``where`` as the instruction (rule of
-                    # 2026-11-18: a double kernel stands in only for float
-                    # operands).  Wrong record: the span lowered as ONE
-                    # select, so the sum read its first term.  Rule: over a
-                    # runtime-sized result the select runs over the result's
-                    # own element count (``_span_element_count``, as every
-                    # elementwise loop), each span operand read at the same
-                    # index and each rank-0 operand once.
+                if _declared_span_rank(result) > 0:
+                    # A Select is elementwise over every declared span,
+                    # including a static (4,) Precision limb. The prior
+                    # runtime-only guard stored one scalar in that limb and
+                    # collapse then read three uninitialized elements.
+                    # _span_element_count reads the posted extent for dynamic
+                    # spans and the stated shape for static ones.
                     total = _span_element_count(
                         name, result, tag, body,
                         public_span_value, module_extent_slot,
@@ -5703,7 +5700,7 @@ def _emit_repository_call_module(
                     ):
                         shortfalls.append(LLVMEmissionShortfall(
                             name, operation,
-                            f"select over runtime-sized span %t{result_id} "
+                            f"select over span %t{result_id} "
                             "mixes operand ranks; a runtime broadcast is not stated",
                         ))
                         continue
@@ -9093,6 +9090,12 @@ def emit_ssa_function_to_llvm(
                    for v in (*i.args, *((i.res,) if i.res is not None else ())))))
         or any(str(i.op) == "Alloca" or i.attributes.get("native_heap_abi")
                for b in module.functions[function_name].blocks.values() for i in b.instrs)
+        # The repository module emitter has the elementwise span Select.
+        # The legacy scalar leaf emitter cannot render its span operands.
+        or any(str(i.op) in {"Select", "where"} and i.res is not None
+               and _declared_span_rank(i.res) > 0
+               for b in module.functions[function_name].blocks.values()
+               for i in b.instrs)
     ):
         artifact = _emit_repository_call_module(
             module,

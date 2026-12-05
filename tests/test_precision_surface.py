@@ -213,3 +213,13 @@ def test_constants_are_derived_correctly_at_any_width(name, width):
         # Each limb has to buy roughly fifteen digits, or the derivation
         # has stopped converging and the width is decorative.
         assert error < mpmath.mpf(10) ** (-14 * width)
+
+
+def test_distinct_proven_core_orders_have_distinct_function_identities():
+    """The planner may materialise both orders in one identity book."""
+    from src.common.tensors.signal_symbolic import materialise
+
+    lower, *_ = materialise("exp", 22)
+    higher, *_ = materialise("exp", 38)
+    assert lower.__name__ == "exp_core_order22"
+    assert higher.__name__ == "exp_core_order38"
