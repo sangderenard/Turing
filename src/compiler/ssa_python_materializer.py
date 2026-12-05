@@ -641,6 +641,13 @@ class _BodyMaterializer:
                 and operation in _BINARY_TENSOR_SPELLING
                 and not both_constant
             ):
+                # AbstractTensor has ``__and__``/``__or__``/``__xor__`` but no
+                # reflected ``__rand__``/``__ror__``/``__rxor__``, so a plain
+                # Python literal on the left raises TypeError at run time.
+                # These are commutative: put the tensor operand first, as
+                # Max/Min above put it in the receiver position.
+                if self._is_constant(left_value):
+                    left, right = right, left
                 self.assign(result, _BINARY_TENSOR_SPELLING[operation].format(left, right))
                 self._mark_constant(result, constant=False)
                 return
