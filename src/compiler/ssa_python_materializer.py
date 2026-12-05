@@ -122,6 +122,23 @@ _BINARY_TENSOR_NAME: dict[str, str] = {
     "Min": "minimum",
 }
 
+# Python's ``and``/``or`` are short-circuit truth tests: on a tensor they ask
+# for ``bool()`` of the whole value and branch on it, so a law's elementwise
+# ``And``/``Or`` written that way became coordinator control flow -- a pointer
+# phi with no static extent, read from a runtime extents buffer the law ABI
+# does not pass (program: a SymPy Piecewise whose conditions SymPy folds into
+# ``Or``/``Not``; access violation in the entry). AbstractTensor spells the
+# elementwise forms as its operators (``__and__`` is ``logical_and`` on two
+# boolean tensors), so those are the tensor-vocabulary spellings.
+_BINARY_TENSOR_SPELLING: dict[str, str] = {
+    "And": "({0} & {1})",
+    "LAnd": "({0} & {1})",
+    "Or": "({0} | {1})",
+    "LOr": "({0} | {1})",
+    "Xor": "({0} ^ {1})",
+    "LXor": "({0} ^ {1})",
+}
+
 _UNARY_SPELLING: dict[str, str] = {
     "Neg": "(-{0})",
     "Abs": "abs({0})",
@@ -143,6 +160,17 @@ _UNARY_SPELLING: dict[str, str] = {
     "UiToFp": "float({0})",
     "FPToSI": "int({0})",
     "FpToSi": "int({0})",
+}
+
+# Python operator spellings that are NOT elementwise on a tensor, by the
+# catalogued method that is. ``not t`` asks for ``bool(t)`` -- one truth value
+# for the whole tensor -- so a law's elementwise ``Not`` written that way
+# became coordinator metadata (``coordinator_boolean_not``) and then an entry
+# formal no caller can supply (program: probe_ground_lead, a SymPy Piecewise
+# whose conditions SymPy folds into ``Not``s; "10 formals but only 8 named").
+_UNARY_TENSOR_NAME: dict[str, str] = {
+    "Not": "logical_not",
+    "LNot": "logical_not",
 }
 
 # Spellings that reach for ``math``; the module import is emitted only when one
@@ -608,6 +636,14 @@ class _BodyMaterializer:
                 self.assign(result, f"{receiver}.{tensor_name}({argument})")
                 self._mark_constant(result, constant=False)
                 return
+            if (
+                self.tensor_vocabulary
+                and operation in _BINARY_TENSOR_SPELLING
+                and not both_constant
+            ):
+                self.assign(result, _BINARY_TENSOR_SPELLING[operation].format(left, right))
+                self._mark_constant(result, constant=False)
+                return
             self.assign(result, _BINARY_SPELLING[operation].format(left, right))
             self._mark_constant(result, constant=both_constant)
             return
@@ -617,18 +653,18 @@ class _BodyMaterializer:
             operand_value = instruction.args[0]
             operand = self.operand(operand_value)
             operand_constant = self._is_constant(operand_value)
-            tensor_name = operation.lower()
+            tensor_name = _UNARY_TENSOR_NAME.get(operation, operation.lower())
             if (
                 self.tensor_vocabulary
-                and operation in _NEEDS_MATH
+                and (operation in _NEEDS_MATH or operation in _UNARY_TENSOR_NAME)
                 and TENSOR_CALL_FORMS.get(tensor_name) is False
                 and not operand_constant
             ):
-                # Only the ``math.*`` spellings need redirecting: they are the
-                # ones that genuinely fail on a tensor. The operator and
-                # builtin forms (``-x``, ``abs(x)``) already mean the right
-                # thing for both, so they are left exactly as they are rather
-                # than rewritten for the sake of uniformity. A provably
+                # Only the spellings that are wrong on a tensor are redirected:
+                # ``math.*`` (fails) and ``not`` (one truth value for the whole
+                # tensor). ``-x`` and ``abs(x)`` already mean the right thing
+                # for both, so they are left exactly as they are rather than
+                # rewritten for the sake of uniformity. A provably
                 # constant operand (a numeric literal, or a chain folded from
                 # nothing but literals) skips the redirect: it stays a plain
                 # Python number, and a plain number has no tensor method.
