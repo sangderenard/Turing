@@ -1164,6 +1164,45 @@ def _physical_unset(key: str, item: Any) -> bool:
     return item is None or (key == "sequence_arena" and item is False)
 
 
+def _booked_rebinding_view(
+    book: Any, scope: Any, value_id: int, shape: tuple, storage_shape: tuple,
+) -> bool:
+    """Whether the book records ``value_id`` in ``scope`` as the replacement
+    of a folded aggregate output that is a declared ``shape`` view of it.
+
+    Program: ``linear_solve`` 2x2 law, ``_row(M, selector)``.
+    ``legalize_aggregate_output_views`` folds the planned region's
+    ``selector.unsqueeze(-1)`` output onto formal 1 as a (2, 1) occurrence
+    and books AGGREGATE_PASSTHROUGH_REBINDING ``(scope, original)`` ->
+    ``(replacement 1, callee, caller_id, view_shape (2, 1))``.  The row of
+    storage 1 is (2,), as its ABI states.  Wrong record: this audit read the
+    occurrence as a second type of id 1 ("resident occurrence carries (2, 1)")
+    because it was never taught the rebinding row.  Rule: an occurrence of the
+    row's dtype whose shape is exactly a view shape that a rebinding row in
+    this scope names for this replacement, over the same element count, is
+    that booked view (``semantic_view_output`` reads the same row)."""
+    from math import prod
+
+    from .concordance_declarations import AGGREGATE_PASSTHROUGH_REBINDING
+
+    if not shape or not storage_shape:
+        return False
+    if prod(map(int, shape)) != prod(map(int, storage_shape)):
+        return False
+    page = book.pages.get(AGGREGATE_PASSTHROUGH_REBINDING.name)
+    if page is None:
+        return False
+    for row in page.scope_rows(scope):
+        if not (isinstance(row, tuple) and len(row) == 2):
+            continue
+        fact = page.latest(row)
+        if (isinstance(fact, tuple) and len(fact) == 4
+                and int(fact[0]) == int(value_id)
+                and tuple(map(int, fact[3] or ())) == tuple(map(int, shape))):
+            return True
+    return False
+
+
 _UNSOURCED_KINDS = frozenset({"unsourced-fact", "unsourced-identity",
                               "ssa-physical-unposted"})
 
@@ -16010,7 +16049,11 @@ class CorrelationTable:
                         "ssa-publication-unresolved", str(name), value_id,
                         f"resident occurrence uses {cell!r} with fact {fact!r}",
                     ))
-                elif (dtype, shape) != (fact.dtype, tuple(fact.shape or ())):
+                elif (dtype, shape) != (fact.dtype, tuple(fact.shape or ())) and not (
+                    dtype == fact.dtype
+                    and _booked_rebinding_view(book, scope, value_id, shape,
+                                               tuple(fact.shape or ()))
+                ):
                     found.append(Finding(
                         "ssa-publication-type-disagreement", str(name), value_id,
                         f"{cell!r} records {(fact.dtype, tuple(fact.shape or ()))!r}; "

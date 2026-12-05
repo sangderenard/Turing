@@ -6447,7 +6447,28 @@ def propagate_repository_ssa_call_metadata(
             target_value_cell = _frame_value_cell(
                 function, int(value.id),
             )
-            if before != (tuple(value.shape or ()), value.dtype):
+            # Program: ``linear_solve`` 2x2 law, ``_row(M, selector)``.  The
+            # planned region's ``selector.unsqueeze(-1)`` output is folded
+            # back onto formal 1 by ``legalize_aggregate_output_views`` as an
+            # occurrence declaring itself a (2, 1) view of storage 1 (the view
+            # shape is stated on the AGGREGATE_PASSTHROUGH_REBINDING row).
+            # Wrong record: the retained-view restamp above set that
+            # occurrence to (2, 1) and this revision posted (2, 1) on storage
+            # 1's own row, rank still 1; ``_refresh_scope_occurrences`` then
+            # copied it onto the formal and the final audit refused the
+            # parameter seed.  Rule: an occurrence that is a declared view of
+            # its own id's storage owns its displayed axes, not the storage's
+            # row (as for physical fields above): its view shape revises no
+            # ``ssa_value`` row.
+            own_storage_view_only = (
+                retained_view
+                and isinstance(declared_view, Mapping)
+                and declared_view.get("storage_value_id") == int(value.id)
+                and tuple(value.shape or ()) == declared_view_shape
+                and before[1] == value.dtype
+            )
+            if (before != (tuple(value.shape or ()), value.dtype)
+                    and not own_storage_view_only):
                 # The transport changed this value's dtype or shape: that
                 # is a revision of its ``ssa_value`` row, DERIVED from the
                 # row's previous cell and the source value's cell.  The

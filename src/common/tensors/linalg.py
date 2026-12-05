@@ -289,9 +289,17 @@ def _lu_decompose_inplace(A: AbstractTensor):
     n = U.get_shape()[-1]
     index = _axis_index(U, n)
     # The identity, stated as a comparison rather than built by ``eye``, so it
-    # needs no batch shape: the masked exchange broadcasts it against whatever
-    # batch the pivot mask carries.
-    permutation = (index.unsqueeze(-1) == index.unsqueeze(-2)).to_dtype(dtype)
+    # needs no batch shape of its own: it takes ``U``'s batch by the same
+    # ``U * 0 + 1`` that seeds ``sign`` below.  It is loop-carried, and a
+    # carried binding is ONE storage across the loop that its seed states
+    # (glsl_deployment_strategy, carried-port descriptor).  Program:
+    # ``linear_solve`` 2x2 law (batch (1,)): the unbatched (n, n) seed was
+    # broadcast to (1, n, n) by the first masked exchange, and the native
+    # loop refused "Phi operands name different physical storage: rank 2
+    # versus rank 3".
+    permutation = (
+        (index.unsqueeze(-1) == index.unsqueeze(-2)).to_dtype(dtype) * (U * 0 + 1)
+    )
     sign = (U * 0 + 1).sum(dim=-1).sum(dim=-1) * 0 + 1
     for k in range(n):
         pivot = _pivot_mask(U, k)

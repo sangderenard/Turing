@@ -160,6 +160,18 @@ def _refresh_scope_occurrences(functions):
             ),
         ]
         for value in occurrences:
+            # An occurrence declaring itself a view of its own id's storage
+            # (``legalize_aggregate_output_views``) keeps its view shape; the
+            # row is the storage's (tensor_ssa_lowering ``enrich``,
+            # ``own_storage_view_only``: the same rule from the other side).
+            declared_view = (value.accounting or {}).get("ssa_storage_view")
+            if (
+                isinstance(declared_view, dict)
+                and declared_view.get("storage_value_id") == int(value.id)
+                and tuple(declared_view.get("view_shape") or ())
+                == tuple(value.shape or ())
+            ):
+                continue
             cell = book.latest_ref(SSA_VALUE, (scope, int(value.id)))
             if cell is None:
                 continue
