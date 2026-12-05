@@ -3857,9 +3857,18 @@ def _reference_kernel_lacks_dtype(
     """
 
     operands = list(operands or ())
-    if all(
-        str(value.dtype or "").casefold() in _FLOAT_KERNEL_DTYPES
-        for value in (result, *operands)
+    # A float result over float and bool operands is a double kernel's op:
+    # the repository's bool is double-backed, and an operand whose producer
+    # posted one-byte bool storage is converted at the kernel boundary
+    # (ssa_call_input_adapters).  Program: ``(i < j) * live.reshape(1, b)``
+    # in the pairwise block.  Wrong record: the bool mask operand alone sent
+    # the float Mul to the kept instruction, which has no broadcast path, so
+    # its rank-2 span result was never posted and the final concordance
+    # refused (2026-12-04, issue 169256f9, case 809a4a7c).  Only a bool or
+    # integer RESULT, or an integer operand, leaves the double kernel.
+    if str(result.dtype or "").casefold() in _FLOAT_KERNEL_DTYPES and all(
+        str(value.dtype or "").casefold() in _FLOAT_KERNEL_DTYPES | {"bool", "i1"}
+        for value in operands
     ):
         return False
     return not _int64_binary_kernel(
