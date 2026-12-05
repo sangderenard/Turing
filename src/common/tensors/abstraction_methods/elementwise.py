@@ -591,7 +591,21 @@ def where(cond, a, b, *, allow_scalar: bool = True):
     from ..abstraction import AbstractTensor
     if not isinstance(cond, AbstractTensor):
         raise TypeError("AbstractTensor.where expects first arg to be an AbstractTensor condition")
+    if not (isinstance(a, AbstractTensor) or isinstance(b, AbstractTensor)) and (
+            _wide_numeric(a) or _wide_numeric(b)):
+        # A Precision (or rational) arm is chosen WHOLE: an elementwise where
+        # over its limb stack would treat the limbs as a tensor's channels.
+        # A compiled law's Select inside a precision section is spelled
+        # AbstractTensor.where (ssa_python_materializer), so this is that
+        # section's selection.
+        from ..extended_precision import where as numeric_where
+        return numeric_where(cond, a, b)
     return cond._v3_valuewise("where", a, b, allow_scalar=allow_scalar, annotate={"op":"where"})
+
+
+def _wide_numeric(value) -> bool:
+    from ..extended_precision import ComplexPrecision, Precision, _RationalBase
+    return isinstance(value, (Precision, ComplexPrecision, _RationalBase))
 
 def sign(self):
     return self._v1_valuewise("sign", annotate={"op":"sign"})

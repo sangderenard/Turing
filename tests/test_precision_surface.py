@@ -150,9 +150,12 @@ def test_transcendentals_are_evaluated_at_the_value_s_own_width():
 def test_a_core_refuses_outside_the_interval_it_was_proven_on():
     """Extrapolating a core returns a plausible number, so it must not."""
 
+    # The core itself, not the public method: ``sin`` now range-reduces into
+    # the core's interval first (owner, 2026-12-05), so only a direct core
+    # call can still be shown an argument the core was not proven on.
     beyond = Precision.of(AbstractTensor.get_tensor(np.asarray([2.0])), 2)
     with pytest.raises(ValueError, match="outside the core"):
-        beyond.sin()
+        beyond._core("sin")
 
 
 def test_operations_with_no_wide_meaning_still_refuse():

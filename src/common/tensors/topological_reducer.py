@@ -3102,6 +3102,18 @@ PRECISION_TYPE_ALIASES = {"double": "float64", "float": "float32",
 #: silently misses and falls through to the ordinary operation.
 PRECISION_CLOSED_OPERATIONS = (
     "Add", "Sub", "Mul", "Div", "Sqrt", "Exp", "Log", "neg",
+    # The rest of the eager Precision surface: each lowers from the same
+    # registered proof core and identity its eager method uses
+    # (WideExpansionEmitter.wide_function). Abs and Select are the SSA
+    # spellings an ordinary op reading a limbed operand already has.
+    "Sin", "Cos", "Tan", "Sinh", "Cosh", "Tanh", "Atan", "Expm1", "Log1p",
+    "Abs", "Select",
+)
+
+#: Precision methods whose argument and result are one wide value.
+PRECISION_UNARY_FUNCTIONS = (
+    "Sqrt", "Exp", "Log", "Sin", "Cos", "Tan", "Sinh", "Cosh", "Tanh",
+    "Atan", "Expm1", "Log1p", "Abs",
 )
 
 #: The greatest width represented in the legacy inspectable qualified-name
@@ -28821,6 +28833,9 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 not isinstance(expression, ast.Call)
                 or not isinstance(expression.func, ast.Attribute)
                 or attributes.get("python_precision_boundary")
+                # A planted Precision operation (``x.sin()`` on a wide
+                # value) is vocabulary, not a call into the eager class.
+                or attributes.get("python_precision_operator")
                 or attributes.get("method_ref") is not None
             ):
                 continue
@@ -29687,17 +29702,121 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 )
 
         precision_methods = {
-            "sqrt": "Sqrt",
-            "exp": "Exp",
-            "log": "Log",
+            operation.lower(): operation
+            for operation in PRECISION_UNARY_FUNCTIONS
+            if operation != "Abs"
         }
+        # ``abs(x)`` and ``AbstractTensor.where(c, a, b)`` on wide values:
+        # the builtin and the module function are Precision vocabulary too
+        # (``Precision.__abs__``; ``extended_precision.where``), never a
+        # call into the eager class.
+        def plant_call_vocabulary() -> bool:
+            planted = False
+            for node_id, data in tuple(target_graph.nodes(data=True)):
+                expression = data.get("expr_obj")
+                attributes = data.setdefault("attributes", {})
+                if (
+                    attributes.get("python_precision_operator")
+                    or not isinstance(expression, ast.Call)
+                ):
+                    continue
+                func = expression.func
+                if isinstance(func, ast.Name) and func.id == "abs":
+                    source_operation, arity = "Abs", 1
+                elif (isinstance(func, ast.Attribute) and func.attr == "where"
+                      and isinstance(func.value, ast.Name)
+                      and func.value.id == "AbstractTensor"):
+                    source_operation, arity = "Select", 3
+                else:
+                    continue
+                arguments = {
+                    str(role): int(parent)
+                    for parent, role in data.get("parents", ())
+                    if int(parent) in target_graph
+                }
+                operand_ids = tuple(
+                    arguments.get(f"arg:{index}") for index in range(arity)
+                )
+                if None in operand_ids or len(expression.args) != arity:
+                    continue
+                wide = tuple(
+                    _resolved_source_value_class(target_graph, value_id)
+                    for value_id in operand_ids[arity - 1 if arity == 1 else 1:]
+                )
+                wide = tuple(item for item in wide if is_real_precision(item[0]))
+                if not wide:
+                    continue
+                limbs = max(int(item[1]) for item in wide)
+                class_identity = str(wide[0][0])
+                operation = PRECISION_SINGULAR_NAMES[source_operation]
+                attributes.update({
+                    "python_precision_operator": True,
+                    "precision_limbs": int(limbs),
+                    "result_class_ref": class_identity,
+                    "precision_source_operation": source_operation,
+                })
+                # Ingestion read ``abs(...)`` against the tensor catalog and
+                # wrote ``tensor='abs'``.  That spelling is not this call's
+                # identity once its operand is proven Precision (the rule of
+                # ``_drop_spelled_tensor_operation``): left on the node, SSA
+                # emission dispatched it as a one-double ``unary_double`` abs
+                # and the wide value lost its tail limb.
+                for field in (
+                    "callee_ref", "method_ref", "constructor_ref",
+                    "class_ref", "tensor_candidate", "tensor",
+                ):
+                    attributes.pop(field, None)
+                accessor_id = id(func)
+                if accessor_id in target_graph:
+                    accessor_attributes = target_graph.nodes[
+                        accessor_id
+                    ].setdefault("attributes", {})
+                    for field in (
+                        "callee_ref", "method_ref", "bound_method_ref",
+                    ):
+                        accessor_attributes.pop(field, None)
+                    accessor_attributes["python_precision_operator"] = (
+                        f"{source_operation.lower()}-selector"
+                    )
+                data["type"] = operation
+                data["op"] = operation
+                _replace_inputs(
+                    target_wrapper, int(node_id),
+                    tuple((int(value_id), f"arg:{index}")
+                          for index, value_id in enumerate(operand_ids)),
+                )
+                read_ids = operand_ids if arity == 1 else operand_ids[1:]
+                _concord_source_value_class(
+                    scope, int(node_id), class_identity,
+                    precision_limbs=int(limbs),
+                    source=f"Precision {source_operation}",
+                    provenance=_Derived(_source_cells((
+                        *_node_identity_cells(
+                            target_wrapper, node_id, *operand_ids,
+                        ),
+                        *(
+                            current_identity_book().latest_ref(
+                                _SOURCE_VALUE_CLASS, (scope, int(value_id)),
+                            )
+                            for value_id in read_ids
+                        ),
+                    ))),
+                )
+                concord_operator(
+                    int(node_id), source_operation,
+                    int(operand_ids[0] if arity == 1 else operand_ids[1]),
+                    class_identity, int(limbs),
+                )
+                planted = True
+            return planted
+
         # A method can feed an operator and an operator can feed a method.
         # Settle both from the same producer-edge identities to a fixed point;
         # ordering these as two one-shot loops lost `(wide.exp() - 1)` between
         # the two and left the following collapse without a class descriptor.
         changed = True
         while changed:
-            changed = False
+            changed = plant_call_vocabulary()
             for node_id, data in tuple(target_graph.nodes(data=True)):
                 expression = data.get("expr_obj")
                 if not isinstance(expression, (ast.BinOp, ast.UnaryOp)):

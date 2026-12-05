@@ -143,12 +143,17 @@ def pieces_from_equations(
     laws: Mapping[str, Sequence[Any]], batch: int, *, directory: str | Path,
     source_compilation: str = "auto", partitioned_options: Mapping[str, Any] | None = None,
     optimization: str = "O2", progress=None,
+    precision_policies: Mapping[str, Any] | None = None,
 ) -> dict[str, LLVMPiece]:
     """Supply the existing law-piece schedule; every submission lowers in auto.
 
     Laws keep their own symbolic program books and piece ABIs. The public
     compiler schedules the supplied sources, then each complete source compile
     uses its own deployment regions. No replacement source partition is made.
+
+    ``precision_policies`` maps a law to its ``PrecisionPolicy``: that law's
+    source carries the precision sections the policy measures
+    (``precision_policy.plan_precision``), lowered by the precision pipeline.
     """
     from .identity_concordance import begin_identity_book, end_identity_book
     from .symbolic_equation_compiler import compile_sympy_equations
@@ -157,6 +162,7 @@ def pieces_from_equations(
     from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
         c_backend_repository_ssa_reference,
     )
+    from src.common.tensors.extended_precision import Precision
 
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -171,10 +177,12 @@ def pieces_from_equations(
             compilation = compile_sympy_equations(tuple(equations), name=law)
             compilation, source, external_bindings = externals_for_law(
                 compilation, law, batch, book=book,
+                precision_policy=dict(precision_policies or {}).get(law),
             )
             prepared[law] = (compilation, source, book)
             requests.append({"label": law, "source": source, "entrypoint": law, "options": {
-                "python_bindings": {"AbstractTensor": AbstractTensor, **external_bindings},
+                "python_bindings": {"AbstractTensor": AbstractTensor, "Precision": Precision,
+                                    **external_bindings},
                 "identity_book": book,
                 "tensor_ssa_reference": c_backend_repository_ssa_reference(),
                 "runtime_closure_only": True, "name": law,

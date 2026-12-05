@@ -2932,6 +2932,14 @@ def precision_section_contracts(
         # core is materialised into individual SSA operations below.
         PRECISION_SINGULAR_NAMES["Exp"],
         PRECISION_SINGULAR_NAMES["Log"],
+        # The other wide functions are the same proof cores and identities.
+        *(
+            PRECISION_SINGULAR_NAMES[operation]
+            for operation in (
+                "Sin", "Cos", "Tan", "Sinh", "Cosh", "Tanh", "Atan",
+                "Expm1", "Log1p",
+            )
+        ),
     } if two_product_flavor == "fma" else set()
     contracts: list[PrecisionSectionContract] = []
 
@@ -3115,7 +3123,37 @@ class WideExpansionEmitter:
 
     # -- value and instruction minting --------------------------------------
 
-    def fresh(self, like, extent_like=None):
+    def _physical_of(self, operands, shape, dtype=None):
+        """The physical storage an elementwise result of ``operands`` has:
+        a span of the widest operand rank when any operand is a posted span
+        (a limb lane of a span is a span), a scalar when every operand is a
+        posted scalar, else no declaration."""
+
+        from .ssa_record_return_state import posted_ssa_value_fact
+
+        facts = [
+            posted_ssa_value_fact(self.function, int(value.id))
+            for value in operands
+        ]
+        spans = [
+            fact.rank for fact in facts
+            if fact is not None and fact.storage == "span"
+            and isinstance(fact.rank, int) and fact.rank > 0
+        ]
+        if spans:
+            rank = max(spans)
+            if len(tuple(shape)) != rank:
+                return None
+            return {"storage": "span", "rank": rank, "arena": False, "device": None,
+                    **({"physical_dtype": str(dtype)} if dtype else {})}
+        if facts and all(
+            fact is not None and fact.storage == "scalar" for fact in facts
+        ) and not tuple(shape):
+            return {"storage": "scalar", "rank": 0, "arena": False, "device": None,
+                    **({"physical_dtype": str(dtype)} if dtype else {})}
+        return None
+
+    def fresh(self, like, extent_like=None, operands=None):
         declared = self.element
         extent_like = like if extent_like is None else extent_like
         like_dtype = str(like.dtype or "")
@@ -3157,12 +3195,20 @@ class WideExpansionEmitter:
         ):
             logical_shape = logical_shape[:-1]
         # Minted through the book from the cells of the value it is
-        # shaped like and the one whose extent it carries.
+        # shaped like and the one whose extent it carries. A limb lane of a
+        # span IS a span of the same rank (and of a scalar, a scalar): the
+        # physical storage is the extent source's posted fact, declared at
+        # the mint so no elementwise consumer reads a span operand beside a
+        # result with no storage.
+        physical = self._physical_of(
+            tuple(operands) if operands is not None else (extent_like,),
+            logical_shape, dtype,
+        )
         value = SSAValue(
             self._mint(
                 self.function, self._limb_kind, (like, extent_like),
                 dtype=dtype, shape=logical_shape,
-                stage=self._stage,
+                stage=self._stage, physical=physical,
             ),
             dtype=dtype,
             shape=logical_shape,
@@ -3209,7 +3255,7 @@ class WideExpansionEmitter:
             tuple(args) or (like,),
             key=extent_strength,
         )
-        result = self.fresh(like, extent_like)
+        result = self.fresh(like, extent_like, operands=tuple(args) or (like,))
         self.emitted.append(Instr(op, list(args), result, attributes={
             PRECISION_SECTION_ATTRIBUTE: True,
             "lowered_from": "precision",
@@ -3866,6 +3912,7 @@ class WideExpansionEmitter:
             self._mint(
                 self.function, self._limb_kind, (left, right),
                 dtype="bool", shape=shape, stage=self._stage,
+                physical=self._physical_of((left, right), shape, "bool"),
             ),
             dtype="bool", shape=shape, device=left.device,
         )
@@ -4106,6 +4153,169 @@ class WideExpansionEmitter:
         )
         return value, self.compare("Gt", magnitude, largest)
 
+    # -- wide functions of a wide argument -----------------------------------
+    #
+    # The Precision vocabulary past +-*/ sqrt exp log. Each is the eager
+    # ``Precision`` method of the same name spelled over limbs: the same
+    # registered proof core (``proof_core``) inside its interval, the same
+    # cancellation-free identity outside it, the argument SELECTED before the
+    # core so an untaken lane never shows a core an argument outside its
+    # interval. The argument is an expansion, not one double.
+
+    def wide_abs(self, source):
+        below = self.compare("Lt", source[0], self.scalar_constant(0.0, source[0]))
+        return self._select_expansion(below, self._negated(source), source)
+
+    def _wide_within(self, source, radius):
+        """(mask, argument): the lanes the core covers, the rest set to 0."""
+
+        inside = self.compare(
+            "Le", self.wide_abs(source)[0],
+            self.scalar_constant(float(radius), source[0]),
+        )
+        zeros = [self.zero(term) for term in source]
+        return inside, self._select_expansion(inside, source, zeros)
+
+    def _wide_fill(self, test, source, value: float):
+        """``source`` where ``test`` is false, the constant ``value`` where true."""
+
+        filler = self.expanded(self.scalar_constant(float(value), source[0]), len(source))
+        return self._select_expansion(test, filler, source)
+
+    def wide_circular(self, name: str, source, width: int):
+        """sin/cos/tan of an expansion: the head reduced by the existing
+        Cody-Waite/Payne-Hanek reduction, the lower limbs added to the
+        remainder, one quarter-turn correction, then both proof cores."""
+
+        from fractions import Fraction
+
+        from ..common.tensors.signal_symbolic import constant_limbs
+
+        put = self.put
+        like = source[0]
+        width = int(width)
+        negative = self.compare("Lt", like, self.scalar_constant(0.0, like))
+        magnitude = self.wide_abs(source)
+        reduced, quadrant = self.circular_reduction(magnitude[0], width)
+        if len(magnitude) > 1:
+            reduced = self.add_expansions(reduced, magnitude[1:], width)
+        half_pi = self.constant_expansion(
+            constant_limbs("pi", width + 1, scale=Fraction(1, 2), element=self.element),
+            like,
+        )
+        turns = put("Round", (put("Mul", (
+            reduced[0], self.scalar_constant(2.0 / constant_limbs("pi", 1)[0], like),
+        ), like),), like)
+        shift = self.multiply_expansions([turns], half_pi, width + 1)
+        reduced = self.add_expansions(reduced, self._negated(shift), width)
+        quadrant = self._modulo(put("Add", (quadrant, turns), quadrant), 4.0, centred=False)
+        sine = self.proof_core("sin", reduced, width)
+        cosine = self.proof_core("cos", reduced, width)
+        if name == "cos":
+            quadrant = self._modulo(put("Add", (
+                quadrant, self.scalar_constant(1.0, quadrant),
+            ), quadrant), 4.0, centred=False)
+        odd = self.compare("Eq", self._modulo(quadrant, 2.0, centred=False),
+                           self.scalar_constant(1.0, quadrant))
+        if name == "tan":
+            value = self.divide_expansions(
+                self._select_expansion(odd, cosine, sine),
+                self._select_expansion(odd, sine, cosine), width,
+            )
+            negate = odd
+        else:
+            value = self._select_expansion(odd, cosine, sine)
+            negate = self.compare("Ge", quadrant, self.scalar_constant(2.0, quadrant))
+        value = self._select_expansion(negate, self._negated(value), value)
+        if name != "cos":
+            value = self._select_expansion(negative, self._negated(value), value)
+        return value
+
+    def wide_function(self, name: str, source, width: int):
+        """The eager ``Precision.<name>`` over limbs (see the block comment)."""
+
+        from fractions import Fraction
+
+        from ..common.tensors.signal_symbolic import CORE_RADII, constant_limbs
+
+        width = int(width)
+        like = source[0]
+        one = self.expanded(self.scalar_constant(1.0, like), width)
+        if name in ("sin", "cos", "tan"):
+            return self.wide_circular(name, source, width)
+        if name == "abs":
+            return self.wide_abs(source)
+        if name == "expm1":
+            inside, argument = self._wide_within(source, CORE_RADII["expm1"])
+            outside = self.add_expansions(
+                self.exp_expansion(self._wide_fill(inside, source, 1.0), width),
+                self._negated(one), width,
+            )
+            return self._select_expansion(
+                inside, self.proof_core("expm1", argument, width), outside,
+            )
+        if name == "log1p":
+            inside, argument = self._wide_within(source, CORE_RADII["log1p"])
+            shifted = self._wide_fill(inside, self.add_expansions(source, one, width), 2.0)
+            return self._select_expansion(
+                inside, self.proof_core("log1p", argument, width),
+                self.log_expansion(shifted, width),
+            )
+        if name in ("sinh", "cosh", "tanh"):
+            radius = CORE_RADII[name]
+            inside, argument = self._wide_within(source, radius)
+            grown = self._wide_fill(inside, source, 1.0 + float(radius))
+            if name == "tanh":
+                two = self.expanded(self.scalar_constant(2.0, like), width)
+                doubled = self.add_expansions(grown, grown, width)
+                outside = self.add_expansions(one, self._negated(self.divide_expansions(
+                    two, self.add_expansions(self.exp_expansion(doubled, width), one, width),
+                    width,
+                )), width)
+            else:
+                rising = self.exp_expansion(grown, width)
+                falling = self.exp_expansion(self._negated(grown), width)
+                if name == "sinh":
+                    falling = self._negated(falling)
+                outside = self._scaled(
+                    self.add_expansions(rising, falling, width),
+                    self.scalar_constant(0.5, like),
+                )
+            return self._select_expansion(
+                inside, self.proof_core(name, argument, width), outside,
+            )
+        if name == "atan":
+            magnitude = self.wide_abs(source)
+            big = self.compare("Gt", magnitude[0], self.scalar_constant(1.0, like))
+            inverse = self.divide_expansions(
+                one, self._wide_fill(self._not(big), magnitude, 2.0), width,
+            )
+            folded = self._select_expansion(big, inverse, magnitude)
+            middle = self.compare(
+                "Gt", folded[0], self.scalar_constant(float(CORE_RADII["atan"]), like),
+            )
+            shifted = self.divide_expansions(
+                self.add_expansions(folded, self._negated(one), width),
+                self.add_expansions(folded, one, width), width,
+            )
+            core = self.proof_core(
+                "atan", self._select_expansion(middle, shifted, folded), width,
+            )
+            quarter_pi = self.constant_expansion(constant_limbs(
+                "pi", width, scale=Fraction(1, 4), element=self.element), like)
+            half_pi = self.constant_expansion(constant_limbs(
+                "pi", width, scale=Fraction(1, 2), element=self.element), like)
+            unfolded = self._select_expansion(
+                middle, self.add_expansions(core, quarter_pi, width), core,
+            )
+            result = self._select_expansion(
+                big, self.add_expansions(half_pi, self._negated(unfolded), width),
+                unfolded,
+            )
+            below = self.compare("Lt", like, self.scalar_constant(0.0, like))
+            return self._select_expansion(below, self._negated(result), result)
+        raise ValueError(f"no wide lowering for Precision.{name}")
+
     # -- exact lane machinery for the full-range compositions ----------------
     #
     # Package S2c (atan, atan2, tanh, pow).  Every range decision below is
@@ -4128,6 +4338,7 @@ class WideExpansionEmitter:
             self._mint(
                 self.function, self._limb_kind, tuple(args),
                 dtype="bool", shape=shape, stage=self._stage,
+                physical=self._physical_of(tuple(args), shape, "bool"),
             ),
             dtype="bool", shape=shape, device=like.device,
         )
@@ -5096,9 +5307,20 @@ def lower_precision_operations(
     exp_name = PRECISION_SINGULAR_NAMES["Exp"]
     log_name = PRECISION_SINGULAR_NAMES["Log"]
     neg_name = PRECISION_SINGULAR_NAMES["neg"]
+    # Every other Precision method: one wide argument, one wide result,
+    # lowered by ``WideExpansionEmitter.wide_function``.
+    from ..common.tensors.topological_reducer import PRECISION_UNARY_FUNCTIONS
+
+    wide_function_names = {
+        PRECISION_SINGULAR_NAMES[operation]: operation.lower()
+        for operation in PRECISION_UNARY_FUNCTIONS
+        if operation not in ("Sqrt", "Exp", "Log")
+    }
+    select_name = PRECISION_SINGULAR_NAMES["Select"]
     expandable = {
         add_name, sub_name, mul_name, div_name, sqrt_name, exp_name,
-        log_name, neg_name, PRECISION_PACK_NAME,
+        log_name, neg_name, PRECISION_PACK_NAME, select_name,
+        *wide_function_names,
     }
 
     counts = {name: 0 for name in expandable}
@@ -5466,12 +5688,30 @@ def lower_precision_operations(
                 continue
             row = [formal]
             for limb_index in range(1, width):
-                # Minted through the book from the declared formal's cell.
+                # Minted through the book from the declared formal's cell,
+                # with the formal's own physical storage: a limb of a span
+                # formal is a span of the same rank.
+                from .ssa_record_return_state import (
+                    posted_ssa_value_fact as _formal_fact,
+                )
+
+                formal_fact = _formal_fact(function, int(formal.id))
                 extra = SSAValue(
                     mint_ssa_value(
                         function, PRECISION_FORMAL_LIMB, (formal,),
                         dtype=formal.dtype, shape=tuple(formal.shape or ()),
                         stage=PRECISION_EXPANSION,
+                        physical=(
+                            {
+                                "physical_dtype": formal_fact.physical_dtype,
+                                "storage": formal_fact.storage,
+                                "rank": formal_fact.rank,
+                                "arena": formal_fact.arena,
+                                "device": formal_fact.device,
+                            }
+                            if formal_fact is not None
+                            and formal_fact.storage is not None else None
+                        ),
                     ),
                     dtype=formal.dtype,
                     shape=tuple(formal.shape or ()),
@@ -5600,6 +5840,36 @@ def lower_precision_operations(
                 original.accounting[
                     "precision_extent_source_id"
                 ] = int(parts_of[0].id)
+                # The value is now the sum of its limbs, so its storage is
+                # theirs: a span of their rank when they are spans. A wide
+                # result reached here with runtime extents (shape ``()``,
+                # rank in accounting only) and no posted storage, and every
+                # elementwise reader of it was refused.
+                limb_storage = emitter._physical_of(
+                    parts_of, tuple(parts_of[0].shape or ()),
+                    parts_of[0].dtype,
+                )
+                if limb_storage is not None:
+                    from .ssa_record_return_state import (
+                        posted_ssa_value_fact as _posted_fact,
+                        revise_ssa_value as _revise_value,
+                        ssa_value_identity_cell as _value_cell,
+                    )
+
+                    recorded = _posted_fact(function, int(original.id))
+                    if recorded is not None and recorded.storage is None:
+                        _revise_value(
+                            function, int(original.id),
+                            dtype=recorded.dtype, shape=recorded.shape,
+                            stage=PRECISION_EXPANSION,
+                            sources=tuple(
+                                cell for cell in (
+                                    _value_cell(function, int(limb.id))
+                                    for limb in parts_of
+                                ) if cell is not None
+                            ),
+                            physical=limb_storage,
+                        )
                 # The limb channel the carry pass put on this value is now
                 # STALE and actively harmful. It described a value whose
                 # limbs lived on a trailing axis; lowering has just made
@@ -5985,6 +6255,42 @@ def lower_precision_operations(
                         int(value.id) for value in root
                     )
                     collapse(root, instruction.res)
+                    counts[operation] += 1
+                    continue
+
+                if operation in wide_function_names:
+                    width = max(int(
+                        instruction.attributes.get("precision_limbs") or 2
+                    ), 2)
+                    source = expanded(instruction.args[0], width)
+                    result_limbs = emitter.wide_function(
+                        wide_function_names[operation], source, width,
+                    )
+                    limbs[int(instruction.res.id)] = result_limbs
+                    lowered_limb_records[int(instruction.res.id)] = tuple(
+                        int(value.id) for value in result_limbs
+                    )
+                    collapse(result_limbs, instruction.res)
+                    counts[operation] += 1
+                    continue
+
+                if operation == select_name:
+                    # A true select of every limb: the condition is a mask
+                    # (one bool), the arms are expansions of the result width.
+                    width = max(int(
+                        instruction.attributes.get("precision_limbs") or 2
+                    ), 2)
+                    condition = instruction.args[0]
+                    result_limbs = emitter._select_expansion(
+                        condition,
+                        expanded(instruction.args[1], width),
+                        expanded(instruction.args[2], width),
+                    )
+                    limbs[int(instruction.res.id)] = result_limbs
+                    lowered_limb_records[int(instruction.res.id)] = tuple(
+                        int(value.id) for value in result_limbs
+                    )
+                    collapse(result_limbs, instruction.res)
                     counts[operation] += 1
                     continue
 

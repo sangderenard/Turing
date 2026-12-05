@@ -2053,6 +2053,27 @@ def _precision_indivisible_node_groups(
         # helpers, so native execution read uninitialized storage.
         if not promotes:
             continue
+        # An indivisible region contains every executable node on a path
+        # between two of its members. A wide comparison feeding a wide
+        # ``where`` has a bool result -- not a Precision value -- so the
+        # component skipped it, and the region it left behind both fed and
+        # read that comparison: a cycle the reducer cannot order.
+        def _reach(starts, step):
+            seen, stack = set(), list(starts)
+            while stack:
+                current = stack.pop()
+                for following in step(current):
+                    following = int(following)
+                    if following in executable and following not in seen:
+                        seen.add(following)
+                        stack.append(following)
+            return seen
+
+        between = (
+            _reach(component, graph.G.successors)
+            & _reach(component, graph.G.predecessors)
+        ) - set(component)
+        component = set(component) | between
         ordered = tuple(sorted(
             component.intersection(executable), key=order.__getitem__,
         ))
@@ -28267,6 +28288,7 @@ _ELEMENTWISE_UNARY_OPERATIONS = frozenset({
     "neg", "abs", "sqrt", "exp", "log", "round", "trunc", "floor", "ceil",
     "sign", "tanh", "sin", "cos", "tan", "asin", "acos", "atan", "sinh",
     "cosh", "asinh", "acosh", "atanh", "invert", "logical_not",
+    "expm1", "log1p",
     "isfinite", "isnan", "isinf",
     # The activations: one result element per operand element, float.
     # Absent here, ``a.sigmoid()`` and ``a.log_softmax(dim=-1)`` carried no
@@ -29939,9 +29961,14 @@ def _tensor_descriptor_rule(
         precision_operation = descriptor_operation.removeprefix(
             "precision_"
         )
-        if precision_operation in (
+        # A wide operation has its ordinary operation's descriptor law:
+        # one result element per operand element. ``select`` is the
+        # three-operand ``where``.
+        if precision_operation == "select":
+            descriptor_operation = "where"
+        elif precision_operation in (
             _ELEMENTWISE_BINARY_OPERATIONS
-            | {"neg", "abs"}
+            | _ELEMENTWISE_UNARY_OPERATIONS
         ):
             descriptor_operation = precision_operation
     provisional_tensor = None
@@ -29992,6 +30019,7 @@ def _tensor_descriptor_rule(
         tensor = {}
     elif (
         (descriptor_operation in _ELEMENTWISE_BINARY_OPERATIONS
+         or descriptor_operation in _ELEMENTWISE_UNARY_OPERATIONS
          or descriptor_operation == "where")
         and not tuple(tensor.get("shape") or ())
         and any(

@@ -36,14 +36,37 @@ import numpy as np
 #: conservative default.
 MAX_LIMBS = 4
 
-#: SSA operations a wide section may contain.  Native and eager are the same
-#: set: every operation the Precision wrapper evaluates wide is one the
-#: compiled precision pipeline lowers.
-WIDE_OPERATIONS_BY_TARGET = {
-    "native": frozenset({"Add", "Sub", "Mul", "Div", "Neg", "Pow", "Sqrt", "Exp", "Log"}),
-    "eager": frozenset({"Add", "Sub", "Mul", "Div", "Neg", "Pow", "Sqrt", "Exp", "Log"}),
-}
+#: SSA operations a wide section may contain: every operation Precision
+#: evaluates wide, under the spelling the materializer gives it (``Sin`` ->
+#: ``x.sin()``, ``Abs`` -> ``abs(x)``, ``Select`` -> ``AbstractTensor.where``,
+#: which chooses a Precision arm whole; a ``Call`` is named by its callee,
+#: ``x.sinh()``).  Native and eager are the same set ON PURPOSE (owner,
+#: 2026-12-05: "use the right set and we'll demand it of ourselves"): the
+#: set is what the arithmetic is, and an operation the compiled precision
+#: pipeline cannot yet lower is a defect of the pipeline, refused loudly at
+#: compile, not a reason to keep a section narrow.
+_WIDE_SET = frozenset({
+    "Add", "Sub", "Mul", "Div", "Neg", "Pow", "Sqrt", "Exp", "Log",
+    "Sin", "Cos", "Tan", "Abs", "Select",
+    "sin", "cos", "tan", "sinh", "cosh", "tanh", "atan", "expm1", "log1p",
+    # Comparisons of wide values (Precision orders by the sign of the whole
+    # difference) and the boolean algebra on their masks: they yield no
+    # width, but a section's selections read them, so a section that left
+    # them out would read its own results through narrow code.
+    "Lt", "Le", "Gt", "Ge", "Eq", "Ne", "LAnd", "LOr", "LNot", "LXor",
+    "And", "Or", "Not", "Xor",
+})
+WIDE_OPERATIONS_BY_TARGET = {"native": _WIDE_SET, "eager": _WIDE_SET}
 WIDE_OPERATIONS = WIDE_OPERATIONS_BY_TARGET["eager"]
+
+
+def wide_operation_name(instruction) -> str:
+    """The name an instruction is judged by: its op, or a Call's callee."""
+    op = str(instruction.op)
+    if op in {"Call", "call"}:
+        attributes = getattr(instruction, "attributes", None) or {}
+        return str(attributes.get("tensor_operation") or attributes.get("callee") or op)
+    return op
 
 
 @dataclass(frozen=True)
@@ -246,7 +269,7 @@ def plan_precision(function, policy: PrecisionPolicy, parameter_names) -> Precis
     producer = {int(i.res.id): i for i in instructions if getattr(i, "res", None) is not None}
     operations = WIDE_OPERATIONS_BY_TARGET[policy.target]
     eligible = frozenset(value_id for value_id, i in producer.items()
-                         if str(i.op) in operations)
+                         if wide_operation_name(i) in operations)
     returned = _returned_ids(instructions)
     ceiling = int(policy.max_limbs)
     base = _captured(function, parameter_names, policy.samples, None)
@@ -254,7 +277,7 @@ def plan_precision(function, policy: PrecisionPolicy, parameter_names) -> Precis
     # every operation the eager wrapper widens, at the ceiling -- so a native
     # plan is judged against the truth, not against its own target's limits.
     reference_eligible = frozenset(value_id for value_id, i in producer.items()
-                                   if str(i.op) in WIDE_OPERATIONS_BY_TARGET["eager"])
+                                   if wide_operation_name(i) in WIDE_OPERATIONS_BY_TARGET["eager"])
     reference = _captured(function, parameter_names, policy.samples,
                           PrecisionPlan(limbs=ceiling, wide_ids=reference_eligible))
 
@@ -274,7 +297,7 @@ def plan_precision(function, policy: PrecisionPolicy, parameter_names) -> Precis
 
     worst: dict = {}
     for value_id in culprits:
-        op = str(producer[value_id].op)
+        op = wide_operation_name(producer[value_id])
         peak, count = worst.get(op, (0.0, 0))
         worst[op] = (max(peak, value_ulps[value_id]), count + 1)
     ledger = tuple(sorted(((op, peak, count) for op, (peak, count) in worst.items()),
