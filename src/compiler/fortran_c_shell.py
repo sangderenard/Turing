@@ -70084,6 +70084,13 @@ def _lower_ast_source_to_ssa_impl(
         *_record_module_closure_formals(module, final_source_graphs_by_symbol),
     )))
     _record_unplanned_callable_inputs(module, final_source_graphs_by_symbol)
+    # A field written after an in-callee constructor (``b = Box(); b.k = n;
+    # return b``) is only an SSA rebinding; store its exit version into the
+    # caller-supplied storage formal on every contract, not only full-native.
+    from .ssa_record_return_state import store_constructor_storage_exit_fields
+    module.metadata["constructor_storage_exit_stores"] = (
+        store_constructor_storage_exit_fields(module)
+    )
     if extraction_policy is not None:
         compile_substage("account extraction boundaries and native materializations")
         extraction_boundaries = tuple(
