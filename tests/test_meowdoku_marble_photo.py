@@ -224,6 +224,35 @@ def test_timed_shop_trigger_metadata_keeps_named_source_identity(photo_payload):
             exposure_seconds=2,fixtures=bad,exposure_state_frames=frames),store)
 
 
+def test_timed_trigger_accepts_every_trigger_grid_receiver(photo_payload):
+    # The grid's receivers (marble_studio.js getReceivers): a Shop burst with its
+    # own gain, and a Studio light and an optics-station laser at frame gain.
+    store,digest,vertices,normals,ids=photo_payload
+    sys.path.insert(0,str(ROOT.parent/'spectral-analyzer'))
+    from camera_designer.studio_named_emitters import named_emitter
+    keys=('fluorescent_cool_white','led_cool_white','laser_532nm_green')
+    pbr=[0.0]*48
+    for m in range(3):pbr[16*m+3]=pbr[16*m+7]=1.0
+    records=[{'material':m,'profile':key,'revision':named_emitter(key)[0]['revision'],
+              'gain':1.0,'filter':[1,1,1] if m<2 else None} for m,key in enumerate(keys)]
+    triggers=[{'material':0,'receiver':'shop:bench-a','gain':20.0},
+              {'material':1,'receiver':'studio:3','frame_gain':True},
+              {'material':2,'receiver':'laser:p2','frame_gain':True}]
+    fixture={'vertices':[0,0,.2,.01,0,.2,0,.01,.2]*3,'material_ids':[0,1,2],
+             'pbr':pbr,'emissive_material_ids':[0,1,2],'shop_material_ids':[0],
+             'trigger_emitters':triggers,'emitter_profiles':{'version':1,'records':records}}
+    frames=[{'t0':0,'t1':2,'pbr':pbr,'emitter_profiles':fixture['emitter_profiles']}]
+    decode=lambda fixtures:photos.decode_upload(_wire(digest,vertices,normals,ids,transport='fixed:3',
+        exposure_seconds=2,fixtures=fixtures,exposure_state_frames=frames),store)[3]
+    assert decode(fixture)['fixtures']['trigger_emitters']==triggers
+    for bad in ({'material':2,'receiver':'shop:p2','gain':1.0},          # a Shop receiver on a laser row
+                {'material':0,'receiver':'laser:p2','frame_gain':True},  # a laser on the Shop cutoff row
+                {'material':2,'receiver':'laser:P2','frame_gain':True},  # not a station ID
+                {'material':2,'receiver':'laser:p2','frame_gain':False}):
+        with pytest.raises(photos.PhotoError,match='trigger emitter'):
+            decode({**fixture,'trigger_emitters':[triggers[1],bad]})
+
+
 class _FakeProcess:
     instances = []
 

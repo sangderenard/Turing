@@ -163,3 +163,19 @@ MATERIAL_CATALOG["fabric_muslin_white"] = _surface(
 MATERIAL_CATALOG["fabric_velvet_blue"] = _surface(
     (0.025, 0.09, 0.23), roughness=1.0, spec_strength=0.018,
     shininess=2, grain=0.13)
+
+# Light-table bench hardware (engine_toy light_table_parts, bridged by
+# engine_toy/studio_materials.py). Appended so saved IDs stay put. Each row is
+# that bridge's transport_row of the optical catalogue record
+# (camera_designer/optical_material.py): normal-incidence reflectance from n, k
+# for the mirror, scatter albedo for the opaque finishes. Phong terms keep
+# _surface's defaults; nothing here is authored beyond the optical record.
+# web_export registers these after every older row (BENCH_HARDWARE).
+BENCH_HARDWARE = ("black_anodize", "aluminum_mirror", "blackened_steel")
+MATERIAL_CATALOG["black_anodize"] = _surface(
+    (0.04, 0.04, 0.04), roughness=0.5, ior=1.7)
+MATERIAL_CATALOG["aluminum_mirror"] = _surface(
+    (0.9253667524430728, 0.9253667524430728, 0.9253667524430728),
+    roughness=0.0, metallic=1.0, ior=0.96)
+MATERIAL_CATALOG["blackened_steel"] = _surface(
+    (0.05, 0.05, 0.05), roughness=0.5, ior=2.9)

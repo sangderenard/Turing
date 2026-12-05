@@ -38,7 +38,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "examples")]
 from meowdoku import tiles, tree  # noqa: E402
 from meowdoku.game_pages import export_game_pages  # noqa: E402
 from meowdoku.phong_tiles import PHONG_MATERIALS, LIGHTS, _spectral, glyph_mesh  # noqa: E402
-from meowdoku.material_catalog import MATERIAL_CATALOG  # noqa: E402
+from meowdoku.material_catalog import BENCH_HARDWARE, MATERIAL_CATALOG  # noqa: E402
 from meowdoku.phong_tiles import token_mesh as _token_mesh  # noqa: E402
 from meowdoku.puzzle import generate_batch  # noqa: E402
 from meowdoku.tiles import SPECTRAL_ROOT  # noqa: E402
@@ -228,6 +228,8 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     material_index = {role: db.register(f"meowdoku_{role}", PHONG_MATERIALS[role]) for role in PHONG_MATERIALS}
     material_extras = {}
     reference_names = {name for name in MATERIAL_CATALOG if name.startswith("reference_") or name.startswith("fabric_")}
+    # Light-table bench hardware appends after the fabrics, in catalogue order.
+    reference_names |= set(BENCH_HARDWARE)
     for name, material in MATERIAL_CATALOG.items():
         if name in reference_names:
             continue
@@ -421,6 +423,14 @@ def export_assets(out: Path) -> dict:
     }
     from meowdoku.material_library_export import export_named_emitter_profiles
     assets["emitterProfiles"]=export_named_emitter_profiles()
+    # The optics station's parts are engine_toy's light-table machines, exported
+    # by engine_toy/studio_parts.py; Studio holds no part definition of its own.
+    # engine_toy sits beside the repository (scroller.py's rule).
+    engine_toy = Path(__file__).resolve().parents[3] / "engine_toy"
+    if str(engine_toy) not in sys.path:
+        sys.path.append(str(engine_toy))
+    from studio_parts import studio_part_catalog
+    assets["lightTableParts"] = studio_part_catalog()
     (out / "assets.json").write_text(json.dumps(assets), encoding="utf-8")
     return assets
 

@@ -209,7 +209,7 @@ export function createLightingProfiles(container, {capture, validate, apply, onC
 
 // Room is a derived Phong view of the exposure profile. Each override names a
 // real profile leaf; array items with identities use their IDs, never positions.
-const ROOM_ROOTS = ['controls','poses','backdrops','table','scale','gobos','fixtureSizes','lightTools','lightStands','shopLights'];
+const ROOM_ROOTS = ['controls','poses','backdrops','table','scale','gobos','fixtureSizes','lightTools','lightStands','shopLights','opticsStation'];
 const copyProfile = value => JSON.parse(JSON.stringify(value));
 export function roomSettingLeaves(profile) {
   const leaves=[];

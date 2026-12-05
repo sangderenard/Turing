@@ -699,15 +699,27 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                     or len(set(shop_ids)) != len(shop_ids)):
                 raise PhotoError("invalid timed Shop emitter identities")
             seen_materials, seen_receivers = set(), set()
+            # The camera trigger grid's receivers (marble_studio.js getReceivers):
+            # Studio lights by index, Shop fixtures and optics-station lasers by
+            # their validated IDs. A routed receiver either carries its own gain
+            # (a Shop burst) or fires at its frame record's gain (frame_gain).
+            # Only a Shop receiver's material is cut off with the Shop lights.
             for item in trigger_emitters:
-                if (not isinstance(item, dict) or set(item) != {"material", "receiver", "gain"}
-                        or type(item["material"]) is not int or item["material"] not in shop_ids
-                        or item["material"] in seen_materials or not isinstance(item["receiver"], str)
-                        or not re.fullmatch(r"shop:[0-9]+", item["receiver"])
-                        or item["receiver"] in seen_receivers
-                        or isinstance(item["gain"], bool) or not isinstance(item["gain"], (int, float))
-                        or not math.isfinite(item["gain"]) or not 0 <= item["gain"] <= 1e6):
-                    raise PhotoError("invalid timed Shop trigger emitter")
+                frame_gain = isinstance(item, dict) and item.get("frame_gain") is True
+                receiver = item.get("receiver") if isinstance(item, dict) else None
+                if (not isinstance(item, dict)
+                        or set(item) != ({"material", "receiver", "frame_gain"} if frame_gain
+                                         else {"material", "receiver", "gain"})
+                        or type(item["material"]) is not int or not 0 <= item["material"] < n_mat
+                        or item["material"] in seen_materials or not isinstance(receiver, str)
+                        or not re.fullmatch(r"studio:[0-9]+|shop:[A-Za-z0-9-]{1,80}|laser:[a-z0-9-]{1,40}", receiver)
+                        or (receiver.startswith("shop:") and item["material"] not in shop_ids)
+                        or (not receiver.startswith("shop:") and item["material"] in shop_ids)
+                        or receiver in seen_receivers
+                        or (not frame_gain and (isinstance(item["gain"], bool)
+                                                or not isinstance(item["gain"], (int, float))
+                                                or not math.isfinite(item["gain"]) or not 0 <= item["gain"] <= 1e6))):
+                    raise PhotoError("invalid timed trigger emitter")
                 seen_materials.add(item["material"]);seen_receivers.add(item["receiver"])
             fixtures["shop_material_ids"] = shop_ids
             fixtures["trigger_emitters"] = trigger_emitters
@@ -746,7 +758,7 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                 raise PhotoError(str(error)) from None
         if trigger_emitters and not {item["material"] for item in trigger_emitters}.issubset(
                 {item["material"] for item in fixtures.get("emitter_profiles", {}).get("records", [])}):
-            raise PhotoError("triggered Shop light needs a named emitter source")
+            raise PhotoError("triggered light needs a named emitter source")
         if "material_engines" in fixtures_in:
             from .scene_material_engines import validate_scene_engines
             try:
