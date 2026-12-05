@@ -956,6 +956,24 @@ class Precision:
 
         return self.term(0).sign()
 
+    # -- ordering -----------------------------------------------------------
+    # The whole expansion is compared, by the sign of the difference: the
+    # difference is itself an expansion, and its leading limb decides its
+    # sign (``sign`` above), so the answer is exact where comparing collapsed
+    # heads would tie or invert two values within an ulp. The result is an
+    # ordinary boolean tensor: a comparison yields no width.
+
+    def _difference_head(self, other: Any):
+        return (self - other).term(0)
+
+    def __lt__(self, other): return self._difference_head(other) < 0.0
+    def __le__(self, other): return self._difference_head(other) <= 0.0
+    def __gt__(self, other): return self._difference_head(other) > 0.0
+    def __ge__(self, other): return self._difference_head(other) >= 0.0
+    def __eq__(self, other): return self._difference_head(other) == 0.0
+    def __ne__(self, other): return self._difference_head(other) != 0.0
+    __hash__ = None
+
     def __abs__(self) -> "Precision":
         """Magnitude, by negating the WHOLE expansion where it is negative.
 
@@ -1112,14 +1130,74 @@ class Precision:
             )
         return evaluate_proof(name, self, self.limbs)
 
+    def _within(self, radius: float):
+        """The 0/1 mask of elements the radius covers, and the argument a core
+        may be shown everywhere: each element itself where covered, else 0
+        (inside every core) -- selected BEFORE the core, so the arm a caller
+        does not take never reaches a core outside its interval."""
+        inside = abs(self).collapse() <= float(radius)
+        return inside, self._select(0.0, inside)
+
+    def _quarter_turns(self):
+        """``(r, q)``: ``self = r + k pi/2`` with ``|r| <= pi/4`` and ``q = k mod 4``.
+
+        The quadrant ``k`` is chosen from the collapsed value (it supplies no
+        digits), then ``k pi/2`` is subtracted at ONE MORE LIMB than the
+        argument, so the digits a large ``k`` cancels are still there to
+        subtract. ``k`` is corrected once from the reduced remainder, which
+        is exact to well below the boundary's ulp.
+        """
+
+        from fractions import Fraction
+
+        from .signal_symbolic import constant_limbs
+
+        width = self.limbs + 1
+        # Built at the extra width itself: ``Precision.constant`` keeps only
+        # ``like.limbs`` parts, which left 2-limb sin(1e9) at 1.9e-24.
+        seed = self.term(0) * 0.0
+        half_pi = Precision(
+            [seed + part for part in constant_limbs("pi", width, scale=Fraction(1, 2))], width)
+        step = float(half_pi.collapse().reshape(-1).tolist()[0])
+        turns = (self.collapse() / step).round()
+        reduced = self - half_pi * turns
+        correction = (reduced.collapse() / step).round()
+        turns = turns + correction
+        reduced = reduced - half_pi * correction
+        # The extra limb held only the digits the subtraction cancels; the
+        # remainder is back at the argument's own width, renormalised (tail
+        # folded, nearest value) exactly as the native ``wide_circular``
+        # renormalises its ``add_expansions(..., width)``. Left at width+1,
+        # sin/cos/tan of a 2-limb value came back with 3 limbs.
+        reduced = Precision(renormalise(reduced.terms(), self.limbs), self.limbs)
+        quadrant = turns - (turns / 4.0).floor() * 4.0
+        return reduced, quadrant
+
+    def _circular(self, name: str) -> "Precision":
+        reduced, quadrant = self._quarter_turns()
+        sine, cosine = reduced._core("sin"), reduced._core("cos")
+        # sin(r + q pi/2): sin, cos, -sin, -cos; cos(r + q pi/2): cos, -sin, -cos, sin.
+        shift = 0.0 if name == "sin" else 1.0
+        phase = quadrant + shift
+        phase = phase - (phase / 4.0).floor() * 4.0
+        odd = (phase == 1.0) | (phase == 3.0)
+        negative = phase >= 2.0
+        chosen = cosine._select(sine, odd)
+        return (-chosen)._select(chosen, negative)
+
     def sin(self) -> "Precision":
-        return self._core("sin")
+        return self._circular("sin")
 
     def cos(self) -> "Precision":
-        return self._core("cos")
+        return self._circular("cos")
 
     def tan(self) -> "Precision":
-        return self._core("tan")
+        # tan has period pi: tan(r + k pi/2) is sin r / cos r for even k and
+        # -cos r / sin r for odd k, |r| <= pi/4, so neither ratio cancels.
+        reduced, quadrant = self._quarter_turns()
+        sine, cosine = reduced._core("sin"), reduced._core("cos")
+        even = (quadrant == 0.0) | (quadrant == 2.0)
+        return sine._select(-cosine, even) / cosine._select(sine, even)
 
     def exp(self) -> "Precision":
         """Wide exponential with ln(2) range reduction.
@@ -1162,25 +1240,73 @@ class Precision:
         mantissa = self * (2.0 ** (-binade))
         reduced = mantissa.sqrt().sqrt()
         ln2 = Precision.constant(self, constant_limbs("ln2", self.limbs))
-        return (reduced - 1.0).log1p() * 4.0 + ln2 * binade
+        # The two square roots put reduced - 1 inside log1p's proved interval
+        # (2^(1/4) - 1 < 0.19 < 0.25), so the core is called directly: the
+        # public log1p reduces through log, and both arms of its selection
+        # are evaluated, so calling it here would recurse.
+        return (reduced - 1.0)._core("log1p") * 4.0 + ln2 * binade
+
+    # Past its core's radius each of these is spelled by an identity with no
+    # cancellation THERE, the argument selected before the core (``_within``).
 
     def expm1(self) -> "Precision":
-        return self._core("expm1")
+        from .signal_symbolic import CORE_RADII
+
+        inside, core_argument = self._within(CORE_RADII["expm1"])
+        # |x| > 0.35: e^x - 1 loses under two bits, and the add is exact.
+        return core_argument._core("expm1")._select(self.exp() - 1.0, inside)
 
     def log1p(self) -> "Precision":
-        return self._core("log1p")
+        from .signal_symbolic import CORE_RADII
+
+        inside, core_argument = self._within(CORE_RADII["log1p"])
+        # 1 + x is exact in an expansion, so log(1 + x) carries every digit.
+        outside_argument = (self + 1.0)._select(2.0, ~inside)
+        return core_argument._core("log1p")._select(outside_argument.log(), inside)
 
     def sinh(self) -> "Precision":
-        return self._core("sinh")
+        from .signal_symbolic import CORE_RADII
+
+        inside, core_argument = self._within(CORE_RADII["sinh"])
+        grown = self._select(1.0 + CORE_RADII["sinh"], ~inside)
+        # |x| > 1: e^-|x| < e^|x| / 2.7, so the difference cancels under 2 bits.
+        return core_argument._core("sinh")._select((grown.exp() - (-grown).exp()) * 0.5, inside)
 
     def cosh(self) -> "Precision":
-        return self._core("cosh")
+        from .signal_symbolic import CORE_RADII
+
+        inside, core_argument = self._within(CORE_RADII["cosh"])
+        grown = self._select(1.0 + CORE_RADII["cosh"], ~inside)
+        return core_argument._core("cosh")._select((grown.exp() + (-grown).exp()) * 0.5, inside)
 
     def tanh(self) -> "Precision":
-        return self._core("tanh")
+        from .signal_symbolic import CORE_RADII
+
+        inside, core_argument = self._within(CORE_RADII["tanh"])
+        grown = self._select(1.0 + CORE_RADII["tanh"], ~inside)
+        # |x| > 0.5: 1 - 2 / (e^{2x} + 1), no cancellation past tanh(0.5) = 0.46.
+        return core_argument._core("tanh")._select(1.0 - 2.0 / ((grown * 2.0).exp() + 1.0), inside)
 
     def atan(self) -> "Precision":
-        return self._core("atan")
+        # atan(x) = sign(x) atan|x|; past 1, pi/2 - atan(1/|x|); past
+        # tan(pi/8), pi/4 + atan((b - 1)/(b + 1)), which lands in the core's
+        # interval. Each argument is selected before the next step sees it.
+        from fractions import Fraction
+
+        from .signal_symbolic import CORE_RADII, constant_limbs
+
+        magnitude = abs(self)
+        big = magnitude.collapse() > 1.0
+        inverse = 1.0 / magnitude._select(2.0, big)
+        folded = inverse._select(magnitude, big)
+        middle = folded.collapse() > float(CORE_RADII["atan"])
+        shifted = (folded - 1.0) / (folded + 1.0)
+        core = shifted._select(folded, middle)._core("atan")
+        quarter_pi = Precision.constant(self, constant_limbs("pi", self.limbs, scale=Fraction(1, 4)))
+        half_pi = Precision.constant(self, constant_limbs("pi", self.limbs, scale=Fraction(1, 2)))
+        unfolded = (core + quarter_pi)._select(core, middle)
+        result = (half_pi - unfolded)._select(unfolded, big)
+        return (-result)._select(result, self.collapse() < 0.0)
 
     def sum(self) -> "Precision":
         """Add every element WITHOUT collapsing on the way.
