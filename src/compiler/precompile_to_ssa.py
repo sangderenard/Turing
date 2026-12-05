@@ -3024,7 +3024,26 @@ class _ControlSSABuilder(TiledObject):
             )
             seed_arms = tuple(getattr(seed_abi, "physical_alternatives", ()))
             seed_sources: tuple[Ref, ...] = ()
-            if (
+            # Program: linalg._masked_pivot_rows(M, k, pivot_mask) reached
+            # from _lu_decompose_inplace's ``for k in range(n)``.  Wrong
+            # record: the region meta spelled the unannotated ``k`` as the
+            # planner's widthless Python ``'int'`` while its exact singleton
+            # VALUE_TYPE_ABI declares scalar int64; the call-input adapter
+            # read ``'int'`` as the C int (int32), converted the caller's
+            # int64 into it, and the later call into _one_hot_axis(position:
+            # int64) was refused as an immutable-storage conflict.  Rule: a
+            # widthless Python int carries no bit width (Rule 7; the same
+            # rule as tensor_ssa_lowering's transported int) -- the formal
+            # takes the signed width its exact scalar ABI arm declares.
+            widthless_int_seed = bool(
+                str(value.dtype or "") == "int"
+                and not tuple(value.shape or ())
+                and len(seed_arms) == 1
+                and seed_arms[0].storage == "scalar"
+                and int(seed_arms[0].rank or 0) == 0
+                and str(seed_arms[0].dtype) in {"int8", "int16", "int32", "int64"}
+            )
+            if widthless_int_seed or (
                 str(value.dtype or "unknown") in {"", "unknown"}
                 and len(seed_arms) == 1
                 and seed_arms[0].storage == "span"

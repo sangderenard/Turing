@@ -160,6 +160,18 @@ def _refresh_scope_occurrences(functions):
             ),
         ]
         for value in occurrences:
+            # An occurrence declaring itself a view of its own id's storage
+            # (``legalize_aggregate_output_views``) keeps its view shape; the
+            # row is the storage's (tensor_ssa_lowering ``enrich``,
+            # ``own_storage_view_only``: the same rule from the other side).
+            declared_view = (value.accounting or {}).get("ssa_storage_view")
+            if (
+                isinstance(declared_view, dict)
+                and declared_view.get("storage_value_id") == int(value.id)
+                and tuple(declared_view.get("view_shape") or ())
+                == tuple(value.shape or ())
+            ):
+                continue
             cell = book.latest_ref(SSA_VALUE, (scope, int(value.id)))
             if cell is None:
                 continue
@@ -319,10 +331,33 @@ def settle_call_result_types(functions, emit_outputs, function_values):
         (``callee_view_ids``); ``None`` means the call names none and the
         Ret carrier is the output.
         """
-        if callee_id is None:
-            return physical, None
-        caller_id = callee_id
         book = current_identity_book()
+        if callee_id is None:
+            # Program: an entry calling linalg ``solve``; the aggregate
+            # passthrough fold rebound ``solve``'s squeezed output 60 (2,) to
+            # its storage 58 (2, 1) and the Ret now names 58.  The call names
+            # no callee value, so the Ret carrier is the output -- unless the
+            # book records that the carrier REPLACED a semantic value with a
+            # declared view (AGGREGATE_PASSTHROUGH_REBINDING fact
+            # ``(replacement, callee, caller_id, view_shape)``).  Rule: exactly
+            # one such view rebinding onto this carrier names the semantic
+            # output; two or more name no single one and the carrier stands.
+            from .concordance_declarations import AGGREGATE_PASSTHROUGH_REBINDING
+
+            scope = function_scope_of(callee)
+            rebinding_page = book.page(AGGREGATE_PASSTHROUGH_REBINDING)
+            originals = tuple(
+                int(row[1]) for row in rebinding_page.rows()
+                if isinstance(row, tuple) and len(row) == 2
+                and row[0] == scope
+                and isinstance(fact := rebinding_page.latest(row), tuple)
+                and len(fact) == 4
+                and int(fact[0]) == int(physical.id)
+            )
+            if len(originals) != 1:
+                return physical, None
+            callee_id = originals[0]
+        caller_id = callee_id
         row = (function_scope_of(callee), callee.name, int(caller_id))
         reshape = book.latest_ref(TENSOR_RUNTIME_RESHAPE_VALIDITY, row)
         unsqueeze = book.latest_ref(TENSOR_RUNTIME_VIEW_GEOMETRY, row)
@@ -465,7 +500,26 @@ def settle_call_result_types(functions, emit_outputs, function_values):
                             if callee is not None:
                                 outputs = tuple(emit_outputs(callee.name, callee))
                                 if len(outputs) == 1:
-                                    yield caller, instruction.res, callee, outputs[0], None
+                                    # Program: an entry calling linalg
+                                    # ``solve``, one non-aggregate result
+                                    # whose Ret carrier (58, (2, 1)) stands
+                                    # for the squeezed semantic output (60,
+                                    # (2,)).  Wrong record: this edge was
+                                    # yielded with no view proof, so the
+                                    # result was typed from the carrier while
+                                    # an aggregate call's projections are read
+                                    # through ``semantic_view_output``.  Rule:
+                                    # one call output is one call output,
+                                    # single or aggregate -- it is read
+                                    # through the same callee-view reader.
+                                    callee_id = callee_view_ids(
+                                        caller, callee, instruction,
+                                        (int(instruction.res.id),),
+                                    )[0]
+                                    source, proof = semantic_view_output(
+                                        callee, callee_id, outputs[0],
+                                    )
+                                    yield caller, instruction.res, callee, source, proof
                         continue
                     callee = functions.get(str(instruction.attributes.get('callee', '')))
                     ids = tuple(map(int, instruction.attributes.get('output_ids', ())))

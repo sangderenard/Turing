@@ -5593,6 +5593,18 @@ def _abstract_tensor_static_cat_class(graph, node_id, data, scope, page):
     return result
 
 
+#: AbstractTensor accessors whose result the compiled program names by a
+#: value of a known class although the eager method declares ``-> Any``.
+#: ``get_dtype`` returns the backend's dtype object eagerly; compiled, a dtype
+#: is its NAME (``_dtype_argument_name``; ``to_dtype("int64")`` is a string
+#: literal), so the result is a ``builtins.str``.  ``get_device`` is absent:
+#: placement keywords are erased at normalization
+#: (``ast_control_normalization``), never named.
+ACCESSOR_RESULT_CLASSES: dict[str, str] = {
+    "get_dtype": "builtins.str",
+}
+
+
 def _abstract_tensor_method_result_class(
     graph: Any, node_id: int, data: Mapping[str, Any], scope: Any, page: Any,
 ) -> str | None:
@@ -5650,6 +5662,33 @@ def _abstract_tensor_method_result_class(
     method = getattr(AbstractTensor, method_name, None)
     if method is None:
         return None
+    # Program: ``_axis_index(n, U.get_dtype(), ...)`` (``linalg``), whose
+    # body is ``AbstractTensor.arange(n, dtype=dtype)``.  Wrong record:
+    # ``get_dtype`` declares ``-> Any`` (the backend's dtype object), so its
+    # result had no class row, the call edge carried none to the formal, and
+    # the helper's generic body refused "input 'dtype' ... consumed as a host
+    # scalar but class resolution returned missing_source_value_class".
+    # Rule: an accessor whose result the compiled program names by a value
+    # of a declared class (``ACCESSOR_RESULT_CLASSES``) has that class,
+    # DERIVED from the node's cell, the receiver's class cell and the
+    # method's definition.
+    accessor_class = ACCESSOR_RESULT_CLASSES.get(method_name)
+    if accessor_class is not None:
+        definition = _static_symbol_definition_cell(method)
+        if definition is None:
+            return None
+        _concord_source_value_class(
+            scope, value_id, accessor_class,
+            source="AbstractTensor accessor result",
+            provenance=_Derived(tuple(dict.fromkeys(
+                cell for cell in (
+                    node_identity_cell(graph, int(node_id)), receiver_cell,
+                    definition,
+                )
+                if cell is not None
+            ))),
+        )
+        return accessor_class
     try:
         declared = inspect.signature(method).return_annotation
     except (TypeError, ValueError):

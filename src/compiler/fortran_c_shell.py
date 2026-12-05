@@ -7746,6 +7746,28 @@ def _canonical_program_abi_type_identity(
     # resolve through the record table.
     if canonical in _BUILTIN_PRIMITIVE_TYPE_IDENTITIES:
         return canonical
+    # Program: an entry ``solve_sys(matrix, rhs)`` calling linalg ``solve(A:
+    # AbstractTensor, b: AbstractTensor)`` under a ProgramABI whose tensor
+    # ``python_type`` is ``src.common.tensors.abstraction.AbstractTensor``
+    # (the spelling of electrical_llvm, native_law_kernels and
+    # external_functions).  Wrong record: ``solve``'s own annotation receipt
+    # (authored_parameter_abi) carries the frontend identity
+    # ``AbstractTensor`` from ``tensor_annotation_identity``, the caller's
+    # actual carries the defining identity, and the arm join keyed them as two
+    # classes: a two-arm native union whose type-tag formal no caller binds
+    # ("unbound_callee_formal", ``solve`` and ``_lu_decompose_inplace`` formal
+    # A; LLVM then met an unlinked ``__plan_callsite_N__``).  Rule: the
+    # declared frontend tensor identity IS the repository AbstractTensor
+    # class, keyed by its defining identity as the reducer's source classes
+    # key it (topological_reducer ``_abstract_tensor_operator_class``).
+    from ..transmogrifier.graph.node_special_cases import (
+        FRONTEND_TENSOR_IDENTITY,
+    )
+
+    if canonical == FRONTEND_TENSOR_IDENTITY:
+        from ..common.tensors.abstraction import AbstractTensor
+
+        return f"{AbstractTensor.__module__}.{AbstractTensor.__qualname__}"
     # A retained external class with no ProgramABI record (``Precision``,
     # retained for a numeric annotation) is held by its
     # ``source_record_class`` row: the defining
@@ -28336,6 +28358,27 @@ def _class_surface_ssa_program(
                     ),
                 ),
             ))
+            if (
+                identity in {
+                    "AbstractTensor",
+                    "src.common.tensors.abstraction.AbstractTensor",
+                }
+                and storage == "span"
+                and exact_shape
+                and not exact_dynamic
+                and shape == exact_shape
+                and rank != len(exact_shape)
+            ):
+                # Program: ``linalg.solve``'s ``b = b.unsqueeze(-1)`` (value
+                # 22, exact shape (1, 2, 1)).  Wrong record: the rebinding of
+                # ``b`` kept the Tensor class receipt's flat-span rank 1 while
+                # its shape was the exact (1, 2, 1); SSA posted rank 1, the
+                # view rule (rank == len(shape)) then failed, call-metadata
+                # transport copied parameter ``b``'s rank 2 onto it, and the
+                # physical view refused "rank: 2 versus 1".  Rule: as for the
+                # class's generic dtype above, the class receipt's rank is no
+                # evidence against the value's own exact static extents.
+                rank = len(exact_shape)
             if primitive_receipt is not None and rank and not shape:
                 # A primitive span has one dynamic extent.
                 shape = (-1,) * rank
@@ -29240,6 +29283,69 @@ def _class_surface_ssa_program(
                                     )
                                     incumbent_arms[identity] = incoming_arm
                                     continue
+                            def _placeholder_arm(physical):
+                                # One dynamic axis of unknown element type:
+                                # the caller was told nothing, not a storage.
+                                return (
+                                    str(physical[2] or "unknown")
+                                    in {"", "None", "unknown"}
+                                    and tuple(physical[3] or ()) == ()
+                                    and physical[6] == "dynamic"
+                                )
+                            if (
+                                incumbent_physical != incoming_physical
+                                and incumbent_physical[:2] == incoming_physical[:2]
+                                and _placeholder_arm(incumbent_physical)
+                                != _placeholder_arm(incoming_physical)
+                            ):
+                                # Program: ``_masked_pivot_rows`` (linalg)
+                                # passing ``_one_hot_axis(...)`` to ``_row``'s
+                                # ``selector`` from two graphs: one whose
+                                # call result was described (2,) float64,
+                                # one whose was not described at all.
+                                # Wrong record: the undescribed result's
+                                # placeholder arm (one dynamic axis, dtype
+                                # unknown) was joined as a second physical
+                                # alternative and the union refused.  Rule:
+                                # a placeholder arm states no storage (the
+                                # rule ``runtime_span`` applies to formal
+                                # observations); of the same class and
+                                # storage, the stated arm is the formal's.
+                                if _placeholder_arm(incumbent_physical):
+                                    incumbent_arms[identity] = replace(
+                                        incoming_arm,
+                                        source_cells=tuple(dict.fromkeys((
+                                            *incumbent_arm.source_cells,
+                                            *incoming_arm.source_cells,
+                                        ))),
+                                    )
+                                continue
+                            if (
+                                incumbent_physical != incoming_physical
+                                and incumbent_physical[:3] == incoming_physical[:3]
+                                and incumbent_physical[5:] == incoming_physical[5:]
+                            ):
+                                # Program: AbstractTensor's ``linalg.solve``
+                                # (``_lu_decompose_inplace``) reaching one
+                                # helper's tensor formal with a rank-1 value
+                                # at one callsite and a rank-2 value at
+                                # another.  The arms are the same class, the
+                                # same storage and dtype; only shape/rank
+                                # differ.  That is the shape rule below
+                                # (``key == "shape"``) seen through the class
+                                # union: ordinary polymorphism, which callsite
+                                # specialization resolves.  Rule: the formal
+                                # joins ``polymorphic_formals``, drops its
+                                # single shape and rank exactly as that rule
+                                # does, and the incumbent arm stands for the
+                                # class -- a refusal here refused every
+                                # shared helper called at two ranks.
+                                if marker not in polymorphic_formals:
+                                    polymorphic_formals.add(marker)
+                                    changed = True
+                                existing.pop("shape", None)
+                                existing.pop("rank", None)
+                                continue
                             if incumbent_physical != incoming_physical:
                                 refreshed_arm = _refresh_linked_value_type_abi_arm(
                                     incumbent_arm, incoming_arm,
@@ -29328,6 +29434,33 @@ def _class_surface_ssa_program(
                         if existing.pop("python_type", None) is not None:
                             changed = True
                     continue
+                # Program: ``linalg._masked_pivot_rows`` reads
+                # ``hot_k = _one_hot_axis(M, n, k)`` and
+                # ``selected = _row(M, mask)``, both ``-> AbstractTensor``.
+                # Wrong record: the return-annotation writer seeded each call
+                # result's contract from the Tensor class receipt
+                # (span, dtype ``'unknown'``, rank 1); this merge fills only
+                # an ABSENT key, so the stated float64 the return edge
+                # carried never landed, the caller's descriptor read dtype
+                # ``unknown`` back from ``linked_value_abi`` and
+                # ``hot_k.unsqueeze(-1) * selected.unsqueeze(-2)`` refused
+                # ("shape evidence but no dtype evidence").  Rule: the word
+                # ``unknown`` is no evidence (as at the source descriptor
+                # merge above and the descriptor's ``linked_value_abi``
+                # read): a stated dtype replaces it.
+                if key == "dtype" and key in existing:
+                    stated = str(value or "") not in {"", "None", "unknown"}
+                    incumbent_stated = str(
+                        existing.get(key) or ""
+                    ) not in {"", "None", "unknown"}
+                    if stated and not incumbent_stated:
+                        existing[key] = value
+                        changed = True
+                        settlement_witnesses.append((
+                            str(callee_graph.graph.get("function_name")),
+                            int(callee_id), str(key),
+                        ))
+                        continue
                 if key not in existing:
                     if (
                         key == "storage"
@@ -51992,18 +52125,28 @@ def _class_surface_ssa_program(
                             "linked_method_receiver_storage"
                         )
                         receiver_name = str(parameter_contract.name)
-                        if incumbent not in {None, receiver_name}:
-                            raise ValueError(
-                                "linked method receiver storage disagreement: "
-                                f"caller={caller_symbol!r}, "
-                                f"callsite={planned_call.callsite_id}, "
-                                f"value={caller_value_id}, "
-                                f"recorded={incumbent!r}, "
-                                f"resolved={receiver_name!r}"
-                            )
+                        # Program: ``linalg._pivot_mask(M, k)`` passes its
+                        # formal ``M`` to ``_one_hot_axis(like, ...)`` and to
+                        # ``_column(M, ...)``.  Wrong record: this key held
+                        # ONE callee formal name per caller value, so the
+                        # second callsite refused "receiver storage
+                        # disagreement: recorded='like', resolved='M'".  Both
+                        # edges state the same fact about this value -- it
+                        # is a record-alias receiver -- and each edge's own
+                        # formal is already its CALL_BINDING_INPUT row.
+                        # Rule: the value records every callee formal it is
+                        # the receiver of (its readers test presence only).
+                        incumbent_names = (
+                            () if incumbent is None
+                            else (incumbent,) if isinstance(incumbent, str)
+                            else tuple(incumbent)
+                        )
+                        joined = tuple(sorted(set(
+                            (*incumbent_names, receiver_name)
+                        )))
                         accounting[
                             "linked_method_receiver_storage"
-                        ] = receiver_name
+                        ] = joined[0] if len(joined) == 1 else joined
                         receiver_value.accounting = accounting
                     frame_bindings.append((
                         value_id, "caller_storage", caller_value_id
@@ -64329,7 +64472,30 @@ def _class_surface_ssa_program(
                     _formal_physical = _frame_physical_fields(
                         caller, int(fed.id),
                     )
-                    if isinstance(_formal_physical, dict):
+                    # Program: linalg._row(M, selector) =
+                    # ``(selector.unsqueeze(-1) * M).sum(dim=-2)``.  Wrong
+                    # record: the planned region's formal 5 is the declared
+                    # unsqueeze view (``ssa_storage_view`` naming storage 1,
+                    # view_shape (2, 1), rank 2 posted); the control fed it
+                    # storage 1 itself (rank 1), and this edge revised the
+                    # view's row to the storage's rank 1 -- a physical
+                    # disagreement with its own rank-2 row.  Rule (as enrich's
+                    # retained_axis_view): a view's axes are its own; the
+                    # storage it reads supplies dtype and storage, not rank.
+                    _formal_view = (formal.accounting or {}).get("ssa_storage_view")
+                    if (
+                        isinstance(_formal_physical, dict)
+                        and "rank" in _formal_physical
+                        and isinstance(_formal_view, Mapping)
+                        and _formal_view.get("storage_value_id") == int(fed.id)
+                        and len(tuple(_formal_view.get("view_shape") or ()))
+                        != int(_formal_physical["rank"])
+                    ):
+                        _formal_physical = {
+                            key: item for key, item in _formal_physical.items()
+                            if key != "rank"
+                        }
+                    if isinstance(_formal_physical, dict) and _formal_physical:
                         _revise_ssa_value(
                             callee, int(formal.id), dtype=formal.dtype,
                             shape=tuple(formal.shape or ()),

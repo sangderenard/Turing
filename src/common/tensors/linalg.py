@@ -5,7 +5,7 @@ from .abstraction_methods.eigen import eigh, cholesky
 
 
 __all__ = (
-    "eye", "dot", "norm", "cross", "trace", "det", "solve", "inv",
+    "eye", "dot", "norm", "cross", "trace", "det", "solve", "solve_gauss_jordan", "inv",
     "eigh", "cholesky",
 )
 # ----------------------- small helpers -----------------------
@@ -289,9 +289,17 @@ def _lu_decompose_inplace(A: AbstractTensor):
     n = U.get_shape()[-1]
     index = _axis_index(U, n)
     # The identity, stated as a comparison rather than built by ``eye``, so it
-    # needs no batch shape: the masked exchange broadcasts it against whatever
-    # batch the pivot mask carries.
-    permutation = (index.unsqueeze(-1) == index.unsqueeze(-2)).to_dtype(dtype)
+    # needs no batch shape of its own: it takes ``U``'s batch by the same
+    # ``U * 0 + 1`` that seeds ``sign`` below.  It is loop-carried, and a
+    # carried binding is ONE storage across the loop that its seed states
+    # (glsl_deployment_strategy, carried-port descriptor).  Program:
+    # ``linear_solve`` 2x2 law (batch (1,)): the unbatched (n, n) seed was
+    # broadcast to (1, n, n) by the first masked exchange, and the native
+    # loop refused "Phi operands name different physical storage: rank 2
+    # versus rank 3".
+    permutation = (
+        (index.unsqueeze(-1) == index.unsqueeze(-2)).to_dtype(dtype) * (U * 0 + 1)
+    )
     sign = (U * 0 + 1).sum(dim=-1).sum(dim=-1) * 0 + 1
     for k in range(n):
         pivot = _pivot_mask(U, k)
@@ -392,6 +400,68 @@ def solve(A: AbstractTensor, b: AbstractTensor) -> AbstractTensor:
     LU, _sign, permutation = _lu_decompose_inplace(A)
     y = _forward_substitute(LU, permutation.matmul(b))
     x = _back_substitute(LU, y)
+    return x.squeeze(-1) if squeeze_vec else x
+
+
+def solve_gauss_jordan(A: AbstractTensor, b: AbstractTensor) -> AbstractTensor:
+    """
+    Solve A x = b for x by Gauss-Jordan elimination with partial pivoting.
+
+    The algorithm of ``linalg_kernels.SOLVE_SOURCE`` (the flat-buffer kernel
+    the electrical lane compiles), stated in AbstractTensor's own vocabulary
+    so the solver that compiles is the AbstractTensor one.  Per pivot column
+    ``k``: choose the largest ``|A[..., i, k]|`` at or below ``k`` (first on a
+    tie, as the kernel's strict ``>`` does), exchange it into row ``k``,
+    normalize row ``k`` by its pivot, and eliminate column ``k`` from every
+    other row, above and below, in one rank-1 update.  No back substitution:
+    after the last column the matrix is the identity and the right-hand side
+    is ``x``.  Same whole-axis masks as ``solve``, so no shape depends on
+    ``k``.
+
+    Against ``solve`` (LU): one pass instead of factor plus two
+    substitutions, about n^3 instead of 2/3 n^3 multiply-adds, and a slightly
+    weaker backward-error guarantee for Gauss-Jordan in theory.
+
+    Shapes:
+      A: (..., n, n)
+      b: (..., n) or (..., n, k)
+      returns matching (..., n) or (..., n, k)
+    """
+    shpA = A.get_shape()
+    if len(shpA) < 2 or shpA[-1] != shpA[-2]:
+        raise ValueError("solve_gauss_jordan expects A with shape (..., n, n)")
+    squeeze_vec = False
+    if b.dim() == len(shpA) - 1:  # (..., n)
+        b = b.unsqueeze(-1)
+        squeeze_vec = True
+    elif b.dim() == len(shpA):  # (..., n, k)
+        pass
+    else:
+        raise ValueError("b must be (..., n) or (..., n, k)")
+    n = shpA[-1]
+    M = A.clone()
+    x = b.clone()
+    for k in range(n):
+        pivot = _pivot_mask(M, k)
+        M, _parity = _masked_pivot_rows(M, k, pivot)
+        x, _parity = _masked_pivot_rows(x, k, pivot)
+        hot_k = _one_hot_axis(M, n, k)
+        pivot_value = (_row(M, hot_k) * hot_k).sum(dim=-1)
+        pivot_row = _row(M, hot_k) / pivot_value.unsqueeze(-1)
+        pivot_rhs = _row(x, hot_k) / pivot_value.unsqueeze(-1)
+        # Column k of every row but k: the factor each row subtracts.
+        others = 1 - hot_k
+        factor = _column(M, hot_k) * others
+        M = (
+            (M - factor.unsqueeze(-1) * pivot_row.unsqueeze(-2))
+            * others.unsqueeze(-1)
+            + hot_k.unsqueeze(-1) * pivot_row.unsqueeze(-2)
+        )
+        x = (
+            (x - factor.unsqueeze(-1) * pivot_rhs.unsqueeze(-2))
+            * others.unsqueeze(-1)
+            + hot_k.unsqueeze(-1) * pivot_rhs.unsqueeze(-2)
+        )
     return x.squeeze(-1) if squeeze_vec else x
 
 

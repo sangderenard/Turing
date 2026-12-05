@@ -6447,7 +6447,28 @@ def propagate_repository_ssa_call_metadata(
             target_value_cell = _frame_value_cell(
                 function, int(value.id),
             )
-            if before != (tuple(value.shape or ()), value.dtype):
+            # Program: ``linear_solve`` 2x2 law, ``_row(M, selector)``.  The
+            # planned region's ``selector.unsqueeze(-1)`` output is folded
+            # back onto formal 1 by ``legalize_aggregate_output_views`` as an
+            # occurrence declaring itself a (2, 1) view of storage 1 (the view
+            # shape is stated on the AGGREGATE_PASSTHROUGH_REBINDING row).
+            # Wrong record: the retained-view restamp above set that
+            # occurrence to (2, 1) and this revision posted (2, 1) on storage
+            # 1's own row, rank still 1; ``_refresh_scope_occurrences`` then
+            # copied it onto the formal and the final audit refused the
+            # parameter seed.  Rule: an occurrence that is a declared view of
+            # its own id's storage owns its displayed axes, not the storage's
+            # row (as for physical fields above): its view shape revises no
+            # ``ssa_value`` row.
+            own_storage_view_only = (
+                retained_view
+                and isinstance(declared_view, Mapping)
+                and declared_view.get("storage_value_id") == int(value.id)
+                and tuple(value.shape or ()) == declared_view_shape
+                and before[1] == value.dtype
+            )
+            if (before != (tuple(value.shape or ()), value.dtype)
+                    and not own_storage_view_only):
                 # The transport changed this value's dtype or shape: that
                 # is a revision of its ``ssa_value`` row, DERIVED from the
                 # row's previous cell and the source value's cell.  The
@@ -10728,6 +10749,55 @@ def lower_tensor_calls_to_repository_ssa(
                         "min": "minimum",
                         "max": "maximum",
                     }[operation]
+                # Program: linalg ``_lu_decompose_inplace`` on an unbatched
+                # (2, 2) matrix: ``pivot_value = (row * hot).sum(dim=-1)`` is
+                # a whole reduction, so by the scalar-ownership convention
+                # (hazard 2026-11-04 compressor boundaries) it is a numeric
+                # scalar, storage 'scalar', rank 0 -- never a span.  Then
+                # ``pivot_value.unsqueeze(-1)`` reached the view branch, whose
+                # runtime arm (0b26eeaf8) refuses a non-span source ("runtime
+                # unsqueeze lacks exact source rank, physical span"), and a
+                # static view alias would make the scalar a span (measured:
+                # concordance "physical transport disagreement", scalar 60 vs
+                # span (1,)).  Rule: unsqueezing an exact rank-0 scalar at
+                # axis 0/-1 IS broadcasting it to (1,), which the broadcast
+                # arm below lowers by its existing convention: "broadcasting
+                # an exact scalar is a fill", concorded as ``scalar_fill``.
+                if operation == "unsqueeze" and args and result is not None:
+                    from .ssa_record_return_state import (
+                        posted_ssa_value_fact as _unsqueeze_source_fact,
+                    )
+
+                    unsqueeze_axis = _attribute(
+                        instruction.attributes, "dim", "axis"
+                    )
+                    if unsqueeze_axis is None and len(args) == 2:
+                        unsqueeze_axis = constants.get(int(args[1].id))
+                    unsqueeze_fact = _unsqueeze_source_fact(
+                        function, int(args[0].id), book=book,
+                    )
+                    if (
+                        type(unsqueeze_axis) is int
+                        and unsqueeze_axis in {0, -1}
+                        and unsqueeze_fact is not None
+                        and unsqueeze_fact.storage == "scalar"
+                        and unsqueeze_fact.rank == 0
+                        and not tuple(unsqueeze_fact.shape or ())
+                        and not tuple(args[0].shape or ())
+                    ):
+                        operation = "broadcast_to"
+                        result.shape = (1,)
+                        args = [args[0]]
+                        instruction = Instr(
+                            instruction.op, args, result,
+                            arg_roles=["operand"],
+                            attributes={
+                                **dict(instruction.attributes),
+                                "shape": (1,),
+                                "lowered_from": "unsqueeze",
+                            },
+                            source_span=instruction.source_span,
+                        )
                 prefix: list[Instr] = []
                 emitted: list[Instr] = []
 
