@@ -509,6 +509,8 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <label>Marble size <output id="marble-scale-out"></output><input id="marble-scale-slider" type="range" min="0" max="100" step="0.01" value="60.59"></label>
     <label class="wide"><input id="studio-orbit-lock" type="checkbox" checked> Orbit subject (uncheck to point from fixed camera position)</label>
     <label>Camera / tripod mount height (Studio units above floor; default feet)<input id="studio-camera-height" type="number" min="0.05" max="100" step="0.1" placeholder="Orbit controlled"></label>
+    <label class="wide"><input id="studio-table-setup" type="checkbox"> Table setup view (top-down orthographic over the light table; drag pans, wheel zooms; view only, nothing is saved)</label>
+    <label>Table setup grid pitch<select id="studio-table-grid-pitch"><option value="25.4">25.4 mm (1 inch breadboard)</option><option value="25">25 mm (metric)</option></select></label>
     <p class="wide">Height moves the camera, not the subject. Free-pointing drag pans/tilts in place. Frame &amp; focus restores orbit. No physical tripod mesh is added.</p>
     <button id="frame-marble" type="button" class="wide">Frame &amp; focus subject</button>
     <p class="wide">Size changes keep the material definition and table contact. Thickness, absorption, mass and inertia change physically. User orbit stays centred on the displayed marble without changing zoom. A held photographic pose stays fixed. Particle-course radius remains a separate simulator setting.</p>

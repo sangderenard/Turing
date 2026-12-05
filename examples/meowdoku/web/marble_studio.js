@@ -2,6 +2,7 @@ import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marbl
 import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
+import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows,studioBlackFeltMapper} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
@@ -374,6 +375,23 @@ function controlledStudioPose(target=studioOrbitTarget) {
   return studioCameraPose({yaw,pitch,distance,target,freeEye:freeCameraEye,
     height:raw&&Number.isFinite(Number(raw))?Math.max(.05,Math.min(100,Number(raw))):null,
     floor:studioRoomBounds(studioRoomScale(),studioFloorDrop()).floorY});
+}
+// Table setup view: a camera view only (never saved). view is the frame's table view while it is drawn.
+const tableSetup={pan:[0,0],zoom:1,view:null,grid:null,gridKey:null};
+function tableSetupGridMesh(view,heightPx,unitMm) {
+  const table=studioTableState('studio'),pitchMm=Number($('studio-table-grid-pitch')?.value)||25.4,perPixel=view.unitsPerPixel(heightPx);
+  // Lines closer than a few pixels merge into a solid; draw nothing rather than a black slab.
+  if(pitchMm/unitMm/perPixel<4)return null;
+  const lineWidth=Math.max(.25/unitMm,1.25*perPixel),bucket=Math.round(Math.log2(lineWidth)*4);
+  const key=JSON.stringify([table.width,table.length,unitMm,pitchMm,bucket,ids.black_matte_paint]);
+  if(key===tableSetup.gridKey)return tableSetup.grid;
+  dispose(tableSetup.grid);tableSetup.grid=null;tableSetup.gridKey=key;
+  const y=TABLE_TOP_Y+.003,material=ids.black_matte_paint,n=[0,1,0],faces=[];
+  for(const [x0,z0,x1,z1] of tableGridRects({table,unitMm,pitchMm,lineWidth:Math.pow(2,bucket/4)})) {
+    const a=[x0,y,z1],b=[x1,y,z1],c=[x1,y,z0],d=[x0,y,z0];
+    faces.push([a,b,c,material,[n,n,n]],[a,c,d,material,[n,n,n]]);
+  }
+  return tableSetup.grid=mesh(faces);
 }
 let lastPreviewSubjectTransform=null;
 const sim = { base:null, runtime:null, spec:null, epoch:0, map:null, cageOpaque:null, cageGlass:null,
@@ -1564,7 +1582,7 @@ function controls() {
     const showExposure=()=>{$("phong-exposure-out").value=Number(phongExposure.value)+" EV";};
     phongExposure.addEventListener("input",showExposure);showExposure();
   }
-  const skipPhotoInvalidation=new Set(["object-name","saved-object","obj-asset","obj-file","obj-mtl","layer","preview-engine","preview-camera","preview-motion",
+  const skipPhotoInvalidation=new Set(["studio-table-setup","studio-table-grid-pitch","object-name","saved-object","obj-asset","obj-file","obj-mtl","layer","preview-engine","preview-camera","preview-motion",
     "preview-axis","preview-hz","preview-phase","preview-arc","inertia-lock","roll-force-x","roll-force-z"]);
   const designChanged=(event)=>{
     if(event.target.closest?.('#camera-toolbox, #phong-light-field-controls, #phong-capture-controls, #camera-trigger-grid'))return;
@@ -1855,7 +1873,8 @@ function controls() {
   const cameraPointers=new Map();let cameraGesture="idle",pinchSpan=0;
   const cameraSpan=()=>{const [a,b]=cameraPointers.values();return Math.hypot(a[0]-b[0],a[1]-b[1]);};
   const zoomCamera=logScale=>{
-    if(isMarbleChase())chaseCamera.zoomBy(logScale);
+    if(tableSetup.view)tableSetup.zoom=clampTableSetupZoom(tableSetup.zoom*Math.exp(-logScale));
+    else if(isMarbleChase())chaseCamera.zoomBy(logScale);
     else {distance=Math.max(photo.lensMinimumFocus()/studioSubjectTransform().unitM,Math.min(100000,distance*Math.exp(logScale)));liveRay?.cameraChanged();}
   };
   canvas.addEventListener("pointerdown",event=>{
@@ -1880,7 +1899,9 @@ function controls() {
       const span=cameraSpan();if(span>0&&pinchSpan>0&&span!==pinchSpan)zoomCamera(Math.log(pinchSpan/span));pinchSpan=span;
     }else if(cameraGesture==="orbit"&&cameraPointers.size===1&&last){
       const dx=(event.clientX-last[0])*.008,dy=(event.clientY-last[1])*.008;
-      if(isMarbleChase())chaseCamera.orbit(dx,dy,performance.now()/1000);
+      if(tableSetup.view)tableSetup.pan=panByPixels(tableSetup.view,{table:studioTableState(),dxPx:event.clientX-last[0],
+        dyPx:event.clientY-last[1],canvasHeightPx:Math.max(1,canvas.clientHeight)});
+      else if(isMarbleChase())chaseCamera.orbit(dx,dy,performance.now()/1000);
       else {yaw+=dx;pitch=Math.max(-Math.PI/2+.001,Math.min(Math.PI/2-.001,pitch+dy));liveRay?.cameraChanged();}
       last=[event.clientX,event.clientY];
     }
@@ -1973,12 +1994,14 @@ async function frame(now=0) {
   const w=Math.max(1,Math.round(canvas.clientWidth*devicePixelRatio)), h=Math.max(1,Math.round(canvas.clientHeight*devicePixelRatio));
   if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
   let dofActive=false,secondaryActive=false;
+  // The table setup view is an orthographic preview: no lens/DOF pass, no ray field, never while recording.
+  const tableSetupPreview=!!$('studio-table-setup')?.checked&&$("preview-engine").value!=="particle"&&!phongCapture.lockstep&&!phongCapture.trackingLens;
   const ordinaryPrimary=P;
-  const wantsSecondary=!!(P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked&&photo.lensProjection()==="rectilinear");
+  const wantsSecondary=!!(!tableSetupPreview&&P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked&&photo.lensProjection()==="rectilinear");
   const recordingLens=phongCapture.trackingLens;
   const linearRecording=!!recordingLens;
   // The lens pass always runs: an aperture always dims, even when its blur preview is off.
-  if(P&&interior&&studioDof)try{studioDof.begin(w,h,{singleSample:wantsSecondary,sceneLinear:linearRecording});dofActive=true;}
+  if(!tableSetupPreview&&P&&interior&&studioDof)try{studioDof.begin(w,h,{singleSample:wantsSecondary,sceneLinear:linearRecording});dofActive=true;}
   catch(error){$("studio-dof").checked=false;dofStatus(`Phong DOF unavailable: ${error.message}`);if(recordingLens)phongCapture.fail(error);}
   try {
   if(wantsSecondary) {
@@ -2029,7 +2052,9 @@ async function frame(now=0) {
       sampleSeconds:sim.runtime.shown*sim.runtime.snap*sim.runtime.manifest.law.dt,nowSeconds:sceneNow/1000,
       epoch:sim.epoch,steering:drive.active,autoHeading:$("preview-camera").value==="marble"}):null;
     if(chase)cameraDistance=chase.distance;
-    const view=chase?chaseViewMatrix(chase):simOn?baseView:chaseViewMatrix(controlledStudioPose());
+    const tableView=tableSetupPreview&&!chase?tableSetupView({table:studioTableState(),aspect:w/h,pan:tableSetup.pan,zoom:tableSetup.zoom}):null;
+    tableSetup.view=tableView;
+    const view=chase?chaseViewMatrix(chase):simOn?baseView:tableView?tableView.viewMatrix:chaseViewMatrix(controlledStudioPose());
     if($("preview-engine").value==="scene-physics"&&scenePhysics.active)object=scenePhysics.active.model;
     const mv=multiply(view,simOn?object:multiply(object,preview));
     gl.useProgram(P);
@@ -2070,7 +2095,7 @@ async function frame(now=0) {
     // projection is the face's 90 degree square; otherwise this is the camera's own projection.
     let faceRotation=null;
     const faced=matrix=>faceRotation?multiply(faceRotation,matrix):matrix;
-    const cameraProjection=shiftedProjection(perspective(w/h,viewFovDegrees,viewFar,viewNear),dofCamera);
+    const cameraProjection=tableView?tableView.projection:shiftedProjection(perspective(w/h,viewFovDegrees,viewFar,viewNear),dofCamera);
     const faceProjection=perspective(1,90,viewFar,viewNear);
     const setTransform=(matrix)=>{ const m=faced(matrix);gl.uniformMatrix4fv(loc(drawingProgram,"uMV"),false,m);
       gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(faceRotation?faceProjection:cameraProjection,m)); };
@@ -2224,6 +2249,7 @@ async function frame(now=0) {
     if (!simOn&&!replacingScene&&tableOpaque?.count) {
       drawOpaqueMesh(tableOpaque,view);setTransform(mv);
     }
+    if(tableView){const grid=tableSetupGridMesh(tableView,h,subject.unitM*1000);if(grid?.count){drawOpaqueMesh(grid,view);setTransform(mv);}}
     if(!replacingScene&&standOpaque?.count) {
       drawOpaqueMesh(standOpaque,view);setTransform(mv);
     }
