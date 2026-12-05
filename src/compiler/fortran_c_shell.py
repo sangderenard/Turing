@@ -17977,8 +17977,8 @@ def _schedule_sequence_query_dependencies(root: Any) -> Any:
     return root
 
 
-def _reducer_declared_output_ids(graph: Any) -> dict[str, int]:
-    """Read the reducer's ``semantic_output`` rows as ``{name: value id}``.
+def _reducer_declared_output_rows(graph: Any) -> tuple[tuple[str, int], ...]:
+    """Read the reducer's ordered ``semantic_output`` rows, retaining repeats.
 
     Structural recovery takes each output's identity from these rows; the
     finish writer later compares what recovery published against the same
@@ -17989,15 +17989,15 @@ def _reducer_declared_output_ids(graph: Any) -> dict[str, int]:
     from .identity_concordance import current_identity_book
 
     scope = graph.graph.get("lexical_read_scope")
-    declared: dict[str, int] = {}
     if scope is None:
-        return declared
+        return ()
     page = current_identity_book().page(SEMANTIC_OUTPUT)
-    for row in page.scope_rows(scope):
+    declared = []
+    for row in sorted(page.scope_rows(scope), key=lambda row: int(row[1])):
         fact = page.latest(row)
         if fact is not None:
-            declared.setdefault(str(fact[0]), int(fact[1]))
-    return declared
+            declared.append((str(fact[0]), int(fact[1])))
+    return tuple(declared)
 
 
 def _install_lexical_sequence_queries(
@@ -39297,7 +39297,8 @@ def _class_surface_ssa_program(
         # which the control builder revises when finish fixes the returned
         # value, is the output's identity.  A named-output hint is kept only
         # when it is that value or its concordant resident.
-        declared_output_ids = _reducer_declared_output_ids(graph)
+        declared_output_rows = _reducer_declared_output_rows(graph)
+        declared_output_ids = dict(declared_output_rows)
         named_output_ids = {}
         for name, value_id in function.metadata.get("named_outputs") or ():
             name = str(name)
@@ -39313,10 +39314,13 @@ def _class_surface_ssa_program(
             named_output_ids[name] = value_id
         for name, declared_id in declared_output_ids.items():
             named_output_ids.setdefault(name, declared_id)
-        output_names = tuple(dict.fromkeys((
-            *tuple(graph.graph.get("function_outputs") or ()),
-            *tuple(named_output_ids),
-        )))
+        output_names = (
+            *(name for name, _value_id in declared_output_rows),
+            *(name for name in dict.fromkeys((
+                *tuple(graph.graph.get("function_outputs") or ()),
+                *tuple(named_output_ids),
+            )) if name not in declared_output_ids),
+        )
         semantic_output_ids = []
         semantic_output_bindings = []
         for output_name in output_names:
@@ -39343,6 +39347,10 @@ def _class_surface_ssa_program(
                 published.add(output_id)
                 continue
             if output_id in published:
+                # A repeated semantic slot is still a physical return slot.
+                # The value is shared, but callers bind outputs by position.
+                if output_id in semantic_output_ids[:-1] and output_id in values:
+                    terminator.args.append(values[output_id])
                 continue
             data = graph.nodes.get(output_id, {})
             record = (
