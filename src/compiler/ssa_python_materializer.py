@@ -1763,9 +1763,10 @@ def materialize_precision_sections(
     input_names = [main.names[i] for i in inputs]
     section = _BodyMaterializer(function, argument_names={i: main.names[i] for i in inputs},
                                 tensor_vocabulary=tensor_vocabulary)
-    section.constant_ids = {i for i in inputs if i in main.constant_ids}
-    promote = [ast.parse(f"{n} = Precision.of({n}, {limbs})").body[0]
-               for i, n in zip(inputs, input_names) if i not in main.constant_ids]
+    promote = [ast.parse(
+        f"{n} = Precision.of(AbstractTensor.tensor({n}), {limbs})"
+        if i in main.constant_ids else f"{n} = Precision.of({n}, {limbs})"
+    ).body[0] for i, n in zip(inputs, input_names)]
     for instruction in wide:
         section.step(instruction)
     read_later = {int(a.id) for i in after for a in i.args} | {int(v.id) for v in returned}
