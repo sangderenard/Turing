@@ -666,6 +666,11 @@ class ScalarFieldWriteBlock(TiledObject):
     # emitted value under this cell on ``ssa_field_version``; None when the
     # reducer has not posted one for the effect node.
     field_state_cell: Any = None
+    # True when ``field_value_id`` only names the field for the slot
+    # injection (a receiver field the method writes but never reads): the
+    # authored Store marks the site, and the injection replaces it with the
+    # real slot store, exactly as it replaces a read-placeholder Store.
+    slot_placeholder: bool = False
 
 
 @dataclass(frozen=True)
