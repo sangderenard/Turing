@@ -2,6 +2,7 @@
 import http.client
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import threading
 
@@ -10,7 +11,7 @@ from examples.meowdoku import marble_camera_housing as housing
 from examples.meowdoku import server
 
 ROOT = Path(__file__).resolve().parents[1]
-SPECTRAL = ROOT.parent / 'spectral-analyzer'
+SPECTRAL = Path(os.environ.get('SPECTRAL_ANALYZER_ROOT', ROOT.parent / 'spectral-analyzer'))
 CAMERA = {'eye_m': [.3, .4, .1], 'target_m': [0, 0, .18], 'aperture_radius_m': .005}
 
 
@@ -95,7 +96,7 @@ def test_real_housing_http_transport_and_guards(tmp_path, monkeypatch):
     monkeypatch.setattr(sessions.marble_photos, 'submit', lambda *a, **kw: pytest.fail('housing started an exposure'), raising=False)
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.make_handler(sessions))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    # Housing is bounded, read-only Studio geometry and is visible with view_site.
+    # Housing is bounded Studio geometry and requires the editor tier.
     member = {'Cookie': f"{server.ACCOUNT_COOKIE}={sessions.accounts.create_session(sessions.accounts.ensure_user('housing_cat', 'correcthorse1'))}"}
     def request(body, extra=None, account=True):
         connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=20)
@@ -120,8 +121,25 @@ def test_real_housing_http_transport_and_guards(tmp_path, monkeypatch):
         assert request(wire)[1] == data
         assert request(b'x' * 4097)[0] == 413
         assert request(b'{')[0] == 400
-        assert request(wire, account=False) == (200, data)
+        assert request(wire, account=False)[0] == 403
         assert request(wire, {server.share_mod.VIEWER_HEADER: 'view-only'}, account=False)[0] == 403
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_selected_manifest_lens_is_on_camera_mesh():
+    if not (SPECTRAL / 'camera_designer/studio_compound_sensor.py').exists():
+        pytest.skip('Canonical physical camera unavailable')
+    camera = {**CAMERA, 'optical_mode': 'compound-manifest-four-group',
+              'focus_distance_m': 1.0, 'compound_zoom': .5,
+              'compound_glass': 'BK7'}
+    record = json.loads(housing.housing_response(json.dumps({'camera': camera}).encode(), SPECTRAL))
+    assert record['camera']['optical_mode'] == camera['optical_mode']
+    assert record['camera']['compound_zoom'] == camera['compound_zoom']
+    assert record['camera']['compound_glass'] == camera['compound_glass']
+    assert 0 < record['glass_triangle_count'] < record['triangle_count']
+    assert record['triangle_count'] == len(record['housingVerticesM']) // 3
+    assert 'thick_lens_focus_lab' in record['source']
+    with pytest.raises(housing.HousingError, match='glass'):
+        housing.housing_response(json.dumps({'camera': {**camera, 'compound_glass': 'unknown'}}).encode(), SPECTRAL)
