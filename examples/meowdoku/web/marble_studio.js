@@ -48,6 +48,7 @@ import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt} from "./marble_optics_station.js";
+import {createLaserRibbonRenderer} from "./marble_laser_ribbons.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
@@ -402,7 +403,7 @@ const properties = { roughness:["pbr",3,100], metallic:["pbr",4,100], transmissi
   opacity:["pbr",7,100], ior:["pbr",6,100],
   specular:["phong",1,100], shininess:["phong",2,1],
   "enamel-thickness":["enamel",0,1], "enamel-ior":["enamel",1,100] };
-let tables, ids, P, interior, glass, glassOpaque, checkerMesh, backdropMesh, coatedId, paintAId, paintBId, lastGeometry, rollProps, lastMass,
+let tables, ids, P, laserRibbons, interior, glass, glassOpaque, checkerMesh, backdropMesh, coatedId, paintAId, paintBId, lastGeometry, rollProps, lastMass,
   rollState, exteriorClass=new Map(), lastFrame=0, seed = 1, yaw = -0.5, pitch = 0.2, distance = 3.45, dieDefaultsApplied=false;
 let FIXTURE_MAT_BASE=0, FIXTURE_HOUSING_MAT=0, FIXTURE_LABEL_MAT=0, fixtureMeshes=null, glyphMeshes={};
 let opaqueSaved = null;
@@ -2465,6 +2466,18 @@ async function frame(now=0) {
         gl.bindVertexArray(null);gl.colorMask(...priorColorMask);gl.depthFunc(priorDepthFunc);
       }
     }
+    // Decorative Phong particulate ribbons follow the placed Machine laser
+    // face and its live emission row. They never enter native photo fixtures.
+    if(!simOn&&!replacingScene&&laserRibbons){
+      const haze=Number(studioControlValue('laser-haze')??25)/100;
+      const hazeOut=$("laser-haze-out");if(hazeOut)hazeOut.textContent=`${Math.round(haze*100)}%`;
+      laserRibbons.draw({emitters:displayedOpticsEmitters,pbr:tables.pbr.data,
+        stride:tables.pbr.table.floats_per_record,haze,unitM:subject.unitM,
+        mvp:multiply(faceRotation?faceProjection:cameraProjection,faced(view)),
+        time:sceneNow/1000,exposure:2**Number(phongExposure?.value??0),
+        linearOutput:linearRecording&&dofActive});
+      gl.useProgram(P);setTransform(mv);
+    }
     gl.depthMask(true); gl.disable(gl.BLEND); gl.bindVertexArray(null);
     };
     if(phongCube){
@@ -2539,6 +2552,7 @@ async function boot() {
       if (!Number.isInteger(ids[name])) throw Error(`material ${name} is absent from assets.json; export the catalogue`);
     const source=fragment.replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
     P=program(vertex,source);
+    laserRibbons=createLaserRibbonRenderer(gl);
     try {
       fieldPrimary=program(vertex,source);
       secondaryField=createStudioSecondaryField({gl,primary:fieldPrimary,secondary:program(vertex,secondaryFieldFragment(source))});
