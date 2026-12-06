@@ -461,6 +461,102 @@ def test_arm_owned_field_write_colliding_with_receiver_storage_stays_in_its_arm(
     assert arm_stores[0].args[0] is compute.res
 
 
+def _slot_placeholder_control(cell):
+    """A write-only receiver field written in the true arm only: control
+    lowering left a ``slot_placeholder`` Store (destination = the value)."""
+
+    written = SSAValue(18, dtype="int64")
+    compute = Instr("Compute", [], written)
+    predicate = SSAValue(40, dtype="bool")
+    placeholder = Instr(
+        "Store", [written, written], None,
+        attributes={
+            "binding": "scalar_record_field_assignment",
+            "field_state_cell": cell,
+            "slot_placeholder": True,
+        },
+    )
+    return Function(
+        "Box__set_if",
+        [predicate],
+        {
+            "entry": BasicBlock("entry", [
+                compute, Instr("CondBr", [predicate], None),
+            ]),
+            "if_true": BasicBlock("if_true", [
+                placeholder, Instr("Br", [], None),
+            ]),
+            "if_merge": BasicBlock("if_merge", [Instr("Return", [], None)]),
+        },
+    ), compute
+
+
+def test_claimed_slot_placeholder_is_replaced_by_the_arm_slot_store():
+    """b6227658 / case fcc5e16c: the claimed placeholder leaves no marker,
+    and the one real slot Store stays in the arm that authored it."""
+
+    _book, token = begin_identity_book()
+    try:
+        from src.compiler.concordance_declarations import SSA_FIELD_VERSION
+
+        cell = Ref(SSA_FIELD_VERSION, ("probe",), 0)
+        control, compute = _slot_placeholder_control(cell)
+        lowered, locations = _inject_field_slot_access(
+            control,
+            self_value_id=10,
+            non_self_param_ids=(40,),
+            field_ops=(("write", 18, 0),),
+            field_count=1,
+            output_value_ids=(),
+            field_dtypes={0: "int64"},
+            field_write_state_cells=(cell,),
+        )
+    finally:
+        end_identity_book(token)
+
+    stores = {
+        name: [i for i in block.instrs if i.op == "Store"]
+        for name, block in lowered.blocks.items()
+    }
+    every = [i for group in stores.values() for i in group]
+    assert not [i for i in every if (i.attributes or {}).get("slot_placeholder")]
+    assert not [i for i in every if i.args[0].id == i.args[1].id]
+    assert stores["entry"] == [] and stores["if_merge"] == []
+    assert len(stores["if_true"]) == 1
+    store = stores["if_true"][0]
+    assert store.args[0] is compute.res
+    gep = next(
+        i for i in lowered.blocks["if_true"].instrs if i.res is store.args[1]
+    )
+    assert gep.op == "GetElementPtr"
+    assert gep.args[0].id == locations[0][0]
+
+
+def test_unclaimed_slot_placeholder_is_refused():
+    """A placeholder Store with no field write to claim it would reach the
+    emitted code with its value as its destination: refuse it."""
+
+    _book, token = begin_identity_book()
+    try:
+        from src.compiler.concordance_declarations import SSA_FIELD_VERSION
+
+        cell = Ref(SSA_FIELD_VERSION, ("probe",), 0)
+        control, _compute = _slot_placeholder_control(cell)
+        with pytest.raises(ValueError, match="slot placeholder Store"):
+            _inject_field_slot_access(
+                control,
+                self_value_id=10,
+                non_self_param_ids=(40,),
+                field_ops=(),
+                field_count=1,
+                output_value_ids=(),
+                field_dtypes={0: "int64"},
+                field_write_state_cells=(),
+            )
+    finally:
+        end_identity_book(token)
+
+
 def test_region_output_versions_declared_inout_formal():
     control = ControlProgram(
         StatementBlock(("__scheduled_region_0__",)),

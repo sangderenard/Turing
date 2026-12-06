@@ -28121,6 +28121,23 @@ def _inject_field_slot_access(
             flat[position][1].attributes or {}
         ).get("slot_placeholder"):
             placeholder_positions.add(position)
+    # A ``slot_placeholder`` Store names its own value as its destination: it
+    # is only a marker of the authored site, and it means something only once
+    # a field write claims it and replaces it with the real slot store.  One
+    # that no write claimed would reach the emitted code as a Store whose
+    # destination is data, not an address, so refuse it here.
+    for position, (_name, instruction) in enumerate(flat):
+        if (
+            instruction.op in {"Store", "store"}
+            and (instruction.attributes or {}).get("slot_placeholder")
+            and position not in placeholder_positions
+        ):
+            raise ValueError(
+                "receiver field slot placeholder Store "
+                f"(%{int(instruction.args[0].id)}) in "
+                f"{control_function.name} was not claimed by any field "
+                "write; its destination is not a slot address"
+            )
     replaced_at: dict[int, list[Instr]] = {}
 
     producer_position: dict[int, int] = {}
