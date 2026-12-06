@@ -33,17 +33,17 @@ export class PhotographicCameraBinding {
   resolve(linked){return this.followUser?validScene(linked):clone(this.held);}
 }
 
-export function mountPhotographicCameraBinding({doc=document,binding,captureLinked,framePhoto,onChange=()=>{}}) {
+export function mountPhotographicCameraBinding({doc=document,binding,captureLinked,framePhoto,onChange=()=>{},allowFollow=true}) {
   const make=(tag,text)=>{const e=doc.createElement(tag);if(text!==undefined)e.textContent=text;return e;};
   const root=make('section');root.id='photo-camera-binding';root.className='wide';root.style.cssText='display:grid;gap:5px';
   const label=make('label'),follow=make('input');label.style.cssText='display:flex;align-items:center;gap:6px';follow.style.cssText='width:auto;flex:none';follow.type='checkbox';follow.id='photo-camera-follow-user';follow.checked=true;
-  label.append(follow,make('span',' Studio photo pose follows user orbit'));
-  const copy=make('button','Copy user orbit and hold photographic pose');copy.type='button';copy.id='photo-camera-copy-user';
+  label.append(follow,make('span',' Studio photo pose follows user orbit'));label.hidden=!allowFollow;
+  const copy=make('button',allowFollow?'Copy user orbit and hold photographic pose':'Place tripod camera at current view');copy.type='button';copy.id='photo-camera-copy-user';
   const frame=make('button','Frame marble with photographic camera');frame.type='button';frame.id='photo-camera-frame-subject';
   const status=make('output');status.id='photo-camera-binding-status';status.setAttribute('role','status');
   const refresh=()=>{follow.checked=binding.followUser;status.textContent=binding.followUser?
     'When Photo camera is Studio, angle and zoom controls follow the user. Exposure retains its own scale and subject centre.':
-    'Photographic pose is held in metres. User orbit and walking do not move it. Lens controls still apply. Live overlay follows the user view.';};
+    'Tripod camera pose is held in metres. Walking and the outside view do not move it. Photos use this pose; lens controls still apply.';};
   const run=operation=>{try{operation();refresh();onChange();}catch(error){follow.checked=binding.followUser;status.textContent=error.message;}};
   const toggle=()=>run(()=>{if(follow.checked)binding.follow();else binding.hold(captureLinked());});
   const copyClick=()=>run(()=>binding.hold(captureLinked()));

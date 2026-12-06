@@ -79,6 +79,14 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{}}){
   };
   const walk=createLivingMapWalkController(context),detach=walk.attach({keyboard:document,pointer:document,element:canvas,host:window});
   let active=false;
+  let aimMode='free';
+  const aimAtSubject=()=>{
+    const target=setup.target;
+    if(!Array.isArray(target)||target.length!==3)return;
+    const eye=state.position??body.start,delta=target.map((v,i)=>v-eye[i]);
+    const horizontal=Math.hypot(delta[0],delta[2]);
+    if(horizontal>1e-8){state.yaw=Math.atan2(delta[2],delta[0]);state.pitch=Math.atan2(delta[1],horizontal);}
+  };
   const pose=()=>{
     const eye=state.position??body.start,c=Math.cos(state.pitch);
     const forward=[Math.cos(state.yaw)*c,Math.sin(state.pitch),Math.sin(state.yaw)*c];
@@ -88,10 +96,12 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{}}){
   return {
     get active(){return active;},
     get captured(){return state.highlighted;},
+    get aimMode(){return aimMode;},
+    setAimMode(mode){if(mode!=='orbit'&&mode!=='free')throw Error('Unknown walking aim mode');aimMode=mode;if(mode==='orbit')aimAtSubject();},
     pose,
     enable(){active=true;walk.requestViewportControls();onStatus('Walking in the Studio room · WASD, mouse look, Shift to run, Escape to release');},
     disable(){active=false;walk.setViewportControlHighlight(false);onStatus('Studio walk stopped');},
-    step(dt){if(active)walk.updateViewportControls(dt);},
+    step(dt){if(active){walk.updateViewportControls(dt);if(aimMode==='orbit')aimAtSubject();}},
     refresh(){const next=scene();if(next.unitM!==setup.unitM)
       throw Error('Studio scale changed; leave walk mode before changing the player body');
       setup=next;shaderViewer.colliders=studioWalkColliders(setup);},
