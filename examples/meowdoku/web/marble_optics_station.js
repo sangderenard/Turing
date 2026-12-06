@@ -245,7 +245,8 @@ export function opticsStationGeometry(value,catalogue,ids,firstRow,{bounds,table
       if(!area)throw Error(`${entry.label}: the declared emitting face has no forward mesh triangles`);
       emitters.push({id:p.id,materialId:row.materialId,groupId:row.groupId,triangles:emitterTriangles,samples:emitterSamples,
         position:centroid.map(v=>v/area),surfaceAreaStudio:area,surfaceAreaM2:area*placed.unitM**2,
-        direction:emitDirection,profile:emitter.profile,gain:emitter.gain,coherent:!!emitter.coherent,level:p.level});
+        direction:emitDirection,profile:emitter.profile,gain:emitter.gain,coherent:!!emitter.coherent,
+        beamDiameterM:emitter.beam_diameter_m,level:p.level});
     }
     for(const b of entry.bodies)for(const key of ['optic','apertures','context_spheres','emitter','screen','sensor'])
       if(b[key]!==undefined)elements.push({part:p.id,catalogue:entry.key,body:b.identity,kind:key,

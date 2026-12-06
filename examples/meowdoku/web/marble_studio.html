@@ -239,6 +239,8 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
     <details id="studio-gobo-advanced" class="wide"><summary>Gobos</summary><div id="studio-gobo-controls"></div></details>
     <details id="studio-optics-station" class="wide"><summary>Optics station</summary>
       <p>The light-table parts are engine_toy's machines (lasers, mounts, stands, housings, lens, prism, gobo screen). Turn on the parts bench in the front-left corner, take parts from the pile, and set each on the bench, the product table, or another part's mount. Lasers glow in Phong and in ray photos, and each laser is a receiver in the camera trigger grid at the stage programmer.</p>
+      <label>Particulate beam ribbons in Phong (%) <input id="laser-haze" type="range" min="0" max="100" step="1" value="25"><output id="laser-haze-out">25%</output></label>
+      <p>Preview ribbon visibility only. The native photo does not use these ribbons as atmospheric scattering.</p>
       <div id="studio-optics-controls"></div></details>
     </div></details>
     <p class="wide">The ten lights are visible emissive fixtures shared by preview, photo and live ray view. Two small snooted lights rest stage left and right on the table; a large rectangular egg-crate underlight sits below the product. Its light passes through a clear tabletop; opaque table materials block it in ray views. The Phong preview approximates direct lighting and does not trace occlusion through the table or grid.</p>
