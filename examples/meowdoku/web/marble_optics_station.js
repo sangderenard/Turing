@@ -38,6 +38,8 @@ export function validateOpticsStation(value){
       throw Error(`${p.id}: a part on a mount names that part; on the bench or table it names none`);
     for(const [key,low,high] of [['x',-64,64],['z',-64,64],['yaw',-180,180],['level',0,400]])
       if(!finite(p[key])||p[key]<low||p[key]>high)throw Error(`${p.id}: ${key} must be between ${low} and ${high}`);
+    if(p.support==='bench'&&(Math.abs(p.x)>.85||Math.abs(p.z)>.43))
+      throw Error(`${p.id}: off the bench top (X -0.85 to 0.85, Z -0.43 to 0.43)`);
     if(p.support==='part'&&(p.x!==0||p.z!==0))throw Error(`${p.id}: a part on a mount stands on its port; X and Z are zero`);
     return {id:p.id,part:p.part,enabled:p.enabled,support:p.support,mount:p.mount,x:p.x,z:p.z,yaw:p.yaw,level:p.level};
   });

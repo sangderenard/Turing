@@ -2,6 +2,7 @@ import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marbl
 import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
+import {createStudioWalk} from './marble_studio_walk.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt,snapToGrid} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows,studioBlackFeltMapper} from './studio_scene_builder.js';
@@ -428,6 +429,7 @@ let standOpaque=null,standGlass=null,standTransparentFaces=[],standMeshKey=null;
 let shopOpaque=null,shopGlass=null,shopTransparentFaces=[],shopMeshKey=null,shopGeometry=null;
 let studioOrbitTarget=[0,0,0];
 let freeCameraEye=null;
+let studioWalker=null,studioWalkRevision=null,studioWalkLastFrame=0;
 function controlledStudioPose(target=studioOrbitTarget) {
   const raw=$('studio-camera-height')?.value;
   return studioCameraPose({yaw,pitch,distance,target,freeEye:freeCameraEye,
@@ -1262,8 +1264,8 @@ function studioPhotoCamera(saved = true,{usePhotoCamera=true}={}) {
   // A saved Exposure stays independent of unfinished Studio radius/profile edits.
   const photoTransform=studioSubjectTransform(saved,"exposure");
   const linked=linkedPhotoOrbit({yaw,pitch,distance,photoTransform});
-  if(freeCameraEye || $('studio-camera-height')?.value){
-    const pose=controlledStudioPose(photoTransform.subjectCenter);
+  if(studioWalker?.active||freeCameraEye || $('studio-camera-height')?.value){
+    const pose=studioWalker?.active?studioWalker.pose():controlledStudioPose(photoTransform.subjectCenter);
     for(const [name,point] of [['eye_m',pose.eye],['target_m',pose.target]])
       linked.camera[name]=point.map((v,i)=>OBJECT_CENTER[i]+v*photoTransform.unitM);
   }
@@ -1297,6 +1299,15 @@ function goboFaces(channel="studio",onPart) {
 }
 function opticsFaces(channel="studio",onPart) {
   return createStudioSceneGeometry(studioBuilderOptions(channel)).opticsFaces(responsePartCallback('optics',onPart));
+}
+function studioWalkScene(){
+  const parts=[],collect=prefix=>part=>parts.push({...part,id:`${prefix}/${part.id}`});
+  tableFaces('studio',collect('table'));
+  programmerFaces('studio',collect('programmer'));
+  goboFaces('studio',collect('gobo'));
+  opticsFaces('studio',collect('optics'));
+  return {bounds:studioRoomBounds(studioRoomScale(),studioFloorDrop()),
+    table:studioTableState(),unitM:studioSubjectTransform(false,'studio').unitM,parts};
 }
 function lightStandFacesForStudio(channel="studio",fixtureRoles,onPart) {
   return createStudioSceneGeometry(studioBuilderOptions(channel)).lightStandFaces(fixtureRoles,responsePartCallback('stand',onPart));
@@ -1358,7 +1369,7 @@ function rebuildTable() {
     writeReliefRows({data:tables.pbr.data,stride:tables.pbr.table.floats_per_record},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,r);
     tables.pbr.update();
   }
-  dispose(tableOpaque); const opaque=[]; tableTransparentFaces=[];
+  const opaque=[],nextTransparentFaces=[];
   // Free-standing gobos share the existing furniture partition and world-space
   // glass sort, including when their front and back use different materials.
   const table=[];
@@ -1370,14 +1381,18 @@ function rebuildTable() {
     }
   });
   const opticsScene=createStudioSceneGeometry(studioBuilderOptions('studio'));
-  displayedOpticsEmitters=opticsScene.opticsGeometry().emitters;
+  const nextOpticsEmitters=opticsScene.opticsGeometry().emitters;
   for(const face of [...table,
     ...withSceneCategory(programmerFaces(),STUDIO_SCENE_PART_GROUP.programmer),
     ...withSceneCategory(goboFaces(),STUDIO_SCENE_PART_GROUP.gobo),
     ...withSceneCategory(opticsScene.opticsFaces(responsePartCallback('optics')),STUDIO_SCENE_PART_GROUP.optics),
     ...withSceneCategory(opticsScene.opticsGeometry().presentationFaces,STUDIO_SCENE_PART_GROUP.optics)])
-    (isOpaquePreviewMaterial(read("pbr",face[3],5),read("pbr",face[3],7))?opaque:tableTransparentFaces).push(face);
-  tableOpaque=mesh(opaque); sceneGlassKey=null;
+    (isOpaquePreviewMaterial(read("pbr",face[3],5),read("pbr",face[3],7))?opaque:nextTransparentFaces).push(face);
+  const nextOpaque=mesh(opaque);
+  dispose(tableOpaque);tableOpaque=nextOpaque;
+  tableTransparentFaces=nextTransparentFaces;
+  displayedOpticsEmitters=nextOpticsEmitters;
+  sceneGlassKey=null;
 }
 // Furniture and subject glass share one world-space triangle sort. Drawing a
 // whole transparent table before/after the marble is wrong at oblique views.
@@ -1874,6 +1889,21 @@ function controls() {
     }
     $('photo-camera').value='studio';liveRay?.cameraChanged();
   });
+  $('studio-walk-mode').addEventListener('change',()=>{
+    const box=$('studio-walk-mode'),status=$('studio-walk-status');
+    try{
+      if(!box.checked){studioWalker?.disable();studioWalkLastFrame=0;
+        document.querySelector('.stage-note').textContent='Drag to turn · scroll to zoom · hold D-pad to tilt the physical course';return;}
+      if($('preview-engine').value!=='visual')
+        throw Error('Choose Visual preview before walking in the Studio room');
+      if(!studioWalker)studioWalker=createStudioWalk({canvas,scene:studioWalkScene,
+        onStatus:message=>{status.textContent=message;}});
+      studioWalker.refresh();studioWalkRevision=studioSceneRevision;
+      studioWalker.enable();studioWalkLastFrame=performance.now();$('studio-table-setup').checked=false;
+      document.querySelector('.stage-note').textContent='WASD to walk · mouse to look · Shift to run · Escape to release';
+      liveRay?.cameraChanged();photo.sceneChanged();
+    }catch(error){box.checked=false;studioWalker?.disable();status.textContent=error.message;}
+  });
   $('studio-camera-height').addEventListener('input',()=>{
     $('photo-camera').value='studio';liveRay?.cameraChanged();
   });
@@ -1960,6 +1990,7 @@ function controls() {
   };
   canvas.addEventListener("pointerdown",event=>{
     if(event.pointerType==="mouse"&&event.button!==0)return;
+    if(studioWalker?.active){studioWalker.enable();event.preventDefault();return;}
     if(lastStudioFrame?.engine==='visual'&&studioControlValue('stage-programmer-enabled','studio')){
       const rect=canvas.getBoundingClientRect();
       const key=pickStageProgrammer(lastStudioFrame,
@@ -1986,6 +2017,7 @@ function controls() {
     event.preventDefault();try{canvas.setPointerCapture(event.pointerId);}catch(_){/* Pointer may already have been canceled. */}
   });
   canvas.addEventListener("pointermove",event=>{
+    if(studioWalker?.active)return;
     if(opticsDrag?.pointerId===event.pointerId&&tableSetup.view){
       const rect=canvas.getBoundingClientRect();
       const [x,z]=tableSetupPointAt(tableSetup.view,(event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height);
@@ -2058,6 +2090,19 @@ async function frame(now=0) {
     (recordingRuntime?recordingRuntime.snap*recordingRuntime.manifest.law.dt:1/phongCapture.state.fps):
     (lastFrame?Math.min(0.025,(now-lastFrame)/1000):0);
   lastFrame=now;
+  if(studioWalker?.active){
+    if($('preview-engine').value!=='visual'){$('studio-walk-mode').checked=false;studioWalker.disable();}
+    else {
+      if(studioWalkRevision!==studioSceneRevision)try{studioWalker.refresh();studioWalkRevision=studioSceneRevision;}
+        catch(error){$('studio-walk-mode').checked=false;studioWalker.disable();
+          $('studio-walk-status').textContent=error.message;}
+      const elapsed=Math.min(1,Math.max(0,(now-studioWalkLastFrame)/1000));
+      studioWalkLastFrame=now;
+      for(let remaining=elapsed;remaining>0;){const step=Math.min(.025,remaining);studioWalker.step(step);remaining-=step;}
+      const eye=studioWalker.pose().eye.map(value=>(value*studioSubjectTransform(false,'studio').unitM).toFixed(2));
+      $('studio-walk-status').textContent=`${studioWalker.captured?'Walking':'Released · click the preview to resume'} · position ${eye.join(', ')} m (X, Y, Z) · WASD, mouse look, Shift to run, Escape to release`;
+    }
+  }
   if(exposureClock.active)exposureClock.modelNow+=dt;
   const sceneNow=exposureClock.active?exposureClock.modelNow*1000:phongRecordingClock?phongRecordingClock.modelNow*1000:now;
   if(simOn&&sim.runtime?.ready) {
@@ -2162,7 +2207,8 @@ async function frame(now=0) {
     // setup camera below it and above the table optics, so it sees the breadboard.
     const tableView=tableSetupPreview&&!chase?tableSetupView({table:studioTableState(),aspect:w/h,pan:tableSetup.pan,zoom:tableSetup.zoom,clearance:4.5}):null;
     tableSetup.view=tableView;
-    const view=chase?chaseViewMatrix(chase):simOn?baseView:tableView?tableView.viewMatrix:chaseViewMatrix(controlledStudioPose());
+    const view=chase?chaseViewMatrix(chase):simOn?baseView:studioWalker?.active?
+      chaseViewMatrix(studioWalker.pose()):tableView?tableView.viewMatrix:chaseViewMatrix(controlledStudioPose());
     if($("preview-engine").value==="scene-physics"&&scenePhysics.active)object=scenePhysics.active.model;
     const mv=multiply(view,simOn?object:multiply(object,preview));
     gl.useProgram(P);
