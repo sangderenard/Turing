@@ -79,6 +79,7 @@ export async function resolveStudioElectricalFixture(fixture,options){
       !machineVertices.every(Number.isFinite)||!Array.isArray(options.rayOriginM)||
       options.rayOriginM.length!==3||!options.rayOriginM.every(Number.isFinite))
     throw Error('Machine cable mesh or Studio ray origin is invalid');
+  if(!materials.length)return {...fixture,pbr,emitter_profiles:profiles};
   const vertices=fixture.vertices.slice(),material_ids=fixture.material_ids.slice();
   for(let triangle=0;triangle<materials.length;triangle++){
     const material=fixture.cable_material_indices?.[materials[triangle]];
@@ -89,6 +90,10 @@ export async function resolveStudioElectricalFixture(fixture,options){
   const response_lineage=fixture.response_lineage?{...fixture.response_lineage,
     parts:[...fixture.response_lineage.parts,{source_id:'electrical/cables',
       start:fixture.material_ids.length,count:materials.length}]}:undefined;
+  const material_engines=fixture.material_engines?{...fixture.material_engines,
+    groups:fixture.material_engines.groups.map(group=>group.name==='stage'?{...group,
+      ranges:[...group.ranges,{start:fixture.material_ids.length,count:materials.length}]}:group)}:undefined;
   return {...fixture,vertices,material_ids,pbr,emitter_profiles:profiles,
+    ...(material_engines?{material_engines}:{}),
     ...(response_lineage?{response_lineage}:{})};
 }

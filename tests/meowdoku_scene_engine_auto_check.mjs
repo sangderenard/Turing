@@ -21,7 +21,7 @@ const all=[...parts,...gobos],opts={parts:all,materialIndex,pbr,getOpticalRecord
 const auto={version:1,stage:'auto',room:'auto'};
 assert.deepEqual(validateSceneEngines(auto),auto);
 const contract=sceneMaterialEngineContract({...opts,engines:auto});
-assert.deepEqual(contract.groups.map(g=>g.engine),['dielectric','dielectric'],'auto is sent as Dielectric so metals take the conductor path');
+assert.deepEqual(contract.groups.map(g=>g.engine),['auto','auto'],'auto admits metals and leaves unqualified glass on its surface law');
 assert.equal(contract.volumes.length,5,'qualifying table glass still becomes volumes');
 const warnings=sceneMaterialEngineWarnings({...opts,engines:auto});
 assert.ok(warnings.some(w=>/^mixed-material glass: stays Legacy/.test(w.reason)),'mixed gobo glass is reported, not thrown');
@@ -32,4 +32,4 @@ assert.ok(legacy.some(w=>w.part==='gold wall'&&/Legacy engine: no conductor/.tes
 assert.ok(legacy.some(w=>/glass on the Legacy engine/.test(w.reason)));
 assert.throws(()=>sceneMaterialEngineContract({...opts,engines:{version:1,stage:'dielectric',room:'dielectric'}}),/mixed-material/,'explicit Dielectric stays strict');
 assert.deepEqual(validateSceneEngines(undefined),{version:1,stage:'legacy',room:'legacy'},'historical profiles stay Legacy');
-console.log('PASS scene engines: auto sends Dielectric for metals, volumes only where glass qualifies, warnings for everything left off; strict Dielectric and historical Legacy unchanged');
+console.log('PASS scene engines: auto keeps conductor admission and qualified volumes while unsupported glass stays on its surface law');

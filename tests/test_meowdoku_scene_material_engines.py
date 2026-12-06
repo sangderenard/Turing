@@ -25,6 +25,20 @@ def test_missing_volume_never_falls_back_and_open_winding_rejected():
     c,v,i,p=fixture();v[0]=v[0,::-1]
     with pytest.raises(ValueError,match='winding'):validate_scene_engines(c,v,i,p)
 
+
+def test_auto_keeps_closed_volume_and_open_glass_surface_in_same_group():
+    c,v,i,p=fixture()
+    c['groups'][0]['engine']='auto'
+    v=np.concatenate([v,v[:1]+.1]);i=np.r_[i,0]
+    c['groups'][0]['ranges'][0]['count']=9
+    assert validate_scene_engines(c,v,i,p)==c
+    from camera_designer.studio_scene_engines import project_scene_engines,advanced_surface_triangles
+    fixtures={'vertices':v.flatten().tolist(),'material_ids':i.tolist(),'pbr':p.flatten().tolist(),'material_engines':c}
+    ii,pp,b,o=project_scene_engines(fixtures)
+    assert set(ii[:8])=={1} and ii[8]==0
+    assert b['ranges'][0]['count']==8 and len(o['materials'])==1
+    assert advanced_surface_triangles(fixtures).tolist()==[True]*9
+
 def test_legacy_absent_stays_absent():
     assert validate_scene_engines(None,[],[],[]) is None
 

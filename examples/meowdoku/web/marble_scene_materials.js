@@ -2,7 +2,7 @@ import {authoredOpticalMedia} from './marble_optical_authoring.js';
 
 // These are selections and snapshots of the existing material buffers, not a
 // second material database. Material IDs and PBR offsets stay authoritative.
-// 'auto' (Dielectric where relevant, the UI default): the group is sent as Dielectric, so
+// 'auto' (Dielectric where relevant, the UI default): the group is sent as Auto, so
 // full metals take the conductor path, and each glass part becomes a dielectric volume only
 // when it qualifies; a glass part that does not stays Legacy and is reported by
 // sceneMaterialEngineWarnings instead of failing. 'dielectric' keeps the strict rule.
@@ -46,7 +46,7 @@ export function sceneMaterialEngineWarnings(options) {return sceneMaterialEngine
 
 function sceneMaterialEngines({engines,parts,materialIndex,pbr,getOpticalRecord}) {
   engines=validateSceneEngines(engines);
-  const groups=['stage','room'].map(name=>({name,engine:engines[name]==='auto'?'dielectric':engines[name],ranges:[]})),volumes=[],required=new Map();
+  const groups=['stage','room'].map(name=>({name,engine:engines[name],ranges:[]})),volumes=[],required=new Map();
   const warnings=[],row=id=>pbr.data.subarray(id*pbr.stride,id*pbr.stride+16);
   const label=part=>part.label??part.id;
   let start=0;
@@ -76,7 +76,7 @@ function sceneMaterialEngines({engines,parts,materialIndex,pbr,getOpticalRecord}
         catch(error){failed='incomplete internal transmittance or reference thickness';}}
       if(failed){warnings.push({part:label(part),material:id,reason:`${failed}: stays Legacy`});start+=count;continue;}
     }
-    if(group.engine==='dielectric'&&transmissive.length) {
+    if((group.engine==='dielectric'||group.engine==='auto')&&transmissive.length) {
       if(!part.closed||materials.length!==1)
         throw new Error(`${part.label??part.id}: Dielectric needs a closed, single-material volume; `+(part.closed?'mixed-material solids':'an open sheet has no inside, so give it two sides and a thickness (marble_sheet_thickness.js). Open sheets')+' cannot silently use Legacy.');
       const id=materials[0],local=materialIndex.get(id),r=getOpticalRecord?.(id);

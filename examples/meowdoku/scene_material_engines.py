@@ -52,7 +52,7 @@ def validate_scene_engines(value, vertices, material_ids, pbr):
         raise ValueError('stage and room engine groups are required')
     names=set()
     for gi,g in enumerate(groups):
-        if not isinstance(g,dict) or set(g)!={'name','engine','ranges'} or g['name'] not in ('stage','room') or g['name'] in names or g['engine'] not in ('legacy','dielectric'):
+        if not isinstance(g,dict) or set(g)!={'name','engine','ranges'} or g['name'] not in ('stage','room') or g['name'] in names or g['engine'] not in ('legacy','dielectric','auto'):
             raise ValueError('invalid scene engine group')
         names.add(g['name'])
         if not isinstance(g['ranges'],list) or len(g['ranges'])>5000:raise ValueError('invalid scene group ranges')
@@ -72,7 +72,7 @@ def validate_scene_engines(value, vertices, material_ids, pbr):
         a,n,m=r['start'],r['count'],r['material']
         if a<0 or n<4 or a+n>len(v) or not 0<=m<len(p) or np.any(covered[a:a+n]) or np.any(ids[a:a+n]!=m):
             raise ValueError('scene volume ownership disagrees with geometry')
-        if len(set(ownership[a:a+n]))!=1 or groups[ownership[a]]['engine']!='dielectric':
+        if len(set(ownership[a:a+n]))!=1 or groups[ownership[a]]['engine'] not in ('dielectric','auto'):
             raise ValueError('optical volume must belong to one dielectric group')
         tri=v[a:a+n];extent=float(np.ptp(tri,axis=(0,1)).max())
         if extent<=0:raise ValueError('empty optical scene volume')

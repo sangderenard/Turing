@@ -17,6 +17,9 @@ const placement={station,catalogue,bounds:{leftX:-5,rightX:5,frontZ:5,floorY:0},
 const fixture=()=>{
   const pbr=Array(48).fill(0);pbr[24]=station.parts[1].level;
   return {vertices:[0,0,0,1,0,0,0,1,0],material_ids:[0],pbr,
+    material_engines:{version:1,groups:[
+      {name:'stage',engine:'legacy',ranges:[{start:0,count:1}]},
+      {name:'room',engine:'legacy',ranges:[]}],volumes:[],optical_media:{version:1,materials:[]}},
     emitter_profiles:{records:[{material:1,gain:station.parts[1].level}]},
     optics_receiver_candidates:[{receiver:'laser:laser',material:1}],
     cable_material_indices:{metal_copper:2},
@@ -37,6 +40,7 @@ const initial=await resolveStudioElectricalFixture(fixture(),placement);
 assert.ok(Math.abs(previewStudioElectricalGains(placement).laser-.15)<1e-12);
 assert.deepEqual(initial.material_ids,[0,2]);
 assert.equal(initial.vertices[11],.18);
+assert.deepEqual(initial.material_engines.groups[0].ranges,[{start:0,count:1},{start:1,count:1}]);
 assert.deepEqual(initial.response_lineage.parts.at(-1),
   {source_id:'electrical/cables',start:1,count:1});
 const frames=await recordStudioExposureFrames({initialFixture:initial,
