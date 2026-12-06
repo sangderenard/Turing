@@ -101,6 +101,14 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{},onUse=()=>false})
   };
   const walk=createLivingMapWalkController(context),detach=walk.attach({keyboard:document,pointer:document,element:canvas,host:window});
   let active=false;
+  let aimMode='free';
+  const aimAtActiveObject=()=>{
+    const target=setup.target;
+    if(!Array.isArray(target)||target.length!==3)return;
+    const eye=state.position??body.start,delta=target.map((v,i)=>v-eye[i]);
+    const horizontal=Math.hypot(delta[0],delta[2]);
+    if(horizontal>1e-8){state.yaw=Math.atan2(delta[2],delta[0]);state.pitch=Math.atan2(delta[1],horizontal);}
+  };
   const pose=()=>{
     const eye=state.position??body.start,c=Math.cos(state.pitch);
     const forward=[Math.cos(state.yaw)*c,Math.sin(state.pitch),Math.sin(state.yaw)*c];
@@ -112,12 +120,15 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{},onUse=()=>false})
     get captured(){return state.highlighted;},
     inventory,
     ready,
+    get aimMode(){return aimMode;},
+    setAimMode(mode){if(mode!=='orbit'&&mode!=='free')throw Error('Unknown walking aim mode');aimMode=mode;if(mode==='orbit')aimAtActiveObject();},
     pose,
     use(){return onUse({pose:pose(),inventory,scene:setup});},
     enable(){if(!physicsRuntime.instance)throw Error('Living Map physics is still loading');
       active=true;walk.requestViewportControls();onStatus('Walking in the Studio room · WASD, mouse look, Shift to run, Escape to release');},
     disable(){active=false;walk.setViewportControlHighlight(false);onStatus('Studio walk stopped');},
-    step(dt){if(active){walk.updateViewportControls(dt);walk.stepCompiledWorldPhysics(dt);}},
+    step(dt){if(active){walk.updateViewportControls(dt);walk.stepCompiledWorldPhysics(dt);
+      if(aimMode==='orbit')aimAtActiveObject();}},
     refresh(){const next=scene();if(next.unitM!==setup.unitM)
       throw Error('Studio scale changed; leave walk mode before changing the player body');
       setup=next;inventory.syncObjects(setup.objects);shaderViewer.colliders=studioWalkColliders(setup);setRoomPhysics();},

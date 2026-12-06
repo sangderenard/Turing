@@ -2,6 +2,26 @@ import {pipeFaces,LIGHT_STAND_DIMENSIONS} from './marble_light_stands.js';
 const vector=p=>Array.isArray(p)&&p.length===3&&p.every(Number.isFinite);
 const unsupported=reason=>({attached:false,reason,faces:[],components:[]});
 const poseKey=c=>JSON.stringify([c.eye_m,c.target_m,c.aperture_radius_m??.005,c.aperture_blades??0,c.aperture_rotation_radians??0]);
+/** Decorative Phong silhouette from the native housing vertices. The native
+ * endpoint does not export face materials, so this material is preview-only. */
+export function cameraHousingPreviewFaces({housingSource,unitM,originM,material}){
+  if(housingSource?.schema!=='native-camera-housing-mount.v1'||
+      !Array.isArray(housingSource.housingVerticesM)||!Number.isSafeInteger(housingSource.triangle_count)||
+      housingSource.housingVerticesM.length!==housingSource.triangle_count*3||
+      !(unitM>0)||!vector(originM)||!Number.isSafeInteger(material)||material<0)
+    throw new RangeError('Native camera housing preview needs its complete vertex record and Studio material');
+  const faces=[];
+  for(let i=0;i<housingSource.housingVerticesM.length;i+=3){
+    const points=housingSource.housingVerticesM.slice(i,i+3);
+    if(points.some(p=>!vector(p)))throw new RangeError('Native camera housing has a non-finite vertex');
+    const [a,b,c]=points.map(p=>p.map((v,j)=>(v-originM[j])/unitM));
+    const u=b.map((v,j)=>v-a[j]),v=c.map((x,j)=>x-a[j]);
+    const normal=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+    const length=Math.hypot(...normal);if(!(length>0))continue;
+    const n=normal.map(x=>x/length);faces.push([a,b,c,material,[n,n,n]]);
+  }
+  return faces;
+}
 /** Physical support for an already positioned native camera. The caller owns
  * that camera and its authoritative housing geometry. No body is invented and
  * the camera pose is never edited. Native geometry transport is separate. */

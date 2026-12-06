@@ -4931,7 +4931,7 @@ def make_handler(sessions: Sessions):
             if path0 == "/api/marble_camera/housing":
                 if self._is_viewer():
                     return self._refuse_viewer()
-                if not self._require("studio_write"):
+                if not self._require("view_site"):
                     return
                 from meowdoku.marble_camera_housing import HousingError, MAX_REQUEST_BYTES, housing_response
                 try:

@@ -52,7 +52,7 @@ INTEGRATION SPEC (server.py is not in this branch).  Build the principal once in
     ~1148 tickets POST      require_tier play | edit(/status)      file ticket / change status             play / owner_tools
     ~1181 /api/obj_assets   require_tier edit                      studio asset upload                      studio_write
     ~1198 /api/marble_objects require_tier edit                    studio object write                      studio_write
-    ~1218 marble_camera/housing require_tier edit                  studio camera housing                    studio_write
+    ~1218 marble_camera/housing bounded read-only POST            studio camera housing                    view_site
     ~1240 marble_photo POST/cancel/live/retouch/film_preview       photo submit and live share             photo_submit (live: share_live)
     ~1343 loading_library activate/delete/graduate  edit           library manage (+ owner token)           library_manage
     ~1354 client_rays relay require_tier edit                      client ray relay                         share_live

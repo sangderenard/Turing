@@ -1,7 +1,8 @@
 import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marble_relief.js';
 import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
-import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
+import {shiftedProjection,studioCameraPose,studioOrbitFromEye} from './marble_camera_movements.js';
+import {cameraMountGeometry,cameraHousingPreviewFaces} from './marble_camera_mount.js';
 import {createStudioWalk} from './marble_studio_walk.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
@@ -103,6 +104,7 @@ const fieldView={capture:context=>lightField?.capture(context),connect:(...args)
   observe:(...args)=>lightField?.observe(...args),invalidate:()=>lightField?.invalidate(),stop:digest=>lightField?.stop(digest),
   revise:(...args)=>lightField?.revise(...args)};
 const photographicCameraBinding=new PhotographicCameraBinding();
+let tripodCameraSeeded=false;
 document.addEventListener("studio-lens-change", () => liveRay?.cameraChanged());
 let studioSceneRevision=0,lastStudioFrame=null;
 // Conservative edit revision catches an edit and reversal during a hidden
@@ -158,7 +160,7 @@ const cameraToolbox=mountStudioCameraToolbox({doc:document,photo,canvas,getScene
 const photographicCameraControls=mountPhotographicCameraBinding({doc:document,binding:photographicCameraBinding,
   captureLinked:()=>studioPhotoCamera($("photo-auto-snapshot")?.checked===false,{usePhotoCamera:false}),
   framePhoto:framePhotographicCamera,
-  onChange:()=>{$("photo-camera").value="studio";photo.sceneChanged();}});
+  onChange:()=>{$("photo-camera").value="studio";photo.sceneChanged();},allowFollow:false});
 // preserveDrawingBuffer: the colour-calibration feature (marble_calibration.js)
 // reads this canvas's own pixels via gl.readPixels() some time after a given
 // frame rendered (not synchronously inside that frame's own draw call), which
@@ -495,14 +497,31 @@ function activeStudioObject(subject,subjectPosition){
     activeStudioCenterCache={key:cacheKey,center:opticsPlacementCenter(selected.placed)};
   return {...selected,center:activeStudioCenterCache.center};
 }
+function activeStudioAimPoint(){
+  const subject=studioPreviewSubjectTransform();
+  const position=studioDisplayedSubjectCenter(subject,rollState?.position??null);
+  return activeStudioObject(subject,position)?.center??position;
+}
 activeObjectSelect.addEventListener('change',()=>{
   activeStudioObjectId=activeObjectSelect.value;
+  studioWalker?.refresh();
+  if(cameraEyeView&&cameraAimMode==='orbit'){
+    const orbit=studioOrbitFromEye(controlledStudioPose().eye,activeStudioAimPoint());
+    ({yaw,pitch,distance}=orbit);cameraOrbitTarget=orbit.target;freeCameraEye=null;
+  }
   liveRay?.cameraChanged();
 });
 let syncStudioCameraButtons=()=>{};
+let cameraEyeView=false,cameraOrbitTarget=[0,0,0],cameraViewReturn=null;
+let cameraAimMode='orbit';
+let cameraTripodMesh=null,cameraTripodFaces=[],cameraTripodKey='',cameraTripodRequest='';
+const cameraTripodStatus=document.createElement('output');cameraTripodStatus.id='camera-tripod-status';
+cameraTripodStatus.textContent='Tripod camera geometry waits for the Studio scene.';
+cameraTripodStatus.style.cssText='position:absolute;top:94px;left:50%;transform:translateX(-50%);z-index:5;background:#28170dcc;color:#fff;padding:3px 8px;border-radius:5px;font:12px system-ui;pointer-events:none';
+document.querySelector('.stage-camera-modes').after(cameraTripodStatus);
 function controlledStudioPose(target=studioOrbitTarget) {
   const raw=$('studio-camera-height')?.value;
-  return studioCameraPose({yaw,pitch,distance,target,freeEye:freeCameraEye,
+  return studioCameraPose({yaw,pitch,distance,target:cameraEyeView?cameraOrbitTarget:target,freeEye:freeCameraEye,
     height:raw&&Number.isFinite(Number(raw))?Math.max(.05,Math.min(100,Number(raw))):null,
     floor:studioRoomBounds(studioRoomScale(),studioFloorDrop()).floorY});
 }
@@ -1340,16 +1359,47 @@ function studioPhotoCamera(saved = true,{usePhotoCamera=true}={}) {
   // A saved Exposure stays independent of unfinished Studio radius/profile edits.
   const photoTransform=studioSubjectTransform(saved,"exposure");
   const linked=linkedPhotoOrbit({yaw,pitch,distance,photoTransform});
-  if(studioWalker?.active||freeCameraEye || $('studio-camera-height')?.value){
+  if(cameraEyeView||studioWalker?.active||freeCameraEye || $('studio-camera-height')?.value){
     const pose=studioWalker?.active?studioWalker.pose():controlledStudioPose(photoTransform.subjectCenter);
+    const poseUnit=cameraEyeView?studioSubjectTransform(false,'studio').unitM:photoTransform.unitM;
     for(const [name,point] of [['eye_m',pose.eye],['target_m',pose.target]])
-      linked.camera[name]=point.map((v,i)=>OBJECT_CENTER[i]+v*photoTransform.unitM);
+      linked.camera[name]=point.map((v,i)=>OBJECT_CENTER[i]+v*poseUnit);
   }
   const scene=usePhotoCamera?photographicCameraBinding.resolve(linked):linked;
   scene.camera = photo.applyLensCamera(scene.camera);
   // White balance is a camera field (colour audit step 9): as shot is the default and not written.
   if($('photo-white-balance')?.value==='reference')scene.camera={...scene.camera,white_balance:'reference'};
   return scene;
+}
+function updateCameraTripod(){
+  if(!tripodCameraSeeded||cameraEyeView)return;
+  const camera=studioPhotoCamera(false).camera;
+  const unitM=studioSubjectTransform(false,'studio').unitM;
+  const bounds=studioRoomBounds(studioRoomScale(),studioFloorDrop());
+  const requestCamera={eye_m:camera.eye_m,target_m:camera.target_m,
+    aperture_radius_m:camera.aperture_radius_m??.005,
+    aperture_blades:camera.aperture_blades??0,
+    aperture_rotation_radians:camera.aperture_rotation_radians??0};
+  const key=JSON.stringify([requestCamera,unitM,bounds]);
+  if(key===cameraTripodKey||key===cameraTripodRequest)return;
+  dispose(cameraTripodMesh);cameraTripodMesh=null;cameraTripodFaces=[];cameraTripodKey='';
+  cameraTripodRequest=key;cameraTripodStatus.textContent='Building native camera housing and tripod.';
+  void (async()=>{
+    const response=await fetch('/api/marble_camera/housing',{method:'POST',credentials:'same-origin',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:requestCamera})});
+    if(!response.ok){let detail=null;try{detail=(await response.json()).error;}catch{}
+      throw Error(detail||`Camera geometry HTTP ${response.status}`);}
+    const source=await response.json();
+    if(cameraTripodRequest!==key)return;
+    const mount=cameraMountGeometry({camera:source.camera,unitM,originM:OBJECT_CENTER,
+      floorY:bounds.floorY,bounds,material:ids.metal_silver,housingSource:source});
+    if(!mount.attached)throw Error(mount.reason);
+    const housing=cameraHousingPreviewFaces({housingSource:source,unitM,originM:OBJECT_CENTER,
+      material:ids.black_matte_paint});
+    cameraTripodFaces=[...housing,...mount.faces];cameraTripodMesh=mesh(cameraTripodFaces);
+    cameraTripodKey=key;cameraTripodStatus.textContent='Tripod camera parked in the Studio.';
+    studioSceneRevision++;
+  })().catch(error=>{if(cameraTripodRequest===key)cameraTripodStatus.textContent='Tripod geometry unavailable: '+error.message;});
 }
 function framePhotographicCamera() {
   const saved=$("photo-auto-snapshot")?.checked===false,subject=studioSubjectTransform(saved,"exposure");
@@ -1358,7 +1408,17 @@ function framePhotographicCamera() {
   const nextDistance=studioFrameDistance({...subject,fovDegrees:photo.lensFov(subject.fovDegrees),focalLengthM:photo.lensFocalLength(subject.fovDegrees)},1,photo.lensMinimumFocus());
   photo.focusLensAt(nextDistance*subject.unitM);
   const scene=photoCameraFromStudio(photoYaw,photoPitch,nextDistance,subject.unitM,subject.fovDegrees,subject.subjectCenter);
-  scene.camera=photo.applyLensCamera(scene.camera);return scene;
+  scene.camera=photo.applyLensCamera(scene.camera);
+  if(cameraEyeView){
+    const unitM=studioSubjectTransform(false,'studio').unitM;
+    const stagePoint=point=>point.map((v,i)=>(v-OBJECT_CENTER[i])/unitM);
+    const eye=stagePoint(scene.camera.eye_m),target=stagePoint(scene.camera.target_m);
+    const delta=eye.map((v,i)=>v-target[i]);
+    cameraOrbitTarget=target;distance=Math.hypot(...delta);
+    yaw=Math.atan2(-delta[0],delta[2]);pitch=Math.asin(delta[1]/distance);
+    freeCameraEye=cameraAimMode==='free'?eye:null;
+  }
+  return scene;
 }
 function responsePartCallback(prefix,onPart) {
   if(lightField?.responseInformationRequested!==true)return onPart;
@@ -1382,11 +1442,13 @@ function studioWalkScene(){
   programmerFaces('studio',collect('programmer'));
   goboFaces('studio',collect('gobo'));
   opticsFaces('studio',collect('optics'));
+  if(cameraTripodFaces.length)parts.push({id:'camera/tripod',faces:cameraTripodFaces});
   const subject=studioSubjectTransform(false,'studio');
   const bounds=studioRoomBounds(studioRoomScale(),studioFloorDrop()),table=studioTableState();
   const station=opticsStationState(),placed=opticsParts.size?opticsPlacements(station,opticsParts,{bounds,table,unitM:subject.unitM}):[];
   return {bounds,
     table,unitM:subject.unitM,parts,subject,
+    target:activeStudioObject(subject,studioDisplayedSubjectCenter(subject,rollState?.position??null))?.center??subject.subjectCenter,
     player:studioPlayerRecord,objects:[
       {identity:'studio/subject',label:'Marble',center:subject.subjectCenter,
         semantic_owner:'studio',source_container:'studio/optics/subject-gimbal',placement:{custody:'placed'}},
@@ -2034,20 +2096,87 @@ function controls() {
       liveRay?.cameraChanged();
     } catch (error) {photo.status(error.message);}
   });
+  const cameraModeGroup=document.querySelector('.stage-camera-modes');
+  const cameraButton=document.createElement('button');cameraButton.type='button';
+  cameraButton.dataset.studioCamera='camera';cameraButton.textContent='Camera';
+  cameraButton.title='Look through the photographic camera on its tripod';cameraModeGroup.append(cameraButton);
+  const aimButtons={};
+  for(const [mode,label] of [['orbit','Orbit aim'],['free','Free aim']]){
+    const button=document.createElement('button');button.type='button';button.dataset.studioAim=mode;
+    button.textContent=label;cameraModeGroup.append(button);aimButtons[mode]=button;
+  }
+  const savedCamera=()=>studioPhotoCamera($('photo-auto-snapshot')?.checked===false,{usePhotoCamera:false});
+  const parkCamera=()=>{photographicCameraBinding.hold(savedCamera());photographicCameraControls.refresh();
+    $('photo-camera').value='studio';photo.sceneChanged();};
+  const enterCameraView=()=>{
+    if(cameraEyeView)return;
+    if(photographicCameraBinding.followUser)parkCamera();
+    const camera=photographicCameraBinding.resolve(savedCamera()).camera;
+    const unitM=studioSubjectTransform(false,'studio').unitM;
+    const stagePoint=point=>point.map((v,i)=>(v-OBJECT_CENTER[i])/unitM);
+    const eye=stagePoint(camera.eye_m),target=stagePoint(camera.target_m);
+    const delta=eye.map((v,i)=>v-target[i]),length=Math.hypot(...delta);
+    if(!(length>0))throw Error('The tripod camera has no valid pose');
+    cameraViewReturn={yaw,pitch,distance,freeEye:freeCameraEye?[...freeCameraEye]:null,
+      orbitTarget:[...studioOrbitTarget],height:$('studio-camera-height').value,
+      orbitLock:$('studio-orbit-lock').checked,walk:$('studio-walk-mode').checked};
+    if(studioWalker?.active){studioWalker.disable();$('studio-walk-mode').checked=false;studioWalkLastFrame=0;}
+    const orbitTarget=cameraAimMode==='orbit'?activeStudioAimPoint():target;
+    const orbit=studioOrbitFromEye(eye,orbitTarget);
+    ({yaw,pitch,distance}=orbit);cameraOrbitTarget=orbit.target;
+    freeCameraEye=cameraAimMode==='free'?eye:null;
+    $('studio-camera-height').value='';$('studio-orbit-lock').checked=cameraAimMode==='orbit';
+    cameraEyeView=true;$('studio-table-setup').checked=false;
+    document.querySelector('.stage-note').textContent='Looking through tripod camera · drag to aim · scroll to frame';
+    liveRay?.cameraChanged();syncStudioCameraButtons();
+  };
+  const leaveCameraView=(resumeWalk=true)=>{
+    if(!cameraEyeView)return;
+    parkCamera();cameraEyeView=false;
+    const prior=cameraViewReturn;cameraViewReturn=null;
+    yaw=prior.yaw;pitch=prior.pitch;distance=prior.distance;freeCameraEye=prior.freeEye;
+    studioOrbitTarget=prior.orbitTarget;$('studio-camera-height').value=prior.height;
+    $('studio-orbit-lock').checked=prior.orbitLock;
+    if(resumeWalk&&prior.walk&&studioWalker){$('studio-walk-mode').checked=true;studioWalker.enable();studioWalkLastFrame=performance.now();}
+    document.querySelector('.stage-note').textContent=studioWalker?.active?
+      'WASD to walk · mouse to look · Shift to run · Escape to release':
+      'Drag to turn · scroll to zoom · hold D-pad to tilt the physical course';
+    liveRay?.cameraChanged();syncStudioCameraButtons();
+  };
   const cameraModeButtons=[...document.querySelectorAll('[data-studio-camera]')];
   syncStudioCameraButtons=()=>{
-    const mode=$('studio-walk-mode').checked?'walk':$('studio-table-setup').checked?'plan':'orbit';
+    const mode=cameraEyeView?'camera':$('studio-walk-mode').checked?'walk':$('studio-table-setup').checked?'plan':'orbit';
     for(const button of cameraModeButtons)button.setAttribute('aria-pressed',String(button.dataset.studioCamera===mode));
+    const aim=cameraEyeView?cameraAimMode:studioWalker?.active?studioWalker.aimMode:
+      $('studio-orbit-lock').checked?'orbit':'free';
+    for(const [name,button] of Object.entries(aimButtons))button.setAttribute('aria-pressed',String(name===aim));
   };
   for(const button of cameraModeButtons)button.addEventListener('click',()=>{
     const mode=button.dataset.studioCamera;
     if($('preview-engine').value!=='visual'){$('preview-engine').value='visual';$('preview-engine').dispatchEvent(new Event('change',{bubbles:true}));}
+    if(mode==='camera'){try{enterCameraView();}catch(error){cameraTripodStatus.textContent=error.message;}return;}
+    if(cameraEyeView)leaveCameraView(false);
+    else if(photographicCameraBinding.followUser)parkCamera();
     if($('studio-walk-mode').checked){$('studio-walk-mode').checked=false;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));}
     $('studio-table-setup').checked=mode==='plan';
     if(mode==='orbit'||mode==='plan'){
       $('studio-orbit-lock').checked=true;$('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));
     }
     if(mode==='walk'){$('studio-walk-mode').checked=true;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));}
+    syncStudioCameraButtons();
+  });
+  for(const [mode,button] of Object.entries(aimButtons))button.addEventListener('click',()=>{
+    if(cameraEyeView){
+      if(mode==='orbit'){
+        const eye=controlledStudioPose().eye;
+        const target=activeStudioAimPoint();
+        const orbit=studioOrbitFromEye(eye,target);
+        ({yaw,pitch,distance}=orbit);cameraOrbitTarget=orbit.target;freeCameraEye=null;
+      }
+      cameraAimMode=mode;$('studio-orbit-lock').checked=mode==='orbit';
+      $('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));}
+    else if(studioWalker?.active)studioWalker.setAimMode(mode);
+    else {$('studio-orbit-lock').checked=mode==='orbit';$('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));}
     syncStudioCameraButtons();
   });
   syncStudioCameraButtons();
@@ -2361,6 +2490,14 @@ async function frame(now=0) {
     const subjectPosition=studioDisplayedSubjectCenter(subject,rollState?.position??null);
     if(!simOn)studioOrbitTarget=importedSceneAsset?[...sceneGeometry().frame.center]:
       [...(activeStudioObject(subject,subjectPosition)?.center??subjectPosition)];
+    if(!tripodCameraSeeded&&!simOn){
+      photographicCameraBinding.hold(studioPhotoCamera(false,{usePhotoCamera:false}));
+      photographicCameraControls.refresh();$('photo-camera').value='studio';tripodCameraSeeded=true;
+    }
+    if(!simOn){
+      if(cameraEyeView)photographicCameraBinding.hold(studioPhotoCamera(false,{usePhotoCamera:false}));
+      else updateCameraTripod();
+    }
     let object=multiply(translate3(...subjectPosition),multiply(roll,scale3(subject.subjectRadius)));
     const angle=previewMotionAngle($("preview-motion").value,+$("preview-hz").value,+$("preview-phase").value,+$("preview-arc").value,sceneNow/1000);
     const axis=$("preview-axis").value;
@@ -2637,6 +2774,9 @@ async function frame(now=0) {
     }
     if(!simOn&&!replacingScene&&cableOpaque?.count){
       drawOpaqueMesh(cableOpaque,view);setTransform(mv);
+    }
+    if(!simOn&&!replacingScene&&!cameraEyeView&&cameraTripodMesh?.count){
+      drawOpaqueMesh(cameraTripodMesh,view);setTransform(mv);
     }
     if(tableView){const grid=tableSetupGridMesh(tableView,h,subject.unitM*1000);if(grid?.count){drawOpaqueMesh(grid,view);setTransform(mv);}}
     if(!replacingScene&&standOpaque?.count) {

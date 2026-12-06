@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {cameraMovements,shiftedProjection,studioCameraPose} from '../examples/meowdoku/web/marble_camera_movements.js';
+import {cameraMovements,shiftedProjection,studioCameraPose,studioOrbitFromEye} from '../examples/meowdoku/web/marble_camera_movements.js';
 import {dofFocusAt} from '../examples/meowdoku/web/marble_studio_dof.js';
 import {chaseViewMatrix} from '../examples/meowdoku/web/marble_chase_camera.js';
 const near=(a,b)=>assert(Math.abs(a-b)<1e-6,`${a} != ${b}`);
@@ -15,6 +15,13 @@ near(dofFocusAt(uv,p,c,aspect),2/(1-(.4+.25)*t*aspect*Math.tan(c.lens_tilt[1])-(
 near(dofFocusAt([.5,.5],p,{fov_degrees:40}),2);
 const base={yaw:.2,pitch:.3,distance:5,target:[1,2,3]},orbit=studioCameraPose(base);
 const free=studioCameraPose({...base,yaw:1,freeEye:orbit.eye});assert.deepEqual(free.eye,orbit.eye);assert.notDeepEqual(free.target,orbit.target);
+const heldOffSubject={eye:[2,3,4],target:[8,2,-3]},subject=[0,0,0];
+const parkedFree=studioCameraPose({...studioOrbitFromEye(heldOffSubject.eye,heldOffSubject.target),freeEye:heldOffSubject.eye});
+assert.deepEqual(parkedFree.eye,heldOffSubject.eye);
+const reenteredOrbit=studioOrbitFromEye(parkedFree.eye,subject);
+const aimed=studioCameraPose(reenteredOrbit);
+assert.deepEqual(aimed.target,subject,'free aim → park → reenter → orbit targets the current subject');
+aimed.eye.forEach((value,i)=>near(value,heldOffSubject.eye[i]));
 const raised=studioCameraPose({...base,height:6,floor:-5});assert.equal(raised.eye[1],1);assert.deepEqual(raised.target,base.target);
 const v=chaseViewMatrix(free);for(let i=0;i<3;i++)near(v[i]*free.eye[0]+v[4+i]*free.eye[1]+v[8+i]*free.eye[2]+v[12+i],0);
 assert.throws(()=>cameraMovements({}, {tiltDegrees:[31,0]}));

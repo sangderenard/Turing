@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {cameraMountGeometry} from '../examples/meowdoku/web/marble_camera_mount.js';
+import {cameraMountGeometry,cameraHousingPreviewFaces} from '../examples/meowdoku/web/marble_camera_mount.js';
 const camera={eye_m:[.3,.4,.1],target_m:[0,0,.18],aperture_radius_m:.005,aperture_blades:8,aperture_rotation_radians:.2};
 const input={camera,unitM:.3048,originM:[0,0,.18],floorY:-5,
   bounds:{leftX:-24,rightX:24,floorY:-5,ceilingY:23.1,backZ:-18.6,frontZ:24},material:38};
@@ -12,6 +12,9 @@ if(process.argv.includes('--native-source')){
   const housingSource=JSON.parse(fs.readFileSync(path,'utf8')),before=JSON.stringify(housingSource);
   const result=cameraMountGeometry({...input,camera:housingSource.camera,housingSource});
   assert.equal(result.attached,true,result.reason);assert.equal(result.faces.length,240);assert.equal(result.components.length,5);
+  const preview=cameraHousingPreviewFaces({housingSource,unitM:input.unitM,originM:input.originM,material:38});
+  assert.equal(preview.length,housingSource.triangle_count,'Phong camera uses every native housing triangle');
+  assert(preview.every(face=>face[3]===38&&face[4].every(n=>n.every(Number.isFinite))));
   assert(result.faces.every(f=>f[3]===38));assert.equal(JSON.stringify(housingSource),before);
   const minimum=housingSource.housingVerticesM.reduce((n,p)=>Math.min(n,p[1]),Infinity);
   assert.equal(result.attachmentM[1],minimum);

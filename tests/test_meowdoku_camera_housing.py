@@ -95,7 +95,7 @@ def test_real_housing_http_transport_and_guards(tmp_path, monkeypatch):
     monkeypatch.setattr(sessions.marble_photos, 'submit', lambda *a, **kw: pytest.fail('housing started an exposure'), raising=False)
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.make_handler(sessions))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    # a visitor with no account is a guest and never holds studio_write (owner, 2026-11-13): the studio asks as a signed-in member
+    # Housing is bounded, read-only Studio geometry and is visible with view_site.
     member = {'Cookie': f"{server.ACCOUNT_COOKIE}={sessions.accounts.create_session(sessions.accounts.ensure_user('housing_cat', 'correcthorse1'))}"}
     def request(body, extra=None, account=True):
         connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=20)
@@ -120,7 +120,8 @@ def test_real_housing_http_transport_and_guards(tmp_path, monkeypatch):
         assert request(wire)[1] == data
         assert request(b'x' * 4097)[0] == 413
         assert request(b'{')[0] == 400
-        assert request(wire, account=False) == (403, b'{"error": "this needs studio_write"}')
+        assert request(wire, account=False) == (200, data)
+        assert request(wire, {server.share_mod.VIEWER_HEADER: 'view-only'}, account=False)[0] == 403
     finally:
         httpd.shutdown()
         httpd.server_close()
