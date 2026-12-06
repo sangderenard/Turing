@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from functools import lru_cache
 from pathlib import Path
 import sys
 
@@ -12,6 +13,53 @@ MAX_REQUEST_BYTES = 16_384
 
 class ElectricalError(ValueError):
     pass
+
+
+@lru_cache(maxsize=32)
+def _compiled_scene(key: str):
+    """Reuse the Machine graph and mesh while only its pots change."""
+    specs, channel_names, programmer_at = json.loads(key)
+    from light_table_parts import LIGHT_TABLE_PARTS, stage_programmer
+    from studio_parts import VARIANTS
+    from light_table_scene import Placement, compose_programmed_lasers
+    from engine_mesh import build_engine_mesh
+    from studio_materials import entry as studio_material
+
+    builders = {**LIGHT_TABLE_PARTS, **VARIANTS}
+    placements = [Placement(name, builders[part](), tuple(at),
+                            tuple(tuple(row) for row in rotation))
+                  for name, part, at, rotation in specs]
+    placements.append(Placement("programmer", stage_programmer(len(channel_names)),
+                                tuple(programmer_at)))
+    channels = {int(channel): name for channel, name in channel_names.items()}
+    doc = compose_programmed_lasers(placements, channels)
+    mesh, moving = build_engine_mesh(doc)
+    if moving.n_triangles:
+        raise ElectricalError("Programmer cables unexpectedly entered the moving mesh")
+    cable_names = {"bench-feed", *(f"laser-{channel}-lead" for channel in channels)}
+    graph_material = {prefix + row["identity"].replace("/", "_").replace(".", "_"): row["material"]
+                      for prefix, rows in (("edge_", doc["edges"]), ("node_", doc["nodes"]))
+                      for row in rows}
+    vertices, materials = [], []
+    triangles = mesh.tri_vertices()
+    for name, (start, end) in zip(mesh.part_names, mesh.part_ranges):
+        if not any(name.startswith((f"edge_{member}_", f"node_{member}_"))
+                   for member in cable_names):
+            continue
+        material = graph_material.get(name)
+        if material is None:
+            raise ElectricalError(f"Machine cable mesh {name} has no graph material")
+        studio = studio_material(material)["studio"]
+        if studio not in ("metal_copper", "black_gloss_paint"):
+            raise ElectricalError(f"Machine cable material {material} has no Studio cable row")
+        vertices.extend(round(float(v), 8) for v in triangles[start:end].reshape(-1))
+        materials.extend([studio] * (end - start))
+    if not vertices or len(vertices) != 9 * len(materials):
+        raise ElectricalError("Machine cable mesh is empty or incomplete")
+    lengths = {name: next(edge["cable_length_m"] for edge in doc["edges"]
+                          if edge["identity"] == f"{name}/{name}.run")
+               for name in sorted(cable_names)}
+    return doc, {"vertices_m": vertices, "materials": materials, "lengths_m": lengths}
 
 
 def electrical_response(body: bytes) -> bytes:
@@ -28,16 +76,17 @@ def electrical_response(body: bytes) -> bytes:
         raise ElectricalError("MachineSim light-table parts are unavailable")
     if str(root) not in sys.path:
         sys.path.append(str(root))
-    from light_table_parts import LIGHT_TABLE_PARTS, stage_programmer
+    from light_table_parts import LIGHT_TABLE_PARTS
     from studio_parts import VARIANTS
-    from light_table_scene import Placement, programmed_state_at_tick
+    from light_table_scene import programmed_steady_gains
 
     builders = {**LIGHT_TABLE_PARTS, **VARIANTS}
-    placements = []
+    specs = []
     channels = {}
     pots = {}
     seen = set()
     public_ids = {}
+    supply_seen = False
     for item in items:
         if not isinstance(item, dict):
             raise ElectricalError("Malformed electrical placement")
@@ -51,8 +100,9 @@ def electrical_response(body: bytes) -> bytes:
         if not isinstance(rotation, list) or len(rotation) != 3 or any(not isinstance(row, list) or len(row) != 3 or any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in row) for row in rotation):
             raise ElectricalError("Invalid Machine placement rotation")
         if key == "bench-supply":
-            if any(p.name == "supply" for p in placements):
+            if supply_seen:
                 raise ElectricalError("Only one bench supply may feed the programmer")
+            supply_seen = True
             name = "supply"
         elif key == "laser-module" or key.startswith("laser-module/"):
             channel = len(channels)
@@ -68,19 +118,20 @@ def electrical_response(body: bytes) -> bytes:
             pots[channel] = float(level)
         else:
             raise ElectricalError("Only the supply and lasers belong in the electrical solve")
-        placements.append(Placement(name, builders[key](), tuple(at), tuple(tuple(row) for row in rotation)))
+        specs.append((name, key, at, rotation))
     if not channels:
         return b'{"version":1,"gains":{},"currents_a":{}}'
-    if not any(p.name == "supply" for p in placements):
+    if not supply_seen:
         return json.dumps({"version": 1, "gains": {public_ids[name]: 0.0 for name in channels.values()},
                            "currents_a": {public_ids[name]: 0.0 for name in channels.values()}, "unpowered": True}).encode()
     at = value.get("programmer_at_m")
     if not isinstance(at, list) or len(at) != 3 or not all(isinstance(v, (int, float)) and math.isfinite(v) and abs(v) <= 100 for v in at):
         raise ElectricalError("Invalid stage programmer position")
-    placements.append(Placement("programmer", stage_programmer(len(channels)), tuple(at)))
     try:
-        _, currents, gains = programmed_state_at_tick(placements, channels, pots)
+        doc, cables = _compiled_scene(json.dumps((specs, channels, at)))
+        currents, gains = programmed_steady_gains(doc, pots)
     except ValueError as error:
         raise ElectricalError(str(error)) from error
     return json.dumps({"version": 1, "gains": {public_ids[channels[k]]: v for k, v in gains.items()},
-                       "currents_a": {public_ids[channels[k]]: v for k, v in currents.items()}}).encode()
+                       "currents_a": {public_ids[channels[k]]: v for k, v in currents.items()},
+                       "cables": cables}).encode()

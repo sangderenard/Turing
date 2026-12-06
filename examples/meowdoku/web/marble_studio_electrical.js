@@ -45,6 +45,11 @@ export function previewStudioElectricalGains(options){
   return Object.fromEntries(lasers.map(laser=>[laser.part.id,0]));
 }
 
+export function previewStudioElectricalCables(options){
+  const {key}=electricalScene(options);
+  return key&&key===previousKey?previousResult.cables??null:null;
+}
+
 export async function resolveStudioElectricalFixture(fixture,options){
   const {lasers,key}=electricalScene(options);
   if(!key)return fixture;
@@ -63,5 +68,23 @@ export async function resolveStudioElectricalFixture(fixture,options){
     if(!profile)throw Error(`${laser.part.id}: missing emission profile`);
     profile.gain*=multiplier;
   }
-  return {...fixture,pbr,emitter_profiles:profiles};
+  const cable=result.cables;
+  if(!cable)return {...fixture,pbr,emitter_profiles:profiles};
+  const {vertices_m:machineVertices,materials}=cable;
+  if(!Array.isArray(machineVertices)||!Array.isArray(materials)||machineVertices.length!==9*materials.length||
+      !machineVertices.every(Number.isFinite)||!Array.isArray(options.rayOriginM)||
+      options.rayOriginM.length!==3||!options.rayOriginM.every(Number.isFinite))
+    throw Error('Machine cable mesh or Studio ray origin is invalid');
+  const vertices=fixture.vertices.slice(),material_ids=fixture.material_ids.slice();
+  for(let triangle=0;triangle<materials.length;triangle++){
+    const material=fixture.cable_material_indices?.[materials[triangle]];
+    if(!Number.isSafeInteger(material))throw Error('Machine cable material is not in the Studio scene');
+    material_ids.push(material);
+    for(let i=0;i<9;i++)vertices.push(machineVertices[triangle*9+i]+options.rayOriginM[i%3]);
+  }
+  const response_lineage=fixture.response_lineage?{...fixture.response_lineage,
+    parts:[...fixture.response_lineage.parts,{source_id:'electrical/cables',
+      start:fixture.material_ids.length,count:materials.length}]}:undefined;
+  return {...fixture,vertices,material_ids,pbr,emitter_profiles:profiles,
+    ...(response_lineage?{response_lineage}:{})};
 }

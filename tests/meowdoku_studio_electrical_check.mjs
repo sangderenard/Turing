@@ -11,12 +11,14 @@ const catalogue=new Map([
   ['laser-module/laser_532nm_green',{emitterBody:0}],
 ]);
 const placement={station,catalogue,bounds:{leftX:-5,rightX:5,frontZ:5,floorY:0},
-  table:{enabled:true,width:2,length:2},unitM:.1};
+  table:{enabled:true,width:2,length:2},unitM:.1,rayOriginM:[0,0,.18]};
 const fixture=()=>{
-  const pbr=Array(32).fill(0);pbr[24]=station.parts[1].level;
-  return {vertices:[0,0,0],material_ids:[0],pbr,
+  const pbr=Array(48).fill(0);pbr[24]=station.parts[1].level;
+  return {vertices:[0,0,0,1,0,0,0,1,0],material_ids:[0],pbr,
     emitter_profiles:{records:[{material:1,gain:station.parts[1].level}]},
-    optics_receiver_candidates:[{receiver:'laser:laser',material:1}]};
+    optics_receiver_candidates:[{receiver:'laser:laser',material:1}],
+    cable_material_indices:{metal_copper:2},
+    response_lineage:{version:'studio-response-lineage-v1',parts:[{source_id:'test',start:0,count:1}]}};
 };
 let calls=0;
 globalThis.fetch=async(_url,options)=>{
@@ -24,10 +26,15 @@ globalThis.fetch=async(_url,options)=>{
   const body=JSON.parse(options.body);
   const laser=body.parts.find(part=>part.id==='laser');
   assert.equal(body.parts.find(part=>part.part==='bench-supply').id,'supply');
-  return {ok:true,json:async()=>({version:1,gains:{laser:laser.level/2}})};
+  return {ok:true,json:async()=>({version:1,gains:{laser:laser.level/2},
+    cables:{vertices_m:[0,0,0,1,0,0,0,1,0],materials:['metal_copper']}})};
 };
 const initial=await resolveStudioElectricalFixture(fixture(),placement);
 assert.ok(Math.abs(previewStudioElectricalGains(placement).laser-.15)<1e-12);
+assert.deepEqual(initial.material_ids,[0,2]);
+assert.equal(initial.vertices[11],.18);
+assert.deepEqual(initial.response_lineage.parts.at(-1),
+  {source_id:'electrical/cables',start:1,count:1});
 const frames=await recordStudioExposureFrames({initialFixture:initial,
   sample:()=>resolveStudioElectricalFixture(fixture(),placement),duration:.4,substeps:4,
   nextFrame:callback=>{

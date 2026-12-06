@@ -49,7 +49,7 @@ import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat} from "./marble_optics_station.js";
-import {previewStudioElectricalGains,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
+import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer} from "./marble_laser_ribbons.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
@@ -135,7 +135,7 @@ const photo = createMarblePhoto(document, currentCameraOptions,
     const lighting=studioBuilderLighting('exposure'),table=lighting.table;
     return resolveStudioElectricalFixture(fixture,{station:lighting.opticsStation,catalogue:opticsParts,
       bounds:studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table)),
-      table,unitM:studioSubjectTransform(false,'exposure').unitM});
+      table,unitM:studioSubjectTransform(false,'exposure').unitM,rayOriginM:OBJECT_CENTER});
   });
 const autofocus=mountStudioAutofocus({doc:document,canvas,photo,getScene:captureCurrentStudioScene,
   getKey:()=>JSON.stringify([lastStudioFrame?.revision,lastStudioFrame?.view,lastStudioFrame?.model,lastStudioFrame?.fovDegrees,lastStudioFrame?.aspect,lastStudioFrame?.tilt_shift,lastStudioFrame?.lighting]),
@@ -414,7 +414,7 @@ let tables, ids, P, laserRibbons, interior, glass, glassOpaque, checkerMesh, bac
   rollState, exteriorClass=new Map(), lastFrame=0, seed = 1, yaw = -0.5, pitch = 0.2, distance = 3.45, dieDefaultsApplied=false;
 let FIXTURE_MAT_BASE=0, FIXTURE_HOUSING_MAT=0, FIXTURE_LABEL_MAT=0, fixtureMeshes=null, glyphMeshes={};
 let opaqueSaved = null;
-let tableOpaque=null, tableTransparentFaces=[], marbleTransparentFaces=[], sceneGlass=null, sceneGlassKey=null, savedPhotoRadius=null;
+let tableOpaque=null, cableOpaque=null, cableMeshSource=null, tableTransparentFaces=[], marbleTransparentFaces=[], sceneGlass=null, sceneGlassKey=null, savedPhotoRadius=null;
 let gemPreviewCache=null;
 function phongExteriorFaces() {
   const style=$("phong-gem-cut")?.value??"off";
@@ -2347,9 +2347,25 @@ async function frame(now=0) {
     // then switch its already powered output for a flash.
     const opticsState=opticsStationState();
     const previewLighting=studioBuilderLighting('studio'),previewTable=previewLighting.table;
-    const electricalGains=previewStudioElectricalGains({station:opticsState,catalogue:opticsParts,
+    const electricalOptions={station:opticsState,catalogue:opticsParts,
       bounds:studioRoomBounds(Number(previewLighting.controls['room-scale']),tableFloorDrop(previewTable)),
-      table:previewTable,unitM:studioSubjectTransform(false,'studio').unitM});
+      table:previewTable,unitM:studioSubjectTransform(false,'studio').unitM};
+    const electricalGains=previewStudioElectricalGains(electricalOptions);
+    const cable=previewStudioElectricalCables(electricalOptions);
+    if(cable!==cableMeshSource){
+      dispose(cableOpaque);cableOpaque=null;cableMeshSource=cable;
+      if(cable){
+        const cableFaces=[];
+        for(let triangle=0;triangle<cable.materials.length;triangle++){
+          const material=ids[cable.materials[triangle]],v=cable.vertices_m;
+          if(!Number.isSafeInteger(material)||v.length!==9*cable.materials.length)
+            throw Error('Machine cable mesh has no Studio material or complete triangles');
+          const point=k=>[0,1,2].map(axis=>v[triangle*9+k*3+axis]/electricalOptions.unitM);
+          cableFaces.push([point(0),point(1),point(2),material]);
+        }
+        cableOpaque=mesh(cableFaces);
+      }
+    }
     const laserGains=Object.fromEntries(opticsState.parts.filter(p=>p.part==='laser-module'||
       p.part.startsWith('laser-module/')).map(p=>{
         const receiver=`laser:${p.id}`;
@@ -2463,6 +2479,9 @@ async function frame(now=0) {
     gl.disable(gl.BLEND); gl.depthMask(true);
     if (!simOn&&!replacingScene&&tableOpaque?.count) {
       drawOpaqueMesh(tableOpaque,view);setTransform(mv);
+    }
+    if(!simOn&&!replacingScene&&cableOpaque?.count){
+      drawOpaqueMesh(cableOpaque,view);setTransform(mv);
     }
     if(tableView){const grid=tableSetupGridMesh(tableView,h,subject.unitM*1000);if(grid?.count){drawOpaqueMesh(grid,view);setTransform(mv);}}
     if(!replacingScene&&standOpaque?.count) {

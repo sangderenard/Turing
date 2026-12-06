@@ -509,8 +509,13 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
     ...Array.from({length:STUDIO_LIGHTS.length},(_,i)=>FIXTURE_MAT_BASE+i),
     ...shopLightEmitterAllocations(lighting.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS).map(row=>row.materialId),
     ...opticsEmitterAllocations(lighting.opticsStation,opticsBase).map(row=>row.materialId)]));
+  const hasProgrammedLaser=lighting.opticsStation?.parts?.some(p=>p.enabled&&
+    (p.part==='laser-module'||p.part.startsWith('laser-module/')));
+  const cableMaterialIds=hasProgrammedLaser?[materials.ids.metal_copper,materials.ids.black_gloss_paint]:[];
+  if(cableMaterialIds.some(id=>!Number.isSafeInteger(id)||id<0))
+    throw Error('Machine cable materials are missing from the Studio catalogue');
   const used=[...new Set([...Array.from({length:STUDIO_LIGHTS.length+1},(_,i)=>FIXTURE_MAT_BASE+i),
-    ...parts.flatMap(p=>p.faces.map(f=>f[3]))])];
+    ...parts.flatMap(p=>p.faces.map(f=>f[3])),...cableMaterialIds])];
   const materialIndex=new Map(used.map((id,i)=>[id,i]));
   const pbr=used.flatMap(id=>Array.from(data.slice(id*stride,id*stride+16)));
   const scale=subject.unitM,toMeters=p=>rayOriginM.map((c,i)=>c+p[i]*scale),vertices=[],materialIds=[],uvSurfaces=[];
@@ -579,7 +584,11 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
   // origin is the part's placed origin; declarations stay in the part frame.
   const optical_elements=(optics?.elements??[]).map(e=>({...e,frame:{origin_m:toMeters(e.frame.origin),rotation:e.frame.rotation}}));
   const response_lineage=lightFieldInformation===RESPONSE_INFORMATION?fixtureResponseLineage(parts):null;
+  const cable_material_indices=hasProgrammedLaser?{
+    metal_copper:materialIndex.get(materials.ids.metal_copper),
+    black_gloss_paint:materialIndex.get(materials.ids.black_gloss_paint)}:undefined;
   return {vertices,material_ids:materialIds,pbr,material_engines,emitter_profiles,
+    ...(cable_material_indices?{cable_material_indices}:{}),
     ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates,optics_receiver_candidates}:{}),
     ...(optical_elements.length?{optical_elements}:{}),...(uvSurfaces.length?{uv_surfaces:uvSurfaces}:{}),
     ...(response_lineage?{response_lineage}:{})};
