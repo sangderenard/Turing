@@ -1664,7 +1664,7 @@ function rebuildTable() {
 // whole transparent table before/after the marble is wrong at oblique views.
 // Cache geometry until the subject transform or one of those meshes changes.
 function transparentSet(model,includeSubject=true) {
-  const key=Array.from(model).join(",")+':'+includeSubject+':'+cameraTripodKey+':'+cameraEyeView+':'+simOn;
+  const key=Array.from(model).join(",")+':'+includeSubject+':'+cameraTripodKey+':'+cameraEyeView;
   if(sceneGlassKey!==key) {
     const normal=n=>{
       const p=[model[0]*n[0]+model[4]*n[1]+model[8]*n[2],model[1]*n[0]+model[5]*n[1]+model[9]*n[2],
@@ -1679,7 +1679,7 @@ function transparentSet(model,includeSubject=true) {
     dispose(sceneGlass);sceneGlass=transparentMesh([
       ...(!replacing?tableTransparentFaces:[]),...(!replacing?standTransparentFaces:[]),
       ...(!replacing?shopTransparentFaces:[]),
-      ...(!replacing&&!simOn&&!cameraEyeView?cameraTripodTransparentFaces:[]),
+      ...(!replacing&&!cameraEyeView?cameraTripodTransparentFaces:[]),
       ...withSceneCategory(importedSceneTransparentFaces,'room'),
       ...withSceneCategory(faces,'subject')]);sceneGlassKey=key;
   }
@@ -2909,12 +2909,12 @@ async function frame(now=0) {
       gl.disable(gl.BLEND);gl.depthMask(true);
       drawOpaqueMesh(glassOpaque,modelView,false,simOn?null:"subject",model);
       gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
-      if(!simOn&&(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||importedSceneTransparentFaces.length)) {
+      if(!simOn&&(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||cameraTripodTransparentFaces.length||importedSceneTransparentFaces.length)) {
         drawGlassMesh(transparentSet(multiply(object,preview)),view);
       } else drawGlassMesh(glass,modelView,true,simOn?null:"subject",model);
     }
     if(!simOn&&!studioMarbleInWorld()&&
-       (tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||importedSceneTransparentFaces.length))
+       (tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||cameraTripodTransparentFaces.length||importedSceneTransparentFaces.length))
       drawGlassMesh(transparentSet(multiply(object,preview),false),view);
     if(simOn&&sim.cageGlass) {
       setTransform(multiply(view,caseM));gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
