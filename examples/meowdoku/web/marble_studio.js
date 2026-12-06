@@ -49,6 +49,7 @@ import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat} from "./marble_optics_station.js";
+import {resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer} from "./marble_laser_ribbons.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
@@ -130,7 +131,12 @@ const exposureClock={active:false,dt:0,modelNow:0,waiters:[],
   completeTick(){for(const callback of this.waiters.splice(0))callback();}};
 const photo = createMarblePhoto(document, currentCameraOptions,
   () => prepareObjectSnapshot(captureObjectSnapshot()),fieldView,exposureClock,
-  ()=>triggerGrid?.graph(),()=>triggerGrid?.generators());
+  ()=>triggerGrid?.graph(),()=>triggerGrid?.generators(),fixture=>{
+    const lighting=studioBuilderLighting('exposure'),table=lighting.table;
+    return resolveStudioElectricalFixture(fixture,{station:lighting.opticsStation,catalogue:opticsParts,
+      bounds:studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table)),
+      table,unitM:studioSubjectTransform(false,'exposure').unitM});
+  });
 const autofocus=mountStudioAutofocus({doc:document,canvas,photo,getScene:captureCurrentStudioScene,
   getKey:()=>JSON.stringify([lastStudioFrame?.revision,lastStudioFrame?.view,lastStudioFrame?.model,lastStudioFrame?.fovDegrees,lastStudioFrame?.aspect,lastStudioFrame?.tilt_shift,lastStudioFrame?.lighting]),
 });

@@ -4579,6 +4579,29 @@ def make_handler(sessions: Sessions):
                 return self._route_post()
             if path0 == "/api/studio/fabric":
                 return self._fabric_route("POST")
+            if path0 == "/api/studio/electrical":
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if not self._require("studio_write"):
+                    return
+                from meowdoku.studio_electrical import ElectricalError, MAX_REQUEST_BYTES, electrical_response
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if self.headers.get("Transfer-Encoding") or not 0 < length <= MAX_REQUEST_BYTES:
+                        raise ElectricalError("Invalid bounded Studio electrical request")
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        raise ElectricalError("Incomplete Studio electrical request")
+                    result = electrical_response(body)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(result)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(result)
+                    return
+                except (ValueError, TypeError) as error:
+                    return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             if path0 == "/api/wave_arena":
                 return self._wave_arena_route("POST")
             # Worker-only payload mailbox: credentials are process-local and

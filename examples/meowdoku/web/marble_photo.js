@@ -42,8 +42,8 @@ export async function recordStudioExposureFrames({sample, initialFixture, durati
     throw new RangeError("Exposure substeps must give a tick of at most 0.1 s and total at most 216000.");
   let previousGeometry=JSON.stringify([initialFixture.vertices,initialFixture.material_ids]);
   const frames=[];
-  const capture=t=>{
-    const fixture=sample();
+  const capture=async(t,provided=null)=>{
+    const fixture=provided??await sample();
     if (!fixture) throw new Error("Studio did not provide a scene at the exposure tick.");
     const geometry=JSON.stringify([fixture.vertices,fixture.material_ids]);
     const key=JSON.stringify([geometry,fixture.pbr,fixture.emitter_profiles]);
@@ -54,24 +54,15 @@ export async function recordStudioExposureFrames({sample, initialFixture, durati
       ...(changedGeometry?{vertices:fixture.vertices,material_ids:fixture.material_ids}:{})});
     previousGeometry=geometry;
   };
-  capture(0);
-  let nextTick=0;
-  await new Promise((resolve,reject)=>{
-    const step=()=>{
-      if(canceled()){reject(new Error("Exposure capture canceled"));return;}
-      try {
-        // One completed Studio display tick advances one contracted exposure
-        // substep. A slow frame slows model time; no wall-clock catch-up drops
-        // intermediate light states or skips the sensor's frame queue.
-        if(nextTick+1<substeps)capture((nextTick+1)*duration/substeps);
-        nextTick++;
-      } catch(error){reject(error);return;}
-      const elapsed=Math.min(duration,nextTick*duration/substeps);
-      progress(elapsed,duration);
-      if(nextTick>=substeps)resolve();else nextFrame(step);
-    };
-    nextFrame(step);
-  });
+  await capture(0,initialFixture);
+  for(let tick=1;tick<=substeps;tick++){
+    // One completed Studio display tick advances one contracted exposure
+    // substep. Await the current electrical scene before recording its rays.
+    await new Promise(resolve=>nextFrame(resolve));
+    if(canceled())throw new Error("Exposure capture canceled");
+    if(tick<substeps)await capture(tick*duration/substeps);
+    progress(Math.min(duration,tick*duration/substeps),duration);
+  }
   return frames.map((frame,i)=>({t0:frame.t0,t1:i+1<frames.length?frames[i+1].t0:duration,
     pbr:frame.pbr,emitter_profiles:frame.emitter_profiles,
     ...(frame.vertices?{vertices:frame.vertices,material_ids:frame.material_ids}:{})}));
@@ -423,7 +414,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
 
 // Transient upload answers: the server is busy, restarting or timed the request out.
 export const PHOTO_TRANSIENT_STATUS = Object.freeze([408, 429, 502, 503, 504]);
-export function createMarblePhoto(doc = document, currentCamera = null, prepareExposure = null, fieldView = null, exposureClock = null, cameraTriggerGraph = null, cameraTriggerGenerators = null) {
+export function createMarblePhoto(doc = document, currentCamera = null, prepareExposure = null, fieldView = null, exposureClock = null, cameraTriggerGraph = null, cameraTriggerGenerators = null, resolveElectrical = null) {
   const $ = (id) => doc.getElementById(id);
   const lensControls = createStudioLensControls(doc);
   const participation = createPhotoParticipation(doc);
@@ -1054,6 +1045,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       ...policy,
       ...sceneOptions,
     };
+    if(resolveElectrical&&options.fixtures)
+      options.fixtures=await resolveElectrical(options.fixtures);
     const routing=cameraTriggerGraph?.();
     if(routing?.edges?.some(edge=>Math.abs(edge.w)>1e-12)){
       options.cameraTriggerGraph=routing;
@@ -1102,7 +1095,10 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       try {
         exposureClock?.begin(options.seconds/options.exposureSubsteps);
         options.exposureStateFrames=await recordStudioExposureFrames({
-          sample:()=>currentCamera?.(Boolean(snapshotEnabled),{timedExposure:true})?.fixtures,
+          sample:()=>{
+            const fixture=currentCamera?.(Boolean(snapshotEnabled),{timedExposure:true})?.fixtures;
+            return fixture&&resolveElectrical?resolveElectrical(fixture):fixture;
+          },
           initialFixture:options.fixtures,duration:options.seconds,canceled:()=>canceled,
           substeps:options.exposureSubsteps,
           ...(exposureClock?{nextFrame:exposureClock.nextTick}:{}),
