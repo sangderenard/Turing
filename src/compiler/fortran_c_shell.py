@@ -54175,6 +54175,32 @@ def _class_surface_ssa_program(
                                 for _callee_result_id, caller_result_id
                                 in record.result_bindings
                             }
+                            # Program: ``box = Box(); box.bump(n); box.k``
+                            # where ``bump`` ends ``return self`` (issue
+                            # 165e1a53).  Wrong record: the linked call's
+                            # result is bound to the receiver's own caller id
+                            # (``result_aliases_frame``), so the constructor
+                            # call that reads the receiver before the marker
+                            # counted as a consumer of this call, the call was
+                            # relocated ahead of ``__init__`` and the
+                            # constructor reset the field (0 instead of 3).
+                            # Rule: a frame-aliased result that is one of the
+                            # same call's own operands is the object the
+                            # caller passed in and the call updates in place;
+                            # it is not a value this call produces.  Results
+                            # that are new values keep their consumers.
+                            produced_ids -= {
+                                int(linked.res.id)
+                                for linked in sequence
+                                if linked.op in {"Call", "call"}
+                                and linked.res is not None
+                                and linked.attributes.get("result_aliases_frame")
+                                and any(
+                                    getattr(argument, "id", None) is not None
+                                    and int(argument.id) == int(linked.res.id)
+                                    for argument in linked.args
+                                )
+                            }
                             consumers = []
                             for candidate_name, candidate_block in caller.blocks.items():
                                 for candidate_index, candidate in enumerate(candidate_block.instrs):

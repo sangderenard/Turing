@@ -19803,6 +19803,23 @@ class CorrelationTable:
         for block_name, block in function.blocks.items():
             for index, instruction in enumerate(block.instrs):
                 if instruction.res is not None:
+                    # Program: ``box = Box(); box.bump(n)`` where ``bump``
+                    # ends ``return self`` (issue 165e1a53).  The linked
+                    # call's result is the receiver's own frame id (one of
+                    # its operands, ``result_aliases_frame``): the call
+                    # updates that object in place, it does not define it,
+                    # so the constructor call reading it earlier is not a
+                    # use before definition.
+                    if (
+                        instruction.op in {"Call", "call"}
+                        and instruction.attributes.get("result_aliases_frame")
+                        and any(
+                            getattr(argument, "id", None) is not None
+                            and int(argument.id) == int(instruction.res.id)
+                            for argument in instruction.args
+                        )
+                    ):
+                        continue
                     definition_sites[int(instruction.res.id)].append(
                         (block_name, index)
                     )
