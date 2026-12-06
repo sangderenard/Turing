@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {buildLaserRibbons} from '../examples/meowdoku/web/marble_laser_ribbons.js';
+import {buildLaserRibbons,createLaserRibbonRenderer} from '../examples/meowdoku/web/marble_laser_ribbons.js';
 
 const emitter={position:[1,2,3],direction:[0,0,1],materialId:2,beamDiameterM:.0035};
 const pbr=new Float32Array(3*16);pbr.set([.1,.9,.2],2*16+8);
@@ -13,4 +13,27 @@ for(let i=0;i<ribbons.length;i+=8){
 assert.equal(buildLaserRibbons([emitter],pbr,16,{haze:0}).length,0);
 pbr.fill(0,2*16+8,2*16+11);
 assert.equal(buildLaserRibbons([emitter],pbr,16).length,0);
-console.log('Phong laser ribbons follow the live emitting material');
+// Both an orbit pass and a DOF cube face may inherit culling from another pass.
+// Crossed ribbon strips must remain two-sided and leave the caller's state intact.
+for(const initiallyCulled of [false,true]){
+  let culling=initiallyCulled,drawn=0;
+  const gl={VERTEX_SHADER:1,FRAGMENT_SHADER:2,COMPILE_STATUS:3,LINK_STATUS:4,
+    ARRAY_BUFFER:5,FLOAT:6,DYNAMIC_DRAW:7,DEPTH_TEST:8,BLEND:9,CULL_FACE:10,
+    ONE:11,TRIANGLES:12,
+    createShader:()=>({}),shaderSource(){},compileShader(){},getShaderParameter:()=>true,
+    createProgram:()=>({}),attachShader(){},linkProgram(){},getProgramParameter:()=>true,
+    deleteShader(){},createVertexArray:()=>({}),createBuffer:()=>({}),bindVertexArray(){},
+    bindBuffer(){},enableVertexAttribArray(){},vertexAttribPointer(){},useProgram(){},
+    bufferData(){},getUniformLocation:()=>({}),uniformMatrix4fv(){},uniform1f(){},uniform1i(){},
+    isEnabled:cap=>cap===10?culling:false,
+    disable:cap=>{if(cap===10)culling=false;},enable:cap=>{if(cap===10)culling=true;},
+    depthMask(){},blendFunc(){},drawArrays(){assert.equal(culling,false);drawn++;},
+    deleteBuffer(){},deleteVertexArray(){},deleteProgram(){}};
+  const renderer=createLaserRibbonRenderer(gl);
+  pbr.set([.1,.9,.2],2*16+8);
+  renderer.draw({emitters:[emitter],pbr,stride:16,haze:.25,unitM:.01,mvp:new Float32Array(16),time:0});
+  assert.equal(drawn,1);
+  assert.equal(culling,initiallyCulled);
+  renderer.dispose();
+}
+console.log('Phong laser ribbons follow the live emitting material and remain two-sided');
