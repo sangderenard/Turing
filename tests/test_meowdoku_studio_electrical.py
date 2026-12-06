@@ -34,3 +34,17 @@ def test_placed_supply_pot_and_cable_mesh_change_together(monkeypatch):
     assert second["gains"]["green"] > first["gains"]["green"]
     assert second["cables"]["lengths_m"]["laser-0-lead"] != first["cables"]["lengths_m"]["laser-0-lead"]
     assert second["cables"]["vertices_m"] != first["cables"]["vertices_m"]
+    remote = {"id": "trim", "part": "convenience-pot", "pot_for": "green",
+              "at_m": [.3, .3, .2], "rotation": identity, "level": .5}
+    scene["parts"].append(remote)
+    trimmed = result()
+    assert .39 < trimmed["gains"]["green"] < .41
+    assert "pot-0-lead" in trimmed["cables"]["lengths_m"]
+    assert len(trimmed["cables"]["materials"]) > len(second["cables"]["materials"])
+    remote["level"] = .25
+    adjusted = result()
+    assert .19 < adjusted["gains"]["green"] < .21
+    assert adjusted["cables"]["vertices_m"] == trimmed["cables"]["vertices_m"]
+    remote["at_m"][0] += .2
+    moved = result()
+    assert moved["cables"]["lengths_m"]["pot-0-lead"] != adjusted["cables"]["lengths_m"]["pot-0-lead"]

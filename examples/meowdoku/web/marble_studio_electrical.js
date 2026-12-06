@@ -8,14 +8,18 @@ let previousKey='', previousResult=null, pendingKey='', pendingPromise=null, fai
 
 function electricalScene({station,catalogue,bounds,table,unitM}){
   const placed=opticsPlacements(station,catalogue,{bounds,table,unitM});
-  const electrical=placed.filter(p=>p.part.part==='bench-supply'||p.part.part==='laser-module'||
+  const electrical=placed.filter(p=>p.part.part==='bench-supply'||p.part.part==='convenience-pot'||p.part.part==='laser-module'||
     p.part.part.startsWith('laser-module/'));
   const lasers=electrical.filter(p=>p.part.part==='laser-module'||p.part.part.startsWith('laser-module/'));
   if(!lasers.length)return {lasers,key:null};
+  const laserIds=new Set(lasers.map(p=>p.part.id));
+  const connected=electrical.filter(p=>p.part.part!=='convenience-pot'||
+    (p.part.potFor!==null&&laserIds.has(p.part.potFor)));
   const programmer=stageProgrammerLayout(bounds,table);
   const payload={version:1,programmer_at_m:[programmer.x,programmer.top,programmer.z].map(v=>v*unitM),
-    parts:electrical.map(p=>({id:p.part.id,part:p.part.part,at_m:p.origin.map(v=>v*unitM),
-      rotation:p.rotation,...(p.entry.emitterBody>=0?{level:Math.min(1,p.part.level)}:{})}))};
+    parts:connected.map(p=>({id:p.part.id,part:p.part.part,at_m:p.origin.map(v=>v*unitM),
+      rotation:p.rotation,...(p.entry.emitterBody>=0||p.part.part==='convenience-pot'?{level:Math.min(1,p.part.level)}:{}),
+      ...(p.part.part==='convenience-pot'?{pot_for:p.part.potFor}: {})}))};
   return {lasers,key:JSON.stringify(payload)};
 }
 

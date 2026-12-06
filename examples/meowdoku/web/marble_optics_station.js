@@ -52,7 +52,11 @@ export function validateOpticsStation(value){
     if(p.support==='bench'&&(Math.abs(p.x)>.85||Math.abs(p.z)>.43))
       throw Error(`${p.id}: off the bench top (X -0.85 to 0.85, Z -0.43 to 0.43)`);
     if(p.support==='part'&&(p.x!==0||p.z!==0))throw Error(`${p.id}: a part on a mount stands on its port; X and Z are zero`);
-    return {id:p.id,part:p.part,enabled:p.enabled,support:p.support,mount:p.mount,x:p.x,z:p.z,yaw:p.yaw,level:p.level};
+    const potFor=p.part==='convenience-pot'?(p.potFor??null):null;
+    if(potFor!==null&&(typeof potFor!=='string'||!ID.test(potFor)))
+      throw Error(`${p.id}: remote pot needs a laser part ID`);
+    return {id:p.id,part:p.part,enabled:p.enabled,support:p.support,mount:p.mount,x:p.x,z:p.z,yaw:p.yaw,level:p.level,
+      ...(p.part==='convenience-pot'?{potFor}:{})};
   });
   const byId=new Map(parts.map(p=>[p.id,p]));
   for(const p of parts){
@@ -63,6 +67,14 @@ export function validateOpticsStation(value){
       if(chain.has(q.id))throw Error(`${p.id}: mounts form a loop`);
       chain.add(q.id);
     }
+  }
+  const connected=new Set();
+  for(const p of parts.filter(part=>part.part==='convenience-pot'&&part.potFor!==null)){
+    const laser=byId.get(p.potFor);
+    if(!laser||!(laser.part==='laser-module'||laser.part.startsWith('laser-module/')))
+      throw Error(`${p.id}: remote pot must name a placed laser`);
+    if(connected.has(p.potFor))throw Error(`${p.potFor}: only one remote pot can control a laser`);
+    connected.add(p.potFor);
   }
   return {version:1,bench:value.bench,parts};
 }
@@ -423,8 +435,23 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         number.addEventListener('change',()=>{const v=number.value.trim()===''?NaN:Number(number.value);edit('level',Math.min(1,v));});
         l.append(pot,number,solved);row.append(l);
       }
+      if(p.part==='convenience-pot'){
+        const targetLabel=el('label',null,'Controls laser'),target=el('select',`${prefix}-pot-for`);
+        for(const [id,label] of [['','Unpatched'],...state.parts.filter(q=>q.part==='laser-module'||q.part.startsWith('laser-module/'))
+          .map(q=>[q.id,q.id])]){
+          const option=el('option',null,label);option.value=id;target.append(option);
+        }
+        target.value=p.potFor??'';
+        target.addEventListener('change',()=>edit('potFor',target.value||null));
+        targetLabel.append(target);row.append(targetLabel);
+        const levelLabel=el('label',null,'On-table trim (0–1)'),level=el('input',`${prefix}-level`);
+        level.type='range';level.min='0';level.max='1';level.step='0.01';level.value=String(p.level);
+        level.addEventListener('input',()=>edit('level',Number(level.value)));
+        levelLabel.append(level);row.append(levelLabel);
+      }
       const remove=el('button',`${prefix}-remove`,'Return to the pile');remove.type='button';
-      remove.addEventListener('click',()=>commit({...state,parts:state.parts.filter(q=>q.id!==p.id&&q.mount!==p.id)},'optics-add'));
+      remove.addEventListener('click',()=>commit({...state,parts:state.parts.filter(q=>q.id!==p.id&&q.mount!==p.id)
+        .map(q=>q.potFor===p.id?{...q,potFor:null}:q)},'optics-add'));
       row.append(remove);rows.append(row);
     }
   }

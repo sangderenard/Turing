@@ -18,7 +18,7 @@ class ElectricalError(ValueError):
 @lru_cache(maxsize=32)
 def _compiled_scene(key: str):
     """Reuse the Machine graph and mesh while only its pots change."""
-    specs, channel_names, programmer_at = json.loads(key)
+    specs, channel_names, programmer_at, pot_names = json.loads(key)
     from light_table_parts import LIGHT_TABLE_PARTS, stage_programmer
     from studio_parts import VARIANTS
     from light_table_scene import Placement, compose_programmed_lasers
@@ -32,11 +32,13 @@ def _compiled_scene(key: str):
     placements.append(Placement("programmer", stage_programmer(len(channel_names)),
                                 tuple(programmer_at)))
     channels = {int(channel): name for channel, name in channel_names.items()}
-    doc = compose_programmed_lasers(placements, channels)
+    pots = {int(channel): name for channel, name in pot_names.items()}
+    doc = compose_programmed_lasers(placements, channels, pot_channels=pots)
     mesh, moving = build_engine_mesh(doc)
     if moving.n_triangles:
         raise ElectricalError("Programmer cables unexpectedly entered the moving mesh")
-    cable_names = {"bench-feed", *(f"laser-{channel}-lead" for channel in channels)}
+    cable_names = {"bench-feed", *(f"laser-{channel}-lead" for channel in channels),
+                   *(f"pot-{channel}-lead" for channel in pots)}
     graph_material = {prefix + row["identity"].replace("/", "_").replace(".", "_"): row["material"]
                       for prefix, rows in (("edge_", doc["edges"]), ("node_", doc["nodes"]))
                       for row in rows}
@@ -69,8 +71,8 @@ def electrical_response(body: bytes) -> bytes:
     if not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("parts"), list):
         raise ElectricalError("Expected a versioned Studio electrical scene")
     items = value["parts"]
-    if len(items) > 6:
-        raise ElectricalError("The programmer accepts a supply and at most four lasers")
+    if len(items) > 10:
+        raise ElectricalError("The programmer accepts a supply, four lasers and four remote pots")
     root = Path(os.environ.get("ENGINE_TOY_ROOT") or Path(__file__).resolve().parents[3] / "engine_toy").resolve()
     if not (root / "studio_parts.py").is_file():
         raise ElectricalError("MachineSim light-table parts are unavailable")
@@ -84,6 +86,7 @@ def electrical_response(body: bytes) -> bytes:
     specs = []
     channels = {}
     pots = {}
+    remote = []
     seen = set()
     public_ids = {}
     supply_seen = False
@@ -116,6 +119,14 @@ def electrical_response(body: bytes) -> bytes:
             name = internal
             channels[channel] = name
             pots[channel] = float(level)
+        elif key == "convenience-pot":
+            target, level = item.get("pot_for"), item.get("level")
+            if target is not None and (not isinstance(target, str) or not target or len(target) > 40):
+                raise ElectricalError("Remote pot must name a laser")
+            if not isinstance(level, (int, float)) or not math.isfinite(level) or not 0 <= level <= 1:
+                raise ElectricalError("Remote pot setting must be between zero and one")
+            remote.append((name, target, key, at, rotation, float(level)))
+            continue
         else:
             raise ElectricalError("Only the supply and lasers belong in the electrical solve")
         specs.append((name, key, at, rotation))
@@ -124,12 +135,23 @@ def electrical_response(body: bytes) -> bytes:
     if not supply_seen:
         return json.dumps({"version": 1, "gains": {public_ids[name]: 0.0 for name in channels.values()},
                            "currents_a": {public_ids[name]: 0.0 for name in channels.values()}, "unpowered": True}).encode()
+    pot_channels, remote_values = {}, {}
+    for name, target, key, position, rotation, level in remote:
+        if target is None:
+            continue
+        channel = next((ch for ch, internal in channels.items() if public_ids[internal] == target), None)
+        if channel is None or channel in pot_channels:
+            raise ElectricalError(f"Remote pot {name} needs its own enabled laser channel")
+        internal = f"remote-pot-{channel}"
+        specs.append((internal, key, position, rotation))
+        pot_channels[channel] = internal
+        remote_values[channel] = level
     at = value.get("programmer_at_m")
     if not isinstance(at, list) or len(at) != 3 or not all(isinstance(v, (int, float)) and math.isfinite(v) and abs(v) <= 100 for v in at):
         raise ElectricalError("Invalid stage programmer position")
     try:
-        doc, cables = _compiled_scene(json.dumps((specs, channels, at)))
-        currents, gains = programmed_steady_gains(doc, pots)
+        doc, cables = _compiled_scene(json.dumps((specs, channels, at, pot_channels)))
+        currents, gains = programmed_steady_gains(doc, pots, remote_values)
     except ValueError as error:
         raise ElectricalError(str(error)) from error
     return json.dumps({"version": 1, "gains": {public_ids[channels[k]]: v for k, v in gains.items()},
