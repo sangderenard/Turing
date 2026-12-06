@@ -52,7 +52,7 @@ function validateStudioLightingBase(value, fields, materialNames) {
     // Older profiles retain the former backdrop mounting distance.
     const v = value.controls[id] === undefined ?
       (id.endsWith('-off') || id === 'stage-programmer-enabled' ? false : id === "room-scale" ? 1 : id === "laser-haze" ? 25 :
-       id === "atmosphere-extinction" ? .5 : id === "atmosphere-albedo" ? 80 : id === "atmosphere-g" ? 20 :
+       id === "atmosphere-extinction" ? 0 : id === "atmosphere-albedo" ? 80 : id === "atmosphere-g" ? 20 :
        legacy ? newFields[id] : undefined) : value.controls[id];
     if (!el) throw new Error(`Lighting control unavailable: ${id}`);
     if (el.type === "checkbox") {

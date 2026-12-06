@@ -1274,13 +1274,17 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         config["camera_estimator"] = "native-t5"
     if "participating_medium" in value:
         medium = value["participating_medium"]
-        if (config.get("camera_estimator") != "native-t5"
-                or not isinstance(medium, dict)
+        if config.get("camera_estimator") != "native-t5":
+            raise PhotoError("participating_medium requires a native T5 Studio photo")
+        if (not isinstance(medium, dict)
                 or set(medium) != {"schema", "sigma_t_m_inv", "bounds_m",
                                    "single_scattering_albedo", "asymmetry_g",
                                    "kernel_radius_m"}
                 or medium["schema"] != "studio.participating-medium.v1"):
-            raise PhotoError("participating_medium requires a native T5 Studio photo")
+            raise PhotoError("invalid participating_medium schema or fields")
+        if any(type(medium[k]) is bool for k in ("sigma_t_m_inv", "single_scattering_albedo",
+                                             "asymmetry_g", "kernel_radius_m")):
+            raise PhotoError("participating_medium numeric fields cannot be booleans")
         sigma = _number(medium["sigma_t_m_inv"], 0, 20, "atmosphere extinction")
         albedo = _number(medium["single_scattering_albedo"], 0, 1, "atmosphere scattering fraction")
         g = _number(medium["asymmetry_g"], -.99, .99, "atmosphere phase")

@@ -2594,7 +2594,9 @@ async function frame(now=0) {
       const albedo=Number(studioControlValue('atmosphere-albedo')??0)/100;
       const g=Number(studioControlValue('atmosphere-g')??0)/100;
       const previewGain=Number(studioControlValue('laser-haze')??25)/100;
-      const haze=(1-Math.exp(-sigma*albedo*2))*previewGain;
+      const room=studioRoomBounds(studioRoomScale(),studioFloorDrop());
+      const roomDepthM=(room.frontZ-room.backZ)*subject.unitM;
+      const haze=(1-Math.exp(-sigma*albedo*roomDepthM))*previewGain;
       const extinctionOut=$("atmosphere-extinction-out");if(extinctionOut)extinctionOut.textContent=`${sigma.toFixed(1)} m⁻¹`;
       const albedoOut=$("atmosphere-albedo-out");if(albedoOut)albedoOut.textContent=`${Math.round(albedo*100)}%`;
       const gOut=$("atmosphere-g-out");if(gOut)gOut.textContent=g.toFixed(2);

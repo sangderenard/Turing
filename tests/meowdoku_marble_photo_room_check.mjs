@@ -64,6 +64,12 @@ const mediumView=new DataView(mediumWire);
 const mediumRequest=JSON.parse(new TextDecoder().decode(new Uint8Array(
   mediumWire,16,mediumView.getUint32(4,true))));
 assert.deepEqual(mediumRequest.participating_medium,medium);
+const ordinaryWire=packMarblePhoto({interior:[],glass:[subject]},'a'.repeat(64),
+  {fixtures:scene,participatingMedium:medium});
+const ordinaryView=new DataView(ordinaryWire);
+const ordinaryRequest=JSON.parse(new TextDecoder().decode(new Uint8Array(
+  ordinaryWire,16,ordinaryView.getUint32(4,true))));
+assert.equal(ordinaryRequest.participating_medium,undefined,'Ordinary photos do not claim T5 atmosphere transport');
 // The default/inverted concentric mats use the same production face arrays as
 // preview. The photo packer preserves every triangle and both material rows.
 for(const inverted of [false,true]) {

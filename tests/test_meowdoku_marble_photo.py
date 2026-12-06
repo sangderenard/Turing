@@ -122,11 +122,16 @@ def test_native_t5_photo_choice_survives_studio_admission(photo_payload):
               **{**options, 'participating_medium': medium}), store)[3]
     assert with_medium['participating_medium'] == medium
     for bad in ({**medium, 'bounds_m': [[0, 0, 0], [0, 1, 1]]},
-                {**medium, 'single_scattering_albedo': 2}):
+                {**medium, 'single_scattering_albedo': 2},
+                {**medium, 'sigma_t_m_inv': True}):
         with pytest.raises(photos.PhotoError):
             photos.decode_upload(
                 _wire(digest, vertices, normals, ids,
                       **{**options, 'participating_medium': bad}), store)
+    with pytest.raises(photos.PhotoError, match='invalid participating_medium schema'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids,
+                  **{**options, 'participating_medium': {**medium, 'typo': 1}}), store)
     with pytest.raises(photos.PhotoError, match='requires a native T5'):
         photos.decode_upload(
             _wire(digest, vertices, normals, ids,
