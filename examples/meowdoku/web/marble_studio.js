@@ -1,7 +1,7 @@
 import {depthImagePacket,readRelief,packetFromObj,writeReliefRows} from './marble_relief.js';
 import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
-import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
+import {shiftedProjection,studioCameraPose,studioOrbitFromEye} from './marble_camera_movements.js';
 import {cameraMountGeometry,cameraHousingPreviewFaces} from './marble_camera_mount.js';
 import {createStudioWalk} from './marble_studio_walk.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt,snapToGrid} from './marble_table_setup_view.js';
@@ -1984,8 +1984,11 @@ function controls() {
       orbitTarget:[...studioOrbitTarget],height:$('studio-camera-height').value,
       orbitLock:$('studio-orbit-lock').checked,walk:$('studio-walk-mode').checked};
     if(studioWalker?.active){studioWalker.disable();$('studio-walk-mode').checked=false;studioWalkLastFrame=0;}
-    yaw=Math.atan2(-delta[0],delta[2]);pitch=Math.asin(delta[1]/length);distance=length;
-    cameraOrbitTarget=target;freeCameraEye=cameraAimMode==='free'?eye:null;
+    const orbitTarget=cameraAimMode==='orbit'?
+      studioDisplayedSubjectCenter(studioPreviewSubjectTransform(),rollState?.position??null):target;
+    const orbit=studioOrbitFromEye(eye,orbitTarget);
+    ({yaw,pitch,distance}=orbit);cameraOrbitTarget=orbit.target;
+    freeCameraEye=cameraAimMode==='free'?eye:null;
     $('studio-camera-height').value='';$('studio-orbit-lock').checked=cameraAimMode==='orbit';
     cameraEyeView=true;$('studio-table-setup').checked=false;
     document.querySelector('.stage-note').textContent='Looking through tripod camera · drag to aim · scroll to frame';
@@ -2027,7 +2030,14 @@ function controls() {
     syncStudioCameraButtons();
   });
   for(const [mode,button] of Object.entries(aimButtons))button.addEventListener('click',()=>{
-    if(cameraEyeView){cameraAimMode=mode;$('studio-orbit-lock').checked=mode==='orbit';
+    if(cameraEyeView){
+      if(mode==='orbit'){
+        const eye=controlledStudioPose().eye;
+        const target=studioDisplayedSubjectCenter(studioPreviewSubjectTransform(),rollState?.position??null);
+        const orbit=studioOrbitFromEye(eye,target);
+        ({yaw,pitch,distance}=orbit);cameraOrbitTarget=orbit.target;freeCameraEye=null;
+      }
+      cameraAimMode=mode;$('studio-orbit-lock').checked=mode==='orbit';
       $('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));}
     else if(studioWalker?.active)studioWalker.setAimMode(mode);
     else {$('studio-orbit-lock').checked=mode==='orbit';$('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));}

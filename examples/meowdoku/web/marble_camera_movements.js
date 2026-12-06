@@ -15,3 +15,10 @@ export function studioCameraPose({yaw,pitch,distance,target,freeEye=null,height=
   if(height!==null)eye[1]=floor+height;
   return {eye,target:freeEye?eye.map((v,i)=>v-distance*direction[i]):[...target]};
 }
+export function studioOrbitFromEye(eye,target) {
+  if(![eye,target].every(point=>Array.isArray(point)&&point.length===3&&point.every(Number.isFinite)))
+    throw Error('Orbit requires a finite eye and target');
+  const delta=eye.map((value,i)=>value-target[i]),distance=Math.hypot(...delta);
+  if(!(distance>0))throw Error('Orbit eye and target must differ');
+  return {yaw:Math.atan2(-delta[0],delta[2]),pitch:Math.asin(delta[1]/distance),distance,target:[...target]};
+}
