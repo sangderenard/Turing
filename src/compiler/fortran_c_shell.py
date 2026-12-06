@@ -33092,7 +33092,26 @@ def _class_surface_ssa_program(
             receivers.update(alias for alias, original in returned_parameter_aliases.items()
                              if original in receivers)
             for field_name, field in dict(record.get("fields") or {}).items():
-                if field.get("storage") not in {"scalar", "reference"} or not field.get("mutable"):
+                # Program: ``self.n = 0; if c > 0: self.n = 1; return self.n``
+                # (c422, issue a4597efc, case 2d9cac9e).  Wrong record: the
+                # class schema keeps the receiver's ``n`` read-only (the
+                # receiver view is deliberately not widened,
+                # ``_retain_authored_field_writes``), so the guarded write got
+                # no authored-site Store, and the slot injection placed both
+                # stores after their literal producers in the entry block:
+                # the method returned 1 for every ``c``.  Rule: a method
+                # writes its own receiver's fields at the authored site,
+                # whatever the schema's mutability says, when it also reads
+                # the field (the read is the Store's placeholder destination);
+                # the slot injection then claims that Store (``arm_owned``)
+                # instead of hoisting it.  Fields the method never assigns
+                # have no SetAttr below and are skipped.
+                receiver_write = (
+                    str(parameter) == str(_graph_receiver_formal(graph_obj))
+                )
+                if field.get("storage") not in {"scalar", "reference"} or not (
+                    field.get("mutable") or receiver_write
+                ):
                     continue
                 # A declared mutable reference field is written at its
                 # authored site exactly as a scalar is: the Store destination
@@ -33139,6 +33158,13 @@ def _class_surface_ssa_program(
                     continue
                 if getters:
                     field_id = min(getters)
+                elif receiver_write and not field.get("mutable"):
+                    # A receiver field the method writes but never reads
+                    # (a constructor's ``self.n = n``) keeps the slot
+                    # injection's own placement: minting an incoming slot
+                    # for it left the constructor's store with no physical
+                    # layout.
+                    continue
                 elif written_cells:
                     # Written, never read (``item.momentum = v`` in a callee
                     # that returns nothing): the Store's destination is the
