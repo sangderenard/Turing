@@ -48,7 +48,7 @@ def _camera(payload, spectral_root):
         camera[name] = [_number(x, f"camera.{name}", -10, 10) for x in vector]
     if camera["eye_m"] == camera["target_m"]:
         raise HousingError("Camera eye and target must differ")
-    camera["aperture_radius_m"] = _number(source.get("aperture_radius_m", .005), "aperture_radius_m", 1e-5, .02)
+    camera["aperture_radius_m"] = _number(source.get("aperture_radius_m", .005), "aperture_radius_m", 1e-5, .03125)
     camera["aperture_rotation_radians"] = _number(source.get("aperture_rotation_radians", 0), "aperture_rotation_radians", -7, 7)
     blades = source.get("aperture_blades", 0)
     if type(blades) is not int or not 0 <= blades <= 16:

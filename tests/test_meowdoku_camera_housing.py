@@ -82,6 +82,10 @@ def test_lens_selection_uses_authoritative_pupil(monkeypatch):
     monkeypatch.setattr(housing, 'camera_mount_source', lambda camera, root: {'triangle_count': 1, 'camera': camera})
     record = json.loads(housing.housing_response(json.dumps({'camera': camera}).encode(), SPECTRAL))
     assert record['camera']['aperture_radius_m'] == .050 / 16
+    # Studio's analytical lens controls allow a 31.25 mm entrance pupil.
+    record = json.loads(housing.housing_response(json.dumps({'camera': {**CAMERA,
+        'aperture_radius_m': .03125}}).encode(), SPECTRAL))
+    assert record['camera']['aperture_radius_m'] == .03125
 
 
 def test_real_housing_http_transport_and_guards(tmp_path, monkeypatch):
