@@ -438,8 +438,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
   const autoSnapshot = () => typeof prepareExposure === "function" && snapshotToggle?.checked;
   let starting = false;
   let recordingCancel = null;
-  const hdrObservers = new Set();
-  const completedHdr = () => {
+  const hdrObservers = new Map();
+  const completedHdr = ({allowMinimized = false} = {}) => {
     const finalSelected = state.selectedFrame === null || state.frames.some(frame =>
       frame.index === state.selectedFrame && frame.hdr && frame.hdr === state.previewHdr);
     const shown = state.displayedPhoto;
@@ -447,14 +447,15 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
         !state.previewHdr || !finalSelected || !state.retouchDigest || state.retouchDigest !== state.lastDigest ||
         state.retouchDebounce || state.retouchPending || state.retouchInFlight || state.retouchError ||
         !shown || shown.digest !== state.lastDigest || shown.hdr !== state.previewHdr ||
-        shown.selectedFrame !== state.selectedFrame || state.previewMode !== "open" || $("photo-panel").hidden) return null;
+        shown.selectedFrame !== state.selectedFrame ||
+        !(state.previewMode === "open" || (allowMinimized && state.previewMode === "minimized")) || $("photo-panel").hidden) return null;
     return {id:`${state.lastDigest}:${state.previewHdr}`,
       url:`/api/marble_photo/hdr?digest=${state.lastDigest}&name=${encodeURIComponent(state.previewHdr)}`,
       revision:JSON.stringify([state.generation,state.displayToken,state.selectedFrame,state.retouchRevision]),
       complete:true,profiled:true,width:$("photo-image").width,height:$("photo-image").height,params:{...state.retouchParams},
       whiteReference:state.retouchParams.normalization === "manual" ? state.retouchParams.normalization_white : state.displayWhite};
   };
-  const notifyHdr = () => {for (const observer of hdrObservers) observer(completedHdr());};
+  const notifyHdr = () => {for (const [observer,options] of hdrObservers) observer(completedHdr(options));};
   const status = (value) => { $("photo-status").textContent = value; };
   const rodWarning=createRodBundleWarning(doc,'photo-optical-warning');
   const syncRetouchProfile = (value = null) => {
@@ -1203,7 +1204,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
   }
   return { start, stale, saved, status, sceneChanged:()=>stale(false),
     completedHdr,
-    subscribeCompletedHdr(observer) {hdrObservers.add(observer);observer(completedHdr());return ()=>hdrObservers.delete(observer);},
+    subscribeCompletedHdr(observer, options = {}) {hdrObservers.set(observer,options);observer(completedHdr(options));return ()=>hdrObservers.delete(observer);},
     applySpotAdjustment(proposal, {sourceId,sourceRevision} = {}) {
       const source = completedHdr();
       if (!source || source.id !== sourceId || source.revision !== sourceRevision)
