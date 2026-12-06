@@ -54,6 +54,16 @@ const request=JSON.parse(new TextDecoder().decode(new Uint8Array(wire,16,view.ge
 assert.deepEqual(request.fixtures,scene);
 assert.equal(request.room,undefined);
 assert.equal(request.exposure_seconds,30);
+const medium={schema:'studio.participating-medium.v1',sigma_t_m_inv:.5,
+  bounds_m:[[0,0,0],[1,1,1]],single_scattering_albedo:.8,asymmetry_g:.2,
+  kernel_radius_m:.04};
+const mediumWire=packMarblePhoto({interior:[],glass:[subject]},'a'.repeat(64),
+  {fixtures:scene,participatingMedium:medium,cameraEstimator:'native-t5',
+    surfaceTransport:'studio-pbr-mixture-v1',bounceMode:'manual'});
+const mediumView=new DataView(mediumWire);
+const mediumRequest=JSON.parse(new TextDecoder().decode(new Uint8Array(
+  mediumWire,16,mediumView.getUint32(4,true))));
+assert.deepEqual(mediumRequest.participating_medium,medium);
 // The default/inverted concentric mats use the same production face arrays as
 // preview. The photo packer preserves every triangle and both material rows.
 for(const inverted of [false,true]) {

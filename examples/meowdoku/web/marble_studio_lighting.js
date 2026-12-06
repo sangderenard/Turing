@@ -33,6 +33,7 @@ export const LIGHTING_PROFILE_FIELDS = ["key-shape", "light-x", "light-y", "ligh
   "light-table-left-strength", "table-left-filter", "light-table-right-strength", "table-right-filter", "light-under-strength", "under-filter",
   "wall-pattern", "wall-material-a", "wall-material-b", "ceiling-pattern", "ceiling-material-a", "ceiling-material-b",
   "backdrop-layers", "backdrop-material", "backdrop-sweep", "checker", "window-glass", "room-scale", "stage-programmer-enabled", "laser-haze",
+  "atmosphere-extinction", "atmosphere-albedo", "atmosphere-g",
   "key-filter-left-off","key-filter-right-off","background-filter-off","kicker-left-filter-off",
   "kicker-right-filter-off","fill-lower-filter-off","fill-upper-filter-off","table-left-filter-off",
   "table-right-filter-off","under-filter-off"];
@@ -50,7 +51,9 @@ function validateStudioLightingBase(value, fields, materialNames) {
     const el = fields[id];
     // Older profiles retain the former backdrop mounting distance.
     const v = value.controls[id] === undefined ?
-      (id.endsWith('-off') || id === 'stage-programmer-enabled' ? false : id === "room-scale" ? 1 : id === "laser-haze" ? 25 : legacy ? newFields[id] : undefined) : value.controls[id];
+      (id.endsWith('-off') || id === 'stage-programmer-enabled' ? false : id === "room-scale" ? 1 : id === "laser-haze" ? 25 :
+       id === "atmosphere-extinction" ? .5 : id === "atmosphere-albedo" ? 80 : id === "atmosphere-g" ? 20 :
+       legacy ? newFields[id] : undefined) : value.controls[id];
     if (!el) throw new Error(`Lighting control unavailable: ${id}`);
     if (el.type === "checkbox") {
       if (typeof v !== "boolean") throw new Error(`Invalid ${id}`);

@@ -1272,6 +1272,31 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                 or bounce_mode != "manual"):
             raise PhotoError("native T5 camera needs corrected RGB transport, manual bounce depth and one untiled camera")
         config["camera_estimator"] = "native-t5"
+    if "participating_medium" in value:
+        medium = value["participating_medium"]
+        if (config.get("camera_estimator") != "native-t5"
+                or not isinstance(medium, dict)
+                or set(medium) != {"schema", "sigma_t_m_inv", "bounds_m",
+                                   "single_scattering_albedo", "asymmetry_g",
+                                   "kernel_radius_m"}
+                or medium["schema"] != "studio.participating-medium.v1"):
+            raise PhotoError("participating_medium requires a native T5 Studio photo")
+        sigma = _number(medium["sigma_t_m_inv"], 0, 20, "atmosphere extinction")
+        albedo = _number(medium["single_scattering_albedo"], 0, 1, "atmosphere scattering fraction")
+        g = _number(medium["asymmetry_g"], -.99, .99, "atmosphere phase")
+        radius = _number(medium["kernel_radius_m"], .0001, 1, "atmosphere kernel radius")
+        bounds = medium["bounds_m"]
+        if (not isinstance(bounds, list) or len(bounds) != 2
+                or any(not isinstance(row, list) or len(row) != 3 for row in bounds)):
+            raise PhotoError("atmosphere bounds must be two world-space XYZ points")
+        lo = [_number(v, -1000, 1000, "atmosphere bound") for v in bounds[0]]
+        hi = [_number(v, -1000, 1000, "atmosphere bound") for v in bounds[1]]
+        if any(b <= a for a, b in zip(lo, hi)):
+            raise PhotoError("atmosphere bounds must have positive width")
+        config["participating_medium"] = {
+            "schema": medium["schema"], "sigma_t_m_inv": sigma,
+            "bounds_m": [lo, hi], "single_scattering_albedo": albedo,
+            "asymmetry_g": g, "kernel_radius_m": radius}
     return config, seconds
 
 

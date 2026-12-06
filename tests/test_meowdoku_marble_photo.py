@@ -113,6 +113,26 @@ def test_native_t5_photo_choice_survives_studio_admission(photo_payload):
     admitted = photos.decode_upload(
         _wire(digest, vertices, normals, ids, **options), store)[3]
     assert admitted['camera_estimator'] == 'native-t5'
+    medium = {'schema': 'studio.participating-medium.v1',
+              'sigma_t_m_inv': .5, 'bounds_m': [[-.5, -.5, -.5], [.5, .5, .5]],
+              'single_scattering_albedo': .8, 'asymmetry_g': .2,
+              'kernel_radius_m': .04}
+    with_medium = photos.decode_upload(
+        _wire(digest, vertices, normals, ids,
+              **{**options, 'participating_medium': medium}), store)[3]
+    assert with_medium['participating_medium'] == medium
+    for bad in ({**medium, 'bounds_m': [[0, 0, 0], [0, 1, 1]]},
+                {**medium, 'single_scattering_albedo': 2}):
+        with pytest.raises(photos.PhotoError):
+            photos.decode_upload(
+                _wire(digest, vertices, normals, ids,
+                      **{**options, 'participating_medium': bad}), store)
+    with pytest.raises(photos.PhotoError, match='requires a native T5'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids,
+                  **{**{key: value for key, value in options.items()
+                       if key != 'camera_estimator'},
+                     'participating_medium': medium}), store)
     for changes in ({'bounce_mode': 'auto'}, {'transport': 'fixed:1'},
                     {'orbit_frames': 8}):
         with pytest.raises(photos.PhotoError):

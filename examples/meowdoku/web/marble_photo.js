@@ -232,6 +232,8 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
     config.exposure_iso=options.exposureIso??100;
     config.highlight_clip_percent=options.highlightClipPercent??0;
   }
+  if (options.cameraEstimator==='native-t5' && options.participatingMedium !== undefined)
+    config.participating_medium=structuredClone(options.participatingMedium);
   if (!Number.isFinite(config.exposure_seconds) || config.exposure_seconds<.1 || config.exposure_seconds>3600 ||
       !Number.isInteger(config.exposure_substeps) || config.exposure_substeps<Math.ceil(config.exposure_seconds*10-1e-9) ||
       config.exposure_substeps>216000) throw new RangeError("Exposure substeps must give dt <= 0.1 s and total at most 216000.");
@@ -1015,6 +1017,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     const subjectCenter = scene?.object_center_m ?? OBJECT_CENTER;
     const sceneOptions = $("photo-camera").value === "studio" ? scene :
       {fixtures: scene?.fixtures, lights: scene?.lights, object_center_m: subjectCenter,
+        participatingMedium: scene?.participatingMedium,
         camera: {eye_m: subjectCenter.map((v,i)=>[0,0,.07][i]+(v-OBJECT_CENTER[i])), target_m: subjectCenter}};
     if (state.jobDigest) throw new Error("An exposure is already running. Wait for it to finish or use Cancel exposure.");
     const objectDigest = state.objectDigest;

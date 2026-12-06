@@ -119,10 +119,23 @@ let objectAutosave=null, savedObjectSnapshot=null, objectKey="", objectEditQueue
 // real NEE sources directly from `fixtures`' own emissive PBR geometry
 // below (matching exposure_render_demo.py's canonical _build_tracer_scene
 // pattern for its "orbiters" emissive-sphere demo) -- one source of truth.
+function studioParticipatingMedium(saved=false,channel="exposure") {
+  const sigma=Number(studioControlValue("atmosphere-extinction",channel)??0);
+  if(sigma===0)return undefined;
+  const albedo=Number(studioControlValue("atmosphere-albedo",channel)??0)/100;
+  const g=Number(studioControlValue("atmosphere-g",channel)??0)/100;
+  const room=studioRoomBounds(studioRoomScale(channel),studioFloorDrop(channel));
+  const unitM=studioSubjectTransform(saved,channel).unitM;
+  const point=(x,y,z)=>[x,y,z].map((v,i)=>OBJECT_CENTER[i]+v*unitM);
+  return {schema:"studio.participating-medium.v1",sigma_t_m_inv:sigma,
+    bounds_m:[point(room.leftX,room.floorY,room.backZ),point(room.rightX,room.ceilingY,room.frontZ)],
+    single_scattering_albedo:albedo,asymmetry_g:g,kernel_radius_m:.04};
+}
 const currentCameraOptions = (snapshot = false, {usePhotoCamera=true,timedExposure=false}={}) => ({
   ...studioPhotoCamera(!snapshot,{usePhotoCamera}),
   object_center_m: studioPhotoSubjectCenter(!snapshot),
   fixtures: sceneForPhoto(!snapshot,{timedExposure}),
+  participatingMedium: studioParticipatingMedium(!snapshot,"exposure"),
 });
 const exposureClock={active:false,dt:0,modelNow:0,waiters:[],
   begin(dt){this.active=true;this.dt=dt;this.modelNow=sim.runtime?.last??performance.now()/1000;},
@@ -2577,8 +2590,15 @@ async function frame(now=0) {
     // Decorative Phong particulate ribbons follow the placed Machine laser
     // face and its live emission row. They never enter native photo fixtures.
     if(!simOn&&!replacingScene&&laserRibbons){
-      const haze=Number(studioControlValue('laser-haze')??25)/100;
-      const hazeOut=$("laser-haze-out");if(hazeOut)hazeOut.textContent=`${Math.round(haze*100)}%`;
+      const sigma=Number(studioControlValue('atmosphere-extinction')??0);
+      const albedo=Number(studioControlValue('atmosphere-albedo')??0)/100;
+      const g=Number(studioControlValue('atmosphere-g')??0)/100;
+      const previewGain=Number(studioControlValue('laser-haze')??25)/100;
+      const haze=(1-Math.exp(-sigma*albedo*2))*previewGain;
+      const extinctionOut=$("atmosphere-extinction-out");if(extinctionOut)extinctionOut.textContent=`${sigma.toFixed(1)} m⁻¹`;
+      const albedoOut=$("atmosphere-albedo-out");if(albedoOut)albedoOut.textContent=`${Math.round(albedo*100)}%`;
+      const gOut=$("atmosphere-g-out");if(gOut)gOut.textContent=g.toFixed(2);
+      const hazeOut=$("laser-haze-out");if(hazeOut)hazeOut.textContent=`${Math.round(previewGain*100)}%`;
       laserRibbons.draw({emitters:displayedOpticsEmitters,pbr:tables.pbr.data,
         stride:tables.pbr.table.floats_per_record,haze,unitM:subject.unitM,
         mvp:multiply(faceRotation?faceProjection:cameraProjection,faced(view)),
