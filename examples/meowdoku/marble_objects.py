@@ -195,7 +195,12 @@ class Store:
             path = self.directory / f"{digest}.json"
             if path.exists():
                 return {"digest": digest, "duplicate": True}
-            if len(self.entries()) >= MAX_ENTRIES:
+            # Every listed entry comes from a digest-named JSON file. Until
+            # there are enough candidates to fill the library, the costly
+            # imported-OBJ verification in entries() cannot affect this check.
+            candidates = sum(1 for item in self.directory.glob("*.json")
+                             if _DIGEST.fullmatch(item.stem))
+            if candidates >= MAX_ENTRIES and len(self.entries()) >= MAX_ENTRIES:
                 raise ObjectError("marble object library is full")
             temp = self.directory / f".{digest}.{os.getpid()}.tmp"
             try:

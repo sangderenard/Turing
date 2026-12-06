@@ -49,6 +49,40 @@ def test_immutable_store_roundtrip_and_source_digest(tmp_path):
         raise AssertionError("tampered object was accepted")
 
 
+def test_new_save_only_scans_library_when_capacity_is_possible(tmp_path, monkeypatch):
+    monkeypatch.setattr(M, "MAX_ENTRIES", 2)
+    store = M.Store(tmp_path / "objects")
+    entries = store.entries
+    scans = 0
+
+    def counted_entries():
+        nonlocal scans
+        scans += 1
+        return entries()
+
+    monkeypatch.setattr(store, "entries", counted_entries)
+    store.put(example())
+    assert scans == 0
+
+    # A digest-named but unreadable record forces the exact entries() check;
+    # it must not consume a slot in the two-object library.
+    (store.directory / ("a" * 64 + ".json")).write_text("{}", encoding="utf-8")
+    second = example()
+    second["physical"]["sim-mu"] = 0.4
+    store.put(second)
+    assert scans == 1
+
+    third = example()
+    third["physical"]["sim-mu"] = 0.5
+    try:
+        store.put(third)
+    except M.ObjectError as error:
+        assert "library is full" in str(error)
+    else:
+        raise AssertionError("a full object library accepted another version")
+    assert scans == 2
+
+
 def test_library_routes_save_list_and_load(tmp_path):
     web = tmp_path / "build" / "meowdoku" / "web"
     web.mkdir(parents=True)
