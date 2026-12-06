@@ -48,7 +48,7 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat} from "./marble_optics_station.js";
 import {createLaserRibbonRenderer} from "./marble_laser_ribbons.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
@@ -430,6 +430,7 @@ let shopOpaque=null,shopGlass=null,shopTransparentFaces=[],shopMeshKey=null,shop
 let studioOrbitTarget=[0,0,0];
 let freeCameraEye=null;
 let studioWalker=null,studioWalkRevision=null,studioWalkLastFrame=0;
+let syncStudioCameraButtons=()=>{};
 function controlledStudioPose(target=studioOrbitTarget) {
   const raw=$('studio-camera-height')?.value;
   return studioCameraPose({yaw,pitch,distance,target,freeEye:freeCameraEye,
@@ -1228,7 +1229,13 @@ function mountStageProgrammer() {
 function studioSubjectTransform(saved = false, channel = saved ? "exposure" : "studio") {
   const radiusMm = saved && savedPhotoRadius !== null ? savedPhotoRadius * 1000 : Number($("radius-mm").value);
   const table=studioTableState(channel);
-  return studioScaleTransform(studioRenderState(channel)?.scale ?? studioLighting?.scale?.getState() ?? defaultStudioScale(),radiusMm,table.enabled,table.relief);
+  const transform=studioScaleTransform(studioRenderState(channel)?.scale ?? studioLighting?.scale?.getState() ?? defaultStudioScale(),radiusMm,table.enabled,table.relief);
+  const station=opticsStationState(channel);
+  if(station&&opticsParts.size){
+    const seat=opticsSubjectSeat(station,opticsParts,{bounds:studioRoomBounds(studioRoomScale(channel),studioFloorDrop(channel)),table,unitM:transform.unitM});
+    if(seat)transform.subjectCenter=seat.center;
+  }
+  return transform;
 }
 function studioPreviewSubjectTransform() {
   try {lastPreviewSubjectTransform = studioSubjectTransform();}
@@ -1881,6 +1888,23 @@ function controls() {
       liveRay?.cameraChanged();
     } catch (error) {photo.status(error.message);}
   });
+  const cameraModeButtons=[...document.querySelectorAll('[data-studio-camera]')];
+  syncStudioCameraButtons=()=>{
+    const mode=$('studio-walk-mode').checked?'walk':$('studio-table-setup').checked?'plan':'orbit';
+    for(const button of cameraModeButtons)button.setAttribute('aria-pressed',String(button.dataset.studioCamera===mode));
+  };
+  for(const button of cameraModeButtons)button.addEventListener('click',()=>{
+    const mode=button.dataset.studioCamera;
+    if($('preview-engine').value!=='visual'){$('preview-engine').value='visual';$('preview-engine').dispatchEvent(new Event('change',{bubbles:true}));}
+    if($('studio-walk-mode').checked){$('studio-walk-mode').checked=false;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));}
+    $('studio-table-setup').checked=mode==='plan';
+    if(mode==='orbit'||mode==='plan'){
+      $('studio-orbit-lock').checked=true;$('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    if(mode==='walk'){$('studio-walk-mode').checked=true;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));}
+    syncStudioCameraButtons();
+  });
+  syncStudioCameraButtons();
   $('studio-orbit-lock').addEventListener('change',()=>{
     if($('studio-orbit-lock').checked)freeCameraEye=null;
     else {
@@ -2147,6 +2171,7 @@ async function frame(now=0) {
   let dofActive=false,secondaryActive=false;
   // The table setup view is an orthographic preview: no lens/DOF pass, no ray field, never while recording.
   const tableSetupPreview=!!$('studio-table-setup')?.checked&&$("preview-engine").value!=="particle"&&!phongCapture.lockstep&&!phongCapture.trackingLens;
+  syncStudioCameraButtons();
   const ordinaryPrimary=P;
   const wantsSecondary=!!(!tableSetupPreview&&P&&interior&&secondaryField&&lightField?.hasResponses&&lightField?.hasReceivers&&$("phong-field-secondary")?.checked&&photo.lensProjection()==="rectilinear");
   const recordingLens=phongCapture.trackingLens;

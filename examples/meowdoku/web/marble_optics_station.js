@@ -22,6 +22,17 @@ const finite=v=>typeof v==='number'&&Number.isFinite(v);
 const clone=v=>JSON.parse(JSON.stringify(v));
 
 export function defaultOpticsStation(){return {version:1,bench:false,parts:[]};}
+export function freshOpticsStation(){return {version:1,bench:false,parts:[{id:'subject-gimbal',part:'gimbal-mount',enabled:true,support:'table',mount:null,x:0,z:0,yaw:0,level:1}]};}
+
+/** The authored subject rides the Machine's named payload seat when present. */
+export function opticsSubjectSeat(value,catalogue,placement){
+  const mount=validateOpticsStation(value).parts.find(p=>p.id==='subject-gimbal'&&p.enabled&&p.part==='gimbal-mount');
+  if(!mount||!placement.table.enabled)return null;
+  const placed=opticsPlacements(value,catalogue,placement).find(p=>p.part.id===mount.id);
+  const seat=placed?.entry.ports.find(p=>p.port_role==='payload-seat');
+  if(!seat)throw Error('The subject gimbal has no payload seat in the Machine catalogue');
+  return {center:opticsWorldPoint(placed,seat.position),radiusM:seat.radius_m};
+}
 
 /** Structure only; catalogue membership is checked where the catalogue is. */
 export function validateOpticsStation(value){
@@ -133,6 +144,13 @@ export function opticsEmitterAllocations(value,firstRow){
   return validateOpticsStation(value).parts.map((p,i)=>({partId:p.id,materialId:firstRow+i,groupId:firstRow+i}));
 }
 
+export function opticsFootprintRadius(entry){
+  let radius=0;const vertices=entry.vertices;
+  for(let i=0;i<vertices.length;i+=3)radius=Math.max(radius,Math.hypot(vertices[i],vertices[i+2]));
+  for(const body of entry.bodies)for(const point of body.optic?.vertices_m??[])radius=Math.max(radius,Math.hypot(point[0],point[2]));
+  return radius;
+}
+
 /** The part standing on the product table under a table-plane point (Studio
  * units), for arranging in the table setup view: the point lies within the
  * part's own footprint radius (its mesh, or its optic, about its origin). */
@@ -141,9 +159,7 @@ export function opticsTablePartAt(value,catalogue,[x,z],unitM){
   for(const p of validateOpticsStation(value).parts){
     if(!p.enabled||p.support!=='table')continue;
     const entry=catalogue.get(p.part);if(!entry)continue;
-    let r=0;const v=entry.vertices;
-    for(let i=0;i<v.length;i+=3)r=Math.max(r,Math.hypot(v[i],v[i+2]));
-    for(const b of entry.bodies)for(const q of b.optic?.vertices_m??[])r=Math.max(r,Math.hypot(q[0],q[2]));
+    const r=opticsFootprintRadius(entry);
     const d=Math.hypot(x-p.x,z-p.z);
     if(d<=r/unitM&&(!best||d<best.d))best={id:p.id,d};
   }
@@ -312,9 +328,9 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048}={}){
   const doc=container.ownerDocument;
-  let state=defaultOpticsStation(),serial=0;const owned=new Set();
+  let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;const owned=new Set(),placementModes=new Map();
   const el=(tag,id,text)=>{const n=doc.createElement(tag);if(id){n.id=id;owned.add(id);}if(text)n.textContent=text;return n;};
   const benchLabel=el('label');const bench=el('input','optics-bench-enabled');bench.type='checkbox';
   benchLabel.append(bench,' Optics bench in the front-left corner (parts wait here)');
@@ -323,7 +339,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{})
   const add=el('button','optics-add','Take from the parts pile');add.type='button';
   const status=el('p','optics-status');status.setAttribute('role','status');
   const rows=el('div','optics-rows');
-  const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. Each waits on the bench until you put it on the product table (X/Z in Studio units, yaw in degrees) or on another part\'s post or deck. Each laser output pot sets the gain of its named emission profile in Phong and ray photos (1 is nominal, 0 is off); the number field accepts gains above the 10× pot travel. Patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
+  const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. A fresh Studio table holds the subject in a movable gimbal. New parts wait on the bench until placed on the product table or another part\'s post or deck. Table placement offers free X/Z, polar position around the subject, and side-by-side footprint placement; yaw turns the part. Each laser output pot sets the gain of its named emission profile in Phong and ray photos (1 is nominal, 0 is off); the number field accepts gains above the 10× pot travel. Patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
   container.append(benchLabel,pick,add,status,rows,help);
   const commit=(next,focus)=>{
     try{const valid=validateOpticsStation(next);state=valid;render();onChange();if(focus)doc.getElementById(focus)?.focus?.();}
@@ -353,8 +369,44 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{})
         commit(next,`${prefix}-support`);
       });
       supportLabel.append(support);row.append(supportLabel);
+      const mode=p.support==='table'?(placementModes.get(p.id)??'free'):'free';
+      if(p.support==='table'){
+        const modeLabel=el('label',null,'Placement mode'),modeSelect=el('select',`${prefix}-placement-mode`);
+        for(const [value,label] of [['free','Free X/Z'],['polar','Polar around subject'],['adjacent','Stick beside a part']]){
+          const option=el('option',null,label);option.value=value;modeSelect.append(option);
+        }
+        modeSelect.value=mode;modeSelect.addEventListener('change',()=>{placementModes.set(p.id,modeSelect.value);render();doc.getElementById(`${prefix}-placement-mode`)?.focus?.();});
+        modeLabel.append(modeSelect);row.append(modeLabel);
+        if(mode==='polar'){
+          const subject=state.parts.find(q=>q.id==='subject-gimbal'&&q.enabled&&q.support==='table');
+          const center=[subject?.x??0,subject?.z??0],dx=p.x-center[0],dz=p.z-center[1];
+          for(const [axis,label,value] of [['arc','Arc from +Z (deg)',Math.atan2(dx,dz)*180/Math.PI],['radius','Radius (Studio units)',Math.hypot(dx,dz)]]){
+            const polarLabel=el('label',null,label),input=el('input',`${prefix}-polar-${axis}`);input.type='number';input.step='any';input.value=String(Number(value.toFixed(3)));
+            input.addEventListener('change',()=>{
+              const nextValue=Number(input.value);if(!Number.isFinite(nextValue)||axis==='radius'&&nextValue<0){status.textContent='Enter a finite arc and a nonnegative radius.';return;}
+              const arc=axis==='arc'?nextValue:Math.atan2(dx,dz)*180/Math.PI,radius=axis==='radius'?nextValue:Math.hypot(dx,dz);
+              const next=clone(state);Object.assign(next.parts[index],{x:center[0]+Math.sin(arc*Math.PI/180)*radius,z:center[1]+Math.cos(arc*Math.PI/180)*radius});commit(next,`${prefix}-polar-${axis}`);
+            });polarLabel.append(input);row.append(polarLabel);
+          }
+        }
+        if(mode==='adjacent'){
+          const peers=state.parts.filter(q=>q.id!==p.id&&q.enabled&&q.support==='table');
+          const targetLabel=el('label',null,'Beside'),target=el('select',`${prefix}-adjacent-target`);
+          for(const q of peers){const option=el('option',null,q.id);option.value=q.id;target.append(option);}targetLabel.append(target);row.append(targetLabel);
+          const sideLabel=el('label',null,'Side'),side=el('select',`${prefix}-adjacent-side`);
+          for(const [value,label] of [['right','Right (+X)'],['left','Left (-X)'],['front','Front (+Z)'],['back','Back (-Z)']]){const option=el('option',null,label);option.value=value;side.append(option);}sideLabel.append(side);row.append(sideLabel);
+          const stick=el('button',`${prefix}-adjacent-stick`,'Stick beside');stick.type='button';stick.disabled=!peers.length;
+          stick.addEventListener('click',()=>{
+            const q=state.parts.find(part=>part.id===target.value),a=catalogue.get(p.part),b=catalogue.get(q?.part);
+            const unitM=getUnitM();if(!a||!b||!Number.isFinite(unitM)||unitM<=0){status.textContent='Cannot resolve the adjacent Machine footprints.';return;}
+            const spacing=(opticsFootprintRadius(a)+opticsFootprintRadius(b)) / unitM+.02;
+            const direction={right:[1,0],left:[-1,0],front:[0,1],back:[0,-1]}[side.value];
+            const next=clone(state);Object.assign(next.parts[index],{x:q.x+direction[0]*spacing,z:q.z+direction[1]*spacing});commit(next,`${prefix}-placement-mode`);
+          });row.append(stick);
+        }
+      }
       for(const [key,label] of [['x','X'],['z','Z'],['yaw','Yaw (deg)']]){
-        if(p.support==='part'&&(key==='x'||key==='z'))continue;
+        if((p.support==='part'||p.support==='table'&&mode!=='free')&&(key==='x'||key==='z'))continue;
         const l=el('label',null,label),input=el('input',`${prefix}-${key}`);input.type='number';input.step='any';input.value=String(p[key]);
         input.addEventListener('input',()=>{const v=input.value.trim()===''?NaN:Number(input.value);edit(key,v);});
         l.append(input);row.append(l);
