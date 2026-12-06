@@ -3,7 +3,7 @@ import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
 import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose} from './marble_camera_movements.js';
 import {createStudioWalk} from './marble_studio_walk.js';
-import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt,snapToGrid} from './marble_table_setup_view.js';
+import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows,studioBlackFeltMapper} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
@@ -48,7 +48,7 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementCenter,snapOpticsFootprint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
@@ -448,7 +448,57 @@ let standOpaque=null,standGlass=null,standTransparentFaces=[],standMeshKey=null;
 let shopOpaque=null,shopGlass=null,shopTransparentFaces=[],shopMeshKey=null,shopGeometry=null;
 let studioOrbitTarget=[0,0,0];
 let freeCameraEye=null;
-let studioWalker=null,studioWalkRevision=null,studioWalkLastFrame=0;
+let studioWalker=null,studioWalkRevision=null,studioWalkLastFrame=0,studioPlayerRecord=null;
+const studioMarbleInWorld=()=>studioWalker?.inventory.objectFor('studio/subject').placement.custody!=='inventory';
+let activeStudioObjectId='studio/subject';
+let activeStudioCenterCache=null;
+const activeObjectSelect=document.createElement('select');
+activeObjectSelect.id='studio-active-object';activeObjectSelect.setAttribute('aria-label','Active Studio object for orbit aim');
+activeObjectSelect.title='Orbit and aim around this placed object';
+document.querySelector('.stage-camera-modes').append(activeObjectSelect);
+const snapModeSelect=document.createElement('select');snapModeSelect.id='studio-snap-mode';
+snapModeSelect.setAttribute('aria-label','Machine placement snap mode');
+for(const [value,label] of [['center','Snap center'],['edge','Snap edge']]){
+  const option=document.createElement('option');option.value=value;option.textContent=label;snapModeSelect.append(option);
+}
+document.querySelector('.stage-camera-modes').append(snapModeSelect);
+function focusableStudioObjects(subject,subjectPosition){
+  const objects=[];
+  if(studioMarbleInWorld())objects.push({id:'studio/subject',label:'Marble',center:subjectPosition});
+  if(opticsParts.size){
+    const station=opticsStationState(),table=studioTableState();
+    const bounds=studioRoomBounds(studioRoomScale(),studioFloorDrop());
+    for(const placed of opticsPlacements(station,opticsParts,{bounds,table,unitM:subject.unitM})){
+      const {part,entry,origin}=placed;
+      const id=`studio/optics/${part.id}`;
+      if(studioWalker?.inventory.world.get(id)?.placement.custody==='inventory')continue;
+      objects.push({id,label:`${part.id} · ${entry.label}`,center:origin,placed});
+    }
+  }
+  return objects;
+}
+function activeStudioObject(subject,subjectPosition){
+  const objects=focusableStudioObjects(subject,subjectPosition);
+  if(!objects.some(object=>object.id===activeStudioObjectId))activeStudioObjectId=objects[0]?.id??null;
+  const key=objects.map(object=>`${object.id}:${object.label}`).join('|');
+  if(activeObjectSelect.dataset.key!==key){
+    activeObjectSelect.replaceChildren(...objects.map(object=>{
+      const option=document.createElement('option');option.value=object.id;option.textContent=object.label;return option;
+    }));
+    activeObjectSelect.dataset.key=key;
+  }
+  activeObjectSelect.value=activeStudioObjectId??'';
+  const selected=objects.find(object=>object.id===activeStudioObjectId)??null;
+  if(!selected?.placed)return selected;
+  const cacheKey=`${studioSceneRevision}:${selected.id}:${subject.unitM}`;
+  if(activeStudioCenterCache?.key!==cacheKey)
+    activeStudioCenterCache={key:cacheKey,center:opticsPlacementCenter(selected.placed)};
+  return {...selected,center:activeStudioCenterCache.center};
+}
+activeObjectSelect.addEventListener('change',()=>{
+  activeStudioObjectId=activeObjectSelect.value;
+  liveRay?.cameraChanged();
+});
 let syncStudioCameraButtons=()=>{};
 function controlledStudioPose(target=studioOrbitTarget) {
   const raw=$('studio-camera-height')?.value;
@@ -1332,8 +1382,82 @@ function studioWalkScene(){
   programmerFaces('studio',collect('programmer'));
   goboFaces('studio',collect('gobo'));
   opticsFaces('studio',collect('optics'));
-  return {bounds:studioRoomBounds(studioRoomScale(),studioFloorDrop()),
-    table:studioTableState(),unitM:studioSubjectTransform(false,'studio').unitM,parts};
+  const subject=studioSubjectTransform(false,'studio');
+  const bounds=studioRoomBounds(studioRoomScale(),studioFloorDrop()),table=studioTableState();
+  const station=opticsStationState(),placed=opticsParts.size?opticsPlacements(station,opticsParts,{bounds,table,unitM:subject.unitM}):[];
+  return {bounds,
+    table,unitM:subject.unitM,parts,subject,
+    player:studioPlayerRecord,objects:[
+      {identity:'studio/subject',label:'Marble',center:subject.subjectCenter,
+        semantic_owner:'studio',source_container:'studio/optics/subject-gimbal',placement:{custody:'placed'}},
+      ...placed.map(({part,entry,origin})=>({identity:`studio/optics/${part.id}`,label:entry.label,center:origin,
+        semantic_owner:'studio',source_container:part.support==='part'?`studio/optics/${part.mount}`:`studio/${part.support}`,
+        placement:{custody:'placed'}})),
+    ]};
+}
+function useStudioSceneObject({pose,inventory,scene}){
+  const status=$('studio-inventory-status'),say=text=>{status.textContent=text;return true;};
+  const reach=1.15/scene.unitM,forward=pose.target.map((v,i)=>v-pose.eye[i]);
+  const length=Math.hypot(...forward)||1,direction=forward.map(v=>v/length);
+  const aimed=(center,radius)=>{
+    const delta=center.map((v,i)=>v-pose.eye[i]),along=delta.reduce((sum,v,i)=>sum+v*direction[i],0);
+    const miss=Math.hypot(...delta.map((v,i)=>v-along*direction[i]));
+    return along>0&&along<reach&&miss<Math.max(radius,.14/scene.unitM);
+  };
+  const marble=inventory.objectFor('studio/subject');
+  const selected=inventory.selected();
+  const station=opticsStationState();
+  if(selected?.entity?.startsWith('studio/optics/')){
+    if(!scene.table.enabled)return say('Turn on the product table before placing the Machine part');
+    const travel=(TABLE_TOP_Y-pose.eye[1])/direction[1];
+    if(!(travel>0&&travel<reach))return say('Aim at the product table within reach to place the Machine part');
+    const point=pose.eye.map((v,i)=>v+direction[i]*travel);
+    const pitchMm=Number($('studio-table-grid-pitch')?.value)||25.4;
+    const partId=selected.entity.slice('studio/optics/'.length),part=station.parts.find(p=>p.id===partId);
+    const entry=opticsParts.get(part?.part);
+    if(!entry)return say('The selected Machine part is missing from the current catalogue');
+    let x,z;try{[x,z]=snapOpticsFootprint(point[0],point[2],entry,part.yaw,
+      {table:scene.table,unitMm:scene.unitM*1000,pitchMm,mode:snapModeSelect.value});}
+    catch(error){return say(error.message);}
+    if(!studioLighting.optics.updatePart(partId,{enabled:true,support:'table',mount:null,x,z}))
+      return say('The optics station rejected that placement');
+    inventory.place(selected.entity,[x,TABLE_TOP_Y,z],'studio/table');
+    activeStudioObjectId=selected.entity;
+    return say(`Placed ${selected.name} on the Plan grid at X ${x.toFixed(2)}, Z ${z.toFixed(2)}`);
+  }
+  if(selected?.entity===marble.identity){
+    const seat=opticsSubjectSeat(station,opticsParts,{bounds:scene.bounds,table:scene.table,unitM:scene.unitM});
+    if(!seat||!aimed(seat.center,Math.max(seat.radiusM/scene.unitM,.15/scene.unitM)))
+      return say('Aim at the subject gimbal within reach to seat the marble');
+    inventory.place(marble.identity,seat.center,'studio/optics/subject-gimbal');
+    studioSceneRevision++;photo.sceneChanged();liveRay?.sceneChanged();
+    return say('Seated marble in the gimbal · its identity and material are preserved');
+  }
+  if(marble.placement.custody==='placed'&&aimed(scene.subject.subjectCenter,scene.subject.subjectRadius)){
+    if(!inventory.take(marble.identity))return say('No Living Map inventory slot is free');
+    studioSceneRevision++;photo.sceneChanged();liveRay?.pendingSave('Marble in player inventory; place it before tracing');
+    return say(`Picked up marble · inventory slot ${inventory.hotbar.active_slot} · E seats it in the gimbal`);
+  }
+  for(const part of station.parts.filter(part=>part.enabled)){
+    const identity=`studio/optics/${part.id}`,object=inventory.world.get(identity);
+    if(!object||object.placement.custody!=='placed')continue;
+    if(part.id==='subject-gimbal'&&marble.placement.custody==='placed')continue;
+    if(station.parts.some(child=>child.enabled&&child.support==='part'&&child.mount===part.id))continue;
+    const faces=scene.parts.filter(item=>item.id===`optics/${part.id}`||item.id.startsWith(`optics/${part.id}/`))
+      .flatMap(item=>item.faces);
+    if(!faces.length)continue;
+    const points=faces.flatMap(face=>face.slice(0,3));
+    const low=[0,1,2].map(i=>Math.min(...points.map(p=>p[i]))),high=[0,1,2].map(i=>Math.max(...points.map(p=>p[i])));
+    const center=low.map((v,i)=>(v+high[i])/2),radius=Math.hypot(...high.map((v,i)=>(v-low[i])/2));
+    if(!aimed(center,radius))continue;
+    if(!inventory.take(identity))return say('No Living Map inventory slot is free');
+    if(!studioLighting.optics.updatePart(part.id,{enabled:false})){
+      inventory.place(identity,object.center,object.source_container);
+      return say('The optics station rejected that pickup');
+    }
+    return say(`Picked up ${object.label} · inventory slot ${inventory.hotbar.active_slot} · E places it on the Plan grid`);
+  }
+  return say('Aim at a Machine part or marble within reach · E uses the selected inventory slot');
 }
 function lightStandFacesForStudio(channel="studio",fixtureRoles,onPart) {
   return createStudioSceneGeometry(studioBuilderOptions(channel)).lightStandFaces(fixtureRoles,responsePartCallback('stand',onPart));
@@ -1423,15 +1547,15 @@ function rebuildTable() {
 // Furniture and subject glass share one world-space triangle sort. Drawing a
 // whole transparent table before/after the marble is wrong at oblique views.
 // Cache geometry until the subject transform or one of those meshes changes.
-function transparentSet(model) {
-  const key=Array.from(model).join(",");
+function transparentSet(model,includeSubject=true) {
+  const key=Array.from(model).join(",")+':'+includeSubject;
   if(sceneGlassKey!==key) {
     const normal=n=>{
       const p=[model[0]*n[0]+model[4]*n[1]+model[8]*n[2],model[1]*n[0]+model[5]*n[1]+model[9]*n[2],
         model[2]*n[0]+model[6]*n[1]+model[10]*n[2]];
       return p.map(v=>v/Math.hypot(...p));
     };
-    const faces=marbleTransparentFaces.map(face=>{
+    const faces=(includeSubject?marbleTransparentFaces:[]).map(face=>{
       const [a,b,c,id,ns,gid=0]=face;
       return copyResponseIdentity(face,[transformPoint(model,a),transformPoint(model,b),transformPoint(model,c),id,ns.map(normal),gid]);
     });
@@ -1578,6 +1702,7 @@ function buildFixtureFaces(fixtureRoles, housingMat, onPart) {
 // radius. Explicit legacy profiles retain their original photo conversion.
 let photoSceneCacheKey=null,photoSceneCacheValue=null;
 export function sceneForPhoto(saved = true,{timedExposure=false}={}) {
+  if(!studioMarbleInWorld())throw Error('Place the marble from your Living Map inventory before taking a photo');
   const builder=studioBuilderOptions("exposure",saved);
   // The exposure clock may advance through many held ticks. Compare the
   // compact scene inputs before invoking the canonical triangle builders.
@@ -1610,6 +1735,7 @@ function refreshResponseSources() {
 // use sceneForPhoto: Exposure is a separate saved profile/canonical pose. No
 // simulation selection, camera change, light edit, GPU work or ray job occurs.
 function captureCurrentStudioScene() {
+  if(!studioMarbleInWorld())throw Error('Place the marble from your Living Map inventory before capturing the Studio scene');
   const displayed=lastStudioFrame;
   if(!displayed||displayed.engine!=="visual"||!["visual","scene-physics"].includes($("preview-engine").value))
     throw new Error("Current-scene capture needs a displayed Studio scene, not the compiled toy course");
@@ -1627,6 +1753,7 @@ function captureCurrentStudioScene() {
       checkerboardFaces("studio",collect("room"));backdropRollFaces("studio",collect("backdrop"));
     }
     tableFaces("studio",collect("table"));programmerFaces("studio",collect("programmer"));goboFaces("studio",collect("gobo"));
+    opticsFaces("studio",collect("optics"));
     buildFixtureFaces(displayed.fixtureRoles,FIXTURE_HOUSING_MAT,collect("fixture"));
     lightStandFacesForStudio("studio",displayed.fixtureRoles,collect("stand"));
     backdropSupportFacesForStudio("studio",collect("backdrop-holder"));
@@ -1932,16 +2059,19 @@ function controls() {
     }
     $('photo-camera').value='studio';liveRay?.cameraChanged();
   });
-  $('studio-walk-mode').addEventListener('change',()=>{
+  $('studio-walk-mode').addEventListener('change',async()=>{
     const box=$('studio-walk-mode'),status=$('studio-walk-status');
     try{
       if(!box.checked){studioWalker?.disable();studioWalkLastFrame=0;
         document.querySelector('.stage-note').textContent='Drag to turn · scroll to zoom · hold D-pad to tilt the physical course';return;}
       if($('preview-engine').value!=='visual')
         throw Error('Choose Visual preview before walking in the Studio room');
-      if(!studioWalker)studioWalker=createStudioWalk({canvas,scene:studioWalkScene,
+      if(!studioWalker)studioWalker=createStudioWalk({canvas,scene:studioWalkScene,onUse:useStudioSceneObject,
         onStatus:message=>{status.textContent=message;}});
       studioWalker.refresh();studioWalkRevision=studioSceneRevision;
+      status.textContent='Loading the Living Map compiled physics product…';
+      await studioWalker.ready;
+      if(!box.checked)return;
       studioWalker.enable();studioWalkLastFrame=performance.now();$('studio-table-setup').checked=false;
       document.querySelector('.stage-note').textContent='WASD to walk · mouse to look · Shift to run · Escape to release';
       liveRay?.cameraChanged();photo.sceneChanged();
@@ -2033,7 +2163,7 @@ function controls() {
   };
   canvas.addEventListener("pointerdown",event=>{
     if(event.pointerType==="mouse"&&event.button!==0)return;
-    if(studioWalker?.active){studioWalker.enable();event.preventDefault();return;}
+    if(studioWalker?.active){if(studioWalker.captured)studioWalker.use();else studioWalker.enable();event.preventDefault();return;}
     if(lastStudioFrame?.engine==='visual'&&studioControlValue('stage-programmer-enabled','studio')){
       const rect=canvas.getBoundingClientRect();
       const key=pickStageProgrammer(lastStudioFrame,
@@ -2048,6 +2178,7 @@ function controls() {
       const point=tableSetupPointAt(tableSetup.view,(event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height);
       const id=opticsTablePartAt(opticsStationState(),opticsParts,point,studioSubjectTransform().unitM);
       if(id){
+        activeStudioObjectId=`studio/optics/${id}`;
         opticsDrag={pointerId:event.pointerId,id};
         event.preventDefault();try{canvas.setPointerCapture(event.pointerId);}catch(_){}
         return;
@@ -2064,9 +2195,15 @@ function controls() {
     if(opticsDrag?.pointerId===event.pointerId&&tableSetup.view){
       const rect=canvas.getBoundingClientRect();
       const [x,z]=tableSetupPointAt(tableSetup.view,(event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height);
-      const [sx,sz]=snapToGrid(x,z,{table:studioTableState(),unitMm:studioSubjectTransform().unitM*1000,
-        pitchMm:Number($('studio-table-grid-pitch')?.value)||25.4});
-      studioLighting.optics.placeOnTable(opticsDrag.id,sx,sz);
+      const part=opticsStationState().parts.find(candidate=>candidate.id===opticsDrag.id);
+      const entry=opticsParts.get(part?.part);
+      if(!entry)throw Error(`${opticsDrag.id}: no Machine catalogue entry`);
+      try{
+        const [sx,sz]=snapOpticsFootprint(x,z,entry,part.yaw,{table:studioTableState(),
+          unitMm:studioSubjectTransform().unitM*1000,
+          pitchMm:Number($('studio-table-grid-pitch')?.value)||25.4,mode:snapModeSelect.value});
+        studioLighting.optics.placeOnTable(opticsDrag.id,sx,sz);
+      }catch(error){$('optics-status').textContent=error.message;}
       event.preventDefault();return;
     }
     if(!cameraPointers.has(event.pointerId))return;
@@ -2143,7 +2280,7 @@ async function frame(now=0) {
       studioWalkLastFrame=now;
       for(let remaining=elapsed;remaining>0;){const step=Math.min(.025,remaining);studioWalker.step(step);remaining-=step;}
       const eye=studioWalker.pose().eye.map(value=>(value*studioSubjectTransform(false,'studio').unitM).toFixed(2));
-      $('studio-walk-status').textContent=`${studioWalker.captured?'Walking':'Released · click the preview to resume'} · position ${eye.join(', ')} m (X, Y, Z) · WASD, mouse look, Shift to run, Escape to release`;
+      $('studio-walk-status').textContent=`${studioWalker.captured?'Walking':'Released · click the preview to resume'} · position ${eye.join(', ')} m (X, Y, Z) · slot ${studioWalker.inventory.hotbar.active_slot??'none'}: ${studioWalker.inventory.selected()?.name??'empty'} · WASD, mouse look, E use, 1–0 slots, Escape release`;
     }
   }
   if(exposureClock.active)exposureClock.modelNow+=dt;
@@ -2222,7 +2359,8 @@ async function frame(now=0) {
     // including player/chase mode. Saved photo-camera controls stay unchanged.
     const roll=rollState?rotateQuaternion(rollState.orientation):identity();
     const subjectPosition=studioDisplayedSubjectCenter(subject,rollState?.position??null);
-    if(!simOn)studioOrbitTarget=importedSceneAsset?[...sceneGeometry().frame.center]:[...subjectPosition];
+    if(!simOn)studioOrbitTarget=importedSceneAsset?[...sceneGeometry().frame.center]:
+      [...(activeStudioObject(subject,subjectPosition)?.center??subjectPosition)];
     let object=multiply(translate3(...subjectPosition),multiply(roll,scale3(subject.subjectRadius)));
     const angle=previewMotionAngle($("preview-motion").value,+$("preview-hz").value,+$("preview-phase").value,+$("preview-arc").value,sceneNow/1000);
     const axis=$("preview-axis").value;
@@ -2538,7 +2676,7 @@ async function frame(now=0) {
     if(!replacingScene&&shopOpaque?.count)drawOpaqueMesh(shopOpaque,view,true);
     integer(P,"uEnableEmissionDirect",0);
     setTransform(mv);
-    if(haveParticle) for(const model of simOn?particleObjects:[object]) {
+    if(haveParticle&&(simOn||studioMarbleInWorld())) for(const model of simOn?particleObjects:[object]) {
       const modelView=simOn?multiply(view,model):mv;
       setTransform(modelView);
       gl.disable(gl.BLEND);gl.depthMask(true);
@@ -2550,6 +2688,9 @@ async function frame(now=0) {
         drawGlassMesh(transparentSet(multiply(object,preview)),view);
       } else drawGlassMesh(glass,modelView,true,simOn?null:"subject");
     }
+    if(!simOn&&!studioMarbleInWorld()&&
+       (tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||importedSceneTransparentFaces.length))
+      drawGlassMesh(transparentSet(multiply(object,preview),false),view);
     if(simOn&&sim.cageGlass) {
       setTransform(multiply(view,caseM));gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
       drawGlassMesh(sim.cageGlass,multiply(view,caseM),false);
@@ -2678,6 +2819,7 @@ async function boot() {
     loading?.initializing("Marble Studio shaders and materials");
     shopEmissionProfiles=assets.emitterProfiles;
     opticsParts=opticsCatalogue(assets.lightTableParts);
+    studioPlayerRecord=assets.studioPlayer;
     ids=assets.material_index || {};
     glyphMeshes=assets.meshes||{};
     for (const name of ["marble_clear_glass","marble_milk_glass","marble_cat_eye_blue","marble_cat_eye_green","marble_cat_eye_amber"])

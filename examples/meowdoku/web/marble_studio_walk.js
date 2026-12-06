@@ -3,11 +3,10 @@
 // incumbent Living Map controller owns movement, look and actor state.
 import {
   createLivingMapControlState,createLivingMapWalkController,
-  LIVING_MAP_VIEWPORT_BINDINGS,LIVING_MAP_VIEWPORT_POLICY_DEFAULTS,
-  LIVING_MAP_INPUT_CONTRACT,
 } from './living_map_walk_controls.js';
+import {createStudioInventory} from './marble_studio_inventory.js';
+import {createLivingMapPhysicsStepper,instantiateLivingMapPhysics} from './living_map_world_physics.js';
 
-const moveActions=new Set(['move-forward','move-backward','strafe-left','strafe-right','run','look']);
 const unsupported=name=>()=>{throw Error(`Studio walk has no ${name} action`);};
 const boundsOf=faces=>{
   const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
@@ -30,7 +29,7 @@ export function studioWalkColliders({bounds,parts=[]}){
   }
   return colliders;
 }
-export function createStudioWalk({canvas,scene,onStatus=()=>{}}){
+export function createStudioWalk({canvas,scene,onStatus=()=>{},onUse=()=>false}){
   let setup=scene();
   const makeBody=()=>{
     const {bounds,table,unitM}=setup;
@@ -45,19 +44,34 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{}}){
     return {eyeHeight,radius,start:[0,bounds.floorY+eyeHeight,z]};
   };
   const body=makeBody(),actorId='studio/player';
-  const policy={identity:'studio/walk',actor:actorId,...structuredClone(LIVING_MAP_VIEWPORT_POLICY_DEFAULTS),
-    bindings:structuredClone(LIVING_MAP_VIEWPORT_BINDINGS.filter(b=>moveActions.has(b.action))),
-    move_speed:1.65/setup.unitM,run_multiplier:2};
+  if(setup.player?.control_policy?.actor!==actorId)
+    throw Error('Studio walk needs its exported Living Map player');
+  const policy={...structuredClone(setup.player.control_policy),move_speed:1.65/setup.unitM,
+    jump_speed:3.6/setup.unitM};
   const model={viewer:{camera:{eye_height:body.eyeHeight,collision_radius:body.radius},
     control_policy:policy},document_geometry:{},
-    input_contract:{...structuredClone(LIVING_MAP_INPUT_CONTRACT),
-      commands:LIVING_MAP_INPUT_CONTRACT.commands.filter(c=>c.action==='back')}};
+    input_contract:structuredClone(setup.player.input_contract)};
+  const inventory=createStudioInventory(setup.player,setup.objects);
   const state=createLivingMapControlState(model);
   const entityState=new Map([[actorId,{worldPosition:[...body.start],velocity:[0,0,0],facing:[0,-1,0]}]]);
+  const product=setup.player.physics;
+  if(product?.program?.schema!=='abstract-ui-symbolic-world-physics-v0')
+    throw Error('Studio walk needs the Living Map compiled physics program');
   const physicsRuntime={verticalVelocity:0,grounded:true,supportSuppressedUntil:0,
-    parameters:new Map([['radius',body.radius]]),instance:null,plugin:null};
+    parameters:new Map(product.program.parameters.map(parameter=>[parameter.name,parameter.default])),
+    instance:null,plugin:product.plugin};
+  const setRoomPhysics=()=>{
+    const {bounds,unitM}=setup,p=physicsRuntime.parameters;
+    for(const [name,value] of Object.entries({radius:body.radius,gravity_y:-9.81/unitM,
+      minimum_x:bounds.leftX,maximum_x:bounds.rightX,
+      minimum_y:bounds.floorY+body.eyeHeight-body.radius,maximum_y:bounds.ceilingY,
+      minimum_z:bounds.backZ,maximum_z:bounds.frontZ}))p.set(name,value);
+  };
+  setRoomPhysics();
   const shaderViewer={element:canvas,canvas,mapElement:null,active:false,shaderOnly:false,
     geometry:[],colliders:studioWalkColliders(setup),inhabitedCameraFacing:[0,0,-1]};
+  const runCompiledPhysicsState=createLivingMapPhysicsStepper({physicsRuntime,shaderViewer});
+  const ready=instantiateLivingMapPhysics(product.plugin).then(instance=>{physicsRuntime.instance=instance;});
   const controlFocus={mode:'game',dialogue:null};
   const context={model,viewportControls:state,shaderViewer,entityState,physicsRuntime,
     portalRuntime:{transits:new Map()},mobileControlState:{move:[0,0],look:[0,0],touchLookSpeed:2.4},
@@ -66,16 +80,24 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{}}){
     latestControlInput:{position:null},primaryActionState:{down:false},secondaryActionState:{down:false},
     navigator,document,performance,
     setShaderOnlyMode:unsupported('shader-only'),closeToolDialogue:unsupported('dialogue'),
-    selectHotbarSlot:unsupported('hotbar'),cycleActiveToolMode:unsupported('tool mode'),
+    selectHotbarSlot:number=>{inventory.selectSlot(number);onStatus(`Inventory slot ${number} · ${inventory.selected()?.name??'empty'}`);},
+    cycleActiveToolMode:unsupported('tool mode'),
     clearActiveVehicle:unsupported('vehicle'),setActiveVehicle:unsupported('vehicle'),
-    closeSceneContextMenu:()=>{},beginViewportPrimary:unsupported('primary'),
-    endViewportPrimary:unsupported('primary'),beginViewportSecondary:unsupported('secondary'),
+    closeSceneContextMenu:()=>{},
+    forwardControlAction:command=>{if(command.action==='interact')onUse({pose:pose(),inventory,scene:setup});},
+    beginViewportPrimary:()=>{if(!context.primaryActionState.down){context.primaryActionState.down=true;onUse({pose:pose(),inventory,scene:setup});}},
+    endViewportPrimary:()=>{context.primaryActionState.down=false;},beginViewportSecondary:unsupported('secondary'),
     endViewportSecondary:unsupported('secondary'),respawnViewportActor:()=>{state.position=[...body.start];},
     controlVehicleTransmission:unsupported('vehicle'),controlVehicleAuxiliary:unsupported('vehicle'),
     controlVehicleFuelIgnition:unsupported('vehicle'),cancelEntityNavigation:()=>{},
     updateActiveVehicle:unsupported('vehicle'),requestRepresentationTransition:unsupported('transition'),
-    sampleContactSurface:()=>null,reservePhysicsSnapshotSlot:unsupported('physics worker'),
-    runCompiledPhysicsState:unsupported('compiled physics'),
+    sampleContactSurface:(_x,_z,previousFoot,nextFoot,verticalVelocity,reach=.08)=>{
+      const floor=setup.bounds.floorY;
+      if(verticalVelocity>.2||previousFoot<floor-reach||nextFoot>floor+reach)return null;
+      return {supported:true,height:floor,gradient:[0,0],normal:[0,1,0],
+        identity:'room/floor',runtimePartId:0};
+    },reservePhysicsSnapshotSlot:unsupported('physics worker'),
+    runCompiledPhysicsState,
   };
   const walk=createLivingMapWalkController(context),detach=walk.attach({keyboard:document,pointer:document,element:canvas,host:window});
   let active=false;
@@ -88,13 +110,17 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{}}){
   return {
     get active(){return active;},
     get captured(){return state.highlighted;},
+    inventory,
+    ready,
     pose,
-    enable(){active=true;walk.requestViewportControls();onStatus('Walking in the Studio room · WASD, mouse look, Shift to run, Escape to release');},
+    use(){return onUse({pose:pose(),inventory,scene:setup});},
+    enable(){if(!physicsRuntime.instance)throw Error('Living Map physics is still loading');
+      active=true;walk.requestViewportControls();onStatus('Walking in the Studio room · WASD, mouse look, Shift to run, Escape to release');},
     disable(){active=false;walk.setViewportControlHighlight(false);onStatus('Studio walk stopped');},
-    step(dt){if(active)walk.updateViewportControls(dt);},
+    step(dt){if(active){walk.updateViewportControls(dt);walk.stepCompiledWorldPhysics(dt);}},
     refresh(){const next=scene();if(next.unitM!==setup.unitM)
       throw Error('Studio scale changed; leave walk mode before changing the player body');
-      setup=next;shaderViewer.colliders=studioWalkColliders(setup);},
+      setup=next;inventory.syncObjects(setup.objects);shaderViewer.colliders=studioWalkColliders(setup);setRoomPhysics();},
     dispose(){active=false;detach();},
   };
 }
