@@ -1941,16 +1941,18 @@ class PhotoJobs:
                            "--out", str(directory), "--seconds", str(seconds),
                            "--native-module-dir", str(self.spectral_root),
                            "--avi-writer-root", str(Path(__file__).resolve().parents[2])]
-                worker_env=None
+                # The service interpreter intentionally lacks torch. Optical aperture
+                # graphs use Spectral's existing AbstractTensor substrate in the worker.
+                worker_env=dict(os.environ,SPECTRAL_TENSOR_BACKEND="abstract")
                 client_join=None
                 if config.get("client_intersections"):
                     from meowdoku.client_ray_relay import RelayError
                     try:
                         secret=client_bridge.register(digest,owners[0])
                         self.client_bridge=client_bridge
-                        worker_env=dict(os.environ,MEOWDOKU_RAY_BRIDGE_URL=bridge_url,
-                                        MEOWDOKU_RAY_BRIDGE_JOB=digest,MEOWDOKU_RAY_BRIDGE_SECRET=secret,
-                                        MEOWDOKU_RAY_BRIDGE_CA=str(bridge_ca or ""))
+                        worker_env.update(MEOWDOKU_RAY_BRIDGE_URL=bridge_url,
+                                          MEOWDOKU_RAY_BRIDGE_JOB=digest,MEOWDOKU_RAY_BRIDGE_SECRET=secret,
+                                          MEOWDOKU_RAY_BRIDGE_CA=str(bridge_ca or ""))
                         client_join=client_bridge.join(digest,owners[0])
                     except RelayError as error:
                         raise PhotoError(str(error),error.status) from error
