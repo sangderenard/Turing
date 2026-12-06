@@ -36,6 +36,11 @@ assert.throws(()=>meterImage(new Uint8ClampedArray(4),2,2),/Invalid image/);
 close(eyeError({centre:EYE_MIDDLE_GREY/4,highlight:.2,clipped:0}),2,'two stops dark');
 close(eyeError({centre:EYE_MIDDLE_GREY/4,highlight:.5,clipped:0}),1,'opening stops where highlights reach white');
 close(eyeError({centre:EYE_MIDDLE_GREY,highlight:1,clipped:.1}),-Math.log2(.1/(1-EYE_HIGHLIGHT_PERCENTILE)),'clipping closes');
+close(eyeError({centre:EYE_MIDDLE_GREY,highlight:.8,clipped:.1},0,20),0,'a 20 percent hot allowance keeps the room exposure');
+close(eyeError({centre:EYE_MIDDLE_GREY,highlight:.8,clipped:.1},0,1),-Math.log2(10),'one percent hot allowance closes on the same flash');
+const spots=image(10,10,(x,y)=>x===0?255:118);
+assert.equal(meterImage(spots,10,10,1).highlight,1,'one percent hot quantile sees flash pixels');
+assert.ok(meterImage(spots,10,10,20).highlight<1,'twenty percent hot quantile meters the room');
 close(eyeError({centre:EYE_MIDDLE_GREY,highlight:.5,clipped:0},1),Math.min(1,1),'preference shifts the target');
 
 // The eye starts adapted to the light it first receives, then moves at its own speed.
@@ -71,10 +76,13 @@ assert.match(fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.htm
 
 // Studio carries the controls and runs the lens pass for light even with blur off.
 const html=fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.html',import.meta.url),'utf8');
-for(const id of ['viewer-eye-adapting','viewer-eye-preference','viewer-eye-status','photo-extension-mm'])assert.equal(html.split(`id="${id}"`).length,2,id);
+for(const id of ['viewer-eye-adapting','viewer-eye-preference','viewer-eye-low-light','viewer-eye-hot-percent','viewer-eye-status','photo-extension-mm'])assert.equal(html.split(`id="${id}"`).length,2,id);
 const studio=fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.js',import.meta.url),'utf8');
 assert.match(studio,/if\(!tableSetupPreview&&P&&interior&&studioDof\)try\{studioDof\.begin/);
 assert.match(studio,/studioDof\.finish\(dofCamera,\{unitM:subject\.unitM,near:viewNear,far:viewFar,blur,gain:film\*eyeGain,/);
+assert.match(studio,/studioDof\.lowLightRange\(viewerEyeHeld\?0:/);
+const dof=fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio_dof.js',import.meta.url),'utf8');
+assert.equal(dof.split('return displayColor(lowLightRange(eyeCurve(c)));').length,3,'rectilinear and cube displays both compress low light');
 const exported=fs.readFileSync(new URL('../examples/meowdoku/web_export.py',import.meta.url),'utf8');
 assert.match(exported,/"viewer_eye\.js"/);
 console.log('PASS film light pi a^2/v^2 at every focus, Phong refocus scale, eye metering, adaptation speeds, hold and middle-grey settling');

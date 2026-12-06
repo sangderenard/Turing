@@ -157,7 +157,9 @@ const eyeMeter={at:0,canvas:document.createElement("canvas")};
 eyeMeter.context=eyeMeter.canvas.getContext?.("2d",{willReadFrequently:true})??null;
 for(const [id,apply] of [["viewer-eye-adapting",el=>{viewerEye.adapting=el.checked;}],
   ["viewer-eye-curve",el=>{eyeCurve.learning=el.checked;if(!el.checked)eyeCurve.reset();}],
-  ["viewer-eye-preference",el=>{const v=Number(el.value);if(Number.isFinite(v))viewerEye.preferenceStops=Math.max(-6,Math.min(6,v));}]]){
+  ["viewer-eye-preference",el=>{const v=Number(el.value);if(Number.isFinite(v))viewerEye.preferenceStops=Math.max(-6,Math.min(6,v));}],
+  ["viewer-eye-hot-percent",el=>{const v=Number(el.value);if(Number.isFinite(v)){viewerEye.hotPercent=Math.max(.1,Math.min(25,v));$("viewer-eye-hot-percent-value").textContent=viewerEye.hotPercent.toFixed(1)+"%";}}],
+  ["viewer-eye-low-light",el=>{const v=Number(el.value);if(Number.isFinite(v))$("viewer-eye-low-light-value").textContent=Math.max(0,Math.min(6,v)).toFixed(2);}]]){
   const el=$(id);if(el){apply(el);el.addEventListener(el.type==="checkbox"?"change":"input",()=>apply(el));}
 }
 function meterViewerEye(recording){
@@ -167,7 +169,7 @@ function meterViewerEye(recording){
   if(eyeMeter.canvas.width!==w)eyeMeter.canvas.width=w;
   if(eyeMeter.canvas.height!==h)eyeMeter.canvas.height=h;
   eyeMeter.context.drawImage(canvas,0,0,w,h);
-  const meter=meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),dt=eyeMeter.at?Math.min(1,now-eyeMeter.at):0;
+  const meter=meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h,viewerEye.hotPercent),dt=eyeMeter.at?Math.min(1,now-eyeMeter.at):0;
   viewerEye.adapt(meter,dt);eyeCurve.learn(meter,dt);
   eyeMeter.at=now;
 }
@@ -2495,6 +2497,7 @@ async function frame(now=0) {
     if(dofActive)try {
       const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEyeHeld?(film>0?1/film:1):viewerEye.gain(film);
       studioDof.eyeCurve(eyeCurve.learning&&!viewerEyeHeld?eyeCurve.weights:[0,0,0]);
+      studioDof.lowLightRange(viewerEyeHeld?0:Number($("viewer-eye-low-light")?.value??0));
       studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,
         exposure:2**Number(phongExposure?.value??0),cube:phongCube,output:[w,h]});
       meterViewerEye(recordingLens);

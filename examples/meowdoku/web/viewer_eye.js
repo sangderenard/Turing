@@ -34,8 +34,9 @@ const SRGB_TO_LINEAR = Float64Array.from({length: 256}, (_, i) => decode(i));
 // Meter a displayed sRGB image (RGBA bytes). Returns the centre-weighted mean linear luminance
 // (the Alpha retina's weight exp(-2 r^2) about the image centre, r in image-height units), the
 // 99th-percentile luminance and the fraction of pixels at display white in any channel.
-export function meterImage(rgba, width, height) {
+export function meterImage(rgba, width, height, hotPercent = 1) {
   if (!(width > 0 && height > 0) || rgba.length < width * height * 4) throw new RangeError("Invalid image to meter.");
+  if (!(hotPercent >= .1 && hotPercent <= 25)) throw new RangeError("Hot percent must be between 0.1 and 25.");
   let weighted = 0, weights = 0, clipped = 0, logWeighted = 0;
   const luminance = new Float64Array(width * height), stops = new Float64Array(width * height), centreWeight = new Float64Array(width * height);
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
@@ -49,7 +50,7 @@ export function meterImage(rgba, width, height) {
   }
   luminance.sort();
   return {centre: weighted / weights, logAverage: 2 ** (logWeighted / weights) - LOG_FLOOR,
-    highlight: luminance[Math.min(luminance.length - 1, Math.floor(EYE_HIGHLIGHT_PERCENTILE * luminance.length))],
+    highlight: luminance[Math.min(luminance.length - 1, Math.floor((1-hotPercent/100) * luminance.length))],
     clipped: clipped / (width * height), stops, weights: centreWeight};
 }
 
@@ -57,8 +58,9 @@ export function meterImage(rgba, width, height) {
 // toward middle grey (shifted by the viewer's preference), never opening past the point where
 // highlights reach display white, and closing in proportion to clipped highlights when more
 // than the highlight percentile's share of the image is already at white.
-export function eyeError(meter, preferenceStops = 0) {
-  const grey = EYE_MIDDLE_GREY * 2 ** preferenceStops, allowed = 1 - EYE_HIGHLIGHT_PERCENTILE;
+export function eyeError(meter, preferenceStops = 0, hotPercent = 1) {
+  if (!(hotPercent >= .1 && hotPercent <= 25)) throw new RangeError("Hot percent must be between 0.1 and 25.");
+  const grey = EYE_MIDDLE_GREY * 2 ** preferenceStops, allowed = hotPercent/100;
   const normal = meter.logAverage ?? meter.centre;
   let stops = normal > 0 ? Math.log2(grey / normal) : Infinity;
   if (meter.highlight > 0) stops = Math.min(stops, Math.log2(1 / meter.highlight));
@@ -66,14 +68,14 @@ export function eyeError(meter, preferenceStops = 0) {
   return Number.isFinite(stops) ? stops : 0;
 }
 
-export function createViewerEye({adapting = true, preferenceStops = 0, closeSeconds = EYE_CLOSE_SECONDS, openSeconds = EYE_OPEN_SECONDS} = {}) {
+export function createViewerEye({adapting = true, preferenceStops = 0, hotPercent = 1, closeSeconds = EYE_CLOSE_SECONDS, openSeconds = EYE_OPEN_SECONDS} = {}) {
   let stops = null, referenceStops = null;
   const bound = () => {
     if (referenceStops !== null) stops = Math.max(referenceStops - EYE_DISPLAY_ADAPTATION_STOPS,
       Math.min(referenceStops + EYE_DISPLAY_ADAPTATION_STOPS, stops));
   };
   const eye = {
-    adapting, preferenceStops, closeSeconds, openSeconds,
+    adapting, preferenceStops, hotPercent, closeSeconds, openSeconds,
     // The eye's gain for light arriving at this level. A new eye starts adapted to it.
     gain(arrivingScale) {
       referenceStops = arrivingScale > 0 ? -Math.log2(arrivingScale) : 0;
@@ -86,7 +88,7 @@ export function createViewerEye({adapting = true, preferenceStops = 0, closeSeco
     // Move toward the metered target at the eye's own speed; dt in seconds.
     adapt(meter, dt) {
       if (!eye.adapting || stops === null || !(dt > 0)) return 0;
-      const error = eyeError(meter, eye.preferenceStops);
+      const error = eyeError(meter, eye.preferenceStops, eye.hotPercent);
       const before = stops;
       stops += error * (1 - Math.exp(-dt / (error < 0 ? eye.closeSeconds : eye.openSeconds)));
       bound();

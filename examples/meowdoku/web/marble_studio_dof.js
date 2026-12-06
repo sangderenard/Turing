@@ -154,8 +154,11 @@ uniform float uGain;  // light on the film (pi a^2/v^2) times the viewer eye's g
 uniform float uExposure; // camera compensation, applied once to scene-linear film light
 uniform bool uSceneLinear;
 uniform vec3 uEyeCurve; // the viewer eye's learned curve: darks, mids, highs gains in stops (viewer_eye.js)
+uniform float uLowLightStops;
 vec3 eyeCurve(vec3 c){float l=dot(c,vec3(.2126,.7152,.0722));if(!(l>0.0))return c;
   vec3 d=(vec3(log2(l/.18))-vec3(-4.0,0.0,2.0))/2.0;return c*exp2(dot(uEyeCurve,exp(-.5*d*d)));}
+vec3 lowLightRange(vec3 c){float l=dot(c,vec3(.2126,.7152,.0722));if(!(l>0.0))return c;
+  float below=clamp(log2(.18/l)/8.0,0.0,1.0);return c*exp2(uLowLightStops*below);}
 out vec4 color;
 float axial(vec2 uv){float d=texture(uDepth,uv).r;return uClip.x*uClip.y/(uClip.y-d*(uClip.y-uClip.x))*uOptics.x;}
 float coc(float z,vec2 uv){float d=max(.005,1.0-dot((2.0*uv-1.0+uShift)*uPlane.zw,uPlane.xy));return clamp(uOptics.z*(d/uOptics.y-1.0/z),-uOptics.w,uOptics.w);}
@@ -165,7 +168,7 @@ vec3 sourceColor(vec3 c){return uSceneLinear?c:linearColor(c);}
 vec3 resolveColor(vec3 c){
   c=max(c*uGain,vec3(0.0));
   if(uSceneLinear){c*=uExposure;c=clamp((c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14),0.0,1.0);}
-  return displayColor(eyeCurve(c));
+  return displayColor(lowLightRange(eyeCurve(c)));
 }
 void main(){
   vec2 uv=gl_FragCoord.xy/uSize;
@@ -214,8 +217,11 @@ uniform float uGain;
 uniform float uExposure;
 uniform bool uSceneLinear;
 uniform vec3 uEyeCurve; // the viewer eye's learned curve: darks, mids, highs gains in stops (viewer_eye.js)
+uniform float uLowLightStops;
 vec3 eyeCurve(vec3 c){float l=dot(c,vec3(.2126,.7152,.0722));if(!(l>0.0))return c;
   vec3 d=(vec3(log2(l/.18))-vec3(-4.0,0.0,2.0))/2.0;return c*exp2(dot(uEyeCurve,exp(-.5*d*d)));}
+vec3 lowLightRange(vec3 c){float l=dot(c,vec3(.2126,.7152,.0722));if(!(l>0.0))return c;
+  float below=clamp(log2(.18/l)/8.0,0.0,1.0);return c*exp2(uLowLightStops*below);}
 out vec4 color;
 float projectionAngle(int code,float r){
   if(code==1){if(r<=3.14159265359)return r;}
@@ -244,7 +250,7 @@ vec3 sourceColor(vec3 c){return uSceneLinear?c:linearColor(c);}
 vec3 resolveColor(vec3 c){
   c=max(c*uGain,vec3(0.0));
   if(uSceneLinear){c*=uExposure;c=clamp((c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14),0.0,1.0);}
-  return displayColor(eyeCurve(c));
+  return displayColor(lowLightRange(eyeCurve(c)));
 }
 void main(){
   vec2 uv=gl_FragCoord.xy/uOutSize;
@@ -291,7 +297,7 @@ function program(gl,fragment=FRAGMENT) {
 }
 
 export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
-  let p=null,cubeProgram=null,vao=null,target=null,pending=null,disposed=false,eyeCurveWeights=[0,0,0];
+  let p=null,cubeProgram=null,vao=null,target=null,pending=null,disposed=false,eyeCurveWeights=[0,0,0],lowLightStops=0;
   const caps=[gl.DEPTH_TEST,gl.BLEND,gl.CULL_FACE,gl.SCISSOR_TEST,gl.STENCIL_TEST,gl.RASTERIZER_DISCARD,gl.SAMPLE_ALPHA_TO_COVERAGE,gl.SAMPLE_COVERAGE];
   const units=[gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)-2,gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)-1];
   function textureState(){const active=gl.getParameter(gl.ACTIVE_TEXTURE),textures=units.map(unit=>{
@@ -346,7 +352,7 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
     gl.uniformMatrix3fv(u("uFace[0]"),false,faces);
     gl.uniform4f(u("uOptics"),unitM,params.focus,blur?params.aperture:0,maxRadius);
     gl.uniform1f(u("uGain"),gain);gl.uniform1f(u("uExposure"),exposure);
-    gl.uniform1i(u("uSceneLinear"),Number(target.sceneLinear));gl.uniform3f(u("uEyeCurve"),...eyeCurveWeights);
+    gl.uniform1i(u("uSceneLinear"),Number(target.sceneLinear));gl.uniform3f(u("uEyeCurve"),...eyeCurveWeights);gl.uniform1f(u("uLowLightStops"),lowLightStops);
     gl.drawArrays(gl.TRIANGLES,0,3);
     return {samples:multisample?target.samples:0,diskSamples:48,maxRadius,depthMode:"opaque",colorMode:target.sceneLinear?"scene-linear":"display-linearized",blur,gain,
       cube:{projection:cube.projection,faceSize:cube.faceSize,facesDrawn:cube.faces.filter(f=>f.needed).length},...params};
@@ -354,6 +360,7 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
   return {
     // The viewer eye's learned curve (viewer_eye.createEyeCurve); zeros are the identity.
     eyeCurve(weights){if(!Array.isArray(weights)||weights.length!==3||!weights.every(Number.isFinite))throw new Error('Eye curve needs three finite gains');eyeCurveWeights=[...weights];},
+    lowLightRange(stops){if(!Number.isFinite(stops)||stops<0||stops>6)throw new RangeError('Low light range needs 0–6 stops');lowLightStops=stops;},
     begin(width,height,{singleSample=false,sceneLinear=false}={}){
       if(disposed||pending||gl.isContextLost())throw new Error("DOF renderer is not available");
       if(!Number.isInteger(width)||!Number.isInteger(height)||width<1||height<1||Math.max(width,height)>gl.getParameter(gl.MAX_TEXTURE_SIZE))throw new Error("Invalid DOF image size");
@@ -392,7 +399,7 @@ export function createStudioDof(gl,{samples=4,maxRadius=64}={}) {
         gl.uniform4f(gl.getUniformLocation(p,"uOptics"),unitM,params.focus,blur?params.aperture*params.pixelScale:0,maxRadius);
         gl.uniform1f(gl.getUniformLocation(p,"uGain"),gain);gl.uniform1f(gl.getUniformLocation(p,"uExposure"),exposure);
         gl.uniform1i(gl.getUniformLocation(p,"uSceneLinear"),Number(target.sceneLinear));
-        gl.uniform3f(gl.getUniformLocation(p,"uEyeCurve"),...eyeCurveWeights);
+        gl.uniform3f(gl.getUniformLocation(p,"uEyeCurve"),...eyeCurveWeights);gl.uniform1f(gl.getUniformLocation(p,"uLowLightStops"),lowLightStops);
         const tilt=camera.lens_tilt??[0,0],shift=camera.tilt_shift??[0,0],t=Math.tan(camera.fov_degrees*Math.PI/360);
         gl.uniform4f(gl.getUniformLocation(p,"uPlane"),Math.tan(tilt[1]),Math.tan(tilt[0]),t*target.w/target.h,t);
         gl.uniform2f(gl.getUniformLocation(p,"uShift"),...shift);
