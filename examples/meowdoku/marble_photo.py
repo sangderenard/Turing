@@ -1293,6 +1293,8 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         if (not isinstance(bounds, list) or len(bounds) != 2
                 or any(not isinstance(row, list) or len(row) != 3 for row in bounds)):
             raise PhotoError("atmosphere bounds must be two world-space XYZ points")
+        if any(type(v) is bool for row in bounds for v in row):
+            raise PhotoError("atmosphere bound coordinates cannot be booleans")
         lo = [_number(v, -1000, 1000, "atmosphere bound") for v in bounds[0]]
         hi = [_number(v, -1000, 1000, "atmosphere bound") for v in bounds[1]]
         if any(b <= a for a, b in zip(lo, hi)):
