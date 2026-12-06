@@ -2351,6 +2351,10 @@ async function frame(now=0) {
       bounds:studioRoomBounds(Number(previewLighting.controls['room-scale']),tableFloorDrop(previewTable)),
       table:previewTable,unitM:studioSubjectTransform(false,'studio').unitM};
     const electricalGains=previewStudioElectricalGains(electricalOptions);
+    for(const [id,gain] of Object.entries(electricalGains)){
+      const readout=$(`optics-${id}-solved`);
+      if(readout)readout.value=Number(gain).toFixed(2);
+    }
     const cable=previewStudioElectricalCables(electricalOptions);
     if(cable!==cableMeshSource){
       dispose(cableOpaque);cableOpaque=null;cableMeshSource=cable;
