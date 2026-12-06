@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
 from meowdoku import marble_photo as photos
+
+SPECTRAL_ROOT = Path(os.environ.get('SPECTRAL_ANALYZER_ROOT') or photos.SPECTRAL_ROOT)
 
 
 def test_authored_room_survives_real_pack_and_decode_once():
@@ -31,7 +34,7 @@ def test_authored_room_survives_real_pack_and_decode_once():
         "physical": {"radius-mm": 25},
         "materials": {"tables": {"pbr": {"stride": 16, "data": [0] * 16}}},
     }
-    _, _, _, config, _ = photos.decode_upload(wire, SimpleNamespace(get=lambda digest: saved))
+    _, _, _, config, _ = photos.decode_upload(wire, SimpleNamespace(get=lambda digest: saved), SPECTRAL_ROOT)
     assert config["fixtures"] == packed["scene"]
     assert "room" not in config
     assert len(config["fixtures"]["material_ids"]) == 777  # one fixture + six 8x8 room surfaces + two swept sheets
@@ -54,7 +57,7 @@ def test_photography_table_contacts_saved_radius_in_real_worker_decode():
             "materials": {"tables": {"pbr": {"stride": 16, "data": [0] * 16}}},
         }
         positions, _, _, config, _ = photos.decode_upload(
-            base64.b64decode(case["wire"]), SimpleNamespace(get=lambda digest: saved))
+            base64.b64decode(case["wire"]), SimpleNamespace(get=lambda digest: saved), SPECTRAL_ROOT)
         assert float(positions[:, :, 1].min()) == -1.0
         scale = case["radiusMm"] / 1000
         assert config["scale_m"] == scale  # worker's saved physical radius owns scale
@@ -62,7 +65,8 @@ def test_photography_table_contacts_saved_radius_in_real_worker_decode():
         furniture = np.asarray(config["fixtures"]["vertices"]).reshape(-1, 3)
         assert abs(float(furniture[:, 1].max()) - float(world[:, :, 1].min())) < 1e-9
         assert abs(config["camera"]["focus_distance_m"] - 3.45 * scale) < 1e-12
-        assert config["camera"]["fov_degrees"] == 360 / 7
+        assert config["camera"]["back_reference_fov_degrees"] == 360 / 7
+        assert config["camera"]["fov_degrees"] < 360 / 7  # physical back narrows close-focus framing
         assert len(config["fixtures"]["material_ids"]) == 60
         hashes.add(case["geometryHash"])
     assert len(hashes) == 1  # identical hashed local sphere at both physical scales

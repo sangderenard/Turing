@@ -62,9 +62,11 @@ for(const m of html.matchAll(/<select\b[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/selec
   controls[m[1]]={value:opt?/value="([^"]*)"/.exec(opt[1])?.[1]??'':''};
 }
 controls['radius-mm'].value='99'; // saved radius, not later edited DOM, owns photo units
+delete controls['studio-camera-height']; // Exercise the original orbit camera in this furniture fixture.
 const pbr=new Float32Array(3*16);pbr.set([1,1,1,.01,0,1,1.52,0],16);
-const context=vm.createContext({withSceneCategory,copyResponseIdentity,freeCameraEye:null,lightField:null,applyLightTools,defaultLightTools:migrateLightTools,wallRelativeFixtureDefaults:roles=>roles,applyFixtureSizes,defaultFixtureSizes:()=>defaultFixtureSizes(true),$:id=>controls[id],ids,OBJECT_CENTER,STUDIO_LIGHTS,studioRoomBounds,
+const context=vm.createContext({withSceneCategory,copyResponseIdentity,freeCameraEye:null,studioWalker:null,lightField:null,applyLightTools,defaultLightTools:migrateLightTools,wallRelativeFixtureDefaults:roles=>roles,applyFixtureSizes,defaultFixtureSizes:()=>defaultFixtureSizes(true),$:id=>controls[id],ids,OBJECT_CENTER,STUDIO_LIGHTS,studioRoomBounds,
   photo:{applyLensCamera:camera=>camera},
+  opticsStationState:()=>null, // This fixture tests the legacy table without placed optics.
   defaultStudioTable,studioTableFaces,tableFloorDrop,FLOOR_FIXTURE_INDICES,studioGoboFaces,
   defaultStudioScale,studioScaleTransform,studioOrbitTarget:[0,0,0],savedPhotoRadius:.01,studioLighting:{table:{getState:()=>state},scale:{getState:()=>({version:1,mode:"legacy"})}},photoCameraFromStudio,yaw:-.5,pitch:.2,distance:3.45,
   tables:{pbr:{table:{floats_per_record:16},data:pbr}},
@@ -95,7 +97,7 @@ for(const radiusMm of [10,25]) {
   const photoFocal=1/Math.tan(camera.camera.fov_degrees*Math.PI/360);
   assert(Math.abs(photoFocal-rasterFocal)<1e-7,'Same vertical projection as the actual raster perspective');
   assert(photoFocal/3.45<1,'The default marble fits vertically without cropping');
-  near(Math.hypot(...camera.camera.eye_m.map((v,i)=>v-OBJECT_CENTER[i]))/scale,3.45);
+  near(Math.hypot(...camera.camera.eye_m.map((v,i)=>v-camera.camera.target_m[i]))/scale,3.45);
   const wire=packMarblePhoto(geometry,'a'.repeat(64),{...camera,fixtures:scene});
   cases.push({radiusMm,geometryHash,wire:Buffer.from(wire).toString('base64')});
 }
