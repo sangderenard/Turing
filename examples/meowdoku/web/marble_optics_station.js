@@ -32,7 +32,8 @@ export function opticsSubjectSeat(value,catalogue,placement){
   const placed=opticsPlacements(value,catalogue,placement).find(p=>p.part.id===mount.id);
   const seat=placed?.entry.ports.find(p=>p.port_role==='payload-seat');
   if(!seat)throw Error('The subject gimbal has no payload seat in the Machine catalogue');
-  return {center:opticsWorldPoint(placed,seat.position),radiusM:seat.radius_m};
+  return {center:opticsWorldPoint(placed,seat.position,seat.part),radiusM:seat.radius_m,
+    direction:opticsWorldDirection(placed,seat.direction,seat.part)};
 }
 
 /** Structure only; catalogue membership is checked where the catalogue is. */
@@ -50,6 +51,9 @@ export function validateOpticsStation(value){
       throw Error(`${p.id}: a part on a mount names that part; on the bench or table it names none`);
     for(const [key,low,high] of [['x',-64,64],['z',-64,64],['yaw',-180,180],['level',0,400]])
       if(!finite(p[key])||p[key]<low||p[key]>high)throw Error(`${p.id}: ${key} must be between ${low} and ${high}`);
+    for(const [key,low,high] of [['jointYaw',-180,180],['jointPitch',-180,180],['jointHeightM',-.5,.5]])
+      if(p[key]!==undefined&&(!finite(p[key])||p[key]<low||p[key]>high))
+        throw Error(`${p.id}: ${key} must be between ${low} and ${high}`);
     if(p.support==='bench'&&(Math.abs(p.x)>.85||Math.abs(p.z)>.43))
       throw Error(`${p.id}: off the bench top (X -0.85 to 0.85, Z -0.43 to 0.43)`);
     if(p.support==='part'&&(p.x!==0||p.z!==0))throw Error(`${p.id}: a part on a mount stands on its port; X and Z are zero`);
@@ -57,6 +61,7 @@ export function validateOpticsStation(value){
     if(potFor!==null&&(typeof potFor!=='string'||!ID.test(potFor)))
       throw Error(`${p.id}: remote pot needs a laser part ID`);
     return {id:p.id,part:p.part,enabled:p.enabled,support:p.support,mount:p.mount,x:p.x,z:p.z,yaw:p.yaw,level:p.level,
+      ...Object.fromEntries(['jointYaw','jointPitch','jointHeightM'].filter(key=>p[key]!==undefined).map(key=>[key,p[key]])),
       ...(p.part==='convenience-pot'?{potFor}:{})};
   });
   const byId=new Map(parts.map(p=>[p.id,p]));
@@ -118,6 +123,59 @@ export function opticsBenchFaces(bounds,table,ids,onPart){
 
 const yawMatrix=deg=>{const a=deg*Math.PI/180,c=Math.cos(a),s=Math.sin(a);return [[c,0,s],[0,1,0],[-s,0,c]];};
 const apply=(r,v)=>r.map(row=>row[0]*v[0]+row[1]*v[1]+row[2]*v[2]);
+const add3=(a,b)=>a.map((v,i)=>v+b[i]);
+const sub3=(a,b)=>a.map((v,i)=>v-b[i]);
+const unit3=v=>{const n=Math.hypot(...v);if(!(n>0))throw Error('Machine joint has no axis');return v.map(x=>x/n);};
+const axisRotation=(axis,degrees)=>{
+  const [x,y,z]=unit3(axis),a=degrees*Math.PI/180,c=Math.cos(a),s=Math.sin(a),v=1-c;
+  return [[c+x*x*v,x*y*v-z*s,x*z*v+y*s],
+    [y*x*v+z*s,c+y*y*v,y*z*v-x*s],
+    [z*x*v-y*s,z*y*v+x*s,c+z*z*v]];
+};
+const pivotPoint=(point,pivot,rotation)=>add3(pivot,apply(rotation,sub3(point,pivot)));
+
+// MachineSim's graph declares the moving bodies, axes and travel. The Studio
+// applies that graph pose to its exported triangles, ports and optical records.
+function machineMotion(entry,part){
+  const nodes=entry.graph?.nodes??[],groups=new Map(nodes.map(node=>[node.identity,node.motion_group??'frame']));
+  const axis=role=>{
+    const ports=nodes.flatMap(node=>node.ports??[]).filter(port=>port.port_role===role);
+    if(!ports.length)return null;
+    const direction=unit3(ports[0].joint_axis??[]);
+    if(ports.some(port=>port.joint_axis?.some((v,i)=>Math.abs(v-direction[i])>1e-7)))
+      throw Error(`${entry.label}: ${role} axes disagree`);
+    return {pivot:ports[0].position.map((_,i)=>ports.reduce((sum,port)=>sum+port.position[i],0)/ports.length),
+      direction,ports};
+  };
+  const yaw=axis('yaw-axis'),pitch=axis('pitch-axis'),height=axis('height-axis');
+  if((part.jointYaw??0)!==0&&!yaw||(part.jointPitch??0)!==0&&!pitch||
+     (part.jointHeightM??0)!==0&&!height)
+    throw Error(`${part.id}: its Machine graph does not declare that joint`);
+  const travel=nodes.find(node=>node.motion_group==='height')?.travel_m;
+  if(height&&(!Array.isArray(travel)||travel.length!==2||
+     (part.jointHeightM??0)<travel[0]-1e-9||(part.jointHeightM??0)>travel[1]+1e-9))
+    throw Error(`${part.id}: post height is outside the Machine slider travel`);
+  return {groups,yaw:yaw&&{...yaw,rotation:axisRotation(yaw.direction,part.jointYaw??0)},
+    pitch:pitch&&{...pitch,rotation:axisRotation(pitch.direction,part.jointPitch??0)},
+    height:part.jointHeightM??0,travel};
+}
+function localPoint(placed,p,body){
+  const motion=placed.motion;if(!motion)return p;
+  const group=motion.groups.get(body)??'frame';
+  let point=p;
+  if(group==='height')point=add3(point,[0,motion.height,0]);
+  if(group==='pitch'&&motion.pitch)point=pivotPoint(point,motion.pitch.pivot,motion.pitch.rotation);
+  if((group==='pitch'||group==='yaw')&&motion.yaw)point=pivotPoint(point,motion.yaw.pivot,motion.yaw.rotation);
+  return point;
+}
+function localDirection(placed,v,body){
+  const motion=placed.motion;if(!motion)return v;
+  const group=motion.groups.get(body)??'frame';
+  let direction=v;
+  if(group==='pitch'&&motion.pitch)direction=apply(motion.pitch.rotation,direction);
+  if((group==='pitch'||group==='yaw')&&motion.yaw)direction=apply(motion.yaw.rotation,direction);
+  return direction;
+}
 
 /** Each enabled part's placement: origin in Studio units, rotation (part frame
  * to world), and the catalogue entry. A part on a mount lands its ground
@@ -130,7 +188,7 @@ export function opticsPlacements(value,catalogue,{bounds,table,unitM}){
     if(out.has(p.id))return out.get(p.id);
     const entry=catalogue.get(p.part);
     if(!entry)throw Error(`${p.id}: ${p.part} is not in the light-table catalogue`);
-    const rotation=yawMatrix(p.yaw);let origin;
+    const rotation=yawMatrix(p.yaw),motion=machineMotion(entry,p);let origin;
     if(p.support==='table'){
       if(!table.enabled)throw Error(`${p.id}: the product table is off`);
       origin=[p.x,TABLE_TOP_Y,p.z];
@@ -143,9 +201,9 @@ export function opticsPlacements(value,catalogue,{bounds,table,unitM}){
       const support=place(byId.get(p.mount));
       const ports=support.entry.ports.filter(q=>OPTICS_MOUNT_ROLES.includes(q.port_role));
       if(ports.length!==1)throw Error(`${p.id}: ${support.entry.label} has ${ports.length} mount ports`);
-      origin=apply(support.rotation,ports[0].position.map(v=>v/unitM)).map((v,i)=>v+support.origin[i]);
+      origin=opticsWorldPoint(support,ports[0].position,ports[0].part);
     }
-    const placed={part:p,entry,origin,rotation,unitM};out.set(p.id,placed);return placed;
+    const placed={part:p,entry,origin,rotation,motion,unitM};out.set(p.id,placed);return placed;
   };
   for(const p of state.parts)place(p);
   return state.parts.filter(p=>p.enabled&&(p.support!=='part'||chainEnabled(p,byId))).map(p=>out.get(p.id));
@@ -220,12 +278,23 @@ export function opticsTablePartAt(value,catalogue,[x,z],unitM){
 }
 
 /** The world point (Studio units) of a part-frame point in metres. */
-export function opticsWorldPoint(placed,p){return apply(placed.rotation,p.map(v=>v/placed.unitM)).map((v,i)=>v+placed.origin[i]);}
+export function opticsWorldPoint(placed,p,body=null){
+  return add3(placed.origin,apply(placed.rotation,localPoint(placed,p,body).map(v=>v/placed.unitM)));
+}
+export function opticsWorldDirection(placed,direction,body=null){
+  return apply(placed.rotation,localDirection(placed,direction,body));
+}
+function bodyFrame(placed,body){
+  const origin=opticsWorldPoint(placed,[0,0,0],body);
+  const columns=[[1,0,0],[0,1,0],[0,0,1]].map(axis=>opticsWorldDirection(placed,axis,body));
+  return {origin,rotation:[0,1,2].map(row=>columns.map(column=>column[row]))};
+}
 
 export function opticsPlacementCenter(placed){
   const vertices=placed.entry.vertices,low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
   for(let i=0;i<vertices.length;i+=3){
-    const point=opticsWorldPoint(placed,[vertices[i],vertices[i+1],vertices[i+2]]);
+    const body=placed.entry.bodies?.[placed.entry.body?.[Math.floor(i/9)]]?.identity;
+    const point=opticsWorldPoint(placed,[vertices[i],vertices[i+1],vertices[i+2]],body);
     for(let axis=0;axis<3;axis++){low[axis]=Math.min(low[axis],point[axis]);high[axis]=Math.max(high[axis],point[axis]);}
   }
   return low.every(Number.isFinite)?low.map((value,i)=>(value+high[i])/2):[...placed.origin];
@@ -235,7 +304,8 @@ export function opticsPlacementRadius(placed,center=opticsPlacementCenter(placed
   const vertices=placed.entry.vertices;
   let radius=0;
   for(let i=0;i<vertices.length;i+=3){
-    const point=opticsWorldPoint(placed,[vertices[i],vertices[i+1],vertices[i+2]]);
+    const body=placed.entry.bodies?.[placed.entry.body?.[Math.floor(i/9)]]?.identity;
+    const point=opticsWorldPoint(placed,[vertices[i],vertices[i+1],vertices[i+2]],body);
     radius=Math.max(radius,Math.hypot(...point.map((value,axis)=>value-center[axis])));
   }
   return radius;
@@ -303,12 +373,14 @@ export function opticsStationGeometry(value,catalogue,ids,firstRow,{bounds,table
       screenFrames.set(bodyIndex,{normal,tangent,up,low,high});
     }
     const emitter=entry.emitterBody>=0?entry.bodies[entry.emitterBody].emitter:null;
-    const emitDirection=emitter?apply(placed.rotation,emitter.direction):null;
+    const emitterBody=entry.bodies[entry.emitterBody]?.identity;
+    const emitDirection=emitter?opticsWorldDirection(placed,emitter.direction,emitterBody):null;
     let area=0;const centroid=[0,0,0],emitterTriangles=[],emitterSamples=[];
     for(let t=0;t<entry.body.length;t++){
+      const body=entry.bodies[entry.body[t]]?.identity;
       const local=[0,1,2].map(k=>Array.from(entry.vertices.subarray(9*t+3*k,9*t+3*k+3)));
-      const v=local.map(p=>opticsWorldPoint(placed,p));
-      const n=[0,1,2].map(k=>apply(placed.rotation,Array.from(entry.normals.subarray(9*t+3*k,9*t+3*k+3))));
+      const v=local.map(p=>opticsWorldPoint(placed,p,body));
+      const n=[0,1,2].map(k=>opticsWorldDirection(placed,Array.from(entry.normals.subarray(9*t+3*k,9*t+3*k+3)),body));
       const frontEmitter=entry.body[t]===entry.emitterBody&&n.every(normal=>
         normal.reduce((sum,component,i)=>sum+component*emitDirection[i],0)>.999);
       const screen=screenFrames.get(entry.body[t]);
@@ -340,7 +412,7 @@ export function opticsStationGeometry(value,catalogue,ids,firstRow,{bounds,table
     }
     for(const b of entry.bodies)for(const key of ['optic','apertures','context_spheres','emitter','screen','sensor'])
       if(b[key]!==undefined)elements.push({part:p.id,catalogue:entry.key,body:b.identity,kind:key,
-        frame:{origin:[...placed.origin],rotation:placed.rotation.map(r=>[...r])},declaration:clone(b[key])});
+        frame:bodyFrame(placed,b.identity),declaration:clone(b[key])});
     for(const [bodyIndex,b] of entry.bodies.entries())if(b.optic?.form==='equilateral-prism'){
       const material=materials[bodyIndex];
       if(material===null)throw Error(`${entry.label}: the SF5 preview material is missing`);
@@ -411,10 +483,19 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
   const add=el('button','optics-add','Take from the parts pile');add.type='button';
   const status=el('p','optics-status');status.setAttribute('role','status');
   const rows=el('div','optics-rows');
-  const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. A fresh Studio table holds the subject in a movable gimbal. New parts wait on the bench until placed on the product table or another part\'s post or deck. Table placement offers free X/Z, polar position around the subject, and side-by-side footprint placement; yaw turns the part. A placed bench supply feeds the stage programmer and its routed Machine cables; the laser drive request runs from off (0) to nominal (1), with the solved output shown beside it. Older saved requests above 1 saturate at nominal. Patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
+  const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. A fresh Studio table holds the subject in a movable gimbal. New parts wait on the bench until placed on the product table or another part\'s post or deck. Table placement offers free X/Z, polar position around the subject, and side-by-side footprint placement; placement yaw turns the whole part. Machine yaw, pitch, and post slide move only the bodies and ports declared by that part\'s graph. A placed bench supply feeds the stage programmer and its routed Machine cables; the laser drive request runs from off (0) to nominal (1), with the solved output shown beside it. Older saved requests above 1 saturate at nominal. Patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
   container.append(benchLabel,pick,add,status,rows,help);
+  const checkedState=value=>{
+    const valid=validateOpticsStation(value);
+    for(const part of valid.parts){
+      const entry=catalogue.get(part.part);
+      if(!entry)throw Error(`${part.id}: ${part.part} is not in the Machine catalogue`);
+      machineMotion(entry,part);
+    }
+    return valid;
+  };
   const commit=(next,focus)=>{
-    try{const valid=validateOpticsStation(next);state=valid;render();onChange();if(focus)doc.getElementById(focus)?.focus?.();return true;}
+    try{const valid=checkedState(next);state=valid;render();onChange();if(focus)doc.getElementById(focus)?.focus?.();return true;}
     catch(error){status.textContent=`${error.message}. The scene keeps the last valid arrangement.`;return false;}
   };
   const freeBenchX=()=>{const used=state.parts.filter(p=>p.support==='bench').map(p=>p.x);let x=-.7;while(used.some(u=>Math.abs(u-x)<.1)&&x<.7)x+=.2;return Math.min(x,.7);};
@@ -483,6 +564,22 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         input.addEventListener('input',()=>{const v=input.value.trim()===''?NaN:Number(input.value);edit(key,v);});
         l.append(input);row.append(l);
       }
+      const motion=entry&&machineMotion(entry,p);
+      for(const [key,label,axis] of [['jointYaw','Machine yaw (deg)','yaw'],
+        ['jointPitch','Machine pitch (deg)','pitch'],['jointHeightM','Post slide (mm)','height']]){
+        if(axis==='height'?!motion?.travel:!motion?.[axis])continue;
+        const l=el('label',null,label),input=el('input',`${prefix}-${key}`);
+        input.type='number';input.step=axis==='height'?'0.1':'1';
+        if(axis==='height'){
+          input.min=String(motion.travel[0]*1000);input.max=String(motion.travel[1]*1000);
+          input.value=String((p[key]??0)*1000);
+        }else{input.min='-180';input.max='180';input.value=String(p[key]??0);}
+        input.addEventListener('change',()=>{
+          const value=input.value.trim()===''?NaN:Number(input.value);
+          edit(key,axis==='height'?value/1000:value);
+        });
+        l.append(input);row.append(l);
+      }
       if(entry?.emitterBody>=0){
         const l=el('label',null,'Laser drive request · solved output ');
         const pot=el('input',`${prefix}-level-pot`);pot.type='range';pot.min='0';pot.max='1';pot.step='0.01';pot.value=String(Math.min(p.level,1));
@@ -524,7 +621,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
   render();
   return {getState:()=>clone(state),ownsControl:id=>owned.has(id),
     updatePart(id,patch){
-      const allowed=['enabled','support','mount','x','z','yaw','level'];
+      const allowed=['enabled','support','mount','x','z','yaw','level','jointYaw','jointPitch','jointHeightM'];
       if(!patch||Object.keys(patch).some(key=>!allowed.includes(key)))throw Error(`${id}: unsupported Machine placement edit`);
       const next=clone(state),part=next.parts.find(candidate=>candidate.id===id);
       if(!part)throw Error(`${id}: no Machine part in the optics station`);
@@ -538,5 +635,5 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
       if(q.x===x&&q.z===z)return;
       Object.assign(q,{x,z});commit(next);
     },
-    setState(value){state=validateOpticsStation(value);serial=Math.max(serial,...state.parts.map(p=>Number(p.id.slice(1))||0));render();}};
+    setState(value){state=checkedState(value);serial=Math.max(serial,...state.parts.map(p=>Number(p.id.slice(1))||0));render();}};
 }
