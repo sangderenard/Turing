@@ -13408,8 +13408,12 @@ class _ControlSSABuilder(TiledObject):
         if isinstance(block, ScalarFieldWriteBlock):
             value = self.lower_control_expression(block.value_expression)
             if block.field_value_id is not None:
-                destination = self.external_value(
-                    block.field_value_id, dtype=block.dtype,
+                # A slot placeholder's destination is never read: the slot
+                # injection replaces the whole Store.  Naming the value itself
+                # keeps the field's id from becoming a free input of the
+                # method (``external_value`` of an id nothing produces).
+                destination = value if block.slot_placeholder else (
+                    self.external_value(block.field_value_id, dtype=block.dtype)
                 )
                 self.emit(Handler.Store, [value, destination], attributes={
                     "source_effect_node_id": block.effect_node_id,
@@ -13418,6 +13422,7 @@ class _ControlSSABuilder(TiledObject):
                     # starts its intervening-write scan after it).
                     "field_state_cell": block.field_state_cell,
                     "binding": "scalar_record_field_assignment",
+                    "slot_placeholder": bool(block.slot_placeholder),
                 })
             # The write IS one ``reducer_field_state`` cell (its WRITTEN
             # revision).  The emitted value is that cell's SSA version: post
@@ -28112,7 +28117,9 @@ def _inject_field_slot_access(
             continue
         claimed_positions.add(position)
         arm_owned[op_index] = (position, cell)
-        if int(flat[position][1].args[1].id) in _read_ids:
+        if int(flat[position][1].args[1].id) in _read_ids or (
+            flat[position][1].attributes or {}
+        ).get("slot_placeholder"):
             placeholder_positions.add(position)
     replaced_at: dict[int, list[Instr]] = {}
 

@@ -33159,12 +33159,24 @@ def _class_surface_ssa_program(
                 if getters:
                     field_id = min(getters)
                 elif receiver_write and not field.get("mutable"):
-                    # A receiver field the method writes but never reads
-                    # (a constructor's ``self.n = n``) keeps the slot
-                    # injection's own placement: minting an incoming slot
-                    # for it left the constructor's store with no physical
-                    # layout.
-                    continue
+                    if graph_obj.graph.get("function_name") == "__init__":
+                        # A receiver field the constructor writes but never
+                        # reads (``self.n = n``) keeps the slot injection's
+                        # own placement: minting an incoming slot for it
+                        # left the constructor's store with no physical
+                        # layout.
+                        continue
+                    # Program: ``self.n = 0; if c > 0: self.n = 1`` in a
+                    # method that never reads ``n`` (issue b6227658).  Wrong
+                    # record: with no authored-site Store the injection put
+                    # both stores after their literal producers in the entry
+                    # block, so ``n`` was 1 for every ``c``.  Rule: each
+                    # write gets an authored-site placeholder Store (below,
+                    # named by its own SetAttr node, not by a minted
+                    # incoming slot: record-ABI materialization adopts that
+                    # slot as a formal and refused it); the injection
+                    # claims and replaces it.
+                    field_id = None
                 elif written_cells:
                     # Written, never read (``item.momentum = v`` in a callee
                     # that returns nothing): the Store's destination is the
@@ -33178,6 +33190,9 @@ def _class_surface_ssa_program(
                         continue
                 else:
                     continue
+                slot_placeholder = (
+                    receiver_write and not field.get("mutable") and not getters
+                )
                 for node_id, data in graph_obj.nodes(data=True):
                     if (str(data.get("type") or data.get("op")).casefold() != "setattr"
                             or (data.get("attributes") or {}).get("attribute") != field_name):
@@ -33208,10 +33223,12 @@ def _class_surface_ssa_program(
                         # the block carries it so control SSA publishes
                         # the version at that cell.
                         scalar_writes.append(ScalarFieldWriteBlock(
-                            field_id, value, field_dtype, int(node_id),
+                            int(node_id) if slot_placeholder else field_id,
+                            value, field_dtype, int(node_id),
                             field_state_cell=(
                                 data.get("attributes") or {}
                             ).get("field_state_cell"),
+                            slot_placeholder=slot_placeholder,
                         ))
         # A record produced inside this function (for example a Metrics value
         # returned by ``advance``) has no parameter storage cell, but each
