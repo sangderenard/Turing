@@ -231,6 +231,16 @@ export function opticsPlacementCenter(placed){
   return low.every(Number.isFinite)?low.map((value,i)=>(value+high[i])/2):[...placed.origin];
 }
 
+export function opticsPlacementRadius(placed,center=opticsPlacementCenter(placed)){
+  const vertices=placed.entry.vertices;
+  let radius=0;
+  for(let i=0;i<vertices.length;i+=3){
+    const point=opticsWorldPoint(placed,[vertices[i],vertices[i+1],vertices[i+2]]);
+    radius=Math.max(radius,Math.hypot(...point.map((value,axis)=>value-center[axis])));
+  }
+  return radius;
+}
+
 // A prism has exactly two triangular end planes and three rectangular side
 // planes. These Phong faces come from the same declared vertices and height as
 // native T2, and never enter the ray fixture's triangle transport.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {snapOpticsFootprint} from '../examples/meowdoku/web/marble_optics_station.js';
+import {snapOpticsFootprint,opticsPlacementCenter,opticsPlacementRadius} from '../examples/meowdoku/web/marble_optics_station.js';
 import {snapToGrid} from '../examples/meowdoku/web/marble_table_setup_view.js';
 
 const table={width:2,length:2},unitMm=1000,pitchMm=100;
@@ -17,4 +17,7 @@ assert.ok(Math.abs((z+.02)/.1-Math.round((z+.02)/.1))<1e-9 ||
 assert.ok(x-.03>=-1&&x+.03<=1&&z-.02>=-1&&z+.02<=1);
 assert.throws(()=>snapOpticsFootprint(0,0,{vertices:Float64Array.from([-2,0,0,2,0,0])},0,context),
   /exceeds the table/);
+const placed={entry,origin:[.4,1,.6],unitM:1,rotation:[[1,0,0],[0,1,0],[0,0,1]]};
+assert.deepEqual(opticsPlacementCenter(placed),[.4,1,.6]);
+assert.ok(Math.abs(opticsPlacementRadius(placed)-Math.hypot(.03,.02))<1e-12);
 console.log('Studio Machine center and edge snapping check passed');

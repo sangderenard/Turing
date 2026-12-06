@@ -49,7 +49,7 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementCenter,snapOpticsFootprint} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
@@ -2214,13 +2214,15 @@ function controls() {
     try {
       if(isMarbleChase()){chaseCamera.recenter(performance.now()/1000);driveGravity();return;}
       const subject = studioSubjectTransform(false, "studio");
-      const framed = {...subject, fovDegrees:photo.lensFov(subject.fovDegrees), focalLengthM:photo.lensFocalLength(subject.fovDegrees)};
+      const active=activeStudioObject(subject,studioDisplayedSubjectCenter(subject,rollState?.position??null));
+      const framed = {...subject, subjectRadius:active?.placed?opticsPlacementRadius(active.placed,active.center):subject.subjectRadius,
+        fovDegrees:photo.lensFov(subject.fovDegrees), focalLengthM:photo.lensFocalLength(subject.fovDegrees)};
       const nextDistance = studioFrameDistance(framed, Math.min(1, canvas.clientWidth / canvas.clientHeight), photo.lensMinimumFocus());
       if(photographicCameraBinding.followUser)photo.focusLensAt(nextDistance * subject.unitM);
-      studioOrbitTarget = studioDisplayedSubjectCenter(subject,rollState?.position??null);
+      studioOrbitTarget = active?.center??studioDisplayedSubjectCenter(subject,rollState?.position??null);
       distance = nextDistance;
       if(photographicCameraBinding.followUser)$("photo-camera").value = "studio";
-      photo.status(`User view analytical framing is centred on the displayed marble at ${(distance*subject.unitM*1000).toFixed(2)} mm. ${photographicCameraBinding.followUser?"Linked photographic camera follows.":"Held photographic camera is unchanged."}`);
+      photo.status(`User view analytical framing is centred on ${active?.label??'the displayed marble'} at ${(distance*subject.unitM*1000).toFixed(2)} mm. ${photographicCameraBinding.followUser?"Linked photographic camera follows.":"Held photographic camera is unchanged."}`);
       liveRay?.cameraChanged();
     } catch (error) {photo.status(error.message);}
   });

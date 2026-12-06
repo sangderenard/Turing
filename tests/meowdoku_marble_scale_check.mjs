@@ -9,6 +9,7 @@ import {defaultStudioTable, tableFloorDrop, studioTableFaces} from '../examples/
 import {studioRoomBounds} from '../examples/meowdoku/web/marble_room.js';
 import {studioPlacementWarnings} from '../examples/meowdoku/web/marble_table_lights.js';
 import {OBJECT_CENTER, photoCameraFromStudio, packMarblePhoto} from '../examples/meowdoku/web/marble_photo.js';
+import {PhotographicCameraBinding} from '../examples/meowdoku/web/marble_camera_binding.js';
 import {buildMarbleObjectGeometry, geometrySha256, analyticSpheresForDesign, massFromSavedMarbleObject,
   verifySavedMarbleObject} from '../examples/meowdoku/web/marble_object.js';
 import {objectSnapshotKey} from '../examples/meowdoku/web/marble_object_snapshot.js';
@@ -37,6 +38,7 @@ const nodes={'radius-mm':{value:'10',setCustomValidity(v){this.validation=v;}},'
 let table=({...defaultStudioTable(),width:5.2,length:3,height:3.02,material:"marble_clear_glass",skirt:{enabled:false,material:"black_felt"}}),profile=state;
 const pbr=[.71,.82,.93,.04,0,1,1.52,.1,0,0,0,0,.12,.23,.34,.45];
 const context=vm.createContext({$:id=>nodes[id],OBJECT_CENTER,STUDIO_LIGHTS,ids:{marble_clear_glass:0},lightStandFacesForStudio:()=>[],
+  opticsStationState:()=>null,studioMarbleInWorld:()=>true,activeStudioObject:()=>null,cameraEyeView:false,studioWalker:null,photographicCameraBinding:new PhotographicCameraBinding(),
   photo:{applyLensCamera:camera=>camera},
   defaultStudioScale,studioScaleTransform,studioFrameDistance,sliderFromRadius,defaultStudioTable,
   tableFloorDrop,studioTableFaces,studioRoomBounds,photoCameraFromStudio,
@@ -111,7 +113,8 @@ context.liveRay={cameraChanged:()=>cameraChanges++};context.photo={applyLensCame
 nodes['photo-camera']={value:'builtin'};
 nodes['studio-orbit-lock']={checked:false,addEventListener(){}};
 nodes['studio-camera-height']={value:'',addEventListener(){}};
-vm.runInContext(source.slice(source.indexOf('  $("marble-scale-slider").addEventListener'),source.indexOf('  for(const field of ["paint-a-color"')),context);
+vm.runInContext(source.slice(source.indexOf('  $("marble-scale-slider").addEventListener'),source.indexOf('  $("photo-focus-target")?.addEventListener')),context);
+vm.runInContext(source.slice(source.indexOf('  $("frame-marble").addEventListener'),source.indexOf('  for(const field of ["paint-a-color"')),context);
 nodes['marble-scale-slider'].value=String(sliderFromRadius(25));sliderEvents[0]();
 assert.equal(nodes['radius-mm'].value,'25');assert.equal(radiusInputs,1,'Slider emits the same actual radius edit used by autosave');
 const priorTarget=copy(context.studioOrbitTarget),priorDistance=context.distance;frameEvents[0]();
