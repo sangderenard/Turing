@@ -434,7 +434,7 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
   // engine_toy's light-table machines on the bench, the table or each other's mounts.
   const opticsGeometry=()=>{
     const state=lighting.opticsStation;
-    if(!state?.bench&&!state?.parts?.length)return {faces:[],parts:[],emitters:[],elements:[]};
+    if(!state?.bench&&!state?.parts?.length)return {faces:[],presentationFaces:[],parts:[],emitters:[],elements:[]};
     if(!opticsParts)throw Error('The optics station needs the light-table part catalogue (assets.lightTableParts).');
     const station=opticsStationGeometry(state,opticsParts,ids,fixtureMaterialBase+STUDIO_OPTICS_MATERIAL_BASE,
       {bounds,table,unitM:geometrySubject.unitM});

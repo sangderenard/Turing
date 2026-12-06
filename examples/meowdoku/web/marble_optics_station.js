@@ -151,11 +151,37 @@ export function opticsTablePartAt(value,catalogue,[x,z],unitM){
 /** The world point (Studio units) of a part-frame point in metres. */
 export function opticsWorldPoint(placed,p){return apply(placed.rotation,p.map(v=>v/placed.unitM)).map((v,i)=>v+placed.origin[i]);}
 
+// A prism has exactly two triangular end planes and three rectangular side
+// planes. These Phong faces come from the same declared vertices and height as
+// native T2, and never enter the ray fixture's triangle transport.
+function planarPrismPreviewFaces(placed,optic,material){
+  const base=optic.vertices_m,height=optic.height_m,side=optic.side_m;
+  if(!Array.isArray(base)||base.length!==3||!base.every(p=>Array.isArray(p)&&p.length===3&&p.every(Number.isFinite)&&Math.abs(p[1])<1e-9)||
+      !(Number.isFinite(height)&&height>0&&Number.isFinite(side)&&side>0))
+    throw Error('The declared prism needs three ground vertices and a positive height');
+  for(let i=0;i<3;i++)if(Math.abs(Math.hypot(base[i][0]-base[(i+1)%3][0],base[i][2]-base[(i+1)%3][2])-side)>1e-8)
+    throw Error('The declared prism vertices do not match its side');
+  const bottom=base.map(p=>opticsWorldPoint(placed,p));
+  const top=base.map(p=>opticsWorldPoint(placed,[p[0],p[1]+height,p[2]]));
+  const faces=[];
+  const triangle=(a,b,c)=>{
+    const u=b.map((v,i)=>v-a[i]),v=c.map((x,i)=>x-a[i]);
+    const n=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+    const length=Math.hypot(...n);if(!(length>0))throw Error('The declared prism has a flat face');
+    const normal=n.map(x=>x/length);faces.push([a,b,c,material,[normal,normal,normal],0]);
+  };
+  triangle(bottom[0],bottom[2],bottom[1]);
+  triangle(top[0],top[1],top[2]);
+  for(let i=0;i<3;i++){const j=(i+1)%3;
+    triangle(bottom[i],bottom[j],top[j]);triangle(bottom[i],top[j],top[i]);}
+  return faces;
+}
+
 /** Faces, draw parts, emitters and the placed declarations. */
 export function opticsStationGeometry(value,catalogue,ids,firstRow,{bounds,table,unitM}){
   const placements=opticsPlacements(value,catalogue,{bounds,table,unitM});
   const rows=new Map(opticsEmitterAllocations(value,firstRow).map(r=>[r.partId,r]));
-  const faces=[],parts=[],emitters=[],elements=[];
+  const faces=[],presentationFaces=[],parts=[],emitters=[],elements=[];
   for(const placed of placements){
     const {part:p,entry}=placed,row=rows.get(p.id);
     const materials=entry.bodies.map(b=>{
@@ -224,11 +250,16 @@ export function opticsStationGeometry(value,catalogue,ids,firstRow,{bounds,table
     for(const b of entry.bodies)for(const key of ['optic','apertures','context_spheres','emitter','screen','sensor'])
       if(b[key]!==undefined)elements.push({part:p.id,catalogue:entry.key,body:b.identity,kind:key,
         frame:{origin:[...placed.origin],rotation:placed.rotation.map(r=>[...r])},declaration:clone(b[key])});
+    for(const [bodyIndex,b] of entry.bodies.entries())if(b.optic?.form==='equilateral-prism'){
+      const material=materials[bodyIndex];
+      if(material===null)throw Error(`${entry.label}: the SF5 preview material is missing`);
+      presentationFaces.push(...planarPrismPreviewFaces(placed,b.optic,material));
+    }
     faces.push(...partFaces);
     parts.push({id:p.id,bodyId:`optics-${p.id}`,construction:'engine_toy-machine',sourcePart:entry.key,
       closed:false,convex:false,contactOwnership:'shared-body-union-required',faces:partFaces});
   }
-  return {faces,parts,emitters,elements};
+  return {faces,presentationFaces,parts,emitters,elements};
 }
 
 /** A named emitter profile record from assets.emitterProfiles (as Shop lights read it). */

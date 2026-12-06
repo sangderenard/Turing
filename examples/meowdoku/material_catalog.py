@@ -171,7 +171,7 @@ MATERIAL_CATALOG["fabric_velvet_blue"] = _surface(
 # for the mirror, scatter albedo for the opaque finishes. Phong terms keep
 # _surface's defaults; nothing here is authored beyond the optical record.
 # web_export registers these after every older row (BENCH_HARDWARE).
-BENCH_HARDWARE = ("black_anodize", "aluminum_mirror", "blackened_steel")
+BENCH_HARDWARE = ("black_anodize", "aluminum_mirror", "blackened_steel", "sf5_prism_glass")
 MATERIAL_CATALOG["black_anodize"] = _surface(
     (0.04, 0.04, 0.04), roughness=0.5, ior=1.7)
 MATERIAL_CATALOG["aluminum_mirror"] = _surface(
@@ -179,3 +179,8 @@ MATERIAL_CATALOG["aluminum_mirror"] = _surface(
     roughness=0.0, metallic=1.0, ior=0.96)
 MATERIAL_CATALOG["blackened_steel"] = _surface(
     (0.05, 0.05, 0.05), roughness=0.5, ior=2.9)
+# Phong presentation of the canonical planar SF5 optic. Native T2 still owns
+# its dispersive refraction; the preview row uses the glass catalogue n_d.
+MATERIAL_CATALOG["sf5_prism_glass"] = _surface(
+    (1.0, 1.0, 1.0), roughness=0.0, transmission=1.0, opacity=0.0,
+    ior=1.6726855961765683, spec_strength=1.0, shininess=260)

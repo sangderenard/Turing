@@ -1371,7 +1371,8 @@ function rebuildTable() {
   for(const face of [...table,
     ...withSceneCategory(programmerFaces(),STUDIO_SCENE_PART_GROUP.programmer),
     ...withSceneCategory(goboFaces(),STUDIO_SCENE_PART_GROUP.gobo),
-    ...withSceneCategory(opticsScene.opticsFaces(responsePartCallback('optics')),STUDIO_SCENE_PART_GROUP.optics)])
+    ...withSceneCategory(opticsScene.opticsFaces(responsePartCallback('optics')),STUDIO_SCENE_PART_GROUP.optics),
+    ...withSceneCategory(opticsScene.opticsGeometry().presentationFaces,STUDIO_SCENE_PART_GROUP.optics)])
     (isOpaquePreviewMaterial(read("pbr",face[3],5),read("pbr",face[3],7))?opaque:tableTransparentFaces).push(face);
   tableOpaque=mesh(opaque); sceneGlassKey=null;
 }

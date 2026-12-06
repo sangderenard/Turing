@@ -43,7 +43,7 @@ from typing import Any, Mapping
 import numpy as np
 
 HERE = Path(__file__).resolve()
-SPECTRAL_ROOT = HERE.parents[3] / "spectral-analyzer"
+SPECTRAL_ROOT = Path(os.environ["SPECTRAL_ANALYZER_ROOT"]).resolve() if os.environ.get("SPECTRAL_ANALYZER_ROOT") else HERE.parents[3] / "spectral-analyzer"
 
 CAT = "\U0001F431"
 X_MARK = "✕"

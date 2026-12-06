@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
@@ -257,6 +258,10 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
 
 def export_assets(out: Path) -> dict:
     _, _, MaterialDatabase = _spectral()
+    from camera_designer.glass_catalog import glass
+    if not np.isclose(MATERIAL_CATALOG["sf5_prism_glass"]["ior"], glass("SF5").n_d,
+                      rtol=0, atol=1e-8):
+        raise ValueError("Studio SF5 preview index differs from the optical glass catalogue")
     db = MaterialDatabase()
     material_index, material_extras = register_material_catalog(db)
     tensors = db.build_tensors()
@@ -426,7 +431,8 @@ def export_assets(out: Path) -> dict:
     # The optics station's parts are engine_toy's light-table machines, exported
     # by engine_toy/studio_parts.py; Studio holds no part definition of its own.
     # engine_toy sits beside the repository (scroller.py's rule).
-    engine_toy = Path(__file__).resolve().parents[3] / "engine_toy"
+    engine_toy = (Path(os.environ["ENGINE_TOY_ROOT"]).resolve() if os.environ.get("ENGINE_TOY_ROOT")
+                  else Path(__file__).resolve().parents[3] / "engine_toy")
     if str(engine_toy) not in sys.path:
         sys.path.append(str(engine_toy))
     from studio_parts import studio_part_catalog
