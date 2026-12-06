@@ -55,7 +55,8 @@ export function buildLaserRibbons(emitters,pbr,stride,{haze=0.25,unitM=0.3048,se
     const base=emitter.materialId*stride,raw=Array.from(pbr.slice(base+8,base+11));
     if(raw.length!==3||!raw.every(Number.isFinite))throw Error('Laser material row is incomplete');
     const peak=Math.max(...raw);if(peak<=0)continue;
-    const length=Math.min(4,0.5/unitM),width=Math.max(0.025,(emitter.beamDiameterM??0.0035)/unitM)*1.2;
+    const length=Math.min(4,0.5/unitM);
+    const width=Math.max(0.025,(emitter.beamDiameterM??0.0035)/unitM)*1.2;
     const midpoint=emitter.position.map((v,k)=>v+direction[k]*length*.5);
     const towardEye=cameraEye===null?null:unit(cameraEye.map((v,k)=>v-midpoint[k]));
     const cosine=towardEye?direction.reduce((sum,v,k)=>sum+v*towardEye[k],0):0;
@@ -80,6 +81,57 @@ export function buildLaserRibbons(emitters,pbr,stride,{haze=0.25,unitM=0.3048,se
   return new Float32Array(vertices);
 }
 
+
+/** Phong presentation of completed native T5 segments. Native owns every hit,
+ * branch and spectral beta; this only draws a camera-facing volume ribbon. */
+export function buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
+  {unitM,rayOriginM,cameraEye=null,asymmetryG=0}={}){
+  if(!Number.isFinite(unitM)||unitM<=0||!finite3(rayOriginM)||
+     !Number.isFinite(asymmetryG)||Math.abs(asymmetryG)>.9||
+     (cameraEye!==null&&!finite3(cameraEye)))
+    throw RangeError('Invalid native laser ribbon frame');
+  const byId=new Map(emitters.map(emitter=>[emitter.id,emitter]));
+  const vertices=[];
+  for(const segment of nativeSegments){
+    const emitter=byId.get(segment.laser_id);
+    if(!emitter||!finite3(segment.start_m)||!finite3(segment.end_m)||
+       !Number.isFinite(segment.strength)||segment.strength<0||
+       !Number.isFinite(segment.source_beta)||segment.source_beta<=0)
+      throw Error('Native laser segment has no placed source or finite amplitude');
+    const start=segment.start_m.map((v,i)=>(v-rayOriginM[i])/unitM);
+    const end=segment.end_m.map((v,i)=>(v-rayOriginM[i])/unitM);
+    const delta=end.map((v,i)=>v-start[i]),length=Math.hypot(...delta);
+    if(length<=1e-7)continue;
+    const direction=delta.map(v=>v/length);
+    const raw=Array.from(pbr.slice(emitter.materialId*stride+8,emitter.materialId*stride+11));
+    if(raw.length!==3||!raw.every(Number.isFinite))throw Error('Native laser material row is incomplete');
+    if(Math.max(...raw)<=0)continue;
+    const attenuation=segment.strength/segment.source_beta;
+    if(!(attenuation>0))continue;
+    const width=Math.max(.001/unitM,(emitter.beamDiameterM??.0035)/unitM*
+      Math.sqrt(Math.min(4,attenuation)))*1.2;
+    const midpoint=start.map((v,i)=>(v+end[i])/2);
+    const towardEye=cameraEye===null?null:unit(cameraEye.map((v,i)=>v-midpoint[i]));
+    const cosine=towardEye?direction.reduce((sum,v,i)=>sum+v*towardEye[i],0):0;
+    const angular=towardEye?(1-asymmetryG*asymmetryG)/
+      Math.pow(1+asymmetryG*asymmetryG-2*asymmetryG*cosine,1.5):1;
+    const color=raw.map(c=>Math.max(0,c)*attenuation*angular);
+    const reference=Math.abs(direction[1])<.9?[0,1,0]:[1,0,0];
+    const right=unit(cross(direction,reference)),up=unit(cross(direction,right));
+    const emit=(t,side,axis,phase)=>{
+      const wave=.12*width*Math.sin(25*t+phase);
+      const p=start.map((v,i)=>v+delta[i]*t+axis[i]*width*side+up[i]*wave);
+      vertices.push(...p,t,side,...color);
+    };
+    for(const [phase,axis] of [right,up].entries())for(let i=0;i<8;i++){
+      const a=i/8,b=(i+1)/8;
+      emit(a,-1,axis,phase);emit(a,1,axis,phase);emit(b,1,axis,phase);
+      emit(a,-1,axis,phase);emit(b,1,axis,phase);emit(b,-1,axis,phase);
+    }
+  }
+  return new Float32Array(vertices);
+}
+
 export function createLaserRibbonRenderer(gl){
   const compile=(type,source)=>{const shader=gl.createShader(type);gl.shaderSource(shader,source);gl.compileShader(shader);
     if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(shader));return shader;};
@@ -92,8 +144,11 @@ export function createLaserRibbonRenderer(gl){
     gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,32,offset);
   }
   gl.bindVertexArray(null);
-  return {draw({emitters,pbr,stride,haze,unitM,asymmetryG=0,cameraEye=null,mvp,time,exposure=1,linearOutput=false}){
-    const vertices=buildLaserRibbons(emitters,pbr,stride,{haze,unitM,asymmetryG,cameraEye});if(!vertices.length)return;
+  return {draw({emitters,pbr,stride,haze,unitM,rayOriginM=null,nativeSegments,asymmetryG=0,cameraEye=null,mvp,time,exposure=1,linearOutput=false}){
+    const vertices=nativeSegments===undefined?
+      buildLaserRibbons(emitters,pbr,stride,{haze,unitM,asymmetryG,cameraEye}):
+      buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,{unitM,rayOriginM,cameraEye,asymmetryG});
+    if(!vertices.length)return;
     gl.useProgram(program);gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
     gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);
     gl.uniformMatrix4fv(gl.getUniformLocation(program,'uMVP'),false,mvp);

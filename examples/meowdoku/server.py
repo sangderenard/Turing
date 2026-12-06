@@ -4602,6 +4602,32 @@ def make_handler(sessions: Sessions):
                     return
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            if path0 == "/api/studio/native_beams":
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if not self._require("photo_submit"):
+                    return
+                from meowdoku.studio_native_beams import MAX_BEAM_UPLOAD_BYTES, native_beam_response
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if self.headers.get("Transfer-Encoding") or not 0 < length <= MAX_BEAM_UPLOAD_BYTES:
+                        raise marble_photo_mod.PhotoError("Invalid bounded Studio beam request", 413)
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        raise marble_photo_mod.PhotoError("Incomplete Studio beam request")
+                    account = self._account()
+                    result = native_beam_response(
+                        body, sessions.marble_objects.for_account(account["id"] if account else None),
+                        sessions.marble_photos.spectral_root)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(result)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(result)
+                    return
+                except (ValueError, TypeError, marble_photo_mod.PhotoError) as error:
+                    return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))
             if path0 == "/api/wave_arena":
                 return self._wave_arena_route("POST")
             # Worker-only payload mailbox: credentials are process-local and

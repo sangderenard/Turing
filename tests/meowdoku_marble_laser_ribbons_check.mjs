@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {buildLaserRibbons,createLaserRibbonRenderer,particulatePreviewHaze} from '../examples/meowdoku/web/marble_laser_ribbons.js';
+import {buildLaserRibbons,buildNativeLaserRibbons,createLaserRibbonRenderer,particulatePreviewHaze} from '../examples/meowdoku/web/marble_laser_ribbons.js';
 
 const emitter={position:[1,2,3],direction:[0,0,1],materialId:2,beamDiameterM:.0035};
 const pbr=new Float32Array(3*16);pbr.set([.1,.9,.2],2*16+8);
@@ -10,6 +10,14 @@ for(let i=0;i<ribbons.length;i+=8){
   assert.ok(ribbons[i+2]>=3&&ribbons[i+2]<=7);
   assert.ok(ribbons[i+6]>ribbons[i+5]&&ribbons[i+6]>ribbons[i+7]);
 }
+const native=buildNativeLaserRibbons([
+  {laser_id:'test',start_m:[0,0,0],end_m:[0,0,.01],strength:1,source_beta:1},
+  {laser_id:'test',start_m:[0,0,.01],end_m:[0,0,.02],strength:.25,source_beta:1}],
+  [{...emitter,id:'test'}],pbr,16,{unitM:.01,rayOriginM:[0,0,0]});
+assert.equal(native.length,2*2*8*6*8);
+assert.ok(native[6]>native[native.length/2+6],'Native bounce amplitude dims the next ribbon');
+assert.ok(native[2]>=0&&native[2]<=1);
+assert.ok(native[native.length/2+2]>=1&&native[native.length/2+2]<=2);
 assert.equal(buildLaserRibbons([emitter],pbr,16,{haze:0}).length,0);
 assert.equal(particulatePreviewHaze(0,.8,3,1),0);
 assert.equal(particulatePreviewHaze(.5,0,3,1),0);

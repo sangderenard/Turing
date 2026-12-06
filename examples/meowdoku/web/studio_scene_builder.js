@@ -450,7 +450,7 @@ export const STUDIO_SCENE_PART_GROUP=Object.freeze({
   fixture:'stage',room:'room',backdrop:'room',backdropHolder:'room',
   table:'stage',programmer:'stage',gobo:'room',lightStand:'stage',shopLight:'room',optics:'stage',
 });
-export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,importedScene=null,opticsParts=null}) {
+export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,includeOpticsReceiverCandidates=false,channel='exposure',importedScene=null,opticsParts=null}) {
   const {ids,pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
   const {fixtureRoles,roleColor,roleStrength}=computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition:subject.subjectCenter,solo,emissionProfiles:shopEmissionProfiles,
     unitMm:geometrySubject.unitM*1000});
@@ -477,7 +477,7 @@ export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySub
   }
   collect(STUDIO_SCENE_PART_GROUP.room,'Imported scene',cb=>geometry.importedSceneFaces(cb),'imported');
   const optics=importedScene?.mode!=='replace'?{catalogue:opticsParts,elements:geometry.opticsGeometry().elements}:null;
-  return packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure,optics});
+  return packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure,includeOpticsReceiverCandidates,channel,optics});
 }
 
 // Compact the actual authored parts. This is also the narrow packing seam for
@@ -493,7 +493,7 @@ export function scaleMaterialGlow(data,stride,level,lightRows) {
   return data;
 }
 
-export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure=false,optics=null}) {
+export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure=false,includeOpticsReceiverCandidates=false,channel='exposure',optics=null}) {
   const {pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
   // Use the canonical buffer and the same per-light emission writer as Phong.
   // The compact upload only rekeys IDs. It never invents another material row.
@@ -501,7 +501,7 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
   const opticsBase=FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE;
   writeReliefRows({data,stride},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,lighting.table?.relief);
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,roleColor,roleStrength);
-  writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,lighting.shopLights,{channel:"exposure",profiles:shopEmissionProfiles,timedExposure});
+  writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,lighting.shopLights,{channel,profiles:shopEmissionProfiles,timedExposure});
   if(optics?.catalogue)writeOpticsEmitterRows(data,stride,opticsBase,lighting.opticsStation,optics.catalogue,shopEmissionProfiles,materials.ids);
   // Every other material that glows (a calibration chart, or a table, stand or wall given a glowing
   // material) is a light the controls own: scale it by the resolved glowing-materials level.
@@ -575,7 +575,7 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
   });
   // A laser patched in the camera trigger grid fires at its own record's gain
   // times the routed signal (the worker's frame_gain), like a Studio light.
-  const optics_receiver_candidates=timedExposure?opticsEmitterAllocations(lighting.opticsStation,opticsBase).flatMap(row=>{
+  const optics_receiver_candidates=(timedExposure||includeOpticsReceiverCandidates)?opticsEmitterAllocations(lighting.opticsStation,opticsBase).flatMap(row=>{
     const material=materialIndex.get(row.materialId);
     return material!==undefined&&emitter_profiles.records.some(r=>r.material===material)?
       [{material,receiver:`laser:${row.partId}`,frame_gain:true}]:[];
@@ -589,7 +589,8 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
     black_gloss_paint:materialIndex.get(materials.ids.black_gloss_paint)}:undefined;
   return {vertices,material_ids:materialIds,pbr,material_engines,emitter_profiles,
     ...(cable_material_indices?{cable_material_indices}:{}),
-    ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates,optics_receiver_candidates}:{}),
+    ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates}:{}),
+    ...((timedExposure||includeOpticsReceiverCandidates)?{optics_receiver_candidates}:{}),
     ...(optical_elements.length?{optical_elements}:{}),...(uvSurfaces.length?{uv_surfaces:uvSurfaces}:{}),
     ...(response_lineage?{response_lineage}:{})};
 }

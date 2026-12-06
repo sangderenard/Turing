@@ -827,6 +827,20 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                     or len(set(emissive_ids)) != len(emissive_ids)):
                 raise PhotoError("invalid fixtures.emissive_material_ids")
             fixtures["emissive_material_ids"] = emissive_ids
+        laser_candidates = fixtures_in.get("optics_receiver_candidates")
+        if laser_candidates is not None:
+            if (not isinstance(laser_candidates, list) or len(laser_candidates) > n_mat
+                    or any(not isinstance(item, dict) or set(item) != {"material", "receiver", "frame_gain"}
+                           or item.get("frame_gain") is not True
+                           or type(item.get("material")) is not int
+                           or item["material"] not in (emissive_ids or [])
+                           or not isinstance(item.get("receiver"), str)
+                           or not re.fullmatch(r"laser:[a-z0-9-]{1,40}", item["receiver"])
+                           for item in laser_candidates)
+                    or len({item["material"] for item in laser_candidates}) != len(laser_candidates)
+                    or len({item["receiver"] for item in laser_candidates}) != len(laser_candidates)):
+                raise PhotoError("invalid Studio laser emitter identities")
+            fixtures["optics_receiver_candidates"] = laser_candidates
         shop_ids = fixtures_in.get("shop_material_ids")
         trigger_emitters = fixtures_in.get("trigger_emitters")
         if shop_ids is not None or trigger_emitters is not None:

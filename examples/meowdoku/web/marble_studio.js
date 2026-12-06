@@ -26,7 +26,7 @@ import { marblePreviewSpec, livePreviewParticle, previewLawToScene, cameraNudgeG
 import { bindMarbleDriveInput } from "./marble_drive_input.js";
 import { MarbleChaseCamera, chaseViewMatrix } from "./marble_chase_camera.js";
 import { previewMotionAngle } from "./marble_preview_motion.js";
-import { createMarblePhoto, photoCameraFromStudio, validatePhotoFocus, OBJECT_CENTER } from "./marble_photo.js";
+import { createMarblePhoto, packMarblePhoto, photoCameraFromStudio, validatePhotoFocus, OBJECT_CENTER } from "./marble_photo.js";
 import {mountMarbleTriggerGrid} from "./marble_trigger_grid.js";
 import {pickStageProgrammer} from './marble_stage_programmer.js';
 import { createLiveRayView } from "./marble_live.js";
@@ -50,7 +50,7 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementBounds,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
 import {createStudioShadowPass} from "./marble_studio_shadow.js";
@@ -458,6 +458,53 @@ let studioInventory=null,studioAssemblyStore=null,studioAssemblySavedKey=null,st
 const studioMarbleInWorld=()=>studioInventory?.objectFor('studio/subject').placement.custody!=='inventory';
 let activeStudioObjectId='studio/subject';
 let activeStudioCenterCache=null;
+const activeBoundsOverlay=document.createElementNS('http://www.w3.org/2000/svg','svg');
+activeBoundsOverlay.setAttribute('aria-hidden','true');
+Object.assign(activeBoundsOverlay.style,{position:'absolute',inset:'0',width:'100%',height:'100%',pointerEvents:'none',zIndex:'5'});
+canvas.closest('.stage').append(activeBoundsOverlay);
+const activeBoundsEdges=[[0,1],[0,2],[0,4],[1,3],[1,5],[2,3],[2,6],[3,7],[4,5],[4,6],[5,7],[6,7]];
+const activeBoundsLines=activeBoundsEdges.map(()=>{
+  const line=document.createElementNS('http://www.w3.org/2000/svg','line');
+  line.setAttribute('stroke','#f5da55');line.setAttribute('stroke-width','2');
+  line.setAttribute('stroke-dasharray','7 4');line.setAttribute('vector-effect','non-scaling-stroke');
+  activeBoundsOverlay.append(line);return line;
+});
+let subjectLocalBoundsGeometry=null,subjectLocalBounds=null;
+function displayedSubjectBounds(model){
+  if(subjectLocalBoundsGeometry!==lastGeometry){
+    const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
+    for(const face of [...(lastGeometry?.interior??[]),...(lastGeometry?.glass??[])])for(const vertex of face.slice(0,3))
+      for(let axis=0;axis<3;axis++){low[axis]=Math.min(low[axis],vertex[axis]);high[axis]=Math.max(high[axis],vertex[axis]);}
+    subjectLocalBounds=low.every(Number.isFinite)?{low,high}:null;
+    subjectLocalBoundsGeometry=lastGeometry;
+  }
+  if(!subjectLocalBounds)return null;
+  const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
+  for(let corner=0;corner<8;corner++){
+    const point=transformPoint(model,subjectLocalBounds.low.map((v,i)=>corner&(1<<i)?subjectLocalBounds.high[i]:v));
+    for(let axis=0;axis<3;axis++){low[axis]=Math.min(low[axis],point[axis]);high[axis]=Math.max(high[axis],point[axis]);}
+  }
+  return {low,high};
+}
+function updateActiveBounds(subject,subjectModel,viewProjection,width,height){
+  const active=activeStudioObject(subject,studioDisplayedSubjectCenter(subject,rollState?.position??null));
+  const bounds=active?.placed?opticsPlacementBounds(active.placed):active?.id==='studio/subject'?displayedSubjectBounds(subjectModel):null;
+  if(!bounds){activeBoundsOverlay.hidden=true;return;}
+  activeBoundsOverlay.hidden=false;activeBoundsOverlay.setAttribute('viewBox',`0 0 ${width} ${height}`);
+  const corners=Array.from({length:8},(_,corner)=>{
+    const [x,y,z]=bounds.low.map((v,i)=>corner&(1<<i)?bounds.high[i]:v),m=viewProjection;
+    const w=m[3]*x+m[7]*y+m[11]*z+m[15];
+    return w>0?[(m[0]*x+m[4]*y+m[8]*z+m[12])/w*width/2+width/2,
+      height/2-(m[1]*x+m[5]*y+m[9]*z+m[13])/w*height/2]:null;
+  });
+  for(const [index,[a,b]] of activeBoundsEdges.entries()){
+    const line=activeBoundsLines[index];line.style.display=corners[a]&&corners[b]?'':'none';
+    if(corners[a]&&corners[b]){
+      line.setAttribute('x1',corners[a][0]);line.setAttribute('y1',corners[a][1]);
+      line.setAttribute('x2',corners[b][0]);line.setAttribute('y2',corners[b][1]);
+    }
+  }
+}
 const activeObjectSelect=document.createElement('select');
 activeObjectSelect.id='studio-active-object';activeObjectSelect.setAttribute('aria-label','Active Studio object for orbit aim');
 activeObjectSelect.title='Orbit and aim around this placed object';
@@ -1233,6 +1280,48 @@ function studioBuilderLighting(channel="studio") {
 // The light-table parts engine_toy exports (studio_parts.py), keyed by catalogue key.
 let opticsParts=new Map();
 let displayedOpticsEmitters=[];
+let nativeBeamPending='',nativeBeamReady='',nativeBeamReadyScene='',nativeBeamRetryAt=0,nativeBeamSegments=[];
+const nativeBeamSceneKey=()=>JSON.stringify([studioSceneRevision,objectKey,
+  displayedOpticsEmitters.map(({id,position,direction,materialId})=>[
+    id,position,direction,Array.from(tables.pbr.data.slice(materialId*16+8,materialId*16+11))])]);
+const nativeBeamSweep=()=>Math.floor(performance.now()/5000);
+async function updateNativeBeams(){
+  const sceneKey=nativeBeamSceneKey(),sweep=nativeBeamSweep(),key=JSON.stringify([sceneKey,sweep]);
+  if(key===nativeBeamReady||nativeBeamPending||performance.now()<nativeBeamRetryAt||
+     !displayedOpticsEmitters.length||!lastStudioFrame||
+     lastStudioFrame.engine!=='visual'||!studioMarbleInWorld())return;
+  nativeBeamPending=key;
+  try{
+    const builder=studioBuilderOptions('studio',false),lighting=builder.lighting,table=lighting.table;
+    const fixture=buildStudioPhotoFixtures({...builder,rayOriginM:OBJECT_CENTER,
+      shopEmissionProfiles,channel:'studio',includeOpticsReceiverCandidates:true,
+      getOpticalRecord:id=>opticalControls?.sceneRecord(id)});
+    const solved=await resolveStudioElectricalFixture(fixture,{
+      station:lighting.opticsStation,catalogue:opticsParts,
+      bounds:studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table)),
+      table,unitM:builder.subject.unitM,rayOriginM:OBJECT_CENTER});
+    const prepared=await prepareObjectSnapshot(captureObjectSnapshot());
+    const center=builder.subject.subjectCenter.map((v,i)=>OBJECT_CENTER[i]+v*builder.subject.unitM);
+    const packet=packMarblePhoto(prepared.geometry,null,{
+      objectSnapshot:prepared.value,fixtures:solved,object_center_m:center,
+      camera:studioPhotoCamera(false,{usePhotoCamera:false}).camera,cameraVisible:false,
+      surfaceTransport:'studio-pbr-mixture-v1',cameraEstimator:'native-t5',
+      participatingMedium:studioParticipatingMedium(false,'studio'),
+      emitterSampling:{version:1,ray_budget:2048,seed:(42+sweep)%2147483648,refresh_each_sweep:false},
+      maxBounces:8,bounceMode:'manual',seconds:.1,exposureSubsteps:1});
+    const response=await fetch('/api/studio/native_beams',{method:'POST',credentials:'same-origin',
+      headers:{'Content-Type':'application/octet-stream'},body:packet});
+    const result=await response.json();
+    if(!response.ok||result.ok!==true||result.version!==1||!Array.isArray(result.segments))
+      throw Error(result.error||'Native Studio beam transport failed');
+    if(sceneKey===nativeBeamSceneKey()){
+      nativeBeamSegments=result.segments;nativeBeamReady=key;nativeBeamReadyScene=sceneKey;
+    }
+  }catch(error){
+    nativeBeamRetryAt=performance.now()+2000;
+    const status=$('optics-status');if(status)status.textContent=`Native laser paths: ${error.message}`;
+  }finally{nativeBeamPending='';}
+}
 function opticsStationState(channel="studio") {
   return studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
 }
@@ -2968,7 +3057,9 @@ async function frame(now=0) {
       const gOut=$("atmosphere-g-out");if(gOut)gOut.textContent=g.toFixed(2);
       const hazeOut=$("laser-haze-out");if(hazeOut)hazeOut.textContent=`${Math.round(previewGain*100)}%`;
       const ribbonEye=tableView?.eye??(studioWalker?.active?studioWalker.pose().eye:controlledStudioPose().eye);
-      laserRibbons.draw({emitters:displayedOpticsEmitters,pbr:tables.pbr.data,
+      laserRibbons.draw({emitters:displayedOpticsEmitters,
+        nativeSegments:nativeBeamReadyScene===nativeBeamSceneKey()?nativeBeamSegments:[],
+        rayOriginM:OBJECT_CENTER,pbr:tables.pbr.data,
         stride:tables.pbr.table.floats_per_record,haze,unitM:subject.unitM,
         asymmetryG:g,cameraEye:ribbonEye,
         mvp:multiply(faceRotation?faceProjection:cameraProjection,faced(view)),
@@ -3005,6 +3096,8 @@ async function frame(now=0) {
       subject,model:simOn?null:multiply(object,preview),view,fovDegrees:viewFovDegrees,aspect:w/h,tilt_shift:dofCamera.tilt_shift,fixtureRoles,roleColor,roleStrength,
       orbit:{yaw,pitch,distance,target:[...studioOrbitTarget]},
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
+    void updateNativeBeams();
+    updateActiveBounds(subject,multiply(object,preview),multiply(cameraProjection,view),w,h);
     if(dofActive)try {
       const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEyeHeld?(film>0?1/film:1):viewerEye.gain(film);
       studioDof.eyeCurve(eyeCurve.learning&&!viewerEyeHeld?eyeCurve.weights:[0,0,0]);

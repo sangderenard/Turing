@@ -290,14 +290,18 @@ function bodyFrame(placed,body){
   return {origin,rotation:[0,1,2].map(row=>columns.map(column=>column[row]))};
 }
 
-export function opticsPlacementCenter(placed){
+export function opticsPlacementBounds(placed){
   const vertices=placed.entry.vertices,low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
   for(let i=0;i<vertices.length;i+=3){
     const body=placed.entry.bodies?.[placed.entry.body?.[Math.floor(i/9)]]?.identity;
     const point=opticsWorldPoint(placed,[vertices[i],vertices[i+1],vertices[i+2]],body);
     for(let axis=0;axis<3;axis++){low[axis]=Math.min(low[axis],point[axis]);high[axis]=Math.max(high[axis],point[axis]);}
   }
-  return low.every(Number.isFinite)?low.map((value,i)=>(value+high[i])/2):[...placed.origin];
+  return low.every(Number.isFinite)?{low,high}:{low:[...placed.origin],high:[...placed.origin]};
+}
+export function opticsPlacementCenter(placed){
+  const {low,high}=opticsPlacementBounds(placed);
+  return low.map((value,i)=>(value+high[i])/2);
 }
 
 export function opticsPlacementRadius(placed,center=opticsPlacementCenter(placed)){
