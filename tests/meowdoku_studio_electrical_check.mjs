@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {recordStudioExposureFrames} from '../examples/meowdoku/web/marble_photo.js';
-import {resolveStudioElectricalFixture} from '../examples/meowdoku/web/marble_studio_electrical.js';
+import {previewStudioElectricalGains,resolveStudioElectricalFixture} from '../examples/meowdoku/web/marble_studio_electrical.js';
 
 const station={version:1,bench:false,parts:[
   {id:'supply',part:'bench-supply',enabled:true,support:'table',mount:null,x:-.3,z:0,yaw:0,level:1},
@@ -27,6 +27,7 @@ globalThis.fetch=async(_url,options)=>{
   return {ok:true,json:async()=>({version:1,gains:{laser:laser.level/2}})};
 };
 const initial=await resolveStudioElectricalFixture(fixture(),placement);
+assert.ok(Math.abs(previewStudioElectricalGains(placement).laser-.15)<1e-12);
 const frames=await recordStudioExposureFrames({initialFixture:initial,
   sample:()=>resolveStudioElectricalFixture(fixture(),placement),duration:.4,substeps:4,
   nextFrame:callback=>{
@@ -38,4 +39,5 @@ assert.equal(frames.length,2);
 assert.ok(Math.abs(frames[0].emitter_profiles.records[0].gain-.15)<1e-12);
 assert.ok(Math.abs(frames[1].emitter_profiles.records[0].gain-.4)<1e-12);
 assert.ok(Math.abs(frames[1].pbr[24]-.4)<1e-12);
+assert.ok(Math.abs(previewStudioElectricalGains(placement).laser-.4)<1e-12);
 console.log('PASS changing MachineSim laser gains enter exposure frames');

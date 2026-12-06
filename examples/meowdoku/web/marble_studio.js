@@ -49,7 +49,7 @@ import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat} from "./marble_optics_station.js";
-import {resolveStudioElectricalFixture} from './marble_studio_electrical.js';
+import {previewStudioElectricalGains,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer} from "./marble_laser_ribbons.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
@@ -2342,12 +2342,20 @@ async function frame(now=0) {
       });
     }
     writeShopLightEmitterRows(tables.pbr.data,tables.pbr.table.floats_per_record,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,previewShops,{profiles:shopEmissionProfiles});
-    // Placed lasers glow on their emitting face. A laser patched in the
-    // trigger grid follows its routed signal; an unpatched one stays on.
+    // The same emissive rows feed Phong and its particulate ribbons. The
+    // MachineSim solve sets each placed laser's power; the trigger grid can
+    // then switch its already powered output for a flash.
     const opticsState=opticsStationState();
-    const laserGains=manualFlash?Object.fromEntries(opticsReceivers(opticsState,opticsParts)
-      .filter(receiver=>manualFlash.active.has(receiver))
-      .map(receiver=>[receiver.slice('laser:'.length),manualFlash.gains[receiver]??0])):null;
+    const previewLighting=studioBuilderLighting('studio'),previewTable=previewLighting.table;
+    const electricalGains=previewStudioElectricalGains({station:opticsState,catalogue:opticsParts,
+      bounds:studioRoomBounds(Number(previewLighting.controls['room-scale']),tableFloorDrop(previewTable)),
+      table:previewTable,unitM:studioSubjectTransform(false,'studio').unitM});
+    const laserGains=Object.fromEntries(opticsState.parts.filter(p=>p.part==='laser-module'||
+      p.part.startsWith('laser-module/')).map(p=>{
+        const receiver=`laser:${p.id}`;
+        const flash=manualFlash?.active.has(receiver)?manualFlash.gains[receiver]??0:1;
+        return [p.id,(p.level>0?(electricalGains[p.id]??0)/p.level:0)*flash];
+      }));
     writeOpticsEmitterRows(tables.pbr.data,tables.pbr.table.floats_per_record,FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE,
       opticsState,opticsParts,shopEmissionProfiles,ids,laserGains);
     studioUvMaterial();
