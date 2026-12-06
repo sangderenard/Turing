@@ -45,6 +45,62 @@ def call(world, operation, user=ANN, username="ann", **body):
                                 operation=operation, body={"repository": "work", **body})
 
 
+def test_read_pages_preserve_whole_lines_and_byte_limited_continuation(world, monkeypatch):
+    call(world, "open", branch="ann/paged")
+    target = {"branch": "ann/paged", "path": "base.txt"}
+    source = "first\r\nβeta\r\nlast"
+    call(world, "write", **target, text=source)
+    monkeypatch.setattr(central_checkout, "MAX_READ_PAGE_BYTES", 8)
+
+    assert call(world, "read", **target)["text"] == source
+    first = call(world, "read", **target, start_line=1, line_count=3)
+    assert (first["text"], first["bytes"], first["lines"], first["next_line"]) == ("first\r\n", 7, 1, 2)
+    second = call(world, "read", **target, start_line=first["next_line"], line_count=1)
+    assert (second["text"], second["bytes"], second["next_line"]) == ("βeta\r\n", 7, 3)
+    last = call(world, "read", **target, start_line=second["next_line"])
+    assert (last["text"], last["next_line"]) == ("last", None)
+    eof = call(world, "read", **target, start_line=10**30)
+    assert (eof["text"], eof["lines"], eof["next_line"]) == ("", 0, None)
+
+    for invalid in ({"start_line": True}, {"start_line": None}, {"line_count": 1001}):
+        with pytest.raises(central_checkout.CheckoutError) as denied:
+            call(world, "read", **target, **invalid)
+        assert denied.value.status == 400
+
+    with pytest.raises(central_checkout.CheckoutError) as denied:
+        call(world, "read", user=BOB, username="bob", **target, line_count=1)
+    assert denied.value.status == 404
+
+    monkeypatch.setattr(central_checkout, "MAX_READ_PAGE_BYTES", 6)
+    with pytest.raises(central_checkout.CheckoutError, match="requested line") as oversized:
+        call(world, "read", **target, line_count=1)
+    assert oversized.value.status == 413
+
+
+def test_pinned_pages_read_the_commit_across_draft_changes_and_reject_stale_head(world):
+    branch = "ann/pinned-pages"
+    call(world, "open", branch=branch)
+    branch_review.set_identity(world["db"], user_id=ANN, name="Ann", email="ann@example.invalid")
+    target = {"branch": branch, "path": "base.txt"}
+    call(world, "write", **target, text=" first  \nβeta  ")
+    head = call(world, "commit", branch=branch, message="Set committed page fixture")["head"]
+    pinned = {**target, "expected_head": head}
+
+    first = call(world, "read", **pinned, line_count=1)
+    assert (first["text"], first["head"], first["next_line"]) == (" first  \n", head, 2)
+    draft = "draft first\ndraft second\n"
+    call(world, "write", **target, text=draft)
+
+    second = call(world, "read", **pinned, start_line=first["next_line"])
+    assert (second["text"], second["head"], second["next_line"]) == ("βeta  ", head, None)
+    assert call(world, "read", **pinned)["text"] == draft
+
+    call(world, "commit", branch=branch, message="Advance beyond pinned page fixture")
+    with pytest.raises(central_checkout.CheckoutError, match="moved") as stale:
+        call(world, "read", **pinned, start_line=first["next_line"])
+    assert stale.value.status == 409
+
+
 def test_two_pinned_editors_resolve_one_private_draft_and_reject_a_moved_head(world):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
