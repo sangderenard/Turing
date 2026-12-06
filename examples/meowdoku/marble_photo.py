@@ -662,7 +662,7 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
             or substeps > 216000):
         raise PhotoError("exposure_substeps must give dt <= 0.1 s and total at most 216000")
     iso = _number(value.get("exposure_iso", 100), 25, 6400, "exposure_iso")
-    clip = _number(value.get("highlight_clip_percent", 25), 0, 25, "highlight_clip_percent")
+    clip = _number(value.get("highlight_clip_percent", 0), 0, 25, "highlight_clip_percent")
     transport = str(value.get("transport", "fixed:1"))
     if transport not in ("fixed:1", "fixed:3", "fixed:4", "fixed:8"):
         raise PhotoError("transport must be fixed:1, fixed:3, fixed:4 or fixed:8")

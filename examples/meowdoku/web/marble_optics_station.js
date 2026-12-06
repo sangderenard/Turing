@@ -320,7 +320,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{})
   const add=el('button','optics-add','Take from the parts pile');add.type='button';
   const status=el('p','optics-status');status.setAttribute('role','status');
   const rows=el('div','optics-rows');
-  const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. Each waits on the bench until you put it on the product table (X/Z in Studio units, yaw in degrees) or on another part\'s post or deck. A laser glows in Phong and in ray photos with its named profile; patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
+  const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. Each waits on the bench until you put it on the product table (X/Z in Studio units, yaw in degrees) or on another part\'s post or deck. Each laser output pot sets the gain of its named emission profile in Phong and ray photos (1 is nominal, 0 is off); the number field accepts gains above the 10× pot travel. Patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
   container.append(benchLabel,pick,add,status,rows,help);
   const commit=(next,focus)=>{
     try{const valid=validateOpticsStation(next);state=valid;render();onChange();if(focus)doc.getElementById(focus)?.focus?.();}
@@ -350,11 +350,22 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{})
         commit(next,`${prefix}-support`);
       });
       supportLabel.append(support);row.append(supportLabel);
-      for(const [key,label] of [['x','X'],['z','Z'],['yaw','Yaw (deg)'],...(entry?.emitterBody>=0?[['level','Level']]:[])]){
+      for(const [key,label] of [['x','X'],['z','Z'],['yaw','Yaw (deg)']]){
         if(p.support==='part'&&(key==='x'||key==='z'))continue;
         const l=el('label',null,label),input=el('input',`${prefix}-${key}`);input.type='number';input.step='any';input.value=String(p[key]);
         input.addEventListener('input',()=>{const v=input.value.trim()===''?NaN:Number(input.value);edit(key,v);});
         l.append(input);row.append(l);
+      }
+      if(entry?.emitterBody>=0){
+        const l=el('label',null,'Laser supply pot · output gain');
+        const pot=el('input',`${prefix}-level-pot`);pot.type='range';pot.min='0';pot.max='10';pot.step='0.01';pot.value=String(Math.min(p.level,10));
+        const number=el('input',`${prefix}-level`);number.type='number';number.min='0';number.max='400';number.step='0.01';number.value=String(p.level);
+        pot.addEventListener('input',()=>{
+          const next=clone(state);next.parts[index].level=Number(pot.value);
+          state=validateOpticsStation(next);number.value=pot.value;onChange();
+        });
+        number.addEventListener('change',()=>{const v=number.value.trim()===''?NaN:Number(number.value);edit('level',v);});
+        l.append(pot,number);row.append(l);
       }
       const remove=el('button',`${prefix}-remove`,'Return to the pile');remove.type='button';
       remove.addEventListener('click',()=>commit({...state,parts:state.parts.filter(q=>q.id!==p.id&&q.mount!==p.id)},'optics-add'));

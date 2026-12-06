@@ -239,7 +239,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if(typeof config.camera_visible!=='boolean')throw new RangeError('Camera visibility must be boolean.');
   if (options.exposureIso !== undefined || options.highlightClipPercent !== undefined) {
     config.exposure_iso=options.exposureIso??100;
-    config.highlight_clip_percent=options.highlightClipPercent??25;
+    config.highlight_clip_percent=options.highlightClipPercent??0;
   }
   if (!Number.isFinite(config.exposure_seconds) || config.exposure_seconds<.1 || config.exposure_seconds>3600 ||
       !Number.isInteger(config.exposure_substeps) || config.exposure_substeps<Math.ceil(config.exposure_seconds*10-1e-9) ||
