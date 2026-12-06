@@ -47,7 +47,8 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt} from "./marble_optics_station.js";
+import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
 import { isOpaquePreviewMaterial, triangleCentres, transparentTriangleOrder, transparentDepthCategories } from "./marble_glass_preview.js";
@@ -90,6 +91,10 @@ let fabricMotion=null,fabricPositions=[];
 let triggerGrid = null;
 let opticalControls = null;
 let liveRay = null, lightField = null, secondaryField = null, fieldPrimary = null;
+let studioUvPage=null,studioUvEmit=null,studioUvColor=null,studioUvToken=0,studioUvSourceId=null;
+const studioUvNote=document.createElement('div');
+studioUvNote.className='stage-note';studioUvNote.hidden=true;
+canvas.parentElement.append(studioUvNote);
 // A late-bound facade lets existing photo controls start before WebGL setup.
 const fieldView={capture:context=>lightField?.capture(context),connect:(...args)=>lightField?.connect(...args),
   observe:(...args)=>lightField?.observe(...args),invalidate:()=>lightField?.invalidate(),stop:digest=>lightField?.stop(digest),
@@ -152,7 +157,9 @@ const eyeMeter={at:0,canvas:document.createElement("canvas")};
 eyeMeter.context=eyeMeter.canvas.getContext?.("2d",{willReadFrequently:true})??null;
 for(const [id,apply] of [["viewer-eye-adapting",el=>{viewerEye.adapting=el.checked;}],
   ["viewer-eye-curve",el=>{eyeCurve.learning=el.checked;if(!el.checked)eyeCurve.reset();}],
-  ["viewer-eye-preference",el=>{const v=Number(el.value);if(Number.isFinite(v))viewerEye.preferenceStops=Math.max(-6,Math.min(6,v));}]]){
+  ["viewer-eye-preference",el=>{const v=Number(el.value);if(Number.isFinite(v))viewerEye.preferenceStops=Math.max(-6,Math.min(6,v));}],
+  ["viewer-eye-hot-percent",el=>{const v=Number(el.value);if(Number.isFinite(v)){viewerEye.hotPercent=Math.max(.1,Math.min(25,v));$("viewer-eye-hot-percent-value").textContent=viewerEye.hotPercent.toFixed(1)+"%";}}],
+  ["viewer-eye-low-light",el=>{const v=Number(el.value);if(Number.isFinite(v))$("viewer-eye-low-light-value").textContent=Math.max(0,Math.min(6,v)).toFixed(2);}]]){
   const el=$(id);if(el){apply(el);el.addEventListener(el.type==="checkbox"?"change":"input",()=>apply(el));}
 }
 function meterViewerEye(recording){
@@ -162,7 +169,7 @@ function meterViewerEye(recording){
   if(eyeMeter.canvas.width!==w)eyeMeter.canvas.width=w;
   if(eyeMeter.canvas.height!==h)eyeMeter.canvas.height=h;
   eyeMeter.context.drawImage(canvas,0,0,w,h);
-  const meter=meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h),dt=eyeMeter.at?Math.min(1,now-eyeMeter.at):0;
+  const meter=meterImage(eyeMeter.context.getImageData(0,0,w,h).data,w,h,viewerEye.hotPercent),dt=eyeMeter.at?Math.min(1,now-eyeMeter.at):0;
   viewerEye.adapt(meter,dt);eyeCurve.learn(meter,dt);
   eyeMeter.at=now;
 }
@@ -239,30 +246,78 @@ function floatTexture(table, unit, authoredRows = table.data.length / table.floa
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, padded); };
   result.update=update;update();return result;
 }
-function flatArray(unit, pixel) {
+function flatArray(unit, pixel, size=1) {
   const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, 1, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([...pixel,...pixel]));
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, size>1?gl.LINEAR:gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, size>1?gl.LINEAR:gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const pixels=new Uint8Array(size*size*2*4);
+  for(let i=0;i<pixels.length;i+=4)pixels.set(pixel,i);
+  gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, size, size, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  return tex;
+}
+function studioUvScreenMaterial(part){
+  const state=opticsStationState('studio'),index=state.parts.findIndex(p=>p.id===part&&
+    opticsParts.get(p.part)?.bodies.some(body=>body.screen));
+  if(index<0)return null;
+  return opticsEmitterAllocations(state,FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE)[index].materialId;
+}
+function studioUvMaterial(){
+  const current=studioUvPage,material=current&&studioUvScreenMaterial(current.part);
+  if(material===null||material===undefined)return;
+  const stride=tables.pbr.table.floats_per_record,b=material*stride;
+  // Diagnostic amplitude on a unique gobo row, after the canonical material
+  // writer has restored its white-plaster base for this frame.
+  tables.pbr.data.fill(2.5,b+8,b+11);
+}
+function setStudioUvPage(page){
+  const old=studioUvPage&&studioUvScreenMaterial(studioUvPage.part);
+  const tex=tables?.texstack;
+  if(old!==null&&old!==undefined&&tex){
+    const b=old*tex.table.floats_per_record;
+    tex.data[b]=-1;tex.data[b+1]=-1;tex.data[b+9]=0;tex.data[b+11]=0;
+    const pbr=tables.pbr,stride=pbr.table.floats_per_record;
+    pbr.data.set(pbr.data.subarray(ids.white_plaster*stride+8,ids.white_plaster*stride+11),old*stride+8);
+  }
+  studioUvPage=page;
+  const material=page&&studioUvScreenMaterial(page.part);
+  if(material!==null&&material!==undefined&&tex){
+    const b=material*tex.table.floats_per_record;
+    tex.data[b]=1;tex.data[b+1]=1;tex.data[b+8]=1;tex.data[b+9]=1;
+    tex.data[b+11]=256; // existing shader: emission through colour film
+    for(const [unit,texture,pixels] of [[4,studioUvEmit,page.emit],[5,studioUvColor,page.color]]){
+      gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D_ARRAY,texture);
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY,0,0,0,1,256,256,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+    }
+    studioUvMaterial();
+    studioUvNote.textContent='Gobo: normalized native UV amplitude preview; not calibrated irradiance.';
+    studioUvNote.hidden=false;
+  }else studioUvNote.hidden=true;
+  tex?.update();tables?.pbr?.update();
 }
 function mesh(faces) {
   const count=faces.length*3;
   const pos=new Float32Array(count*3),normal=new Float32Array(count*3);
-  const material=new Int32Array(count),group=new Int32Array(count);
+  const material=new Int32Array(count),group=new Int32Array(count),uv=new Float32Array(count*2);
   for(let faceIndex=0;faceIndex<faces.length;faceIndex++){
-    const [a,b,c,id,n,gid=0]=faces[faceIndex];
+    const [a,b,c,id,n,gid=0,faceUv]=faces[faceIndex];
+    if(faceUv&&(!Array.isArray(faceUv)||faceUv.length!==3||faceUv.some(pair=>
+      !Array.isArray(pair)||pair.length!==2||!pair.every(Number.isFinite))))
+      throw new Error('Studio face UVs need three finite pairs');
     for(let k=0;k<3;k++){
       const vertex=faceIndex*3+k,point=[a,b,c][k],offset=vertex*3;
       pos.set(point,offset);normal.set(n[k],offset);material[vertex]=id;group[vertex]=gid;
+      if(faceUv)uv.set(faceUv[k],vertex*2);
     }
   }
   const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
   const buffers = [];
-  for (const [index, data, integerAttribute] of [[0,pos,false],[1,normal,false],[2,material,true],[4,group,true]]) {
+  for (const [index, data, integerAttribute, components] of [[0,pos,false,3],[1,normal,false,3],[2,material,true,1],[3,uv,false,2],[4,group,true,1]]) {
     const buffer = gl.createBuffer(); buffers.push(buffer); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); gl.enableVertexAttribArray(index);
-    if (integerAttribute) gl.vertexAttribIPointer(index, 1, gl.INT, 0, 0);
-    else gl.vertexAttribPointer(index, 3, gl.FLOAT, false, 0, 0);
+    if (integerAttribute) gl.vertexAttribIPointer(index, components, gl.INT, 0, 0);
+    else gl.vertexAttribPointer(index, components, gl.FLOAT, false, 0, 0);
   }
   gl.bindVertexArray(null);
   const categories=faces.map(face=>face.sceneCategory??null);
@@ -1076,6 +1131,7 @@ function studioBuilderLighting(channel="studio") {
 }
 // The light-table parts engine_toy exports (studio_parts.py), keyed by catalogue key.
 let opticsParts=new Map();
+let displayedOpticsEmitters=[];
 function opticsStationState(channel="studio") {
   return studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
 }
@@ -1107,7 +1163,7 @@ function fieldMaterialRows() {
   const {roleColor,roleStrength}=computeFixtureRoles(undefined,"studio");
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,roleColor,roleStrength);
   writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,shopLightState("studio"),{profiles:shopEmissionProfiles});
-  writeOpticsEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE,opticsStationState("studio"),opticsParts,shopEmissionProfiles);
+  writeOpticsEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE,opticsStationState("studio"),opticsParts,shopEmissionProfiles,ids);
   // Lookup identity follows the same opt-in projection used by saved/ray
   // snapshots. Never install these projected rows in the preview material
   // texture. Keep raw rows too: edits hidden by that projection still stale a
@@ -1290,6 +1346,12 @@ function rebuildShopMeshes() {
   return geometry;
 }
 function rebuildTable() {
+  // The gobo front has its own canonical material row; populate it before
+  // opaque/transparent partitioning, not only when the next frame starts.
+  writeOpticsEmitterRows(tables.pbr.data,tables.pbr.table.floats_per_record,
+    FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE,opticsStationState('studio'),
+    opticsParts,shopEmissionProfiles,ids);
+  tables.pbr.update();
   const r=studioTableState('studio').relief;
   if(r){
     writeReliefRows({data:tables.pbr.data,stride:tables.pbr.table.floats_per_record},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,r);
@@ -1306,10 +1368,13 @@ function rebuildTable() {
       table.push(face);
     }
   });
+  const opticsScene=createStudioSceneGeometry(studioBuilderOptions('studio'));
+  displayedOpticsEmitters=opticsScene.opticsGeometry().emitters;
   for(const face of [...table,
     ...withSceneCategory(programmerFaces(),STUDIO_SCENE_PART_GROUP.programmer),
     ...withSceneCategory(goboFaces(),STUDIO_SCENE_PART_GROUP.gobo),
-    ...withSceneCategory(opticsFaces(),STUDIO_SCENE_PART_GROUP.optics)])
+    ...withSceneCategory(opticsScene.opticsFaces(responsePartCallback('optics')),STUDIO_SCENE_PART_GROUP.optics),
+    ...withSceneCategory(opticsScene.opticsGeometry().presentationFaces,STUDIO_SCENE_PART_GROUP.optics)])
     (isOpaquePreviewMaterial(read("pbr",face[3],5),read("pbr",face[3],7))?opaque:tableTransparentFaces).push(face);
   tableOpaque=mesh(opaque); sceneGlassKey=null;
 }
@@ -2092,7 +2157,9 @@ async function frame(now=0) {
       sampleSeconds:sim.runtime.shown*sim.runtime.snap*sim.runtime.manifest.law.dt,nowSeconds:sceneNow/1000,
       epoch:sim.epoch,steering:drive.active,autoHeading:$("preview-camera").value==="marble"}):null;
     if(chase)cameraDistance=chase.distance;
-    const tableView=tableSetupPreview&&!chase?tableSetupView({table:studioTableState(),aspect:w/h,pan:tableSetup.pan,zoom:tableSetup.zoom}):null;
+    // The default overlight is at Y=5.2 with a broad black rear housing. Keep the
+    // setup camera below it and above the table optics, so it sees the breadboard.
+    const tableView=tableSetupPreview&&!chase?tableSetupView({table:studioTableState(),aspect:w/h,pan:tableSetup.pan,zoom:tableSetup.zoom,clearance:4.5}):null;
     tableSetup.view=tableView;
     const view=chase?chaseViewMatrix(chase):simOn?baseView:tableView?tableView.viewMatrix:chaseViewMatrix(controlledStudioPose());
     if($("preview-engine").value==="scene-physics"&&scenePhysics.active)object=scenePhysics.active.model;
@@ -2204,7 +2271,8 @@ async function frame(now=0) {
       .filter(receiver=>manualFlash.active.has(receiver))
       .map(receiver=>[receiver.slice('laser:'.length),manualFlash.gains[receiver]??0])):null;
     writeOpticsEmitterRows(tables.pbr.data,tables.pbr.table.floats_per_record,FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE,
-      opticsState,opticsParts,shopEmissionProfiles,laserGains);
+      opticsState,opticsParts,shopEmissionProfiles,ids,laserGains);
+    studioUvMaterial();
     const displayedShop=rebuildShopMeshes();
     // Real emitter registration (the same process spectral-analyzer's own
     // camera uses to derive lights from emissive material groups:
@@ -2223,26 +2291,39 @@ async function frame(now=0) {
     // Shop fixtures enter the same registration loop as the original disk/panel
     // fixtures. Their position and area come from the actual emissive mesh;
     // no separate triangle sample lights or invented directional cones.
+    // Preserve every laser when the shader's 100-light array cannot hold every
+    // forward-face triangle. The single centroid keeps the same total area.
+    const useOpticsFaceSamples=fixtureRoles.length+displayedShop.emitters.length+
+      displayedOpticsEmitters.reduce((n,emitter)=>n+emitter.samples.length,0)<=100;
     const registeredFixtures=[...fixtureRoles.map((role,i)=>({...role,color:roleColor[i],strength:roleStrength[i]})),
       ...displayedShop.emitters.map(emitter=>({pos:emitter.position,area:emitter.surfaceAreaStudio,
         mat:emitter.groupId,shape:"bare",strength:1,
         color:Array.from(tables.pbr.data.slice(emitter.materialId*tables.pbr.table.floats_per_record+8,
-          emitter.materialId*tables.pbr.table.floats_per_record+11))}))];
+          emitter.materialId*tables.pbr.table.floats_per_record+11))})),
+      ...displayedOpticsEmitters.flatMap(emitter=>(useOpticsFaceSamples?emitter.samples:
+        [{position:emitter.position,areaStudio:emitter.surfaceAreaStudio}]).map(sample=>{
+        const angular=shopEmissionProfiles.records.find(record=>record.key===emitter.profile)?.preview_phong_angular;
+        return {pos:sample.position,area:sample.areaStudio,mat:emitter.groupId,
+          dir:emitter.direction,coneCos:angular?[angular.cos_inner,angular.cos_outer]:null,
+          angularGain:angular?.radiance_gain??1,strength:1,shape:'bare',
+          color:Array.from(tables.pbr.data.slice(emitter.materialId*tables.pbr.table.floats_per_record+8,
+            emitter.materialId*tables.pbr.table.floats_per_record+11))};
+      }))];
     const setLights=()=>{
     const lightView=faced(view);
     lightPos.length=lightColor.length=lightIntensity.length=lightGroup.length=lightSpotDir.length=lightSpotCone.length=0;
     for (const role of registeredFixtures) {
       const area=role.area??(role.round?Math.PI*role.radius*role.radius:4*role.halfW*role.halfH);
       lightPos.push(transformPoint(lightView, role.pos));
-      lightColor.push(role.color);
+      lightColor.push(role.angularGain?role.color.map(channel=>channel*role.angularGain):role.color);
       lightIntensity.push(area*role.strength);
       lightGroup.push(role.mat);
-      const cone=coneAngles[role.shape];
+      const cone=role.coneCos??coneAngles[role.shape];
       if (cone) {
         const d=role.dir, viewDir=[lightView[0]*d[0]+lightView[4]*d[1]+lightView[8]*d[2],
           lightView[1]*d[0]+lightView[5]*d[1]+lightView[9]*d[2], lightView[2]*d[0]+lightView[6]*d[1]+lightView[10]*d[2]];
         lightSpotDir.push(viewDir);
-        lightSpotCone.push([Math.cos(cone[1]*Math.PI/180), Math.cos(cone[0]*Math.PI/180)]);
+        lightSpotCone.push(role.coneCos??[Math.cos(cone[1]*Math.PI/180), Math.cos(cone[0]*Math.PI/180)]);
       } else { lightSpotDir.push([0,0,0]); lightSpotCone.push([0,0]); }
     }
     gl.uniform1i(loc(P,"uNumLights"),lightPos.length);
@@ -2416,6 +2497,7 @@ async function frame(now=0) {
     if(dofActive)try {
       const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEyeHeld?(film>0?1/film:1):viewerEye.gain(film);
       studioDof.eyeCurve(eyeCurve.learning&&!viewerEyeHeld?eyeCurve.weights:[0,0,0]);
+      studioDof.lowLightRange(viewerEyeHeld?0:Number($("viewer-eye-low-light")?.value??0));
       studioDof.finish(dofCamera,{unitM:subject.unitM,near:viewNear,far:viewFar,blur,gain:film*eyeGain,
         exposure:2**Number(phongExposure?.value??0),cube:phongCube,output:[w,h]});
       meterViewerEye(recordingLens);
@@ -2596,7 +2678,36 @@ async function boot() {
         uEmitUv:4,uColorUv:5,uDepthUv:6,uRemitUv:7,uFieldVolume:8,uShadowMaps:9,turing_ssbo_thermal_k:10})) integer(shader,name,unit);
     }
     gl.useProgram(P);
-    flatArray(4,[0,255,128,255]); flatArray(5,[255,255,255,255]); flatArray(6,[128,255,255,255]); flatArray(7,[0,0,0,0]);
+    studioUvEmit=flatArray(4,[0,255,128,255],256);
+    studioUvColor=flatArray(5,[255,255,255,255],256);
+    flatArray(6,[128,255,255,255]); flatArray(7,[0,0,0,0]);
+    photo.subscribeCompletedHdr(async source=>{
+      const token=++studioUvToken;
+      if(!source){studioUvSourceId=null;setStudioUvPage(null);return;}
+      if(source.id===studioUvSourceId&&studioUvPage)return;
+      try{
+        const digest=source.id.slice(0,64);
+        const response=await fetch(`/api/marble_photo?digest=${digest}`,{cache:'no-store'});
+        if(!response.ok)throw Error(`Studio photo status HTTP ${response.status}`);
+        const status=await response.json();
+        if(token!==studioUvToken)return;
+        const uvReceipt=status.uv_footprints||status.uv_footprint_slices?.[0];
+        if(status.state!=='complete'||status.digest!==digest||!uvReceipt){
+          studioUvSourceId=null;setStudioUvPage(null);return;
+        }
+        const decoded=await fetchStudioUvFootprints(digest,uvReceipt);
+        if(token!==studioUvToken)return;
+        if(decoded.receipt.parts.length!==1)throw Error('Studio UV preview needs one gobo surface');
+        const part=decoded.receipt.parts[0];
+        const pixels=studioUvPreviewPixels(decoded,part);
+        studioUvSourceId=source.id;setStudioUvPage({part,...pixels});
+      }catch(error){
+        if(token!==studioUvToken)return;
+        studioUvSourceId=null;setStudioUvPage(null);
+        studioUvNote.textContent=`Gobo UV preview unavailable: ${error.message}`;
+        studioUvNote.hidden=false;
+      }
+    }, {allowMinimized:true});
     const volume=gl.createTexture(); gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_3D,volume);
     gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.NEAREST); gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,1,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));

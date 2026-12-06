@@ -59,6 +59,7 @@ _FIELD_ICOSAHEDRON = [[0, _ICO_A, _ICO_B], [0, -_ICO_A, _ICO_B], [0, _ICO_A, -_I
     [_ICO_A, _ICO_B, 0], [-_ICO_A, _ICO_B, 0], [_ICO_A, -_ICO_B, 0], [-_ICO_A, -_ICO_B, 0],
     [_ICO_B, 0, _ICO_A], [_ICO_B, 0, -_ICO_A], [-_ICO_B, 0, _ICO_A], [-_ICO_B, 0, -_ICO_A]]
 _HDR = re.compile(r"^exposure-[0-9]{6}\.npz$")
+_UV = re.compile(r"^uv-footprints(?:-slice-[0-9]{3})?\.npz$")
 # Exact float64 luminance row generated from the IEC primaries/D65 matrix in
 # Spectral marble_color_profile.SRGB_TO_XYZ. Keep percentile and pixel output
 # parity; the former red coefficient ending in 104 differed by several ULPs.
@@ -389,6 +390,142 @@ def _number(value: object, low: float, high: float, name: str) -> float:
     return result
 
 
+def _validated_optical_elements(value: object) -> list[dict]:
+    """Preserve only placed declarations from engine_toy's Studio catalogue."""
+    if not isinstance(value, list) or len(value) > 256:
+        raise PhotoError("fixtures.optical_elements must contain at most 256 declarations")
+    if not value:
+        return []
+    engine_toy = Path(os.environ.get("ENGINE_TOY_ROOT") or
+                      Path(__file__).resolve().parents[3] / "engine_toy").resolve()
+    if not (engine_toy / "studio_parts.py").is_file():
+        raise PhotoError("engine_toy light-table catalogue is unavailable", 503)
+    if str(engine_toy) not in sys.path:
+        sys.path.append(str(engine_toy))
+    from studio_parts import studio_part_catalog
+
+    catalogue = {part["key"]: part for part in _light_table_part_catalogue(studio_part_catalog)}
+    allowed = ("optic", "apertures", "context_spheres", "emitter", "screen", "sensor")
+    expected = {
+        key: {(body["identity"], kind): body[kind]
+              for body in part["bodies"] for kind in allowed if kind in body}
+        for key, part in catalogue.items()
+    }
+    seen = set()
+    per_part = {}
+    validated = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {
+                "part", "catalogue", "body", "kind", "frame", "declaration"}:
+            raise PhotoError("invalid fixtures.optical_elements record")
+        part_id, key, body, kind = (item[name] for name in
+                                    ("part", "catalogue", "body", "kind"))
+        if (not isinstance(part_id, str) or not re.fullmatch(r"[a-z0-9-]{1,40}", part_id)
+                or not isinstance(key, str) or key not in catalogue
+                or not isinstance(body, str) or kind not in allowed
+                or (body, kind) not in expected[key]
+                or item["declaration"] != expected[key][(body, kind)]):
+            raise PhotoError("optical declaration differs from the engine_toy part")
+        frame = item["frame"]
+        if not isinstance(frame, dict) or set(frame) != {"origin_m", "rotation"}:
+            raise PhotoError("invalid optical placement frame")
+        origin = _finite_vectors(frame["origin_m"], 3, "optical frame origin_m")
+        rows = frame["rotation"]
+        if not isinstance(rows, list) or len(rows) != 3:
+            raise PhotoError("invalid optical placement rotation")
+        rotation = [_finite_vectors(row, 3, "optical frame rotation") for row in rows]
+        matrix = np.asarray(rotation, np.float64)
+        if (not np.allclose(matrix @ matrix.T, np.eye(3), rtol=0, atol=1e-5)
+                or not math.isclose(float(np.linalg.det(matrix)), 1.0, abs_tol=1e-5)):
+            raise PhotoError("optical placement rotation must be a proper rigid frame")
+        identity = (part_id, body, kind)
+        if identity in seen or (part_id in per_part and
+                per_part[part_id] != (key, origin, rotation)):
+            raise PhotoError("optical part declarations must share one unique frame")
+        seen.add(identity)
+        per_part[part_id] = (key, origin, rotation)
+        validated.append({"part": part_id, "catalogue": key, "body": body,
+                          "kind": kind, "frame": {"origin_m": origin, "rotation": rotation},
+                          "declaration": expected[key][(body, kind)]})
+    for part_id, (key, _, _) in per_part.items():
+        if {(body, kind) for p, body, kind in seen if p == part_id} != set(expected[key]):
+            raise PhotoError(f"{part_id}: incomplete engine_toy optical declarations")
+    return validated
+
+
+def _validated_uv_surfaces(value: object, vertices: list[float],
+                           optical_elements: list[dict]) -> list[dict]:
+    """Verify each UV page against the placed machine's actual screen triangles."""
+    if not isinstance(value, list) or len(value) > 32:
+        raise PhotoError("fixtures.uv_surfaces must contain at most 32 screens")
+    screens = {(item["part"], item["catalogue"]): item for item in optical_elements
+               if item["kind"] == "screen"}
+    if not value:
+        return []
+    from studio_parts import studio_part_catalog
+    catalogue = {part["key"]: part for part in _light_table_part_catalogue(studio_part_catalog)}
+    actual = np.asarray(vertices, np.float64).reshape(-1, 3, 3)
+    seen_parts, seen_triangles, result = set(), set(), []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {
+                "part", "catalogue", "triangle_indices", "uv_coords"}:
+            raise PhotoError("invalid fixtures.uv_surfaces record")
+        identity = (item["part"], item["catalogue"])
+        indices, coords = item["triangle_indices"], item["uv_coords"]
+        if (identity not in screens or identity in seen_parts
+                or not isinstance(indices, list) or not 1 <= len(indices) <= 4096
+                or not isinstance(coords, list) or len(coords) != 6 * len(indices)
+                or any(type(i) is not int or i < 0 or i >= len(actual) for i in indices)
+                or indices != sorted(set(indices))
+                or any(i in seen_triangles for i in indices)
+                or any(type(v) not in (int, float) or not math.isfinite(v)
+                       or not 0 <= v <= 1 for v in coords)):
+            raise PhotoError("UV screen triangles must match a placed canonical screen")
+        record = screens[identity]
+        part = catalogue[item["catalogue"]]
+        body_index = next(i for i, body in enumerate(part["bodies"])
+                          if body["identity"] == record["body"] and "screen" in body)
+        declaration = record["declaration"]
+        normal = np.asarray(declaration["face_normal"], np.float64)
+        tangent = np.asarray(declaration["tangent"], np.float64)
+        up = np.cross(tangent, normal)
+        triangles = part["triangles"]
+        local = np.asarray(triangles["vertices_m"], np.float64).reshape(-1, 3, 3)
+        normals = np.asarray(triangles["normals"], np.float64).reshape(-1, 3, 3)
+        front = [i for i, owner in enumerate(triangles["body"])
+                 if owner == body_index and float(normals[i, 0] @ normal) > .999]
+        if len(front) != len(indices):
+            raise PhotoError("UV page must cover every canonical screen-front triangle")
+        projected = local[front] @ np.stack((tangent, up), axis=1)
+        low = projected.min(axis=(0, 1))
+        span = projected.max(axis=(0, 1)) - low
+        if np.any(span <= 0):
+            raise PhotoError("canonical screen has no UV area")
+        expected_uv = (projected - low) / span
+        frame = record["frame"]
+        rotation = np.asarray(frame["rotation"], np.float64)
+        origin = np.asarray(frame["origin_m"], np.float64)
+        expected_world = local[front] @ rotation.T + origin
+        supplied_uv = np.asarray(coords, np.float64).reshape(-1, 3, 2)
+        remaining = set(range(len(front)))
+        for index, uv in zip(indices, supplied_uv):
+            matches = [j for j in remaining if np.allclose(
+                actual[index], expected_world[j], rtol=0, atol=1e-8)]
+            if len(matches) != 1 or not np.allclose(uv, expected_uv[matches[0]], rtol=0, atol=1e-6):
+                raise PhotoError("UV page differs from the placed canonical screen mesh")
+            remaining.remove(matches[0])
+        seen_parts.add(identity)
+        seen_triangles.update(indices)
+        result.append({"part": item["part"], "catalogue": item["catalogue"],
+                       "triangle_indices": indices, "uv_coords": [float(v) for v in coords]})
+    return result
+
+
+@lru_cache(maxsize=1)
+def _light_table_part_catalogue(build):
+    return build()["parts"]
+
+
 def _film_response(value: object) -> dict:
     """Versioned boundary shared with Spectral's film_response contract.
 
@@ -525,7 +662,7 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
             or substeps > 216000):
         raise PhotoError("exposure_substeps must give dt <= 0.1 s and total at most 216000")
     iso = _number(value.get("exposure_iso", 100), 25, 6400, "exposure_iso")
-    clip = _number(value.get("highlight_clip_percent", 25), 0, 25, "highlight_clip_percent")
+    clip = _number(value.get("highlight_clip_percent", 0), 0, 25, "highlight_clip_percent")
     transport = str(value.get("transport", "fixed:1"))
     if transport not in ("fixed:1", "fixed:3", "fixed:4", "fixed:8"):
         raise PhotoError("transport must be fixed:1, fixed:3, fixed:4 or fixed:8")
@@ -765,6 +902,13 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                 fixtures["material_engines"] = validate_scene_engines(fixtures_in["material_engines"], verts, mat_ids, pbr_vals)
             except (ValueError, TypeError, KeyError) as error:
                 raise PhotoError(str(error)) from None
+        if "optical_elements" in fixtures_in:
+            fixtures["optical_elements"] = _validated_optical_elements(
+                fixtures_in["optical_elements"])
+        if "uv_surfaces" in fixtures_in:
+            fixtures["uv_surfaces"] = _validated_uv_surfaces(
+                fixtures_in["uv_surfaces"], verts,
+                fixtures.get("optical_elements", []))
     physical = saved["physical"]
     scale = _number(physical.get("radius-mm"), .1, 200, "saved physical radius-mm") / 1000
     object_center_m = _finite_vectors(value.get("object_center_m", [0, 0, .18]), 3, "object_center_m")
@@ -1120,6 +1264,14 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
             checked.append({"version": 1, "width": resolution, "height": resolution,
                             "regions": regions})
         config["calibration_regions"] = checked
+    if "camera_estimator" in value:
+        if (value["camera_estimator"] != "native-t5" or transport != "fixed:3"
+                or "surface_transport" not in config or fixtures is None or tiled
+                or orbit_frames != 1 or poses_in is not None or lanes_in is not None
+                or "live" in value or participation or receive_light_field
+                or bounce_mode != "manual"):
+            raise PhotoError("native T5 camera needs corrected RGB transport, manual bounce depth and one untiled camera")
+        config["camera_estimator"] = "native-t5"
     return config, seconds
 
 
@@ -1825,8 +1977,10 @@ class PhotoJobs:
     def open_artifact(self, digest: str, name: str, *, hdr: bool = False, lane: int = 0):
         """Open a verified artifact; callers stream it after existing ownership authorization."""
         marker = not hdr and bool(_MARKER.fullmatch(name))
-        pattern = _HDR if hdr else _MARKER if marker else _IMAGE
-        if not _DIGEST.fullmatch(digest) or not pattern.fullmatch(name) or type(lane) is not int or not 0 <= lane < 32:
+        uv = hdr and bool(_UV.fullmatch(name))
+        pattern = (_UV if uv else _HDR) if hdr else _MARKER if marker else _IMAGE
+        if (not _DIGEST.fullmatch(digest) or not pattern.fullmatch(name)
+                or type(lane) is not int or not 0 <= lane < 32 or (uv and lane)):
             raise PhotoError("invalid photo artifact path", 400)
         with self.lock:
             status = self._status_locked(digest, retained_artifact=True)
@@ -1852,7 +2006,12 @@ class PhotoJobs:
                 field = "hdr" if hdr else "marker" if marker else "image"
                 if name not in {frame.get(field) for frame in status.get("frames", [])} and not (marker and status.get("marker") == name):
                     raise PhotoError("completed child artifact is unavailable", 404)
-            if hdr:
+            if uv:
+                available = {status.get('uv_footprints', {}).get('file'),
+                             *(item.get('file') for item in status.get('uv_footprint_slices', []))}
+                if status.get('state') != 'complete' or name not in available:
+                    raise PhotoError('UV footprint is unavailable', 404)
+            elif hdr:
                 available = {frame.get("hdr") for frame in status.get("frames", [])}
                 if status.get("hdr") != name and name not in available:
                     raise PhotoError("HDR exposure is unavailable", 404)

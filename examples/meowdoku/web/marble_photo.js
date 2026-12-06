@@ -239,7 +239,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if(typeof config.camera_visible!=='boolean')throw new RangeError('Camera visibility must be boolean.');
   if (options.exposureIso !== undefined || options.highlightClipPercent !== undefined) {
     config.exposure_iso=options.exposureIso??100;
-    config.highlight_clip_percent=options.highlightClipPercent??25;
+    config.highlight_clip_percent=options.highlightClipPercent??0;
   }
   if (!Number.isFinite(config.exposure_seconds) || config.exposure_seconds<.1 || config.exposure_seconds>3600 ||
       !Number.isInteger(config.exposure_substeps) || config.exposure_substeps<Math.ceil(config.exposure_seconds*10-1e-9) ||
@@ -388,6 +388,14 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if (options.cameraTriggerGraph !== undefined) config.camera_trigger_graph = structuredClone(options.cameraTriggerGraph);
   if (options.cameraTriggerGenerators !== undefined) config.camera_trigger_generators = structuredClone(options.cameraTriggerGenerators);
   if (options.cameraTriggerTiming !== undefined) config.camera_trigger_timing = structuredClone(options.cameraTriggerTiming);
+  if (options.cameraEstimator !== undefined) {
+    if (options.cameraEstimator !== 'native-t5' || config.transport !== 'fixed:3' ||
+        !config.surface_transport || !config.fixtures || tiled || config.orbit_frames !== 1 ||
+        options.cameraPoses || options.sensorLanes || options.live || options.clientIntersections ||
+        options.receiveLightField || config.bounce_mode !== 'manual')
+      throw new RangeError('Exact bench optics need corrected RGB transport, manual bounce depth and one untiled camera.');
+    config.camera_estimator = 'native-t5';
+  }
   const json = encoder.encode(JSON.stringify(config));
   const n = faces.length;
   const buffer = new ArrayBuffer(16 + json.length + 76 * n);
@@ -438,8 +446,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
   const autoSnapshot = () => typeof prepareExposure === "function" && snapshotToggle?.checked;
   let starting = false;
   let recordingCancel = null;
-  const hdrObservers = new Set();
-  const completedHdr = () => {
+  const hdrObservers = new Map();
+  const completedHdr = ({allowMinimized = false} = {}) => {
     const finalSelected = state.selectedFrame === null || state.frames.some(frame =>
       frame.index === state.selectedFrame && frame.hdr && frame.hdr === state.previewHdr);
     const shown = state.displayedPhoto;
@@ -447,14 +455,15 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
         !state.previewHdr || !finalSelected || !state.retouchDigest || state.retouchDigest !== state.lastDigest ||
         state.retouchDebounce || state.retouchPending || state.retouchInFlight || state.retouchError ||
         !shown || shown.digest !== state.lastDigest || shown.hdr !== state.previewHdr ||
-        shown.selectedFrame !== state.selectedFrame || state.previewMode !== "open" || $("photo-panel").hidden) return null;
+        shown.selectedFrame !== state.selectedFrame ||
+        !(state.previewMode === "open" || (allowMinimized && state.previewMode === "minimized")) || $("photo-panel").hidden) return null;
     return {id:`${state.lastDigest}:${state.previewHdr}`,
       url:`/api/marble_photo/hdr?digest=${state.lastDigest}&name=${encodeURIComponent(state.previewHdr)}`,
       revision:JSON.stringify([state.generation,state.displayToken,state.selectedFrame,state.retouchRevision]),
       complete:true,profiled:true,width:$("photo-image").width,height:$("photo-image").height,params:{...state.retouchParams},
       whiteReference:state.retouchParams.normalization === "manual" ? state.retouchParams.normalization_white : state.displayWhite};
   };
-  const notifyHdr = () => {for (const observer of hdrObservers) observer(completedHdr());};
+  const notifyHdr = () => {for (const [observer,options] of hdrObservers) observer(completedHdr(options));};
   const status = (value) => { $("photo-status").textContent = value; };
   const rodWarning=createRodBundleWarning(doc,'photo-optical-warning');
   const syncRetouchProfile = (value = null) => {
@@ -1021,6 +1030,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     const fieldTicket = fieldView?.capture({saved:!snapshotEnabled});
     const options = {
       ...($('ray-surface-transport')?.checked?{surfaceTransport:'studio-pbr-mixture-v1'}:{}),
+      ...($('photo-camera-estimator')?.value==='native-t5'?{cameraEstimator:'native-t5'}:{}),
       receiveLightField:!!fieldTicket,
       ...(fieldTicket?.information?{lightFieldInformation:fieldTicket.information}:{}),
       ...(fieldTicket?{lightFieldStencil:fieldTicket.stencil,lightFieldGridSize:fieldTicket.gridSize}:{}),
@@ -1124,7 +1134,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
         }
         if (uploadCanceled) throw new Error("Exposure upload canceled.");
         const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt - 1, 5));
-        status(`Exposure upload ${response ? `HTTP ${response.status}` : "timed out or lost its connection"} (attempt ${attempt}); retrying in ${Math.ceil(delay / 1000)} s.`);
+        status(`Exposure upload ${response ? `HTTP ${response.status}${typeof value?.error === 'string' ? `: ${value.error}` : ''}` : "timed out or lost its connection"} (attempt ${attempt}); retrying in ${Math.ceil(delay / 1000)} s.`);
         response = undefined;
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
@@ -1203,7 +1213,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
   }
   return { start, stale, saved, status, sceneChanged:()=>stale(false),
     completedHdr,
-    subscribeCompletedHdr(observer) {hdrObservers.add(observer);observer(completedHdr());return ()=>hdrObservers.delete(observer);},
+    subscribeCompletedHdr(observer, options = {}) {hdrObservers.set(observer,options);observer(completedHdr(options));return ()=>hdrObservers.delete(observer);},
     applySpotAdjustment(proposal, {sourceId,sourceRevision} = {}) {
       const source = completedHdr();
       if (!source || source.id !== sourceId || source.revision !== sourceRevision)
