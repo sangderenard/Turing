@@ -35462,8 +35462,24 @@ def _class_surface_ssa_program(
                     _abi_fact = _posted_ssa_value_fact(
                         lowered_control, int(formal.id),
                     )
+                    # Program: ``d = {"a": n, "b": n + 7}; d["b"]`` (ticket
+                    # 3dbb5625, case 56b6955a).  Wrong record: the str literal
+                    # formal's row is the interned token (int64, shape ``()``)
+                    # but the ``builtins.str`` contract arm (span, rank 1) was
+                    # posted on it; FRAME_BINDING then copied that span onto
+                    # the table helpers' key formals and the key ``Eq`` was
+                    # refused as scalar-vs-span.  Rule: a ranked arm does not
+                    # describe a row whose own shape is the scalar ``()``; the
+                    # row keeps no contract physical view from this pass.
+                    _arm_rank_conflicts = (
+                        _abi_fact is not None
+                        and _abi_fact.shape is not None
+                        and tuple(_abi_fact.shape) == ()
+                        and int(_formal_row[0].get("rank") or 0) > 0
+                    )
                     if (
                         _abi_fact is not None
+                        and not _arm_rank_conflicts
                         and _abi_fact.storage is None
                         and _abi_fact.rank is None
                     ):
