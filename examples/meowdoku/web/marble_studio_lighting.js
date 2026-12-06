@@ -19,7 +19,7 @@ import {createStudioSurfaceControls, validateStudioSurfaces} from "./marble_stud
 import {createStudioTableControls, validateStudioTable, tableFloorDrop, FLOOR_FIXTURE_INDICES} from "./marble_studio_table.js";
 
 import {createStudioGoboControls, validateStudioGobos} from "./marble_studio_gobos.js";
-import {createOpticsStationControls, validateOpticsStation} from "./marble_optics_station.js";
+import {createOpticsStationControls, validateOpticsStation, opticsSubjectSeat} from "./marble_optics_station.js";
 import {createStudioScaleControls, defaultStudioScale, validateStudioScale, studioScaleTransform} from "./marble_studio_scale.js";
 import {materialLabel} from "./marble_material_labels.js";
 
@@ -134,9 +134,17 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
   let acceptedKeyShape=fields['key-shape'].value,keyShapeStatus=null;
   let applying = false;
   let syncPoseShortcuts = () => {}, syncPlacementWarnings = () => {};
-  let scale, table;
-  const subjectCenterY = () => studioScaleTransform(scale?.getState() ?? defaultStudioScale(),
-    Number($("radius-mm").value), table?.getState().enabled ?? true).subjectCenter[1];
+  let scale, table, optics=null;
+  const subjectCenter=()=>{
+    const tableState=table?.getState(),transform=studioScaleTransform(scale?.getState() ?? defaultStudioScale(),
+      Number($("radius-mm").value),tableState?.enabled??true);
+    if(optics&&tableState?.enabled){
+      const seat=opticsSubjectSeat(optics.getState(),opticsParts,{bounds:studioRoomBounds(Number($("room-scale").value),tableFloorDrop(tableState)),table:tableState,unitM:transform.unitM});
+      if(seat)return seat.center;
+    }
+    return transform.subjectCenter;
+  };
+  const subjectCenterY=()=>subjectCenter()[1];
   const fixtureClearance = (poseId,state,sizes,profile=null,tools=null) => {
     if(!fixtureVertices||!table||!scale)return null;
     const tableState=profile?.table??table.getState(),subject=studioScaleTransform(profile?.scale??scale.getState(),Number($("radius-mm").value),tableState.enabled);
@@ -252,7 +260,25 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
       catch(e){error('lower-fill-placement-status',e.message);}
     });
   }
-  const placementCenter=()=>[0,subjectCenterY(),0];
+  for(const poseId of ['table-left','table-right'])for(const field of ['lock','yaw','pitch']){
+    const id=`${poseId}-${field}`,input=$(id);if(!input)continue;shortcutIds.add(id);
+    shortcutSync.push(state=>{
+      const p=state.poses.find(p=>p.id===poseId);
+      if(field==='lock')input.checked=p.aimAtSubject;
+      else {input.value=String(Number(p[field].toFixed(3)));input.disabled=p.aimAtSubject;}
+    });
+    input.addEventListener(field==='lock'?'change':'input',()=>{
+      const state=poses.getState(),p=state.poses.find(p=>p.id===poseId);
+      const value=field==='lock'?input.checked:input.value.trim()===''?NaN:Number(input.value);
+      const limits=field==='pitch'?[-90,90]:[-180,180];
+      if(field!=='lock'&&(!Number.isFinite(value)||value<limits[0]||value>limits[1])){error(`${poseId}-placement-status`,`${field} must be between ${limits[0]} and ${limits[1]} degrees.`);return;}
+      if(field==='lock')p.aimAtSubject=value;
+      else {if(p.aimAtSubject)return;p[field]=value;}
+      try{validateLightingPoseState(state,STUDIO_LIGHT_IDS);poses.setState(state);error(`${poseId}-placement-status`,'');}
+      catch(e){error(`${poseId}-placement-status`,e.message);}
+    });
+  }
+  const placementCenter=()=>subjectCenter();
   for (const poseId of RADIAL_LIGHTS) for (const coordinate of ['arc',...(poseId.startsWith('table-')?['elevation']:[]),'radius']) {
     const id=`${poseId}-${coordinate}`,input=$(id);if(!input)continue;
     shortcutIds.add(id);
@@ -474,9 +500,9 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
         -subject.subjectRadius-.14]};
   }});
   // engine_toy's light-table parts (assets.lightTableParts), placed like gobos: a stage change.
-  const optics = createOpticsStationControls($("studio-optics-controls"), opticsParts, () => {
+  optics = createOpticsStationControls($("studio-optics-controls"), opticsParts, () => {
     onGoboChange(); onChange();
-  });
+  },{getUnitM:()=>studioScaleTransform(scale.getState(),Number($("radius-mm").value),table.getState().enabled).unitM});
   const kickerGuides=lightGuideRole?createKickerHeightGuides(fixtureSizes.element,{
     getSnapshots:()=>{
       const tableState=table.getState(),subject=studioScaleTransform(scale.getState(),Number($("radius-mm").value),tableState.enabled);

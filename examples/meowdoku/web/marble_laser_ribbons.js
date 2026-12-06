@@ -86,8 +86,13 @@ export function createLaserRibbonRenderer(gl){
     gl.uniform1f(gl.getUniformLocation(program,'uHaze'),haze);
     gl.uniform1f(gl.getUniformLocation(program,'uExposure'),exposure);
     gl.uniform1i(gl.getUniformLocation(program,'uLinearOutput'),Number(linearOutput));
+    const cullWasEnabled=gl.isEnabled(gl.CULL_FACE);
+    gl.disable(gl.CULL_FACE);
     gl.enable(gl.DEPTH_TEST);gl.depthMask(false);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);
-    gl.drawArrays(gl.TRIANGLES,0,vertices.length/8);
-    gl.bindVertexArray(null);gl.disable(gl.BLEND);gl.depthMask(true);
+    try{gl.drawArrays(gl.TRIANGLES,0,vertices.length/8);}
+    finally{
+      gl.bindVertexArray(null);gl.disable(gl.BLEND);gl.depthMask(true);
+      if(cullWasEnabled)gl.enable(gl.CULL_FACE);
+    }
   },dispose(){gl.deleteBuffer(buffer);gl.deleteVertexArray(vao);gl.deleteProgram(program);}};
 }
