@@ -388,6 +388,14 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if (options.cameraTriggerGraph !== undefined) config.camera_trigger_graph = structuredClone(options.cameraTriggerGraph);
   if (options.cameraTriggerGenerators !== undefined) config.camera_trigger_generators = structuredClone(options.cameraTriggerGenerators);
   if (options.cameraTriggerTiming !== undefined) config.camera_trigger_timing = structuredClone(options.cameraTriggerTiming);
+  if (options.cameraEstimator !== undefined) {
+    if (options.cameraEstimator !== 'native-t5' || config.transport !== 'fixed:3' ||
+        !config.surface_transport || !config.fixtures || tiled || config.orbit_frames !== 1 ||
+        options.cameraPoses || options.sensorLanes || options.live || options.clientIntersections ||
+        options.receiveLightField || config.bounce_mode !== 'manual')
+      throw new RangeError('Exact bench optics need corrected RGB transport, manual bounce depth and one untiled camera.');
+    config.camera_estimator = 'native-t5';
+  }
   const json = encoder.encode(JSON.stringify(config));
   const n = faces.length;
   const buffer = new ArrayBuffer(16 + json.length + 76 * n);
@@ -1022,6 +1030,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     const fieldTicket = fieldView?.capture({saved:!snapshotEnabled});
     const options = {
       ...($('ray-surface-transport')?.checked?{surfaceTransport:'studio-pbr-mixture-v1'}:{}),
+      ...($('photo-camera-estimator')?.value==='native-t5'?{cameraEstimator:'native-t5'}:{}),
       receiveLightField:!!fieldTicket,
       ...(fieldTicket?.information?{lightFieldInformation:fieldTicket.information}:{}),
       ...(fieldTicket?{lightFieldStencil:fieldTicket.stencil,lightFieldGridSize:fieldTicket.gridSize}:{}),

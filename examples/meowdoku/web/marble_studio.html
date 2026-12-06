@@ -289,6 +289,8 @@ label:has(input:disabled){opacity:.45} input:disabled{cursor:not-allowed}
   </div>
   <h2>Ray field in Phong</h2><div class="grid" id="phong-light-field-controls">
     <label class="wide"><input type="checkbox" id="ray-surface-transport"> Corrected opaque PBR transport for ray photos and Live</label>
+    <label class="wide">Photo camera path<select id="photo-camera-estimator"><option value="gpu-caustic" selected>Fast scene photo</option><option value="native-t5">Exact bench optics (native T5)</option></select></label>
+    <p class="wide">Exact bench optics traces the photo camera through placed prism, lens, and aperture contexts. It uses RGB, manual bounce depth, one untiled camera, and can take longer to expose.</p>
     <p class="wide">Uses the corrected diffuse/specular mixture for opaque PBR surfaces. Glass and native conductors keep their existing transport. Changing this setting starts a new Live job; it does not change lights or exposure.</p>
     <label class="wide"><input type="checkbox" id="phong-light-field"> Receive the ray tracer's directional field bundle</label>
     <label class="wide"><input type="checkbox" id="phong-field-responses"> Copy evaluated native responses into the scene field (required for secondary material passes; extra recording, opt-in)</label>

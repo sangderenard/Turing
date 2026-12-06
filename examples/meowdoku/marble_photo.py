@@ -1264,6 +1264,14 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
             checked.append({"version": 1, "width": resolution, "height": resolution,
                             "regions": regions})
         config["calibration_regions"] = checked
+    if "camera_estimator" in value:
+        if (value["camera_estimator"] != "native-t5" or transport != "fixed:3"
+                or "surface_transport" not in config or fixtures is None or tiled
+                or orbit_frames != 1 or poses_in is not None or lanes_in is not None
+                or "live" in value or participation or receive_light_field
+                or bounce_mode != "manual"):
+            raise PhotoError("native T5 camera needs corrected RGB transport, manual bounce depth and one untiled camera")
+        config["camera_estimator"] = "native-t5"
     return config, seconds
 
 

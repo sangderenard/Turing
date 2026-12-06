@@ -101,6 +101,31 @@ def test_mrp1_matches_saved_geometry_and_pbr(photo_payload):
         photos.decode_upload(wire[:-1], store)
 
 
+def test_native_t5_photo_choice_survives_studio_admission(photo_payload):
+    store, digest, vertices, normals, ids = photo_payload
+    pbr = [0.] * 16
+    pbr[3] = pbr[7] = 1.
+    fixture = {'vertices': [0., 0., .2, .01, 0., .2, 0., .01, .2],
+               'material_ids': [0], 'pbr': pbr}
+    options = dict(transport='fixed:3', bounce_mode='manual',
+                   surface_transport='studio-pbr-mixture-v1',
+                   fixtures=fixture, camera_estimator='native-t5')
+    admitted = photos.decode_upload(
+        _wire(digest, vertices, normals, ids, **options), store)[3]
+    assert admitted['camera_estimator'] == 'native-t5'
+    for changes in ({'bounce_mode': 'auto'}, {'transport': 'fixed:1'},
+                    {'orbit_frames': 8}):
+        with pytest.raises(photos.PhotoError):
+            photos.decode_upload(
+                _wire(digest, vertices, normals, ids, **{**options, **changes}),
+                store)
+    without_surface = {key: value for key, value in options.items()
+                       if key != 'surface_transport'}
+    with pytest.raises(photos.PhotoError, match='native T5 camera'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids, **without_surface), store)
+
+
 def test_timed_studio_light_frames_keep_one_scene_and_contiguous_shutter(photo_payload):
     store,digest,vertices,normals,ids=photo_payload
     base=[0.0]*16;base[3]=1.0;base[7]=1.0
