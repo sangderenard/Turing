@@ -147,7 +147,12 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         let value;
         try {value=await response.json();}
         catch {throw Object.assign(new Error(`Live rays HTTP ${response.status}: the server returned an unreadable response.`),{status:response.status});}
-        if(!response.ok)throw Object.assign(new Error(value.error||`Live rays HTTP ${response.status}`),{status:response.status});
+        if(!response.ok){
+          const detail=response.status===403&&/share_live/.test(String(value.error))
+            ? 'Sign in with live ray access to render this scene.'
+            : value.error||`Live rays HTTP ${response.status}`;
+          throw Object.assign(new Error(detail),{status:response.status});
+        }
         return value;
       } catch(error) {
         clearTimeout(timer);

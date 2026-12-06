@@ -29,7 +29,7 @@ export function studioWalkColliders({bounds,parts=[]}){
   }
   return colliders;
 }
-export function createStudioWalk({canvas,scene,onStatus=()=>{},onUse=()=>false}){
+export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,onStatus=()=>{},onUse=()=>false}){
   let setup=scene();
   const makeBody=()=>{
     const {bounds,table,unitM}=setup;
@@ -51,7 +51,7 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{},onUse=()=>false})
   const model={viewer:{camera:{eye_height:body.eyeHeight,collision_radius:body.radius},
     control_policy:policy},document_geometry:{},
     input_contract:structuredClone(setup.player.input_contract)};
-  const inventory=createStudioInventory(setup.player,setup.objects);
+  const inventory=sharedInventory??createStudioInventory(setup.player,setup.objects);
   const state=createLivingMapControlState(model);
   const entityState=new Map([[actorId,{worldPosition:[...body.start],velocity:[0,0,0],facing:[0,-1,0]}]]);
   const product=setup.player.physics;
@@ -131,7 +131,7 @@ export function createStudioWalk({canvas,scene,onStatus=()=>{},onUse=()=>false})
       if(aimMode==='orbit')aimAtActiveObject();}},
     refresh(){const next=scene();if(next.unitM!==setup.unitM)
       throw Error('Studio scale changed; leave walk mode before changing the player body');
-      setup=next;inventory.syncObjects(setup.objects);shaderViewer.colliders=studioWalkColliders(setup);setRoomPhysics();},
+      setup=next;inventory.syncObjects(setup.objects,setup.objectIds);shaderViewer.colliders=studioWalkColliders(setup);setRoomPhysics();},
     dispose(){active=false;detach();},
   };
 }

@@ -451,6 +451,11 @@ def export_assets(out: Path) -> dict:
         "inventory": studio_inventory.to_data(),
         "hotbar": Hotbar.from_inventory(studio_inventory).to_data(),
         "placement": PlacementPolicy("studio/placement").to_data(),
+        "persistence": {"schema": "abstract-ui-edit-persistence-v0", "scope": "studio",
+                        "primary": "cookie", "fallback": "local-storage",
+                        "contents": "inventory-and-optics-station", "version": 1,
+                        "reset_control": "return-to-defaults",
+                        "reset_scope": "current-world-cookie-and-local-storage"},
         "physics": {"program": symbolic_world_physics_equations().to_data(),
                     "plugin": symbolic_world_physics_wasm_plugin().to_data()},
     }

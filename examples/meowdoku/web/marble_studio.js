@@ -4,6 +4,7 @@ import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose,studioOrbitFromEye} from './marble_camera_movements.js';
 import {cameraMountGeometry,cameraHousingPreviewFaces} from './marble_camera_mount.js';
 import {createStudioWalk} from './marble_studio_walk.js';
+import {createStudioInventory,studioAssemblyPersistence} from './marble_studio_inventory.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows,studioBlackFeltMapper} from './studio_scene_builder.js';
@@ -453,7 +454,8 @@ let shopOpaque=null,shopGlass=null,shopTransparentFaces=[],shopMeshKey=null,shop
 let studioOrbitTarget=[0,0,0];
 let freeCameraEye=null;
 let studioWalker=null,studioWalkRevision=null,studioWalkLastFrame=0,studioPlayerRecord=null;
-const studioMarbleInWorld=()=>studioWalker?.inventory.objectFor('studio/subject').placement.custody!=='inventory';
+let studioInventory=null,studioAssemblyStore=null,studioAssemblySavedKey=null,studioAssemblyStationKey=null;
+const studioMarbleInWorld=()=>studioInventory?.objectFor('studio/subject').placement.custody!=='inventory';
 let activeStudioObjectId='studio/subject';
 let activeStudioCenterCache=null;
 const activeObjectSelect=document.createElement('select');
@@ -475,7 +477,7 @@ function focusableStudioObjects(subject,subjectPosition){
     for(const placed of opticsPlacements(station,opticsParts,{bounds,table,unitM:subject.unitM})){
       const {part,entry,origin}=placed;
       const id=`studio/optics/${part.id}`;
-      if(studioWalker?.inventory.world.get(id)?.placement.custody==='inventory')continue;
+      if(studioInventory?.world.get(id)?.placement.custody==='inventory')continue;
       objects.push({id,label:`${part.id} · ${entry.label}`,center:origin,placed});
     }
   }
@@ -709,7 +711,11 @@ async function storeObjectSnapshot({value}) {
   const response=await fetch("/api/marble_objects",{method:"POST",
     headers:{"Content-Type":"application/json","X-Meowdoku-Marble":"1"},body:JSON.stringify(value),signal:AbortSignal.timeout(15000)});
   let result;try{result=await response.json();}catch{if(response.ok)throw new Error('save answer was not JSON');result={};}
-  if(!response.ok)throw new Error(result?.error||`save HTTP ${response.status}`);
+  if(!response.ok){
+    if(response.status===403&&/studio_write/.test(String(result?.error)))
+      throw new Error('Sign in with Studio write access to save the design and start live rays.');
+    throw new Error(result?.error||`save HTTP ${response.status}`);
+  }
   if(!result||typeof result!=='object'||Array.isArray(result))throw new Error('save answer was empty');
   if(typeof result.digest!=='string'||!result.digest)throw new Error('save answer had no digest');
   return result;
@@ -1470,6 +1476,7 @@ function studioWalkScene(){
   const station=opticsStationState(),placed=opticsParts.size?opticsPlacements(station,opticsParts,{bounds,table,unitM:subject.unitM}):[];
   return {bounds,
     table,unitM:subject.unitM,parts,subject,
+    objectIds:['studio/subject',...station.parts.map(part=>`studio/optics/${part.id}`)],
     target:activeStudioObject(subject,studioDisplayedSubjectCenter(subject,rollState?.position??null))?.center??subject.subjectCenter,
     player:studioPlayerRecord,objects:[
       {identity:'studio/subject',label:'Marble',center:subject.subjectCenter,
@@ -1478,6 +1485,22 @@ function studioWalkScene(){
         semantic_owner:'studio',source_container:part.support==='part'?`studio/optics/${part.mount}`:`studio/${part.support}`,
         placement:{custody:'placed'}})),
     ]};
+}
+function rememberStudioAssembly(){
+  if(!studioInventory)return;
+  for(const part of studioLighting.optics.getState().parts)if(part.enabled&&
+      studioInventory.world.get(`studio/optics/${part.id}`)?.placement.custody==='inventory')
+    studioLighting.optics.updatePart(part.id,{enabled:false});
+  if(!studioAssemblyStore)return;
+  const station=studioLighting.optics.getState(),stationKey=JSON.stringify(station);
+  if(stationKey!==studioAssemblyStationKey){
+    const scene=studioWalkScene();studioInventory.syncObjects(scene.objects,scene.objectIds);
+    studioAssemblyStationKey=stationKey;
+  }
+  const key=JSON.stringify({station,player:studioInventory.snapshot()});
+  if(key===studioAssemblySavedKey)return;
+  studioAssemblyStore.save(station,studioInventory);
+  studioAssemblySavedKey=key;
 }
 function useStudioSceneObject({pose,inventory,scene}){
   const status=$('studio-inventory-status'),say=text=>{status.textContent=text;return true;};
@@ -2217,7 +2240,7 @@ function controls() {
         document.querySelector('.stage-note').textContent='Drag to turn · scroll to zoom · hold D-pad to tilt the physical course';return;}
       if($('preview-engine').value!=='visual')
         throw Error('Choose Visual preview before walking in the Studio room');
-      if(!studioWalker)studioWalker=createStudioWalk({canvas,scene:studioWalkScene,onUse:useStudioSceneObject,
+      if(!studioWalker)studioWalker=createStudioWalk({canvas,scene:studioWalkScene,inventory:studioInventory,onUse:useStudioSceneObject,
         onStatus:message=>{status.textContent=message;}});
       studioWalker.refresh();studioWalkRevision=studioSceneRevision;
       status.textContent='Loading the Living Map compiled physics product…';
@@ -2997,6 +3020,7 @@ async function frame(now=0) {
     lastStudioFrame=null;message.textContent='Studio preview unavailable: '+(error.message||String(error));
   } finally {secondaryField?.cancel();if(dofActive)studioDof.cancel();P=ordinaryPrimary;if(P)gl.useProgram(P);}
   exposureClock.completeTick();
+  try{rememberStudioAssembly();}catch(error){$('studio-inventory-status').textContent=`Studio assembly save unavailable: ${error.message}`;}
   requestAnimationFrame(frame);
 }
 async function boot() {
@@ -3115,6 +3139,19 @@ async function boot() {
       onGoboChange:()=>rebuildTable(),
       onRoomChange:()=>{dispose(checkerMesh);checkerMesh=checkerboard();rebuildTable();},
     });
+    let savedAssembly=null;
+    if(studioPlayerRecord.persistence)try{
+      studioAssemblyStore=studioAssemblyPersistence(studioPlayerRecord);
+      savedAssembly=studioAssemblyStore.load();
+      if(savedAssembly?.station)studioLighting.optics.setState(savedAssembly.station);
+    }catch(error){$('studio-inventory-status').textContent=`Saved Studio assembly unavailable: ${error.message}`;}
+    const initialWalkScene=studioWalkScene();
+    studioInventory=createStudioInventory(studioPlayerRecord,initialWalkScene.objects);
+    if(savedAssembly?.player)try{
+      studioInventory.restore(savedAssembly.player,initialWalkScene.objectIds);
+      $('studio-inventory-status').textContent='Restored the Living Map inventory and placed Studio objects.';
+    }catch(error){$('studio-inventory-status').textContent=`Saved inventory unavailable: ${error.message}`;}
+    studioAssemblyStationKey=JSON.stringify(studioLighting.optics.getState());
     $('fabric-tall-preset').addEventListener('click',()=>{
       const layers=studioLighting.backdrops.getState();
       layers[0]=tallMountedFabricLayer(layers[0]);
