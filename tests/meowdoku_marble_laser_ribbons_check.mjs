@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {buildLaserRibbons,createLaserRibbonRenderer} from '../examples/meowdoku/web/marble_laser_ribbons.js';
+import {buildLaserRibbons,createLaserRibbonRenderer,particulatePreviewHaze} from '../examples/meowdoku/web/marble_laser_ribbons.js';
 
 const emitter={position:[1,2,3],direction:[0,0,1],materialId:2,beamDiameterM:.0035};
 const pbr=new Float32Array(3*16);pbr.set([.1,.9,.2],2*16+8);
@@ -11,6 +11,12 @@ for(let i=0;i<ribbons.length;i+=8){
   assert.ok(ribbons[i+6]>ribbons[i+5]&&ribbons[i+6]>ribbons[i+7]);
 }
 assert.equal(buildLaserRibbons([emitter],pbr,16,{haze:0}).length,0);
+assert.equal(particulatePreviewHaze(0,.8,3,1),0);
+assert.equal(particulatePreviewHaze(.5,0,3,1),0);
+assert.ok(Math.abs(particulatePreviewHaze(.5,.2,3,1)-.2*(1-Math.exp(-1.5)))<1e-12);
+const forward=buildLaserRibbons([emitter],pbr,16,{haze:.25,unitM:.01,segments:8,asymmetryG:.5,cameraEye:[1,2,10]});
+const backward=buildLaserRibbons([emitter],pbr,16,{haze:.25,unitM:.01,segments:8,asymmetryG:.5,cameraEye:[1,2,-10]});
+assert.ok(forward[6]>backward[6],'Forward HG scattering should brighten the view down the beam');
 pbr.fill(0,2*16+8,2*16+11);
 assert.equal(buildLaserRibbons([emitter],pbr,16).length,0);
 // Both an orbit pass and a DOF cube face may inherit culling from another pass.

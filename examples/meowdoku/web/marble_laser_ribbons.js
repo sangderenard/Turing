@@ -32,11 +32,19 @@ const finite3=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
 const unit=v=>{const n=Math.hypot(...v);return n>0?v.map(x=>x/n):null;};
 
+export function particulatePreviewHaze(sigma,albedo,depthM,previewGain=1){
+  if(![sigma,albedo,depthM,previewGain].every(Number.isFinite)||sigma<0||depthM<0||
+     albedo<0||albedo>1||previewGain<0||previewGain>1)throw RangeError('Invalid particulate preview state');
+  return albedo*(1-Math.exp(-sigma*depthM))*previewGain;
+}
+
 /** Interleaved XYZ, longitudinal fraction, transverse fraction, linear RGB.
  * The coloured source is the same live material row used by the laser face.
  * Thus a zeroed programmer/trigger-grid laser has no ribbon. */
-export function buildLaserRibbons(emitters,pbr,stride,{haze=0.25,unitM=0.3048,segments=32}={}){
+export function buildLaserRibbons(emitters,pbr,stride,{haze=0.25,unitM=0.3048,segments=32,asymmetryG=0,cameraEye=null}={}){
   if(!Number.isFinite(haze)||haze<0||haze>1||!Number.isFinite(unitM)||unitM<=0||
+     !Number.isFinite(asymmetryG)||Math.abs(asymmetryG)>.9||
+     (cameraEye!==null&&!finite3(cameraEye))||
      !Number.isInteger(segments)||segments<2||segments>128)throw RangeError('Invalid laser ribbon settings');
   const vertices=[];
   if(haze===0)return new Float32Array(vertices);
@@ -47,10 +55,17 @@ export function buildLaserRibbons(emitters,pbr,stride,{haze=0.25,unitM=0.3048,se
     const base=emitter.materialId*stride,raw=Array.from(pbr.slice(base+8,base+11));
     if(raw.length!==3||!raw.every(Number.isFinite))throw Error('Laser material row is incomplete');
     const peak=Math.max(...raw);if(peak<=0)continue;
-    const color=raw.map(c=>Math.max(0,c)/peak*Math.min(2.5,0.7+Math.log1p(peak)));
+    const length=Math.min(4,0.5/unitM),width=Math.max(0.025,(emitter.beamDiameterM??0.0035)/unitM)*1.2;
+    const midpoint=emitter.position.map((v,k)=>v+direction[k]*length*.5);
+    const towardEye=cameraEye===null?null:unit(cameraEye.map((v,k)=>v-midpoint[k]));
+    const cosine=towardEye?direction.reduce((sum,v,k)=>sum+v*towardEye[k],0):0;
+    // Henyey-Greenstein relative to isotropic scattering. Native T5 uses the
+    // same authored g in its medium; this is only the fast view-angle preview.
+    const angular=towardEye?(1-asymmetryG*asymmetryG)/
+      Math.pow(1+asymmetryG*asymmetryG-2*asymmetryG*cosine,1.5):1;
+    const color=raw.map(c=>Math.max(0,c)/peak*Math.min(2.5,0.7+Math.log1p(peak))*angular);
     const reference=Math.abs(direction[1])<0.9?[0,1,0]:[1,0,0];
     const right=unit(cross(direction,reference)),up=unit(cross(direction,right));
-    const length=Math.min(4,0.5/unitM),width=Math.max(0.025,(emitter.beamDiameterM??0.0035)/unitM)*1.2;
     const emit=(t,side,axis,phase)=>{
       const wave=0.12*width*Math.sin(25*t+phase);
       const p=emitter.position.map((v,k)=>v+direction[k]*length*t+axis[k]*width*side+up[k]*wave);
@@ -77,8 +92,8 @@ export function createLaserRibbonRenderer(gl){
     gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,32,offset);
   }
   gl.bindVertexArray(null);
-  return {draw({emitters,pbr,stride,haze,unitM,mvp,time,exposure=1,linearOutput=false}){
-    const vertices=buildLaserRibbons(emitters,pbr,stride,{haze,unitM});if(!vertices.length)return;
+  return {draw({emitters,pbr,stride,haze,unitM,asymmetryG=0,cameraEye=null,mvp,time,exposure=1,linearOutput=false}){
+    const vertices=buildLaserRibbons(emitters,pbr,stride,{haze,unitM,asymmetryG,cameraEye});if(!vertices.length)return;
     gl.useProgram(program);gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
     gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);
     gl.uniformMatrix4fv(gl.getUniformLocation(program,'uMVP'),false,mvp);

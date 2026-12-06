@@ -50,7 +50,7 @@ import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
-import {createLaserRibbonRenderer} from "./marble_laser_ribbons.js";
+import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
@@ -2596,13 +2596,15 @@ async function frame(now=0) {
       const previewGain=Number(studioControlValue('laser-haze')??25)/100;
       const room=studioRoomBounds(studioRoomScale(),studioFloorDrop());
       const roomDepthM=(room.frontZ-room.backZ)*subject.unitM;
-      const haze=(1-Math.exp(-sigma*albedo*roomDepthM))*previewGain;
+      const haze=particulatePreviewHaze(sigma,albedo,roomDepthM,previewGain);
       const extinctionOut=$("atmosphere-extinction-out");if(extinctionOut)extinctionOut.textContent=`${sigma.toFixed(1)} m⁻¹`;
       const albedoOut=$("atmosphere-albedo-out");if(albedoOut)albedoOut.textContent=`${Math.round(albedo*100)}%`;
       const gOut=$("atmosphere-g-out");if(gOut)gOut.textContent=g.toFixed(2);
       const hazeOut=$("laser-haze-out");if(hazeOut)hazeOut.textContent=`${Math.round(previewGain*100)}%`;
+      const ribbonEye=tableView?.eye??(studioWalker?.active?studioWalker.pose().eye:controlledStudioPose().eye);
       laserRibbons.draw({emitters:displayedOpticsEmitters,pbr:tables.pbr.data,
         stride:tables.pbr.table.floats_per_record,haze,unitM:subject.unitM,
+        asymmetryG:g,cameraEye:ribbonEye,
         mvp:multiply(faceRotation?faceProjection:cameraProjection,faced(view)),
         time:sceneNow/1000,exposure:2**Number(phongExposure?.value??0),
         linearOutput:linearRecording&&dofActive});
