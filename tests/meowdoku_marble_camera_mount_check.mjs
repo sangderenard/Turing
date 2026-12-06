@@ -15,6 +15,11 @@ if(process.argv.includes('--native-source')){
   const preview=cameraHousingPreviewFaces({housingSource,unitM:input.unitM,originM:input.originM,material:38});
   assert.equal(preview.length,housingSource.triangle_count,'Phong camera uses every native housing triangle');
   assert(preview.every(face=>face[3]===38&&face[4].every(n=>n.every(Number.isFinite))));
+  const glassSource={...housingSource,glass_triangle_count:2};
+  const glassPreview=cameraHousingPreviewFaces({housingSource:glassSource,unitM:input.unitM,
+    originM:input.originM,material:38,glassMaterial:7});
+  assert(glassPreview.slice(0,2).every(face=>face[3]===7));
+  assert(glassPreview.slice(2).every(face=>face[3]===38));
   assert(result.faces.every(f=>f[3]===38));assert.equal(JSON.stringify(housingSource),before);
   const minimum=housingSource.housingVerticesM.reduce((n,p)=>Math.min(n,p[1]),Infinity);
   assert.equal(result.attachmentM[1],minimum);

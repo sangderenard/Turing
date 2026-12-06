@@ -1,6 +1,7 @@
 """Real native camera geometry supplies the isolated support contract."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import pytest
 from examples.meowdoku.marble_camera_mount import camera_mount_source
 
 ROOT=Path(__file__).resolve().parents[1]
-SPECTRAL=ROOT.parent/'spectral-analyzer'
+SPECTRAL=Path(os.environ.get('SPECTRAL_ANALYZER_ROOT', ROOT.parent/'spectral-analyzer'))
 
 def test_native_camera_housing_mount(tmp_path):
     if not (SPECTRAL/'camera_designer/camera_frame.py').exists():

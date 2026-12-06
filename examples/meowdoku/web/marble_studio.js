@@ -519,7 +519,7 @@ activeObjectSelect.addEventListener('change',()=>{
 let syncStudioCameraButtons=()=>{};
 let cameraEyeView=false,cameraOrbitTarget=[0,0,0],cameraViewReturn=null;
 let cameraAimMode='orbit';
-let cameraTripodMesh=null,cameraTripodFaces=[],cameraTripodKey='',cameraTripodRequest='',cameraTripodRefused=false;
+let cameraTripodMesh=null,cameraTripodFaces=[],cameraTripodTransparentFaces=[],cameraTripodKey='',cameraTripodRequest='',cameraTripodRefused=false;
 const cameraTripodStatus=document.createElement('output');cameraTripodStatus.id='camera-tripod-status';
 cameraTripodStatus.textContent='Tripod camera geometry waits for the Studio scene.';
 cameraTripodStatus.style.cssText='position:absolute;top:94px;left:50%;transform:translateX(-50%);z-index:5;background:#28170dcc;color:#fff;padding:3px 8px;border-radius:5px;font:12px system-ui;pointer-events:none';
@@ -1405,10 +1405,16 @@ function updateCameraTripod(){
   const requestCamera={eye_m:camera.eye_m,target_m:camera.target_m,
     aperture_radius_m:camera.aperture_radius_m??.005,
     aperture_blades:camera.aperture_blades??0,
-    aperture_rotation_radians:camera.aperture_rotation_radians??0};
+    aperture_rotation_radians:camera.aperture_rotation_radians??0,
+    optical_mode:camera.optical_mode??'analytical',
+    focus_distance_m:camera.focus_distance_m,
+    lens_selection:camera.lens_selection??null,
+    compound_zoom:camera.compound_zoom,
+    compound_glass:camera.compound_glass};
   const key=JSON.stringify([requestCamera,unitM,bounds]);
   if(key===cameraTripodKey||key===cameraTripodRequest)return;
-  dispose(cameraTripodMesh);cameraTripodMesh=null;cameraTripodFaces=[];cameraTripodKey='';
+  dispose(cameraTripodMesh);cameraTripodMesh=null;cameraTripodFaces=[];cameraTripodTransparentFaces=[];
+  cameraTripodKey='';sceneGlassKey=null;
   cameraTripodRequest=key;cameraTripodStatus.textContent='Building native camera housing and tripod.';
   void (async()=>{
     const response=await fetch('/api/marble_camera/housing',{method:'POST',credentials:'same-origin',
@@ -1423,8 +1429,11 @@ function updateCameraTripod(){
       floorY:bounds.floorY,bounds,material:ids.metal_silver,housingSource:source});
     if(!mount.attached)throw Error(mount.reason);
     const housing=cameraHousingPreviewFaces({housingSource:source,unitM,originM:OBJECT_CENTER,
-      material:ids.black_matte_paint});
-    cameraTripodFaces=[...housing,...mount.faces];cameraTripodMesh=mesh(cameraTripodFaces);
+      material:ids.black_matte_paint,glassMaterial:ids.marble_clear_glass});
+    cameraTripodTransparentFaces=housing.filter(face=>face[3]===ids.marble_clear_glass);
+    const opaqueHousing=housing.filter(face=>face[3]!==ids.marble_clear_glass);
+    cameraTripodFaces=[...housing,...mount.faces];cameraTripodMesh=mesh([...opaqueHousing,...mount.faces]);
+    sceneGlassKey=null;
     cameraTripodKey=key;cameraTripodStatus.textContent='Tripod camera parked in the Studio.';
     studioSceneRevision++;
   })().catch(error=>{if(cameraTripodRequest===key)cameraTripodStatus.textContent='Tripod geometry unavailable: '+error.message;});
@@ -1655,7 +1664,7 @@ function rebuildTable() {
 // whole transparent table before/after the marble is wrong at oblique views.
 // Cache geometry until the subject transform or one of those meshes changes.
 function transparentSet(model,includeSubject=true) {
-  const key=Array.from(model).join(",")+':'+includeSubject;
+  const key=Array.from(model).join(",")+':'+includeSubject+':'+cameraTripodKey+':'+cameraEyeView+':'+simOn;
   if(sceneGlassKey!==key) {
     const normal=n=>{
       const p=[model[0]*n[0]+model[4]*n[1]+model[8]*n[2],model[1]*n[0]+model[5]*n[1]+model[9]*n[2],
@@ -1669,7 +1678,9 @@ function transparentSet(model,includeSubject=true) {
     const replacing=!!importedSceneAsset&&$('scene-placement').value==='replace';
     dispose(sceneGlass);sceneGlass=transparentMesh([
       ...(!replacing?tableTransparentFaces:[]),...(!replacing?standTransparentFaces:[]),
-      ...(!replacing?shopTransparentFaces:[]),...withSceneCategory(importedSceneTransparentFaces,'room'),
+      ...(!replacing?shopTransparentFaces:[]),
+      ...(!replacing&&!simOn&&!cameraEyeView?cameraTripodTransparentFaces:[]),
+      ...withSceneCategory(importedSceneTransparentFaces,'room'),
       ...withSceneCategory(faces,'subject')]);sceneGlassKey=key;
   }
   return sceneGlass;

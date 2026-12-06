@@ -160,7 +160,7 @@ export const THREE_LASER_LIGHT_TABLE = {
         ],
         "yaw": 180,
         "pitch": 90,
-        "aimAtSubject": true
+        "aimAtSubject": false
       }
     ]
   },

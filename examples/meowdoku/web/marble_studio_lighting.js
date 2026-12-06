@@ -73,7 +73,7 @@ function validateStudioLightingBase(value, fields, materialNames) {
   const poses = legacy ? {version:1, poses:[
     ...validateLightingPoseState(value.poses, STUDIO_LIGHT_IDS.slice(0,7)).poses,
     ...createLightingPoseState(tableLightRoles().map((role,i)=>({id:STUDIO_LIGHT_IDS[7+i],
-      pos:role.pos,dir:role.dir,aimAtSubject:true}))).poses,
+      pos:role.pos,dir:role.dir,aimAtSubject:i!==2}))).poses,
   ]} : validateLightingPoseState(value.poses, STUDIO_LIGHT_IDS);
   const fixtureSizes=validateFixtureSizes(resolveUnderlightFit(validateFixtureSizes(value.fixtureSizes,false),table),value.lightTools===undefined);
   validateUnderlightFitPose(fixtureSizes,poses);
@@ -169,8 +169,8 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
   };
   const poses = createLightingPoseControls($("light-pose-controls"), initialFixtures.map((fixture, i) => ({
     id: STUDIO_LIGHT_IDS[i], label: labels[i], pos: fixture.pos, dir: fixture.dir,
-    // New kickers track the scaled subject; keep only the authored background splash.
-    aimAtSubject: i !== 2,
+    // Background splash and underlight keep their authored fixed directions.
+    aimAtSubject: i !== 2 && i !== 9,
   })), () => {syncPoseShortcuts(); syncPlacementWarnings(); if (!applying) onChange();}, {validateChange:validateFixturePose});
   // A shortcut to the existing pose, not another saved source of truth.
   // Profile loads and Advanced edits update this field without moving a light.
