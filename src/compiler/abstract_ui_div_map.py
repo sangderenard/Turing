@@ -6577,6 +6577,17 @@ function initializeVehicleFirstExperience() {
   setPlacementStatus(`${vehicle.name} initial drive · V dismount · R respawns · fullscreen is user-controlled`);return true;
 }
 
+function forwardControlAction(command, argument) {
+  const event = new CustomEvent("living-map-control", {bubbles: true, cancelable: true,
+    detail: {action: command.action, argument, actor: viewportControls.policy?.actor,
+      focus: controlFocus.mode}});
+  shaderViewer.element?.dispatchEvent(event);
+  if (command.action === "interact" && !event.defaultPrevented) {
+    beginViewportPrimary(null, "keyboard");
+    endViewportPrimary("keyboard");
+  }
+}
+
 function viewportKeyboardInput(event) {
   // Every key this page answers is declared in its input contract
   // (model.input_contract, resolved from configs/input/*.yaml by
@@ -6614,7 +6625,8 @@ function viewportKeyboardInput(event) {
         }
       },
     };
-    handlers[command.action]();
+    if (handlers[command.action]) handlers[command.action]();
+    else if (command.forward) forwardControlAction(command, argument);
     return;
   }
   const mapped = viewportControls.policy.bindings.some(binding =>

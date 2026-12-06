@@ -81,6 +81,7 @@ class InputAction:
     argument: str | None = None
     routes: tuple[str, ...] = ()
     resolves: tuple[str, ...] = ()
+    forward: bool = False
 
     @property
     def command(self) -> bool:
@@ -102,6 +103,8 @@ class InputAction:
             data["routes"] = list(self.routes)
         if self.resolves:
             data["resolves"] = list(self.resolves)
+        if self.forward:
+            data["forward"] = True
         return data
 
 
@@ -177,7 +180,7 @@ class InputContract:
             "actions": [action.to_data() for action in self.actions],
             "commands": [
                 {"action": action.name, "keys": action.keys(), "routes": list(action.routes),
-                 "resolves": list(action.resolves)}
+                 "resolves": list(action.resolves), **({"forward": True} if action.forward else {})}
                 for action in self.commands()
             ],
             "controls": dict(self.controls),
@@ -243,7 +246,7 @@ def _action(source: str, name: str, entry: Any) -> InputAction:
     where = f"{source}: action {name!r}"
     if not isinstance(entry, Mapping) or not entry.get("inputs"):
         raise InputContractError(f"{where} declares no inputs")
-    unknown = set(entry) - {"inputs", "edge", "argument", "routes", "resolves"}
+    unknown = set(entry) - {"inputs", "edge", "argument", "routes", "resolves", "forward"}
     if unknown:
         raise InputContractError(f"{where}: unknown fields {sorted(unknown)}")
     inputs = tuple(item for raw in entry["inputs"] for item in _expand(where, str(raw)))
@@ -257,13 +260,16 @@ def _action(source: str, name: str, entry: Any) -> InputAction:
     routes = tuple(entry.get("routes") or ())
     resolves = tuple(entry.get("resolves") or ())
     argument = entry.get("argument")
+    forward = entry.get("forward", False)
+    if not isinstance(forward, bool):
+        raise InputContractError(f"{where}: forward must be a boolean")
     if edge == "held":
-        if routes or resolves or argument:
-            raise InputContractError(f"{where}: routes, argument and resolves belong to commands (edge: press)")
+        if routes or resolves or argument or forward:
+            raise InputContractError(f"{where}: routes, argument, resolves and forward belong to commands (edge: press)")
         return InputAction(name, inputs)
     if edge != "press":
         raise InputContractError(f"{where}: edge is held or press, not {edge!r}")
-    if name not in PAGE_COMMANDS:
+    if name not in PAGE_COMMANDS and not forward:
         raise InputContractError(f"{where}: the page has no command {name!r} (it answers {', '.join(PAGE_COMMANDS)})")
     if any(not item.startswith("keyboard:") for item in inputs):
         raise InputContractError(f"{where}: a command is a key press; its inputs are keyboard inputs")
@@ -284,7 +290,7 @@ def _action(source: str, name: str, entry: Any) -> InputAction:
         if not isinstance(argument, Mapping) or len(argument) != 1 or list(argument.values()) != ["ordinal"]:
             raise InputContractError(f"{where}: argument is {{<name>: ordinal}}")
         argument_name = str(next(iter(argument)))
-    return InputAction(name, inputs, edge, argument_name, routes, resolves)
+    return InputAction(name, inputs, edge, argument_name, routes, resolves, forward)
 
 
 def _validate(source: str, actions: tuple[InputAction, ...], controls: Mapping[str, Any],

@@ -10,6 +10,7 @@
 import {shopLightBoxFaces} from './marble_shop_lights.js';
 import {writeStudioFixtureRows} from './marble_studio_scene.js';
 import {TABLE_TOP_Y} from './marble_studio_table.js';
+import {snapToGrid,gridPitchUnits} from './marble_table_setup_view.js';
 
 export const OPTICS_PARTS_SCHEMA='engine_toy.light-table-studio-parts.v1';
 // One emitter row per placed part (marble_materials.js STUDIO_OPTICS_MATERIAL_ROWS).
@@ -163,6 +164,46 @@ export function opticsFootprintRadius(entry){
   return radius;
 }
 
+/** Snap a Machine's declared mesh footprint to the Plan grid. Center mode
+ * aligns its origin; edge mode aligns the nearest actual rotated mesh edge. */
+export function snapOpticsFootprint(x,z,entry,yaw,{table,unitMm,pitchMm,mode='center'}){
+  if(!entry?.vertices?.length||!Number.isFinite(yaw)||!['center','edge'].includes(mode))
+    throw Error('Machine grid placement needs a mesh, yaw and snap mode');
+  const unitM=unitMm/1000,a=yaw*Math.PI/180,c=Math.cos(a),s=Math.sin(a);
+  const low=[Infinity,Infinity],high=[-Infinity,-Infinity];
+  for(let i=0;i<entry.vertices.length;i+=3){
+    const px=entry.vertices[i]/unitM,pz=entry.vertices[i+2]/unitM;
+    const v=[c*px+s*pz,-s*px+c*pz];
+    for(let axis=0;axis<2;axis++){low[axis]=Math.min(low[axis],v[axis]);high[axis]=Math.max(high[axis],v[axis]);}
+  }
+  const extents=[table.width/2,table.length/2];
+  if(low.some((v,i)=>high[i]-v>2*extents[i]))throw Error('Machine footprint exceeds the table');
+  const pitch=gridPitchUnits(unitMm,pitchMm);
+  const axis=(raw,i)=>{
+    const min=-extents[i]-low[i],max=extents[i]-high[i];
+    if(mode==='center'){
+      const first=Math.ceil((min-1e-9)/pitch),last=Math.floor((max+1e-9)/pitch);
+      if(first>last)throw Error('No grid centre admits the Machine footprint');
+      return Math.min(last,Math.max(first,Math.round(raw/pitch)))*pitch;
+    }
+    const candidates=[];
+    for(const edge of [low[i],high[i]]){
+      const base=Math.round((raw+edge)/pitch);
+      for(const line of [base-1,base,base+1]){
+        const position=line*pitch-edge;
+        if(position>=min-1e-9&&position<=max+1e-9)candidates.push(position);
+      }
+    }
+    if(!candidates.length)throw Error('No grid line admits the Machine footprint');
+    return candidates.reduce((best,value)=>Math.abs(value-raw)<Math.abs(best-raw)?value:best);
+  };
+  if(mode==='center'){
+    const [sx,sz]=snapToGrid(x,z,{table,unitMm,pitchMm});
+    return [axis(sx,0),axis(sz,1)];
+  }
+  return [axis(x,0),axis(z,1)];
+}
+
 /** The part standing on the product table under a table-plane point (Studio
  * units), for arranging in the table setup view: the point lies within the
  * part's own footprint radius (its mesh, or its optic, about its origin). */
@@ -180,6 +221,25 @@ export function opticsTablePartAt(value,catalogue,[x,z],unitM){
 
 /** The world point (Studio units) of a part-frame point in metres. */
 export function opticsWorldPoint(placed,p){return apply(placed.rotation,p.map(v=>v/placed.unitM)).map((v,i)=>v+placed.origin[i]);}
+
+export function opticsPlacementCenter(placed){
+  const vertices=placed.entry.vertices,low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
+  for(let i=0;i<vertices.length;i+=3){
+    const point=opticsWorldPoint(placed,[vertices[i],vertices[i+1],vertices[i+2]]);
+    for(let axis=0;axis<3;axis++){low[axis]=Math.min(low[axis],point[axis]);high[axis]=Math.max(high[axis],point[axis]);}
+  }
+  return low.every(Number.isFinite)?low.map((value,i)=>(value+high[i])/2):[...placed.origin];
+}
+
+export function opticsPlacementRadius(placed,center=opticsPlacementCenter(placed)){
+  const vertices=placed.entry.vertices;
+  let radius=0;
+  for(let i=0;i<vertices.length;i+=3){
+    const point=opticsWorldPoint(placed,[vertices[i],vertices[i+1],vertices[i+2]]);
+    radius=Math.max(radius,Math.hypot(...point.map((value,axis)=>value-center[axis])));
+  }
+  return radius;
+}
 
 // A prism has exactly two triangular end planes and three rectangular side
 // planes. These Phong faces come from the same declared vertices and height as
@@ -354,8 +414,8 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
   const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. A fresh Studio table holds the subject in a movable gimbal. New parts wait on the bench until placed on the product table or another part\'s post or deck. Table placement offers free X/Z, polar position around the subject, and side-by-side footprint placement; yaw turns the part. A placed bench supply feeds the stage programmer and its routed Machine cables; the laser drive request runs from off (0) to nominal (1), with the solved output shown beside it. Older saved requests above 1 saturate at nominal. Patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
   container.append(benchLabel,pick,add,status,rows,help);
   const commit=(next,focus)=>{
-    try{const valid=validateOpticsStation(next);state=valid;render();onChange();if(focus)doc.getElementById(focus)?.focus?.();}
-    catch(error){status.textContent=`${error.message}. The scene keeps the last valid arrangement.`;}
+    try{const valid=validateOpticsStation(next);state=valid;render();onChange();if(focus)doc.getElementById(focus)?.focus?.();return true;}
+    catch(error){status.textContent=`${error.message}. The scene keeps the last valid arrangement.`;return false;}
   };
   const freeBenchX=()=>{const used=state.parts.filter(p=>p.support==='bench').map(p=>p.x);let x=-.7;while(used.some(u=>Math.abs(u-x)<.1)&&x<.7)x+=.2;return Math.min(x,.7);};
   function render(){
@@ -463,6 +523,14 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
   });
   render();
   return {getState:()=>clone(state),ownsControl:id=>owned.has(id),
+    updatePart(id,patch){
+      const allowed=['enabled','support','mount','x','z','yaw','level'];
+      if(!patch||Object.keys(patch).some(key=>!allowed.includes(key)))throw Error(`${id}: unsupported Machine placement edit`);
+      const next=clone(state),part=next.parts.find(candidate=>candidate.id===id);
+      if(!part)throw Error(`${id}: no Machine part in the optics station`);
+      Object.assign(part,patch);
+      return commit(next);
+    },
     // The table setup view moves a part on the table through the same commit as these controls.
     placeOnTable(id,x,z){
       const next=clone(state),q=next.parts.find(p=>p.id===id);

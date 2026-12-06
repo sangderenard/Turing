@@ -64,7 +64,7 @@ for(const m of html.matchAll(/<select\b[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/selec
 controls['radius-mm'].value='99'; // saved radius, not later edited DOM, owns photo units
 delete controls['studio-camera-height']; // Exercise the original orbit camera in this furniture fixture.
 const pbr=new Float32Array(3*16);pbr.set([1,1,1,.01,0,1,1.52,0],16);
-const context=vm.createContext({withSceneCategory,copyResponseIdentity,freeCameraEye:null,studioWalker:null,lightField:null,applyLightTools,defaultLightTools:migrateLightTools,wallRelativeFixtureDefaults:roles=>roles,applyFixtureSizes,defaultFixtureSizes:()=>defaultFixtureSizes(true),$:id=>controls[id],ids,OBJECT_CENTER,STUDIO_LIGHTS,studioRoomBounds,
+const context=vm.createContext({withSceneCategory,copyResponseIdentity,freeCameraEye:null,studioWalker:null,cameraEyeView:false,photographicCameraBinding:{resolve:scene=>scene},studioMarbleInWorld:()=>true,lightField:null,applyLightTools,defaultLightTools:migrateLightTools,wallRelativeFixtureDefaults:roles=>roles,applyFixtureSizes,defaultFixtureSizes:()=>defaultFixtureSizes(true),$:id=>controls[id],ids,OBJECT_CENTER,STUDIO_LIGHTS,studioRoomBounds,
   photo:{applyLensCamera:camera=>camera},
   opticsStationState:()=>null, // This fixture tests the legacy table without placed optics.
   defaultStudioTable,studioTableFaces,tableFloorDrop,FLOOR_FIXTURE_INDICES,studioGoboFaces,
