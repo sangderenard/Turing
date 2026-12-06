@@ -34160,14 +34160,21 @@ def _fold_callsite_structural_values(
             or str(formal_name) not in parameters
         ):
             return None
-        parameter_index = parameters.index(str(formal_name))
+        # Program: ``def bump(self, n): ...; return self`` called as
+        # ``same = box.bump(n)`` (issue c502c5e0).  Wrong record: the formal's
+        # index in ``function_parameters`` (``self`` = 0) was read as the
+        # positional role ``arg:0``, which at a bound-method callsite is the
+        # first explicit argument ``n``, not the receiver (role ``operand``).
+        # The call result took ``n``'s scalar descriptor and ``same.k`` had no
+        # record, so the read was refused.  Rule: bind through the callee's
+        # authored call layout, the one binder every other callsite reads.
+        receiver, call_positional, _all = _method_parameter_layout(child_graph)
         actuals = {
-            str(role): int(parent)
+            _callsite_parameter_name(str(role), receiver, call_positional):
+                int(parent)
             for parent, role in data.get("parents") or ()
         }
-        return actuals.get(
-            f"arg:{parameter_index}", actuals.get(f"kw:{formal_name}"),
-        )
+        return actuals.get(str(formal_name))
 
     def structural_call_argument(
         data: Mapping[str, Any],
