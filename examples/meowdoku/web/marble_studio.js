@@ -52,6 +52,7 @@ import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeo
 import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
+import {createStudioShadowPass} from "./marble_studio_shadow.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
@@ -95,6 +96,7 @@ let fabricMotion=null,fabricPositions=[];
 let triggerGrid = null;
 let opticalControls = null;
 let liveRay = null, lightField = null, secondaryField = null, fieldPrimary = null;
+let studioShadow=null;
 let studioUvPage=null,studioUvEmit=null,studioUvColor=null,studioUvToken=0,studioUvSourceId=null;
 const studioUvNote=document.createElement('div');
 studioUvNote.className='stage-note';studioUvNote.hidden=true;
@@ -509,6 +511,7 @@ activeObjectSelect.addEventListener('change',()=>{
     const orbit=studioOrbitFromEye(controlledStudioPose().eye,activeStudioAimPoint());
     ({yaw,pitch,distance}=orbit);cameraOrbitTarget=orbit.target;freeCameraEye=null;
   }
+  photo.sceneChanged();
   liveRay?.cameraChanged();
 });
 let syncStudioCameraButtons=()=>{};
@@ -1355,10 +1358,25 @@ function studioPhotoSubjectCenter(saved = true) {
   const transform = studioSubjectTransform(saved, "exposure");
   return OBJECT_CENTER.map((v,i) => v + transform.subjectCenter[i] * transform.unitM);
 }
+function studioActivePhotoTarget(transform) {
+  const marble=OBJECT_CENTER.map((v,i)=>v+transform.subjectCenter[i]*transform.unitM);
+  if(!activeStudioObjectId?.startsWith('studio/optics/')||!opticsParts.size)return marble;
+  const id=activeStudioObjectId.slice('studio/optics/'.length);
+  const lighting=studioBuilderLighting('exposure'),station=lighting.opticsStation;
+  if(!station?.parts?.some(part=>part.id===id&&part.enabled))return marble;
+  const table=lighting.table,bounds=studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table));
+  const placed=opticsPlacements(station,opticsParts,{bounds,table,unitM:transform.unitM})
+    .find(item=>item.part.id===id);
+  return placed?opticsPlacementCenter(placed).map((v,i)=>OBJECT_CENTER[i]+v*transform.unitM):marble;
+}
 function studioPhotoCamera(saved = true,{usePhotoCamera=true}={}) {
   // A saved Exposure stays independent of unfinished Studio radius/profile edits.
   const photoTransform=studioSubjectTransform(saved,"exposure");
   const linked=linkedPhotoOrbit({yaw,pitch,distance,photoTransform});
+  const target=studioActivePhotoTarget(photoTransform);
+  const offset=target.map((v,i)=>v-linked.camera.target_m[i]);
+  linked.camera.eye_m=linked.camera.eye_m.map((v,i)=>v+offset[i]);
+  linked.camera.target_m=target;
   if(cameraEyeView||studioWalker?.active||freeCameraEye || $('studio-camera-height')?.value){
     const pose=studioWalker?.active?studioWalker.pose():controlledStudioPose(photoTransform.subjectCenter);
     const poseUnit=cameraEyeView?studioSubjectTransform(false,'studio').unitM:photoTransform.unitM;
@@ -2566,14 +2584,17 @@ async function frame(now=0) {
     const clip=studioCameraClip(subject,cameraDistance,studioRoomBounds(studioRoomScale(),studioFloorDrop()),studioOrbitTarget);
     const viewFar=simOn?30:clip.far,viewNear=chase?Math.min(.01,chase.radius*.2):simOn ? .01 : clip.near;
     let drawingProgram=P;
+    let shadowMatrices=[];
     // While a cube face is drawn every view-space matrix turns into that face's camera, and the
     // projection is the face's 90 degree square; otherwise this is the camera's own projection.
     let faceRotation=null;
     const faced=matrix=>faceRotation?multiply(faceRotation,matrix):matrix;
     const cameraProjection=tableView?tableView.projection:shiftedProjection(perspective(w/h,viewFovDegrees,viewFar,viewNear),dofCamera);
     const faceProjection=perspective(1,90,viewFar,viewNear);
-    const setTransform=(matrix)=>{ const m=faced(matrix);gl.uniformMatrix4fv(loc(drawingProgram,"uMV"),false,m);
-      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(faceRotation?faceProjection:cameraProjection,m)); };
+    const setTransform=(matrix,shadowModel=null)=>{ const m=faced(matrix);gl.uniformMatrix4fv(loc(drawingProgram,"uMV"),false,m);
+      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(faceRotation?faceProjection:cameraProjection,m));
+      if(shadowMatrices.length)gl.uniformMatrix4fv(loc(drawingProgram,"uShadowMatrices[0]"),false,
+        new Float32Array(shadowMatrices.flatMap(light=>Array.from(shadowModel?multiply(light,shadowModel):light)))); };
     const opaqueDraws=[],transparentDraws=[];
     let scalarFieldActive=false;
     const setFieldCategory=category=>{
@@ -2592,16 +2613,16 @@ async function frame(now=0) {
       if(secondaryActive)lightField.bindResponseLineage(resource);
       return drawTransparent(resource,faced(matrix),secondaryActive||scalarFieldActive?group=>setFieldCategory(group??category):null);
     };
-    const drawOpaqueMesh=(resource,matrix,emissionDirect=false,category=null)=>{
+    const drawOpaqueMesh=(resource,matrix,emissionDirect=false,category=null,shadowModel=null)=>{
       if(!resource?.count)return;
-      setTransform(matrix);drawOwnedMesh(resource,category);
+      setTransform(matrix,shadowModel);drawOwnedMesh(resource,category);
       if(secondaryActive)opaqueDraws.push({resource,matrix,emissionDirect,category});
     };
-    const drawGlassMesh=(resource,matrix,sorted=true,category=null)=>{
+    const drawGlassMesh=(resource,matrix,sorted=true,category=null,shadowModel=null)=>{
       if(!resource?.count)return;
       if(secondaryActive||dofActive)transparentDraws.push({resource,matrix,sorted,category});
       if(secondaryActive)return;
-      setTransform(matrix);if(sorted)drawOwnedTransparent(resource,matrix,category);
+      setTransform(matrix,shadowModel);if(sorted)drawOwnedTransparent(resource,matrix,category);
       else drawOwnedMesh(resource,category);
     };
     // Real room fixtures, each a fixed scene object nailed in place in the
@@ -2691,7 +2712,10 @@ async function frame(now=0) {
     // forward-face triangle. The single centroid keeps the same total area.
     const useOpticsFaceSamples=fixtureRoles.length+displayedShop.emitters.length+
       displayedOpticsEmitters.reduce((n,emitter)=>n+emitter.samples.length,0)<=100;
-    const registeredFixtures=[...fixtureRoles.map((role,i)=>({...role,color:roleColor[i],strength:roleStrength[i]})),
+    // Pluck's shadow array is indexed by light number. Put the two table
+    // fixtures first so their depth layers cover the assembled Machine parts.
+    const fixtureOrder=[7,8,...fixtureRoles.map((_,i)=>i).filter(i=>i!==7&&i!==8)];
+    const registeredFixtures=[...fixtureOrder.map(i=>({...fixtureRoles[i],color:roleColor[i],strength:roleStrength[i]})),
       ...displayedShop.emitters.map(emitter=>({pos:emitter.position,area:emitter.surfaceAreaStudio,
         mat:emitter.groupId,shape:"bare",strength:1,
         color:Array.from(tables.pbr.data.slice(emitter.materialId*tables.pbr.table.floats_per_record+8,
@@ -2755,7 +2779,25 @@ async function frame(now=0) {
     if (fixtureMeshes) dispose(fixtureMeshes);
     fixtureMeshes=mesh(fixtureFaces);
     // One view of the scene: the camera's, or one cube face.
+    let shadowPrepared=false;
     const drawScene=()=>{
+    if(!shadowPrepared){
+      const casters=[];
+      const add=(resource,model=null)=>{if(resource?.count)casters.push({resource,model});};
+      if(!simOn&&!replacingScene){
+        add(tableOpaque);add(cableOpaque);add(standOpaque);add(shopOpaque);
+        if(studioControlValue('checker')){add(checkerMesh);add(backdropMesh);}
+      }
+      add(importedSceneMesh);
+      if(simOn){add(sim.cageOpaque,caseM);for(const model of particleObjects)add(interior,model);}
+      else if(studioMarbleInWorld()){
+        const model=multiply(object,preview);add(interior,model);add(glassOpaque,model);
+      }
+      const room=studioRoomBounds(studioRoomScale(),studioFloorDrop());
+      const far=Math.hypot(room.rightX-room.leftX,room.ceilingY-room.floorY,room.frontZ-room.backZ)+8;
+      shadowMatrices=studioShadow.render(registeredFixtures.slice(0,2),casters,far);
+      shadowPrepared=true;
+    }
     opaqueDraws.length=0;transparentDraws.length=0;scalarFieldActive=false;
     setTransform(mv);setLights();
     field(P,"uLightCalibration",1); field(P,"uExposure",2**Number(phongExposure?.value??0)); field(P,"uFieldGain",0);
@@ -2765,8 +2807,11 @@ async function frame(now=0) {
     gl.uniformMatrix3fv(loc(P,"uCatCcmMatrix"),false,new Float32Array([1,0,0,0,1,0,0,0,1]));
     integer(P,"uEnableSpecular",1); integer(P,"uEnableEmissionDirect",0); integer(P,"uRenderPass",0);
     integer(P,"uThermalEmission",0); field(P,"uThermalGain",0); field(P,"uThermalRefK",1000); field(P,"uThermalFloorK",720);
-    integer(P,"uShadowEnabled",0); integer(P,"uShadowLightCount",0);
-    gl.uniformMatrix4fv(loc(P,"uShadowMatrices[0]"),false,identity());
+    integer(P,"uShadowEnabled",Number(shadowMatrices.length>0)); integer(P,"uShadowLightCount",shadowMatrices.length);
+    gl.uniform2f(loc(P,"uShadowTexelSize"),1/studioShadow.size,1/studioShadow.size);
+    field(P,"uShadowBias",.0015);
+    if(shadowMatrices.length)gl.uniformMatrix4fv(loc(P,"uShadowMatrices[0]"),false,
+      new Float32Array(shadowMatrices.flatMap(matrix=>Array.from(matrix))));
     gl.vertexAttribI4i(4,0,0,0,0); gl.vertexAttribI4i(5,1,0,0,0); gl.vertexAttrib3f(6,0,0,0); gl.vertexAttrib2f(3,0,0);
     gl.vertexAttribI4ui(7,0,0,0,0);
     gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
@@ -2822,13 +2867,13 @@ async function frame(now=0) {
       const modelView=simOn?multiply(view,model):mv;
       setTransform(modelView);
       gl.disable(gl.BLEND);gl.depthMask(true);
-      drawOpaqueMesh(interior,modelView,false,simOn?null:"subject");
+      drawOpaqueMesh(interior,modelView,false,simOn?null:"subject",model);
       gl.disable(gl.BLEND);gl.depthMask(true);
-      drawOpaqueMesh(glassOpaque,modelView,false,simOn?null:"subject");
+      drawOpaqueMesh(glassOpaque,modelView,false,simOn?null:"subject",model);
       gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
       if(!simOn&&(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||importedSceneTransparentFaces.length)) {
         drawGlassMesh(transparentSet(multiply(object,preview)),view);
-      } else drawGlassMesh(glass,modelView,true,simOn?null:"subject");
+      } else drawGlassMesh(glass,modelView,true,simOn?null:"subject",model);
     }
     if(!simOn&&!studioMarbleInWorld()&&
        (tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||importedSceneTransparentFaces.length))
@@ -3141,9 +3186,7 @@ async function boot() {
     const volume=gl.createTexture(); gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_3D,volume);
     gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.NEAREST); gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,1,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
-    const shadow=gl.createTexture(); gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D_ARRAY,shadow);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,gl.DEPTH_COMPONENT24,1,1,1);
+    studioShadow=createStudioShadowPass(gl);
     floatTexture({data:[0],floats_per_record:1},10);
     lightField=createStudioLightField({gl,doc:document,fallbackTexture:volume,getSceneKey:fieldSceneKey,getSceneMaterials:fieldMaterialRows,onChange:()=>{refreshResponseSources();liveRay?.sceneChanged();}});
     refreshResponseSources();
