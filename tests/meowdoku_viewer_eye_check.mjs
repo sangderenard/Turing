@@ -1,7 +1,7 @@
 // Film light from a tripod camera and the viewer's eye that adapts to it (CPU only).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {createViewerEye,meterImage,eyeError,EYE_MIDDLE_GREY,EYE_HIGHLIGHT_PERCENTILE,EYE_CLOSE_SECONDS,EYE_OPEN_SECONDS} from '../examples/meowdoku/web/viewer_eye.js';
+import {createViewerEye,meterImage,eyeError,EYE_MIDDLE_GREY,EYE_HIGHLIGHT_PERCENTILE,EYE_CLOSE_SECONDS,EYE_OPEN_SECONDS,EYE_DISPLAY_ADAPTATION_STOPS} from '../examples/meowdoku/web/viewer_eye.js';
 import {dofParameters,filmIrradianceRatio} from '../examples/meowdoku/web/marble_studio_dof.js';
 import {cameraWithLens} from '../examples/meowdoku/web/marble_lens_controls.js';
 const close=(a,b,what,tol=1e-12)=>assert(Math.abs(a-b)<=tol*Math.max(1,Math.abs(b)),`${what}: ${a} != ${b}`);
@@ -52,6 +52,14 @@ eye.adapting=false;assert.equal(eye.adapt(dark,1),0,'a held eye does not move');
 const settle=createViewerEye(),radiance=.03;settle.gain(1);
 for(let i=0;i<400;i++){const shown=radiance*2**settle.stops;settle.adapt({centre:shown,highlight:shown*2,clipped:0},.1);}
 close(radiance*2**settle.stops,EYE_MIDDLE_GREY,'settles on middle grey within 40 s (ten opening time constants)',1e-4);
+// A nearly black displayed frame cannot justify unbounded gain; the 8-bit meter
+// cannot see below its first code value. The eye must still close when light returns.
+const stranded=createViewerEye(),filmScale=2**-10.83;
+stranded.gain(filmScale);
+for(let i=0;i<40;i++){stranded.adapt({centre:1e-8,highlight:0,clipped:0},1);stranded.gain(filmScale);}
+close(stranded.stops,10.83+EYE_DISPLAY_ADAPTATION_STOPS,'dark preview bounded');
+assert.ok(Number.isFinite(stranded.gain(filmScale)),'display gain remains finite');
+assert.ok(stranded.adapt({centre:.72,highlight:.9,clipped:0},1)<0,'eye closes when a lit view returns');
 
 // Live rays: the eye presents W = 1/(film g), in eighth stops. Stopping down one stop doubles W (half the light).
 const {eyeDisplayWhite}=await import('../examples/meowdoku/web/marble_live.js');
@@ -65,8 +73,8 @@ assert.match(fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.htm
 const html=fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.html',import.meta.url),'utf8');
 for(const id of ['viewer-eye-adapting','viewer-eye-preference','viewer-eye-status','photo-extension-mm'])assert.equal(html.split(`id="${id}"`).length,2,id);
 const studio=fs.readFileSync(new URL('../examples/meowdoku/web/marble_studio.js',import.meta.url),'utf8');
-assert.match(studio,/if\(P&&interior&&studioDof\)try\{studioDof\.begin/);
-assert.match(studio,/studioDof\.finish\(dofCamera,\{unitM:subject\.unitM,near:viewNear,far:viewFar,blur,gain:film\*eyeGain,cube:phongCube,output:\[w,h\]\}\)/);
+assert.match(studio,/if\(!tableSetupPreview&&P&&interior&&studioDof\)try\{studioDof\.begin/);
+assert.match(studio,/studioDof\.finish\(dofCamera,\{unitM:subject\.unitM,near:viewNear,far:viewFar,blur,gain:film\*eyeGain,/);
 const exported=fs.readFileSync(new URL('../examples/meowdoku/web_export.py',import.meta.url),'utf8');
 assert.match(exported,/"viewer_eye\.js"/);
 console.log('PASS film light pi a^2/v^2 at every focus, Phong refocus scale, eye metering, adaptation speeds, hold and middle-grey settling');

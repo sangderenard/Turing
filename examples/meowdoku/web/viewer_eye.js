@@ -19,6 +19,10 @@ export const EYE_HIGHLIGHT_PERCENTILE = .99;
 export const EYE_CLOSE_SECONDS = .5;
 export const EYE_OPEN_SECONDS = 4;
 export const EYE_PREFERENCE_STOPS = Object.freeze([-6, 6]);
+// The meter reads an 8-bit display. Once its signal falls below a code value,
+// it cannot justify unlimited adaptation to an unseen scene. Keep the eye's
+// adjustment within the display's useful range around its initial film gain.
+export const EYE_DISPLAY_ADAPTATION_STOPS = 12;
 // Eye normal (2026-12-02): the eye adapts to the centre-weighted LOG-average luminance (the
 // geometric mean, the photographic "key"), as vision does, not the arithmetic mean that a few
 // bright pixels drag upward.
@@ -63,23 +67,30 @@ export function eyeError(meter, preferenceStops = 0) {
 }
 
 export function createViewerEye({adapting = true, preferenceStops = 0, closeSeconds = EYE_CLOSE_SECONDS, openSeconds = EYE_OPEN_SECONDS} = {}) {
-  let stops = null;
+  let stops = null, referenceStops = null;
+  const bound = () => {
+    if (referenceStops !== null) stops = Math.max(referenceStops - EYE_DISPLAY_ADAPTATION_STOPS,
+      Math.min(referenceStops + EYE_DISPLAY_ADAPTATION_STOPS, stops));
+  };
   const eye = {
     adapting, preferenceStops, closeSeconds, openSeconds,
     // The eye's gain for light arriving at this level. A new eye starts adapted to it.
     gain(arrivingScale) {
-      if (stops === null) stops = arrivingScale > 0 ? -Math.log2(arrivingScale) : 0;
+      referenceStops = arrivingScale > 0 ? -Math.log2(arrivingScale) : 0;
+      if (stops === null) stops = referenceStops;
+      bound();
       return 2 ** stops;
     },
     get stops() { return stops; },
-    set stops(value) { if (typeof value === "number" && Number.isFinite(value)) stops = value; },
+    set stops(value) { if (typeof value === "number" && Number.isFinite(value)) { stops = value; referenceStops = value; } },
     // Move toward the metered target at the eye's own speed; dt in seconds.
     adapt(meter, dt) {
       if (!eye.adapting || stops === null || !(dt > 0)) return 0;
       const error = eyeError(meter, eye.preferenceStops);
-      const step = error * (1 - Math.exp(-dt / (error < 0 ? eye.closeSeconds : eye.openSeconds)));
-      stops += step;
-      return step;
+      const before = stops;
+      stops += error * (1 - Math.exp(-dt / (error < 0 ? eye.closeSeconds : eye.openSeconds)));
+      bound();
+      return stops - before;
     },
   };
   return eye;
