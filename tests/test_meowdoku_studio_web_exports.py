@@ -38,6 +38,9 @@ class StudioWebExports(unittest.TestCase):
         self.assertFalse(seen - declared_exports(),
                          "Unpublished Studio imports: " + str(sorted(seen - declared_exports())))
 
+    def test_light_table_modules_are_exported(self):
+        self.assertTrue({"marble_optics_station.js", "marble_table_setup_view.js"} <= declared_exports())
+
     def test_header_and_sql_issue_page_are_exported(self):
         self.assertTrue({"site-nav.js", "issues.html", "issues.js"} <= declared_exports())
         header = (WEB / "site-nav.js").read_text(encoding="utf-8")

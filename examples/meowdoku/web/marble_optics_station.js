@@ -158,35 +158,70 @@ export function opticsStationGeometry(value,catalogue,ids,firstRow,{bounds,table
   const faces=[],parts=[],emitters=[],elements=[];
   for(const placed of placements){
     const {part:p,entry}=placed,row=rows.get(p.id);
-    const materials=entry.bodies.map((b,i)=>{
-      if(i===entry.emitterBody)return row.materialId;
+    const materials=entry.bodies.map(b=>{
       if(b.studio_material===null)return null;
       const id=ids[b.studio_material];
       if(!Number.isSafeInteger(id)||id<0)throw Error(`${entry.label}: Studio material ${b.studio_material} is not in this catalogue; re-export the assets`);
       return id;
     });
     const group=entry.emitterBody>=0?row.groupId:0,partFaces=[];
-    let area=0;const centroid=[0,0,0],emitterTriangles=[];
+    // Use the machine's actual front-face triangles as the screen UV domain.
+    // The declared normal and tangent choose its orientation; no card size or
+    // substitute screen mesh is authored in Studio.
+    const screenFrames=new Map(),dot=(a,b)=>a.reduce((sum,v,i)=>sum+v*b[i],0);
+    for(const [bodyIndex,body] of entry.bodies.entries())if(body.screen){
+      const normal=body.screen.face_normal,tangent=body.screen.tangent;
+      const up=[tangent[1]*normal[2]-tangent[2]*normal[1],
+        tangent[2]*normal[0]-tangent[0]*normal[2],tangent[0]*normal[1]-tangent[1]*normal[0]];
+      const front=[];
+      for(let t=0;t<entry.body.length;t++)if(entry.body[t]===bodyIndex&&
+          dot(Array.from(entry.normals.subarray(9*t,9*t+3)),normal)>.999)
+        for(let k=0;k<3;k++){
+          const v=Array.from(entry.vertices.subarray(9*t+3*k,9*t+3*k+3));
+          front.push([dot(v,tangent),dot(v,up)]);
+        }
+      if(!front.length)throw Error(`${entry.label}: declared screen has no front mesh face`);
+      const low=[Math.min(...front.map(v=>v[0])),Math.min(...front.map(v=>v[1]))];
+      const high=[Math.max(...front.map(v=>v[0])),Math.max(...front.map(v=>v[1]))];
+      if(high.some((v,i)=>v<=low[i]))throw Error(`${entry.label}: screen UV domain is flat`);
+      screenFrames.set(bodyIndex,{normal,tangent,up,low,high});
+    }
+    const emitter=entry.emitterBody>=0?entry.bodies[entry.emitterBody].emitter:null;
+    const emitDirection=emitter?apply(placed.rotation,emitter.direction):null;
+    let area=0;const centroid=[0,0,0],emitterTriangles=[],emitterSamples=[];
     for(let t=0;t<entry.body.length;t++){
-      const v=[0,1,2].map(k=>opticsWorldPoint(placed,Array.from(entry.vertices.subarray(9*t+3*k,9*t+3*k+3))));
+      const local=[0,1,2].map(k=>Array.from(entry.vertices.subarray(9*t+3*k,9*t+3*k+3)));
+      const v=local.map(p=>opticsWorldPoint(placed,p));
       const n=[0,1,2].map(k=>apply(placed.rotation,Array.from(entry.normals.subarray(9*t+3*k,9*t+3*k+3))));
-      const material=materials[entry.body[t]];
+      const frontEmitter=entry.body[t]===entry.emitterBody&&n.every(normal=>
+        normal.reduce((sum,component,i)=>sum+component*emitDirection[i],0)>.999);
+      const screen=screenFrames.get(entry.body[t]);
+      const screenFront=!!screen&&dot(Array.from(entry.normals.subarray(9*t,9*t+3)),screen.normal)>.999;
+      const material=frontEmitter||screenFront?row.materialId:materials[entry.body[t]];
       if(material===null)throw Error(`${entry.label}: a meshed body has no Studio material`);
-      if(entry.body[t]===entry.emitterBody){
+      if(frontEmitter){
         emitterTriangles.push(faces.length+partFaces.length);
         const e1=v[1].map((x,i)=>x-v[0][i]),e2=v[2].map((x,i)=>x-v[0][i]);
         const a=Math.hypot(e1[1]*e2[2]-e1[2]*e2[1],e1[2]*e2[0]-e1[0]*e2[2],e1[0]*e2[1]-e1[1]*e2[0])/2;
         area+=a;for(let i=0;i<3;i++)centroid[i]+=a*(v[0][i]+v[1][i]+v[2][i])/3;
+        emitterSamples.push({position:[0,1,2].map(i=>(v[0][i]+v[1][i]+v[2][i])/3),areaStudio:a});
       }
-      partFaces.push([v[0],v[1],v[2],material,n,group]);
+      const face=[v[0],v[1],v[2],material,n,group];
+      if(screenFront)
+        face[6]=local.map(p=>{
+          const u=dot(p,screen.tangent),v=dot(p,screen.up);
+          return [(u-screen.low[0])/(screen.high[0]-screen.low[0]),
+            (v-screen.low[1])/(screen.high[1]-screen.low[1])];
+        });
+      partFaces.push(face);
     }
-    if(entry.emitterBody>=0){
-      const d=entry.bodies[entry.emitterBody].emitter;
-      emitters.push({id:p.id,materialId:row.materialId,groupId:row.groupId,triangles:emitterTriangles,
+    if(emitter){
+      if(!area)throw Error(`${entry.label}: the declared emitting face has no forward mesh triangles`);
+      emitters.push({id:p.id,materialId:row.materialId,groupId:row.groupId,triangles:emitterTriangles,samples:emitterSamples,
         position:centroid.map(v=>v/area),surfaceAreaStudio:area,surfaceAreaM2:area*placed.unitM**2,
-        direction:apply(placed.rotation,d.direction),profile:d.profile,gain:d.gain,coherent:!!d.coherent,level:p.level});
+        direction:emitDirection,profile:emitter.profile,gain:emitter.gain,coherent:!!emitter.coherent,level:p.level});
     }
-    for(const b of entry.bodies)for(const key of ['optic','apertures','context_spheres','emitter','screen'])
+    for(const b of entry.bodies)for(const key of ['optic','apertures','context_spheres','emitter','screen','sensor'])
       if(b[key]!==undefined)elements.push({part:p.id,catalogue:entry.key,body:b.identity,kind:key,
         frame:{origin:[...placed.origin],rotation:placed.rotation.map(r=>[...r])},declaration:clone(b[key])});
     faces.push(...partFaces);
@@ -205,7 +240,7 @@ function profileRecord(key,profiles){
 }
 /** Emitting rows for every placed emitter: the profile's colour at the part's
  * level times its declared gain. gains: {partId: multiplier} (manual flash). */
-export function writeOpticsEmitterRows(data,stride,firstRow,value,catalogue,profiles,gains=null){
+export function writeOpticsEmitterRows(data,stride,firstRow,value,catalogue,profiles,ids,gains=null){
   const state=validateOpticsStation(value),rows=opticsEmitterAllocations(state,firstRow);
   if(data.length<(firstRow+MAX_OPTICS_PARTS)*stride)throw Error('Allocate the optics emitter rows before writing emission');
   const written=[];
@@ -215,6 +250,13 @@ export function writeOpticsEmitterRows(data,stride,firstRow,value,catalogue,prof
     const color=d?[...profileRecord(d.profile,profiles).preview_chromaticity]:[0,0,0];
     const strength=d&&p.enabled?p.level*d.gain*(gains?.[p.id]??1):0;
     writeStudioFixtureRows(data,stride,rows[i].materialId,[color],[strength]);
+    const screen=entry?.bodies.find(body=>body.screen);
+    if(screen){
+      const source=ids?.[screen.studio_material];
+      if(!Number.isSafeInteger(source)||source<0||data.length<(source+1)*stride)
+        throw Error(`${entry.label}: its declared screen material is missing`);
+      data.set(data.slice(source*stride,(source+1)*stride),rows[i].materialId*stride);
+    }
     if(d)written.push({...rows[i],profile:d.profile,strength});
   }
   return written;

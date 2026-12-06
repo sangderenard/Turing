@@ -1124,7 +1124,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
         }
         if (uploadCanceled) throw new Error("Exposure upload canceled.");
         const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt - 1, 5));
-        status(`Exposure upload ${response ? `HTTP ${response.status}` : "timed out or lost its connection"} (attempt ${attempt}); retrying in ${Math.ceil(delay / 1000)} s.`);
+        status(`Exposure upload ${response ? `HTTP ${response.status}${typeof value?.error === 'string' ? `: ${value.error}` : ''}` : "timed out or lost its connection"} (attempt ${attempt}); retrying in ${Math.ceil(delay / 1000)} s.`);
         response = undefined;
         await new Promise((resolve) => setTimeout(resolve, delay));
       }

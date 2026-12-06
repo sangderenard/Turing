@@ -502,7 +502,7 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
   writeReliefRows({data,stride},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,lighting.table?.relief);
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,roleColor,roleStrength);
   writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,lighting.shopLights,{channel:"exposure",profiles:shopEmissionProfiles,timedExposure});
-  if(optics?.catalogue)writeOpticsEmitterRows(data,stride,opticsBase,lighting.opticsStation,optics.catalogue,shopEmissionProfiles);
+  if(optics?.catalogue)writeOpticsEmitterRows(data,stride,opticsBase,lighting.opticsStation,optics.catalogue,shopEmissionProfiles,materials.ids);
   // Every other material that glows (a calibration chart, or a table, stand or wall given a glowing
   // material) is a light the controls own: scale it by the resolved glowing-materials level.
   scaleMaterialGlow(data,stride,lighting.materialGlow??1,new Set([
@@ -513,9 +513,18 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
     ...parts.flatMap(p=>p.faces.map(f=>f[3]))])];
   const materialIndex=new Map(used.map((id,i)=>[id,i]));
   const pbr=used.flatMap(id=>Array.from(data.slice(id*stride,id*stride+16)));
-  const scale=subject.unitM,toMeters=p=>rayOriginM.map((c,i)=>c+p[i]*scale),vertices=[],materialIds=[];
-  for(const part of parts)for(const [a,b,c,id]of part.faces) {
-    vertices.push(...toMeters(a),...toMeters(b),...toMeters(c));materialIds.push(materialIndex.get(id));
+  const scale=subject.unitM,toMeters=p=>rayOriginM.map((c,i)=>c+p[i]*scale),vertices=[],materialIds=[],uvSurfaces=[];
+  for(const part of parts){
+    const triangleIndices=[],uvCoords=[];
+    for(const [a,b,c,id,, ,faceUv]of part.faces) {
+      if(faceUv){triangleIndices.push(materialIds.length);uvCoords.push(...faceUv.flat());}
+      vertices.push(...toMeters(a),...toMeters(b),...toMeters(c));materialIds.push(materialIndex.get(id));
+    }
+    if(triangleIndices.length){
+      if(part.construction!=='engine_toy-machine'||!part.sourcePart)
+        throw new Error('Studio surface UVs need a canonical machine part');
+      uvSurfaces.push({part:part.id,catalogue:part.sourcePart,triangle_indices:triangleIndices,uv_coords:uvCoords});
+    }
   }
   const material_engines=sceneMaterialEngineContract({engines:lighting.sceneEngines,
     parts,materialIndex,pbr:{data,stride},getOpticalRecord});
@@ -572,7 +581,8 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
   const response_lineage=lightFieldInformation===RESPONSE_INFORMATION?fixtureResponseLineage(parts):null;
   return {vertices,material_ids:materialIds,pbr,material_engines,emitter_profiles,
     ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates,optics_receiver_candidates}:{}),
-    ...(optical_elements.length?{optical_elements}:{}),...(response_lineage?{response_lineage}:{})};
+    ...(optical_elements.length?{optical_elements}:{}),...(uvSurfaces.length?{uv_surfaces:uvSurfaces}:{}),
+    ...(response_lineage?{response_lineage}:{})};
 }
 export function initializeStudioFixtureRows(data,pbrStride,FIXTURE_MAT_BASE) {
     const base=(slot)=>(FIXTURE_MAT_BASE+slot)*pbrStride;

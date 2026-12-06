@@ -253,6 +253,52 @@ def test_timed_trigger_accepts_every_trigger_grid_receiver(photo_payload):
             decode({**fixture,'trigger_emitters':[triggers[1],bad]})
 
 
+def test_optical_elements_keep_exact_engine_toy_declarations(photo_payload):
+    store, digest, vertices, normals, ids = photo_payload
+    engine_toy = ROOT.parent / "engine_toy"
+    sys.path.append(str(engine_toy))
+    from studio_parts import studio_part_catalog
+
+    entry = next(part for part in studio_part_catalog()["parts"]
+                 if part["key"] == "optical-housing/plano-convex-f100")
+    frame = {"origin_m": [0.0, 0.0, 0.18],
+             "rotation": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}
+    laser = next(part for part in studio_part_catalog()["parts"]
+                 if part["key"] == "laser-module/laser_633nm_HeNe")
+    sensor = next(part for part in studio_part_catalog()["parts"]
+                  if part["key"] == "sensor-card")
+    declarations = [
+        {"part": part_id, "catalogue": part["key"], "body": body["identity"],
+         "kind": kind, "frame": frame, "declaration": body[kind]}
+        for part_id, part in (("p1", entry), ("p2", laser), ("p3", sensor))
+        for body in part["bodies"]
+        for kind in ("optic", "apertures", "context_spheres", "emitter", "screen", "sensor")
+        if kind in body
+    ]
+    pbr = [0.0] * 16
+    pbr[3] = pbr[7] = 1.0
+    fixture = {"vertices": [0, 0, .2, .01, 0, .2, 0, .01, .2],
+               "material_ids": [0], "pbr": pbr,
+               "optical_elements": declarations}
+    def decode(items):
+        return photos.decode_upload(_wire(
+            digest, vertices, normals, ids, fixtures={**fixture,
+                "optical_elements": items}), store)[3]["fixtures"]["optical_elements"]
+    assert decode(declarations) == declarations
+    altered = [dict(item) for item in declarations]
+    altered[0]["declaration"] = {"form": "invented"}
+    with pytest.raises(photos.PhotoError, match="differs from the engine_toy part"):
+        decode(altered)
+    with pytest.raises(photos.PhotoError, match="incomplete engine_toy"):
+        decode([item for item in declarations
+                if not (item["part"] == "p1" and item["kind"] == "optic")])
+    crooked = [dict(item, frame={**frame, "rotation":
+                [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]})
+               for item in declarations]
+    with pytest.raises(photos.PhotoError, match="proper rigid frame"):
+        decode(crooked)
+
+
 class _FakeProcess:
     instances = []
 
