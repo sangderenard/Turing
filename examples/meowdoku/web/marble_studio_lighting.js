@@ -13,6 +13,7 @@ import {createLightingPoseControls, createLightingPoseState, validateLightingPos
 import {tableLightRoles, studioPlacementWarnings} from "./marble_table_lights.js";
 import {studioRoomBounds} from "./marble_room.js";
 import {createLightingProfiles, roomSettingLeaves, validateRoomOverrides, resolveRoomProfile} from "./marble_lighting_profiles.js";
+import {THREE_LASER_LIGHT_TABLE} from './marble_three_laser_preset.js';
 import {createBackdropLayerControls, validateBackdropLayers} from "./marble_backdrop.js";
 import {STUDIO_LIGHTS, createLightStrengthControls, validateLightStrengths} from "./marble_light_strengths.js";
 import {createStudioSurfaceControls, validateStudioSurfaces} from "./marble_studio_surfaces.js";
@@ -372,6 +373,7 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
   createLightingProfiles($("lighting-profiles"), {
     capture, onSelectChannel:selectChannel,
     validate,
+    builtins:[{name:'Light table three lasers',state:THREE_LASER_LIGHT_TABLE}],
     onChange,
     apply(value) {
       const valid = validate(value);
