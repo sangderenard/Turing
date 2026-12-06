@@ -517,7 +517,7 @@ activeObjectSelect.addEventListener('change',()=>{
 let syncStudioCameraButtons=()=>{};
 let cameraEyeView=false,cameraOrbitTarget=[0,0,0],cameraViewReturn=null;
 let cameraAimMode='orbit';
-let cameraTripodMesh=null,cameraTripodFaces=[],cameraTripodKey='',cameraTripodRequest='';
+let cameraTripodMesh=null,cameraTripodFaces=[],cameraTripodKey='',cameraTripodRequest='',cameraTripodRefused=false;
 const cameraTripodStatus=document.createElement('output');cameraTripodStatus.id='camera-tripod-status';
 cameraTripodStatus.textContent='Tripod camera geometry waits for the Studio scene.';
 cameraTripodStatus.style.cssText='position:absolute;top:94px;left:50%;transform:translateX(-50%);z-index:5;background:#28170dcc;color:#fff;padding:3px 8px;border-radius:5px;font:12px system-ui;pointer-events:none';
@@ -1390,7 +1390,9 @@ function studioPhotoCamera(saved = true,{usePhotoCamera=true}={}) {
   return scene;
 }
 function updateCameraTripod(){
-  if(!tripodCameraSeeded||cameraEyeView)return;
+  // A visitor below edit tier is refused the housing endpoint (authz require_tier edit); that holds for the
+  // session, so stop asking and take the overlay off the canvas instead of leaving a refusal over the stage.
+  if(!tripodCameraSeeded||cameraEyeView||cameraTripodRefused)return;
   const camera=studioPhotoCamera(false).camera;
   const unitM=studioSubjectTransform(false,'studio').unitM;
   const bounds=studioRoomBounds(studioRoomScale(),studioFloorDrop());
@@ -1405,6 +1407,8 @@ function updateCameraTripod(){
   void (async()=>{
     const response=await fetch('/api/marble_camera/housing',{method:'POST',credentials:'same-origin',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:requestCamera})});
+    if(response.status===401||response.status===403){
+      cameraTripodRefused=true;cameraTripodRequest='';cameraTripodStatus.hidden=true;return;}
     if(!response.ok){let detail=null;try{detail=(await response.json()).error;}catch{}
       throw Error(detail||`Camera geometry HTTP ${response.status}`);}
     const source=await response.json();
@@ -2172,7 +2176,7 @@ function controls() {
   for(const button of cameraModeButtons)button.addEventListener('click',()=>{
     const mode=button.dataset.studioCamera;
     if($('preview-engine').value!=='visual'){$('preview-engine').value='visual';$('preview-engine').dispatchEvent(new Event('change',{bubbles:true}));}
-    if(mode==='camera'){try{enterCameraView();}catch(error){cameraTripodStatus.textContent=error.message;}return;}
+    if(mode==='camera'){try{enterCameraView();}catch(error){cameraTripodStatus.hidden=false;cameraTripodStatus.textContent=error.message;}return;}
     if(cameraEyeView)leaveCameraView(false);
     else if(photographicCameraBinding.followUser)parkCamera();
     if($('studio-walk-mode').checked){$('studio-walk-mode').checked=false;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));}
