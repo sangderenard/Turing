@@ -1305,11 +1305,8 @@ function studioPhotoCamera(saved = true,{usePhotoCamera=true}={}) {
     for(const [name,point] of [['eye_m',pose.eye],['target_m',pose.target]])
       linked.camera[name]=point.map((v,i)=>OBJECT_CENTER[i]+v*poseUnit);
   }
-  if(cameraEyeView&&usePhotoCamera)photographicCameraBinding.hold(linked);
   const scene=usePhotoCamera?photographicCameraBinding.resolve(linked):linked;
   scene.camera = photo.applyLensCamera(scene.camera);
-  if(usePhotoCamera){cameraTripodStatus.dataset.eyeM=JSON.stringify(scene.camera.eye_m);
-    cameraTripodStatus.dataset.targetM=JSON.stringify(scene.camera.target_m);}
   // White balance is a camera field (colour audit step 9): as shot is the default and not written.
   if($('photo-white-balance')?.value==='reference')scene.camera={...scene.camera,white_balance:'reference'};
   return scene;
@@ -2340,7 +2337,10 @@ async function frame(now=0) {
       photographicCameraBinding.hold(studioPhotoCamera(false,{usePhotoCamera:false}));
       photographicCameraControls.refresh();$('photo-camera').value='studio';tripodCameraSeeded=true;
     }
-    if(!simOn){if(cameraEyeView)studioPhotoCamera(false);else updateCameraTripod();}
+    if(!simOn){
+      if(cameraEyeView)photographicCameraBinding.hold(studioPhotoCamera(false,{usePhotoCamera:false}));
+      else updateCameraTripod();
+    }
     let object=multiply(translate3(...subjectPosition),multiply(roll,scale3(subject.subjectRadius)));
     const angle=previewMotionAngle($("preview-motion").value,+$("preview-hz").value,+$("preview-phase").value,+$("preview-arc").value,sceneNow/1000);
     const axis=$("preview-axis").value;
