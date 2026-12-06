@@ -58043,6 +58043,23 @@ def _class_surface_ssa_program(
                             ) is not None
                         ):
                             result_is_caller_formal = True
+                        # Program: ``box.pick(n, other=spare)`` returning its
+                        # formal ``other`` (issue bf7aa159).  Wrong record:
+                        # the result aliases the actual ``spare`` (an int64
+                        # record value), and the untyped formal's unresolved
+                        # type was published onto it, refusing with
+                        # "unresolved evidence cannot erase resident type".
+                        # Rule: a call whose result is the exact actual bound
+                        # to the returned formal reads that actual's row and
+                        # does not redefine its settled type.
+                        if (
+                            aliased_return_argument_index is not None
+                            and result is call_arguments[
+                                int(aliased_return_argument_index)
+                            ]
+                            and result.dtype not in (None, "", "unknown")
+                        ):
+                            result_is_caller_formal = True
                         if not result_is_caller_formal:
                             # The caller-side placeholder may predate source-call
                             # linking and therefore carry no useful type.  A
