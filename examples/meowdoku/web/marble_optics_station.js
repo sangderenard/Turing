@@ -851,7 +851,8 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
                 const model=await buildPointKernel([...pointRuns],pointSettings);
                 archiveData=await loadOpticalTransform();
                 const probe=model.record.differential_probe;
-                archiveMessage=`Saved point model ${model.id.slice(-12)} · ${model.record.measured_edges} measured links, ${model.record.entrance_states} entrance states · ${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support. Rendering through the model is still being connected.`;
+                const phase=probe.phase_fit_rms_cycles_max;
+                archiveMessage=`Saved point model ${model.id.slice(-12)} · ${model.record.measured_edges} measured links, ${model.record.entrance_states} entrance states · ${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support${phase===null||phase===undefined?'':` · sampled optical-path fit RMS reaches ${phase.toFixed(2)} wavelength cycles`}. Rendering through the model is still being connected.`;
                 render();
               }catch(error){archiveMessage=`Point model failed: ${error.message}`;info.textContent=archiveMessage;build.disabled=false;}
             });pointBox.append(build);archive.append(pointBox);
@@ -928,7 +929,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           link.href=`/api/studio/optical_transform/${archiveData.object_digest}/point_model/${model.id}`;
           link.setAttribute('download',`${model.id}.json`);archive.append(link);
           const probe=model.record.differential_probe;
-          if(probe)archive.append(el('p',null,`${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support.`));
+          if(probe)archive.append(el('p',null,`${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support${probe.phase_fit_rms_cycles_max===null||probe.phase_fit_rms_cycles_max===undefined?'':`; sampled optical-path fit RMS reaches ${probe.phase_fit_rms_cycles_max.toFixed(2)} wavelength cycles`}.`));
         }
         row.append(archive);
       }

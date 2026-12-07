@@ -130,6 +130,9 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
             if request["action"] == "predict":
                 result["phase_space_jacobian"] = [
                     [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]]
+                result["optical_path_delta_m"] = [.03]
+                result["optical_path_fit_rms_m"] = [1e-6]
+                result["phase_fit_rms_cycles"] = [1.7]
             return SimpleNamespace(returncode=0, stdout=json.dumps({
                 "ok": True, "result": result}), stderr="")
         assert request == {"run_folders": [str(folder)], **settings}
@@ -152,6 +155,7 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
         "direction_local": [[0, 0, 1]], "frequency_hz": [5e14],
         "side": "exit", "mode": "differential"}, tmp_path)
     assert len(differential["phase_space_jacobian"]) == 1
+    assert differential["optical_path_delta_m"] == [.03]
     model_path = tmp_path / digest / "models" / (model["id"] + ".json")
     original_model = model_path.read_bytes()
     model_path.write_bytes(original_model + b" ")

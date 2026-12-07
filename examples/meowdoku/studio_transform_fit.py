@@ -309,7 +309,9 @@ def query_point_kernel_model(root: Path, digest: str, request: dict,
             or not 0 <= offsets[-1] <= 100000
             or len(result.get("exit_point_local_m", [])) != offsets[-1]
             or len(result.get("exit_direction_local", [])) != offsets[-1]
-            or (mode == "differential" and
-                len(result.get("phase_space_jacobian", [])) != offsets[-1])):
+            or (mode == "differential" and any(
+                len(result.get(key, [])) != offsets[-1]
+                for key in ("phase_space_jacobian", "optical_path_delta_m",
+                            "optical_path_fit_rms_m", "phase_fit_rms_cycles")))):
         raise ValueError("native point model returned invalid branch offsets")
     return result
