@@ -1570,7 +1570,7 @@ function updateCameraTripod(){
   if(key===cameraTripodKey||key===cameraTripodRequest)return;
   dispose(cameraTripodMesh);cameraTripodMesh=null;cameraTripodFaces=[];cameraTripodTransparentFaces=[];
   cameraTripodKey='';sceneGlassKey=null;
-  cameraTripodRequest=key;cameraTripodStatus.textContent='Building native camera housing and tripod.';
+  cameraTripodRequest=key;cameraTripodStatus.textContent='Building native camera housing and tripod.';cameraTripodStatus.hidden=cameraTripodRefused;
   void (async()=>{
     const response=await fetch('/api/marble_camera/housing',{method:'POST',credentials:'same-origin',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({camera:requestCamera})});
@@ -1589,9 +1589,11 @@ function updateCameraTripod(){
     const opaqueHousing=housing.filter(face=>face[3]!==ids.marble_clear_glass);
     cameraTripodFaces=[...housing,...mount.faces];cameraTripodMesh=mesh([...opaqueHousing,...mount.faces]);
     sceneGlassKey=null;
-    cameraTripodKey=key;cameraTripodStatus.textContent='Tripod camera parked in the Studio.';
+    // Success needs no banner over the view: the housing and tripod are drawn. The output stays in the DOM, and the
+    // next rebuild or failure shows it again.
+    cameraTripodKey=key;cameraTripodStatus.textContent='Tripod camera ready.';cameraTripodStatus.hidden=true;
     studioSceneRevision++;
-  })().catch(error=>{if(cameraTripodRequest===key)cameraTripodStatus.textContent='Tripod geometry unavailable: '+error.message;});
+  })().catch(error=>{if(cameraTripodRequest===key){cameraTripodStatus.textContent='Tripod geometry unavailable: '+error.message;cameraTripodStatus.hidden=cameraTripodRefused;}});
 }
 function framePhotographicCamera() {
   const saved=$("photo-auto-snapshot")?.checked===false,subject=studioSubjectTransform(saved,"exposure");
