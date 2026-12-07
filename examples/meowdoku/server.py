@@ -4655,7 +4655,8 @@ def make_handler(sessions: Sessions):
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             if path0 in ("/api/studio/optical_transform/fit", "/api/studio/optical_transform/query",
-                         "/api/studio/optical_transform/build", "/api/studio/optical_transform/point_query"):
+                         "/api/studio/optical_transform/build", "/api/studio/optical_transform/point_query",
+                         "/api/studio/optical_transform/point_validate"):
                 if self._is_viewer():
                     return self._refuse_viewer()
                 if not self._require("photo_submit"):
@@ -4663,7 +4664,8 @@ def make_handler(sessions: Sessions):
                 from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
                                                           query_clear_sphere_model,
                                                           build_point_kernel_model,
-                                                          query_point_kernel_model)
+                                                          query_point_kernel_model,
+                                                          validate_point_kernel_model)
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if (self.headers.get("Transfer-Encoding") or
@@ -4687,6 +4689,10 @@ def make_handler(sessions: Sessions):
                                 archive_root, digest, request,
                                 sessions.marble_photos.spectral_root))
                         return self._json(query_clear_sphere_model(
+                            archive_root, digest, request,
+                            sessions.marble_photos.spectral_root))
+                    if path0.endswith("/point_validate"):
+                        return self._json(validate_point_kernel_model(
                             archive_root, digest, request,
                             sessions.marble_photos.spectral_root))
                     if path0.endswith("/build"):

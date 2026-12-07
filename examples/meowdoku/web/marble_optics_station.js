@@ -552,7 +552,7 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,previewOpticalScanPose=null,finishOpticalScanPreview=null,fitOpticalTransform=null,buildPointKernel=null}={}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,previewOpticalScanPose=null,finishOpticalScanPreview=null,fitOpticalTransform=null,buildPointKernel=null,validatePointKernel=null}={}){
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
@@ -931,6 +931,26 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           link.setAttribute('download',`${model.id}.json`);archive.append(link);
           const probe=model.record.differential_probe;
           if(probe)archive.append(el('p',null,`${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support${probe.phase_fit_rms_cycles_max===null||probe.phase_fit_rms_cycles_max===undefined?'':`; sampled optical-path fit RMS reaches ${probe.phase_fit_rms_cycles_max.toFixed(2)} wavelength cycles`}.`));
+          const heldout=(archiveData.runs??[]).filter(run=>pointGraph(run)&&
+            !model.record.source_runs.some(source=>source.run===run.run));
+          if(validatePointKernel&&heldout.length){
+            const row=el('div');row.className='wide';
+            const label=el('label',null,'Held-out native scan '),choice=el('select');
+            for(const run of heldout){const option=el('option',null,run.run);option.value=run.run;choice.append(option);}
+            label.append(choice);row.append(label);
+            const check=el('button',null,'Measure approximation error');check.type='button';
+            const report=el('p');report.setAttribute('role','status');
+            check.addEventListener('click',async()=>{
+              check.disabled=true;report.textContent='Comparing this model with a scan excluded from training…';
+              try{
+                const score=await validatePointKernel(model.id,choice.value);
+                const fmt=(value,scale,digits)=>value===null?'no supported branches':(value*scale).toFixed(digits);
+                report.textContent=`Held-out ${score.supported_edges}/${score.sampled_edges} measured links supported (${(100*score.support_fraction).toFixed(1)}%). Nearest matching branch: exit point RMS ${fmt(score.exit_point_rms_m,1000,3)} mm, direction RMS ${fmt(score.exit_direction_rms_rad,180/Math.PI,2)}°, optical path RMS ${fmt(score.optical_path_rms_m,1e9,1)} nm (${fmt(score.phase_rms_cycles,1,3)} wavelength cycles). These errors use the closest predicted exit of the same bounce; other branches and unseen views are not certified.`;
+              }catch(error){report.textContent=`Held-out comparison failed: ${error.message}`;}
+              finally{check.disabled=false;}
+            });
+            row.append(check,report);archive.append(row);
+          }
         }
         row.append(archive);
       }

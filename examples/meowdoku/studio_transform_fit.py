@@ -315,3 +315,48 @@ def query_point_kernel_model(root: Path, digest: str, request: dict,
                             "optical_path_fit_rms_m", "phase_fit_rms_cycles")))):
         raise ValueError("native point model returned invalid branch offsets")
     return result
+
+
+def validate_point_kernel_model(root: Path, digest: str, request: dict,
+                                spectral_root: Path) -> dict:
+    """Score an immutable point model against a separate owned native scan."""
+    if not isinstance(request, dict) or not isinstance(request.get("model_id"), str):
+        raise ValueError("select a saved point transport model")
+    record = json.loads(point_model_for_object(root, digest, request["model_id"]))
+    runs = record.get("source_runs")
+    if (not isinstance(runs, list) or not 1 <= len(runs) <= 64
+            or any(not isinstance(item, dict) or not _RUN.fullmatch(str(item.get("run", "")))
+                   for item in runs)):
+        raise ValueError("point model has invalid scan provenance")
+    holdout = request.get("holdout_run")
+    if not isinstance(holdout, str) or not _RUN.fullmatch(holdout):
+        raise ValueError("select a saved held-out scan")
+    if holdout in {item["run"] for item in runs}:
+        raise ValueError("held-out scan must not be a training run")
+    manifest_for_run(root, digest, holdout)
+    transform_for_run(root, digest, holdout)
+    sample_limit = request.get("sample_limit", 256)
+    if type(sample_limit) is not int or not 1 <= sample_limit <= 1024:
+        raise ValueError("held-out sample limit must be 1..1024")
+    result = _native_calibration({
+        "action": "validate", "record": record,
+        "run_folders": [str(Path(root) / digest / "runs" / item["run"]) for item in runs],
+        "holdout_folder": str(Path(root) / digest / "runs" / holdout),
+        "sample_limit": sample_limit}, spectral_root, timeout=120,
+        output_limit=65536, module="camera_designer.studio_boundary_point_lookup")["result"]
+    if (result.get("schema") != "studio-point-model-heldout-v1"
+            or result.get("model_object_digest") != digest
+            or result.get("holdout_run") != holdout
+            or type(result.get("sampled_edges")) is not int
+            or type(result.get("supported_edges")) is not int
+            or not 0 <= result["supported_edges"] <= result["sampled_edges"] <= sample_limit
+            or not isinstance(result.get("support_fraction"), (int, float))
+            or not 0 <= result["support_fraction"] <= 1
+            or any(value is not None and (not isinstance(value, (int, float))
+                                           or not math.isfinite(value) or value < 0)
+                   for value in (result.get("exit_point_rms_m"),
+                                 result.get("exit_direction_rms_rad"),
+                                 result.get("optical_path_rms_m"),
+                                 result.get("phase_rms_cycles")))):
+        raise ValueError("native held-out score is invalid")
+    return result

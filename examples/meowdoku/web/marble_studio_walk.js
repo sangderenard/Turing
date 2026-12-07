@@ -29,7 +29,7 @@ export function studioWalkColliders({bounds,parts=[]}){
   }
   return colliders;
 }
-export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,onStatus=()=>{},onUse=()=>false}){
+export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,onStatus=()=>{},onUse=()=>false,onSelect=()=>false,onCloseContextMenu=()=>{}}){
   let setup=scene();
   const makeBody=()=>{
     const {bounds,table,unitM}=setup;
@@ -46,7 +46,7 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
   const body=makeBody(),actorId='studio/player';
   if(setup.player?.control_policy?.actor!==actorId)
     throw Error('Studio walk needs its exported Living Map player');
-  const policy={...structuredClone(setup.player.control_policy),move_speed:1.65/setup.unitM,
+  const policy={...structuredClone(setup.player.control_policy),move_speed:2.1/setup.unitM,
     jump_speed:3.6/setup.unitM};
   const model={viewer:{camera:{eye_height:body.eyeHeight,collision_radius:body.radius},
     control_policy:policy},document_geometry:{},
@@ -83,9 +83,9 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
     selectHotbarSlot:number=>{inventory.selectSlot(number);onStatus(`Inventory slot ${number} · ${inventory.selected()?.name??'empty'}`);},
     cycleActiveToolMode:unsupported('tool mode'),
     clearActiveVehicle:unsupported('vehicle'),setActiveVehicle:unsupported('vehicle'),
-    closeSceneContextMenu:()=>{},
+    closeSceneContextMenu:onCloseContextMenu,
     forwardControlAction:command=>{if(command.action==='interact')onUse({pose:pose(),inventory,scene:setup});},
-    beginViewportPrimary:()=>{if(!context.primaryActionState.down){context.primaryActionState.down=true;onUse({pose:pose(),inventory,scene:setup});}},
+    beginViewportPrimary:()=>{if(!context.primaryActionState.down){context.primaryActionState.down=true;onSelect({pose:pose(),inventory,scene:setup});}},
     endViewportPrimary:()=>{context.primaryActionState.down=false;},beginViewportSecondary:unsupported('secondary'),
     endViewportSecondary:unsupported('secondary'),respawnViewportActor:()=>{state.position=[...body.start];},
     controlVehicleTransmission:unsupported('vehicle'),controlVehicleAuxiliary:unsupported('vehicle'),
@@ -123,7 +123,9 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
     get aimMode(){return aimMode;},
     setAimMode(mode){if(mode!=='orbit'&&mode!=='free')throw Error('Unknown walking aim mode');aimMode=mode;if(mode==='orbit')aimAtActiveObject();},
     pose,
-    use(){return onUse({pose:pose(),inventory,scene:setup});},
+    use(options={}){return onUse({pose:pose(),inventory,scene:setup,...options});},
+    select(){return onSelect({pose:pose(),inventory,scene:setup});},
+    releaseForContextMenu(){walk.setViewportControlHighlight(false);document.exitPointerLock?.();},
     enable(){if(!physicsRuntime.instance)throw Error('Living Map physics is still loading');
       active=true;walk.requestViewportControls();onStatus('Walking in the Studio room · WASD, mouse look, Shift to run, Escape to release');},
     disable(){active=false;walk.setViewportControlHighlight(false);onStatus('Studio walk stopped');},
