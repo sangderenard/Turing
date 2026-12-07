@@ -740,7 +740,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
             const saved=archiveData.runs.find(run=>run.run===archiveSelected);
-            archiveMessage=`Saved ${saved?.transform?.entrance_points??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??0} links. Coverage is not assessed.`;render();}
+            archiveMessage=`Saved ${saved?.transform?.entrance_points??saved?.transform?.rows??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??saved?.transform?.exit_points??0} links. Coverage is not assessed.`;render();}
           catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
         });archive.append(scan);
         if(archiveData?.runs?.length){
