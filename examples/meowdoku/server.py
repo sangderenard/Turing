@@ -4706,6 +4706,9 @@ def make_handler(sessions: Sessions):
                         body, sessions.marble_objects.for_account(account["id"] if account else None),
                         sessions.marble_photos.spectral_root,
                         subject_present=subject_header == "true",
+                        optical_model_root=(sessions.state.content_dir / "marble_optical_transforms" /
+                                            str(account["id"] if account else "guest"))
+                                           if path0 == "/api/studio/native_beams" else None,
                         archive_root=(sessions.state.content_dir / "marble_optical_transforms" /
                                       str(account["id"] if account else "guest"))
                                      if path0.endswith("/scan") else None)
@@ -5147,6 +5150,8 @@ def make_handler(sessions: Sessions):
                         import ssl
                         scheme="https" if isinstance(self.connection,ssl.SSLSocket) else "http"
                         result = sessions.marble_photos.start(self.rfile.read(length), sessions.marble_objects.for_account(account["id"] if account else None), owners=keys,
+                            optical_model_root=(sessions.state.content_dir / "marble_optical_transforms" /
+                                                str(account["id"] if account else "guest")),
                             client_bridge=sessions.client_ray_bridge,
                             bridge_url=f"{scheme}://127.0.0.1:{self.server.server_port}/api/client_rays/engine",
                             bridge_ca=sessions.state.tls_dir/"ca.crt")

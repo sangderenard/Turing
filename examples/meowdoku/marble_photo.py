@@ -1350,7 +1350,8 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     return config, seconds
 
 
-def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict, float]:
+def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT, *,
+                  optical_model_root: Path | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict, float]:
     if len(raw) > MAX_UPLOAD_BYTES:
         raise PhotoError("marble photo upload exceeds byte limit", 413)
     if len(raw) < 16 or raw[:4] != b"MRP1":
@@ -1488,6 +1489,23 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
             config["light_field_grid_size"] = receipt["dimensions"][0]
     except (ValueError, KeyError, TypeError) as exc:
         raise PhotoError(str(exc)) from exc
+    if "optical_model_id" in request:
+        if snapshot is not None or optical_model_root is None or config["sphere_coverage"] != "exact":
+            raise PhotoError("A measured optical model needs its saved exact-sphere object")
+        from .studio_transform_fit import model_for_object
+        try:
+            model_id = request["optical_model_id"]
+            if not isinstance(model_id, str):
+                raise ValueError("select a saved optical model")
+            record = json.loads(model_for_object(optical_model_root, saved["digest"], model_id))
+            if spheres is None or len(spheres["spheres"]) != 1:
+                raise ValueError("measured optical model needs one exact saved sphere")
+        except FileNotFoundError as exc:
+            raise PhotoError("saved optical model unavailable", 404) from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PhotoError(str(exc)) from exc
+        config["calibrated_sphere_index"] = record
+        config["calibrated_model_id"] = model_id
     return positions.copy().reshape(count, 3, 3), ids.astype(np.int32), pbr, config, seconds
 
 
@@ -1891,8 +1909,10 @@ class PhotoJobs:
             raise PhotoError(receipt.get("error", "Geometry validation failed"), status)
         return receipt["geometry_stats"]
 
-    def start(self, raw: bytes, saved_objects, *, owners=(), client_bridge=None, bridge_url=None, bridge_ca=None) -> dict:
-        vertices, ids, pbr, config, seconds = decode_upload(raw, saved_objects, self.spectral_root)
+    def start(self, raw: bytes, saved_objects, *, owners=(), client_bridge=None, bridge_url=None, bridge_ca=None,
+              optical_model_root: Path | None = None) -> dict:
+        vertices, ids, pbr, config, seconds = decode_upload(
+            raw, saved_objects, self.spectral_root, optical_model_root=optical_model_root)
         if config.get("client_intersections") and (not owners or client_bridge is None or not bridge_url):
             raise PhotoError("Authenticated client work bridge is unavailable",503)
         self.directory.mkdir(parents=True, exist_ok=True)

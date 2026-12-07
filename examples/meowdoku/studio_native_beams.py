@@ -30,13 +30,17 @@ def _subject_custody(vertices, material_ids, config, present):
 
 
 def native_beam_response(raw: bytes, saved_objects, spectral_root: Path, *,
-                         subject_present: bool = True, archive_root: Path | None = None) -> bytes:
+                         subject_present: bool = True, archive_root: Path | None = None,
+                         optical_model_root: Path | None = None) -> bytes:
     if len(raw) > MAX_BEAM_UPLOAD_BYTES:
         raise PhotoError("Studio beam scene exceeds the preview upload limit", 413)
     vertices, material_ids, pbr, config, _ = decode_upload(
-        raw, saved_objects, spectral_root)
+        raw, saved_objects, spectral_root, optical_model_root=optical_model_root)
     vertices, material_ids, config = _subject_custody(
         vertices, material_ids, config, subject_present)
+    if not subject_present:
+        config.pop("calibrated_sphere_index", None)
+        config.pop("calibrated_model_id", None)
     if config.get("transport") != "fixed:3" or not config.get("fixtures"):
         raise PhotoError("Native Studio beams need the RGB fixture scene")
     if archive_root is not None and (not subject_present or not config.get("gimbal_pose")):

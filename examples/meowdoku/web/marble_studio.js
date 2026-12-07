@@ -140,6 +140,8 @@ function studioParticipatingMedium(saved=false,channel="exposure") {
 }
 const currentCameraOptions = (snapshot = false, {usePhotoCamera=true,timedExposure=false,channel='exposure'}={}) => ({
   ...studioPhotoCamera(!snapshot,{usePhotoCamera,channel}),
+  ...(!snapshot&&studioLighting?.optics?.getSelectedModelId?.()?{
+    opticalModelId:studioLighting.optics.getSelectedModelId(),sphereCoverage:'exact'}:{}),
   object_center_m: studioPhotoSubjectCenter(!snapshot,channel),
   object_rotation: studioSubjectTransform(!snapshot,channel).subjectRotation,
   fixtures: sceneForPhoto(!snapshot,{timedExposure,channel}),
@@ -1321,10 +1323,11 @@ let opticsParts=new Map();
 let displayedOpticsEmitters=[];
 let nativeBeamPending='',nativeBeamReady='',nativeBeamReadyScene='',nativeBeamRetryAt=0,nativeBeamSegments=[];
 const nativeBeamSceneKey=()=>JSON.stringify([studioSceneRevision,objectKey,studioMarbleInWorld(),
+  studioLighting?.optics?.getSelectedModelId?.()??'',
   displayedOpticsEmitters.map(({id,position,direction,materialId})=>[
     id,position,direction,Array.from(tables.pbr.data.slice(materialId*16+8,materialId*16+11))])]);
 const nativeBeamSweep=()=>Math.floor(performance.now()/5000);
-async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage='mesh'}){
+async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage='mesh',useMeasured=true}){
   const builder=studioBuilderOptions('studio',false),lighting=builder.lighting,table=lighting.table;
   const fixture=buildStudioPhotoFixtures({...builder,rayOriginM:OBJECT_CENTER,
     shopEmissionProfiles,channel:'studio',includeOpticsReceiverCandidates:true,
@@ -1333,10 +1336,18 @@ async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage=
     station:lighting.opticsStation,catalogue:opticsParts,
     bounds:studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table)),
     table,unitM:builder.subject.unitM,rayOriginM:OBJECT_CENTER});
-  const prepared=await prepareObjectSnapshot(captureObjectSnapshot());
+  const modelId=useMeasured?studioLighting?.optics?.getSelectedModelId?.():'';
+  let prepared,digest=null;
+  if(modelId){
+    digest=await saveObject();
+    prepared=savedObjectSnapshot;
+    if(!prepared||prepared.digest!==digest)throw Error('Saved calibration object is unavailable');
+    sphereCoverage='exact';
+  }else prepared=await prepareObjectSnapshot(captureObjectSnapshot());
   const center=builder.subject.subjectCenter.map((v,i)=>OBJECT_CENTER[i]+v*builder.subject.unitM);
-  return packMarblePhoto(prepared.geometry,null,{
-    objectSnapshot:prepared.value,fixtures:studioFixtureWithEmissiveIds(solved),object_center_m:center,
+  return packMarblePhoto(prepared.geometry,digest,{
+    ...(modelId?{opticalModelId:modelId}:{objectSnapshot:prepared.value}),
+    fixtures:studioFixtureWithEmissiveIds(solved),object_center_m:center,
     object_rotation:builder.subject.subjectRotation,gimbal_pose:builder.subject.gimbalPose,
     camera:studioPhotoCamera(false,{usePhotoCamera:false}).camera,cameraVisible:false,
     surfaceTransport:'studio-pbr-mixture-v1',cameraEstimator:'native-t5',
@@ -1380,7 +1391,7 @@ async function scanGimbalOpticalTransform(){
   await saveObject();
   const seed=crypto.getRandomValues(new Uint32Array(1))[0]&0x7fffffff;
   const coverage=photoGeometryPolicy(document).sphereCoverage;
-  const packet=await studioNativeBeamPacket({rayBudget:8192,seed,maxBounces:16,sphereCoverage:coverage});
+  const packet=await studioNativeBeamPacket({rayBudget:8192,seed,maxBounces:16,sphereCoverage:coverage,useMeasured:false});
   const response=await fetch('/api/studio/optical_transform/scan',{method:'POST',credentials:'same-origin',
     headers:{'Content-Type':'application/octet-stream','X-Studio-Subject-Present':'true'},
     body:packet,signal:AbortSignal.timeout(100000)});

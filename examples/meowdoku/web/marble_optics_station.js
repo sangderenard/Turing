@@ -544,7 +544,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
-  let archiveOpen=false,archiveData=null,archiveSelected='',archiveMessage='Load the held object’s saved transport runs.';
+  let archiveOpen=false,archiveData=null,archiveSelected='',modelSelected='',archiveMessage='Load the held object’s saved transport runs.';
   let fitKnots='450, 550, 650',fitRuns=new Set();
   const el=(tag,id,text)=>{const n=doc.createElement(tag);if(id){n.id=id;owned.add(id);}if(text)n.textContent=text;return n;};
   const benchLabel=el('label');const bench=el('input','optics-bench-enabled');bench.type='checkbox';
@@ -731,8 +731,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         load.addEventListener('click',async()=>{
           info.textContent='Loading saved transport runs…';
           try{archiveData=await loadOpticalTransform();archiveSelected=archiveData.runs?.[0]?.run??'';
+            if(!archiveData.models?.some(model=>model.id===modelSelected))modelSelected=archiveData.models?.[0]?.id??'';
             fitRuns=new Set(archiveData.runs?.filter(run=>run.receipt?.boundary?.exact_sphere_radius_m).map(run=>run.run));
-            archiveMessage=`${archiveData.runs.length} saved native run(s) for ${archiveData.object_digest.slice(0,12)} · coverage ${archiveData.coverage}.`;render();}
+            archiveMessage=`${archiveData.runs.length} saved native run(s) for ${archiveData.object_digest.slice(0,12)} · coverage ${archiveData.coverage}.`;render();onChange();}
           catch(error){archiveMessage=`Load failed: ${error.message}`;info.textContent=archiveMessage;}
         });archive.append(load);
         const scan=el('button',`${prefix}-transform-scan`,'Save scan from placed lights');scan.type='button';
@@ -768,8 +769,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
                 const knots=fitKnots.split(',').map(value=>Number(value.trim()));
                 const model=await fitOpticalTransform([...fitRuns],knots);
                 archiveData=await loadOpticalTransform();
+                modelSelected=model.id;
                 archiveMessage=`Saved clear sphere fit ${model.id.slice(-12)} · ${model.record.measurements} linked primary paths · held-out exit error ${(model.record.holdout.exit_point_rms_m*1000).toFixed(3)} mm. Other graph branches remain measured but unfitted.`;
-                render();
+                render();onChange();
               }catch(error){archiveMessage=`Fit failed: ${error.message}`;info.textContent=archiveMessage;fitButton.disabled=false;}
             });fitBox.append(fitButton);archive.append(fitBox);
           }
@@ -790,6 +792,18 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             receipt.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
             receipt.setAttribute('download',`optical-transform-${run.run}-receipt.json`);};
           select.addEventListener('change',show);show();archive.append(select,detail,save,receipt);
+        }
+        if(archiveData?.models?.length){
+          const label=el('label',null,'Measured clear sphere used by native rays');
+          const choice=el('select',`${prefix}-transform-model`);
+          const authored=el('option',null,'Authored glass material');authored.value='';choice.append(authored);
+          for(const model of archiveData.models){
+            const option=el('option',null,`${model.id.slice(-12)} · ${model.record.measurements} paths`);
+            option.value=model.id;choice.append(option);
+          }
+          choice.value=modelSelected;
+          choice.addEventListener('change',()=>{modelSelected=choice.value;onChange();});
+          label.append(choice);archive.append(label);
         }
         for(const model of archiveData?.models??[]){
           const link=el('a',null,`Save clear sphere fit · ${model.record.measurements} measured paths · ${model.record.source_runs.length} scan(s)`);
@@ -837,8 +851,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
     commit({...state,parts:[...state.parts,{id,part:pick.value,enabled:true,support:'bench',mount:null,x:freeBenchX(),z:0,yaw:0,level:1}]},`optics-${id}-support`);
   });
   render();
-  return {getState:()=>clone(state),ownsControl:id=>owned.has(id),refresh:render,
-    clearArchive(){archiveData=null;archiveSelected='';archiveMessage='Load the held object’s saved transport runs.';render();},
+  return {getState:()=>clone(state),getSelectedModelId:()=>archiveData?.models?.some(model=>model.id===modelSelected)?modelSelected:'',
+    ownsControl:id=>owned.has(id),refresh:render,
+    clearArchive(){archiveData=null;archiveSelected='';modelSelected='';archiveMessage='Load the held object’s saved transport runs.';render();},
     updatePart(id,patch){
       const allowed=['enabled','support','mount','x','z','yaw','level','jointYaw','jointPitch','jointHeightM','screwDepthsM','objectYaw','objectPitch','objectRoll'];
       if(!patch||Object.keys(patch).some(key=>!allowed.includes(key)))throw Error(`${id}: unsupported Machine placement edit`);

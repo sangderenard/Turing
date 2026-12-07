@@ -212,6 +212,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   const faces = [...geometry.interior, ...geometry.glass];
   const config = {
     object_digest: objectDigest,
+    ...(options.opticalModelId ? {optical_model_id: options.opticalModelId} : {}),
     exposure_seconds: options.seconds ?? 30,
     exposure_substeps: options.exposureSubsteps ?? Math.ceil((options.seconds ?? 30)*60),
     oversampling: options.oversampling ?? 1,
