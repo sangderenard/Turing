@@ -11,7 +11,7 @@ from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
                                            query_clear_sphere_model,
                                            build_point_kernel_model,
                                            point_model_for_object, point_models_for_object,
-                                           query_point_kernel_model)
+                                           query_point_kernel_model, validate_point_kernel_model)
 
 
 @pytest.mark.parametrize("schema,rows", [
@@ -115,10 +115,27 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
               "measured_edges": 1, "entrance_states": 1,
               "differential_probe": {"sampled_edges": 1, "supported_edges": 0},
               **settings}
+    heldout = "1796620000001-" + "d" * 32
+    heldout_folder = tmp_path / digest / "runs" / heldout
+    heldout_folder.mkdir(parents=True)
+    (heldout_folder / "transform-rows.jsonl").write_bytes(rows)
+    (heldout_folder / "manifest.json").write_text(json.dumps(manifest))
 
     def native_build(command, **kwargs):
         assert command[-2] == "camera_designer.studio_boundary_point_lookup"
         request = json.loads(Path(command[-1]).read_text())
+        if request.get("action") == "validate":
+            assert request["record"] == record
+            assert request["run_folders"] == [str(folder)]
+            assert request["holdout_folder"] == str(heldout_folder)
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True,
+                "result": {"schema": "studio-point-model-heldout-v1",
+                           "model_object_digest": digest, "holdout_run": heldout,
+                           "sampled_edges": 1, "supported_edges": 1,
+                           "support_fraction": 1.0, "exit_point_rms_m": .0001,
+                           "exit_direction_rms_rad": .01,
+                           "optical_path_rms_m": .000001,
+                           "phase_rms_cycles": .2}}), stderr="")
         if request.get("action") in ("query", "predict"):
             assert request["record"] == record
             assert request["run_folders"] == [str(folder)]
@@ -156,6 +173,13 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
         "side": "exit", "mode": "differential"}, tmp_path)
     assert len(differential["phase_space_jacobian"]) == 1
     assert differential["optical_path_delta_m"] == [.03]
+    quality = validate_point_kernel_model(tmp_path, digest, {
+        "model_id": model["id"], "holdout_run": heldout}, tmp_path)
+    assert quality["support_fraction"] == 1.0
+    assert quality["exit_point_rms_m"] == .0001
+    with pytest.raises(ValueError, match="must not be a training run"):
+        validate_point_kernel_model(tmp_path, digest, {
+            "model_id": model["id"], "holdout_run": run}, tmp_path)
     model_path = tmp_path / digest / "models" / (model["id"] + ".json")
     original_model = model_path.read_bytes()
     model_path.write_bytes(original_model + b" ")

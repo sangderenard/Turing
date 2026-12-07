@@ -485,6 +485,8 @@ function renderStudioHotbar(){
 }
 const studioMarbleInWorld=()=>studioInventory?.objectFor('studio/subject').placement.custody!=='inventory';
 let activeStudioObjectId='studio/subject';
+let studioSelectionCleared=false;
+let activeStudioRegionIndex=0;
 let activeStudioCenterCache=null;
 const activeBoundsOverlay=document.createElementNS('http://www.w3.org/2000/svg','svg');
 activeBoundsOverlay.setAttribute('aria-hidden','true');
@@ -497,6 +499,10 @@ const activeBoundsLines=activeBoundsEdges.map(()=>{
   line.setAttribute('stroke-dasharray','7 4');line.setAttribute('vector-effect','non-scaling-stroke');
   activeBoundsOverlay.append(line);return line;
 });
+const activeRegionMark=document.createElementNS('http://www.w3.org/2000/svg','circle');
+activeRegionMark.setAttribute('r','7');activeRegionMark.setAttribute('fill','#f5da55');
+activeRegionMark.setAttribute('stroke','#152332');activeRegionMark.setAttribute('stroke-width','2');
+activeBoundsOverlay.append(activeRegionMark);
 let subjectLocalBoundsGeometry=null,subjectLocalBounds=null;
 function displayedSubjectBounds(model){
   if(subjectLocalBoundsGeometry!==lastGeometry){
@@ -519,6 +525,12 @@ function updateActiveBounds(subject,subjectModel,viewProjection,width,height){
   const bounds=active?.placed?opticsPlacementBounds(active.placed):active?.id==='studio/subject'?displayedSubjectBounds(subjectModel):null;
   if(!bounds){activeBoundsOverlay.hidden=true;return;}
   activeBoundsOverlay.hidden=false;activeBoundsOverlay.setAttribute('viewBox',`0 0 ${width} ${height}`);
+  const port=active?.placed?.entry.ports?.[activeStudioRegionIndex-1];
+  const region=port?opticsWorldPoint(active.placed,port.position,port.part):null;
+  const m=viewProjection,w=region?m[3]*region[0]+m[7]*region[1]+m[11]*region[2]+m[15]:0;
+  activeRegionMark.style.display=w>0?'':'none';
+  if(w>0){activeRegionMark.setAttribute('cx',(m[0]*region[0]+m[4]*region[1]+m[8]*region[2]+m[12])/w*width/2+width/2);
+    activeRegionMark.setAttribute('cy',height/2-(m[1]*region[0]+m[5]*region[1]+m[9]*region[2]+m[13])/w*height/2);}
   const corners=Array.from({length:8},(_,corner)=>{
     const [x,y,z]=bounds.low.map((v,i)=>corner&(1<<i)?bounds.high[i]:v),m=viewProjection;
     const w=m[3]*x+m[7]*y+m[11]*z+m[15];
@@ -560,7 +572,8 @@ function focusableStudioObjects(subject,subjectPosition){
 }
 function activeStudioObject(subject,subjectPosition){
   const objects=focusableStudioObjects(subject,subjectPosition);
-  if(!objects.some(object=>object.id===activeStudioObjectId))activeStudioObjectId=objects[0]?.id??null;
+  if(!objects.some(object=>object.id===activeStudioObjectId))
+    activeStudioObjectId=studioSelectionCleared?null:objects[0]?.id??null;
   const key=objects.map(object=>`${object.id}:${object.label}`).join('|');
   if(activeObjectSelect.dataset.key!==key){
     activeObjectSelect.replaceChildren(...objects.map(object=>{
@@ -583,6 +596,8 @@ function activeStudioAimPoint(){
 }
 activeObjectSelect.addEventListener('change',()=>{
   activeStudioObjectId=activeObjectSelect.value;
+  studioSelectionCleared=false;
+  activeStudioRegionIndex=0;
   studioWalker?.refresh();
   if(cameraEyeView&&cameraAimMode==='orbit'){
     const orbit=studioOrbitFromEye(controlledStudioPose().eye,activeStudioAimPoint());
@@ -1452,6 +1467,17 @@ async function buildGimbalPointKernel(runs,settings){
     throw Error(result.error||`Native point model HTTP ${response.status}`);
   return result.model;
 }
+async function validateGimbalPointKernel(modelId,holdoutRun){
+  const digest=await saveObject();
+  const response=await fetch('/api/studio/optical_transform/point_validate',{
+    method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({object_digest:digest,model_id:modelId,holdout_run:holdoutRun}),
+    signal:AbortSignal.timeout(125000)});
+  const result=await response.json();
+  if(!response.ok||result.schema!=='studio-point-model-heldout-v1')
+    throw Error(result.error||`Native held-out validation HTTP ${response.status}`);
+  return result;
+}
 function opticsStationState(channel="studio") {
   const station=studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
   return channel==="studio"&&opticalScanDisplayPose?opticsGimbalScanPose(station,
@@ -1707,12 +1733,29 @@ function studioWalkScene(){
   programmerFaces('studio',collect('programmer'));
   goboFaces('studio',collect('gobo'));
   opticsFaces('studio',collect('optics'));
+  shopLightFacesForStudio('studio',collect('shop'));
   if(cameraTripodFaces.length)parts.push({id:'camera/tripod',faces:cameraTripodFaces});
   const subject=studioSubjectTransform(false,'studio');
   const bounds=studioRoomBounds(studioRoomScale(),studioFloorDrop()),table=studioTableState();
   const station=opticsStationState(),placed=opticsParts.size?opticsPlacements(station,opticsParts,{bounds,table,unitM:subject.unitM}):[];
+  const lightTargets=computeFixtureRoles(subject.subjectCenter,'studio').fixtureRoles.map((role,index)=>({
+    kind:'studio',id:STUDIO_LIGHTS[index].id,label:STUDIO_LIGHTS[index].label,
+    center:role.pos,radius:Math.max(role.radius??0,role.halfW??0,role.halfH??0,.14/subject.unitM)}));
+  for(const part of parts.filter(item=>item.id.startsWith('shop/')&&item.construction==='ceiling-shop-fixture')){
+    const points=part.faces.flatMap(face=>face.slice(0,3));
+    if(points.length){
+      const low=[0,1,2].map(i=>Math.min(...points.map(point=>point[i])));
+      const high=[0,1,2].map(i=>Math.max(...points.map(point=>point[i])));
+      lightTargets.push({kind:'shop',id:part.id.slice(5),label:`Ceiling light ${part.id.slice(5)}`,
+        center:low.map((value,i)=>(value+high[i])/2),
+        radius:Math.max(...high.map((value,i)=>(value-low[i])/2))});
+    }
+  }
+  for(const placedPart of placed)if(placedPart.entry.emitterBody>=0)
+    lightTargets.push({kind:'laser',id:placedPart.part.id,label:placedPart.entry.label,
+      center:opticsPlacementCenter(placedPart),radius:opticsPlacementRadius(placedPart)});
   return {bounds,
-    table,unitM:subject.unitM,parts,subject,
+    table,unitM:subject.unitM,parts,subject,lightTargets,
     objectIds:['studio/subject',...station.parts.map(part=>`studio/optics/${part.id}`)],
     target:activeStudioObject(subject,studioDisplayedSubjectCenter(subject,rollState?.position??null))?.center??subject.subjectCenter,
     player:studioPlayerRecord,objects:[
@@ -1739,7 +1782,117 @@ function rememberStudioAssembly(){
   studioAssemblyStore.save(station,studioInventory);
   studioAssemblySavedKey=key;
 }
-function useStudioSceneObject({pose,inventory,scene}){
+let studioLightContext=null;
+const studioLightHotLevels=new Map();
+function closeStudioLightContext(){studioLightContext?.remove();studioLightContext=null;}
+function studioWalkObjects(scene){
+  return focusableStudioObjects(scene.subject,studioDisplayedSubjectCenter(scene.subject,rollState?.position??null))
+    .map(object=>object.placed?{...object,center:opticsPlacementCenter(object.placed)}:object);
+}
+function selectStudioWalkObject({pose,scene}){
+  const direction=pose.target.map((v,i)=>v-pose.eye[i]);
+  const objects=studioWalkObjects(scene).map(object=>{
+    const delta=object.center.map((v,i)=>v-pose.eye[i]);
+    const along=delta.reduce((sum,v,i)=>sum+v*direction[i],0);
+    const miss=Math.hypot(...delta.map((v,i)=>v-along*direction[i]));
+    return {...object,along,miss};
+  }).filter(object=>object.along>0&&object.along<1.5/scene.unitM&&
+    object.miss<Math.max(object.placed?opticsPlacementRadius(object.placed):scene.subject.subjectRadius,.12/scene.unitM))
+    .sort((a,b)=>a.miss-b.miss||a.along-b.along);
+  if(!objects.length)return false;
+  activeStudioObjectId=objects[0].id;studioSelectionCleared=false;activeStudioRegionIndex=0;
+  activeObjectSelect.value=activeStudioObjectId;
+  $('studio-inventory-status').textContent=`Selected ${objects[0].label} · Tab cycles its action regions`;
+  studioWalker?.refresh();return true;
+}
+function cycleStudioWalkRegion(pose,scene){
+  const objects=studioWalkObjects(scene).map(object=>({object,
+    distance:Math.hypot(...object.center.map((v,i)=>v-pose.eye[i]))}))
+    .filter(item=>item.distance<2/scene.unitM).sort((a,b)=>a.distance-b.distance);
+  if(!objects.length)return false;
+  const object=objects[0].object;
+  if(activeStudioObjectId!==object.id){activeStudioObjectId=object.id;activeStudioRegionIndex=0;}
+  else activeStudioRegionIndex++;
+  studioSelectionCleared=false;activeObjectSelect.value=object.id;
+  const ports=object.placed?.entry.ports??[];
+  const regions=[{label:'Body',center:object.center},...ports.map(port=>({
+    label:port.port_role??port.identity??'Machine port',
+    center:opticsWorldPoint(object.placed,port.position,port.part)}))];
+  activeStudioRegionIndex%=regions.length;
+  const region=regions[activeStudioRegionIndex];
+  $('studio-inventory-status').textContent=`${object.label} · ${region.label} (${activeStudioRegionIndex+1}/${regions.length})`;
+  studioWalker?.refresh();return true;
+}
+function openStudioLightContext(target){
+  closeStudioLightContext();
+  const stage=canvas.closest('.stage'),menu=document.createElement('section');
+  menu.className='studio-light-context';menu.setAttribute('role','dialog');
+  menu.setAttribute('aria-label',`${target.label} controls`);
+  Object.assign(menu.style,{position:'absolute',top:'4.5rem',right:'.75rem',zIndex:'12',
+    width:'min(18rem,calc(100% - 1.5rem))',maxHeight:'calc(100% - 5rem)',overflow:'auto',
+    padding:'.8rem',background:'#101b29',color:'#f5f7fb',border:'1px solid #78a7ba',
+    borderRadius:'.6rem',boxShadow:'0 .5rem 1.5rem #000a'});
+  const add=(tag,text)=>{const node=document.createElement(tag);node.textContent=text;menu.append(node);return node;};
+  const title=add('strong',target.label);title.style.display='block';
+  const close=add('button','Close');close.type='button';close.addEventListener('click',closeStudioLightContext);
+  const stageLight=target.kind==='studio'?STUDIO_LIGHTS.find(light=>light.id===target.id):null;
+  let source=stageLight?$(stageLight.strengthId):target.kind==='shop'?
+    $(`shop-light-input-${target.id}-dimmer`):$(`optics-${target.id}-level-pot`);
+  if(!source){add('p','This fixture has no available light control.');stage.append(menu);studioLightContext=menu;return;}
+  const high=stageLight?(studioLightHotLevels.get(target.id)??(Number(source.value)>0?
+    Number(source.value):Number(source.defaultValue)>0?Number(source.defaultValue):1)):1;
+  if(stageLight)studioLightHotLevels.set(target.id,high);
+  const value=()=>Number(source.value),write=next=>{
+    source=$(source.id)??source;
+    source.value=String(Math.min(Number(source.max),Math.max(Number(source.min),next)));
+    source.dispatchEvent(new Event(stageLight||target.kind==='laser'?'input':'change',{bubbles:true}));
+  };
+  const cycle=add('button','Cycle: Off → low hot → high hot');cycle.type='button';
+  cycle.addEventListener('click',()=>{
+    const current=value(),hot=stageLight?high:1;
+    const enabled=target.kind==='shop'?$(`shop-light-input-${target.id}-enabled`):null;
+    if(enabled&&!enabled.checked){enabled.checked=true;enabled.dispatchEvent(new Event('change',{bubbles:true}));}
+    write(current<=0?hot*.35:current<hot*.7?hot:0);
+    dimmer.value=source.value;readout.textContent=source.value;
+  });
+  const dimmerLabel=add('label',target.kind==='studio'?'Fixture intensity':'Fixture dimmer');
+  dimmerLabel.style.display='block';
+  const dimmer=document.createElement('input');dimmer.type='range';
+  dimmer.min=source.min;dimmer.max=source.max;dimmer.step=source.step||'any';dimmer.value=source.value;
+  dimmer.style.width='100%';dimmerLabel.append(dimmer);
+  const readout=document.createElement('output');readout.textContent=source.value;dimmerLabel.append(readout);
+  dimmer.addEventListener('input',()=>{write(Number(dimmer.value));readout.textContent=source.value;});
+  if(stageLight){
+    for(const tool of studioLighting.lightTools.getState().attachments.filter(item=>item.lightId===target.id)){
+      const remove=add('button',`Remove ${tool.kind}`);remove.type='button';
+      remove.addEventListener('click',()=>{const control=$(`light-tool-remove-${tool.id}`);
+        if(control){control.click();openStudioLightContext(target);}});
+    }
+    const attach=$(`light-tool-attach-${target.id}`);
+    for(const option of [...(attach?.options??[])].filter(item=>item.value)){
+      const button=add('button',`Attach ${option.textContent.toLowerCase()}`);button.type='button';
+      button.addEventListener('click',()=>{attach.value=option.value;
+        attach.dispatchEvent(new Event('change',{bubbles:true}));openStudioLightContext(target);});
+    }
+  }
+  if(target.kind==='laser'){
+    const pickup=add('button','Pick up laser');pickup.type='button';
+    pickup.addEventListener('click',()=>{closeStudioLightContext();studioWalker?.use({skipLightMenu:true});});
+  }
+  const detailed=add('button','Open full fixture controls');detailed.type='button';
+  detailed.addEventListener('click',()=>{
+    const control=stageLight?$(`fixture-head-${target.id}`):target.kind==='shop'?
+      $(`shop-light-fixture-${target.id}`):$(`optics-${target.id}-level`);
+    if(control){for(let parent=control.parentElement;parent;parent=parent.parentElement)
+      if(parent.tagName==='DETAILS')parent.open=true;
+      control.scrollIntoView({block:'center'});control.focus?.();}
+    closeStudioLightContext();
+  });
+  menu.addEventListener('keydown',event=>{if(event.key==='Escape'){
+    event.preventDefault();event.stopPropagation();closeStudioLightContext();}},true);
+  stage.append(menu);studioLightContext=menu;studioWalker?.releaseForContextMenu();close.focus();
+}
+function useStudioSceneObject({pose,inventory,scene,skipLightMenu=false}){
   const status=$('studio-inventory-status'),say=text=>{status.textContent=text;return true;};
   const reach=1.15/scene.unitM,forward=pose.target.map((v,i)=>v-pose.eye[i]);
   const length=Math.hypot(...forward)||1,direction=forward.map(v=>v/length);
@@ -1751,6 +1904,12 @@ function useStudioSceneObject({pose,inventory,scene}){
   const marble=inventory.objectFor('studio/subject');
   const selected=inventory.selected();
   const station=opticsStationState();
+  if(!selected&&!skipLightMenu){
+    const target=scene.lightTargets?.filter(light=>aimed(light.center,light.radius))
+      .sort((a,b)=>Math.hypot(...a.center.map((value,i)=>value-pose.eye[i]))-
+                   Math.hypot(...b.center.map((value,i)=>value-pose.eye[i])))[0];
+    if(target){openStudioLightContext(target);return say(`Adjusting ${target.label}`);}
+  }
   if(selected?.entity?.startsWith('studio/optics/')){
     const mounted=opticsPlacements(station,opticsParts,{bounds:scene.bounds,table:scene.table,unitM:scene.unitM});
     const partId=selected.entity.slice('studio/optics/'.length);
@@ -2327,6 +2486,17 @@ function controls() {
       event.preventDefault();chaseCamera.recenter(performance.now()/1000);driveGravity();
     }
   });
+  document.addEventListener('keydown',event=>{
+    if(!studioWalker?.active||event.ctrlKey||event.altKey||event.metaKey||event.isComposing)return;
+    if(event.code==='Escape'){
+      activeStudioObjectId=null;studioSelectionCleared=true;activeStudioRegionIndex=0;
+      activeObjectSelect.value='';closeStudioLightContext();
+      $('studio-inventory-status').textContent='Object selection cleared · click an object to select it';
+    }else if(event.code==='Tab'&&!event.repeat&&
+      (document.activeElement===canvas||document.pointerLockElement===canvas)){
+      if(cycleStudioWalkRegion(studioWalker.pose(),studioWalkScene()))event.preventDefault();
+    }
+  },true);
   drive.input=bindMarbleDriveInput(canvas,{
     enabled:()=>["particle","scene-physics"].includes($("preview-engine").value),
     onChange:axes=>{
@@ -2511,11 +2681,13 @@ function controls() {
   $('studio-walk-mode').addEventListener('change',async()=>{
     const box=$('studio-walk-mode'),status=$('studio-walk-status');
     try{
-      if(!box.checked){studioWalker?.disable();studioWalkLastFrame=0;
+      if(!box.checked){closeStudioLightContext();studioWalker?.disable();studioWalkLastFrame=0;
         document.querySelector('.stage-note').textContent='Drag to turn · scroll to zoom · hold D-pad to tilt the physical course';return;}
       if($('preview-engine').value!=='visual')
         throw Error('Choose Visual preview before walking in the Studio room');
       if(!studioWalker)studioWalker=createStudioWalk({canvas,scene:studioWalkScene,inventory:studioInventory,onUse:useStudioSceneObject,
+        onSelect:selectStudioWalkObject,
+        onCloseContextMenu:closeStudioLightContext,
         onStatus:message=>{status.textContent=message;}});
       studioWalker.refresh();studioWalkRevision=studioSceneRevision;
       status.textContent='Loading the Living Map compiled physics product…';
@@ -2616,7 +2788,7 @@ function controls() {
   };
   canvas.addEventListener("pointerdown",event=>{
     if(event.pointerType==="mouse"&&event.button!==0)return;
-    if(studioWalker?.active){if(studioWalker.captured)studioWalker.use();else studioWalker.enable();event.preventDefault();return;}
+    if(studioWalker?.active){if(studioWalker.captured)studioWalker.select();else studioWalker.enable();event.preventDefault();return;}
     if(lastStudioFrame?.engine==='visual'&&studioControlValue('stage-programmer-enabled','studio')){
       const rect=canvas.getBoundingClientRect();
       const key=pickStageProgrammer(lastStudioFrame,
@@ -3399,6 +3571,7 @@ async function boot() {
       finishOpticalScanPreview:finishGimbalOpticalScanPreview,
       fitOpticalTransform:fitGimbalOpticalTransform,
       buildPointKernel:buildGimbalPointKernel,
+      validatePointKernel:validateGimbalPointKernel,
       validateShopPlacement:profile=>{
         const subject=studioScaleTransform(profile.scale,Number($("radius-mm").value),profile.table.enabled);
         studioShopLightGeometry(profile.shopLights,ids,shopLightEmitterAllocations(profile.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS),{
