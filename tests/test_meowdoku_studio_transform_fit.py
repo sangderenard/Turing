@@ -119,15 +119,19 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
     def native_build(command, **kwargs):
         assert command[-2] == "camera_designer.studio_boundary_point_lookup"
         request = json.loads(Path(command[-1]).read_text())
-        if request.get("action") == "query":
+        if request.get("action") in ("query", "predict"):
             assert request["record"] == record
             assert request["run_folders"] == [str(folder)]
             assert request["point_local_m"] == [[0, 0, -1]]
             assert request["side"] == "exit"
-            return SimpleNamespace(returncode=0, stdout=json.dumps({
-                "ok": True, "result": {"offsets": [0, 1],
+            result = {"offsets": [0, 1],
                     "exit_point_local_m": [[0, 0, 1]],
-                    "exit_direction_local": [[0, 0, 1]]}}), stderr="")
+                    "exit_direction_local": [[0, 0, 1]]}
+            if request["action"] == "predict":
+                result["phase_space_jacobian"] = [
+                    [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]]
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "ok": True, "result": result}), stderr="")
         assert request == {"run_folders": [str(folder)], **settings}
         return SimpleNamespace(returncode=0,
                                stdout=json.dumps({"ok": True, "record": record}), stderr="")
@@ -143,6 +147,11 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
         "direction_local": [[0, 0, 1]], "frequency_hz": [5e14],
         "side": "exit"}, tmp_path)
     assert queried["exit_point_local_m"] == [[0, 0, 1]]
+    differential = query_point_kernel_model(tmp_path, digest, {
+        "model_id": model["id"], "point_local_m": [[0, 0, -1]],
+        "direction_local": [[0, 0, 1]], "frequency_hz": [5e14],
+        "side": "exit", "mode": "differential"}, tmp_path)
+    assert len(differential["phase_space_jacobian"]) == 1
     model_path = tmp_path / digest / "models" / (model["id"] + ".json")
     original_model = model_path.read_bytes()
     model_path.write_bytes(original_model + b" ")

@@ -289,13 +289,15 @@ def query_point_kernel_model(root: Path, digest: str, request: dict,
     points = request.get("point_local_m")
     directions = request.get("direction_local")
     frequencies = request.get("frequency_hz")
+    mode = request.get("mode", "measured")
     if (not isinstance(points, list) or not 1 <= len(points) <= 256
             or not isinstance(directions, list) or len(directions) != len(points)
             or not isinstance(frequencies, list) or len(frequencies) != len(points)
-            or request.get("side", "entrance") not in ("entrance", "exit")):
+            or request.get("side", "entrance") not in ("entrance", "exit")
+            or mode not in ("measured", "differential")):
         raise ValueError("point model query needs 1..256 paired shell rays")
     result = _native_calibration({
-        "action": "query", "record": record,
+        "action": "predict" if mode == "differential" else "query", "record": record,
         "run_folders": [str(Path(root) / digest / "runs" / item["run"]) for item in runs],
         "point_local_m": points, "direction_local": directions,
         "frequency_hz": frequencies, "side": request.get("side", "entrance")},
@@ -306,6 +308,8 @@ def query_point_kernel_model(root: Path, digest: str, request: dict,
             or offsets[0] != 0 or type(offsets[-1]) is not int
             or not 0 <= offsets[-1] <= 100000
             or len(result.get("exit_point_local_m", [])) != offsets[-1]
-            or len(result.get("exit_direction_local", [])) != offsets[-1]):
+            or len(result.get("exit_direction_local", [])) != offsets[-1]
+            or (mode == "differential" and
+                len(result.get("phase_space_jacobian", [])) != offsets[-1])):
         raise ValueError("native point model returned invalid branch offsets")
     return result
