@@ -1,6 +1,7 @@
 """Read-only view of completed per-object native Studio transport archives."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -30,7 +31,7 @@ def runs_for_object(root: Path, digest: str) -> list[dict]:
                 continue
             out.append({"run": run.name, "receipt": value["receipt"],
                         "counts": value["counts"],
-                        "branch_lineage": value.get("branch_lineage")})
+                        "transform": value.get("transform")})
         except (OSError, ValueError, TypeError):
             continue
     return out
@@ -44,6 +45,29 @@ def manifest_for_run(root: Path, digest: str, run_name: str) -> bytes:
     if len(raw) > 65536:
         raise ValueError("optical transform receipt exceeds limit")
     value = json.loads(raw)
-    if value.get("receipt", {}).get("object_digest") != digest:
+    if (value.get("schema") != "studio-object-native-history-v1"
+            or value.get("receipt", {}).get("object_digest") != digest):
         raise ValueError("optical transform receipt belongs to another object")
     return raw
+
+
+def transform_for_run(root: Path, digest: str, run_name: str) -> tuple[Path, int]:
+    """Locate and verify the paired entrance -> exit_points[] dataset."""
+    manifest = json.loads(manifest_for_run(root, digest, run_name))
+    info = manifest.get("transform")
+    if (not isinstance(info, dict)
+            or info.get("schema") != "studio-boundary-input-to-exit-points-v1"
+            or info.get("file") != "transform-rows.jsonl"
+            or not _DIGEST.fullmatch(str(info.get("sha256", "")))
+            or type(info.get("bytes")) is not int or info["bytes"] < 0):
+        raise ValueError("run has no paired optical transform")
+    path = Path(root) / digest / "runs" / run_name / "transform-rows.jsonl"
+    digest_check = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            size += len(block)
+            digest_check.update(block)
+    if size != info["bytes"] or digest_check.hexdigest() != info["sha256"]:
+        raise ValueError("paired optical transform checksum mismatch")
+    return path, size

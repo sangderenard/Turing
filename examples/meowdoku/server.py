@@ -4178,9 +4178,9 @@ def make_handler(sessions: Sessions):
             if path.startswith("/api/studio/optical_transform/"):
                 if not self._require("photo_submit"):
                     return
-                from meowdoku.studio_transport_store import runs_for_object, manifest_for_run
+                from meowdoku.studio_transport_store import runs_for_object, manifest_for_run, transform_for_run
                 bits = path.split("/")
-                if len(bits) not in (5, 7) or (len(bits) == 7 and bits[-1] != "manifest"):
+                if len(bits) not in (5, 7) or (len(bits) == 7 and bits[-1] not in ("manifest", "rows")):
                     return self._json({"error": "invalid optical transform path"}, HTTPStatus.BAD_REQUEST)
                 digest = bits[4]
                 account = self._account()
@@ -4190,6 +4190,18 @@ def make_handler(sessions: Sessions):
                     if len(bits) == 5:
                         return self._json({"object_digest": digest, "runs": runs_for_object(archive_root, digest),
                                            "coverage": "not assessed"})
+                    if bits[-1] == "rows":
+                        rows_path, rows_size = transform_for_run(archive_root, digest, bits[5])
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/x-ndjson")
+                        self.send_header("Content-Disposition", 'attachment; filename="optical-transform-rows.jsonl"')
+                        self.send_header("Content-Length", str(rows_size))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        with rows_path.open("rb") as stream:
+                            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                                self.wfile.write(block)
+                        return
                     raw = manifest_for_run(archive_root, digest, bits[5])
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json")

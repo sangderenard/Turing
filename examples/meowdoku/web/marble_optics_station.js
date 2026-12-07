@@ -722,7 +722,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
       if(motion?.yaw||motion?.pitch||motion?.travel||motion?.screws?.some(Boolean))row.append(mechanics);
       if(p.id==='subject-gimbal'&&p.part==='gimbal-mount'){
         const archive=el('details');archive.className='wide';archive.open=archiveOpen;
-        archive.append(el('summary',null,'Optical transform · native scan archive'));
+        archive.append(el('summary',null,'Optical transform · entrances to exit points'));
         archive.addEventListener('toggle',()=>{archiveOpen=archive.open;});
         const info=el('p',`${prefix}-transform-status`,archiveMessage);info.setAttribute('role','status');archive.append(info);
         const load=el('button',`${prefix}-transform-load`,'Load saved runs');load.type='button';
@@ -739,24 +739,28 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           scan.disabled=true;info.textContent='Tracing the powered table lights through the held object…';
           try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
-            archiveMessage=`Saved ${result.archive_counts.records} native records and ${result.archive_counts.transitions} boundary transitions. Coverage is not assessed.`;render();}
+            const saved=archiveData.runs.find(run=>run.run===archiveSelected);
+            archiveMessage=`Saved ${saved?.transform?.rows??0} entrance records with ${saved?.transform?.exit_points??0} associated exit points. Coverage is not assessed.`;render();}
           catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
         });archive.append(scan);
         if(archiveData?.runs?.length){
           const select=el('select',`${prefix}-transform-run`);
-          for(const run of archiveData.runs){const option=el('option',null,`${run.run} · ${run.counts.records} rays · ${run.counts.transitions} transitions`);
+          for(const run of archiveData.runs){const option=el('option',null,`${run.run} · ${run.transform?.rows??0} entrances · ${run.transform?.exit_points??0} exit points`);
             option.value=run.run;select.append(option);}
           select.value=archiveSelected||archiveData.runs[0].run;
           const detail=el('p');
-          const save=el('a',`${prefix}-transform-save`,'Save selected receipt');save.setAttribute('download',`optical-transform-${select.value}.json`);
+          const save=el('a',`${prefix}-transform-save`,'Save entrance → exit points');
+          const receipt=el('a',`${prefix}-transform-receipt`,'Save scan receipt');
           const show=()=>{const run=archiveData.runs.find(item=>item.run===select.value);archiveSelected=select.value;
             const groups=Object.values(run.receipt.source?.groups??{});
             const profiles=Object.entries(run.receipt.source?.profiles??{}).filter(([,value])=>value?.profile)
               .map(([id,value])=>`${id}: ${value.profile}`);
-            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.counts.roots} source rays · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose and scene digest in receipt.`;
-            save.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
-            save.setAttribute('download',`optical-transform-${run.run}.json`);};
-          select.addEventListener('change',show);show();archive.append(select,detail,save);
+            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.rows??0} entrances → ${run.transform?.exit_points??0} exit points · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose in receipt.`;
+            save.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/rows`;
+            save.setAttribute('download',`optical-transform-${run.run}.jsonl`);
+            receipt.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
+            receipt.setAttribute('download',`optical-transform-${run.run}-receipt.json`);};
+          select.addEventListener('change',show);show();archive.append(select,detail,save,receipt);
         }
         row.append(archive);
       }
