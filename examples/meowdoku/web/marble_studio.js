@@ -457,6 +457,25 @@ let studioOrbitTarget=[0,0,0];
 let freeCameraEye=null;
 let studioWalker=null,studioWalkRevision=null,studioWalkLastFrame=0,studioPlayerRecord=null;
 let studioInventory=null,studioAssemblyStore=null,studioAssemblySavedKey=null,studioAssemblyStationKey=null;
+let studioHotbarKey='';
+function renderStudioHotbar(){
+  if(!studioInventory)return;
+  const hotbar=studioInventory.hotbar,items=studioInventory.inventory.items;
+  const key=JSON.stringify([hotbar.active_slot,hotbar.slots.map(slot=>slot.item),items.map(item=>[item.identity,item.name,item.quantity])]);
+  if(key===studioHotbarKey)return;
+  studioHotbarKey=key;
+  const buttons=hotbar.slots.map(slot=>{
+    const item=items.find(candidate=>candidate.identity===slot.item&&candidate.quantity>0);
+    const button=document.createElement('button');button.type='button';
+    button.textContent=`${slot.label} ${item?.name??'Empty'}`;
+    button.title=`Slot ${slot.label}: ${item?.name??'empty'}`;
+    button.setAttribute('aria-label',button.title);
+    button.setAttribute('aria-pressed',String(hotbar.active_slot===slot.number));
+    button.addEventListener('click',()=>{studioInventory.selectSlot(slot.number);studioHotbarKey='';renderStudioHotbar();});
+    return button;
+  });
+  $('studio-hotbar').replaceChildren(...buttons);
+}
 const studioMarbleInWorld=()=>studioInventory?.objectFor('studio/subject').placement.custody!=='inventory';
 let activeStudioObjectId='studio/subject';
 let activeStudioCenterCache=null;
@@ -510,13 +529,13 @@ function updateActiveBounds(subject,subjectModel,viewProjection,width,height){
 const activeObjectSelect=document.createElement('select');
 activeObjectSelect.id='studio-active-object';activeObjectSelect.setAttribute('aria-label','Active Studio object for orbit aim');
 activeObjectSelect.title='Orbit and aim around this placed object';
-document.querySelector('.stage-camera-modes').append(activeObjectSelect);
+document.querySelector('#studio-object-controls').append(activeObjectSelect);
 const snapModeSelect=document.createElement('select');snapModeSelect.id='studio-snap-mode';
 snapModeSelect.setAttribute('aria-label','Machine placement snap mode');
 for(const [value,label] of [['center','Snap center'],['edge','Snap edge']]){
   const option=document.createElement('option');option.value=value;option.textContent=label;snapModeSelect.append(option);
 }
-document.querySelector('.stage-camera-modes').append(snapModeSelect);
+document.querySelector('#studio-object-controls').append(snapModeSelect);
 function focusableStudioObjects(subject,subjectPosition){
   const objects=[];
   if(studioMarbleInWorld())objects.push({id:'studio/subject',label:'Marble',center:subjectPosition});
@@ -2277,15 +2296,7 @@ function controls() {
       liveRay?.cameraChanged();
     } catch (error) {photo.status(error.message);}
   });
-  const cameraModeGroup=document.querySelector('.stage-camera-modes');
-  const cameraButton=document.createElement('button');cameraButton.type='button';
-  cameraButton.dataset.studioCamera='camera';cameraButton.textContent='Camera';
-  cameraButton.title='Look through the photographic camera on its tripod';cameraModeGroup.append(cameraButton);
-  const aimButtons={};
-  for(const [mode,label] of [['orbit','Orbit aim'],['free','Free aim']]){
-    const button=document.createElement('button');button.type='button';button.dataset.studioAim=mode;
-    button.textContent=label;cameraModeGroup.append(button);aimButtons[mode]=button;
-  }
+  const viewCycleButton=$('studio-view-cycle'),aimToggleButton=$('studio-aim-toggle');
   const savedCamera=()=>studioPhotoCamera($('photo-auto-snapshot')?.checked===false,{usePhotoCamera:false});
   const parkCamera=()=>{photographicCameraBinding.hold(savedCamera());photographicCameraControls.refresh();
     $('photo-camera').value='studio';photo.sceneChanged();};
@@ -2324,30 +2335,43 @@ function controls() {
       'Drag to turn · scroll to zoom · hold D-pad to tilt the physical course';
     liveRay?.cameraChanged();syncStudioCameraButtons();
   };
-  const cameraModeButtons=[...document.querySelectorAll('[data-studio-camera]')];
+  const studioViewMode=()=>cameraEyeView?'camera':$('studio-walk-mode').checked?'walk':'plan';
+  const studioAimMode=()=>cameraEyeView?cameraAimMode:studioWalker?.active?studioWalker.aimMode:
+    $('studio-orbit-lock').checked?'orbit':'free';
   syncStudioCameraButtons=()=>{
-    const mode=cameraEyeView?'camera':$('studio-walk-mode').checked?'walk':$('studio-table-setup').checked?'plan':'orbit';
-    for(const button of cameraModeButtons)button.setAttribute('aria-pressed',String(button.dataset.studioCamera===mode));
-    const aim=cameraEyeView?cameraAimMode:studioWalker?.active?studioWalker.aimMode:
-      $('studio-orbit-lock').checked?'orbit':'free';
-    for(const [name,button] of Object.entries(aimButtons))button.setAttribute('aria-pressed',String(name===aim));
+    const mode=studioViewMode(),next={camera:'walk',walk:'plan',plan:'camera'}[mode];
+    viewCycleButton.textContent=mode[0].toUpperCase()+mode.slice(1);
+    viewCycleButton.setAttribute('aria-label',`Studio view: ${viewCycleButton.textContent}; next ${next}`);
+    viewCycleButton.title=`Switch to ${next}`;
+    const aim=studioAimMode();
+    aimToggleButton.textContent=aim==='orbit'?'Orbit':'Free';
+    aimToggleButton.setAttribute('aria-pressed',String(aim==='orbit'));
+    aimToggleButton.setAttribute('aria-label',aim==='orbit'?'Orbit aim on; switch to free aim':'Free aim on; switch to orbit aim');
   };
-  for(const button of cameraModeButtons)button.addEventListener('click',()=>{
-    const mode=button.dataset.studioCamera;
+  viewCycleButton.addEventListener('click',()=>{
+    const next={camera:'walk',walk:'plan',plan:'camera'}[studioViewMode()];
+    const aim=studioAimMode();
     if($('preview-engine').value!=='visual'){$('preview-engine').value='visual';$('preview-engine').dispatchEvent(new Event('change',{bubbles:true}));}
-    if(mode==='camera'){try{enterCameraView();}catch(error){showCameraEntryError(error);return;}clearCameraEntryError();return;}
+    if(next==='camera'){
+      cameraAimMode=aim;
+      try{enterCameraView();}catch(error){showCameraEntryError(error);return;}
+      clearCameraEntryError();return;
+    }
     clearCameraEntryError();
     if(cameraEyeView)leaveCameraView(false);
     else if(photographicCameraBinding.followUser)parkCamera();
     if($('studio-walk-mode').checked){$('studio-walk-mode').checked=false;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));}
-    $('studio-table-setup').checked=mode==='plan';
-    if(mode==='orbit'||mode==='plan'){
-      $('studio-orbit-lock').checked=true;$('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));
+    $('studio-table-setup').checked=next==='plan';
+    $('studio-orbit-lock').checked=aim==='orbit';
+    $('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));
+    if(next==='walk'){
+      $('studio-walk-mode').checked=true;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));
+      studioWalker?.setAimMode(aim);
     }
-    if(mode==='walk'){$('studio-walk-mode').checked=true;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));}
     syncStudioCameraButtons();
   });
-  for(const [mode,button] of Object.entries(aimButtons))button.addEventListener('click',()=>{
+  aimToggleButton.addEventListener('click',()=>{
+    const mode=studioAimMode()==='orbit'?'free':'orbit';
     if(cameraEyeView){
       if(mode==='orbit'){
         const eye=controlledStudioPose().eye;
@@ -2356,8 +2380,8 @@ function controls() {
         ({yaw,pitch,distance}=orbit);cameraOrbitTarget=orbit.target;freeCameraEye=null;
       }
       cameraAimMode=mode;$('studio-orbit-lock').checked=mode==='orbit';
-      $('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));}
-    else if(studioWalker?.active)studioWalker.setAimMode(mode);
+      $('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));
+    }else if(studioWalker?.active)studioWalker.setAimMode(mode);
     else {$('studio-orbit-lock').checked=mode==='orbit';$('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));}
     syncStudioCameraButtons();
   });
@@ -2383,10 +2407,12 @@ function controls() {
       status.textContent='Loading the Living Map compiled physics product…';
       await studioWalker.ready;
       if(!box.checked)return;
-      studioWalker.enable();studioWalkLastFrame=performance.now();$('studio-table-setup').checked=false;
+      studioWalker.enable();studioWalker.setAimMode($('studio-orbit-lock').checked?'orbit':'free');
+      studioWalkLastFrame=performance.now();$('studio-table-setup').checked=false;
       document.querySelector('.stage-note').textContent='WASD to walk · mouse to look · Shift to run · Escape to release';
       liveRay?.cameraChanged();photo.sceneChanged();
     }catch(error){box.checked=false;studioWalker?.disable();status.textContent=error.message;}
+    finally{syncStudioCameraButtons();}
   });
   $('studio-camera-height').addEventListener('input',()=>{
     $('photo-camera').value='studio';liveRay?.cameraChanged();
@@ -3161,6 +3187,7 @@ async function frame(now=0) {
     lastStudioFrame=null;message.textContent='Studio preview unavailable: '+(error.message||String(error));
   } finally {secondaryField?.cancel();if(dofActive)studioDof.cancel();P=ordinaryPrimary;if(P)gl.useProgram(P);}
   exposureClock.completeTick();
+  renderStudioHotbar();
   try{rememberStudioAssembly();}catch(error){$('studio-inventory-status').textContent=`Studio assembly save unavailable: ${error.message}`;}
   requestAnimationFrame(frame);
 }
