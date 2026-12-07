@@ -10,7 +10,8 @@ from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
                                            model_for_object, models_for_object,
                                            query_clear_sphere_model,
                                            build_point_kernel_model,
-                                           point_model_for_object, point_models_for_object)
+                                           point_model_for_object, point_models_for_object,
+                                           query_point_kernel_model)
 
 
 @pytest.mark.parametrize("schema,rows", [
@@ -116,6 +117,15 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
     def native_build(command, **kwargs):
         assert command[-2] == "camera_designer.studio_boundary_point_lookup"
         request = json.loads(Path(command[-1]).read_text())
+        if request.get("action") == "query":
+            assert request["record"] == record
+            assert request["run_folders"] == [str(folder)]
+            assert request["point_local_m"] == [[0, 0, -1]]
+            assert request["side"] == "exit"
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "ok": True, "result": {"offsets": [0, 1],
+                    "exit_point_local_m": [[0, 0, 1]],
+                    "exit_direction_local": [[0, 0, 1]]}}), stderr="")
         assert request == {"run_folders": [str(folder)], **settings}
         return SimpleNamespace(returncode=0,
                                stdout=json.dumps({"ok": True, "record": record}), stderr="")
@@ -126,6 +136,11 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
     assert point_models_for_object(tmp_path, digest) == [model]
     assert json.loads(point_model_for_object(tmp_path, digest, model["id"])) == record
     assert build_point_kernel_model(tmp_path, digest, request, tmp_path) == model
+    queried = query_point_kernel_model(tmp_path, digest, {
+        "model_id": model["id"], "point_local_m": [[0, 0, -1]],
+        "direction_local": [[0, 0, 1]], "frequency_hz": [5e14],
+        "side": "exit"}, tmp_path)
+    assert queried["exit_point_local_m"] == [[0, 0, 1]]
     model_path = tmp_path / digest / "models" / (model["id"] + ".json")
     original_model = model_path.read_bytes()
     model_path.write_bytes(original_model + b" ")

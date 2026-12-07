@@ -268,3 +268,39 @@ def build_point_kernel_model(root: Path, digest: str, request: dict,
         finally:
             temporary.unlink(missing_ok=True)
     return {"id": model_id, "record": record}
+
+
+def query_point_kernel_model(root: Path, digest: str, request: dict,
+                             spectral_root: Path) -> dict:
+    """Batch measured point exits from one immutable object-owned model."""
+    if not isinstance(request, dict) or not isinstance(request.get("model_id"), str):
+        raise ValueError("select a saved point transport model")
+    record = json.loads(point_model_for_object(root, digest, request["model_id"]))
+    runs = record.get("source_runs")
+    if (not isinstance(runs, list) or not 1 <= len(runs) <= 64
+            or any(not isinstance(item, dict) or not isinstance(item.get("run"), str)
+                   or not _RUN.fullmatch(item["run"]) for item in runs)):
+        raise ValueError("point model has invalid scan provenance")
+    points = request.get("point_local_m")
+    directions = request.get("direction_local")
+    frequencies = request.get("frequency_hz")
+    if (not isinstance(points, list) or not 1 <= len(points) <= 256
+            or not isinstance(directions, list) or len(directions) != len(points)
+            or not isinstance(frequencies, list) or len(frequencies) != len(points)
+            or request.get("side", "entrance") not in ("entrance", "exit")):
+        raise ValueError("point model query needs 1..256 paired shell rays")
+    result = _native_calibration({
+        "action": "query", "record": record,
+        "run_folders": [str(Path(root) / digest / "runs" / item["run"]) for item in runs],
+        "point_local_m": points, "direction_local": directions,
+        "frequency_hz": frequencies, "side": request.get("side", "entrance")},
+        spectral_root, timeout=120, output_limit=8_000_000,
+        module="camera_designer.studio_boundary_point_lookup")["result"]
+    offsets = result.get("offsets")
+    if (not isinstance(offsets, list) or len(offsets) != len(points) + 1
+            or offsets[0] != 0 or type(offsets[-1]) is not int
+            or not 0 <= offsets[-1] <= 100000
+            or len(result.get("exit_point_local_m", [])) != offsets[-1]
+            or len(result.get("exit_direction_local", [])) != offsets[-1]):
+        raise ValueError("native point model returned invalid branch offsets")
+    return result
