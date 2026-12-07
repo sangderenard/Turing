@@ -50,7 +50,7 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementBounds,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementBounds,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint,OPTICS_MOUNT_ROLES} from "./marble_optics_station.js";
 import {opticsWorldPoint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
@@ -1649,22 +1649,31 @@ function useStudioSceneObject({pose,inventory,scene}){
   const station=opticsStationState();
   if(selected?.entity?.startsWith('studio/optics/')){
     const mounted=opticsPlacements(station,opticsParts,{bounds:scene.bounds,table:scene.table,unitM:scene.unitM});
-    for(const holder of mounted.filter(candidate=>candidate.part.part==='gimbal-mount')){
-      const seat=holder.entry.ports.find(port=>port.port_role==='payload-seat');
-      if(!seat)continue;
-      const center=opticsWorldPoint(holder,seat.position,seat.part);
-      if(!aimed(center,seat.radius_m/scene.unitM))continue;
+    const partId=selected.entity.slice('studio/optics/'.length);
+    const heldPart=station.parts.find(part=>part.id===partId);
+    const mountTargets=mounted.flatMap(holder=>holder.entry.ports
+      .filter(port=>OPTICS_MOUNT_ROLES.includes(port.port_role))
+      .filter(port=>heldPart?.part!=='gimbal-mount'||port.port_role!=='payload-seat')
+      .map(port=>{
+        const center=opticsWorldPoint(holder,port.position,port.part);
+        const delta=center.map((v,i)=>v-pose.eye[i]);
+        const along=delta.reduce((sum,v,i)=>sum+v*direction[i],0);
+        const miss=Math.hypot(...delta.map((v,i)=>v-along*direction[i]));
+        return {holder,port,center,miss,along};
+      }))
+      .filter(({port,center})=>aimed(center,port.radius_m/scene.unitM))
+      .sort((a,b)=>a.miss-b.miss||a.along-b.along);
+    for(const {holder,center} of mountTargets){
+      if(holder.part.id===partId)return say('A Machine part cannot mount itself');
       if(holder.part.id==='subject-gimbal'&&marble.placement.custody==='placed')
         return say('Pick up the marble before mounting a Machine part in its gimbal');
       if(station.parts.some(part=>part.enabled&&part.support==='part'&&part.mount===holder.part.id))
-        return say('That gimbal seat is occupied; remove its mounted part first');
-      const partId=selected.entity.slice('studio/optics/'.length);
-      if(partId===holder.part.id)return say('A gimbal cannot mount itself');
+        return say('That Machine mount is occupied; remove its mounted part first');
       if(!studioLighting.optics.updatePart(partId,{enabled:true,support:'part',mount:holder.part.id,x:0,z:0}))
-        return say('The Machine graph rejected that gimbal mounting');
+        return say('The Machine graph rejected that mounting');
       inventory.place(selected.entity,center,`studio/optics/${holder.part.id}`);
       activeStudioObjectId=selected.entity;
-      return say(`Mounted ${selected.name} in ${holder.part.id} · aim at it and press E to remove it`);
+      return say(`Mounted ${selected.name} on ${holder.part.id} · aim at it and press E to remove it`);
     }
     if(!scene.table.enabled)return say('Turn on the product table before placing the Machine part');
     const travel=(TABLE_TOP_Y-pose.eye[1])/direction[1];
