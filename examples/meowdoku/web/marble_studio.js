@@ -27,6 +27,7 @@ import { bindMarbleDriveInput } from "./marble_drive_input.js";
 import { MarbleChaseCamera, chaseViewMatrix } from "./marble_chase_camera.js";
 import { previewMotionAngle } from "./marble_preview_motion.js";
 import { createMarblePhoto, packMarblePhoto, photoCameraFromStudio, validatePhotoFocus, OBJECT_CENTER, studioFixtureWithEmissiveIds } from "./marble_photo.js";
+import {photoGeometryPolicy} from "./marble_geometry_policy.js";
 import {mountMarbleTriggerGrid} from "./marble_trigger_grid.js";
 import {pickStageProgrammer} from './marble_stage_programmer.js';
 import { createLiveRayView } from "./marble_live.js";
@@ -1323,7 +1324,7 @@ const nativeBeamSceneKey=()=>JSON.stringify([studioSceneRevision,objectKey,studi
   displayedOpticsEmitters.map(({id,position,direction,materialId})=>[
     id,position,direction,Array.from(tables.pbr.data.slice(materialId*16+8,materialId*16+11))])]);
 const nativeBeamSweep=()=>Math.floor(performance.now()/5000);
-async function studioNativeBeamPacket({rayBudget,seed,maxBounces}){
+async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage='mesh'}){
   const builder=studioBuilderOptions('studio',false),lighting=builder.lighting,table=lighting.table;
   const fixture=buildStudioPhotoFixtures({...builder,rayOriginM:OBJECT_CENTER,
     shopEmissionProfiles,channel:'studio',includeOpticsReceiverCandidates:true,
@@ -1340,6 +1341,7 @@ async function studioNativeBeamPacket({rayBudget,seed,maxBounces}){
     camera:studioPhotoCamera(false,{usePhotoCamera:false}).camera,cameraVisible:false,
     surfaceTransport:'studio-pbr-mixture-v1',cameraEstimator:'native-t5',
     participatingMedium:studioParticipatingMedium(false,'studio'),
+    sphereCoverage,
     emitterSampling:{version:1,ray_budget:rayBudget,seed,refresh_each_sweep:false},
     maxBounces,bounceMode:'manual',seconds:.1,exposureSubsteps:1});
 }
@@ -1377,7 +1379,8 @@ async function scanGimbalOpticalTransform(){
     throw Error('Seat the saved object in its powered Machine gimbal first');
   await saveObject();
   const seed=crypto.getRandomValues(new Uint32Array(1))[0]&0x7fffffff;
-  const packet=await studioNativeBeamPacket({rayBudget:8192,seed,maxBounces:16});
+  const coverage=photoGeometryPolicy(document).sphereCoverage;
+  const packet=await studioNativeBeamPacket({rayBudget:8192,seed,maxBounces:16,sphereCoverage:coverage});
   const response=await fetch('/api/studio/optical_transform/scan',{method:'POST',credentials:'same-origin',
     headers:{'Content-Type':'application/octet-stream','X-Studio-Subject-Present':'true'},
     body:packet,signal:AbortSignal.timeout(100000)});
