@@ -45,6 +45,18 @@ export function opticsSubjectSeat(value,catalogue,placement){
     gimbalPose:{...placed.gimbalPose,heldObjectOffsetDegrees:degrees}};
 }
 
+/** A scan poses the declared Machine joints without changing the authored station. */
+export function opticsGimbalScanPose(value,jointYaw,jointPitch){
+  const state=validateOpticsStation(value);
+  if(![jointYaw,jointPitch].every(angle=>finite(angle)&&angle>=-180&&angle<=180))
+    throw Error('Gimbal scan angles must be finite degrees from -180 to 180');
+  const index=state.parts.findIndex(part=>part.id==='subject-gimbal'&&part.part==='gimbal-mount'&&part.enabled);
+  if(index<0)throw Error('Seat the object in its enabled Machine gimbal before scanning');
+  const parts=state.parts.map(part=>({...part}));
+  parts[index]={...parts[index],jointYaw,jointPitch};
+  return {...state,parts};
+}
+
 /** Structure only; catalogue membership is checked where the catalogue is. */
 export function validateOpticsStation(value){
   if(value===undefined)return defaultOpticsStation();
@@ -753,6 +765,41 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             archiveMessage=`Saved ${saved?.transform?.entrance_points??saved?.transform?.rows??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??saved?.transform?.exit_points??0} links. ${saved?.transform?.preentry_occluded_roots??0} source roots hit fixtures before reaching the boundary; reseat the held object to scan past them. Full coverage is not yet assessed.`;render();}
           catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
         });archive.append(scan);
+        const scanGrid=el('div');scanGrid.className='wide';
+        const yawLabel=el('label',null,'Machine yaw scan angles (deg)'),yawAngles=el('input',`${prefix}-scan-yaw`);
+        const pitchLabel=el('label',null,'Machine pitch scan angles (deg)'),pitchAngles=el('input',`${prefix}-scan-pitch`);
+        yawAngles.type=pitchAngles.type='text';
+        yawAngles.value=String(p.jointYaw??0);pitchAngles.value=String(p.jointPitch??0);
+        yawLabel.append(yawAngles);pitchLabel.append(pitchAngles);
+        const batch=el('button',`${prefix}-transform-batch`,'Scan selected gimbal poses');batch.type='button';
+        batch.disabled=!scanOpticalTransform||!getSubjectInSeat();
+        batch.addEventListener('click',async()=>{
+          const parse=(field)=>{
+            const values=field.value.split(',').map(value=>value.trim());
+            if(!values.length||values.some(value=>value===''||!Number.isFinite(Number(value))||Math.abs(Number(value))>180))
+              throw Error('Enter comma-separated Machine angles from -180 to 180 degrees');
+            return [...new Set(values.map(Number))];
+          };
+          const savedRuns=[];
+          try{
+            const yaws=parse(yawAngles),pitches=parse(pitchAngles);
+            if(yaws.length*pitches.length>24)throw Error('A gimbal scan batch may contain at most 24 poses');
+            batch.disabled=true;scan.disabled=true;
+            for(const yaw of yaws)for(const pitch of pitches){
+              info.textContent=`Native scan ${savedRuns.length+1}/${yaws.length*pitches.length}: Machine yaw ${yaw}°, pitch ${pitch}°…`;
+              const result=await scanOpticalTransform({jointYaw:yaw,jointPitch:pitch});
+              savedRuns.push(result.archive_run);
+            }
+            archiveData=await loadOpticalTransform();
+            for(const run of archiveData.runs.filter(run=>savedRuns.includes(run.run)&&pointGraph(run)))pointRuns.add(run.run);
+            archiveMessage=`Saved ${savedRuns.length} native point scans across the selected Machine gimbal poses. The placed lights and authored pose were left in place; reseat the held object for regions blocked by the ring or screws.`;
+            render();
+          }catch(error){
+            archiveMessage=`Gimbal batch stopped after ${savedRuns.length} saved scan(s): ${error.message}`;
+            info.textContent=archiveMessage;batch.disabled=false;scan.disabled=false;
+          }
+        });
+        scanGrid.append(yawLabel,pitchLabel,batch);archive.append(scanGrid);
         if(archiveData?.runs?.length){
           if(buildPointKernel){
             const pointBox=el('details');pointBox.className='wide';
