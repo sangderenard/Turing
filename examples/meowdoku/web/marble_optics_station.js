@@ -21,6 +21,8 @@ export const OPTICS_MOUNT_ROLES=Object.freeze(['fixture-mount','deck','payload-s
 const ID=/^[a-z0-9-]{1,40}$/;
 const finite=v=>typeof v==='number'&&Number.isFinite(v);
 const clone=v=>JSON.parse(JSON.stringify(v));
+// Saved optical models arrive newest first with their save time; show it so the newest fit is plain.
+const savedAt=model=>finite(model.saved_at)?`${new Date(model.saved_at*1000).toISOString().slice(0,16).replace('T',' ')} UTC · `:'';
 
 export function defaultPoseMixer(){return {enabled:false,gimbal:null,post:null,
   knobs:{'gimbal-yaw':.5,'gimbal-pitch':.5,'post-height':.5}};}
@@ -997,7 +999,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           const choice=el('select',`${prefix}-transform-model`);
           const authored=el('option',null,'Authored glass material');authored.value='';choice.append(authored);
           for(const model of archiveData.models){
-            const option=el('option',null,`${model.id.slice(-12)} · ${model.record.measurements} paths`);
+            const option=el('option',null,`${savedAt(model)}${model.record.measurements} paths · ${model.record.source_runs.length} scan(s) · ${model.id.slice(-12)}`);
             option.value=model.id;choice.append(option);
           }
           choice.value=modelSelected;
@@ -1009,7 +1011,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           const choice=el('select',`${prefix}-point-model`);
           const authored=el('option',null,'Trace exact glass');authored.value='';choice.append(authored);
           for(const model of archiveData.point_models){
-            const option=el('option',null,`${model.id.slice(-12)} · ${model.record.measured_edges} linked points`);
+            const option=el('option',null,`${savedAt(model)}${model.record.measured_edges} linked points · ${model.record.source_runs.length} scan(s) · ${model.id.slice(-12)}`);
             option.value=model.id;choice.append(option);
           }
           choice.value=pointModelSelected;

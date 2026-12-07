@@ -210,3 +210,29 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
     (folder / "transform-rows.jsonl").write_bytes(rows + b"tampered")
     with pytest.raises(ValueError, match="checksum"):
         build_point_kernel_model(tmp_path, digest, request, tmp_path)
+
+
+@pytest.mark.parametrize("prefix,schema,listing", [
+    ("clear-sphere-", "studio-clear-sphere-index-v1", models_for_object),
+    ("point-kernel-", "studio-boundary-point-kernel-v1", point_models_for_object),
+])
+def test_saved_models_list_newest_first_with_save_time(tmp_path, prefix, schema, listing):
+    """Saved fits are listed by save time, not by content hash (issue bdfe7c76)."""
+    import os
+    digest = "a" * 64
+    folder = tmp_path / digest / "models"
+    folder.mkdir(parents=True)
+    saved = []
+    for index in range(2):
+        raw = json.dumps({"schema": schema, "object_digest": digest, "index": index},
+                         sort_keys=True, separators=(",", ":")).encode("utf-8")
+        model_id = prefix + hashlib.sha256(raw).hexdigest()
+        (folder / (model_id + ".json")).write_bytes(raw)
+        saved.append(model_id)
+    # The newer save gets the smaller hash, so hash order would list it last.
+    older, newer = sorted(saved, reverse=True)
+    os.utime(folder / (older + ".json"), (1_700_000_000, 1_700_000_000))
+    os.utime(folder / (newer + ".json"), (1_800_000_000, 1_800_000_000))
+    listed = listing(tmp_path, digest)
+    assert [model["id"] for model in listed] == [newer, older]
+    assert [model["saved_at"] for model in listed] == [1_800_000_000, 1_700_000_000]

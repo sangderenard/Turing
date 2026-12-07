@@ -43,6 +43,19 @@ def _native_calibration(request: dict, spectral_root: Path, *, timeout: int,
     return result
 
 
+def _saved_at(path: Path) -> float:
+    """When an immutable model file was first written (UTC epoch seconds).
+
+    Model files are content-addressed and never rewritten, so the file time is
+    the save time; keeping it out of the record keeps identical fits deduplicated.
+    """
+    return path.stat().st_mtime
+
+
+def _newest_first(models: list[dict]) -> list[dict]:
+    return sorted(models, key=lambda model: (model["saved_at"], model["id"]), reverse=True)
+
+
 def models_for_object(root: Path, digest: str) -> list[dict]:
     if not _DIGEST.fullmatch(digest):
         raise ValueError("invalid saved object digest")
@@ -61,10 +74,10 @@ def models_for_object(root: Path, digest: str) -> list[dict]:
             if (record.get("object_digest") != digest or
                     record.get("schema") != "studio-clear-sphere-index-v1"):
                 continue
-            models.append({"id": path.stem, "record": record})
+            models.append({"id": path.stem, "record": record, "saved_at": _saved_at(path)})
         except (ValueError, TypeError, KeyError):
             continue
-    return models
+    return _newest_first(models)
 
 
 def model_for_object(root: Path, digest: str, model_id: str) -> bytes:
@@ -140,7 +153,7 @@ def fit_clear_sphere_model(root: Path, digest: str, request: dict,
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
-    return {"id": model_id, "record": record}
+    return {"id": model_id, "record": record, "saved_at": _saved_at(path)}
 
 
 def query_clear_sphere_model(root: Path, digest: str, request: dict,
@@ -186,10 +199,10 @@ def point_models_for_object(root: Path, digest: str) -> list[dict]:
             record = json.loads(raw)
             if (record.get("object_digest") == digest and
                     record.get("schema") == "studio-boundary-point-kernel-v1"):
-                out.append({"id": path.stem, "record": record})
+                out.append({"id": path.stem, "record": record, "saved_at": _saved_at(path)})
         except (ValueError, TypeError, KeyError):
             continue
-    return out
+    return _newest_first(out)
 
 
 def point_model_for_object(root: Path, digest: str, model_id: str) -> bytes:
@@ -272,7 +285,7 @@ def build_point_kernel_model(root: Path, digest: str, request: dict,
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
-    return {"id": model_id, "record": record}
+    return {"id": model_id, "record": record, "saved_at": _saved_at(path)}
 
 
 def query_point_kernel_model(root: Path, digest: str, request: dict,
