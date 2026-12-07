@@ -143,6 +143,8 @@ const currentCameraOptions = (snapshot = false, {usePhotoCamera=true,timedExposu
   ...studioPhotoCamera(!snapshot,{usePhotoCamera,channel}),
   ...(!snapshot&&studioLighting?.optics?.getSelectedModelId?.()?{
     opticalModelId:studioLighting.optics.getSelectedModelId(),sphereCoverage:'exact'}:{}),
+  ...(!snapshot&&studioLighting?.optics?.getSelectedPointModelId?.()?{
+    pointModelId:studioLighting.optics.getSelectedPointModelId(),sphereCoverage:'exact'}:{}),
   object_center_m: studioPhotoSubjectCenter(!snapshot,channel),
   object_rotation: studioSubjectTransform(!snapshot,channel).subjectRotation,
   fixtures: sceneForPhoto(!snapshot,{timedExposure,channel}),

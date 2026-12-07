@@ -145,7 +145,8 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
                 "result": {"shell_hit": [True], "offsets": [0, 1],
                            "exit_point_local_m": [[0, 0, 1]],
                            "exit_direction_local": [[0, 0, 1]],
-                           "transfer_re_im": [[.8, .1]]}}), stderr="")
+                           "transfer_re_im": [[.8, .1]],
+                           "sample_weight": [1.]}}), stderr="")
         if request.get("action") in ("query", "predict"):
             assert request["record"] == record
             assert request["run_folders"] == [str(folder)]
@@ -189,6 +190,7 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
     assert camera["schema"] == "studio-point-camera-map-v1"
     assert camera["exit_point_local_m"] == [[0, 0, 1]]
     assert camera["transfer_re_im"] == [[.8, .1]]
+    assert camera["sample_weight"] == [1.]
     quality = validate_point_kernel_model(tmp_path, digest, {
         "model_id": model["id"], "holdout_run": heldout}, tmp_path)
     assert quality["support_fraction"] == 1.0
