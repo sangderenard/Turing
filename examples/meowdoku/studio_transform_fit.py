@@ -399,6 +399,10 @@ def map_point_kernel_camera(root: Path, digest: str, request: dict,
             or offsets[-1] > 100000
             or len(result.get("shell_hit", [])) != len(directions)
             or len(result.get("exit_point_local_m", [])) != offsets[-1]
-            or len(result.get("exit_direction_local", [])) != offsets[-1]):
+            or len(result.get("exit_direction_local", [])) != offsets[-1]
+            or len(result.get("transfer_re_im", [])) != offsets[-1]
+            or any(not isinstance(pair, list) or len(pair) != 2 or any(
+                not isinstance(value, (int, float)) or not math.isfinite(value)
+            for value in pair) for pair in result.get("transfer_re_im", []))):
         raise ValueError("native camera map returned invalid branch offsets")
     return {"schema": "studio-point-camera-map-v1", **result}
