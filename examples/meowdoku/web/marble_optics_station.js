@@ -751,7 +751,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           const save=el('a',`${prefix}-transform-save`,'Save selected receipt');save.setAttribute('download',`optical-transform-${select.value}.json`);
           const show=()=>{const run=archiveData.runs.find(item=>item.run===select.value);archiveSelected=select.value;
             const groups=Object.values(run.receipt.source?.groups??{});
-            detail.textContent=`${run.receipt.spectrum.mode} · ${run.counts.roots} source rays · ${[...new Set(groups)].join(', ')} · Machine pose and scene digest in receipt.`;
+            const profiles=Object.entries(run.receipt.source?.profiles??{}).filter(([,value])=>value?.profile)
+              .map(([id,value])=>`${id}: ${value.profile}`);
+            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.counts.roots} source rays · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose and scene digest in receipt.`;
             save.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
             save.setAttribute('download',`optical-transform-${run.run}.json`);};
           select.addEventListener('change',show);show();archive.append(select,detail,save);
