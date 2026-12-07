@@ -38,50 +38,6 @@ export function particulatePreviewHaze(sigma,albedo,depthM,previewGain=1){
   return albedo*(1-Math.exp(-sigma*depthM))*previewGain;
 }
 
-/** Interleaved XYZ, longitudinal fraction, transverse fraction, linear RGB.
- * The coloured source is the same live material row used by the laser face.
- * Thus a zeroed programmer/trigger-grid laser has no ribbon. */
-export function buildLaserRibbons(emitters,pbr,stride,{haze=0.25,unitM=0.3048,segments=32,asymmetryG=0,cameraEye=null}={}){
-  if(!Number.isFinite(haze)||haze<0||haze>1||!Number.isFinite(unitM)||unitM<=0||
-     !Number.isFinite(asymmetryG)||Math.abs(asymmetryG)>.9||
-     (cameraEye!==null&&!finite3(cameraEye))||
-     !Number.isInteger(segments)||segments<2||segments>128)throw RangeError('Invalid laser ribbon settings');
-  const vertices=[];
-  if(haze===0)return new Float32Array(vertices);
-  for(const emitter of emitters){
-    if(!finite3(emitter.position)||!finite3(emitter.direction)||!Number.isSafeInteger(emitter.materialId))
-      throw Error('Laser ribbon needs a placed emitting face');
-    const direction=unit(emitter.direction);if(!direction)throw Error('Laser ribbon direction is zero');
-    const base=emitter.materialId*stride,raw=Array.from(pbr.slice(base+8,base+11));
-    if(raw.length!==3||!raw.every(Number.isFinite))throw Error('Laser material row is incomplete');
-    const peak=Math.max(...raw);if(peak<=0)continue;
-    const length=Math.min(4,0.5/unitM);
-    const width=Math.max(0.025,(emitter.beamDiameterM??0.0035)/unitM)*1.2;
-    const midpoint=emitter.position.map((v,k)=>v+direction[k]*length*.5);
-    const towardEye=cameraEye===null?null:unit(cameraEye.map((v,k)=>v-midpoint[k]));
-    const cosine=towardEye?direction.reduce((sum,v,k)=>sum+v*towardEye[k],0):0;
-    // Henyey-Greenstein relative to isotropic scattering. Native T5 uses the
-    // same authored g in its medium; this is only the fast view-angle preview.
-    const angular=towardEye?(1-asymmetryG*asymmetryG)/
-      Math.pow(1+asymmetryG*asymmetryG-2*asymmetryG*cosine,1.5):1;
-    const color=raw.map(c=>Math.max(0,c)/peak*Math.min(2.5,0.7+Math.log1p(peak))*angular);
-    const reference=Math.abs(direction[1])<0.9?[0,1,0]:[1,0,0];
-    const right=unit(cross(direction,reference)),up=unit(cross(direction,right));
-    const emit=(t,side,axis,phase)=>{
-      const wave=0.12*width*Math.sin(25*t+phase);
-      const p=emitter.position.map((v,k)=>v+direction[k]*length*t+axis[k]*width*side+up[k]*wave);
-      vertices.push(...p,t,side,...color);
-    };
-    for(const [phase,axis] of [right,up].entries())for(let i=0;i<segments;i++){
-      const a=i/segments,b=(i+1)/segments;
-      emit(a,-1,axis,phase);emit(a,1,axis,phase);emit(b,1,axis,phase);
-      emit(a,-1,axis,phase);emit(b,1,axis,phase);emit(b,-1,axis,phase);
-    }
-  }
-  return new Float32Array(vertices);
-}
-
-
 /** Phong presentation of completed native T5 segments. Native owns every hit,
  * branch and spectral beta; this only draws a camera-facing volume ribbon. */
 export function buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
@@ -91,8 +47,7 @@ export function buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
      !Number.isFinite(asymmetryG)||Math.abs(asymmetryG)>.9||
      (cameraEye!==null&&!finite3(cameraEye)))
     throw RangeError('Invalid native laser ribbon frame');
-  // The shader applies uHaze to intensity for both ribbon paths. Skip the
-  // native geometry at zero haze as the legacy path already does.
+  // The shader applies uHaze to native ribbon intensity.
   if(haze===0)return new Float32Array();
   const byId=new Map(emitters.map(emitter=>[emitter.id,emitter]));
   const vertices=[];
@@ -148,10 +103,10 @@ export function createLaserRibbonRenderer(gl){
     gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,32,offset);
   }
   gl.bindVertexArray(null);
-  return {draw({emitters,pbr,stride,haze,unitM,rayOriginM=null,nativeSegments,asymmetryG=0,cameraEye=null,mvp,time,exposure=1,linearOutput=false}){
-    const vertices=nativeSegments===undefined?
-      buildLaserRibbons(emitters,pbr,stride,{haze,unitM,asymmetryG,cameraEye}):
-      buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,{haze,unitM,rayOriginM,cameraEye,asymmetryG});
+  return {draw({emitters,pbr,stride,haze,unitM,rayOriginM,nativeSegments,asymmetryG=0,cameraEye=null,mvp,time,exposure=1,linearOutput=false}){
+    if(!Array.isArray(nativeSegments))throw Error('Phong laser ribbons require completed native T5 segments');
+    const vertices=buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
+      {haze,unitM,rayOriginM,cameraEye,asymmetryG});
     if(!vertices.length)return;
     gl.useProgram(program);gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
     gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);
