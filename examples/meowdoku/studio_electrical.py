@@ -33,7 +33,12 @@ def _compiled_scene(key: str):
                                 tuple(programmer_at)))
     channels = {int(channel): name for channel, name in channel_names.items()}
     pots = {int(channel): name for channel, name in pot_names.items()}
-    doc = compose_programmed_lasers(placements, channels, pot_channels=pots)
+    # Each placed Machine's origin is its standing surface. Keep the cable
+    # centreline one jacket radius above the lowest supporting desk/table
+    # instead of letting free-space sag bury it beneath that surface.
+    support_y_m = min([float(at[1]) for _, _, at, _ in specs] + [float(programmer_at[1])]) + 0.002
+    doc = compose_programmed_lasers(placements, channels, pot_channels=pots,
+                                    floor_y_m=support_y_m)
     mesh, moving = build_engine_mesh(doc)
     if moving.n_triangles:
         raise ElectricalError("Programmer cables unexpectedly entered the moving mesh")

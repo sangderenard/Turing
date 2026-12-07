@@ -85,11 +85,15 @@ export function buildLaserRibbons(emitters,pbr,stride,{haze=0.25,unitM=0.3048,se
 /** Phong presentation of completed native T5 segments. Native owns every hit,
  * branch and spectral beta; this only draws a camera-facing volume ribbon. */
 export function buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
-  {unitM,rayOriginM,cameraEye=null,asymmetryG=0}={}){
-  if(!Number.isFinite(unitM)||unitM<=0||!finite3(rayOriginM)||
+  {haze=0.25,unitM,rayOriginM,cameraEye=null,asymmetryG=0}={}){
+  if(!Number.isFinite(haze)||haze<0||haze>1||
+     !Number.isFinite(unitM)||unitM<=0||!finite3(rayOriginM)||
      !Number.isFinite(asymmetryG)||Math.abs(asymmetryG)>.9||
      (cameraEye!==null&&!finite3(cameraEye)))
     throw RangeError('Invalid native laser ribbon frame');
+  // The shader applies uHaze to intensity for both ribbon paths. Skip the
+  // native geometry at zero haze as the legacy path already does.
+  if(haze===0)return new Float32Array();
   const byId=new Map(emitters.map(emitter=>[emitter.id,emitter]));
   const vertices=[];
   for(const segment of nativeSegments){
@@ -147,7 +151,7 @@ export function createLaserRibbonRenderer(gl){
   return {draw({emitters,pbr,stride,haze,unitM,rayOriginM=null,nativeSegments,asymmetryG=0,cameraEye=null,mvp,time,exposure=1,linearOutput=false}){
     const vertices=nativeSegments===undefined?
       buildLaserRibbons(emitters,pbr,stride,{haze,unitM,asymmetryG,cameraEye}):
-      buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,{unitM,rayOriginM,cameraEye,asymmetryG});
+      buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,{haze,unitM,rayOriginM,cameraEye,asymmetryG});
     if(!vertices.length)return;
     gl.useProgram(program);gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
     gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);
