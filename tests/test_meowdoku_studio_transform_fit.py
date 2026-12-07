@@ -11,19 +11,23 @@ from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
                                            query_clear_sphere_model)
 
 
-def test_gimbal_fit_verifies_points_and_saves_immutable_coefficients(tmp_path, monkeypatch):
+@pytest.mark.parametrize("schema,rows", [
+    ("studio-boundary-points-graph-v2",
+     b'{"entrance_points":[[0,0,-1]],"exit_points":[[0,0,1]],"edges":[[0,0]]}\n'),
+    ("studio-boundary-point-edges-v3",
+     b'{"entrance_point_local_m":[0,0,-1],"exit_point_local_m":[0,0,1],"entrance_observation":0,"exit_observation":1,"source_root":0}\n'),
+])
+def test_gimbal_fit_verifies_points_and_saves_immutable_coefficients(tmp_path, monkeypatch, schema, rows):
     digest = "a" * 64
     run = "1796620000000-" + "b" * 32
     folder = tmp_path / digest / "runs" / run
     folder.mkdir(parents=True)
-    rows = (b'{"entrance_points":[[0,0,-1]],"exit_points":[[0,0,1]],'
-            b'"edges":[[0,0]]}\n')
     (folder / "transform-rows.jsonl").write_bytes(rows)
     manifest = {"schema": "studio-object-native-history-v1",
                 "receipt": {"object_digest": digest, "scene_digest": "c" * 64,
                             "gimbal_pose": {"yaw_deg": 0},
                             "boundary": {"exact_sphere_radius_m": .01}},
-                "transform": {"schema": "studio-boundary-points-graph-v2",
+                "transform": {"schema": schema,
                               "file": "transform-rows.jsonl", "bytes": len(rows),
                               "sha256": hashlib.sha256(rows).hexdigest()}}
     (folder / "manifest.json").write_text(json.dumps(manifest))

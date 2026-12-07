@@ -103,7 +103,8 @@ def fit_clear_sphere_model(root: Path, digest: str, request: dict,
         except FileNotFoundError as error:
             raise ValueError("selected scan does not belong to saved object") from error
         manifest = json.loads(raw_manifest)
-        if manifest.get("transform", {}).get("schema") != "studio-boundary-points-graph-v2":
+        if manifest.get("transform", {}).get("schema") not in (
+                "studio-boundary-points-graph-v2", "studio-boundary-point-edges-v3"):
             raise ValueError("clear sphere fit needs native entrance and exit point graphs")
         if manifest.get("receipt", {}).get("boundary", {}).get("exact_sphere_radius_m") is None:
             raise ValueError("clear sphere fit needs exact-sphere native scans")
