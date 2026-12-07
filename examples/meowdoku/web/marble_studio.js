@@ -50,7 +50,7 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsWorldPoint,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
 import {createStudioShadowPass} from "./marble_studio_shadow.js";
@@ -1524,6 +1524,24 @@ function useStudioSceneObject({pose,inventory,scene}){
   const selected=inventory.selected();
   const station=opticsStationState();
   if(selected?.entity?.startsWith('studio/optics/')){
+    const mounted=opticsPlacements(station,opticsParts,{bounds:scene.bounds,table:scene.table,unitM:scene.unitM});
+    for(const holder of mounted.filter(candidate=>candidate.part.part==='gimbal-mount')){
+      const seat=holder.entry.ports.find(port=>port.port_role==='payload-seat');
+      if(!seat)continue;
+      const center=opticsWorldPoint(holder,seat.position,seat.part);
+      if(!aimed(center,seat.radius_m/scene.unitM))continue;
+      if(holder.part.id==='subject-gimbal'&&marble.placement.custody==='placed')
+        return say('Pick up the marble before mounting a Machine part in its gimbal');
+      if(station.parts.some(part=>part.enabled&&part.support==='part'&&part.mount===holder.part.id))
+        return say('That gimbal seat is occupied; remove its mounted part first');
+      const partId=selected.entity.slice('studio/optics/'.length);
+      if(partId===holder.part.id)return say('A gimbal cannot mount itself');
+      if(!studioLighting.optics.updatePart(partId,{enabled:true,support:'part',mount:holder.part.id,x:0,z:0}))
+        return say('The Machine graph rejected that gimbal mounting');
+      inventory.place(selected.entity,center,`studio/optics/${holder.part.id}`);
+      activeStudioObjectId=selected.entity;
+      return say(`Mounted ${selected.name} in ${holder.part.id} · aim at it and press E to remove it`);
+    }
     if(!scene.table.enabled)return say('Turn on the product table before placing the Machine part');
     const travel=(TABLE_TOP_Y-pose.eye[1])/direction[1];
     if(!(travel>0&&travel<reach))return say('Aim at the product table within reach to place the Machine part');
@@ -1542,6 +1560,8 @@ function useStudioSceneObject({pose,inventory,scene}){
     return say(`Placed ${selected.name} on the Plan grid at X ${x.toFixed(2)}, Z ${z.toFixed(2)}`);
   }
   if(selected?.entity===marble.identity){
+    if(station.parts.some(part=>part.enabled&&part.support==='part'&&part.mount==='subject-gimbal'))
+      return say('Remove the mounted Machine part before seating the marble');
     const seat=opticsSubjectSeat(station,opticsParts,{bounds:scene.bounds,table:scene.table,unitM:scene.unitM});
     if(!seat||!aimed(seat.center,Math.max(seat.radiusM/scene.unitM,.15/scene.unitM)))
       return say('Aim at the subject gimbal within reach to seat the marble');
@@ -3120,6 +3140,7 @@ async function boot() {
     }
     studioLighting=setupStudioLighting(document,computeFixtureRoles().fixtureRoles,names,{
       captureMaterials:captureSceneMaterialEdits,restoreMaterials:restoreSceneMaterialEdits,opticsParts,
+      getSubjectInSeat:()=>studioInventory?.objectFor('studio/subject').placement.custody==='placed',
       validateShopPlacement:profile=>{
         const subject=studioScaleTransform(profile.scale,Number($("radius-mm").value),profile.table.enabled);
         studioShopLightGeometry(profile.shopLights,ids,shopLightEmitterAllocations(profile.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS),{

@@ -28,6 +28,9 @@ def test_placed_supply_pot_and_cable_mesh_change_together(monkeypatch):
     assert 0.29 < first["gains"]["green"] < .31
     assert len(first["cables"]["vertices_m"]) == 9 * len(first["cables"]["materials"])
     assert set(first["cables"]["materials"]) == {"metal_copper"}
+    # The actual Machine cable mesh stays above the standing surface; free
+    # sag previously buried its midpoint under the tabletop.
+    assert min(first["cables"]["vertices_m"][1::3]) >= .3 - 1e-6
     laser["level"] = .8
     laser["at_m"][0] = .4
     second = result()
