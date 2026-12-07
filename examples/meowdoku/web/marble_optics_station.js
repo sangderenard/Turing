@@ -635,7 +635,11 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
       }
       if(changed){applyingMixer=true;
         try{if(!commit(next))throw Error('The Machine joint rejected a pose mixer command');}
-        finally{applyingMixer=false;}}
+        finally{applyingMixer=false;}
+        // Re-route cables at the moved joint origins. The second solve stops
+        // once the returned commands match the placed Machine joints.
+        scheduleMixer();
+      }
       mixerMessage=`${result.signals.length} joint commands delivered over ${Object.keys(result.cables.lengths_m).length} Machine cables.`;
     }catch(error){if(generation===mixerGeneration)mixerMessage=error.message||String(error);}
     const current=doc.getElementById('optics-pose-mixer-status');if(current)current.textContent=mixerMessage;
