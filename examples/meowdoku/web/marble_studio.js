@@ -1303,7 +1303,7 @@ const nativeBeamSweep=()=>Math.floor(performance.now()/5000);
 async function updateNativeBeams(){
   const sceneKey=nativeBeamSceneKey(),sweep=nativeBeamSweep(),key=JSON.stringify([sceneKey,sweep]);
   if(key===nativeBeamReady||nativeBeamPending||performance.now()<nativeBeamRetryAt||
-     !displayedOpticsEmitters.length||!lastStudioFrame||
+     $('live-rays')?.checked||!displayedOpticsEmitters.length||!lastStudioFrame||
      lastStudioFrame.engine!=='visual')return;
   nativeBeamPending=key;
   try{
@@ -3079,9 +3079,9 @@ async function frame(now=0) {
         gl.bindVertexArray(null);gl.colorMask(...priorColorMask);gl.depthFunc(priorDepthFunc);
       }
     }
-    // Decorative Phong particulate ribbons follow the placed Machine laser
-    // face and its live emission row. They never enter native photo fixtures.
-    if(!simOn&&!replacingScene&&laserRibbons){
+    // Live rays owns its laser image through the native T5 sensor and air medium.
+    // The Phong beam display belongs only to the Phong preview.
+    if(!simOn&&!replacingScene&&!$('live-rays')?.checked&&laserRibbons){
       const sigma=Number(studioControlValue('atmosphere-extinction')??0);
       const albedo=Number(studioControlValue('atmosphere-albedo')??0)/100;
       const g=Number(studioControlValue('atmosphere-g')??0)/100;
