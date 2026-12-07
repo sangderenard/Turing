@@ -1784,7 +1784,8 @@ let studioLightContext=null;
 const studioLightHotLevels=new Map();
 function closeStudioLightContext(){studioLightContext?.remove();studioLightContext=null;}
 function studioWalkObjects(scene){
-  return focusableStudioObjects(scene.subject,studioDisplayedSubjectCenter(scene.subject,rollState?.position??null));
+  return focusableStudioObjects(scene.subject,studioDisplayedSubjectCenter(scene.subject,rollState?.position??null))
+    .map(object=>object.placed?{...object,center:opticsPlacementCenter(object.placed)}:object);
 }
 function selectStudioWalkObject({pose,scene}){
   const direction=pose.target.map((v,i)=>v-pose.eye[i]);
