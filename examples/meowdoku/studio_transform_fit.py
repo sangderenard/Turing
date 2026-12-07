@@ -124,9 +124,11 @@ def fit_clear_sphere_model(root: Path, digest: str, request: dict,
     destination.mkdir(parents=True, exist_ok=True)
     path = destination / (model_id + ".json")
     if not path.exists():
-        temporary = destination / ("." + model_id + ".tmp")
+        with tempfile.NamedTemporaryFile(dir=destination, prefix="." + model_id + "-",
+                                         suffix=".tmp", delete=False) as stream:
+            stream.write(raw)
+            temporary = Path(stream.name)
         try:
-            temporary.write_bytes(raw)
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
