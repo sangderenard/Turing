@@ -540,11 +540,12 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null}={}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,fitOpticalTransform=null}={}){
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
   let archiveOpen=false,archiveData=null,archiveSelected='',archiveMessage='Load the held object’s saved transport runs.';
+  let fitKnots='450, 550, 650',fitRuns=new Set();
   const el=(tag,id,text)=>{const n=doc.createElement(tag);if(id){n.id=id;owned.add(id);}if(text)n.textContent=text;return n;};
   const benchLabel=el('label');const bench=el('input','optics-bench-enabled');bench.type='checkbox';
   benchLabel.append(bench,' Optics bench in the front-left corner (parts wait here)');
@@ -730,6 +731,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         load.addEventListener('click',async()=>{
           info.textContent='Loading saved transport runs…';
           try{archiveData=await loadOpticalTransform();archiveSelected=archiveData.runs?.[0]?.run??'';
+            fitRuns=new Set(archiveData.runs?.filter(run=>run.receipt?.boundary?.exact_sphere_radius_m).map(run=>run.run));
             archiveMessage=`${archiveData.runs.length} saved native run(s) for ${archiveData.object_digest.slice(0,12)} · coverage ${archiveData.coverage}.`;render();}
           catch(error){archiveMessage=`Load failed: ${error.message}`;info.textContent=archiveMessage;}
         });archive.append(load);
@@ -740,10 +742,37 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
             const saved=archiveData.runs.find(run=>run.run===archiveSelected);
+            if(saved?.receipt?.boundary?.exact_sphere_radius_m)fitRuns.add(saved.run);
             archiveMessage=`Saved ${saved?.transform?.entrance_points??saved?.transform?.rows??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??saved?.transform?.exit_points??0} links. Coverage is not assessed.`;render();}
           catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
         });archive.append(scan);
         if(archiveData?.runs?.length){
+          if(fitOpticalTransform){
+            const fitBox=el('div');fitBox.className='wide';
+            fitBox.append(el('p',null,'Clear glass sphere calibration · select exact-sphere scans and measured spectral knots. The point graphs remain saved separately.'));
+            for(const run of archiveData.runs.filter(item=>item.receipt?.boundary?.exact_sphere_radius_m)){
+              const label=el('label');const check=el('input');check.type='checkbox';check.checked=fitRuns.has(run.run);
+              check.addEventListener('change',()=>{if(check.checked)fitRuns.add(run.run);else fitRuns.delete(run.run);});
+              label.append(check,document.createTextNode(` ${run.run} · ${run.transform?.entrance_points??0} in / ${run.transform?.exit_points??0} out`));
+              fitBox.append(label);
+            }
+            const knotsLabel=el('label',null,'Wavelength knots (nm)');
+            const knotsInput=el('input');knotsInput.type='text';knotsInput.value=fitKnots;
+            knotsInput.addEventListener('change',()=>{fitKnots=knotsInput.value;});knotsLabel.append(knotsInput);fitBox.append(knotsLabel);
+            const fitButton=el('button',null,'Fit clear sphere from point graphs');fitButton.type='button';
+            fitButton.disabled=!fitRuns.size;
+            fitButton.addEventListener('click',async()=>{
+              fitButton.disabled=true;info.textContent='Fitting native entrance and exit points…';
+              try{
+                fitKnots=knotsInput.value;
+                const knots=fitKnots.split(',').map(value=>Number(value.trim()));
+                const model=await fitOpticalTransform([...fitRuns],knots);
+                archiveData=await loadOpticalTransform();
+                archiveMessage=`Saved clear sphere fit ${model.id.slice(-12)} · ${model.record.measurements} linked primary paths · held-out exit error ${(model.record.holdout.exit_point_rms_m*1000).toFixed(3)} mm. Other graph branches remain measured but unfitted.`;
+                render();
+              }catch(error){archiveMessage=`Fit failed: ${error.message}`;info.textContent=archiveMessage;fitButton.disabled=false;}
+            });fitBox.append(fitButton);archive.append(fitBox);
+          }
           const select=el('select',`${prefix}-transform-run`);
           for(const run of archiveData.runs){const option=el('option',null,`${run.run} · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points · ${run.transform?.exit_points??0} exit points`);
             option.value=run.run;select.append(option);}
@@ -761,6 +790,11 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             receipt.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
             receipt.setAttribute('download',`optical-transform-${run.run}-receipt.json`);};
           select.addEventListener('change',show);show();archive.append(select,detail,save,receipt);
+        }
+        for(const model of archiveData?.models??[]){
+          const link=el('a',null,`Save clear sphere fit · ${model.record.measurements} measured paths · ${model.record.source_runs.length} scan(s)`);
+          link.href=`/api/studio/optical_transform/${archiveData.object_digest}/model/${model.id}`;
+          link.setAttribute('download',`${model.id}.json`);archive.append(link);
         }
         row.append(archive);
       }

@@ -4179,8 +4179,10 @@ def make_handler(sessions: Sessions):
                 if not self._require("photo_submit"):
                     return
                 from meowdoku.studio_transport_store import runs_for_object, manifest_for_run, transform_for_run
+                from meowdoku.studio_transform_fit import models_for_object, model_for_object
                 bits = path.split("/")
-                if len(bits) not in (5, 7) or (len(bits) == 7 and bits[-1] not in ("manifest", "rows")):
+                if len(bits) not in (5, 7) or (len(bits) == 7 and
+                                                  bits[5] != "model" and bits[-1] not in ("manifest", "rows")):
                     return self._json({"error": "invalid optical transform path"}, HTTPStatus.BAD_REQUEST)
                 digest = bits[4]
                 account = self._account()
@@ -4189,7 +4191,17 @@ def make_handler(sessions: Sessions):
                     archive_root = sessions.state.content_dir / "marble_optical_transforms" / str(account["id"] if account else "guest")
                     if len(bits) == 5:
                         return self._json({"object_digest": digest, "runs": runs_for_object(archive_root, digest),
+                                           "models": models_for_object(archive_root, digest),
                                            "coverage": "not assessed"})
+                    if bits[5] == "model":
+                        raw = model_for_object(archive_root, digest, bits[6])
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
                     if bits[-1] == "rows":
                         rows_path, rows_size = transform_for_run(archive_root, digest, bits[5])
                         self.send_response(HTTPStatus.OK)
@@ -4638,6 +4650,35 @@ def make_handler(sessions: Sessions):
                     self.wfile.write(result)
                     return
                 except (ValueError, TypeError) as error:
+                    return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            if path0 == "/api/studio/optical_transform/fit":
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if not self._require("photo_submit"):
+                    return
+                from meowdoku.studio_transform_fit import fit_clear_sphere_model
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if (self.headers.get("Transfer-Encoding") or
+                            not 0 < length <= 8192 or
+                            self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"):
+                        raise ValueError("invalid bounded optical fit request")
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        raise ValueError("incomplete optical fit request")
+                    request = json.loads(body)
+                    digest = request.get("object_digest") if isinstance(request, dict) else None
+                    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        raise ValueError("invalid saved object digest")
+                    account = self._account()
+                    sessions.marble_objects.for_account(account["id"] if account else None).get(digest)
+                    archive_root = (sessions.state.content_dir / "marble_optical_transforms" /
+                                    str(account["id"] if account else "guest"))
+                    return self._json({"ok": True, "model": fit_clear_sphere_model(
+                        archive_root, digest, request,
+                        sessions.marble_photos.spectral_root)})
+                except (ValueError, TypeError, KeyError, FileNotFoundError,
+                        marble_objects_mod.ObjectError) as error:
                     return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             if path0 in ("/api/studio/native_beams", "/api/studio/optical_transform/scan"):
                 if self._is_viewer():

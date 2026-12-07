@@ -117,7 +117,7 @@ export function validateStudioLighting(value, fields, materialNames) {
   return {...base,roomOverrides};
 }
 
-export function setupStudioLighting(doc, initialFixtures, materialNames, {onChange, onBackdropChange, onRoomChange, onGoboChange = () => {}, fixtureVertices = null, standWarnings = null, captureMaterials = () => undefined, restoreMaterials = () => {}, lightGuideRole = null, validateShopPlacement = () => {}, opticsParts = new Map(), getSubjectInSeat = () => false, loadOpticalTransform = null, scanOpticalTransform = null}) {
+export function setupStudioLighting(doc, initialFixtures, materialNames, {onChange, onBackdropChange, onRoomChange, onGoboChange = () => {}, fixtureVertices = null, standWarnings = null, captureMaterials = () => undefined, restoreMaterials = () => {}, lightGuideRole = null, validateShopPlacement = () => {}, opticsParts = new Map(), getSubjectInSeat = () => false, loadOpticalTransform = null, scanOpticalTransform = null, fitOpticalTransform = null}) {
   let renderCache=null;
   const invalidateRenderState=()=>{renderCache=null;};
   const originalChange=onChange, originalRoom=onRoomChange, originalBackdrop=onBackdropChange, originalGobo=onGoboChange;
@@ -507,7 +507,7 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
   // engine_toy's light-table parts (assets.lightTableParts), placed like gobos: a stage change.
   optics = createOpticsStationControls($("studio-optics-controls"), opticsParts, () => {
     onGoboChange(); onChange();
-  },{getUnitM:()=>studioScaleTransform(scale.getState(),Number($("radius-mm").value),table.getState().enabled).unitM,getSubjectInSeat,loadOpticalTransform,scanOpticalTransform});
+  },{getUnitM:()=>studioScaleTransform(scale.getState(),Number($("radius-mm").value),table.getState().enabled).unitM,getSubjectInSeat,loadOpticalTransform,scanOpticalTransform,fitOpticalTransform});
   const kickerGuides=lightGuideRole?createKickerHeightGuides(fixtureSizes.element,{
     getSnapshots:()=>{
       const tableState=table.getState(),subject=studioScaleTransform(scale.getState(),Number($("radius-mm").value),tableState.enabled);

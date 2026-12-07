@@ -1389,6 +1389,17 @@ async function scanGimbalOpticalTransform(){
     throw Error(result.error||`Native scan HTTP ${response.status}`);
   return result;
 }
+async function fitGimbalOpticalTransform(runs,knotWavelengthsNm){
+  const digest=await saveObject();
+  const response=await fetch('/api/studio/optical_transform/fit',{
+    method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({object_digest:digest,runs,knot_wavelengths_nm:knotWavelengthsNm}),
+    signal:AbortSignal.timeout(125000)});
+  const result=await response.json();
+  if(!response.ok||result.ok!==true||!result.model)
+    throw Error(result.error||`Native fit HTTP ${response.status}`);
+  return result.model;
+}
 function opticsStationState(channel="studio") {
   return studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
 }
@@ -3325,6 +3336,7 @@ async function boot() {
       getSubjectInSeat:()=>studioInventory?.objectFor('studio/subject').placement.custody==='placed',
       loadOpticalTransform:loadGimbalOpticalTransform,
       scanOpticalTransform:scanGimbalOpticalTransform,
+      fitOpticalTransform:fitGimbalOpticalTransform,
       validateShopPlacement:profile=>{
         const subject=studioScaleTransform(profile.scale,Number($("radius-mm").value),profile.table.enabled);
         studioShopLightGeometry(profile.shopLights,ids,shopLightEmitterAllocations(profile.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS),{

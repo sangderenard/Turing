@@ -1,0 +1,70 @@
+"""The gimbal fit keeps native point graph ownership and scan provenance."""
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
+                                           model_for_object, models_for_object)
+
+
+def test_gimbal_fit_verifies_points_and_saves_immutable_coefficients(tmp_path, monkeypatch):
+    digest = "a" * 64
+    run = "1796620000000-" + "b" * 32
+    folder = tmp_path / digest / "runs" / run
+    folder.mkdir(parents=True)
+    rows = (b'{"entrance_points":[[0,0,-1]],"exit_points":[[0,0,1]],'
+            b'"edges":[[0,0]]}\n')
+    (folder / "transform-rows.jsonl").write_bytes(rows)
+    manifest = {"schema": "studio-object-native-history-v1",
+                "receipt": {"object_digest": digest, "scene_digest": "c" * 64,
+                            "gimbal_pose": {"yaw_deg": 0},
+                            "boundary": {"exact_sphere_radius_m": .01}},
+                "transform": {"schema": "studio-boundary-points-graph-v2",
+                              "file": "transform-rows.jsonl", "bytes": len(rows),
+                              "sha256": hashlib.sha256(rows).hexdigest()}}
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    record = {"schema": "studio-clear-sphere-index-v1", "object_digest": digest,
+              "sphere_radius_m": .01, "boundary_radius_m": .011,
+              "frequency_hz": [4.6e14, 6.6e14], "n_real": [1.48, 1.52],
+              "measurements": 32, "holdout": {"exit_point_rms_m": 1e-6},
+              "source_runs": [{"run": run, "scene_digest": "c" * 64,
+                               "gimbal_pose": {"yaw_deg": 0},
+                               "manifest_sha256": hashlib.sha256(
+                                   (folder / "manifest.json").read_bytes()).hexdigest()}]}
+
+    def native_fit(command, **kwargs):
+        request = json.loads(Path(command[-1]).read_text())
+        assert request == {"run_folders": [str(folder)],
+                           "knot_wavelengths_nm": [450, 650]}
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True,
+                                                                  "record": record}), stderr="")
+
+    monkeypatch.setattr("meowdoku.studio_transform_fit.subprocess.run", native_fit)
+    request = {"runs": [run], "knot_wavelengths_nm": [450, 650]}
+    model = fit_clear_sphere_model(tmp_path, digest, request, tmp_path)
+    assert model["record"] == record
+    assert models_for_object(tmp_path, digest) == [model]
+    assert json.loads(model_for_object(tmp_path, digest, model["id"])) == record
+    assert fit_clear_sphere_model(tmp_path, digest, request, tmp_path) == model
+    with pytest.raises(ValueError, match="does not belong"):
+        fit_clear_sphere_model(tmp_path, "d" * 64, request, tmp_path)
+    (folder / "transform-rows.jsonl").write_bytes(rows + b"tampered")
+    with pytest.raises(ValueError, match="checksum"):
+        fit_clear_sphere_model(tmp_path, digest, request, tmp_path)
+
+
+def test_gimbal_fit_refuses_missing_point_graph(tmp_path):
+    digest = "a" * 64
+    run = "1796620000000-" + "b" * 32
+    folder = tmp_path / digest / "runs" / run
+    folder.mkdir(parents=True)
+    (folder / "manifest.json").write_text(json.dumps({
+        "schema": "studio-object-native-history-v1",
+        "receipt": {"object_digest": digest},
+        "transform": {"schema": "studio-boundary-input-to-exit-points-v1"}}))
+    with pytest.raises(ValueError, match="entrance and exit point graphs"):
+        fit_clear_sphere_model(tmp_path, digest, {"runs": [run],
+                                                    "knot_wavelengths_nm": [450, 650]}, tmp_path)

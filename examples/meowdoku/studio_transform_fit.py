@@ -1,0 +1,133 @@
+"""Fit and retain native gimbal scans for the saved Studio object."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from .studio_transport_store import manifest_for_run, transform_for_run
+
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_RUN = re.compile(r"[0-9]{13}-[0-9a-f]{32}\Z")
+_MODEL = re.compile(r"clear-sphere-[0-9a-f]{64}\.json\Z")
+
+
+def models_for_object(root: Path, digest: str) -> list[dict]:
+    if not _DIGEST.fullmatch(digest):
+        raise ValueError("invalid saved object digest")
+    folder = Path(root) / digest / "models"
+    if not folder.is_dir():
+        return []
+    models = []
+    for path in sorted(folder.iterdir(), reverse=True):
+        if not path.is_file() or not _MODEL.fullmatch(path.name) or path.stat().st_size > 65536:
+            continue
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != path.name[13:-5]:
+            continue
+        try:
+            record = json.loads(raw)
+            if (record.get("object_digest") != digest or
+                    record.get("schema") != "studio-clear-sphere-index-v1"):
+                continue
+            models.append({"id": path.stem, "record": record})
+        except (ValueError, TypeError, KeyError):
+            continue
+    return models
+
+
+def model_for_object(root: Path, digest: str, model_id: str) -> bytes:
+    if not _DIGEST.fullmatch(digest) or not _MODEL.fullmatch(model_id + ".json"):
+        raise ValueError("invalid optical model path")
+    path = Path(root) / digest / "models" / (model_id + ".json")
+    raw = path.read_bytes()
+    if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != model_id[13:]:
+        raise ValueError("optical model checksum mismatch")
+    record = json.loads(raw)
+    if (record.get("object_digest") != digest or
+            record.get("schema") != "studio-clear-sphere-index-v1"):
+        raise ValueError("optical model belongs to another object")
+    return raw
+
+
+def fit_clear_sphere_model(root: Path, digest: str, request: dict,
+                           spectral_root: Path) -> dict:
+    if not _DIGEST.fullmatch(digest) or not isinstance(request, dict):
+        raise ValueError("invalid saved object or fit request")
+    runs = request.get("runs")
+    knots = request.get("knot_wavelengths_nm")
+    if (not isinstance(runs, list) or not 1 <= len(runs) <= 64
+            or any(not isinstance(name, str) or not _RUN.fullmatch(name) for name in runs)
+            or len(set(runs)) != len(runs)):
+        raise ValueError("select 1..64 distinct saved scan runs")
+    if (not isinstance(knots, list) or not 2 <= len(knots) <= 16
+            or any(type(value) not in (int, float) or not math.isfinite(value)
+                   or not 375 <= value <= 780 for value in knots)
+            or len(set(knots)) != len(knots)):
+        raise ValueError("select 2..16 distinct visible wavelength knots in nm")
+    folders = []
+    manifest_hashes = {}
+    for name in runs:
+        try:
+            raw_manifest = manifest_for_run(root, digest, name)
+        except FileNotFoundError as error:
+            raise ValueError("selected scan does not belong to saved object") from error
+        manifest = json.loads(raw_manifest)
+        if manifest.get("transform", {}).get("schema") != "studio-boundary-points-graph-v2":
+            raise ValueError("clear sphere fit needs native entrance and exit point graphs")
+        if manifest.get("receipt", {}).get("boundary", {}).get("exact_sphere_radius_m") is None:
+            raise ValueError("clear sphere fit needs exact-sphere native scans")
+        transform_for_run(root, digest, name)
+        manifest_hashes[name] = hashlib.sha256(raw_manifest).hexdigest()
+        folders.append(str(Path(root) / digest / "runs" / name))
+    with tempfile.TemporaryDirectory(prefix="studio-sphere-fit-") as temporary:
+        request_path = Path(temporary) / "fit.json"
+        request_path.write_text(json.dumps({"run_folders": folders,
+                                            "knot_wavelengths_nm": knots}), encoding="utf-8")
+        command = [sys.executable, "-m", "camera_designer.studio_clear_sphere_calibration",
+                   str(request_path)]
+        try:
+            process = subprocess.run(command, cwd=spectral_root, capture_output=True,
+                                     text=True, timeout=120,
+                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("native clear sphere fit timed out") from error
+    if len(process.stdout) > 65536:
+        raise ValueError("native clear sphere fit result exceeds limit")
+    try:
+        result = json.loads(process.stdout)
+    except ValueError as error:
+        raise ValueError(f"native clear sphere fit failed: {process.stderr[-300:]}") from error
+    if process.returncode or result.get("ok") is not True:
+        raise ValueError(str(result.get("error", "native clear sphere fit failed")))
+    record = result["record"]
+    if record.get("object_digest") != digest:
+        raise ValueError("native fit returned another saved object")
+    from .studio_clear_sphere_index import StudioClearSphereIndex
+    StudioClearSphereIndex.from_record(record)
+    source_runs = record["source_runs"]
+    if (len(source_runs) != len(runs) or
+            {item["run"]: item["manifest_sha256"] for item in source_runs} != manifest_hashes):
+        raise ValueError("native fit lost its selected scan provenance")
+    raw = json.dumps(record, allow_nan=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    if len(raw) > 65536:
+        raise ValueError("native clear sphere fit record exceeds limit")
+    model_id = "clear-sphere-" + hashlib.sha256(raw).hexdigest()
+    destination = Path(root) / digest / "models"
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / (model_id + ".json")
+    if not path.exists():
+        temporary = destination / ("." + model_id + ".tmp")
+        try:
+            temporary.write_bytes(raw)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return {"id": model_id, "record": record}
