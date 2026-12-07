@@ -50,7 +50,8 @@ import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsWorldPoint,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint} from "./marble_optics_station.js";
+import {opticsWorldPoint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
 import {createStudioShadowPass} from "./marble_studio_shadow.js";
