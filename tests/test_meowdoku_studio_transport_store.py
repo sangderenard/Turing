@@ -7,7 +7,13 @@ import pytest
 from meowdoku.studio_transport_store import runs_for_object, manifest_for_run, transform_for_run
 
 
-def test_gimbal_run_listing_and_receipt_ownership(tmp_path):
+@pytest.mark.parametrize("schema,rows", [
+    ("studio-boundary-input-to-exit-points-v1",
+     b'{"entrance_angles_rad":[0,0],"incidence_angles_rad":[0,0],"wavelength_nm":532,"exit_points":[[0,0,1]]}\n'),
+    ("studio-boundary-points-graph-v2",
+     b'{"entrance_points":[[0,0,-1]],"exit_points":[[0,0,1]],"edges":[[0,0]],"wavelength_nm":532}\n'),
+])
+def test_gimbal_run_listing_and_receipt_ownership(tmp_path, schema, rows):
     digest = "a" * 64
     run = "1796620000000-" + "b" * 32
     folder = tmp_path / digest / "runs" / run
@@ -15,9 +21,8 @@ def test_gimbal_run_listing_and_receipt_ownership(tmp_path):
     receipt = {"schema": "studio-object-native-history-v1",
                "receipt": {"object_digest": digest, "scene_digest": "c" * 64},
                "counts": {"roots": 2, "records": 4, "transitions": 2}}
-    rows = b'{"entrance_angles_rad":[0,0],"incidence_angles_rad":[0,0],"wavelength_nm":532,"exit_points":[[0,0,1]]}\n'
     (folder / "transform-rows.jsonl").write_bytes(rows)
-    receipt["transform"] = {"schema": "studio-boundary-input-to-exit-points-v1",
+    receipt["transform"] = {"schema": schema,
                             "file": "transform-rows.jsonl", "bytes": len(rows),
                             "sha256": hashlib.sha256(rows).hexdigest(),
                             "rows": 1, "exit_points": 1}

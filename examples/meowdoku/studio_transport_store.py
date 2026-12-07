@@ -52,11 +52,14 @@ def manifest_for_run(root: Path, digest: str, run_name: str) -> bytes:
 
 
 def transform_for_run(root: Path, digest: str, run_name: str) -> tuple[Path, int]:
-    """Locate and verify the paired entrance -> exit_points[] dataset."""
+    """Locate and verify the saved native boundary point graph."""
     manifest = json.loads(manifest_for_run(root, digest, run_name))
     info = manifest.get("transform")
     if (not isinstance(info, dict)
-            or info.get("schema") != "studio-boundary-input-to-exit-points-v1"
+            or info.get("schema") not in {
+                "studio-boundary-input-to-exit-points-v1",
+                "studio-boundary-points-graph-v2",
+            }
             or info.get("file") != "transform-rows.jsonl"
             or not _DIGEST.fullmatch(str(info.get("sha256", "")))
             or type(info.get("bytes")) is not int or info["bytes"] < 0):

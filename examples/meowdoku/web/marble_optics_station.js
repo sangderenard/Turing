@@ -740,22 +740,22 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
             const saved=archiveData.runs.find(run=>run.run===archiveSelected);
-            archiveMessage=`Saved ${saved?.transform?.rows??0} entrance records with ${saved?.transform?.exit_points??0} associated exit points. Coverage is not assessed.`;render();}
+            archiveMessage=`Saved ${saved?.transform?.entrance_points??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??0} links. Coverage is not assessed.`;render();}
           catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
         });archive.append(scan);
         if(archiveData?.runs?.length){
           const select=el('select',`${prefix}-transform-run`);
-          for(const run of archiveData.runs){const option=el('option',null,`${run.run} · ${run.transform?.rows??0} entrances · ${run.transform?.exit_points??0} exit points`);
+          for(const run of archiveData.runs){const option=el('option',null,`${run.run} · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points · ${run.transform?.exit_points??0} exit points`);
             option.value=run.run;select.append(option);}
           select.value=archiveSelected||archiveData.runs[0].run;
           const detail=el('p');
-          const save=el('a',`${prefix}-transform-save`,'Save entrance → exit points');
+          const save=el('a',`${prefix}-transform-save`,'Save point graph');
           const receipt=el('a',`${prefix}-transform-receipt`,'Save scan receipt');
           const show=()=>{const run=archiveData.runs.find(item=>item.run===select.value);archiveSelected=select.value;
             const groups=Object.values(run.receipt.source?.groups??{});
             const profiles=Object.entries(run.receipt.source?.profiles??{}).filter(([,value])=>value?.profile)
               .map(([id,value])=>`${id}: ${value.profile}`);
-            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.rows??0} entrances → ${run.transform?.exit_points??0} exit points · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose in receipt.`;
+            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points → ${run.transform?.exit_points??0} exit points · ${run.transform?.edges??run.transform?.exit_points??0} links · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose in receipt.`;
             save.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/rows`;
             save.setAttribute('download',`optical-transform-${run.run}.jsonl`);
             receipt.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
