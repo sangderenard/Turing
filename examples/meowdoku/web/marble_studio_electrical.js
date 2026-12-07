@@ -5,6 +5,9 @@ import {opticsPlacements} from './marble_optics_station.js';
 import {stageProgrammerLayout} from './marble_stage_programmer.js';
 
 let previousKey='', previousResult=null, pendingKey='', pendingPromise=null, failedKey='';
+let poseCables=null,combinedLaser=null,combinedPose=null,combinedCables=null;
+
+export function setStudioPoseCables(cables){poseCables=cables;combinedLaser=null;}
 
 function electricalScene({station,catalogue,bounds,table,unitM}){
   const placed=opticsPlacements(station,catalogue,{bounds,table,unitM});
@@ -16,9 +19,10 @@ function electricalScene({station,catalogue,bounds,table,unitM}){
   const connected=electrical.filter(p=>p.part.part!=='convenience-pot'||
     (p.part.potFor!==null&&laserIds.has(p.part.potFor)));
   const programmer=stageProgrammerLayout(bounds,table);
-  const payload={version:1,programmer_at_m:[programmer.x,programmer.top,programmer.z].map(v=>v*unitM),
+  const payload={version:1,pose_active:Boolean(poseCables),programmer_at_m:[programmer.x,programmer.top,programmer.z].map(v=>v*unitM),
     parts:connected.map(p=>({id:p.part.id,part:p.part.part,at_m:p.origin.map(v=>v*unitM),
       rotation:p.rotation,...(p.entry.emitterBody>=0||p.part.part==='convenience-pot'?{level:Math.min(1,p.part.level)}:{}),
+      ...(p.part.part==='bench-supply'?{output_enabled:p.part.level>0}:{}),
       ...(p.part.part==='convenience-pot'?{pot_for:p.part.potFor}: {})}))};
   return {lasers,key:JSON.stringify(payload)};
 }
@@ -51,13 +55,20 @@ export function previewStudioElectricalGains(options){
 
 export function previewStudioElectricalCables(options){
   const {key}=electricalScene(options);
-  return key&&key===previousKey?previousResult.cables??null:null;
+  const laser=key&&key===previousKey?previousResult.cables??null:null;
+  if(laser===combinedLaser&&poseCables===combinedPose)return combinedCables;
+  combinedLaser=laser;combinedPose=poseCables;
+  combinedCables=laser&&poseCables?{
+    vertices_m:[...laser.vertices_m,...poseCables.vertices_m],
+    materials:[...laser.materials,...poseCables.materials],
+    lengths_m:{...laser.lengths_m,...poseCables.lengths_m}}:laser??poseCables;
+  return combinedCables;
 }
 
 export async function resolveStudioElectricalFixture(fixture,options){
   const {lasers,key}=electricalScene(options);
-  if(!key)return fixture;
-  const result=await solve(key);
+  if(!key&&!poseCables)return fixture;
+  const result=key?await solve(key):{gains:{}};
   const pbr=fixture.pbr.slice();
   const profiles={...fixture.emitter_profiles,records:fixture.emitter_profiles.records.map(record=>({...record}))};
   for(const laser of lasers){
@@ -72,7 +83,7 @@ export async function resolveStudioElectricalFixture(fixture,options){
     if(!profile)throw Error(`${laser.part.id}: missing emission profile`);
     profile.gain*=multiplier;
   }
-  const cable=result.cables;
+  const cable=previewStudioElectricalCables(options);
   if(!cable)return {...fixture,pbr,emitter_profiles:profiles};
   const {vertices_m:machineVertices,materials}=cable;
   if(!Array.isArray(machineVertices)||!Array.isArray(materials)||machineVertices.length!==9*materials.length||

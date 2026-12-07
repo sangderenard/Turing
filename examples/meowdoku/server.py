@@ -4631,12 +4631,13 @@ def make_handler(sessions: Sessions):
                 return self._route_post()
             if path0 == "/api/studio/fabric":
                 return self._fabric_route("POST")
-            if path0 == "/api/studio/electrical":
+            if path0 in ("/api/studio/electrical", "/api/studio/pose_mixer"):
                 if self._is_viewer():
                     return self._refuse_viewer()
                 if not self._require("studio_write"):
                     return
-                from meowdoku.studio_electrical import ElectricalError, MAX_REQUEST_BYTES, electrical_response
+                from meowdoku.studio_electrical import (ElectricalError, MAX_REQUEST_BYTES,
+                                                        electrical_response, pose_mixer_response)
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if self.headers.get("Transfer-Encoding") or not 0 < length <= MAX_REQUEST_BYTES:
@@ -4644,7 +4645,8 @@ def make_handler(sessions: Sessions):
                     body = self.rfile.read(length)
                     if len(body) != length:
                         raise ElectricalError("Incomplete Studio electrical request")
-                    result = electrical_response(body)
+                    result = (pose_mixer_response if path0.endswith("pose_mixer")
+                              else electrical_response)(body)
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(result)))
@@ -4656,7 +4658,8 @@ def make_handler(sessions: Sessions):
                     return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             if path0 in ("/api/studio/optical_transform/fit", "/api/studio/optical_transform/query",
                          "/api/studio/optical_transform/build", "/api/studio/optical_transform/point_query",
-                         "/api/studio/optical_transform/point_validate"):
+                         "/api/studio/optical_transform/point_validate",
+                         "/api/studio/optical_transform/camera_map"):
                 if self._is_viewer():
                     return self._refuse_viewer()
                 if not self._require("photo_submit"):
@@ -4665,11 +4668,12 @@ def make_handler(sessions: Sessions):
                                                           query_clear_sphere_model,
                                                           build_point_kernel_model,
                                                           query_point_kernel_model,
-                                                          validate_point_kernel_model)
+                                                          validate_point_kernel_model,
+                                                          map_point_kernel_camera)
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if (self.headers.get("Transfer-Encoding") or
-                            not 0 < length <= (1_000_000 if path0.endswith("/query") else 8192) or
+                            not 0 < length <= (1_000_000 if path0.endswith(("/query", "/camera_map")) else 8192) or
                             self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"):
                         raise ValueError("invalid bounded optical fit request")
                     body = self.rfile.read(length)
@@ -4693,6 +4697,10 @@ def make_handler(sessions: Sessions):
                             sessions.marble_photos.spectral_root))
                     if path0.endswith("/point_validate"):
                         return self._json(validate_point_kernel_model(
+                            archive_root, digest, request,
+                            sessions.marble_photos.spectral_root))
+                    if path0.endswith("/camera_map"):
+                        return self._json(map_point_kernel_camera(
                             archive_root, digest, request,
                             sessions.marble_photos.spectral_root))
                     if path0.endswith("/build"):

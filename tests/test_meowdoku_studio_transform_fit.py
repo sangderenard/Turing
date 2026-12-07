@@ -11,7 +11,8 @@ from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
                                            query_clear_sphere_model,
                                            build_point_kernel_model,
                                            point_model_for_object, point_models_for_object,
-                                           query_point_kernel_model, validate_point_kernel_model)
+                                           query_point_kernel_model, validate_point_kernel_model,
+                                           map_point_kernel_camera)
 
 
 @pytest.mark.parametrize("schema,rows", [
@@ -136,6 +137,14 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
                            "exit_direction_rms_rad": .01,
                            "optical_path_rms_m": .000001,
                            "phase_rms_cycles": .2}}), stderr="")
+        if request.get("action") == "camera_map":
+            assert request["record"] == record
+            assert request["run_folders"] == [str(folder)]
+            assert request["origin_local_m"] == [0, 0, -2]
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True,
+                "result": {"shell_hit": [True], "offsets": [0, 1],
+                           "exit_point_local_m": [[0, 0, 1]],
+                           "exit_direction_local": [[0, 0, 1]]}}), stderr="")
         if request.get("action") in ("query", "predict"):
             assert request["record"] == record
             assert request["run_folders"] == [str(folder)]
@@ -173,6 +182,11 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
         "side": "exit", "mode": "differential"}, tmp_path)
     assert len(differential["phase_space_jacobian"]) == 1
     assert differential["optical_path_delta_m"] == [.03]
+    camera = map_point_kernel_camera(tmp_path, digest, {
+        "model_id": model["id"], "origin_local_m": [0, 0, -2],
+        "direction_local": [[0, 0, 1]], "frequency_hz": [5e14]}, tmp_path)
+    assert camera["schema"] == "studio-point-camera-map-v1"
+    assert camera["exit_point_local_m"] == [[0, 0, 1]]
     quality = validate_point_kernel_model(tmp_path, digest, {
         "model_id": model["id"], "holdout_run": heldout}, tmp_path)
     assert quality["support_fraction"] == 1.0

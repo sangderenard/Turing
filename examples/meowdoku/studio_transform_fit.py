@@ -360,3 +360,45 @@ def validate_point_kernel_model(root: Path, digest: str, request: dict,
                                  result.get("phase_rms_cycles")))):
         raise ValueError("native held-out score is invalid")
     return result
+
+
+def map_point_kernel_camera(root: Path, digest: str, request: dict,
+                            spectral_root: Path) -> dict:
+    """Map a bounded camera image tile through the saved native shell model."""
+    if not isinstance(request, dict) or not isinstance(request.get("model_id"), str):
+        raise ValueError("select a saved point transport model")
+    record = json.loads(point_model_for_object(root, digest, request["model_id"]))
+    runs = record.get("source_runs")
+    if (not isinstance(runs, list) or not 1 <= len(runs) <= 64
+            or any(not isinstance(item, dict) or not isinstance(item.get("run"), str)
+                   or not _RUN.fullmatch(item["run"]) for item in runs)):
+        raise ValueError("point model has invalid scan provenance")
+    origin, directions, frequencies = (request.get(key) for key in
+                                       ("origin_local_m", "direction_local", "frequency_hz"))
+    if (not isinstance(directions, list) or not 1 <= len(directions) <= 256
+            or not isinstance(frequencies, list) or len(frequencies) != len(directions)
+            or not isinstance(origin, list) or len(origin) != 3
+            or any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in origin)
+            or any(not isinstance(row, list) or len(row) != 3 or any(
+                not isinstance(v, (int, float)) or not math.isfinite(v) for v in row)
+                for row in directions)
+            or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0
+                   for v in frequencies)):
+        raise ValueError("camera map needs 1..256 finite ray directions and frequencies")
+    result = _native_calibration({
+        "action": "camera_map", "record": record,
+        "run_folders": [str(Path(root) / digest / "runs" / item["run"]) for item in runs],
+        "origin_local_m": origin, "direction_local": directions,
+        "frequency_hz": frequencies}, spectral_root, timeout=120,
+        output_limit=8_000_000,
+        module="camera_designer.studio_boundary_point_lookup")["result"]
+    offsets = result.get("offsets")
+    if (not isinstance(offsets, list) or len(offsets) != len(directions) + 1
+            or offsets[0] != 0 or any(type(v) is not int or v < 0 for v in offsets)
+            or any(a > b for a, b in zip(offsets, offsets[1:]))
+            or offsets[-1] > 100000
+            or len(result.get("shell_hit", [])) != len(directions)
+            or len(result.get("exit_point_local_m", [])) != offsets[-1]
+            or len(result.get("exit_direction_local", [])) != offsets[-1]):
+        raise ValueError("native camera map returned invalid branch offsets")
+    return {"schema": "studio-point-camera-map-v1", **result}

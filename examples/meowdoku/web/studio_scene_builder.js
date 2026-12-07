@@ -378,7 +378,7 @@ export function studioBlackFeltMapper(lighting,materials){
 }
 
 // The same calls previously owned by the page, with explicit captured values.
-export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions,importedScene=null,opticsParts=null}) {
+export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions,importedScene=null,opticsParts=null,programmerMachine=null}) {
   const {ids,fixtureMaterialBase}=materials,control=id=>lighting.controls[id];
   const table=lighting.table??defaultStudioTable();
   const bounds=studioRoomBounds(Number(control('room-scale')||3),tableFloorDrop(table));
@@ -405,7 +405,7 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
     if(!r||(r.mount==='table'&&!table.enabled))return base;
     return base.concat(reliefFaces(r,r.mount==='table'?TABLE_TOP_Y:bounds.floorY,fixtureMaterialBase+STUDIO_RELIEF_MATERIAL_BASE,onPart));
   };
-  const programmerFaces=onPart=>control('stage-programmer-enabled')?stageProgrammerFaces(bounds,table,ids,onPart):[];
+  const programmerFaces=onPart=>control('stage-programmer-enabled')?stageProgrammerFaces(bounds,table,ids,onPart,programmerMachine):[];
   const goboFaces=onPart=>studioGoboFaces(lighting.gobos,ids,onPart);
   const lightStandFaces=offStage((fixtureRoles,onPart)=>{
     const state=lighting.lightStands;if(!state?.enabled)return [];
