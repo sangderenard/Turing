@@ -27,6 +27,7 @@ import { bindMarbleDriveInput } from "./marble_drive_input.js";
 import { MarbleChaseCamera, chaseViewMatrix } from "./marble_chase_camera.js";
 import { previewMotionAngle } from "./marble_preview_motion.js";
 import { createMarblePhoto, packMarblePhoto, photoCameraFromStudio, validatePhotoFocus, OBJECT_CENTER, studioFixtureWithEmissiveIds } from "./marble_photo.js";
+import {photoGeometryPolicy} from "./marble_geometry_policy.js";
 import {mountMarbleTriggerGrid} from "./marble_trigger_grid.js";
 import {pickStageProgrammer} from './marble_stage_programmer.js';
 import { createLiveRayView } from "./marble_live.js";
@@ -44,13 +45,14 @@ import { initCalibration } from "./marble_calibration.js";
 import { backdropFaces,tallMountedFabricLayer } from "./marble_backdrop.js";
 import {fabricWallMesh,fabricTableDrapePose,fabricCycloramaPose,fabricTableContact,fabricLayerRowConfiguration} from './marble_backdrop_fabric.js';
 import { setupStudioLighting, LIGHTING_PROFILE_FIELDS } from "./marble_studio_lighting.js";
+import {withManualLightingAims} from "./marble_lighting.js";
 import { STUDIO_LIGHTS } from "./marble_light_strengths.js";
 import { studioRoomBounds } from "./marble_room.js";
 import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio_table.js";
 import {lightStandPlacementWarnings} from "./marble_light_stand_settings.js";
 import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
-import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsPlacements,opticsPlacementBounds,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint,OPTICS_MOUNT_ROLES} from "./marble_optics_station.js";
+import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsGimbalScanPose,opticsPlacements,opticsPlacementBounds,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint,OPTICS_MOUNT_ROLES} from "./marble_optics_station.js";
 import {opticsWorldPoint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
@@ -139,6 +141,8 @@ function studioParticipatingMedium(saved=false,channel="exposure") {
 }
 const currentCameraOptions = (snapshot = false, {usePhotoCamera=true,timedExposure=false,channel='exposure'}={}) => ({
   ...studioPhotoCamera(!snapshot,{usePhotoCamera,channel}),
+  ...(!snapshot&&studioLighting?.optics?.getSelectedModelId?.()?{
+    opticalModelId:studioLighting.optics.getSelectedModelId(),sphereCoverage:'exact'}:{}),
   object_center_m: studioPhotoSubjectCenter(!snapshot,channel),
   object_rotation: studioSubjectTransform(!snapshot,channel).subjectRotation,
   fixtures: sceneForPhoto(!snapshot,{timedExposure,channel}),
@@ -1300,13 +1304,14 @@ function reportMass(geometry) {
 // (e.g. dead matte black) to judge a glass subject's own colour without
 // the room's own reflections dominating the photo.
 function studioRenderState(channel="studio") { return studioLighting?.renderState?.(channel) ?? null; }
+let opticalScanDisplayPose=null;
 function studioControlValue(id, channel="studio") {
   const state=studioRenderState(channel);
   return state ? state.controls[id] : $(id)?.type==="checkbox" ? $(id).checked : $(id)?.value;
 }
 // Capture actual page values; the shared builders do not read controls.
 function studioBuilderLighting(channel="studio") {
-  return studioRenderState(channel)??{
+  const lighting=studioRenderState(channel)??{
     controls:Object.fromEntries(LIGHTING_PROFILE_FIELDS.map(id=>[id,studioControlValue(id,channel)])),
     poses:studioLighting?.poses?.getState?.(),backdrops:studioLighting?.backdrops?.getState(),
     fixtureSizes:studioLighting?.fixtureSizes?.getState(),lightTools:studioLighting?.lightTools?.getState(),
@@ -1314,17 +1319,27 @@ function studioBuilderLighting(channel="studio") {
     gobos:studioLighting?.gobos?.getState(),lightStands:studioLighting?.lightStands?.getState(),shopLights:shopLightState(channel),
     opticsStation:studioLighting?.optics?.getState(),
   };
+  if(channel!=="studio"||!opticalScanDisplayPose)return lighting;
+  return {...lighting,
+    opticsStation:opticsGimbalScanPose(lighting.opticsStation,
+      opticalScanDisplayPose.jointYaw,opticalScanDisplayPose.jointPitch),
+    poses:opticalScanDisplayPose.tableAims?.length?withManualLightingAims(
+      lighting.poses,STUDIO_LIGHTS.map(light=>light.id),opticalScanDisplayPose.tableAims):lighting.poses};
 }
 // The light-table parts engine_toy exports (studio_parts.py), keyed by catalogue key.
 let opticsParts=new Map();
 let displayedOpticsEmitters=[];
 let nativeBeamPending='',nativeBeamReady='',nativeBeamReadyScene='',nativeBeamRetryAt=0,nativeBeamSegments=[];
 const nativeBeamSceneKey=()=>JSON.stringify([studioSceneRevision,objectKey,studioMarbleInWorld(),
+  studioLighting?.optics?.getSelectedModelId?.()??'',
   displayedOpticsEmitters.map(({id,position,direction,materialId})=>[
     id,position,direction,Array.from(tables.pbr.data.slice(materialId*16+8,materialId*16+11))])]);
 const nativeBeamSweep=()=>Math.floor(performance.now()/5000);
-async function studioNativeBeamPacket({rayBudget,seed,maxBounces}){
-  const builder=studioBuilderOptions('studio',false),lighting=builder.lighting,table=lighting.table;
+async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage='mesh',useMeasured=true,
+    stationOverride,lightAims,recordSourcePose=false}){
+  const poseOverride=lightAims===undefined?undefined:withManualLightingAims(
+    studioBuilderLighting('studio').poses,STUDIO_LIGHTS.map(light=>light.id),lightAims);
+  const builder=studioBuilderOptions('studio',false,stationOverride,poseOverride),lighting=builder.lighting,table=lighting.table;
   const fixture=buildStudioPhotoFixtures({...builder,rayOriginM:OBJECT_CENTER,
     shopEmissionProfiles,channel:'studio',includeOpticsReceiverCandidates:true,
     getOpticalRecord:id=>opticalControls?.sceneRecord(id)});
@@ -1332,18 +1347,30 @@ async function studioNativeBeamPacket({rayBudget,seed,maxBounces}){
     station:lighting.opticsStation,catalogue:opticsParts,
     bounds:studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table)),
     table,unitM:builder.subject.unitM,rayOriginM:OBJECT_CENTER});
-  const prepared=await prepareObjectSnapshot(captureObjectSnapshot());
+  const modelId=useMeasured?studioLighting?.optics?.getSelectedModelId?.():'';
+  let prepared,digest=null;
+  if(modelId){
+    digest=await saveObject();
+    prepared=savedObjectSnapshot;
+    if(!prepared||prepared.digest!==digest)throw Error('Saved calibration object is unavailable');
+    sphereCoverage='exact';
+  }else prepared=await prepareObjectSnapshot(captureObjectSnapshot());
   const center=builder.subject.subjectCenter.map((v,i)=>OBJECT_CENTER[i]+v*builder.subject.unitM);
-  return packMarblePhoto(prepared.geometry,null,{
-    objectSnapshot:prepared.value,fixtures:studioFixtureWithEmissiveIds(solved),object_center_m:center,
+  return packMarblePhoto(prepared.geometry,digest,{
+    ...(modelId?{opticalModelId:modelId}:{objectSnapshot:prepared.value}),
+    fixtures:studioFixtureWithEmissiveIds(solved),object_center_m:center,
     object_rotation:builder.subject.subjectRotation,gimbal_pose:builder.subject.gimbalPose,
     camera:studioPhotoCamera(false,{usePhotoCamera:false}).camera,cameraVisible:false,
     surfaceTransport:'studio-pbr-mixture-v1',cameraEstimator:'native-t5',
     participatingMedium:studioParticipatingMedium(false,'studio'),
+    ...(recordSourcePose?{sourcePose:{schema:'studio-source-pose-v1',
+      lighting_poses:lighting.poses,optics_station:lighting.opticsStation}}:{}),
+    sphereCoverage,
     emitterSampling:{version:1,ray_budget:rayBudget,seed,refresh_each_sweep:false},
     maxBounces,bounceMode:'manual',seconds:.1,exposureSubsteps:1});
 }
 async function updateNativeBeams(){
+  if(opticalScanDisplayPose)return;
   const sceneKey=nativeBeamSceneKey(),sweep=nativeBeamSweep(),key=JSON.stringify([sceneKey,sweep]);
   if(key===nativeBeamReady||nativeBeamPending||performance.now()<nativeBeamRetryAt||
      $('live-rays')?.checked||!displayedOpticsEmitters.length||!lastStudioFrame||
@@ -1372,12 +1399,16 @@ async function loadGimbalOpticalTransform(){
   if(!response.ok)throw Error(result.error||`Archive load HTTP ${response.status}`);
   return result;
 }
-async function scanGimbalOpticalTransform(){
+async function scanGimbalOpticalTransform(pose){
   if(!studioMarbleInWorld()||!studioSubjectTransform(false,'studio').gimbalPose)
     throw Error('Seat the saved object in its powered Machine gimbal first');
+  const stationOverride=pose===undefined?undefined:opticsGimbalScanPose(
+    opticsStationState('studio'),pose.jointYaw,pose.jointPitch);
   await saveObject();
   const seed=crypto.getRandomValues(new Uint32Array(1))[0]&0x7fffffff;
-  const packet=await studioNativeBeamPacket({rayBudget:8192,seed,maxBounces:16});
+  const coverage=photoGeometryPolicy(document).sphereCoverage;
+  const packet=await studioNativeBeamPacket({rayBudget:8192,seed,maxBounces:16,sphereCoverage:coverage,
+    useMeasured:false,stationOverride,lightAims:pose?.tableAims,recordSourcePose:true});
   const response=await fetch('/api/studio/optical_transform/scan',{method:'POST',credentials:'same-origin',
     headers:{'Content-Type':'application/octet-stream','X-Studio-Subject-Present':'true'},
     body:packet,signal:AbortSignal.timeout(100000)});
@@ -1386,8 +1417,45 @@ async function scanGimbalOpticalTransform(){
     throw Error(result.error||`Native scan HTTP ${response.status}`);
   return result;
 }
+async function previewGimbalOpticalScanPose(pose){
+  opticalScanDisplayPose=pose;
+  nativeBeamSegments=[];
+  rebuildTable();
+  // Let the existing Studio frame draw this exact Machine pose before its native scan starts.
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+}
+function finishGimbalOpticalScanPreview(){
+  if(!opticalScanDisplayPose)return;
+  opticalScanDisplayPose=null;
+  nativeBeamSegments=[];nativeBeamReady='';nativeBeamReadyScene='';
+  rebuildTable();
+}
+async function fitGimbalOpticalTransform(runs,knotWavelengthsNm){
+  const digest=await saveObject();
+  const response=await fetch('/api/studio/optical_transform/fit',{
+    method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({object_digest:digest,runs,knot_wavelengths_nm:knotWavelengthsNm}),
+    signal:AbortSignal.timeout(125000)});
+  const result=await response.json();
+  if(!response.ok||result.ok!==true||!result.model)
+    throw Error(result.error||`Native fit HTTP ${response.status}`);
+  return result.model;
+}
+async function buildGimbalPointKernel(runs,settings){
+  const digest=await saveObject();
+  const response=await fetch('/api/studio/optical_transform/build',{
+    method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({object_digest:digest,runs,...settings}),
+    signal:AbortSignal.timeout(125000)});
+  const result=await response.json();
+  if(!response.ok||result.ok!==true||!result.model)
+    throw Error(result.error||`Native point model HTTP ${response.status}`);
+  return result.model;
+}
 function opticsStationState(channel="studio") {
-  return studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
+  const station=studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
+  return channel==="studio"&&opticalScanDisplayPose?opticsGimbalScanPose(station,
+    opticalScanDisplayPose.jointYaw,opticalScanDisplayPose.jointPitch):station;
 }
 function fieldSceneKey({saved=false}={}) {
   if($("preview-engine").value!=="visual"||$("preview-motion").value!=="off"||!$("inertia-lock").checked||
@@ -1436,14 +1504,17 @@ function fieldMaterialRows() {
   }
   return {data,stride,lookupData:fieldMaterialProjection.lookupData};
 }
-function studioBuilderOptions(channel="studio",saved=false) {
-  const lighting=studioBuilderLighting(channel);
+function studioBuilderOptions(channel="studio",saved=false,stationOverride,poseOverride) {
+  const current=studioBuilderLighting(channel);
+  const lighting=stationOverride===undefined&&poseOverride===undefined?current:{...current,
+    opticsStation:stationOverride??current.opticsStation,poses:poseOverride??current.poses};
   const preview=channel==='studio'||(fabricMotion&&
     JSON.stringify(lighting.backdrops?.[fabricMotion.index])===JSON.stringify(studioLighting?.backdrops?.getState()?.[fabricMotion.index])&&
     JSON.stringify(lighting.table)===JSON.stringify(studioTableState('studio'))&&
     Number(lighting.controls['backdrop-layers'])===Number(studioControlValue('backdrop-layers','studio')));
   const scene=sceneGeometry(channel);
-  return {lighting,subject:studioSubjectTransform(saved,channel),geometrySubject:studioSubjectTransform(false,channel),
+  return {lighting,subject:studioSubjectTransform(saved,channel,stationOverride),
+    geometrySubject:studioSubjectTransform(false,channel,stationOverride),
     materials:{ids,fixtureMaterialBase:FIXTURE_MAT_BASE,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record}},
     fabricPositions:preview?fabricPositions:undefined,opticsParts,
     importedScene:scene?{...scene,digest:importedSceneAsset.digest,mode:$('scene-placement').value}:null};
@@ -1476,12 +1547,12 @@ function mountStageProgrammer() {
   $('stage-programmer-close').addEventListener('click',close);
   dialog.addEventListener('close',()=>{rackHome.before(rack);mixerHome.before(mixer);});
 }
-function studioSubjectTransform(saved = false, channel = saved ? "exposure" : "studio") {
+function studioSubjectTransform(saved = false, channel = saved ? "exposure" : "studio", stationOverride) {
   const radiusMm = saved && savedPhotoRadius !== null ? savedPhotoRadius * 1000 : Number($("radius-mm").value);
   const table=studioTableState(channel);
   const transform=studioScaleTransform(studioRenderState(channel)?.scale ?? studioLighting?.scale?.getState() ?? defaultStudioScale(),radiusMm,table.enabled,table.relief);
   transform.subjectRotation=[[1,0,0],[0,1,0],[0,0,1]];
-  const station=opticsStationState(channel);
+  const station=stationOverride===undefined?opticsStationState(channel):stationOverride;
   if(station&&opticsParts.size){
     const seat=opticsSubjectSeat(station,opticsParts,{bounds:studioRoomBounds(studioRoomScale(channel),studioFloorDrop(channel)),table,unitM:transform.unitM});
     if(seat){transform.subjectCenter=seat.center;transform.subjectRotation=seat.rotation;
@@ -3324,6 +3395,10 @@ async function boot() {
       getSubjectInSeat:()=>studioInventory?.objectFor('studio/subject').placement.custody==='placed',
       loadOpticalTransform:loadGimbalOpticalTransform,
       scanOpticalTransform:scanGimbalOpticalTransform,
+      previewOpticalScanPose:previewGimbalOpticalScanPose,
+      finishOpticalScanPreview:finishGimbalOpticalScanPreview,
+      fitOpticalTransform:fitGimbalOpticalTransform,
+      buildPointKernel:buildGimbalPointKernel,
       validateShopPlacement:profile=>{
         const subject=studioScaleTransform(profile.scale,Number($("radius-mm").value),profile.table.enabled);
         studioShopLightGeometry(profile.shopLights,ids,shopLightEmitterAllocations(profile.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS),{

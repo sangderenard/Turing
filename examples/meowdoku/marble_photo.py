@@ -947,6 +947,41 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
             raise PhotoError("gimbal_pose must contain finite JSON") from None
         if len(encoded_pose) > 8192:
             raise PhotoError("gimbal_pose exceeds 8 KiB")
+    source_pose = value.get("source_pose")
+    if source_pose is not None:
+        lighting_poses = source_pose.get("lighting_poses") if isinstance(source_pose, dict) else None
+        optics_station = source_pose.get("optics_station") if isinstance(source_pose, dict) else None
+        if (not isinstance(source_pose, dict)
+                or set(source_pose) != {"schema", "lighting_poses", "optics_station"}
+                or source_pose["schema"] != "studio-source-pose-v1"
+                or not isinstance(lighting_poses, dict)
+                or lighting_poses.get("version") != 1
+                or not isinstance(lighting_poses.get("poses"), list)
+                or not 2 <= len(lighting_poses["poses"]) <= 64
+                or any(not any(isinstance(pose, dict) and pose.get("id") == light
+                               for pose in lighting_poses["poses"])
+                       for light in ("table-left", "table-right"))
+                or not isinstance(optics_station, dict)
+                or optics_station.get("version") != 1
+                or not isinstance(optics_station.get("parts"), list)
+                or not 1 <= len(optics_station["parts"]) <= 32
+                or not any(isinstance(part, dict) and part.get("id") == "subject-gimbal"
+                           and part.get("part") == "gimbal-mount" and part.get("enabled") is True
+                           for part in optics_station["parts"])
+                or fixtures is None or gimbal_pose is None):
+            raise PhotoError("source_pose needs the Studio fixture and Machine pose records")
+        try:
+            encoded_source_pose = json.dumps(source_pose, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise PhotoError("source_pose must contain finite JSON") from None
+        if len(encoded_source_pose) > 16384:
+            raise PhotoError("source_pose exceeds 16 KiB")
+        held = next(part for part in optics_station["parts"]
+                    if isinstance(part, dict) and part.get("id") == "subject-gimbal"
+                    and part.get("part") == "gimbal-mount" and part.get("enabled") is True)
+        if (gimbal_pose.get("yawDegrees") != held.get("jointYaw", 0)
+                or gimbal_pose.get("pitchDegrees") != held.get("jointPitch", 0)):
+            raise PhotoError("source_pose and Machine gimbal angles disagree")
     rotation_matrix = np.asarray(object_rotation, np.float64)
     if (not np.allclose(rotation_matrix @ rotation_matrix.T, np.eye(3), atol=1e-5)
             or not np.isclose(np.linalg.det(rotation_matrix), 1, atol=1e-5)):
@@ -989,6 +1024,7 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         "object_center_m": object_center_m,
         **({"object_rotation": object_rotation} if "object_rotation" in value else {}),
         **({"gimbal_pose": gimbal_pose} if gimbal_pose is not None else {}),
+        **({"source_pose": source_pose} if source_pose is not None else {}),
         "camera": camera, "checker": checker, "lights": lights,
         # "room" is disabled for now: a real floor+wall corner with the
         # checker_target's calibration-target reflectance (0.92 white /
@@ -1350,7 +1386,8 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     return config, seconds
 
 
-def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict, float]:
+def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT, *,
+                  optical_model_root: Path | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict, float]:
     if len(raw) > MAX_UPLOAD_BYTES:
         raise PhotoError("marble photo upload exceeds byte limit", 413)
     if len(raw) < 16 or raw[:4] != b"MRP1":
@@ -1488,6 +1525,23 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
             config["light_field_grid_size"] = receipt["dimensions"][0]
     except (ValueError, KeyError, TypeError) as exc:
         raise PhotoError(str(exc)) from exc
+    if "optical_model_id" in request:
+        if snapshot is not None or optical_model_root is None or config["sphere_coverage"] != "exact":
+            raise PhotoError("A measured optical model needs its saved exact-sphere object")
+        from .studio_transform_fit import model_for_object
+        try:
+            model_id = request["optical_model_id"]
+            if not isinstance(model_id, str):
+                raise ValueError("select a saved optical model")
+            record = json.loads(model_for_object(optical_model_root, saved["digest"], model_id))
+            if spheres is None or len(spheres["spheres"]) != 1:
+                raise ValueError("measured optical model needs one exact saved sphere")
+        except FileNotFoundError as exc:
+            raise PhotoError("saved optical model unavailable", 404) from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PhotoError(str(exc)) from exc
+        config["calibrated_sphere_index"] = record
+        config["calibrated_model_id"] = model_id
     return positions.copy().reshape(count, 3, 3), ids.astype(np.int32), pbr, config, seconds
 
 
@@ -1891,8 +1945,10 @@ class PhotoJobs:
             raise PhotoError(receipt.get("error", "Geometry validation failed"), status)
         return receipt["geometry_stats"]
 
-    def start(self, raw: bytes, saved_objects, *, owners=(), client_bridge=None, bridge_url=None, bridge_ca=None) -> dict:
-        vertices, ids, pbr, config, seconds = decode_upload(raw, saved_objects, self.spectral_root)
+    def start(self, raw: bytes, saved_objects, *, owners=(), client_bridge=None, bridge_url=None, bridge_ca=None,
+              optical_model_root: Path | None = None) -> dict:
+        vertices, ids, pbr, config, seconds = decode_upload(
+            raw, saved_objects, self.spectral_root, optical_model_root=optical_model_root)
         if config.get("client_intersections") and (not owners or client_bridge is None or not bridge_url):
             raise PhotoError("Authenticated client work bridge is unavailable",503)
         self.directory.mkdir(parents=True, exist_ok=True)

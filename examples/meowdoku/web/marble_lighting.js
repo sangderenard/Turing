@@ -64,6 +64,23 @@ export function resolveLightingPoses(state, expectedIds, target = [0,0,0]) {
   });
 }
 
+/** Pose existing fixtures for one scan without changing their authored controls. */
+export function withManualLightingAims(state, expectedIds, aims) {
+  const posed=validateLightingPoseState(state,expectedIds);
+  if(!Array.isArray(aims)||aims.length<1||aims.length>expectedIds.length)
+    fail('scan needs identified fixture aims');
+  const used=new Set();
+  for(const aim of aims){
+    const index=expectedIds.indexOf(aim?.id);
+    if(index<0||used.has(aim.id))fail('scan aim names an absent or repeated fixture');
+    used.add(aim.id);
+    posed.poses[index]={...posed.poses[index],
+      yaw:number(aim.yaw,-180,180,'scan yaw'),
+      pitch:number(aim.pitch,-90,90,'scan pitch'),aimAtSubject:false};
+  }
+  return validateLightingPoseState(posed,expectedIds);
+}
+
 export function createLightingPoseControls(container, initialPoses, onChange = () => {}, {validateChange = () => {}} = {}) {
   let state = createLightingPoseState(initialPoses);
   const ids = state.poses.map(p => p.id);

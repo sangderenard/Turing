@@ -1,0 +1,170 @@
+"""The gimbal fit keeps native point graph ownership and scan provenance."""
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
+                                           model_for_object, models_for_object,
+                                           query_clear_sphere_model,
+                                           build_point_kernel_model,
+                                           point_model_for_object, point_models_for_object,
+                                           query_point_kernel_model)
+
+
+@pytest.mark.parametrize("schema,rows", [
+    ("studio-boundary-points-graph-v2",
+     b'{"entrance_points":[[0,0,-1]],"exit_points":[[0,0,1]],"edges":[[0,0]]}\n'),
+    ("studio-boundary-point-edges-v3",
+     b'{"entrance_point_local_m":[0,0,-1],"exit_point_local_m":[0,0,1],"entrance_observation":0,"exit_observation":1,"source_root":0}\n'),
+])
+def test_gimbal_fit_verifies_points_and_saves_immutable_coefficients(tmp_path, monkeypatch, schema, rows):
+    digest = "a" * 64
+    run = "1796620000000-" + "b" * 32
+    folder = tmp_path / digest / "runs" / run
+    folder.mkdir(parents=True)
+    (folder / "transform-rows.jsonl").write_bytes(rows)
+    manifest = {"schema": "studio-object-native-history-v1",
+                "receipt": {"object_digest": digest, "scene_digest": "c" * 64,
+                            "gimbal_pose": {"yaw_deg": 0},
+                            "boundary": {"exact_sphere_radius_m": .01}},
+                "transform": {"schema": schema,
+                              "file": "transform-rows.jsonl", "bytes": len(rows),
+                              "sha256": hashlib.sha256(rows).hexdigest()}}
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    record = {"schema": "studio-clear-sphere-index-v1", "object_digest": digest,
+              "sphere_radius_m": .01, "boundary_radius_m": .011,
+              "frequency_hz": [4.6e14, 6.6e14], "n_real": [1.48, 1.52],
+              "measurements": 32, "holdout": {"exit_point_rms_m": 1e-6},
+              "source_runs": [{"run": run, "scene_digest": "c" * 64,
+                               "gimbal_pose": {"yaw_deg": 0},
+                               "manifest_sha256": hashlib.sha256(
+                                   (folder / "manifest.json").read_bytes()).hexdigest()}]}
+
+    def native_fit(command, **kwargs):
+        request = json.loads(Path(command[-1]).read_text())
+        if request.get("action") == "view":
+            assert request["record"] == record
+            assert request["direction_local"] == [[0, 0, 1]]
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "ok": True, "object_digest": digest, "valid": [True],
+                "glass_hit": [True], "exit_point_local_m": [[0, 0, .011]],
+                "exit_direction_local": [[0, 0, 1]]}), stderr="")
+        assert request == {"run_folders": [str(folder)],
+                           "knot_wavelengths_nm": [450, 650]}
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True,
+                                                                  "record": record}), stderr="")
+
+    monkeypatch.setattr("meowdoku.studio_transform_fit.subprocess.run", native_fit)
+    request = {"runs": [run], "knot_wavelengths_nm": [450, 650]}
+    model = fit_clear_sphere_model(tmp_path, digest, request, tmp_path)
+    assert model["record"] == record
+    assert models_for_object(tmp_path, digest) == [model]
+    assert json.loads(model_for_object(tmp_path, digest, model["id"])) == record
+    view = query_clear_sphere_model(tmp_path, digest, {"model_id": model["id"],
+        "origin_local_m": [0, 0, -.03], "direction_local": [[0, 0, 1]],
+        "frequency_hz": [5e14]}, tmp_path)
+    assert view["valid"] == [True]
+    assert view["exit_point_local_m"] == [[0, 0, .011]]
+    assert fit_clear_sphere_model(tmp_path, digest, request, tmp_path) == model
+    with pytest.raises(ValueError, match="does not belong"):
+        fit_clear_sphere_model(tmp_path, "d" * 64, request, tmp_path)
+    (folder / "transform-rows.jsonl").write_bytes(rows + b"tampered")
+    with pytest.raises(ValueError, match="checksum"):
+        fit_clear_sphere_model(tmp_path, digest, request, tmp_path)
+
+
+def test_gimbal_fit_refuses_missing_point_graph(tmp_path):
+    digest = "a" * 64
+    run = "1796620000000-" + "b" * 32
+    folder = tmp_path / digest / "runs" / run
+    folder.mkdir(parents=True)
+    (folder / "manifest.json").write_text(json.dumps({
+        "schema": "studio-object-native-history-v1",
+        "receipt": {"object_digest": digest},
+        "transform": {"schema": "studio-boundary-input-to-exit-points-v1"}}))
+    with pytest.raises(ValueError, match="entrance and exit point graphs"):
+        fit_clear_sphere_model(tmp_path, digest, {"runs": [run],
+                                                    "knot_wavelengths_nm": [450, 650]}, tmp_path)
+
+
+def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatch):
+    digest = "a" * 64
+    run = "1796620000000-" + "b" * 32
+    folder = tmp_path / digest / "runs" / run
+    folder.mkdir(parents=True)
+    rows = (b'{"entrance_point_local_m":[0,0,-1],"exit_point_local_m":[0,0,1],'
+            b'"entrance_observation":0,"exit_observation":1,"source_root":0}\n')
+    (folder / "transform-rows.jsonl").write_bytes(rows)
+    manifest = {"schema": "studio-object-native-history-v1",
+                "receipt": {"object_digest": digest, "scene_digest": "c" * 64,
+                            "gimbal_pose": {"yaw_deg": 0}},
+                "transform": {"schema": "studio-boundary-point-edges-v3",
+                              "file": "transform-rows.jsonl", "bytes": len(rows),
+                              "sha256": hashlib.sha256(rows).hexdigest()}}
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    settings = {"point_width_m": .0015, "direction_width_rad": .08,
+                "relative_frequency_width": .02, "neighbors": 16, "support_radius": 2.0}
+    record = {"schema": "studio-boundary-point-kernel-v1", "object_digest": digest,
+              "source_runs": [{"run": run, "scene_digest": "c" * 64,
+                               "gimbal_pose": {"yaw_deg": 0},
+                               "manifest_sha256": hashlib.sha256(
+                                   (folder / "manifest.json").read_bytes()).hexdigest()}],
+              "measured_edges": 1, "entrance_states": 1,
+              "differential_probe": {"sampled_edges": 1, "supported_edges": 0},
+              **settings}
+
+    def native_build(command, **kwargs):
+        assert command[-2] == "camera_designer.studio_boundary_point_lookup"
+        request = json.loads(Path(command[-1]).read_text())
+        if request.get("action") in ("query", "predict"):
+            assert request["record"] == record
+            assert request["run_folders"] == [str(folder)]
+            assert request["point_local_m"] == [[0, 0, -1]]
+            assert request["side"] == "exit"
+            result = {"offsets": [0, 1],
+                    "exit_point_local_m": [[0, 0, 1]],
+                    "exit_direction_local": [[0, 0, 1]]}
+            if request["action"] == "predict":
+                result["phase_space_jacobian"] = [
+                    [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]]
+                result["optical_path_delta_m"] = [.03]
+                result["optical_path_fit_rms_m"] = [1e-6]
+                result["phase_fit_rms_cycles"] = [1.7]
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "ok": True, "result": result}), stderr="")
+        assert request == {"run_folders": [str(folder)], **settings}
+        return SimpleNamespace(returncode=0,
+                               stdout=json.dumps({"ok": True, "record": record}), stderr="")
+
+    monkeypatch.setattr("meowdoku.studio_transform_fit.subprocess.run", native_build)
+    request = {"runs": [run], **settings}
+    model = build_point_kernel_model(tmp_path, digest, request, tmp_path)
+    assert point_models_for_object(tmp_path, digest) == [model]
+    assert json.loads(point_model_for_object(tmp_path, digest, model["id"])) == record
+    assert build_point_kernel_model(tmp_path, digest, request, tmp_path) == model
+    queried = query_point_kernel_model(tmp_path, digest, {
+        "model_id": model["id"], "point_local_m": [[0, 0, -1]],
+        "direction_local": [[0, 0, 1]], "frequency_hz": [5e14],
+        "side": "exit"}, tmp_path)
+    assert queried["exit_point_local_m"] == [[0, 0, 1]]
+    differential = query_point_kernel_model(tmp_path, digest, {
+        "model_id": model["id"], "point_local_m": [[0, 0, -1]],
+        "direction_local": [[0, 0, 1]], "frequency_hz": [5e14],
+        "side": "exit", "mode": "differential"}, tmp_path)
+    assert len(differential["phase_space_jacobian"]) == 1
+    assert differential["optical_path_delta_m"] == [.03]
+    model_path = tmp_path / digest / "models" / (model["id"] + ".json")
+    original_model = model_path.read_bytes()
+    model_path.write_bytes(original_model + b" ")
+    assert point_models_for_object(tmp_path, digest) == []
+    with pytest.raises(ValueError, match="checksum"):
+        point_model_for_object(tmp_path, digest, model["id"])
+    model_path.write_bytes(original_model)
+    with pytest.raises(FileNotFoundError):
+        build_point_kernel_model(tmp_path, "d" * 64, request, tmp_path)
+    (folder / "transform-rows.jsonl").write_bytes(rows + b"tampered")
+    with pytest.raises(ValueError, match="checksum"):
+        build_point_kernel_model(tmp_path, digest, request, tmp_path)

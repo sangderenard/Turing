@@ -212,6 +212,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   const faces = [...geometry.interior, ...geometry.glass];
   const config = {
     object_digest: objectDigest,
+    ...(options.opticalModelId ? {optical_model_id: options.opticalModelId} : {}),
     exposure_seconds: options.seconds ?? 30,
     exposure_substeps: options.exposureSubsteps ?? Math.ceil((options.seconds ?? 30)*60),
     oversampling: options.oversampling ?? 1,
@@ -228,6 +229,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
     object_center_m: options.object_center_m ?? OBJECT_CENTER,
     ...(options.object_rotation ? {object_rotation: options.object_rotation} : {}),
     ...(options.gimbal_pose ? {gimbal_pose: options.gimbal_pose} : {}),
+    ...(options.sourcePose ? {source_pose: structuredClone(options.sourcePose)} : {}),
     camera: {
       resolution: options.resolution ?? 256,
       eye_m: [0, 0, 0.07], target_m: [0, 0, 0.18],

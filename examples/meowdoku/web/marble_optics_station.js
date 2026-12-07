@@ -45,6 +45,18 @@ export function opticsSubjectSeat(value,catalogue,placement){
     gimbalPose:{...placed.gimbalPose,heldObjectOffsetDegrees:degrees}};
 }
 
+/** A scan poses the declared Machine joints without changing the authored station. */
+export function opticsGimbalScanPose(value,jointYaw,jointPitch){
+  const state=validateOpticsStation(value);
+  if(![jointYaw,jointPitch].every(angle=>finite(angle)&&angle>=-180&&angle<=180))
+    throw Error('Gimbal scan angles must be finite degrees from -180 to 180');
+  const index=state.parts.findIndex(part=>part.id==='subject-gimbal'&&part.part==='gimbal-mount'&&part.enabled);
+  if(index<0)throw Error('Seat the object in its enabled Machine gimbal before scanning');
+  const parts=state.parts.map(part=>({...part}));
+  parts[index]={...parts[index],jointYaw,jointPitch};
+  return {...state,parts};
+}
+
 /** Structure only; catalogue membership is checked where the catalogue is. */
 export function validateOpticsStation(value){
   if(value===undefined)return defaultOpticsStation();
@@ -540,11 +552,16 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null}={}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,previewOpticalScanPose=null,finishOpticalScanPreview=null,fitOpticalTransform=null,buildPointKernel=null}={}){
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
-  let archiveOpen=false,archiveData=null,archiveSelected='',archiveMessage='Load the held object’s saved transport runs.';
+  let archiveOpen=false,archiveData=null,archiveSelected='',modelSelected='',archiveMessage='Load the held object’s saved transport runs.';
+  let fitKnots='450, 550, 650',fitRuns=new Set(),pointRuns=new Set();
+  const pointGraph=run=>['studio-boundary-points-graph-v2','studio-boundary-point-edges-v3'].includes(run.transform?.schema);
+  const sphereFitRun=run=>pointGraph(run)&&Boolean(run.receipt?.boundary?.exact_sphere_radius_m);
+  const pointSettings={point_width_m:0.0015,direction_width_rad:0.08,
+    relative_frequency_width:0.02,neighbors:16,support_radius:2};
   const el=(tag,id,text)=>{const n=doc.createElement(tag);if(id){n.id=id;owned.add(id);}if(text)n.textContent=text;return n;};
   const benchLabel=el('label');const bench=el('input','optics-bench-enabled');bench.type='checkbox';
   benchLabel.append(bench,' Optics bench in the front-left corner (parts wait here)');
@@ -730,37 +747,190 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         load.addEventListener('click',async()=>{
           info.textContent='Loading saved transport runs…';
           try{archiveData=await loadOpticalTransform();archiveSelected=archiveData.runs?.[0]?.run??'';
-            archiveMessage=`${archiveData.runs.length} saved native run(s) for ${archiveData.object_digest.slice(0,12)} · coverage ${archiveData.coverage}.`;render();}
+            if(modelSelected&&!archiveData.models?.some(model=>model.id===modelSelected))modelSelected='';
+            fitRuns=new Set(archiveData.runs?.filter(sphereFitRun).map(run=>run.run));
+            pointRuns=new Set(archiveData.runs?.filter(pointGraph).map(run=>run.run));
+            archiveMessage=`${archiveData.runs.length} saved native run(s) for ${archiveData.object_digest.slice(0,12)} · coverage ${archiveData.coverage}.`;render();onChange();}
           catch(error){archiveMessage=`Load failed: ${error.message}`;info.textContent=archiveMessage;}
         });archive.append(load);
         const scan=el('button',`${prefix}-transform-scan`,'Save scan from placed lights');scan.type='button';
         scan.disabled=!scanOpticalTransform||!getSubjectInSeat();
         scan.addEventListener('click',async()=>{
-          scan.disabled=true;info.textContent='Tracing the powered table lights through the held object…';
+          scan.disabled=true;batch.disabled=true;info.textContent='Tracing the powered table lights through the held object…';
           try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
             const saved=archiveData.runs.find(run=>run.run===archiveSelected);
-            archiveMessage=`Saved ${saved?.transform?.rows??0} entrance records with ${saved?.transform?.exit_points??0} associated exit points. Coverage is not assessed.`;render();}
-          catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
+            if(saved&&sphereFitRun(saved))fitRuns.add(saved.run);
+            if(saved&&pointGraph(saved))pointRuns.add(saved.run);
+            archiveMessage=`Saved ${saved?.transform?.entrance_points??saved?.transform?.rows??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??saved?.transform?.exit_points??0} links. ${saved?.transform?.preentry_occluded_roots??0} source roots hit fixtures before reaching the boundary; reseat the held object to scan past them. Full coverage is not yet assessed.`;render();}
+          catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;batch.disabled=false;}
         });archive.append(scan);
+        const scanGrid=el('div');scanGrid.className='wide';
+        const yawLabel=el('label',null,'Machine yaw scan angles (deg)'),yawAngles=el('input',`${prefix}-scan-yaw`);
+        const pitchLabel=el('label',null,'Machine pitch scan angles (deg)'),pitchAngles=el('input',`${prefix}-scan-pitch`);
+        const leftLabel=el('label',null,'Left table light aims (yaw,pitch; …)'),leftAims=el('input',`${prefix}-scan-left-aim`);
+        const rightLabel=el('label',null,'Right table light aims (yaw,pitch; …)'),rightAims=el('input',`${prefix}-scan-right-aim`);
+        yawAngles.type=pitchAngles.type='text';
+        leftAims.type=rightAims.type='text';
+        leftAims.placeholder=rightAims.placeholder='Blank keeps the placed aim';
+        yawAngles.value=String(p.jointYaw??0);pitchAngles.value=String(p.jointPitch??0);
+        yawLabel.append(yawAngles);pitchLabel.append(pitchAngles);
+        leftLabel.append(leftAims);rightLabel.append(rightAims);
+        const batch=el('button',`${prefix}-transform-batch`,'Scan selected gimbal poses');batch.type='button';
+        batch.disabled=!scanOpticalTransform||!getSubjectInSeat();
+        batch.addEventListener('click',async()=>{
+          const parse=(field)=>{
+            const values=field.value.split(',').map(value=>value.trim());
+            if(!values.length||values.some(value=>value===''||!Number.isFinite(Number(value))||Math.abs(Number(value))>180))
+              throw Error('Enter comma-separated Machine angles from -180 to 180 degrees');
+            return [...new Set(values.map(Number))];
+          };
+          const parseAims=(field,id)=>{
+            if(!field.value.trim())return [null];
+            return field.value.split(';').map(item=>{
+              const pair=item.split(',').map(value=>value.trim());
+              if(pair.length!==2||pair.some(value=>value===''||!Number.isFinite(Number(value))))
+                throw Error(`${id}: enter yaw,pitch pairs separated by semicolons`);
+              const [yaw,pitch]=pair.map(Number);
+              if(Math.abs(yaw)>180||Math.abs(pitch)>90)
+                throw Error(`${id}: yaw must be -180..180 and pitch -90..90 degrees`);
+              return {id,yaw,pitch};
+            });
+          };
+          const savedRuns=[];
+          try{
+            const yaws=parse(yawAngles),pitches=parse(pitchAngles);
+            const left=parseAims(leftAims,'table-left'),right=parseAims(rightAims,'table-right');
+            const total=yaws.length*pitches.length*left.length*right.length;
+            if(total>24)throw Error('A native scan batch may contain at most 24 combined poses');
+            batch.disabled=true;scan.disabled=true;
+            for(const yaw of yaws)for(const pitch of pitches)for(const a of left)for(const b of right){
+              info.textContent=`Native scan ${savedRuns.length+1}/${total}: Machine yaw ${yaw}°, pitch ${pitch}°${a||b?' · table light aim sweep':''}…`;
+              const tableAims=[a,b].filter(Boolean);
+              const pose={jointYaw:yaw,jointPitch:pitch,...(tableAims.length?{tableAims}:{})};
+              await previewOpticalScanPose?.(pose);
+              const result=await scanOpticalTransform(pose);
+              savedRuns.push(result.archive_run);
+            }
+            archiveData=await loadOpticalTransform();
+            const scanned=archiveData.runs.filter(run=>savedRuns.includes(run.run));
+            for(const run of scanned.filter(pointGraph))pointRuns.add(run.run);
+            const links=scanned.reduce((sum,run)=>sum+(run.transform?.edges??0),0);
+            archiveMessage=`Saved ${savedRuns.length} native scans with ${links} entrance-to-exit point links across the selected Machine gimbal and table-light aims. The authored poses were left in place; reseat the held object for regions blocked by the ring or screws.`;
+            render();
+          }catch(error){
+            archiveMessage=`Gimbal batch stopped after ${savedRuns.length} saved scan(s): ${error.message}`;
+            info.textContent=archiveMessage;batch.disabled=false;scan.disabled=false;
+          }finally{finishOpticalScanPreview?.();}
+        });
+        scanGrid.append(yawLabel,pitchLabel,leftLabel,rightLabel,batch);archive.append(scanGrid);
         if(archiveData?.runs?.length){
+          if(buildPointKernel){
+            const pointBox=el('details');pointBox.className='wide';
+            pointBox.append(el('summary',null,'Measured entrance → exit point model'));
+            let build;
+            for(const run of archiveData.runs.filter(pointGraph)){
+              const label=el('label');const check=el('input');check.type='checkbox';check.checked=pointRuns.has(run.run);
+              check.addEventListener('change',()=>{if(check.checked)pointRuns.add(run.run);else pointRuns.delete(run.run);if(build)build.disabled=!pointRuns.size;});
+              label.append(check,doc.createTextNode(` ${run.run} · ${run.transform?.edges??0} linked points`));pointBox.append(label);
+            }
+            for(const [key,title,step] of [
+              ['point_width_m','Entrance point width (m)','0.0001'],
+              ['direction_width_rad','Direction width (rad)','0.01'],
+              ['relative_frequency_width','Relative frequency width','0.01'],
+              ['neighbors','Neighbor count','1'],
+              ['support_radius','Support radius','0.1']]){
+              const label=el('label',null,title),input=el('input');input.type='number';
+              input.min=key==='neighbors'?'1':'0.000001';input.step=step;input.value=String(pointSettings[key]);
+              input.addEventListener('change',()=>{pointSettings[key]=Number(input.value);});
+              label.append(input);pointBox.append(label);
+            }
+            build=el('button',null,'Build measured point model');build.type='button';build.disabled=!pointRuns.size;
+            build.addEventListener('click',async()=>{
+              build.disabled=true;info.textContent='Building from saved entrance and exit points…';
+              try{
+                const model=await buildPointKernel([...pointRuns],pointSettings);
+                archiveData=await loadOpticalTransform();
+                const probe=model.record.differential_probe;
+                const phase=probe.phase_fit_rms_cycles_max;
+                archiveMessage=`Saved point model ${model.id.slice(-12)} · ${model.record.measured_edges} measured links, ${model.record.entrance_states} entrance states · ${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support${phase===null||phase===undefined?'':` · sampled optical-path fit RMS reaches ${phase.toFixed(2)} wavelength cycles`}. Rendering through the model is still being connected.`;
+                render();
+              }catch(error){archiveMessage=`Point model failed: ${error.message}`;info.textContent=archiveMessage;build.disabled=false;}
+            });pointBox.append(build);archive.append(pointBox);
+          }
+          if(fitOpticalTransform){
+            const fitBox=el('div');fitBox.className='wide';
+            fitBox.append(el('p',null,'Clear glass sphere calibration · select exact-sphere scans and measured spectral knots. The point graphs remain saved separately.'));
+            let fitButton;
+            for(const run of archiveData.runs.filter(sphereFitRun)){
+              const label=el('label');const check=el('input');check.type='checkbox';check.checked=fitRuns.has(run.run);
+              check.addEventListener('change',()=>{if(check.checked)fitRuns.add(run.run);else fitRuns.delete(run.run);if(fitButton)fitButton.disabled=!fitRuns.size;});
+              label.append(check,doc.createTextNode(` ${run.run} · ${run.transform?.entrance_points??0} in / ${run.transform?.exit_points??0} out`));
+              fitBox.append(label);
+            }
+            const knotsLabel=el('label',null,'Wavelength knots (nm)');
+            const knotsInput=el('input');knotsInput.type='text';knotsInput.value=fitKnots;
+            knotsInput.addEventListener('change',()=>{fitKnots=knotsInput.value;});knotsLabel.append(knotsInput);fitBox.append(knotsLabel);
+            fitButton=el('button',null,'Fit clear sphere from point graphs');fitButton.type='button';
+            fitButton.disabled=!fitRuns.size;
+            fitButton.addEventListener('click',async()=>{
+              fitButton.disabled=true;info.textContent='Fitting native entrance and exit points…';
+              try{
+                fitKnots=knotsInput.value;
+                const knots=fitKnots.split(',').map(value=>Number(value.trim()));
+                const model=await fitOpticalTransform([...fitRuns],knots);
+                archiveData=await loadOpticalTransform();
+                modelSelected=model.id;
+                archiveMessage=`Saved clear sphere fit ${model.id.slice(-12)} · ${model.record.measurements} linked primary paths · held-out exit error ${(model.record.holdout.exit_point_rms_m*1000).toFixed(3)} mm. Other graph branches remain measured but unfitted.`;
+                render();onChange();
+              }catch(error){archiveMessage=`Fit failed: ${error.message}`;info.textContent=archiveMessage;fitButton.disabled=false;}
+            });fitBox.append(fitButton);archive.append(fitBox);
+          }
           const select=el('select',`${prefix}-transform-run`);
-          for(const run of archiveData.runs){const option=el('option',null,`${run.run} · ${run.transform?.rows??0} entrances · ${run.transform?.exit_points??0} exit points`);
+          for(const run of archiveData.runs){const option=el('option',null,`${run.run} · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points · ${run.transform?.exit_points??0} exit points`);
             option.value=run.run;select.append(option);}
           select.value=archiveSelected||archiveData.runs[0].run;
           const detail=el('p');
-          const save=el('a',`${prefix}-transform-save`,'Save entrance → exit points');
+          const save=el('a',`${prefix}-transform-save`,'Save entrance → exit point rows');
           const receipt=el('a',`${prefix}-transform-receipt`,'Save scan receipt');
           const show=()=>{const run=archiveData.runs.find(item=>item.run===select.value);archiveSelected=select.value;
             const groups=Object.values(run.receipt.source?.groups??{});
             const profiles=Object.entries(run.receipt.source?.profiles??{}).filter(([,value])=>value?.profile)
               .map(([id,value])=>`${id}: ${value.profile}`);
-            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.rows??0} entrances → ${run.transform?.exit_points??0} exit points · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose in receipt.`;
+            const machine=run.receipt.gimbal_pose;
+            const tableAims=(run.receipt.source?.pose?.lighting_poses?.poses??[])
+              .filter(pose=>pose.id==='table-left'||pose.id==='table-right')
+              .map(pose=>`${pose.id}: ${pose.aimAtSubject?'subject aim':`${pose.yaw}°/${pose.pitch}°`}`);
+            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points → ${run.transform?.exit_points??0} exit points · ${run.transform?.edges??run.transform?.exit_points??0} links · ${run.transform?.preentry_occluded_roots??0} roots blocked before boundary · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine yaw ${machine?.yawDegrees??'—'}°, pitch ${machine?.pitchDegrees??'—'}°${tableAims.length?` · ${tableAims.join(', ')}`:''}.`;
             save.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/rows`;
             save.setAttribute('download',`optical-transform-${run.run}.jsonl`);
             receipt.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
             receipt.setAttribute('download',`optical-transform-${run.run}-receipt.json`);};
           select.addEventListener('change',show);show();archive.append(select,detail,save,receipt);
+        }
+        if(archiveData?.models?.length){
+          const label=el('label',null,'Measured clear sphere used by native rays');
+          const choice=el('select',`${prefix}-transform-model`);
+          const authored=el('option',null,'Authored glass material');authored.value='';choice.append(authored);
+          for(const model of archiveData.models){
+            const option=el('option',null,`${model.id.slice(-12)} · ${model.record.measurements} paths`);
+            option.value=model.id;choice.append(option);
+          }
+          choice.value=modelSelected;
+          choice.addEventListener('change',()=>{modelSelected=choice.value;onChange();});
+          label.append(choice);archive.append(label);
+        }
+        for(const model of archiveData?.models??[]){
+          const link=el('a',null,`Save clear sphere fit · ${model.record.measurements} measured paths · ${model.record.source_runs.length} scan(s)`);
+          link.href=`/api/studio/optical_transform/${archiveData.object_digest}/model/${model.id}`;
+          link.setAttribute('download',`${model.id}.json`);archive.append(link);
+        }
+        for(const model of archiveData?.point_models??[]){
+          const link=el('a',null,`Save point model · ${model.record.measured_edges} linked points · ${model.record.source_runs.length} scan(s)`);
+          link.href=`/api/studio/optical_transform/${archiveData.object_digest}/point_model/${model.id}`;
+          link.setAttribute('download',`${model.id}.json`);archive.append(link);
+          const probe=model.record.differential_probe;
+          if(probe)archive.append(el('p',null,`${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support${probe.phase_fit_rms_cycles_max===null||probe.phase_fit_rms_cycles_max===undefined?'':`; sampled optical-path fit RMS reaches ${probe.phase_fit_rms_cycles_max.toFixed(2)} wavelength cycles`}.`));
         }
         row.append(archive);
       }
@@ -803,8 +973,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
     commit({...state,parts:[...state.parts,{id,part:pick.value,enabled:true,support:'bench',mount:null,x:freeBenchX(),z:0,yaw:0,level:1}]},`optics-${id}-support`);
   });
   render();
-  return {getState:()=>clone(state),ownsControl:id=>owned.has(id),refresh:render,
-    clearArchive(){archiveData=null;archiveSelected='';archiveMessage='Load the held object’s saved transport runs.';render();},
+  return {getState:()=>clone(state),getSelectedModelId:()=>archiveData?.models?.some(model=>model.id===modelSelected)?modelSelected:'',
+    ownsControl:id=>owned.has(id),refresh:render,
+    clearArchive(){archiveData=null;archiveSelected='';modelSelected='';archiveMessage='Load the held object’s saved transport runs.';render();},
     updatePart(id,patch){
       const allowed=['enabled','support','mount','x','z','yaw','level','jointYaw','jointPitch','jointHeightM','screwDepthsM','objectYaw','objectPitch','objectRoll'];
       if(!patch||Object.keys(patch).some(key=>!allowed.includes(key)))throw Error(`${id}: unsupported Machine placement edit`);

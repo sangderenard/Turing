@@ -4,8 +4,8 @@ import {DEFAULT_TRIANGLE_BUDGET, EXACT_SPHERES_READY, geometryPolicy, photoGeome
   createGeometryPolicyControls, showGeometryDiagnostic} from "../examples/meowdoku/web/marble_geometry_policy.js";
 import {packMarblePhoto} from "../examples/meowdoku/web/marble_photo.js";
 
-assert.deepEqual(geometryPolicy(), {triangleBudget:250000,sphereCoverage:"mesh"});
-assert.equal(DEFAULT_TRIANGLE_BUDGET,250000);
+assert.deepEqual(geometryPolicy(), {triangleBudget:1000000,sphereCoverage:"mesh"});
+assert.equal(DEFAULT_TRIANGLE_BUDGET,1000000);
 for(const triangleBudget of [1000,250000,1000000])for(const sphereCoverage of ["mesh","exact"])
   assert.deepEqual(geometryPolicy({triangleBudget,sphereCoverage}),{triangleBudget,sphereCoverage});
 for(const triangleBudget of [999,1000001,1000.5,NaN,Infinity,true,false,null,"250000",[],{}])
@@ -47,7 +47,7 @@ const unpack=buffer=>{const size=new DataView(buffer).getUint32(4,true);return {
   mesh:new Uint8Array(buffer,16+size),count:new DataView(buffer).getUint32(8,true),
 };};
 const original=unpack(packMarblePhoto(geometry,digest));
-assert.equal(original.config.triangle_budget,250000);assert.equal(original.config.sphere_coverage,"mesh");
+assert.equal(original.config.triangle_budget,1000000);assert.equal(original.config.sphere_coverage,"mesh");
 for(const sphereCoverage of ["mesh","exact"])for(const live of [undefined,{session_id:"b".repeat(32),history_samples:16,checkpoint:true}]){
   const result=unpack(packMarblePhoto(geometry,digest,{triangleBudget:1000,sphereCoverage,live,maxBounces:37,bounceMode:"auto"}));
   assert.equal(result.config.triangle_budget,1000);assert.equal(result.config.sphere_coverage,sphereCoverage);
@@ -70,7 +70,7 @@ showGeometryDiagnostic(doc,null);assert.match(output.textContent,/next photo or 
 
 const html=readFileSync(new URL("../examples/meowdoku/web/marble_studio.html",import.meta.url),"utf8");
 const tag=html.match(/<input id="photo-triangle-budget"[^>]*>/)?.[0];
-for(const field of ['type="number"','min="1000"','max="1000000"','step="1"','value="250000"','required'])assert.ok(tag.includes(field));
+for(const field of ['type="number"','min="1000"','max="1000000"','step="1"','value="1000000"','required'])assert.ok(tag.includes(field));
 assert.match(html,/<option value="mesh"[^>]*>Saved triangle mesh<\/option>/);
 if(!EXACT_SPHERES_READY)assert.match(html,/<option id="photo-sphere-exact" value="exact" disabled>/);
 else {
