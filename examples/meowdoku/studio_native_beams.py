@@ -30,7 +30,7 @@ def _subject_custody(vertices, material_ids, config, present):
 
 
 def native_beam_response(raw: bytes, saved_objects, spectral_root: Path, *,
-                         subject_present: bool = True) -> bytes:
+                         subject_present: bool = True, archive_root: Path | None = None) -> bytes:
     if len(raw) > MAX_BEAM_UPLOAD_BYTES:
         raise PhotoError("Studio beam scene exceeds the preview upload limit", 413)
     vertices, material_ids, pbr, config, _ = decode_upload(
@@ -39,6 +39,8 @@ def native_beam_response(raw: bytes, saved_objects, spectral_root: Path, *,
         vertices, material_ids, config, subject_present)
     if config.get("transport") != "fixed:3" or not config.get("fixtures"):
         raise PhotoError("Native Studio beams need the RGB fixture scene")
+    if archive_root is not None and (not subject_present or not config.get("gimbal_pose")):
+        raise PhotoError("A native optical scan needs the object held in its Machine gimbal")
     candidates = config["fixtures"].get("optics_receiver_candidates")
     if not isinstance(candidates, list):
         raise PhotoError("Native Studio beams need identified laser emitters")
@@ -52,11 +54,13 @@ def native_beam_response(raw: bytes, saved_objects, spectral_root: Path, *,
                    "camera_designer.studio_beam_preview_worker",
                    str(root / "scene.npz"), str(root / "config.json"),
                    str(root / "result.json")]
+        if archive_root is not None:
+            command.append(str(Path(archive_root).resolve()))
         env = dict(os.environ, SPECTRAL_TENSOR_BACKEND="abstract")
         try:
             process = subprocess.run(
                 command, cwd=spectral_root, env=env,
-                capture_output=True, text=True, timeout=35,
+                capture_output=True, text=True, timeout=90 if archive_root is not None else 35,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         except subprocess.TimeoutExpired as error:
             raise PhotoError("Native Studio beam transport timed out", 503) from error

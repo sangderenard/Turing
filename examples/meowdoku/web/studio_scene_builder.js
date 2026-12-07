@@ -588,6 +588,7 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
     metal_copper:materialIndex.get(materials.ids.metal_copper),
     black_gloss_paint:materialIndex.get(materials.ids.black_gloss_paint)}:undefined;
   return {vertices,material_ids:materialIds,pbr,material_engines,emitter_profiles,
+    ...(includeOpticsReceiverCandidates?{table_light_material_ids:[7,8].map(i=>materialIndex.get(FIXTURE_MAT_BASE+i)).filter(i=>i!==undefined)}:{}),
     ...(cable_material_indices?{cable_material_indices}:{}),
     ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates}:{}),
     ...((timedExposure||includeOpticsReceiverCandidates)?{optics_receiver_candidates}:{}),

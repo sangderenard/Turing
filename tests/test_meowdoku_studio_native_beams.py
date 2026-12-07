@@ -15,7 +15,7 @@ class NoLibrary:
         raise AssertionError('inline Studio preview must not read the object library')
 
 
-def packet(fixtures):
+def packet(fixtures, **options):
     vertices = np.asarray([[[0., 0., 1.], [1., 0., 0.], [0., 1., 0.]]], np.float32)
     normals = np.asarray([[[0., 0., 1.]] * 3], np.float32)
     ids = np.asarray([0], np.uint32)
@@ -38,7 +38,7 @@ def packet(fixtures):
                 'derived': {'massKg': .02},
                 'geometry_sha256': hashlib.sha256(packed.tobytes()).hexdigest()}
     config = json.dumps({'object_snapshot': snapshot, 'exposure_seconds': 1,
-                         'transport': 'fixed:3', 'fixtures': fixtures}).encode()
+                         'transport': 'fixed:3', 'fixtures': fixtures, **options}).encode()
     return (b'MRP1' + struct.pack('<III', len(config), 1, 0) + config +
             vertices.astype('<f4').tobytes() + normals.astype('<f4').tobytes() +
             ids.astype('<u4').tobytes())
@@ -60,6 +60,22 @@ def test_native_beam_laser_material_identity_is_admitted():
         {'material': 0, 'receiver': 'laser:bad/id', 'frame_gain': True}]}
     with pytest.raises(PhotoError, match='laser emitter identities'):
         decode_upload(packet(bad), NoLibrary())
+
+
+def test_scan_packet_admits_table_light_and_rigid_object_pose():
+    fixtures = {'vertices': [0., 0., .2, 0., 1., .2, 0., 0., 1.2],
+                'material_ids': [0],
+                'pbr': [.3, .3, .3, .5, 0., 0., 1.5, 1., 0., 2., 0., 0., 0., 0., 0., 0.],
+                'emissive_material_ids': [0], 'table_light_material_ids': [0]}
+    pose = {'mountId': 'subject-post', 'heldObjectOffsetDegrees': [30, 0, 0]}
+    rotation = [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]
+    config = decode_upload(packet(fixtures, object_rotation=rotation, gimbal_pose=pose), NoLibrary())[3]
+    assert config['fixtures']['table_light_material_ids'] == [0]
+    assert config['object_rotation'] == rotation and config['gimbal_pose'] == pose
+    with pytest.raises(PhotoError, match='proper rigid frame'):
+        decode_upload(packet(fixtures, object_rotation=[[2,0,0],[0,1,0],[0,0,1]]), NoLibrary())
+    with pytest.raises(PhotoError, match='table light emitter identities'):
+        decode_upload(packet({**fixtures, 'table_light_material_ids': [1]}), NoLibrary())
 
 
 def test_held_subject_removes_only_its_native_geometry_and_media():

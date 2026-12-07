@@ -35,8 +35,14 @@ export function opticsSubjectSeat(value,catalogue,placement){
   const placed=opticsPlacements(value,catalogue,placement).find(p=>p.part.id===mount.id);
   const seat=placed?.entry.ports.find(p=>p.port_role==='payload-seat');
   if(!seat)throw Error('The subject gimbal has no payload seat in the Machine catalogue');
+  const frame=bodyFrame(placed,seat.part);
+  const degrees=[mount.objectYaw??0,mount.objectPitch??0,mount.objectRoll??0];
+  const local=[yawMatrix(degrees[0]),axisRotation([1,0,0],degrees[1]),axisRotation([0,0,1],degrees[2])]
+    .reduce((a,b)=>a.map(row=>[0,1,2].map(column=>row.reduce((sum,value,k)=>sum+value*b[k][column],0))));
+  const rotation=frame.rotation.map(row=>[0,1,2].map(column=>row.reduce((sum,value,k)=>sum+value*local[k][column],0)));
   return {center:opticsWorldPoint(placed,seat.position,seat.part),radiusM:seat.radius_m,
-    direction:opticsWorldDirection(placed,seat.direction,seat.part)};
+    direction:opticsWorldDirection(placed,seat.direction,seat.part),rotation,
+    gimbalPose:{...placed.gimbalPose,heldObjectOffsetDegrees:degrees}};
 }
 
 /** Structure only; catalogue membership is checked where the catalogue is. */
@@ -54,7 +60,7 @@ export function validateOpticsStation(value){
       throw Error(`${p.id}: a part on a mount names that part; on the bench or table it names none`);
     for(const [key,low,high] of [['x',-64,64],['z',-64,64],['yaw',-180,180],['level',0,400]])
       if(!finite(p[key])||p[key]<low||p[key]>high)throw Error(`${p.id}: ${key} must be between ${low} and ${high}`);
-    for(const [key,low,high] of [['jointYaw',-180,180],['jointPitch',-180,180],['jointHeightM',-.5,.5]])
+    for(const [key,low,high] of [['jointYaw',-180,180],['jointPitch',-180,180],['jointHeightM',-.5,.5],['objectYaw',-180,180],['objectPitch',-180,180],['objectRoll',-180,180]])
       if(p[key]!==undefined&&(!finite(p[key])||p[key]<low||p[key]>high))
         throw Error(`${p.id}: ${key} must be between ${low} and ${high}`);
     if(p.screwDepthsM!==undefined&&(!Array.isArray(p.screwDepthsM)||p.screwDepthsM.length!==4||
@@ -67,7 +73,7 @@ export function validateOpticsStation(value){
     if(potFor!==null&&(typeof potFor!=='string'||!ID.test(potFor)))
       throw Error(`${p.id}: remote pot needs a laser part ID`);
     return {id:p.id,part:p.part,enabled:p.enabled,support:p.support,mount:p.mount,x:p.x,z:p.z,yaw:p.yaw,level:p.level,
-      ...Object.fromEntries(['jointYaw','jointPitch','jointHeightM','screwDepthsM'].filter(key=>p[key]!==undefined).map(key=>[key,p[key]])),
+      ...Object.fromEntries(['jointYaw','jointPitch','jointHeightM','screwDepthsM','objectYaw','objectPitch','objectRoll'].filter(key=>p[key]!==undefined).map(key=>[key,p[key]])),
       ...(p.part==='convenience-pot'?{potFor}:{})};
   });
   const byId=new Map(parts.map(p=>[p.id,p]));
@@ -534,10 +540,11 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false}={}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null}={}){
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
+  let archiveOpen=false,archiveData=null,archiveSelected='',archiveMessage='Load the held object’s saved transport runs.';
   const el=(tag,id,text)=>{const n=doc.createElement(tag);if(id){n.id=id;owned.add(id);}if(text)n.textContent=text;return n;};
   const benchLabel=el('label');const bench=el('input','optics-bench-enabled');bench.type='checkbox';
   benchLabel.append(bench,' Optics bench in the front-left corner (parts wait here)');
@@ -688,11 +695,55 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         label.append(input);mechanics.append(label);
       }
       if(p.part==='gimbal-mount'){
+        for(const [key,label] of [['objectYaw','Held object yaw offset (deg)'],['objectPitch','Held object pitch offset (deg)'],['objectRoll','Held object roll offset (deg)']]){
+          const field=el('label',null,label),input=el('input',`${prefix}-${key}`);
+          input.type='number';input.step='1';input.min='-180';input.max='180';input.value=String(p[key]??0);
+          input.addEventListener('change',()=>edit(key,input.value.trim()===''?NaN:Number(input.value)));
+          field.append(input);mechanics.append(field);
+        }
         const ring=entry.graph.nodes.find(node=>node.identity==='light_table.gimbal.ring');
         const screw=entry.graph.nodes.find(node=>node.motion_group==='screw-0');
         mechanics.append(el('p',null,`Seat Ø ${(2*ring.inner_radius_m*1000).toFixed(1)} mm · ring Ø ${(2*ring.outer_radius_m*1000).toFixed(1)} mm · ring thickness ${(ring.thickness_m*1000).toFixed(1)} mm · screw resting length ${(screw.drum_length_m*1000).toFixed(1)} mm. Four screw axes and their resting and adjusted tips are in the Machine pose.`));
       }
       if(motion?.yaw||motion?.pitch||motion?.travel||motion?.screws?.some(Boolean))row.append(mechanics);
+      if(p.id==='subject-gimbal'&&p.part==='gimbal-mount'){
+        const archive=el('details');archive.className='wide';archive.open=archiveOpen;
+        archive.append(el('summary',null,'Optical transform · native scan archive'));
+        archive.addEventListener('toggle',()=>{archiveOpen=archive.open;});
+        const info=el('p',`${prefix}-transform-status`,archiveMessage);info.setAttribute('role','status');archive.append(info);
+        const load=el('button',`${prefix}-transform-load`,'Load saved runs');load.type='button';
+        load.disabled=!loadOpticalTransform;
+        load.addEventListener('click',async()=>{
+          info.textContent='Loading saved transport runs…';
+          try{archiveData=await loadOpticalTransform();archiveSelected=archiveData.runs?.[0]?.run??'';
+            archiveMessage=`${archiveData.runs.length} saved native run(s) for ${archiveData.object_digest.slice(0,12)} · coverage ${archiveData.coverage}.`;render();}
+          catch(error){archiveMessage=`Load failed: ${error.message}`;info.textContent=archiveMessage;}
+        });archive.append(load);
+        const scan=el('button',`${prefix}-transform-scan`,'Save scan from placed lights');scan.type='button';
+        scan.disabled=!scanOpticalTransform||!getSubjectInSeat();
+        scan.addEventListener('click',async()=>{
+          scan.disabled=true;info.textContent='Tracing the powered table lights through the held object…';
+          try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
+            archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
+            archiveMessage=`Saved ${result.archive_counts.records} native records and ${result.archive_counts.transitions} boundary transitions. Coverage is not assessed.`;render();}
+          catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
+        });archive.append(scan);
+        if(archiveData?.runs?.length){
+          const select=el('select',`${prefix}-transform-run`);
+          for(const run of archiveData.runs){const option=el('option',null,`${run.run} · ${run.counts.records} rays · ${run.counts.transitions} transitions`);
+            option.value=run.run;select.append(option);}
+          select.value=archiveSelected||archiveData.runs[0].run;
+          const detail=el('p');
+          const save=el('a',`${prefix}-transform-save`,'Save selected receipt');save.setAttribute('download',`optical-transform-${select.value}.json`);
+          const show=()=>{const run=archiveData.runs.find(item=>item.run===select.value);archiveSelected=select.value;
+            const groups=Object.values(run.receipt.source?.groups??{});
+            detail.textContent=`${run.receipt.spectrum.mode} · ${run.counts.roots} source rays · ${[...new Set(groups)].join(', ')} · Machine pose and scene digest in receipt.`;
+            save.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
+            save.setAttribute('download',`optical-transform-${run.run}.json`);};
+          select.addEventListener('change',show);show();archive.append(select,detail,save);
+        }
+        row.append(archive);
+      }
       if(entry?.emitterBody>=0){
         const l=el('label',null,'Laser drive request · solved output ');
         const pot=el('input',`${prefix}-level-pot`);pot.type='range';pot.min='0';pot.max='1';pot.step='0.01';pot.value=String(Math.min(p.level,1));
@@ -732,9 +783,10 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
     commit({...state,parts:[...state.parts,{id,part:pick.value,enabled:true,support:'bench',mount:null,x:freeBenchX(),z:0,yaw:0,level:1}]},`optics-${id}-support`);
   });
   render();
-  return {getState:()=>clone(state),ownsControl:id=>owned.has(id),
+  return {getState:()=>clone(state),ownsControl:id=>owned.has(id),refresh:render,
+    clearArchive(){archiveData=null;archiveSelected='';archiveMessage='Load the held object’s saved transport runs.';render();},
     updatePart(id,patch){
-      const allowed=['enabled','support','mount','x','z','yaw','level','jointYaw','jointPitch','jointHeightM','screwDepthsM'];
+      const allowed=['enabled','support','mount','x','z','yaw','level','jointYaw','jointPitch','jointHeightM','screwDepthsM','objectYaw','objectPitch','objectRoll'];
       if(!patch||Object.keys(patch).some(key=>!allowed.includes(key)))throw Error(`${id}: unsupported Machine placement edit`);
       const next=clone(state),part=next.parts.find(candidate=>candidate.id===id);
       if(!part)throw Error(`${id}: no Machine part in the optics station`);

@@ -4175,6 +4175,31 @@ def make_handler(sessions: Sessions):
                     return
                 except obj_assets_mod.AssetError as error:
                     return self._json({"error": str(error)}, error.status)
+            if path.startswith("/api/studio/optical_transform/"):
+                if not self._require("photo_submit"):
+                    return
+                from meowdoku.studio_transport_store import runs_for_object, manifest_for_run
+                bits = path.split("/")
+                if len(bits) not in (5, 7) or (len(bits) == 7 and bits[-1] != "manifest"):
+                    return self._json({"error": "invalid optical transform path"}, HTTPStatus.BAD_REQUEST)
+                digest = bits[4]
+                account = self._account()
+                try:
+                    sessions.marble_objects.for_account(account["id"] if account else None).get(digest)
+                    archive_root = sessions.state.content_dir / "marble_optical_transforms" / str(account["id"] if account else "guest")
+                    if len(bits) == 5:
+                        return self._json({"object_digest": digest, "runs": runs_for_object(archive_root, digest),
+                                           "coverage": "not assessed"})
+                    raw = manifest_for_run(archive_root, digest, bits[5])
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                except (ValueError, KeyError, FileNotFoundError) as error:
+                    return self._json({"error": str(error)}, HTTPStatus.NOT_FOUND)
             if path == "/api/marble_objects":
                 account = self._account()
                 return self._json({"entries": sessions.marble_objects.for_account(account["id"] if account else None).entries()})
@@ -4602,7 +4627,7 @@ def make_handler(sessions: Sessions):
                     return
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
-            if path0 == "/api/studio/native_beams":
+            if path0 in ("/api/studio/native_beams", "/api/studio/optical_transform/scan"):
                 if self._is_viewer():
                     return self._refuse_viewer()
                 if not self._require("photo_submit"):
@@ -4622,7 +4647,10 @@ def make_handler(sessions: Sessions):
                     result = native_beam_response(
                         body, sessions.marble_objects.for_account(account["id"] if account else None),
                         sessions.marble_photos.spectral_root,
-                        subject_present=subject_header == "true")
+                        subject_present=subject_header == "true",
+                        archive_root=(sessions.state.content_dir / "marble_optical_transforms" /
+                                      str(account["id"] if account else "guest"))
+                                     if path0.endswith("/scan") else None)
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(result)))
