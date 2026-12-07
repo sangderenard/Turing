@@ -525,6 +525,19 @@ const cameraTripodStatus=document.createElement('output');cameraTripodStatus.id=
 cameraTripodStatus.textContent='Tripod camera geometry waits for the Studio scene.';
 cameraTripodStatus.style.cssText='position:absolute;top:94px;left:50%;transform:translateX(-50%);z-index:5;background:#28170dcc;color:#fff;padding:3px 8px;border-radius:5px;font:12px system-ui;pointer-events:none';
 document.querySelector('.stage-camera-modes').after(cameraTripodStatus);
+// A failed Camera entry borrows the tripod output for its message. Keep what the output said before, and put it back
+// on the next successful entry or mode change, unless a tripod update has written over the message since.
+let cameraEntryError=null;
+function showCameraEntryError(error){
+  if(!cameraEntryError)cameraEntryError={text:cameraTripodStatus.textContent,hidden:cameraTripodStatus.hidden};
+  cameraEntryError.message=String(error?.message??error);
+  cameraTripodStatus.hidden=false;cameraTripodStatus.textContent=cameraEntryError.message;
+}
+function clearCameraEntryError(){
+  const prior=cameraEntryError;cameraEntryError=null;
+  if(!prior||cameraTripodStatus.textContent!==prior.message)return;
+  cameraTripodStatus.textContent=prior.text;cameraTripodStatus.hidden=prior.hidden||cameraTripodRefused;
+}
 function controlledStudioPose(target=studioOrbitTarget) {
   const raw=$('studio-camera-height')?.value;
   return studioCameraPose({yaw,pitch,distance,target:cameraEyeView?cameraOrbitTarget:target,freeEye:freeCameraEye,
@@ -2231,7 +2244,8 @@ function controls() {
   for(const button of cameraModeButtons)button.addEventListener('click',()=>{
     const mode=button.dataset.studioCamera;
     if($('preview-engine').value!=='visual'){$('preview-engine').value='visual';$('preview-engine').dispatchEvent(new Event('change',{bubbles:true}));}
-    if(mode==='camera'){try{enterCameraView();}catch(error){cameraTripodStatus.hidden=false;cameraTripodStatus.textContent=error.message;}return;}
+    if(mode==='camera'){try{enterCameraView();}catch(error){showCameraEntryError(error);return;}clearCameraEntryError();return;}
+    clearCameraEntryError();
     if(cameraEyeView)leaveCameraView(false);
     else if(photographicCameraBinding.followUser)parkCamera();
     if($('studio-walk-mode').checked){$('studio-walk-mode').checked=false;$('studio-walk-mode').dispatchEvent(new Event('change',{bubbles:true}));}
