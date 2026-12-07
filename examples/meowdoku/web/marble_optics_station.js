@@ -154,9 +154,13 @@ function machineMotion(entry,part){
   if((part.jointYaw??0)!==0&&!yaw||(part.jointPitch??0)!==0&&!pitch||
      (part.jointHeightM??0)!==0&&!height)
     throw Error(`${part.id}: its Machine graph does not declare that joint`);
-  const travel=nodes.find(node=>node.motion_group==='height')?.travel_m;
-  if(height&&(!Array.isArray(travel)||travel.length!==2||
-     (part.jointHeightM??0)<travel[0]-1e-9||(part.jointHeightM??0)>travel[1]+1e-9))
+  // Travel belongs to the height axis: no axis, no slide control (the Post
+  // slide input is gated on motion.travel). An axis without valid travel is a
+  // catalogue error, not a user error.
+  const travel=height?nodes.find(node=>node.motion_group==='height')?.travel_m:null;
+  if(height&&(!Array.isArray(travel)||travel.length!==2||!travel.every(Number.isFinite)||travel[0]>travel[1]))
+    throw Error(`${entry.label}: declares a height axis without slider travel`);
+  if(height&&((part.jointHeightM??0)<travel[0]-1e-9||(part.jointHeightM??0)>travel[1]+1e-9))
     throw Error(`${part.id}: post height is outside the Machine slider travel`);
   const screws=(part.screwDepthsM??[0,0,0,0]).map((depth,index)=>{
     const group=`screw-${index}`,body=nodes.find(node=>node.motion_group===group);
