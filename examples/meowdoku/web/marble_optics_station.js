@@ -22,8 +22,10 @@ const ID=/^[a-z0-9-]{1,40}$/;
 const finite=v=>typeof v==='number'&&Number.isFinite(v);
 const clone=v=>JSON.parse(JSON.stringify(v));
 
-export function defaultOpticsStation(){return {version:1,bench:false,parts:[]};}
-export function freshOpticsStation(){return {version:1,bench:false,parts:[
+export function defaultPoseMixer(){return {enabled:false,gimbal:null,post:null,
+  knobs:{'gimbal-yaw':.5,'gimbal-pitch':.5,'post-height':.5}};}
+export function defaultOpticsStation(){return {version:1,bench:false,parts:[],poseMixer:defaultPoseMixer()};}
+export function freshOpticsStation(){return {version:1,bench:false,poseMixer:{...defaultPoseMixer(),gimbal:'subject-gimbal',post:'subject-post'},parts:[
   {id:'subject-post',part:'post-mount',enabled:true,support:'table',mount:null,x:0,z:0,yaw:0,level:1},
   {id:'subject-gimbal',part:'gimbal-mount',enabled:true,support:'part',mount:'subject-post',x:0,z:0,yaw:0,level:1},
 ]};}
@@ -89,6 +91,16 @@ export function validateOpticsStation(value){
       ...(p.part==='convenience-pot'?{potFor}:{})};
   });
   const byId=new Map(parts.map(p=>[p.id,p]));
+  const mixer=value.poseMixer??defaultPoseMixer();
+  if(!mixer||typeof mixer.enabled!=='boolean'||
+      !Object.keys(mixer.knobs??{}).every(key=>['gimbal-yaw','gimbal-pitch','post-height'].includes(key))||
+      ['gimbal-yaw','gimbal-pitch','post-height'].some(key=>!finite(mixer.knobs?.[key])||mixer.knobs[key]<0||mixer.knobs[key]>1))
+    throw Error('Pose mixer needs three knob fractions from zero to one');
+  for(const [kind,id] of [['gimbal',mixer.gimbal],['post',mixer.post]]){
+    if(id!==null&&(typeof id!=='string'||!ID.test(id)||!byId.has(id)||
+        (kind==='gimbal'?byId.get(id).part!=='gimbal-mount':!byId.get(id).part.startsWith('post-mount'))))
+      throw Error(`Pose mixer ${kind} needs a placed Machine ${kind}`);
+  }
   for(const p of parts){
     const chain=new Set([p.id]);let q=p;
     while(q.support==='part'){
@@ -106,7 +118,8 @@ export function validateOpticsStation(value){
     if(connected.has(p.potFor))throw Error(`${p.potFor}: only one remote pot can control a laser`);
     connected.add(p.potFor);
   }
-  return {version:1,bench:value.bench,parts};
+  return {version:1,bench:value.bench,parts,poseMixer:{enabled:mixer.enabled,
+    gimbal:mixer.gimbal,post:mixer.post,knobs:{...mixer.knobs}}};
 }
 
 /** The exported catalogue, checked once: keyed parts with flat typed triangles. */
@@ -552,12 +565,14 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,previewOpticalScanPose=null,finishOpticalScanPreview=null,fitOpticalTransform=null,buildPointKernel=null,validatePointKernel=null}={}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,sendPoseMixer=null,setPoseMixerCables=()=>{},loadOpticalTransform=null,scanOpticalTransform=null,previewOpticalScanPose=null,finishOpticalScanPreview=null,fitOpticalTransform=null,buildPointKernel=null,validatePointKernel=null}={}){
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
   let archiveOpen=false,archiveData=null,archiveSelected='',modelSelected='',archiveMessage='Load the held object’s saved transport runs.';
   let fitKnots='450, 550, 650',fitRuns=new Set(),pointRuns=new Set();
+  let mixerGeneration=0,mixerMessage='Bench supply → programmer → Machine control ports.';
+  let mixerTimer=null,applyingMixer=false;
   const pointGraph=run=>['studio-boundary-points-graph-v2','studio-boundary-point-edges-v3'].includes(run.transform?.schema);
   const sphereFitRun=run=>pointGraph(run)&&Boolean(run.receipt?.boundary?.exact_sphere_radius_m);
   const pointSettings={point_width_m:0.0015,direction_width_rad:0.08,
@@ -574,7 +589,8 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
   const status=el('p','optics-status');status.setAttribute('role','status');
   const rows=el('div','optics-rows');
   const help=el('p',null,'Parts are engine_toy light-table machines (engine_toy/studio_parts.py), drawn from their own meshes. A fresh Studio table holds the subject in a gimbal mounted on a post; change the post rod length and slide height independently. New parts wait on the bench until placed on the product table or another part\'s Machine mount port. Table placement offers free X/Z, polar position around the subject, and side-by-side footprint placement; placement yaw turns the whole part. Machine yaw, pitch, post slide, and gimbal screws move only the bodies and ports declared by that part\'s graph. A placed bench supply feeds the stage programmer and its routed Machine cables; the laser drive request runs from off (0) to nominal (1), with the solved output shown beside it. Older saved requests above 1 saturate at nominal. Patch laser:<id> in the camera trigger grid to fire it on the flash, otherwise it stays on for the whole exposure.');
-  container.append(benchLabel,pick,add,status,rows,help);
+  const mixerBox=el('fieldset','optics-pose-mixer');mixerBox.className='grid studio-gobo-row';
+  container.append(benchLabel,pick,add,status,mixerBox,rows,help);
   const checkedState=value=>{
     const valid=validateOpticsStation(value);
     if(getSubjectInSeat()&&valid.parts.some(part=>part.enabled&&part.support==='part'&&part.mount==='subject-gimbal'))
@@ -591,13 +607,68 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
     return valid;
   };
   const commit=(next,focus)=>{
-    try{const valid=checkedState(next);state=valid;render();onChange();if(focus)doc.getElementById(focus)?.focus?.();return true;}
+    try{const valid=checkedState(next);state=valid;render();onChange();
+      if(!applyingMixer)scheduleMixer();
+      if(focus)doc.getElementById(focus)?.focus?.();return true;}
     catch(error){status.textContent=`${error.message}. The scene keeps the last valid arrangement.`;return false;}
   };
   const freeBenchX=()=>{const used=state.parts.filter(p=>p.support==='bench').map(p=>p.x);let x=-.7;while(used.some(u=>Math.abs(u-x)<.1)&&x<.7)x+=.2;return Math.min(x,.7);};
+  const scheduleMixer=()=>{mixerGeneration++;setPoseMixerCables(null);
+    clearTimeout(mixerTimer);mixerTimer=setTimeout(sendMixer,120);};
+  const sendMixer=async()=>{
+    if(!sendPoseMixer)return;
+    if(!state.poseMixer.enabled){mixerGeneration++;setPoseMixerCables(null);return;}
+    const generation=++mixerGeneration,source=clone(state);
+    mixerMessage='Sending knob state through Machine control cables…';
+    const output=doc.getElementById('optics-pose-mixer-status');if(output)output.textContent=mixerMessage;
+    try{
+      const result=await sendPoseMixer(source);
+      if(generation!==mixerGeneration)return;
+      setPoseMixerCables(result.cables);
+      const next=clone(state);
+      let changed=false;
+      for(const signal of result.signals){
+        const target=next.parts.find(part=>part.id===signal.target);
+        if(!target||!['jointYaw','jointPitch','jointHeightM'].includes(signal.field)||!finite(signal.value))
+          throw Error('Machine pose mixer returned an invalid joint command');
+        if(target[signal.field]!==signal.value){target[signal.field]=signal.value;changed=true;}
+      }
+      if(changed){applyingMixer=true;
+        try{if(!commit(next))throw Error('The Machine joint rejected a pose mixer command');}
+        finally{applyingMixer=false;}}
+      mixerMessage=`${result.signals.length} joint commands delivered over ${Object.keys(result.cables.lengths_m).length} Machine cables.`;
+    }catch(error){if(generation===mixerGeneration)mixerMessage=error.message||String(error);}
+    const current=doc.getElementById('optics-pose-mixer-status');if(current)current.textContent=mixerMessage;
+  };
   function render(){
     owned.clear();['optics-bench-enabled','optics-add-part','optics-add'].forEach(id=>owned.add(id));
     bench.checked=state.bench;rows.replaceChildren();
+    mixerBox.replaceChildren(el('legend',null,'Stage programmer · pose mixer'));
+    const mixer=state.poseMixer;
+    const enabledLabel=el('label',null,'Remote Machine pose '),enabled=el('input','optics-pose-mixer-enabled');
+    enabled.type='checkbox';enabled.checked=mixer.enabled;enabledLabel.append(enabled);mixerBox.append(enabledLabel);
+    enabled.addEventListener('change',()=>{const next=clone(state);next.poseMixer.enabled=enabled.checked;commit(next);});
+    for(const [kind,label] of [['gimbal','Gimbal target'],['post','Post target']]){
+      const field=el('label',null,label),select=el('select',`optics-pose-mixer-${kind}`);
+      const empty=el('option',null,'Unconnected');empty.value='';select.append(empty);
+      for(const part of state.parts.filter(part=>part.enabled&&
+          (kind==='gimbal'?part.part==='gimbal-mount':part.part.startsWith('post-mount')))){
+        const option=el('option',null,part.id);option.value=part.id;select.append(option);
+      }
+      select.value=mixer[kind]??'';
+      select.addEventListener('change',()=>{const next=clone(state);next.poseMixer[kind]=select.value||null;commit(next);});
+      field.append(select);mixerBox.append(field);
+    }
+    for(const [key,label] of [['gimbal-yaw','Gimbal yaw'],['gimbal-pitch','Gimbal pitch'],['post-height','Post slide']]){
+      const field=el('label',null,label),input=el('input',`optics-pose-mixer-${key}`),value=el('output');
+      input.type='range';input.min='0';input.max='1';input.step='.001';input.value=String(mixer.knobs[key]);
+      value.textContent=` ${Math.round(mixer.knobs[key]*100)}%`;
+      input.addEventListener('input',()=>{value.textContent=` ${Math.round(Number(input.value)*100)}%`;});
+      input.addEventListener('change',()=>{const next=clone(state);next.poseMixer.knobs[key]=Number(input.value);commit(next);});
+      field.append(input,value);mixerBox.append(field);
+    }
+    const mixerStatus=el('p','optics-pose-mixer-status',mixerMessage);mixerStatus.setAttribute('role','status');
+    mixerBox.append(mixerStatus);
     add.disabled=state.parts.length>=MAX_OPTICS_PARTS||!catalogue.size||!state.bench;
     status.textContent=state.bench?`${state.parts.length} / ${MAX_OPTICS_PARTS} parts.`:'Turn the bench on to take parts from the pile.';
     for(const [index,p] of state.parts.entries()){
@@ -618,6 +689,14 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         commit(next,`${prefix}-support`);
       });
       supportLabel.append(support);row.append(supportLabel);
+      if(p.part==='bench-supply'){
+        const label=el('label',null,'Bench DC output '),switchInput=el('input',`${prefix}-output-enabled`);
+        switchInput.type='checkbox';switchInput.checked=p.level>0;
+        switchInput.addEventListener('change',()=>edit('level',switchInput.checked?1:0));
+        label.append(switchInput);row.append(label);
+        const caseNode=entry.graph.nodes.find(node=>node.supply_volts!==undefined);
+        row.append(el('output',null,`${caseNode?.supply_volts??5} V nominal · positive and negative Machine jacks`));
+      }
       if(p.part==='laser-module'||p.part.startsWith('laser-module/')){
         const label=el('label',null,'Laser identity for wavelength scan'),select=el('select',`${prefix}-laser-identity`);
         for(const [key,variant] of catalogue){
@@ -982,7 +1061,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
       }
       const remove=el('button',`${prefix}-remove`,'Return to the pile');remove.type='button';
       remove.addEventListener('click',()=>commit({...state,parts:state.parts.filter(q=>q.id!==p.id&&q.mount!==p.id)
-        .map(q=>q.potFor===p.id?{...q,potFor:null}:q)},'optics-add'));
+        .map(q=>q.potFor===p.id?{...q,potFor:null}:q),
+        poseMixer:{...state.poseMixer,gimbal:state.poseMixer.gimbal===p.id?null:state.poseMixer.gimbal,
+          post:state.poseMixer.post===p.id?null:state.poseMixer.post}},'optics-add'));
       row.append(remove);rows.append(row);
     }
   }
@@ -1011,5 +1092,5 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
       if(q.x===x&&q.z===z)return;
       Object.assign(q,{x,z});commit(next);
     },
-    setState(value){state=checkedState(value);serial=Math.max(serial,...state.parts.map(p=>Number(p.id.slice(1))||0));render();}};
+    setState(value){state=checkedState(value);serial=Math.max(serial,...state.parts.map(p=>Number(p.id.slice(1))||0));render();scheduleMixer();}};
 }

@@ -29,7 +29,7 @@ import { previewMotionAngle } from "./marble_preview_motion.js";
 import { createMarblePhoto, packMarblePhoto, photoCameraFromStudio, validatePhotoFocus, OBJECT_CENTER, studioFixtureWithEmissiveIds } from "./marble_photo.js";
 import {photoGeometryPolicy} from "./marble_geometry_policy.js";
 import {mountMarbleTriggerGrid} from "./marble_trigger_grid.js";
-import {pickStageProgrammer} from './marble_stage_programmer.js';
+import {pickStageProgrammer,stageProgrammerLayout} from './marble_stage_programmer.js';
 import { createLiveRayView } from "./marble_live.js";
 import {createStudioLightField} from "./marble_light_field.js";
 import {fieldCategoryEnabled,fieldCategoryRuns,withSceneCategory} from './marble_field_categories.js';
@@ -54,7 +54,7 @@ import {backdropSupportLayout} from "./marble_backdrop_supports.js";
 import {shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from "./marble_shop_lights.js";
 import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmitterRows,opticsTablePartAt,opticsSubjectSeat,opticsGimbalScanPose,opticsPlacements,opticsPlacementBounds,opticsPlacementCenter,opticsPlacementRadius,snapOpticsFootprint,OPTICS_MOUNT_ROLES} from "./marble_optics_station.js";
 import {opticsWorldPoint} from "./marble_optics_station.js";
-import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture} from './marble_studio_electrical.js';
+import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture,setStudioPoseCables} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
 import {createStudioShadowPass} from "./marble_studio_shadow.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
@@ -1343,6 +1343,7 @@ function studioBuilderLighting(channel="studio") {
 }
 // The light-table parts engine_toy exports (studio_parts.py), keyed by catalogue key.
 let opticsParts=new Map();
+let studioProgrammerMachine=null;
 let displayedOpticsEmitters=[];
 let nativeBeamPending='',nativeBeamReady='',nativeBeamReadyScene='',nativeBeamRetryAt=0,nativeBeamSegments=[];
 const nativeBeamSceneKey=()=>JSON.stringify([studioSceneRevision,objectKey,studioMarbleInWorld(),
@@ -1542,7 +1543,7 @@ function studioBuilderOptions(channel="studio",saved=false,stationOverride,poseO
   return {lighting,subject:studioSubjectTransform(saved,channel,stationOverride),
     geometrySubject:studioSubjectTransform(false,channel,stationOverride),
     materials:{ids,fixtureMaterialBase:FIXTURE_MAT_BASE,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record}},
-    fabricPositions:preview?fabricPositions:undefined,opticsParts,
+    fabricPositions:preview?fabricPositions:undefined,opticsParts,programmerMachine:studioProgrammerMachine,
     importedScene:scene?{...scene,digest:importedSceneAsset.digest,mode:$('scene-placement').value}:null};
 }
 function studioRoomScale(channel="studio") { return Number(studioControlValue("room-scale",channel) || 3); }
@@ -1561,17 +1562,45 @@ function activateStageProgrammerKey(key) {
   }
   $('stage-programmer-open').click();
 }
+async function sendStudioPoseMixer(station){
+  const mixer=station.poseMixer;
+  if(!mixer?.enabled)return {signals:[],cables:{lengths_m:{}}};
+  if(!studioControlValue('stage-programmer-enabled','studio'))
+    throw Error('Turn on the stage programmer to send Machine pose signals');
+  const table=studioTableState(),bounds=studioRoomBounds(studioRoomScale(),studioFloorDrop());
+  const unitM=studioSubjectTransform(false,'studio').unitM;
+  const placed=opticsPlacements(station,opticsParts,{bounds,table,unitM});
+  const supply=placed.find(item=>item.part.part==='bench-supply');
+  if(!supply)throw Error('Place and enable one bench supply for the pose mixer');
+  const targets=[mixer.gimbal,mixer.post].filter(Boolean).map(id=>placed.find(item=>item.part.id===id));
+  if(!targets.length||targets.some(item=>!item))
+    throw Error('Connect an enabled gimbal or post to the pose mixer');
+  const programmer=stageProgrammerLayout(bounds,table);
+  const request={version:1,knobs:mixer.knobs,
+    programmer_at_m:[programmer.x,programmer.top,programmer.z].map(value=>value*unitM),
+    parts:[supply,...targets].map(item=>({id:item.part.id,part:item.part.part,
+      at_m:item.origin.map(value=>value*unitM),rotation:item.rotation,
+      ...(item.part.part==='bench-supply'?{output_enabled:item.part.level>0}:{})}))};
+  const response=await fetch('/api/studio/pose_mixer',{method:'POST',credentials:'same-origin',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(request),signal:AbortSignal.timeout(30000)});
+  const result=await response.json();
+  if(!response.ok||result.version!==1||!Array.isArray(result.signals)||!result.cables)
+    throw Error(result.error||`Machine pose mixer HTTP ${response.status}`);
+  return result;
+}
 function mountStageProgrammer() {
   const dialog=$('stage-programmer'),rack=studioLighting.rackControls.element,mixer=$('camera-trigger-grid');
-  const rackHome=document.createComment('stage programmer rack home'),mixerHome=document.createComment('stage programmer mixer home');
-  rack.after(rackHome);mixer.after(mixerHome);
+  const pose=$('optics-pose-mixer'),poseSlot=document.createElement('div');
+  poseSlot.id='stage-programmer-pose';dialog.querySelector('#stage-programmer-controls').append(poseSlot);
+  const rackHome=document.createComment('stage programmer rack home'),mixerHome=document.createComment('stage programmer mixer home'),poseHome=document.createComment('stage programmer pose home');
+  rack.after(rackHome);mixer.after(mixerHome);pose.after(poseHome);
   const close=()=>{if(dialog.open)dialog.close();};
   $('stage-programmer-open').addEventListener('click',()=>{
-    $('stage-programmer-rack').append(rack);$('stage-programmer-mixer').append(mixer);
+    $('stage-programmer-rack').append(rack);$('stage-programmer-mixer').append(mixer);poseSlot.append(pose);
     mixer.open=true;dialog.showModal();
   });
   $('stage-programmer-close').addEventListener('click',close);
-  dialog.addEventListener('close',()=>{rackHome.before(rack);mixerHome.before(mixer);});
+  dialog.addEventListener('close',()=>{rackHome.before(rack);mixerHome.before(mixer);poseHome.before(pose);});
 }
 function studioSubjectTransform(saved = false, channel = saved ? "exposure" : "studio", stationOverride) {
   const radiusMm = saved && savedPhotoRadius !== null ? savedPhotoRadius * 1000 : Number($("radius-mm").value);
@@ -3487,6 +3516,7 @@ async function boot() {
     loading?.initializing("Marble Studio shaders and materials");
     shopEmissionProfiles=assets.emitterProfiles;
     opticsParts=opticsCatalogue(assets.lightTableParts);
+    studioProgrammerMachine=assets.lightTableParts.programmer;
     studioPlayerRecord=assets.studioPlayer;
     ids=assets.material_index || {};
     glyphMeshes=assets.meshes||{};
@@ -3570,6 +3600,8 @@ async function boot() {
       fitOpticalTransform:fitGimbalOpticalTransform,
       buildPointKernel:buildGimbalPointKernel,
       validatePointKernel:validateGimbalPointKernel,
+      sendPoseMixer:sendStudioPoseMixer,
+      setPoseMixerCables:setStudioPoseCables,
       validateShopPlacement:profile=>{
         const subject=studioScaleTransform(profile.scale,Number($("radius-mm").value),profile.table.enabled);
         studioShopLightGeometry(profile.shopLights,ids,shopLightEmitterAllocations(profile.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS),{
