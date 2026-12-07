@@ -552,7 +552,7 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,previewOpticalScanPose=null,finishOpticalScanPreview=null,fitOpticalTransform=null,buildPointKernel=null}={}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,previewOpticalScanPose=null,showOpticalScanResult=null,finishOpticalScanPreview=null,fitOpticalTransform=null,buildPointKernel=null}={}){
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
@@ -757,7 +757,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         scan.disabled=!scanOpticalTransform||!getSubjectInSeat();
         scan.addEventListener('click',async()=>{
           scan.disabled=true;batch.disabled=true;info.textContent='Tracing the powered table lights through the held object…';
-          try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
+          try{const result=await scanOpticalTransform();await showOpticalScanResult?.(result);archiveData=await loadOpticalTransform();
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
             const saved=archiveData.runs.find(run=>run.run===archiveSelected);
             if(saved&&sphereFitRun(saved))fitRuns.add(saved.run);
@@ -810,6 +810,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
               const pose={jointYaw:yaw,jointPitch:pitch,...(tableAims.length?{tableAims}:{})};
               await previewOpticalScanPose?.(pose);
               const result=await scanOpticalTransform(pose);
+              await showOpticalScanResult?.(result);
               savedRuns.push(result.archive_run);
             }
             archiveData=await loadOpticalTransform();
