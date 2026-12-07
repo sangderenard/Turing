@@ -12009,6 +12009,39 @@ def _nested_mapping_value_loop_contracts(
     return contracts
 
 
+def _graph_reads_local_instance_of(graph_obj: Any, class_name: Any) -> bool:
+    """Whether a field read's object is an instance this graph constructs.
+
+    Program (corpus c552): ``k = K(a)`` in free ``root``, then ``k.scale``.
+    The read's ``value`` operand is the ``Call`` whose ``callee`` is the
+    class binding itself, so the object is a ``K`` built here and its field
+    layout is ``K``'s.  A free graph's record PARAMETER (GLSL
+    ``inner(b: vec2)`` reading ``b.x``) has no such constructor operand and
+    stays fields-only.
+    """
+
+    nodes = graph_obj.nodes
+    for _node_id, data in graph_obj.nodes(data=True):
+        if str(data.get("op") or data.get("type") or "").casefold() != "getattr":
+            continue
+        for parent, role in data.get("parents") or ():
+            if str(role) != "value" or parent not in graph_obj:
+                continue
+            call = nodes[parent]
+            if str(call.get("type") or "") != "Call":
+                continue
+            for callee, callee_role in call.get("parents") or ():
+                if str(callee_role) != "callee" or callee not in graph_obj:
+                    continue
+                binding = dict(nodes[callee].get("attributes") or {})
+                if (
+                    binding.get("binding_kind") == "external"
+                    and binding.get("binding_name") == class_name
+                ):
+                    return True
+    return False
+
+
 def _field_slot_ops(
     graph_obj: Any,
     *,
@@ -12048,7 +12081,13 @@ def _field_slot_ops(
         if owner in class_table
         else (
             next(iter(class_table.values()))
-            if len(class_table) == 1 and receiver is not None
+            if len(class_table) == 1
+            and (
+                receiver is not None
+                or _graph_reads_local_instance_of(
+                    graph_obj, next(iter(class_table))
+                )
+            )
             else None
         )
     )
