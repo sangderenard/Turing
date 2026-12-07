@@ -210,7 +210,8 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         const emitterSampling=liveEmitterSampling(doc);
         const scene=await getScene();
         if(!current(generation))return;
-        const body=packMarblePhoto(getGeometry(),state.objectDigest,{...scene,camera:{...pose,resolution:+resolution.value},
+        const body=packMarblePhoto(getGeometry(),state.objectDigest,{...scene,
+          pointModelId:undefined,camera:{...pose,resolution:+resolution.value},
           resolution:+resolution.value,seconds:3600,transport:"fixed:3",orbitFrames:1,live,clientIntersections,receiveLightField:!!fieldTicket,
           ...(fieldTicket?.information?{lightFieldInformation:fieldTicket.information}:{}),
           ...(fieldTicket?{lightFieldStencil:fieldTicket.stencil,lightFieldGridSize:fieldTicket.gridSize}:{}),...geometryPolicy,
