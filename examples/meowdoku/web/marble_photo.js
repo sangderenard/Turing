@@ -1000,6 +1000,11 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
               `Exposing frame ${(value.frame_index || 0) + 1}/${value.total_frames || 1} on GPU · ${Math.round(value.frame_elapsed_seconds || 0)} s · ${(value.forward_ray_jobs || 0).toLocaleString()} ray jobs`));
       if (value.stale_geometry_slices)
         status(`${$("photo-status").textContent} · ${value.stale_geometry_slices} slice(s) used the previous triangles`);
+      const measured=(value.native_t5_slices??[]).map(slice=>slice.calibrated_boundary).filter(Boolean);
+      if(measured.length){
+        const count=key=>measured.reduce((total,item)=>total+(Number(item[key])||0),0);
+        status(`${$("photo-status").textContent} · measured gimbal model: ${count('mapped_roots')}/${count('shell_hits')} shell rays, ${count('mapped_branches')} exit branches; remaining rays traced through exact glass`);
+      }
       if (value.state === "complete" || value.state === "error" || value.state === "canceled") {
         state.jobDigest = null; stopPolling(); participation.stop(); setButtons(); notifyHdr(); return;
       }

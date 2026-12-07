@@ -35,7 +35,10 @@ export function stageProgrammerFaces(bounds,table,ids,onPart,programmerMachine=n
     const caseNode=programmerMachine.graph?.nodes?.find(node=>node.identity==='light_table.programmer.console');
     const unit=caseNode?.body_half_extent_m?.[0]/.72;
     const triangles=programmerMachine.triangles;
-    if(!(unit>0)||!Array.isArray(triangles?.body)||triangles.vertices_m.length!==triangles.body.length*9)
+    if(!(unit>0)||!Array.isArray(triangles?.body)||
+       triangles.vertices_m.length!==triangles.body.length*9||
+       !Array.isArray(triangles.normals)||
+       triangles.normals.length!==triangles.vertices_m.length)
       throw Error('Stage programmer Machine knob mesh is incomplete');
     for(const [bodyIndex,body] of programmerMachine.bodies.entries()){
       if(body.role!=='control-knob')continue;
@@ -47,7 +50,11 @@ export function stageProgrammerFaces(bounds,table,ids,onPart,programmerMachine=n
           const i=triangle*9+corner*3,v=triangles.vertices_m;
           return [x+v[i]/unit,top+v[i+1]/unit,z+v[i+2]/unit];
         });
-        knobFaces.push([...vertices,material]);
+        const normals=[0,1,2].map(corner=>{
+          const i=triangle*9+corner*3;
+          return triangles.normals.slice(i,i+3);
+        });
+        knobFaces.push([...vertices,material,normals]);
       }
       if(knobFaces.length){faces.push(...knobFaces);
         onPart?.({id:`knob-${body.control_role}`,bodyId:'stage-programmer',
