@@ -213,6 +213,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   const config = {
     object_digest: objectDigest,
     ...(options.opticalModelId ? {optical_model_id: options.opticalModelId} : {}),
+    ...(options.pointModelId ? {point_model_id: options.pointModelId} : {}),
     exposure_seconds: options.seconds ?? 30,
     exposure_substeps: options.exposureSubsteps ?? Math.ceil((options.seconds ?? 30)*60),
     oversampling: options.oversampling ?? 1,
@@ -1030,6 +1031,9 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     const sceneOptions = $("photo-camera").value === "studio" ? scene :
       {fixtures: scene?.fixtures, lights: scene?.lights, object_center_m: subjectCenter,
         participatingMedium: scene?.participatingMedium,
+        opticalModelId:scene?.opticalModelId,pointModelId:scene?.pointModelId,
+        sphereCoverage:scene?.sphereCoverage,object_rotation:scene?.object_rotation,
+        gimbal_pose:scene?.gimbal_pose,
         camera: {eye_m: subjectCenter.map((v,i)=>[0,0,.07][i]+(v-OBJECT_CENTER[i])), target_m: subjectCenter}};
     if (state.jobDigest) throw new Error("An exposure is already running. Wait for it to finish or use Cancel exposure.");
     const objectDigest = state.objectDigest;

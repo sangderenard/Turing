@@ -1542,6 +1542,34 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
             raise PhotoError(str(exc)) from exc
         config["calibrated_sphere_index"] = record
         config["calibrated_model_id"] = model_id
+    if "point_model_id" in request:
+        if (snapshot is not None or optical_model_root is None
+                or config["sphere_coverage"] != "exact"
+                or config.get("camera_estimator") != "native-t5"):
+            raise PhotoError("A measured point model needs its saved exact sphere and native T5 camera")
+        from .studio_transform_fit import point_model_for_object, _RUN
+        try:
+            model_id = request["point_model_id"]
+            if not isinstance(model_id, str):
+                raise ValueError("select a saved point transport model")
+            record = json.loads(point_model_for_object(optical_model_root, saved["digest"], model_id))
+            runs = record.get("source_runs")
+            if (record.get("object_digest") != saved["digest"]
+                    or not isinstance(runs, list) or not 1 <= len(runs) <= 64
+                    or any(not isinstance(item, dict) or not isinstance(item.get("run"), str)
+                           or not _RUN.fullmatch(item["run"]) for item in runs)
+                    or spheres is None or len(spheres["spheres"]) != 1):
+                raise ValueError("measured point model needs one exact saved sphere and valid scan runs")
+            run_folders = [str(optical_model_root / saved["digest"] / "runs" / item["run"])
+                           for item in runs]
+        except FileNotFoundError as exc:
+            raise PhotoError("saved point transport model unavailable", 404) from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PhotoError(str(exc)) from exc
+        config["calibrated_point_boundary"] = {
+            "model_id": model_id, "record": record, "run_folders": run_folders,
+            "center_m": config["object_center_m"],
+            "object_rotation": config.get("object_rotation", [[1,0,0],[0,1,0],[0,0,1]])}
     return positions.copy().reshape(count, 3, 3), ids.astype(np.int32), pbr, config, seconds
 
 

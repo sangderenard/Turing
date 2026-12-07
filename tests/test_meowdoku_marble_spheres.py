@@ -140,9 +140,12 @@ def test_saved_fit_is_resolved_for_its_exact_sphere_photo_and_live(sphere, tmp_p
     model_path.parent.mkdir(parents=True)
     model_path.write_bytes(raw)
     def wire(**options):
-        config = json.dumps({'object_digest':digest,'exposure_seconds':30,
+        data = {'object_digest':digest,'exposure_seconds':30,
             'transport':'fixed:3','sphere_coverage':'exact',
-            'optical_model_id':model_id,**options}).encode()
+            'optical_model_id':model_id,**options}
+        if data['optical_model_id'] is None:
+            del data['optical_model_id']
+        config = json.dumps(data).encode()
         return (b'MRP1'+struct.pack('<III',len(config),len(ids),0)+config+
                 vertices.astype('<f4').tobytes()+normals.astype('<f4').tobytes()+
                 ids.astype('<u4').tobytes())
@@ -154,3 +157,29 @@ def test_saved_fit_is_resolved_for_its_exact_sphere_photo_and_live(sphere, tmp_p
         photos.decode_upload(wire(), store)
     with pytest.raises(photos.PhotoError, match='optical'):
         photos.decode_upload(wire(), store, optical_model_root=tmp_path / 'other-account')
+
+    run = '1796630000000-' + 'a' * 32
+    point_record = {'schema':'studio-boundary-point-kernel-v1',
+                    'object_digest':digest,
+                    'source_runs':[{'run':run,'manifest_sha256':'b'*64,
+                                    'gimbal_pose':{'yaw_deg':0}}]}
+    point_raw = json.dumps(point_record).encode()
+    point_id = 'point-kernel-' + hashlib.sha256(point_raw).hexdigest()
+    (model_path.parent / (point_id + '.json')).write_bytes(point_raw)
+    fixture = {'vertices':[0.,0.,.2,.01,0.,.2,0.,.01,.2],
+               'material_ids':[0], 'pbr':pbr.ravel().tolist()}
+    point_options = {'optical_model_id':None, 'point_model_id':point_id,
+                     'camera_estimator':'native-t5',
+                     'surface_transport':'studio-pbr-mixture-v1',
+                     'bounce_mode':'manual', 'fixtures':fixture,
+                     'object_center_m':[0.,0.,.18],
+                     'object_rotation':[[0.,0.,1.],[0.,1.,0.],[-1.,0.,0.]]}
+    calibrated = photos.decode_upload(wire(**point_options), store,
+                                      optical_model_root=root)[3]['calibrated_point_boundary']
+    assert calibrated['model_id'] == point_id
+    assert calibrated['record'] == point_record
+    assert calibrated['run_folders'] == [str(root / digest / 'runs' / run)]
+    assert calibrated['object_rotation'] == point_options['object_rotation']
+    with pytest.raises(photos.PhotoError, match='native T5 camera'):
+        photos.decode_upload(wire(**{**point_options, 'camera_estimator':None}),
+                             store, optical_model_root=root)

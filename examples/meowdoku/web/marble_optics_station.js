@@ -569,7 +569,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
-  let archiveOpen=false,archiveData=null,archiveSelected='',modelSelected='',archiveMessage='Load the held object’s saved transport runs.';
+  let archiveOpen=false,archiveData=null,archiveSelected='',modelSelected='',pointModelSelected='',archiveMessage='Load the held object’s saved transport runs.';
   let fitKnots='450, 550, 650',fitRuns=new Set(),pointRuns=new Set();
   let mixerGeneration=0,mixerMessage='Bench supply → programmer → Machine control ports.';
   let mixerTimer=null,applyingMixer=false;
@@ -934,10 +934,11 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
               try{
                 const model=await buildPointKernel([...pointRuns],pointSettings);
                 archiveData=await loadOpticalTransform();
+                pointModelSelected=model.id;modelSelected='';
                 const probe=model.record.differential_probe;
                 const phase=probe.phase_fit_rms_cycles_max;
-                archiveMessage=`Saved point model ${model.id.slice(-12)} · ${model.record.measured_edges} measured links, ${model.record.entrance_states} entrance states · ${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support${phase===null||phase===undefined?'':` · sampled optical-path fit RMS reaches ${phase.toFixed(2)} wavelength cycles`}. Rendering through the model is still being connected.`;
-                render();
+                archiveMessage=`Saved point model ${model.id.slice(-12)} · ${model.record.measured_edges} measured links, ${model.record.entrance_states} entrance states · ${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support${phase===null||phase===undefined?'':` · sampled optical-path fit RMS reaches ${phase.toFixed(2)} wavelength cycles`}. Selected for native T5 photos; unmeasured camera rays use exact glass.`;
+                render();onChange();
               }catch(error){archiveMessage=`Point model failed: ${error.message}`;info.textContent=archiveMessage;build.disabled=false;}
             });pointBox.append(build);archive.append(pointBox);
           }
@@ -1000,7 +1001,19 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             option.value=model.id;choice.append(option);
           }
           choice.value=modelSelected;
-          choice.addEventListener('change',()=>{modelSelected=choice.value;onChange();});
+          choice.addEventListener('change',()=>{modelSelected=choice.value;if(modelSelected)pointModelSelected='';render();onChange();});
+          label.append(choice);archive.append(label);
+        }
+        if(archiveData?.point_models?.length){
+          const label=el('label',null,'Measured entrance → exit transport in native photo');
+          const choice=el('select',`${prefix}-point-model`);
+          const authored=el('option',null,'Trace exact glass');authored.value='';choice.append(authored);
+          for(const model of archiveData.point_models){
+            const option=el('option',null,`${model.id.slice(-12)} · ${model.record.measured_edges} linked points`);
+            option.value=model.id;choice.append(option);
+          }
+          choice.value=pointModelSelected;
+          choice.addEventListener('change',()=>{pointModelSelected=choice.value;if(pointModelSelected)modelSelected='';render();onChange();});
           label.append(choice);archive.append(label);
         }
         for(const model of archiveData?.models??[]){
@@ -1079,8 +1092,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
   });
   render();
   return {getState:()=>clone(state),getSelectedModelId:()=>archiveData?.models?.some(model=>model.id===modelSelected)?modelSelected:'',
+    getSelectedPointModelId:()=>archiveData?.point_models?.some(model=>model.id===pointModelSelected)?pointModelSelected:'',
     ownsControl:id=>owned.has(id),refresh:render,
-    clearArchive(){archiveData=null;archiveSelected='';modelSelected='';archiveMessage='Load the held object’s saved transport runs.';render();},
+    clearArchive(){archiveData=null;archiveSelected='';modelSelected='';pointModelSelected='';archiveMessage='Load the held object’s saved transport runs.';render();},
     updatePart(id,patch){
       const allowed=['enabled','support','mount','x','z','yaw','level','jointYaw','jointPitch','jointHeightM','screwDepthsM','objectYaw','objectPitch','objectRoll'];
       if(!patch||Object.keys(patch).some(key=>!allowed.includes(key)))throw Error(`${id}: unsupported Machine placement edit`);
