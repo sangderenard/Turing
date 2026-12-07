@@ -2344,9 +2344,9 @@ function controls() {
     viewCycleButton.setAttribute('aria-label',`Studio view: ${viewCycleButton.textContent}; next ${next}`);
     viewCycleButton.title=`Switch to ${next}`;
     const aim=studioAimMode();
-    aimToggleButton.textContent=aim==='orbit'?'Orbit':'Free';
+    aimToggleButton.textContent=aim==='orbit'?'Orbit lock on':'Orbit lock off';
     aimToggleButton.setAttribute('aria-pressed',String(aim==='orbit'));
-    aimToggleButton.setAttribute('aria-label',aim==='orbit'?'Orbit aim on; switch to free aim':'Free aim on; switch to orbit aim');
+    aimToggleButton.setAttribute('aria-label',aim==='orbit'?'Orbit lock on; switch it off':'Orbit lock off; switch it on');
   };
   viewCycleButton.addEventListener('click',()=>{
     const next={camera:'walk',walk:'plan',plan:'camera'}[studioViewMode()];
@@ -2381,11 +2381,10 @@ function controls() {
       }
       cameraAimMode=mode;$('studio-orbit-lock').checked=mode==='orbit';
       $('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));
-    }else if(studioWalker?.active)studioWalker.setAimMode(mode);
+    }else if(studioWalker?.active){studioWalker.setAimMode(mode);$('studio-orbit-lock').checked=mode==='orbit';}
     else {$('studio-orbit-lock').checked=mode==='orbit';$('studio-orbit-lock').dispatchEvent(new Event('change',{bubbles:true}));}
     syncStudioCameraButtons();
   });
-  syncStudioCameraButtons();
   $('studio-orbit-lock').addEventListener('change',()=>{
     if($('studio-orbit-lock').checked)freeCameraEye=null;
     else {
@@ -3418,6 +3417,8 @@ async function boot() {
         return {...scene,fixtures:studioFixtureWithEmissiveIds(await resolvePhotoElectricalFixture(scene.fixtures,'studio'))};},
       getPose:()=>validatePhotoFocus(studioPhotoCamera(true,{usePhotoCamera:false,channel:'studio'}).camera),
       getFilmResponse:()=>photo.filmResponse()});
+    try{enterCameraView();clearCameraEntryError();}
+    catch(error){showCameraEntryError(error);}
     frame();
     if (publishedStudio) return;
     initCalibration(document, { saveObject, getGeometry: () => lastGeometry,
