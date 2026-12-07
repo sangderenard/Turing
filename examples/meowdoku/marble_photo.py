@@ -1288,8 +1288,11 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         config["camera_estimator"] = "native-t5"
     if "participating_medium" in value:
         medium = value["participating_medium"]
-        if config.get("camera_estimator") != "native-t5":
-            raise PhotoError("participating_medium requires a native T5 Studio photo")
+        live_medium = ("live" in config and transport == "fixed:3" and fixtures is not None
+                       and not tiled and orbit_frames == 1 and poses_in is None
+                       and lanes_in is None and not participation and not receive_light_field)
+        if config.get("camera_estimator") != "native-t5" and not live_medium:
+            raise PhotoError("participating_medium requires a native T5 Studio photo or live RGB sensor")
         if (not isinstance(medium, dict)
                 or set(medium) != {"schema", "sigma_t_m_inv", "bounds_m",
                                    "single_scattering_albedo", "asymmetry_g",

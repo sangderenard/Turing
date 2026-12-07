@@ -137,11 +137,11 @@ function studioParticipatingMedium(saved=false,channel="exposure") {
     bounds_m:[point(room.leftX,room.floorY,room.backZ),point(room.rightX,room.ceilingY,room.frontZ)],
     single_scattering_albedo:albedo,asymmetry_g:g,kernel_radius_m:.04};
 }
-const currentCameraOptions = (snapshot = false, {usePhotoCamera=true,timedExposure=false}={}) => ({
-  ...studioPhotoCamera(!snapshot,{usePhotoCamera}),
-  object_center_m: studioPhotoSubjectCenter(!snapshot),
-  fixtures: sceneForPhoto(!snapshot,{timedExposure}),
-  participatingMedium: studioParticipatingMedium(!snapshot,"exposure"),
+const currentCameraOptions = (snapshot = false, {usePhotoCamera=true,timedExposure=false,channel='exposure'}={}) => ({
+  ...studioPhotoCamera(!snapshot,{usePhotoCamera,channel}),
+  object_center_m: studioPhotoSubjectCenter(!snapshot,channel),
+  fixtures: sceneForPhoto(!snapshot,{timedExposure,channel}),
+  participatingMedium: studioParticipatingMedium(!snapshot,channel),
 });
 const exposureClock={active:false,dt:0,modelNow:0,waiters:[],
   begin(dt){this.active=true;this.dt=dt;this.modelNow=sim.runtime?.last??performance.now()/1000;},
@@ -150,12 +150,13 @@ const exposureClock={active:false,dt:0,modelNow:0,waiters:[],
   completeTick(){for(const callback of this.waiters.splice(0))callback();}};
 const photo = createMarblePhoto(document, currentCameraOptions,
   () => prepareObjectSnapshot(captureObjectSnapshot()),fieldView,exposureClock,
-  ()=>triggerGrid?.graph(),()=>triggerGrid?.generators(),fixture=>{
-    const lighting=studioBuilderLighting('exposure'),table=lighting.table;
-    return resolveStudioElectricalFixture(fixture,{station:lighting.opticsStation,catalogue:opticsParts,
-      bounds:studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table)),
-      table,unitM:studioSubjectTransform(false,'exposure').unitM,rayOriginM:OBJECT_CENTER});
-  });
+  ()=>triggerGrid?.graph(),()=>triggerGrid?.generators(),fixture=>resolvePhotoElectricalFixture(fixture,'exposure'));
+function resolvePhotoElectricalFixture(fixture,channel){
+  const lighting=studioBuilderLighting(channel),table=lighting.table;
+  return resolveStudioElectricalFixture(fixture,{station:lighting.opticsStation,catalogue:opticsParts,
+    bounds:studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table)),
+    table,unitM:studioSubjectTransform(false,channel).unitM,rayOriginM:OBJECT_CENTER});
+}
 const autofocus=mountStudioAutofocus({doc:document,canvas,photo,getScene:captureCurrentStudioScene,
   getKey:()=>JSON.stringify([lastStudioFrame?.revision,lastStudioFrame?.view,lastStudioFrame?.model,lastStudioFrame?.fovDegrees,lastStudioFrame?.aspect,lastStudioFrame?.tilt_shift,lastStudioFrame?.lighting]),
 });
@@ -1464,26 +1465,26 @@ function syncSubjectSizeControls() {
 function studioPhotoScale(saved = true) {
   return studioSubjectTransform(saved, "exposure").unitM;
 }
-function studioPhotoSubjectCenter(saved = true) {
-  const transform = studioSubjectTransform(saved, "exposure");
+function studioPhotoSubjectCenter(saved = true,channel='exposure') {
+  const transform = studioSubjectTransform(saved, channel);
   return OBJECT_CENTER.map((v,i) => v + transform.subjectCenter[i] * transform.unitM);
 }
-function studioActivePhotoTarget(transform) {
+function studioActivePhotoTarget(transform,channel='exposure') {
   const marble=OBJECT_CENTER.map((v,i)=>v+transform.subjectCenter[i]*transform.unitM);
   if(!activeStudioObjectId?.startsWith('studio/optics/')||!opticsParts.size)return marble;
   const id=activeStudioObjectId.slice('studio/optics/'.length);
-  const lighting=studioBuilderLighting('exposure'),station=lighting.opticsStation;
+  const lighting=studioBuilderLighting(channel),station=lighting.opticsStation;
   if(!station?.parts?.some(part=>part.id===id&&part.enabled))return marble;
   const table=lighting.table,bounds=studioRoomBounds(Number(lighting.controls['room-scale']),tableFloorDrop(table));
   const placed=opticsPlacements(station,opticsParts,{bounds,table,unitM:transform.unitM})
     .find(item=>item.part.id===id);
   return placed?opticsPlacementCenter(placed).map((v,i)=>OBJECT_CENTER[i]+v*transform.unitM):marble;
 }
-function studioPhotoCamera(saved = true,{usePhotoCamera=true}={}) {
+function studioPhotoCamera(saved = true,{usePhotoCamera=true,channel='exposure'}={}) {
   // A saved Exposure stays independent of unfinished Studio radius/profile edits.
-  const photoTransform=studioSubjectTransform(saved,"exposure");
+  const photoTransform=studioSubjectTransform(saved,channel);
   const linked=linkedPhotoOrbit({yaw,pitch,distance,photoTransform});
-  const target=studioActivePhotoTarget(photoTransform);
+  const target=studioActivePhotoTarget(photoTransform,channel);
   const offset=target.map((v,i)=>v-linked.camera.target_m[i]);
   linked.camera.eye_m=linked.camera.eye_m.map((v,i)=>v+offset[i]);
   linked.camera.target_m=target;
@@ -1943,21 +1944,21 @@ function buildFixtureFaces(fixtureRoles, housingMat, onPart) {
 // conversion. The rig unit is independent of the saved object's physical
 // radius. Explicit legacy profiles retain their original photo conversion.
 let photoSceneCacheKey=null,photoSceneCacheValue=null;
-export function sceneForPhoto(saved = true,{timedExposure=false}={}) {
+export function sceneForPhoto(saved = true,{timedExposure=false,channel='exposure'}={}) {
   if(!studioMarbleInWorld())throw Error('Place the marble from your Living Map inventory before taking a photo');
-  const builder=studioBuilderOptions("exposure",saved);
+  const builder=studioBuilderOptions(channel,saved);
   // The exposure clock may advance through many held ticks. Compare the
   // compact scene inputs before invoking the canonical triangle builders.
-  const key=JSON.stringify([saved,timedExposure,builder.lighting,builder.subject,
+  const key=JSON.stringify([saved,timedExposure,channel,builder.lighting,builder.subject,
     builder.geometrySubject,builder.materials.pbr.data,shopEmissionProfiles,
-    studioLighting?.strengths.getSolo?.("exposure"),studioSceneRevision,
+    studioLighting?.strengths.getSolo?.(channel),studioSceneRevision,
     lightField?.responseInformationRequested===true,builder.importedScene?.digest,
     builder.importedScene?.mode,builder.importedScene?.scale]);
   if(key===photoSceneCacheKey)return photoSceneCacheValue;
   const value=buildStudioPhotoFixtures({...builder,rayOriginM:OBJECT_CENTER,shopEmissionProfiles,
-    timedExposure,
+    timedExposure,includeOpticsReceiverCandidates:true,
     ...(lightField?.responseInformationRequested===true?{lightFieldInformation:RESPONSE_INFORMATION}:{}),
-    solo:studioLighting?.strengths.getSolo?.("exposure"),getOpticalRecord:id=>opticalControls?.sceneRecord(id)});
+    solo:studioLighting?.strengths.getSolo?.(channel),getOpticalRecord:id=>opticalControls?.sceneRecord(id)});
   photoSceneCacheKey=key;photoSceneCacheValue=value;
   return value;
 }
@@ -3386,7 +3387,9 @@ async function boot() {
     if (!publishedStudio) liveRay=createLiveRayView({doc:document,canvas,fieldView,getGeometry:()=>savedObjectSnapshot?.geometry??lastGeometry,
       getOpticalMode:()=>opticalControls?.mode??'legacy',
       ensureSaved:async()=>{if(objectAutosave.enabled)await saveObject();else if(objectAutosave.dirty)throw new Error("Save your object changes or enable autosave first.");},
-      getScene:()=>currentCameraOptions(false,{usePhotoCamera:false}),getPose:()=>validatePhotoFocus(studioPhotoCamera(true,{usePhotoCamera:false}).camera),
+      getScene:async()=>{const scene=currentCameraOptions(false,{usePhotoCamera:false,channel:'studio'});
+        return {...scene,fixtures:studioFixtureWithEmissiveIds(await resolvePhotoElectricalFixture(scene.fixtures,'studio'))};},
+      getPose:()=>validatePhotoFocus(studioPhotoCamera(true,{usePhotoCamera:false,channel:'studio'}).camera),
       getFilmResponse:()=>photo.filmResponse()});
     frame();
     if (publishedStudio) return;

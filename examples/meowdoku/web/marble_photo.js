@@ -240,7 +240,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
     config.exposure_iso=options.exposureIso??100;
     config.highlight_clip_percent=options.highlightClipPercent??0;
   }
-  if (options.cameraEstimator==='native-t5' && options.participatingMedium !== undefined)
+  if ((options.cameraEstimator==='native-t5'||options.live) && options.participatingMedium !== undefined)
     config.participating_medium=structuredClone(options.participatingMedium);
   if (!Number.isFinite(config.exposure_seconds) || config.exposure_seconds<.1 || config.exposure_seconds>3600 ||
       !Number.isInteger(config.exposure_substeps) || config.exposure_substeps<Math.ceil(config.exposure_seconds*10-1e-9) ||

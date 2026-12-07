@@ -208,7 +208,9 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         const fieldTicket=fieldView?.capture({saved:true});
         if(fieldFeed()&&!fieldTicket)throw Error('Live field feed needs a matching field capture. Check the field settings and link the displayed scene to Exposure A.');
         const emitterSampling=liveEmitterSampling(doc);
-        const body=packMarblePhoto(getGeometry(),state.objectDigest,{...getScene(),camera:{...pose,resolution:+resolution.value},
+        const scene=await getScene();
+        if(!current(generation))return;
+        const body=packMarblePhoto(getGeometry(),state.objectDigest,{...scene,camera:{...pose,resolution:+resolution.value},
           resolution:+resolution.value,seconds:3600,transport:"fixed:3",orbitFrames:1,live,clientIntersections,receiveLightField:!!fieldTicket,
           ...(fieldTicket?.information?{lightFieldInformation:fieldTicket.information}:{}),
           ...(fieldTicket?{lightFieldStencil:fieldTicket.stencil,lightFieldGridSize:fieldTicket.gridSize}:{}),...geometryPolicy,
@@ -325,7 +327,9 @@ export function createLiveRayView({doc=document, canvas, getGeometry, getScene, 
         text(`Live field feed: Phong remains visible; ray overlay is off. ${Number.isSafeInteger(sequence)?`Field bundle ${sequence} available.`:'Waiting for a field bundle.'}${progress}${noReceivers?' No receiving categories are selected; ordinary primary Phong remains active.':''} The existing live worker still computes sensor samples.`);
         return;
       }
-      text(state.geometryError?`Live scene unchanged: ${state.geometryError}`:`Live rays · ${status.width} x ${status.height} · ${status.history_filled}/${status.history_samples} rays per pixel${Number.isFinite(status.ray_batch_size)?` | ${status.ray_batch_size.toLocaleString("en-US")} forward rays/sweep`:""}${Number.isFinite(status.coverage_fraction)?` | ${(100*status.coverage_fraction).toFixed(1)}% sampled`:""} · ${(status.history_bytes/1048576).toFixed(1)} MiB history${status.checkpoint_enabled?` · ${Number(status.total_samples||0).toLocaleString("en-US")} total samples/pixel (${Number(status.checkpoint_samples||0).toLocaleString("en-US")} checkpointed)`:""}`);
+      const air=status.native_scattering?.state==='ready'?` · native T5 air scatter: ${Number(status.native_scattering.single_scatter?.light_segments??0).toLocaleString()} light segments`:
+        status.native_scattering?.state==='tracing'?' · tracing native T5 air scatter…':'';
+      text(state.geometryError?`Live scene unchanged: ${state.geometryError}`:`Live rays · ${status.width} x ${status.height} · ${status.history_filled}/${status.history_samples} rays per pixel${Number.isFinite(status.ray_batch_size)?` | ${status.ray_batch_size.toLocaleString("en-US")} forward rays/sweep`:""}${Number.isFinite(status.coverage_fraction)?` | ${(100*status.coverage_fraction).toFixed(1)}% sampled`:""} · ${(status.history_bytes/1048576).toFixed(1)} MiB history${status.checkpoint_enabled?` · ${Number(status.total_samples||0).toLocaleString("en-US")} total samples/pixel (${Number(status.checkpoint_samples||0).toLocaleString("en-US")} checkpointed)`:""}${air}`);
     } catch(error) {
       if(current(generation))await stop(`Live rays stopped: ${error.message||error}`);
     } finally {state.busy=false;schedule();}

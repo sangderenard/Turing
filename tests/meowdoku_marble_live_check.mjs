@@ -48,12 +48,26 @@ function harness(options={}){
   return reply({digest:B,state:"live",live_revision:revision,image:"preview-000016.png",history_samples:16,history_filled:16,history_bytes:3538944,width:128,height:128});
  };
  const geometry={interior:[[[0,0,0],[1,0,0],[0,1,0],0,[[0,0,1],[0,0,1],[0,0,1]]]],glass:[]};
- const api=createLiveRayView({...options,doc,canvas:$("view"),getGeometry:()=>geometry,getScene:()=>({}),getPose:()=>{if(poseError)throw new Error(poseError);return structuredClone(pose);},getFilmResponse:()=>({version:1,centers_nm:[650,550,450],sigmas_oct:[.06,.06,.06]})});
+ const api=createLiveRayView({...options,doc,canvas:$("view"),getGeometry:()=>geometry,getScene:options.getScene??(()=>({})),getPose:()=>{if(poseError)throw new Error(poseError);return structuredClone(pose);},getFilmResponse:()=>({version:1,centers_nm:[650,550,450],sigmas_oct:[.06,.06,.06]})});
  return {api,$,doc,requests,paints,set hook(x){hook=x;},set pose(x){pose={...pose,...x};},set poseError(x){poseError=x;},
   photoEdit(id,value){$(id).value=value;const event=new Event("input");Object.defineProperty(event,"target",{value:$(id)});$("photo-controls").dispatchEvent(event);},
   async enable(){api.saved(A);$("live-rays").checked=true;$("live-rays").fire("change");await flush();},
   async tick(){const entry=timers.entries().next().value;assert.ok(entry);timers.delete(entry[0]);entry[1]();await flush();},
   async close(){api.dispose();await flush();Object.assign(globalThis,saved);}};
+}
+{
+ const scene=defer(),h=harness({getScene:()=>scene.promise});try{
+  const starting=h.enable();await flush();
+  assert.equal(h.requests.filter(r=>r.url==='/api/marble_photo').length,0,'live waits for the Machine-solved scene');
+  const medium={schema:'studio.participating-medium.v1',sigma_t_m_inv:.4,
+    bounds_m:[[0,0,0],[1,1,1]],single_scattering_albedo:.8,asymmetry_g:0,kernel_radius_m:.04};
+  scene.resolve({fixtures:{emissive_material_ids:[3],optics_receiver_candidates:[{material:3,receiver:'laser:test',frame_gain:true}]},participatingMedium:medium});
+  await starting;
+  const upload=h.requests.find(r=>r.url==='/api/marble_photo').options.body;
+  const config=JSON.parse(new TextDecoder().decode(new Uint8Array(upload,16,new DataView(upload).getUint32(4,true))));
+  assert.deepEqual(config.participating_medium,medium);
+  assert.deepEqual(config.fixtures.optics_receiver_candidates,[{material:3,receiver:'laser:test',frame_gain:true}]);
+ }finally{scene.resolve({});await h.close();}
 }
 {
  const observations=[],connections=[],ticket={stencil:12,gridSize:64,region:'scene'};

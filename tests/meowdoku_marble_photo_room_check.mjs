@@ -64,6 +64,12 @@ const mediumView=new DataView(mediumWire);
 const mediumRequest=JSON.parse(new TextDecoder().decode(new Uint8Array(
   mediumWire,16,mediumView.getUint32(4,true))));
 assert.deepEqual(mediumRequest.participating_medium,medium);
+const liveWire=packMarblePhoto({interior:[],glass:[subject]},'a'.repeat(64),
+  {fixtures:scene,participatingMedium:medium,transport:'fixed:3',live:{history_samples:1,aspect:1}});
+const liveView=new DataView(liveWire);
+const liveRequest=JSON.parse(new TextDecoder().decode(new Uint8Array(
+  liveWire,16,liveView.getUint32(4,true))));
+assert.deepEqual(liveRequest.participating_medium,medium,'Live rays retain the authored air');
 const ordinaryWire=packMarblePhoto({interior:[],glass:[subject]},'a'.repeat(64),
   {fixtures:scene,participatingMedium:medium});
 const ordinaryView=new DataView(ordinaryWire);
