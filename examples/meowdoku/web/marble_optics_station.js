@@ -552,7 +552,7 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,fitOpticalTransform=null,buildPointKernel=null}={}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,previewOpticalScanPose=null,finishOpticalScanPreview=null,fitOpticalTransform=null,buildPointKernel=null}={}){
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
@@ -807,8 +807,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             for(const yaw of yaws)for(const pitch of pitches)for(const a of left)for(const b of right){
               info.textContent=`Native scan ${savedRuns.length+1}/${total}: Machine yaw ${yaw}°, pitch ${pitch}°${a||b?' · table light aim sweep':''}…`;
               const tableAims=[a,b].filter(Boolean);
-              const result=await scanOpticalTransform({jointYaw:yaw,jointPitch:pitch,
-                ...(tableAims.length?{tableAims}:{})});
+              const pose={jointYaw:yaw,jointPitch:pitch,...(tableAims.length?{tableAims}:{})};
+              await previewOpticalScanPose?.(pose);
+              const result=await scanOpticalTransform(pose);
               savedRuns.push(result.archive_run);
             }
             archiveData=await loadOpticalTransform();
@@ -820,7 +821,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           }catch(error){
             archiveMessage=`Gimbal batch stopped after ${savedRuns.length} saved scan(s): ${error.message}`;
             info.textContent=archiveMessage;batch.disabled=false;scan.disabled=false;
-          }
+          }finally{finishOpticalScanPreview?.();}
         });
         scanGrid.append(yawLabel,pitchLabel,leftLabel,rightLabel,batch);archive.append(scanGrid);
         if(archiveData?.runs?.length){

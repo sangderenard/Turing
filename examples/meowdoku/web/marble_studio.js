@@ -1304,13 +1304,14 @@ function reportMass(geometry) {
 // (e.g. dead matte black) to judge a glass subject's own colour without
 // the room's own reflections dominating the photo.
 function studioRenderState(channel="studio") { return studioLighting?.renderState?.(channel) ?? null; }
+let opticalScanDisplayPose=null;
 function studioControlValue(id, channel="studio") {
   const state=studioRenderState(channel);
   return state ? state.controls[id] : $(id)?.type==="checkbox" ? $(id).checked : $(id)?.value;
 }
 // Capture actual page values; the shared builders do not read controls.
 function studioBuilderLighting(channel="studio") {
-  return studioRenderState(channel)??{
+  const lighting=studioRenderState(channel)??{
     controls:Object.fromEntries(LIGHTING_PROFILE_FIELDS.map(id=>[id,studioControlValue(id,channel)])),
     poses:studioLighting?.poses?.getState?.(),backdrops:studioLighting?.backdrops?.getState(),
     fixtureSizes:studioLighting?.fixtureSizes?.getState(),lightTools:studioLighting?.lightTools?.getState(),
@@ -1318,6 +1319,12 @@ function studioBuilderLighting(channel="studio") {
     gobos:studioLighting?.gobos?.getState(),lightStands:studioLighting?.lightStands?.getState(),shopLights:shopLightState(channel),
     opticsStation:studioLighting?.optics?.getState(),
   };
+  if(channel!=="studio"||!opticalScanDisplayPose)return lighting;
+  return {...lighting,
+    opticsStation:opticsGimbalScanPose(lighting.opticsStation,
+      opticalScanDisplayPose.jointYaw,opticalScanDisplayPose.jointPitch),
+    poses:opticalScanDisplayPose.tableAims?.length?withManualLightingAims(
+      lighting.poses,STUDIO_LIGHTS.map(light=>light.id),opticalScanDisplayPose.tableAims):lighting.poses};
 }
 // The light-table parts engine_toy exports (studio_parts.py), keyed by catalogue key.
 let opticsParts=new Map();
@@ -1363,6 +1370,7 @@ async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage=
     maxBounces,bounceMode:'manual',seconds:.1,exposureSubsteps:1});
 }
 async function updateNativeBeams(){
+  if(opticalScanDisplayPose)return;
   const sceneKey=nativeBeamSceneKey(),sweep=nativeBeamSweep(),key=JSON.stringify([sceneKey,sweep]);
   if(key===nativeBeamReady||nativeBeamPending||performance.now()<nativeBeamRetryAt||
      $('live-rays')?.checked||!displayedOpticsEmitters.length||!lastStudioFrame||
@@ -1409,6 +1417,19 @@ async function scanGimbalOpticalTransform(pose){
     throw Error(result.error||`Native scan HTTP ${response.status}`);
   return result;
 }
+async function previewGimbalOpticalScanPose(pose){
+  opticalScanDisplayPose=pose;
+  nativeBeamSegments=[];
+  rebuildTable();
+  // Let the existing Studio frame draw this exact Machine pose before its native scan starts.
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+}
+function finishGimbalOpticalScanPreview(){
+  if(!opticalScanDisplayPose)return;
+  opticalScanDisplayPose=null;
+  nativeBeamSegments=[];nativeBeamReady='';nativeBeamReadyScene='';
+  rebuildTable();
+}
 async function fitGimbalOpticalTransform(runs,knotWavelengthsNm){
   const digest=await saveObject();
   const response=await fetch('/api/studio/optical_transform/fit',{
@@ -1432,7 +1453,9 @@ async function buildGimbalPointKernel(runs,settings){
   return result.model;
 }
 function opticsStationState(channel="studio") {
-  return studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
+  const station=studioRenderState(channel)?.opticsStation??studioLighting?.optics?.getState();
+  return channel==="studio"&&opticalScanDisplayPose?opticsGimbalScanPose(station,
+    opticalScanDisplayPose.jointYaw,opticalScanDisplayPose.jointPitch):station;
 }
 function fieldSceneKey({saved=false}={}) {
   if($("preview-engine").value!=="visual"||$("preview-motion").value!=="off"||!$("inertia-lock").checked||
@@ -3370,6 +3393,8 @@ async function boot() {
       getSubjectInSeat:()=>studioInventory?.objectFor('studio/subject').placement.custody==='placed',
       loadOpticalTransform:loadGimbalOpticalTransform,
       scanOpticalTransform:scanGimbalOpticalTransform,
+      previewOpticalScanPose:previewGimbalOpticalScanPose,
+      finishOpticalScanPreview:finishGimbalOpticalScanPreview,
       fitOpticalTransform:fitGimbalOpticalTransform,
       buildPointKernel:buildGimbalPointKernel,
       validateShopPlacement:profile=>{
