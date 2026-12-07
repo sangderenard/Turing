@@ -601,6 +601,20 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         commit(next,`${prefix}-support`);
       });
       supportLabel.append(support);row.append(supportLabel);
+      if(p.part==='laser-module'||p.part.startsWith('laser-module/')){
+        const label=el('label',null,'Laser identity for wavelength scan'),select=el('select',`${prefix}-laser-identity`);
+        for(const [key,variant] of catalogue){
+          if(!key.startsWith('laser-module/'))continue;
+          const emitter=variant.bodies[variant.emitterBody]?.emitter;
+          const option=el('option',null,emitter?.profile??key.split('/')[1]);option.value=key;select.append(option);
+        }
+        select.value=p.part==='laser-module'?'laser-module/laser_532nm_green':p.part;
+        select.addEventListener('change',()=>{
+          const next=clone(state);next.parts[index].part=select.value;
+          commit(next,`${prefix}-laser-identity`);
+        });
+        label.append(select);row.append(label);
+      }
       if(p.part==='post-mount'||/^post-mount\/(?:[3-9]|1[0-9]|2[0-4])in$/.test(p.part)){
         const label=el('label',null,'Post rod length'),select=el('select',`${prefix}-post-length`);
         for(const [key,variant] of catalogue){
