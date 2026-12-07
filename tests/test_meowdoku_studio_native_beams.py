@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from meowdoku.marble_photo import decode_upload, PhotoError
+from meowdoku.studio_native_beams import _subject_custody
 
 
 class NoLibrary:
@@ -59,3 +60,27 @@ def test_native_beam_laser_material_identity_is_admitted():
         {'material': 0, 'receiver': 'laser:bad/id', 'frame_gain': True}]}
     with pytest.raises(PhotoError, match='laser emitter identities'):
         decode_upload(packet(bad), NoLibrary())
+
+
+def test_held_subject_removes_only_its_native_geometry_and_media():
+    vertices = np.ones((1, 3, 3), np.float32)
+    ids = np.array([0], np.int32)
+    fixtures = {'vertices': [0., 0., 0.] * 3, 'material_ids': [0]}
+    config = {'fixtures': fixtures, 'sphere_coverage': 'exact',
+              'analytic_spheres': {'spheres': []}, 'boundary_media': {'pairs': []},
+              'optical_media': {'records': []}, 'region_media': {'regions': []},
+              'canonical_volume_optics': {'records': []},
+              'material_authoring': {'rows': []},
+              'participating_medium': {'extinction': 0.4}}
+    placed = _subject_custody(vertices, ids, config, True)
+    assert placed == (vertices, ids, config)
+    held_vertices, held_ids, held = _subject_custody(vertices, ids, config, False)
+    assert held_vertices.shape == (0, 3, 3) and held_ids.shape == (0,)
+    assert held['fixtures'] is fixtures
+    assert held['participating_medium'] is config['participating_medium']
+    assert held['sphere_coverage'] == 'mesh'
+    assert not {'analytic_spheres', 'boundary_media', 'optical_media',
+                'region_media', 'canonical_volume_optics', 'material_authoring'} & held.keys()
+    assert config['sphere_coverage'] == 'exact'
+    with pytest.raises(PhotoError, match='subject custody'):
+        _subject_custody(vertices, ids, config, 'false')

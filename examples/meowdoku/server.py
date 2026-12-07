@@ -4616,9 +4616,13 @@ def make_handler(sessions: Sessions):
                     if len(body) != length:
                         raise marble_photo_mod.PhotoError("Incomplete Studio beam request")
                     account = self._account()
+                    subject_header = self.headers.get("X-Studio-Subject-Present", "true")
+                    if subject_header not in ("true", "false"):
+                        raise marble_photo_mod.PhotoError("Invalid Studio beam subject custody")
                     result = native_beam_response(
                         body, sessions.marble_objects.for_account(account["id"] if account else None),
-                        sessions.marble_photos.spectral_root)
+                        sessions.marble_photos.spectral_root,
+                        subject_present=subject_header == "true")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(result)))

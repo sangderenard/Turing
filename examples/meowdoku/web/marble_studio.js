@@ -1295,7 +1295,7 @@ function studioBuilderLighting(channel="studio") {
 let opticsParts=new Map();
 let displayedOpticsEmitters=[];
 let nativeBeamPending='',nativeBeamReady='',nativeBeamReadyScene='',nativeBeamRetryAt=0,nativeBeamSegments=[];
-const nativeBeamSceneKey=()=>JSON.stringify([studioSceneRevision,objectKey,
+const nativeBeamSceneKey=()=>JSON.stringify([studioSceneRevision,objectKey,studioMarbleInWorld(),
   displayedOpticsEmitters.map(({id,position,direction,materialId})=>[
     id,position,direction,Array.from(tables.pbr.data.slice(materialId*16+8,materialId*16+11))])]);
 const nativeBeamSweep=()=>Math.floor(performance.now()/5000);
@@ -1303,7 +1303,7 @@ async function updateNativeBeams(){
   const sceneKey=nativeBeamSceneKey(),sweep=nativeBeamSweep(),key=JSON.stringify([sceneKey,sweep]);
   if(key===nativeBeamReady||nativeBeamPending||performance.now()<nativeBeamRetryAt||
      !displayedOpticsEmitters.length||!lastStudioFrame||
-     lastStudioFrame.engine!=='visual'||!studioMarbleInWorld())return;
+     lastStudioFrame.engine!=='visual')return;
   nativeBeamPending=key;
   try{
     const builder=studioBuilderOptions('studio',false),lighting=builder.lighting,table=lighting.table;
@@ -1324,7 +1324,8 @@ async function updateNativeBeams(){
       emitterSampling:{version:1,ray_budget:2048,seed:(42+sweep)%2147483648,refresh_each_sweep:false},
       maxBounces:8,bounceMode:'manual',seconds:.1,exposureSubsteps:1});
     const response=await fetch('/api/studio/native_beams',{method:'POST',credentials:'same-origin',
-      headers:{'Content-Type':'application/octet-stream'},body:packet});
+      headers:{'Content-Type':'application/octet-stream',
+        'X-Studio-Subject-Present':studioMarbleInWorld()?'true':'false'},body:packet});
     const result=await response.json();
     if(!response.ok||result.ok!==true||result.version!==1||!Array.isArray(result.segments))
       throw Error(result.error||'Native Studio beam transport failed');
