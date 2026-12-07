@@ -38,4 +38,14 @@ const screw=posed.setScrews[0];
 assert.ok(Math.hypot(...screw.centerStudio.map((v,i)=>v-screw.restCenterStudio[i]-
   screw.axisStudio[i]*.003/setting.unitM))<1e-8);
 assert.ok(Math.hypot(...posed.pitchPivotStudio.map((v,i)=>v-posed.seatCenterStudio[i]))<1e-8);
-console.log('Machine post-mounted gimbal pose, length, joints and four resting screws passed');
+const before=opticsSubjectSeat(moved,catalogue,setting);
+moved.parts[1].objectYaw=30;
+const after=opticsSubjectSeat(moved,catalogue,setting);
+assert.deepEqual(after.center,before.center);
+const c=Math.cos(Math.PI/6),s=Math.sin(Math.PI/6);
+for(let i=0;i<3;i++){
+  assert.ok(Math.abs(after.rotation[i][0]-(c*before.rotation[i][0]-s*before.rotation[i][2]))<1e-8);
+  assert.ok(Math.abs(after.rotation[i][2]-(s*before.rotation[i][0]+c*before.rotation[i][2]))<1e-8);
+}
+assert.deepEqual(after.gimbalPose.heldObjectOffsetDegrees,[30,0,0]);
+console.log('Machine post-mounted gimbal pose, length, joints, screws and held-object offset passed');

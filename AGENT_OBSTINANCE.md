@@ -1,5 +1,14 @@
 # Agent Obstinance
 
+## 2026-12-07 - reading the Turing ledger after the gimbal archive edits
+
+I began the Studio gimbal optical archive checkout edits before rereading this
+ledger, although AGENTS.md requires it first. I then read the ledger and the
+hazards log opening receipt. The reversed order cost an out-of-order audit and a
+photo test run with the wrong Python environment and checkout paths; no native
+compiler job was started. I reran the focused photo tests in the service Python
+with the repository roots named explicitly.
+
 ## 2026-12-03 - handing the compiler solutions instead of CRT laws
 
 The owner asked for an oscilloscope CRT written as SymPy laws. The laws were to go

@@ -841,6 +841,13 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                     or len({item["receiver"] for item in laser_candidates}) != len(laser_candidates)):
                 raise PhotoError("invalid Studio laser emitter identities")
             fixtures["optics_receiver_candidates"] = laser_candidates
+        table_light_ids = fixtures_in.get("table_light_material_ids")
+        if table_light_ids is not None:
+            if (not isinstance(table_light_ids, list) or len(table_light_ids) > 2
+                    or len(set(table_light_ids)) != len(table_light_ids)
+                    or any(type(i) is not int or i not in (emissive_ids or []) for i in table_light_ids)):
+                raise PhotoError("invalid Studio table light emitter identities")
+            fixtures["table_light_material_ids"] = table_light_ids
         shop_ids = fixtures_in.get("shop_material_ids")
         trigger_emitters = fixtures_in.get("trigger_emitters")
         if shop_ids is not None or trigger_emitters is not None:
@@ -926,6 +933,24 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     physical = saved["physical"]
     scale = _number(physical.get("radius-mm"), .1, 200, "saved physical radius-mm") / 1000
     object_center_m = _finite_vectors(value.get("object_center_m", [0, 0, .18]), 3, "object_center_m")
+    object_rotation = value.get("object_rotation", [[1,0,0],[0,1,0],[0,0,1]])
+    if not isinstance(object_rotation, list) or len(object_rotation) != 3:
+        raise PhotoError("object_rotation must be a rigid 3x3 frame")
+    object_rotation = [_finite_vectors(row, 3, "object_rotation") for row in object_rotation]
+    gimbal_pose = value.get("gimbal_pose")
+    if gimbal_pose is not None:
+        if not isinstance(gimbal_pose, dict):
+            raise PhotoError("gimbal_pose must be a Machine pose record")
+        try:
+            encoded_pose = json.dumps(gimbal_pose, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise PhotoError("gimbal_pose must contain finite JSON") from None
+        if len(encoded_pose) > 8192:
+            raise PhotoError("gimbal_pose exceeds 8 KiB")
+    rotation_matrix = np.asarray(object_rotation, np.float64)
+    if (not np.allclose(rotation_matrix @ rotation_matrix.T, np.eye(3), atol=1e-5)
+            or not np.isclose(np.linalg.det(rotation_matrix), 1, atol=1e-5)):
+        raise PhotoError("object_rotation must be a proper rigid frame")
     # The real Studio room (floor + back wall), not the small generic
     # checker_target plane: same geometry marble_studio.js's checkerboard()
     # draws (floor_y=-1.02, wall_z=-3.1, half-extent=4, in Studio's own
@@ -962,6 +987,8 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         "camera_focus_semantics": FOCUS_SEMANTICS,
         "scale_m": scale,
         "object_center_m": object_center_m,
+        **({"object_rotation": object_rotation} if "object_rotation" in value else {}),
+        **({"gimbal_pose": gimbal_pose} if gimbal_pose is not None else {}),
         "camera": camera, "checker": checker, "lights": lights,
         # "room" is disabled for now: a real floor+wall corner with the
         # checker_target's calibration-target reflectance (0.92 white /
