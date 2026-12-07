@@ -112,7 +112,9 @@ def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatc
                                "gimbal_pose": {"yaw_deg": 0},
                                "manifest_sha256": hashlib.sha256(
                                    (folder / "manifest.json").read_bytes()).hexdigest()}],
-              "measured_edges": 1, "entrance_states": 1, **settings}
+              "measured_edges": 1, "entrance_states": 1,
+              "differential_probe": {"sampled_edges": 1, "supported_edges": 0},
+              **settings}
 
     def native_build(command, **kwargs):
         assert command[-2] == "camera_designer.studio_boundary_point_lookup"

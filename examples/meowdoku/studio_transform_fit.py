@@ -241,6 +241,7 @@ def build_point_kernel_model(root: Path, digest: str, request: dict,
         spectral_root, timeout=120, output_limit=65536,
         module="camera_designer.studio_boundary_point_lookup")
     record = result["record"]
+    probe = record.get("differential_probe")
     if (record.get("schema") != "studio-boundary-point-kernel-v1"
             or record.get("object_digest") != digest
             or record.get("neighbors") != request["neighbors"]
@@ -248,7 +249,11 @@ def build_point_kernel_model(root: Path, digest: str, request: dict,
             or {item["run"]: item["manifest_sha256"] for item in record["source_runs"]}
             != manifest_hashes
             or len(record["source_runs"]) != len(runs)
-            or record.get("measured_edges", 0) < 1):
+            or record.get("measured_edges", 0) < 1
+            or not isinstance(probe, dict)
+            or type(probe.get("sampled_edges")) is not int
+            or type(probe.get("supported_edges")) is not int
+            or not 0 <= probe["supported_edges"] <= probe["sampled_edges"] <= 128):
         raise ValueError("native point transport lost its selected scan provenance")
     raw = json.dumps(record, allow_nan=False, sort_keys=True,
                      separators=(",", ":")).encode("utf-8")

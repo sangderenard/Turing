@@ -780,7 +780,8 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
               try{
                 const model=await buildPointKernel([...pointRuns],pointSettings);
                 archiveData=await loadOpticalTransform();
-                archiveMessage=`Saved point model ${model.id.slice(-12)} · ${model.record.measured_edges} measured links, ${model.record.entrance_states} entrance states. Rendering through the model is still being connected.`;
+                const probe=model.record.differential_probe;
+                archiveMessage=`Saved point model ${model.id.slice(-12)} · ${model.record.measured_edges} measured links, ${model.record.entrance_states} entrance states · ${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support. Rendering through the model is still being connected.`;
                 render();
               }catch(error){archiveMessage=`Point model failed: ${error.message}`;info.textContent=archiveMessage;build.disabled=false;}
             });pointBox.append(build);archive.append(pointBox);
@@ -852,6 +853,8 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           const link=el('a',null,`Save point model · ${model.record.measured_edges} linked points · ${model.record.source_runs.length} scan(s)`);
           link.href=`/api/studio/optical_transform/${archiveData.object_digest}/point_model/${model.id}`;
           link.setAttribute('download',`${model.id}.json`);archive.append(link);
+          const probe=model.record.differential_probe;
+          if(probe)archive.append(el('p',null,`${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support.`));
         }
         row.append(archive);
       }
