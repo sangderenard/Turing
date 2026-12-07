@@ -744,7 +744,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
             const saved=archiveData.runs.find(run=>run.run===archiveSelected);
             if(saved?.receipt?.boundary?.exact_sphere_radius_m)fitRuns.add(saved.run);
-            archiveMessage=`Saved ${saved?.transform?.entrance_points??saved?.transform?.rows??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??saved?.transform?.exit_points??0} links. Coverage is not assessed.`;render();}
+            archiveMessage=`Saved ${saved?.transform?.entrance_points??saved?.transform?.rows??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??saved?.transform?.exit_points??0} links. ${saved?.transform?.preentry_occluded_roots??0} source roots hit fixtures before reaching the boundary; reseat the held object to scan past them. Full coverage is not yet assessed.`;render();}
           catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
         });archive.append(scan);
         if(archiveData?.runs?.length){
@@ -786,7 +786,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             const groups=Object.values(run.receipt.source?.groups??{});
             const profiles=Object.entries(run.receipt.source?.profiles??{}).filter(([,value])=>value?.profile)
               .map(([id,value])=>`${id}: ${value.profile}`);
-            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points → ${run.transform?.exit_points??0} exit points · ${run.transform?.edges??run.transform?.exit_points??0} links · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose in receipt.`;
+            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points → ${run.transform?.exit_points??0} exit points · ${run.transform?.edges??run.transform?.exit_points??0} links · ${run.transform?.preentry_occluded_roots??0} roots blocked before boundary · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose in receipt.`;
             save.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/rows`;
             save.setAttribute('download',`optical-transform-${run.run}.jsonl`);
             receipt.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
