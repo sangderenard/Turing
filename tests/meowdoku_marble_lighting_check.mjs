@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {createLightingPoseState, validateLightingPoseState, resolveLightingPoses, createLightingPoseControls} from '../examples/meowdoku/web/marble_lighting.js';
+import {createLightingPoseState, validateLightingPoseState, resolveLightingPoses, withManualLightingAims, createLightingPoseControls} from '../examples/meowdoku/web/marble_lighting.js';
 const ids = ['key-left','key-right','background','kicker-left','kicker-right','fill-lower','fill-upper'];
 const initial = ids.map((id,i) => ({id,label:id,pos:[i-3, i+1, -2],dir:[1, i-3, -2],aimAtSubject:false}));
 const copy = value => JSON.parse(JSON.stringify(value));
@@ -7,6 +7,16 @@ const near = (a,b) => assert.ok(Math.abs(a-b) < 1e-12, `${a} != ${b}`);
 const nearVector = (a,b) => a.forEach((v,i) => near(v,b[i]));
 const state = createLightingPoseState(initial);
 assert.deepEqual(validateLightingPoseState(copy(state),ids),state);
+const scanPose=withManualLightingAims(state,ids,[{id:'key-left',yaw:35,pitch:-12}]);
+assert.equal(scanPose.poses[0].yaw,35);
+assert.equal(scanPose.poses[0].pitch,-12);
+assert.equal(scanPose.poses[0].aimAtSubject,false);
+nearVector(resolveLightingPoses(scanPose,ids)[0].dir,
+  [Math.sin(35*Math.PI/180)*Math.cos(-12*Math.PI/180),
+   Math.sin(-12*Math.PI/180),-Math.cos(35*Math.PI/180)*Math.cos(-12*Math.PI/180)]);
+assert.deepEqual(scanPose.poses.slice(1),state.poses.slice(1));
+assert.notEqual(scanPose.poses[0],state.poses[0]);
+assert.throws(()=>withManualLightingAims(state,ids,[{id:'missing',yaw:0,pitch:0}]));
 const manual = resolveLightingPoses(state,ids);
 for (let i=0;i<ids.length;i++) {
   assert.equal(manual[i].id, ids[i]);

@@ -947,6 +947,41 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
             raise PhotoError("gimbal_pose must contain finite JSON") from None
         if len(encoded_pose) > 8192:
             raise PhotoError("gimbal_pose exceeds 8 KiB")
+    source_pose = value.get("source_pose")
+    if source_pose is not None:
+        lighting_poses = source_pose.get("lighting_poses") if isinstance(source_pose, dict) else None
+        optics_station = source_pose.get("optics_station") if isinstance(source_pose, dict) else None
+        if (not isinstance(source_pose, dict)
+                or set(source_pose) != {"schema", "lighting_poses", "optics_station"}
+                or source_pose["schema"] != "studio-source-pose-v1"
+                or not isinstance(lighting_poses, dict)
+                or lighting_poses.get("version") != 1
+                or not isinstance(lighting_poses.get("poses"), list)
+                or not 2 <= len(lighting_poses["poses"]) <= 64
+                or any(not any(isinstance(pose, dict) and pose.get("id") == light
+                               for pose in lighting_poses["poses"])
+                       for light in ("table-left", "table-right"))
+                or not isinstance(optics_station, dict)
+                or optics_station.get("version") != 1
+                or not isinstance(optics_station.get("parts"), list)
+                or not 1 <= len(optics_station["parts"]) <= 32
+                or not any(isinstance(part, dict) and part.get("id") == "subject-gimbal"
+                           and part.get("part") == "gimbal-mount" and part.get("enabled") is True
+                           for part in optics_station["parts"])
+                or fixtures is None or gimbal_pose is None):
+            raise PhotoError("source_pose needs the Studio fixture and Machine pose records")
+        try:
+            encoded_source_pose = json.dumps(source_pose, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise PhotoError("source_pose must contain finite JSON") from None
+        if len(encoded_source_pose) > 16384:
+            raise PhotoError("source_pose exceeds 16 KiB")
+        held = next(part for part in optics_station["parts"]
+                    if isinstance(part, dict) and part.get("id") == "subject-gimbal"
+                    and part.get("part") == "gimbal-mount" and part.get("enabled") is True)
+        if (gimbal_pose.get("yawDegrees") != held.get("jointYaw", 0)
+                or gimbal_pose.get("pitchDegrees") != held.get("jointPitch", 0)):
+            raise PhotoError("source_pose and Machine gimbal angles disagree")
     rotation_matrix = np.asarray(object_rotation, np.float64)
     if (not np.allclose(rotation_matrix @ rotation_matrix.T, np.eye(3), atol=1e-5)
             or not np.isclose(np.linalg.det(rotation_matrix), 1, atol=1e-5)):
@@ -989,6 +1024,7 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         "object_center_m": object_center_m,
         **({"object_rotation": object_rotation} if "object_rotation" in value else {}),
         **({"gimbal_pose": gimbal_pose} if gimbal_pose is not None else {}),
+        **({"source_pose": source_pose} if source_pose is not None else {}),
         "camera": camera, "checker": checker, "lights": lights,
         # "room" is disabled for now: a real floor+wall corner with the
         # checker_target's calibration-target reflectance (0.92 white /

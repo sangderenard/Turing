@@ -113,6 +113,26 @@ def test_native_t5_photo_choice_survives_studio_admission(photo_payload):
     admitted = photos.decode_upload(
         _wire(digest, vertices, normals, ids, **options), store)[3]
     assert admitted['camera_estimator'] == 'native-t5'
+    source_pose = {'schema': 'studio-source-pose-v1',
+                   'lighting_poses': {'version': 1, 'poses': [
+                       {'id': 'table-left'}, {'id': 'table-right'}]},
+                   'optics_station': {'version': 1, 'bench': False, 'parts': [
+                       {'id': 'subject-gimbal', 'part': 'gimbal-mount', 'enabled': True,
+                        'jointYaw': 20, 'jointPitch': 0}]}}
+    with_pose = photos.decode_upload(
+        _wire(digest, vertices, normals, ids, **{**options,
+              'gimbal_pose': {'yawDegrees': 20, 'pitchDegrees': 0},
+              'source_pose': source_pose}), store)[3]
+    assert with_pose['source_pose'] == source_pose
+    with pytest.raises(photos.PhotoError, match='angles disagree'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids, **{**options,
+                  'gimbal_pose': {'yawDegrees': 0, 'pitchDegrees': 0},
+                  'source_pose': source_pose}), store)
+    with pytest.raises(photos.PhotoError, match='source_pose needs'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids,
+                  **{**options, 'source_pose': source_pose}), store)
     medium = {'schema': 'studio.participating-medium.v1',
               'sigma_t_m_inv': .5, 'bounds_m': [[-.5, -.5, -.5], [.5, .5, .5]],
               'single_scattering_albedo': .8, 'asymmetry_g': .2,

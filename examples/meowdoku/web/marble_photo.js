@@ -229,6 +229,7 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
     object_center_m: options.object_center_m ?? OBJECT_CENTER,
     ...(options.object_rotation ? {object_rotation: options.object_rotation} : {}),
     ...(options.gimbal_pose ? {gimbal_pose: options.gimbal_pose} : {}),
+    ...(options.sourcePose ? {source_pose: structuredClone(options.sourcePose)} : {}),
     camera: {
       resolution: options.resolution ?? 256,
       eye_m: [0, 0, 0.07], target_m: [0, 0, 0.18],

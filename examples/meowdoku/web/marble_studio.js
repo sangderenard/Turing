@@ -45,6 +45,7 @@ import { initCalibration } from "./marble_calibration.js";
 import { backdropFaces,tallMountedFabricLayer } from "./marble_backdrop.js";
 import {fabricWallMesh,fabricTableDrapePose,fabricCycloramaPose,fabricTableContact,fabricLayerRowConfiguration} from './marble_backdrop_fabric.js';
 import { setupStudioLighting, LIGHTING_PROFILE_FIELDS } from "./marble_studio_lighting.js";
+import {withManualLightingAims} from "./marble_lighting.js";
 import { STUDIO_LIGHTS } from "./marble_light_strengths.js";
 import { studioRoomBounds } from "./marble_room.js";
 import { defaultStudioTable, tableFloorDrop, TABLE_TOP_Y } from "./marble_studio_table.js";
@@ -1327,8 +1328,11 @@ const nativeBeamSceneKey=()=>JSON.stringify([studioSceneRevision,objectKey,studi
   displayedOpticsEmitters.map(({id,position,direction,materialId})=>[
     id,position,direction,Array.from(tables.pbr.data.slice(materialId*16+8,materialId*16+11))])]);
 const nativeBeamSweep=()=>Math.floor(performance.now()/5000);
-async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage='mesh',useMeasured=true,stationOverride}){
-  const builder=studioBuilderOptions('studio',false,stationOverride),lighting=builder.lighting,table=lighting.table;
+async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage='mesh',useMeasured=true,
+    stationOverride,lightAims,recordSourcePose=false}){
+  const poseOverride=lightAims===undefined?undefined:withManualLightingAims(
+    studioBuilderLighting('studio').poses,STUDIO_LIGHTS.map(light=>light.id),lightAims);
+  const builder=studioBuilderOptions('studio',false,stationOverride,poseOverride),lighting=builder.lighting,table=lighting.table;
   const fixture=buildStudioPhotoFixtures({...builder,rayOriginM:OBJECT_CENTER,
     shopEmissionProfiles,channel:'studio',includeOpticsReceiverCandidates:true,
     getOpticalRecord:id=>opticalControls?.sceneRecord(id)});
@@ -1352,6 +1356,8 @@ async function studioNativeBeamPacket({rayBudget,seed,maxBounces,sphereCoverage=
     camera:studioPhotoCamera(false,{usePhotoCamera:false}).camera,cameraVisible:false,
     surfaceTransport:'studio-pbr-mixture-v1',cameraEstimator:'native-t5',
     participatingMedium:studioParticipatingMedium(false,'studio'),
+    ...(recordSourcePose?{sourcePose:{schema:'studio-source-pose-v1',
+      lighting_poses:lighting.poses,optics_station:lighting.opticsStation}}:{}),
     sphereCoverage,
     emitterSampling:{version:1,ray_budget:rayBudget,seed,refresh_each_sweep:false},
     maxBounces,bounceMode:'manual',seconds:.1,exposureSubsteps:1});
@@ -1394,7 +1400,7 @@ async function scanGimbalOpticalTransform(pose){
   const seed=crypto.getRandomValues(new Uint32Array(1))[0]&0x7fffffff;
   const coverage=photoGeometryPolicy(document).sphereCoverage;
   const packet=await studioNativeBeamPacket({rayBudget:8192,seed,maxBounces:16,sphereCoverage:coverage,
-    useMeasured:false,stationOverride});
+    useMeasured:false,stationOverride,lightAims:pose?.tableAims,recordSourcePose:true});
   const response=await fetch('/api/studio/optical_transform/scan',{method:'POST',credentials:'same-origin',
     headers:{'Content-Type':'application/octet-stream','X-Studio-Subject-Present':'true'},
     body:packet,signal:AbortSignal.timeout(100000)});
@@ -1475,9 +1481,10 @@ function fieldMaterialRows() {
   }
   return {data,stride,lookupData:fieldMaterialProjection.lookupData};
 }
-function studioBuilderOptions(channel="studio",saved=false,stationOverride) {
+function studioBuilderOptions(channel="studio",saved=false,stationOverride,poseOverride) {
   const current=studioBuilderLighting(channel);
-  const lighting=stationOverride===undefined?current:{...current,opticsStation:stationOverride};
+  const lighting=stationOverride===undefined&&poseOverride===undefined?current:{...current,
+    opticsStation:stationOverride??current.opticsStation,poses:poseOverride??current.poses};
   const preview=channel==='studio'||(fabricMotion&&
     JSON.stringify(lighting.backdrops?.[fabricMotion.index])===JSON.stringify(studioLighting?.backdrops?.getState()?.[fabricMotion.index])&&
     JSON.stringify(lighting.table)===JSON.stringify(studioTableState('studio'))&&

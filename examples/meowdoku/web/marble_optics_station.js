@@ -756,21 +756,26 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         const scan=el('button',`${prefix}-transform-scan`,'Save scan from placed lights');scan.type='button';
         scan.disabled=!scanOpticalTransform||!getSubjectInSeat();
         scan.addEventListener('click',async()=>{
-          scan.disabled=true;info.textContent='Tracing the powered table lights through the held object…';
+          scan.disabled=true;batch.disabled=true;info.textContent='Tracing the powered table lights through the held object…';
           try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
             const saved=archiveData.runs.find(run=>run.run===archiveSelected);
             if(saved&&sphereFitRun(saved))fitRuns.add(saved.run);
             if(saved&&pointGraph(saved))pointRuns.add(saved.run);
             archiveMessage=`Saved ${saved?.transform?.entrance_points??saved?.transform?.rows??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??saved?.transform?.exit_points??0} links. ${saved?.transform?.preentry_occluded_roots??0} source roots hit fixtures before reaching the boundary; reseat the held object to scan past them. Full coverage is not yet assessed.`;render();}
-          catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
+          catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;batch.disabled=false;}
         });archive.append(scan);
         const scanGrid=el('div');scanGrid.className='wide';
         const yawLabel=el('label',null,'Machine yaw scan angles (deg)'),yawAngles=el('input',`${prefix}-scan-yaw`);
         const pitchLabel=el('label',null,'Machine pitch scan angles (deg)'),pitchAngles=el('input',`${prefix}-scan-pitch`);
+        const leftLabel=el('label',null,'Left table light aims (yaw,pitch; …)'),leftAims=el('input',`${prefix}-scan-left-aim`);
+        const rightLabel=el('label',null,'Right table light aims (yaw,pitch; …)'),rightAims=el('input',`${prefix}-scan-right-aim`);
         yawAngles.type=pitchAngles.type='text';
+        leftAims.type=rightAims.type='text';
+        leftAims.placeholder=rightAims.placeholder='Blank keeps the placed aim';
         yawAngles.value=String(p.jointYaw??0);pitchAngles.value=String(p.jointPitch??0);
         yawLabel.append(yawAngles);pitchLabel.append(pitchAngles);
+        leftLabel.append(leftAims);rightLabel.append(rightAims);
         const batch=el('button',`${prefix}-transform-batch`,'Scan selected gimbal poses');batch.type='button';
         batch.disabled=!scanOpticalTransform||!getSubjectInSeat();
         batch.addEventListener('click',async()=>{
@@ -780,26 +785,44 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
               throw Error('Enter comma-separated Machine angles from -180 to 180 degrees');
             return [...new Set(values.map(Number))];
           };
+          const parseAims=(field,id)=>{
+            if(!field.value.trim())return [null];
+            return field.value.split(';').map(item=>{
+              const pair=item.split(',').map(value=>value.trim());
+              if(pair.length!==2||pair.some(value=>value===''||!Number.isFinite(Number(value))))
+                throw Error(`${id}: enter yaw,pitch pairs separated by semicolons`);
+              const [yaw,pitch]=pair.map(Number);
+              if(Math.abs(yaw)>180||Math.abs(pitch)>90)
+                throw Error(`${id}: yaw must be -180..180 and pitch -90..90 degrees`);
+              return {id,yaw,pitch};
+            });
+          };
           const savedRuns=[];
           try{
             const yaws=parse(yawAngles),pitches=parse(pitchAngles);
-            if(yaws.length*pitches.length>24)throw Error('A gimbal scan batch may contain at most 24 poses');
+            const left=parseAims(leftAims,'table-left'),right=parseAims(rightAims,'table-right');
+            const total=yaws.length*pitches.length*left.length*right.length;
+            if(total>24)throw Error('A native scan batch may contain at most 24 combined poses');
             batch.disabled=true;scan.disabled=true;
-            for(const yaw of yaws)for(const pitch of pitches){
-              info.textContent=`Native scan ${savedRuns.length+1}/${yaws.length*pitches.length}: Machine yaw ${yaw}°, pitch ${pitch}°…`;
-              const result=await scanOpticalTransform({jointYaw:yaw,jointPitch:pitch});
+            for(const yaw of yaws)for(const pitch of pitches)for(const a of left)for(const b of right){
+              info.textContent=`Native scan ${savedRuns.length+1}/${total}: Machine yaw ${yaw}°, pitch ${pitch}°${a||b?' · table light aim sweep':''}…`;
+              const tableAims=[a,b].filter(Boolean);
+              const result=await scanOpticalTransform({jointYaw:yaw,jointPitch:pitch,
+                ...(tableAims.length?{tableAims}:{})});
               savedRuns.push(result.archive_run);
             }
             archiveData=await loadOpticalTransform();
-            for(const run of archiveData.runs.filter(run=>savedRuns.includes(run.run)&&pointGraph(run)))pointRuns.add(run.run);
-            archiveMessage=`Saved ${savedRuns.length} native point scans across the selected Machine gimbal poses. The placed lights and authored pose were left in place; reseat the held object for regions blocked by the ring or screws.`;
+            const scanned=archiveData.runs.filter(run=>savedRuns.includes(run.run));
+            for(const run of scanned.filter(pointGraph))pointRuns.add(run.run);
+            const links=scanned.reduce((sum,run)=>sum+(run.transform?.edges??0),0);
+            archiveMessage=`Saved ${savedRuns.length} native scans with ${links} entrance-to-exit point links across the selected Machine gimbal and table-light aims. The authored poses were left in place; reseat the held object for regions blocked by the ring or screws.`;
             render();
           }catch(error){
             archiveMessage=`Gimbal batch stopped after ${savedRuns.length} saved scan(s): ${error.message}`;
             info.textContent=archiveMessage;batch.disabled=false;scan.disabled=false;
           }
         });
-        scanGrid.append(yawLabel,pitchLabel,batch);archive.append(scanGrid);
+        scanGrid.append(yawLabel,pitchLabel,leftLabel,rightLabel,batch);archive.append(scanGrid);
         if(archiveData?.runs?.length){
           if(buildPointKernel){
             const pointBox=el('details');pointBox.className='wide';
@@ -872,7 +895,11 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             const groups=Object.values(run.receipt.source?.groups??{});
             const profiles=Object.entries(run.receipt.source?.profiles??{}).filter(([,value])=>value?.profile)
               .map(([id,value])=>`${id}: ${value.profile}`);
-            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points → ${run.transform?.exit_points??0} exit points · ${run.transform?.edges??run.transform?.exit_points??0} links · ${run.transform?.preentry_occluded_roots??0} roots blocked before boundary · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine pose in receipt.`;
+            const machine=run.receipt.gimbal_pose;
+            const tableAims=(run.receipt.source?.pose?.lighting_poses?.poses??[])
+              .filter(pose=>pose.id==='table-left'||pose.id==='table-right')
+              .map(pose=>`${pose.id}: ${pose.aimAtSubject?'subject aim':`${pose.yaw}°/${pose.pitch}°`}`);
+            detail.textContent=`${run.receipt.spectrum.wavelengths_um.map(value=>(value*1000).toFixed(1)).join(', ')} nm · ${run.transform?.entrance_points??run.transform?.rows??0} entrance points → ${run.transform?.exit_points??0} exit points · ${run.transform?.edges??run.transform?.exit_points??0} links · ${run.transform?.preentry_occluded_roots??0} roots blocked before boundary · ${profiles.join(', ')||[...new Set(groups)].join(', ')} · Machine yaw ${machine?.yawDegrees??'—'}°, pitch ${machine?.pitchDegrees??'—'}°${tableAims.length?` · ${tableAims.join(', ')}`:''}.`;
             save.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/rows`;
             save.setAttribute('download',`optical-transform-${run.run}.jsonl`);
             receipt.href=`/api/studio/optical_transform/${archiveData.object_digest}/${run.run}/manifest`;
