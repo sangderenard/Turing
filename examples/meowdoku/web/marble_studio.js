@@ -1713,7 +1713,7 @@ function useStudioSceneObject({pose,inventory,scene}){
     if(!(travel>0&&travel<reach))return say('Aim at the product table within reach to place the Machine part');
     const point=pose.eye.map((v,i)=>v+direction[i]*travel);
     const pitchMm=Number($('studio-table-grid-pitch')?.value)||25.4;
-    const partId=selected.entity.slice('studio/optics/'.length),part=station.parts.find(p=>p.id===partId);
+    const part=station.parts.find(p=>p.id===partId);
     const entry=opticsParts.get(part?.part);
     if(!entry)return say('The selected Machine part is missing from the current catalogue');
     let x,z;try{[x,z]=snapOpticsFootprint(point[0],point[2],entry,part.yaw,
