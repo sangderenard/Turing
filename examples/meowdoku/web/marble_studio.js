@@ -490,26 +490,6 @@ const activeBoundsOverlay=document.createElementNS('http://www.w3.org/2000/svg',
 activeBoundsOverlay.setAttribute('aria-hidden','true');
 Object.assign(activeBoundsOverlay.style,{position:'absolute',inset:'0',width:'100%',height:'100%',pointerEvents:'none',zIndex:'5'});
 canvas.closest('.stage').append(activeBoundsOverlay);
-const opticalScanOverlay=document.createElementNS('http://www.w3.org/2000/svg','svg');
-opticalScanOverlay.setAttribute('aria-label','Measured optical scan entrance and exit points');
-Object.assign(opticalScanOverlay.style,{position:'absolute',inset:'0',width:'100%',height:'100%',pointerEvents:'none',zIndex:'6'});
-canvas.closest('.stage').append(opticalScanOverlay);
-let opticalScanPoints=[];
-function updateOpticalScanOverlay(subject,subjectPosition,viewProjection,width,height){
-  if(!opticalScanPoints.length){opticalScanOverlay.style.display='none';return;}
-  opticalScanOverlay.style.display='';
-  opticalScanOverlay.setAttribute('viewBox',`0 0 ${width} ${height}`);
-  const model=multiply(translate3(...subjectPosition),rotation3(subject.subjectRotation));
-  for(const {point,circle} of opticalScanPoints){
-    const [x,y,z]=transformPoint(model,point.map(value=>value/subject.unitM)),m=viewProjection;
-    const w=m[3]*x+m[7]*y+m[11]*z+m[15];
-    circle.style.display=w>0?'':'none';
-    if(w>0){
-      circle.setAttribute('cx',(m[0]*x+m[4]*y+m[8]*z+m[12])/w*width/2+width/2);
-      circle.setAttribute('cy',height/2-(m[1]*x+m[5]*y+m[9]*z+m[13])/w*height/2);
-    }
-  }
-}
 const activeBoundsEdges=[[0,1],[0,2],[0,4],[1,3],[1,5],[2,3],[2,6],[3,7],[4,5],[4,6],[5,7],[6,7]];
 const activeBoundsLines=activeBoundsEdges.map(()=>{
   const line=document.createElementNS('http://www.w3.org/2000/svg','line');
@@ -1439,31 +1419,14 @@ async function scanGimbalOpticalTransform(pose){
 }
 async function previewGimbalOpticalScanPose(pose){
   opticalScanDisplayPose=pose;
-  opticalScanPoints=[];opticalScanOverlay.replaceChildren();
   nativeBeamSegments=[];
   rebuildTable();
   // Let the existing Studio frame draw this exact Machine pose before its native scan starts.
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
 }
-async function showGimbalOpticalScanResult(result){
-  opticalScanPoints=[];opticalScanOverlay.replaceChildren();
-  for(const edge of result.preview_edges??[]){
-    for(const [key,color] of [['entrance_point_local_m','#ffbd4a'],['exit_point_local_m','#5de5ff']]){
-      const point=edge[key];
-      if(!Array.isArray(point)||point.length!==3||!point.every(Number.isFinite))continue;
-      const circle=document.createElementNS('http://www.w3.org/2000/svg','circle');
-      circle.setAttribute('r','3.5');circle.setAttribute('fill',color);
-      circle.setAttribute('stroke','#111');circle.setAttribute('stroke-width','1');
-      opticalScanOverlay.append(circle);opticalScanPoints.push({point,circle});
-    }
-  }
-  if(opticalScanDisplayPose&&opticalScanPoints.length)
-    await new Promise(resolve=>setTimeout(resolve,450));
-}
 function finishGimbalOpticalScanPreview(){
   if(!opticalScanDisplayPose)return;
   opticalScanDisplayPose=null;
-  opticalScanPoints=[];opticalScanOverlay.replaceChildren();
   nativeBeamSegments=[];nativeBeamReady='';nativeBeamReadyScene='';
   rebuildTable();
 }
@@ -3311,7 +3274,6 @@ async function frame(now=0) {
       room:studioControlValue("checker","studio")?studioRoomBounds(studioRoomScale("studio"),studioFloorDrop("studio")):null,motion};
     void updateNativeBeams();
     updateActiveBounds(subject,multiply(object,preview),multiply(cameraProjection,view),w,h);
-    updateOpticalScanOverlay(subject,subjectPosition,multiply(cameraProjection,view),w,h);
     if(dofActive)try {
       const blur=!!($("studio-dof")?.checked||recordingLens),film=filmIrradianceRatio(dofCamera),eyeGain=viewerEyeHeld?(film>0?1/film:1):viewerEye.gain(film);
       studioDof.eyeCurve(eyeCurve.learning&&!viewerEyeHeld?eyeCurve.weights:[0,0,0]);
@@ -3432,7 +3394,6 @@ async function boot() {
       loadOpticalTransform:loadGimbalOpticalTransform,
       scanOpticalTransform:scanGimbalOpticalTransform,
       previewOpticalScanPose:previewGimbalOpticalScanPose,
-      showOpticalScanResult:showGimbalOpticalScanResult,
       finishOpticalScanPreview:finishGimbalOpticalScanPreview,
       fitOpticalTransform:fitGimbalOpticalTransform,
       buildPointKernel:buildGimbalPointKernel,
