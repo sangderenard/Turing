@@ -4651,16 +4651,17 @@ def make_handler(sessions: Sessions):
                     return
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
-            if path0 == "/api/studio/optical_transform/fit":
+            if path0 in ("/api/studio/optical_transform/fit", "/api/studio/optical_transform/query"):
                 if self._is_viewer():
                     return self._refuse_viewer()
                 if not self._require("photo_submit"):
                     return
-                from meowdoku.studio_transform_fit import fit_clear_sphere_model
+                from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
+                                                          query_clear_sphere_model)
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if (self.headers.get("Transfer-Encoding") or
-                            not 0 < length <= 8192 or
+                            not 0 < length <= (1_000_000 if path0.endswith("/query") else 8192) or
                             self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"):
                         raise ValueError("invalid bounded optical fit request")
                     body = self.rfile.read(length)
@@ -4674,6 +4675,10 @@ def make_handler(sessions: Sessions):
                     sessions.marble_objects.for_account(account["id"] if account else None).get(digest)
                     archive_root = (sessions.state.content_dir / "marble_optical_transforms" /
                                     str(account["id"] if account else "guest"))
+                    if path0.endswith("/query"):
+                        return self._json(query_clear_sphere_model(
+                            archive_root, digest, request,
+                            sessions.marble_photos.spectral_root))
                     return self._json({"ok": True, "model": fit_clear_sphere_model(
                         archive_root, digest, request,
                         sessions.marble_photos.spectral_root)})

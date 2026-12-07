@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
-                                           model_for_object, models_for_object)
+                                           model_for_object, models_for_object,
+                                           query_clear_sphere_model)
 
 
 def test_gimbal_fit_verifies_points_and_saves_immutable_coefficients(tmp_path, monkeypatch):
@@ -37,6 +38,13 @@ def test_gimbal_fit_verifies_points_and_saves_immutable_coefficients(tmp_path, m
 
     def native_fit(command, **kwargs):
         request = json.loads(Path(command[-1]).read_text())
+        if request.get("action") == "view":
+            assert request["record"] == record
+            assert request["direction_local"] == [[0, 0, 1]]
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "ok": True, "object_digest": digest, "valid": [True],
+                "glass_hit": [True], "exit_point_local_m": [[0, 0, .011]],
+                "exit_direction_local": [[0, 0, 1]]}), stderr="")
         assert request == {"run_folders": [str(folder)],
                            "knot_wavelengths_nm": [450, 650]}
         return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True,
@@ -48,6 +56,11 @@ def test_gimbal_fit_verifies_points_and_saves_immutable_coefficients(tmp_path, m
     assert model["record"] == record
     assert models_for_object(tmp_path, digest) == [model]
     assert json.loads(model_for_object(tmp_path, digest, model["id"])) == record
+    view = query_clear_sphere_model(tmp_path, digest, {"model_id": model["id"],
+        "origin_local_m": [0, 0, -.03], "direction_local": [[0, 0, 1]],
+        "frequency_hz": [5e14]}, tmp_path)
+    assert view["valid"] == [True]
+    assert view["exit_point_local_m"] == [[0, 0, .011]]
     assert fit_clear_sphere_model(tmp_path, digest, request, tmp_path) == model
     with pytest.raises(ValueError, match="does not belong"):
         fit_clear_sphere_model(tmp_path, "d" * 64, request, tmp_path)

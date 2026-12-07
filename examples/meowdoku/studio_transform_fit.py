@@ -18,6 +18,30 @@ _RUN = re.compile(r"[0-9]{13}-[0-9a-f]{32}\Z")
 _MODEL = re.compile(r"clear-sphere-[0-9a-f]{64}\.json\Z")
 
 
+def _native_calibration(request: dict, spectral_root: Path, *, timeout: int,
+                        output_limit: int) -> dict:
+    with tempfile.TemporaryDirectory(prefix="studio-sphere-query-") as temporary:
+        request_path = Path(temporary) / "request.json"
+        request_path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
+        command = [sys.executable, "-m", "camera_designer.studio_clear_sphere_calibration",
+                   str(request_path)]
+        try:
+            process = subprocess.run(command, cwd=spectral_root, capture_output=True,
+                                     text=True, timeout=timeout,
+                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("native clear sphere query timed out") from error
+    if len(process.stdout) > output_limit:
+        raise ValueError("native clear sphere result exceeds limit")
+    try:
+        result = json.loads(process.stdout)
+    except ValueError as error:
+        raise ValueError(f"native clear sphere worker failed: {process.stderr[-300:]}") from error
+    if process.returncode or result.get("ok") is not True:
+        raise ValueError(str(result.get("error", "native clear sphere worker failed")))
+    return result
+
+
 def models_for_object(root: Path, digest: str) -> list[dict]:
     if not _DIGEST.fullmatch(digest):
         raise ValueError("invalid saved object digest")
@@ -86,26 +110,8 @@ def fit_clear_sphere_model(root: Path, digest: str, request: dict,
         transform_for_run(root, digest, name)
         manifest_hashes[name] = hashlib.sha256(raw_manifest).hexdigest()
         folders.append(str(Path(root) / digest / "runs" / name))
-    with tempfile.TemporaryDirectory(prefix="studio-sphere-fit-") as temporary:
-        request_path = Path(temporary) / "fit.json"
-        request_path.write_text(json.dumps({"run_folders": folders,
-                                            "knot_wavelengths_nm": knots}), encoding="utf-8")
-        command = [sys.executable, "-m", "camera_designer.studio_clear_sphere_calibration",
-                   str(request_path)]
-        try:
-            process = subprocess.run(command, cwd=spectral_root, capture_output=True,
-                                     text=True, timeout=120,
-                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        except subprocess.TimeoutExpired as error:
-            raise ValueError("native clear sphere fit timed out") from error
-    if len(process.stdout) > 65536:
-        raise ValueError("native clear sphere fit result exceeds limit")
-    try:
-        result = json.loads(process.stdout)
-    except ValueError as error:
-        raise ValueError(f"native clear sphere fit failed: {process.stderr[-300:]}") from error
-    if process.returncode or result.get("ok") is not True:
-        raise ValueError(str(result.get("error", "native clear sphere fit failed")))
+    result = _native_calibration({"run_folders": folders, "knot_wavelengths_nm": knots},
+                                 spectral_root, timeout=120, output_limit=65536)
     record = result["record"]
     if record.get("object_digest") != digest:
         raise ValueError("native fit returned another saved object")
@@ -133,3 +139,28 @@ def fit_clear_sphere_model(root: Path, digest: str, request: dict,
         finally:
             temporary.unlink(missing_ok=True)
     return {"id": model_id, "record": record}
+
+
+def query_clear_sphere_model(root: Path, digest: str, request: dict,
+                             spectral_root: Path) -> dict:
+    if not isinstance(request, dict):
+        raise ValueError("invalid clear sphere view request")
+    model_id = request.get("model_id")
+    if not isinstance(model_id, str):
+        raise ValueError("select a saved clear sphere model")
+    record = json.loads(model_for_object(root, digest, model_id))
+    rays = request.get("direction_local")
+    frequencies = request.get("frequency_hz")
+    if (not isinstance(rays, list) or not 1 <= len(rays) <= 4096
+            or not isinstance(frequencies, list) or len(frequencies) != len(rays)):
+        raise ValueError("clear sphere view batch needs 1..4096 rays")
+    result = _native_calibration({"action": "view", "record": record,
+                                  "origin_local_m": request.get("origin_local_m"),
+                                  "direction_local": rays, "frequency_hz": frequencies},
+                                 spectral_root, timeout=20, output_limit=2_000_000)
+    if (result.get("object_digest") != digest or
+            any(not isinstance(result.get(key), list) or len(result[key]) != len(rays)
+                for key in ("valid", "glass_hit", "exit_point_local_m",
+                            "exit_direction_local"))):
+        raise ValueError("native view query lost its saved object or ray count")
+    return result
