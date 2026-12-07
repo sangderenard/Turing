@@ -12,6 +12,8 @@ from meowdoku.studio_transport_store import runs_for_object, manifest_for_run, t
      b'{"entrance_angles_rad":[0,0],"incidence_angles_rad":[0,0],"wavelength_nm":532,"exit_points":[[0,0,1]]}\n'),
     ("studio-boundary-points-graph-v2",
      b'{"entrance_points":[[0,0,-1]],"exit_points":[[0,0,1]],"edges":[[0,0]],"wavelength_nm":532}\n'),
+    ("studio-boundary-point-edges-v3",
+     b'{"entrance_point_local_m":[0,0,-1],"exit_point_local_m":[0,0,1],"entrance_observation":0,"exit_observation":1,"source_root":0}\n'),
 ])
 def test_gimbal_run_listing_and_receipt_ownership(tmp_path, schema, rows):
     digest = "a" * 64
@@ -26,7 +28,7 @@ def test_gimbal_run_listing_and_receipt_ownership(tmp_path, schema, rows):
                             "file": "transform-rows.jsonl", "bytes": len(rows),
                             "sha256": hashlib.sha256(rows).hexdigest(),
                             "rows": 1, "exit_points": 1}
-    if schema == "studio-boundary-points-graph-v2":
+    if schema in ("studio-boundary-points-graph-v2", "studio-boundary-point-edges-v3"):
         receipt["transform"].update(entrance_points=1, edges=1,
                                     unpaired_exit_points=0)
     raw = json.dumps(receipt).encode()
@@ -34,7 +36,7 @@ def test_gimbal_run_listing_and_receipt_ownership(tmp_path, schema, rows):
     assert runs_for_object(tmp_path, digest)[0]["counts"]["transitions"] == 2
     assert manifest_for_run(tmp_path, digest, run) == raw
     assert runs_for_object(tmp_path, digest)[0]["transform"]["exit_points"] == 1
-    if schema == "studio-boundary-points-graph-v2":
+    if schema in ("studio-boundary-points-graph-v2", "studio-boundary-point-edges-v3"):
         assert runs_for_object(tmp_path, digest)[0]["transform"]["edges"] == 1
     assert transform_for_run(tmp_path, digest, run) == (folder / "transform-rows.jsonl", len(rows))
     (folder / "transform-rows.jsonl").write_bytes(rows + b"tamper")

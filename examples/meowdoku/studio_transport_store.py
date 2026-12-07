@@ -59,6 +59,7 @@ def transform_for_run(root: Path, digest: str, run_name: str) -> tuple[Path, int
             or info.get("schema") not in {
                 "studio-boundary-input-to-exit-points-v1",
                 "studio-boundary-points-graph-v2",
+                "studio-boundary-point-edges-v3",
             }
             or info.get("file") != "transform-rows.jsonl"
             or not _DIGEST.fullmatch(str(info.get("sha256", "")))

@@ -780,7 +780,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
             option.value=run.run;select.append(option);}
           select.value=archiveSelected||archiveData.runs[0].run;
           const detail=el('p');
-          const save=el('a',`${prefix}-transform-save`,'Save point graph');
+          const save=el('a',`${prefix}-transform-save`,'Save entrance → exit point rows');
           const receipt=el('a',`${prefix}-transform-receipt`,'Save scan receipt');
           const show=()=>{const run=archiveData.runs.find(item=>item.run===select.value);archiveSelected=select.value;
             const groups=Object.values(run.receipt.source?.groups??{});
