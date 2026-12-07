@@ -198,6 +198,14 @@ export function studioPointToWorld(viewPos, yaw, pitch, distance) {
   return OBJECT_CENTER.map((v, i) => v + scale * [xw, y1, zw][i]);
 }
 
+export function studioFixtureWithEmissiveIds(fixtures) {
+  if(!fixtures)return fixtures;
+  return {...fixtures,emissive_material_ids:[...new Set([
+    ...Array.from({length:STUDIO_LIGHTS.length},(_,i)=>i),
+    ...(fixtures.emitter_profiles?.records??[]).map(record=>record.material),
+    ...(fixtures.shop_material_ids??[])])]};
+}
+
 export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if (!options.objectSnapshot && !hexDigest.test(objectDigest)) throw new Error("save or load this design before exposing a photo");
   const policy = geometryPolicy(options);
@@ -1081,12 +1089,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       const prepared = await prepareExposure();
       geometry = prepared.geometry; options.objectSnapshot = prepared.value;
     }
-    if(options.fixtures?.shop_material_ids){
-      options.fixtures={...options.fixtures,emissive_material_ids:[...new Set([
-        ...Array.from({length:STUDIO_LIGHTS.length},(_,i)=>i),
-        ...(options.fixtures.emitter_profiles?.records??[]).map(record=>record.material),
-        ...options.fixtures.shop_material_ids])]};
-    }
+    if(options.fixtures?.shop_material_ids)
+      options.fixtures=studioFixtureWithEmissiveIds(options.fixtures);
     if (options.fixtures?.material_engines && options.fixtures.pbr?.length >= (STUDIO_LIGHTS.length+1)*16 &&
         !options.live && !options.tiled && options.oversampling === 1 &&
         options.width === undefined && options.height === undefined &&

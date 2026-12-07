@@ -26,7 +26,7 @@ import { marblePreviewSpec, livePreviewParticle, previewLawToScene, cameraNudgeG
 import { bindMarbleDriveInput } from "./marble_drive_input.js";
 import { MarbleChaseCamera, chaseViewMatrix } from "./marble_chase_camera.js";
 import { previewMotionAngle } from "./marble_preview_motion.js";
-import { createMarblePhoto, packMarblePhoto, photoCameraFromStudio, validatePhotoFocus, OBJECT_CENTER } from "./marble_photo.js";
+import { createMarblePhoto, packMarblePhoto, photoCameraFromStudio, validatePhotoFocus, OBJECT_CENTER, studioFixtureWithEmissiveIds } from "./marble_photo.js";
 import {mountMarbleTriggerGrid} from "./marble_trigger_grid.js";
 import {pickStageProgrammer} from './marble_stage_programmer.js';
 import { createLiveRayView } from "./marble_live.js";
@@ -1317,7 +1317,7 @@ async function updateNativeBeams(){
     const prepared=await prepareObjectSnapshot(captureObjectSnapshot());
     const center=builder.subject.subjectCenter.map((v,i)=>OBJECT_CENTER[i]+v*builder.subject.unitM);
     const packet=packMarblePhoto(prepared.geometry,null,{
-      objectSnapshot:prepared.value,fixtures:solved,object_center_m:center,
+      objectSnapshot:prepared.value,fixtures:studioFixtureWithEmissiveIds(solved),object_center_m:center,
       camera:studioPhotoCamera(false,{usePhotoCamera:false}).camera,cameraVisible:false,
       surfaceTransport:'studio-pbr-mixture-v1',cameraEstimator:'native-t5',
       participatingMedium:studioParticipatingMedium(false,'studio'),
