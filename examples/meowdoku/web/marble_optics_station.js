@@ -540,12 +540,16 @@ export function opticsReceivers(value,catalogue){
   return validateOpticsStation(value).parts.filter(p=>catalogue.get(p.part)?.emitterBody>=0).map(p=>`laser:${p.id}`);
 }
 
-export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,fitOpticalTransform=null}={}){
+export function createOpticsStationControls(container,catalogue,onChange=()=>{},{getUnitM=()=>.3048,getSubjectInSeat=()=>false,loadOpticalTransform=null,scanOpticalTransform=null,fitOpticalTransform=null,buildPointKernel=null}={}){
   const doc=container.ownerDocument;
   let state=catalogue.has('gimbal-mount')?freshOpticsStation():defaultOpticsStation(),serial=0;
   const owned=new Set(),placementModes=new Map(),mechanicsOpen=new Set();
   let archiveOpen=false,archiveData=null,archiveSelected='',modelSelected='',archiveMessage='Load the held object’s saved transport runs.';
-  let fitKnots='450, 550, 650',fitRuns=new Set();
+  let fitKnots='450, 550, 650',fitRuns=new Set(),pointRuns=new Set();
+  const pointGraph=run=>['studio-boundary-points-graph-v2','studio-boundary-point-edges-v3'].includes(run.transform?.schema);
+  const sphereFitRun=run=>pointGraph(run)&&Boolean(run.receipt?.boundary?.exact_sphere_radius_m);
+  const pointSettings={point_width_m:0.0015,direction_width_rad:0.08,
+    relative_frequency_width:0.02,neighbors:16,support_radius:2};
   const el=(tag,id,text)=>{const n=doc.createElement(tag);if(id){n.id=id;owned.add(id);}if(text)n.textContent=text;return n;};
   const benchLabel=el('label');const bench=el('input','optics-bench-enabled');bench.type='checkbox';
   benchLabel.append(bench,' Optics bench in the front-left corner (parts wait here)');
@@ -731,8 +735,9 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         load.addEventListener('click',async()=>{
           info.textContent='Loading saved transport runs…';
           try{archiveData=await loadOpticalTransform();archiveSelected=archiveData.runs?.[0]?.run??'';
-            if(!archiveData.models?.some(model=>model.id===modelSelected))modelSelected=archiveData.models?.[0]?.id??'';
-            fitRuns=new Set(archiveData.runs?.filter(run=>run.receipt?.boundary?.exact_sphere_radius_m).map(run=>run.run));
+            if(modelSelected&&!archiveData.models?.some(model=>model.id===modelSelected))modelSelected='';
+            fitRuns=new Set(archiveData.runs?.filter(sphereFitRun).map(run=>run.run));
+            pointRuns=new Set(archiveData.runs?.filter(pointGraph).map(run=>run.run));
             archiveMessage=`${archiveData.runs.length} saved native run(s) for ${archiveData.object_digest.slice(0,12)} · coverage ${archiveData.coverage}.`;render();onChange();}
           catch(error){archiveMessage=`Load failed: ${error.message}`;info.textContent=archiveMessage;}
         });archive.append(load);
@@ -743,24 +748,57 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           try{const result=await scanOpticalTransform();archiveData=await loadOpticalTransform();
             archiveSelected=archiveData.runs.some(run=>run.run===result.archive_run)?result.archive_run:(archiveData.runs[0]?.run??'');
             const saved=archiveData.runs.find(run=>run.run===archiveSelected);
-            if(saved?.receipt?.boundary?.exact_sphere_radius_m)fitRuns.add(saved.run);
+            if(saved&&sphereFitRun(saved))fitRuns.add(saved.run);
+            if(saved&&pointGraph(saved))pointRuns.add(saved.run);
             archiveMessage=`Saved ${saved?.transform?.entrance_points??saved?.transform?.rows??0} entrance points, ${saved?.transform?.exit_points??0} exit points, and ${saved?.transform?.edges??saved?.transform?.exit_points??0} links. ${saved?.transform?.preentry_occluded_roots??0} source roots hit fixtures before reaching the boundary; reseat the held object to scan past them. Full coverage is not yet assessed.`;render();}
           catch(error){archiveMessage=`Scan failed: ${error.message}`;info.textContent=archiveMessage;scan.disabled=false;}
         });archive.append(scan);
         if(archiveData?.runs?.length){
+          if(buildPointKernel){
+            const pointBox=el('details');pointBox.className='wide';
+            pointBox.append(el('summary',null,'Measured entrance → exit point model'));
+            let build;
+            for(const run of archiveData.runs.filter(pointGraph)){
+              const label=el('label');const check=el('input');check.type='checkbox';check.checked=pointRuns.has(run.run);
+              check.addEventListener('change',()=>{if(check.checked)pointRuns.add(run.run);else pointRuns.delete(run.run);if(build)build.disabled=!pointRuns.size;});
+              label.append(check,doc.createTextNode(` ${run.run} · ${run.transform?.edges??0} linked points`));pointBox.append(label);
+            }
+            for(const [key,title,step] of [
+              ['point_width_m','Entrance point width (m)','0.0001'],
+              ['direction_width_rad','Direction width (rad)','0.01'],
+              ['relative_frequency_width','Relative frequency width','0.01'],
+              ['neighbors','Neighbor count','1'],
+              ['support_radius','Support radius','0.1']]){
+              const label=el('label',null,title),input=el('input');input.type='number';
+              input.min=key==='neighbors'?'1':'0.000001';input.step=step;input.value=String(pointSettings[key]);
+              input.addEventListener('change',()=>{pointSettings[key]=Number(input.value);});
+              label.append(input);pointBox.append(label);
+            }
+            build=el('button',null,'Build measured point model');build.type='button';build.disabled=!pointRuns.size;
+            build.addEventListener('click',async()=>{
+              build.disabled=true;info.textContent='Building from saved entrance and exit points…';
+              try{
+                const model=await buildPointKernel([...pointRuns],pointSettings);
+                archiveData=await loadOpticalTransform();
+                archiveMessage=`Saved point model ${model.id.slice(-12)} · ${model.record.measured_edges} measured links, ${model.record.entrance_states} entrance states. Rendering through the model is still being connected.`;
+                render();
+              }catch(error){archiveMessage=`Point model failed: ${error.message}`;info.textContent=archiveMessage;build.disabled=false;}
+            });pointBox.append(build);archive.append(pointBox);
+          }
           if(fitOpticalTransform){
             const fitBox=el('div');fitBox.className='wide';
             fitBox.append(el('p',null,'Clear glass sphere calibration · select exact-sphere scans and measured spectral knots. The point graphs remain saved separately.'));
-            for(const run of archiveData.runs.filter(item=>item.receipt?.boundary?.exact_sphere_radius_m)){
+            let fitButton;
+            for(const run of archiveData.runs.filter(sphereFitRun)){
               const label=el('label');const check=el('input');check.type='checkbox';check.checked=fitRuns.has(run.run);
-              check.addEventListener('change',()=>{if(check.checked)fitRuns.add(run.run);else fitRuns.delete(run.run);});
-              label.append(check,document.createTextNode(` ${run.run} · ${run.transform?.entrance_points??0} in / ${run.transform?.exit_points??0} out`));
+              check.addEventListener('change',()=>{if(check.checked)fitRuns.add(run.run);else fitRuns.delete(run.run);if(fitButton)fitButton.disabled=!fitRuns.size;});
+              label.append(check,doc.createTextNode(` ${run.run} · ${run.transform?.entrance_points??0} in / ${run.transform?.exit_points??0} out`));
               fitBox.append(label);
             }
             const knotsLabel=el('label',null,'Wavelength knots (nm)');
             const knotsInput=el('input');knotsInput.type='text';knotsInput.value=fitKnots;
             knotsInput.addEventListener('change',()=>{fitKnots=knotsInput.value;});knotsLabel.append(knotsInput);fitBox.append(knotsLabel);
-            const fitButton=el('button',null,'Fit clear sphere from point graphs');fitButton.type='button';
+            fitButton=el('button',null,'Fit clear sphere from point graphs');fitButton.type='button';
             fitButton.disabled=!fitRuns.size;
             fitButton.addEventListener('click',async()=>{
               fitButton.disabled=true;info.textContent='Fitting native entrance and exit points…';
@@ -808,6 +846,11 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
         for(const model of archiveData?.models??[]){
           const link=el('a',null,`Save clear sphere fit · ${model.record.measurements} measured paths · ${model.record.source_runs.length} scan(s)`);
           link.href=`/api/studio/optical_transform/${archiveData.object_digest}/model/${model.id}`;
+          link.setAttribute('download',`${model.id}.json`);archive.append(link);
+        }
+        for(const model of archiveData?.point_models??[]){
+          const link=el('a',null,`Save point model · ${model.record.measured_edges} linked points · ${model.record.source_runs.length} scan(s)`);
+          link.href=`/api/studio/optical_transform/${archiveData.object_digest}/point_model/${model.id}`;
           link.setAttribute('download',`${model.id}.json`);archive.append(link);
         }
         row.append(archive);

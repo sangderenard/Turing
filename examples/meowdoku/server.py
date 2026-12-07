@@ -4179,10 +4179,11 @@ def make_handler(sessions: Sessions):
                 if not self._require("photo_submit"):
                     return
                 from meowdoku.studio_transport_store import runs_for_object, manifest_for_run, transform_for_run
-                from meowdoku.studio_transform_fit import models_for_object, model_for_object
+                from meowdoku.studio_transform_fit import (models_for_object, model_for_object,
+                    point_models_for_object, point_model_for_object)
                 bits = path.split("/")
                 if len(bits) not in (5, 7) or (len(bits) == 7 and
-                                                  bits[5] != "model" and bits[-1] not in ("manifest", "rows")):
+                        bits[5] not in ("model", "point_model") and bits[-1] not in ("manifest", "rows")):
                     return self._json({"error": "invalid optical transform path"}, HTTPStatus.BAD_REQUEST)
                 digest = bits[4]
                 account = self._account()
@@ -4192,9 +4193,11 @@ def make_handler(sessions: Sessions):
                     if len(bits) == 5:
                         return self._json({"object_digest": digest, "runs": runs_for_object(archive_root, digest),
                                            "models": models_for_object(archive_root, digest),
+                                           "point_models": point_models_for_object(archive_root, digest),
                                            "coverage": "not assessed"})
-                    if bits[5] == "model":
-                        raw = model_for_object(archive_root, digest, bits[6])
+                    if bits[5] in ("model", "point_model"):
+                        raw = (model_for_object if bits[5] == "model" else point_model_for_object)(
+                            archive_root, digest, bits[6])
                         self.send_response(HTTPStatus.OK)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(raw)))
@@ -4651,13 +4654,15 @@ def make_handler(sessions: Sessions):
                     return
                 except (ValueError, TypeError) as error:
                     return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
-            if path0 in ("/api/studio/optical_transform/fit", "/api/studio/optical_transform/query"):
+            if path0 in ("/api/studio/optical_transform/fit", "/api/studio/optical_transform/query",
+                         "/api/studio/optical_transform/build"):
                 if self._is_viewer():
                     return self._refuse_viewer()
                 if not self._require("photo_submit"):
                     return
                 from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
-                                                          query_clear_sphere_model)
+                                                          query_clear_sphere_model,
+                                                          build_point_kernel_model)
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if (self.headers.get("Transfer-Encoding") or
@@ -4679,6 +4684,10 @@ def make_handler(sessions: Sessions):
                         return self._json(query_clear_sphere_model(
                             archive_root, digest, request,
                             sessions.marble_photos.spectral_root))
+                    if path0.endswith("/build"):
+                        return self._json({"ok": True, "model": build_point_kernel_model(
+                            archive_root, digest, request,
+                            sessions.marble_photos.spectral_root)})
                     return self._json({"ok": True, "model": fit_clear_sphere_model(
                         archive_root, digest, request,
                         sessions.marble_photos.spectral_root)})

@@ -8,7 +8,9 @@ import pytest
 
 from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
                                            model_for_object, models_for_object,
-                                           query_clear_sphere_model)
+                                           query_clear_sphere_model,
+                                           build_point_kernel_model,
+                                           point_model_for_object, point_models_for_object)
 
 
 @pytest.mark.parametrize("schema,rows", [
@@ -85,3 +87,54 @@ def test_gimbal_fit_refuses_missing_point_graph(tmp_path):
     with pytest.raises(ValueError, match="entrance and exit point graphs"):
         fit_clear_sphere_model(tmp_path, digest, {"runs": [run],
                                                     "knot_wavelengths_nm": [450, 650]}, tmp_path)
+
+
+def test_point_model_keeps_owned_scan_points_and_provenance(tmp_path, monkeypatch):
+    digest = "a" * 64
+    run = "1796620000000-" + "b" * 32
+    folder = tmp_path / digest / "runs" / run
+    folder.mkdir(parents=True)
+    rows = (b'{"entrance_point_local_m":[0,0,-1],"exit_point_local_m":[0,0,1],'
+            b'"entrance_observation":0,"exit_observation":1,"source_root":0}\n')
+    (folder / "transform-rows.jsonl").write_bytes(rows)
+    manifest = {"schema": "studio-object-native-history-v1",
+                "receipt": {"object_digest": digest, "scene_digest": "c" * 64,
+                            "gimbal_pose": {"yaw_deg": 0}},
+                "transform": {"schema": "studio-boundary-point-edges-v3",
+                              "file": "transform-rows.jsonl", "bytes": len(rows),
+                              "sha256": hashlib.sha256(rows).hexdigest()}}
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    settings = {"point_width_m": .0015, "direction_width_rad": .08,
+                "relative_frequency_width": .02, "neighbors": 16, "support_radius": 2.0}
+    record = {"schema": "studio-boundary-point-kernel-v1", "object_digest": digest,
+              "source_runs": [{"run": run, "scene_digest": "c" * 64,
+                               "gimbal_pose": {"yaw_deg": 0},
+                               "manifest_sha256": hashlib.sha256(
+                                   (folder / "manifest.json").read_bytes()).hexdigest()}],
+              "measured_edges": 1, "entrance_states": 1, **settings}
+
+    def native_build(command, **kwargs):
+        assert command[-2] == "camera_designer.studio_boundary_point_lookup"
+        request = json.loads(Path(command[-1]).read_text())
+        assert request == {"run_folders": [str(folder)], **settings}
+        return SimpleNamespace(returncode=0,
+                               stdout=json.dumps({"ok": True, "record": record}), stderr="")
+
+    monkeypatch.setattr("meowdoku.studio_transform_fit.subprocess.run", native_build)
+    request = {"runs": [run], **settings}
+    model = build_point_kernel_model(tmp_path, digest, request, tmp_path)
+    assert point_models_for_object(tmp_path, digest) == [model]
+    assert json.loads(point_model_for_object(tmp_path, digest, model["id"])) == record
+    assert build_point_kernel_model(tmp_path, digest, request, tmp_path) == model
+    model_path = tmp_path / digest / "models" / (model["id"] + ".json")
+    original_model = model_path.read_bytes()
+    model_path.write_bytes(original_model + b" ")
+    assert point_models_for_object(tmp_path, digest) == []
+    with pytest.raises(ValueError, match="checksum"):
+        point_model_for_object(tmp_path, digest, model["id"])
+    model_path.write_bytes(original_model)
+    with pytest.raises(FileNotFoundError):
+        build_point_kernel_model(tmp_path, "d" * 64, request, tmp_path)
+    (folder / "transform-rows.jsonl").write_bytes(rows + b"tampered")
+    with pytest.raises(ValueError, match="checksum"):
+        build_point_kernel_model(tmp_path, digest, request, tmp_path)

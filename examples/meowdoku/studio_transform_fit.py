@@ -16,29 +16,30 @@ from .studio_transport_store import manifest_for_run, transform_for_run
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _RUN = re.compile(r"[0-9]{13}-[0-9a-f]{32}\Z")
 _MODEL = re.compile(r"clear-sphere-[0-9a-f]{64}\.json\Z")
+_POINT_MODEL = re.compile(r"point-kernel-[0-9a-f]{64}\.json\Z")
 
 
 def _native_calibration(request: dict, spectral_root: Path, *, timeout: int,
-                        output_limit: int) -> dict:
+                        output_limit: int,
+                        module: str = "camera_designer.studio_clear_sphere_calibration") -> dict:
     with tempfile.TemporaryDirectory(prefix="studio-sphere-query-") as temporary:
         request_path = Path(temporary) / "request.json"
         request_path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
-        command = [sys.executable, "-m", "camera_designer.studio_clear_sphere_calibration",
-                   str(request_path)]
+        command = [sys.executable, "-m", module, str(request_path)]
         try:
             process = subprocess.run(command, cwd=spectral_root, capture_output=True,
                                      text=True, timeout=timeout,
                                      creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         except subprocess.TimeoutExpired as error:
-            raise ValueError("native clear sphere query timed out") from error
+            raise ValueError("native optical model query timed out") from error
     if len(process.stdout) > output_limit:
-        raise ValueError("native clear sphere result exceeds limit")
+        raise ValueError("native optical model result exceeds limit")
     try:
         result = json.loads(process.stdout)
     except ValueError as error:
-        raise ValueError(f"native clear sphere worker failed: {process.stderr[-300:]}") from error
+        raise ValueError(f"native optical model worker failed: {process.stderr[-300:]}") from error
     if process.returncode or result.get("ok") is not True:
-        raise ValueError(str(result.get("error", "native clear sphere worker failed")))
+        raise ValueError(str(result.get("error", "native optical model worker failed")))
     return result
 
 
@@ -103,10 +104,10 @@ def fit_clear_sphere_model(root: Path, digest: str, request: dict,
         except FileNotFoundError as error:
             raise ValueError("selected scan does not belong to saved object") from error
         manifest = json.loads(raw_manifest)
-        if manifest.get("transform", {}).get("schema") not in (
+        if (manifest.get("transform") or {}).get("schema") not in (
                 "studio-boundary-points-graph-v2", "studio-boundary-point-edges-v3"):
             raise ValueError("clear sphere fit needs native entrance and exit point graphs")
-        if manifest.get("receipt", {}).get("boundary", {}).get("exact_sphere_radius_m") is None:
+        if ((manifest.get("receipt") or {}).get("boundary") or {}).get("exact_sphere_radius_m") is None:
             raise ValueError("clear sphere fit needs exact-sphere native scans")
         transform_for_run(root, digest, name)
         manifest_hashes[name] = hashlib.sha256(raw_manifest).hexdigest()
@@ -165,3 +166,105 @@ def query_clear_sphere_model(root: Path, digest: str, request: dict,
                             "exit_direction_local"))):
         raise ValueError("native view query lost its saved object or ray count")
     return result
+
+
+def point_models_for_object(root: Path, digest: str) -> list[dict]:
+    """List compact, immutable general point-transport records for one object."""
+    if not _DIGEST.fullmatch(digest):
+        raise ValueError("invalid saved object digest")
+    folder = Path(root) / digest / "models"
+    if not folder.is_dir():
+        return []
+    out = []
+    for path in sorted(folder.iterdir(), reverse=True):
+        if not path.is_file() or not _POINT_MODEL.fullmatch(path.name) or path.stat().st_size > 65536:
+            continue
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != path.name[13:-5]:
+            continue
+        try:
+            record = json.loads(raw)
+            if (record.get("object_digest") == digest and
+                    record.get("schema") == "studio-boundary-point-kernel-v1"):
+                out.append({"id": path.stem, "record": record})
+        except (ValueError, TypeError, KeyError):
+            continue
+    return out
+
+
+def point_model_for_object(root: Path, digest: str, model_id: str) -> bytes:
+    if not _DIGEST.fullmatch(digest) or not _POINT_MODEL.fullmatch(model_id + ".json"):
+        raise ValueError("invalid point transport model path")
+    path = Path(root) / digest / "models" / (model_id + ".json")
+    raw = path.read_bytes()
+    if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != model_id[13:]:
+        raise ValueError("point transport model checksum mismatch")
+    record = json.loads(raw)
+    if (record.get("object_digest") != digest or
+            record.get("schema") != "studio-boundary-point-kernel-v1"):
+        raise ValueError("point transport model belongs to another object")
+    return raw
+
+
+def build_point_kernel_model(root: Path, digest: str, request: dict,
+                             spectral_root: Path) -> dict:
+    """Build one general branch-preserving model from owned native scans."""
+    if not _DIGEST.fullmatch(digest) or not isinstance(request, dict):
+        raise ValueError("invalid saved object or point transport request")
+    runs = request.get("runs")
+    if (not isinstance(runs, list) or not 1 <= len(runs) <= 64
+            or any(not isinstance(name, str) or not _RUN.fullmatch(name) for name in runs)
+            or len(set(runs)) != len(runs)):
+        raise ValueError("select 1..64 distinct saved scan runs")
+    widths = {key: request.get(key) for key in (
+        "point_width_m", "direction_width_rad", "relative_frequency_width",
+        "support_radius")}
+    if (any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+            for value in widths.values())
+            or widths["direction_width_rad"] >= math.pi
+            or type(request.get("neighbors")) is not int
+            or not 1 <= request["neighbors"] <= 64):
+        raise ValueError("point transport needs finite widths and 1..64 neighbors")
+    folders = []
+    manifest_hashes = {}
+    for name in runs:
+        raw_manifest = manifest_for_run(root, digest, name)
+        manifest = json.loads(raw_manifest)
+        if (manifest.get("transform") or {}).get("schema") not in (
+                "studio-boundary-points-graph-v2", "studio-boundary-point-edges-v3"):
+            raise ValueError("point transport needs native entrance and exit point scans")
+        transform_for_run(root, digest, name)
+        manifest_hashes[name] = hashlib.sha256(raw_manifest).hexdigest()
+        folders.append(str(Path(root) / digest / "runs" / name))
+    result = _native_calibration(
+        {"run_folders": folders, **widths, "neighbors": request["neighbors"]},
+        spectral_root, timeout=120, output_limit=65536,
+        module="camera_designer.studio_boundary_point_lookup")
+    record = result["record"]
+    if (record.get("schema") != "studio-boundary-point-kernel-v1"
+            or record.get("object_digest") != digest
+            or record.get("neighbors") != request["neighbors"]
+            or any(record.get(key) != value for key, value in widths.items())
+            or {item["run"]: item["manifest_sha256"] for item in record["source_runs"]}
+            != manifest_hashes
+            or len(record["source_runs"]) != len(runs)
+            or record.get("measured_edges", 0) < 1):
+        raise ValueError("native point transport lost its selected scan provenance")
+    raw = json.dumps(record, allow_nan=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    if len(raw) > 65536:
+        raise ValueError("point transport model record exceeds limit")
+    model_id = "point-kernel-" + hashlib.sha256(raw).hexdigest()
+    destination = Path(root) / digest / "models"
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / (model_id + ".json")
+    if not path.exists():
+        with tempfile.NamedTemporaryFile(dir=destination, prefix="." + model_id + "-",
+                                         suffix=".tmp", delete=False) as stream:
+            stream.write(raw)
+            temporary = Path(stream.name)
+        try:
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return {"id": model_id, "record": record}
