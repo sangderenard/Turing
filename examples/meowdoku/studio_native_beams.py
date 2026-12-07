@@ -15,11 +15,28 @@ from .marble_photo import PhotoError, decode_upload, MAX_UPLOAD_BYTES
 MAX_BEAM_UPLOAD_BYTES = MAX_UPLOAD_BYTES
 
 
-def native_beam_response(raw: bytes, saved_objects, spectral_root: Path) -> bytes:
+def _subject_custody(vertices, material_ids, config, present):
+    if type(present) is not bool:
+        raise PhotoError("Invalid Studio beam subject custody")
+    if present:
+        return vertices, material_ids, config
+    # The MRP1 source was validated, but the held subject is absent from this
+    # exposure. All placed fixture, cable and optic geometry stays in T5.
+    config = {**config, "sphere_coverage": "mesh"}
+    for key in ("analytic_spheres", "boundary_media", "optical_media",
+                "region_media", "canonical_volume_optics", "material_authoring"):
+        config.pop(key, None)
+    return vertices[:0], material_ids[:0], config
+
+
+def native_beam_response(raw: bytes, saved_objects, spectral_root: Path, *,
+                         subject_present: bool = True) -> bytes:
     if len(raw) > MAX_BEAM_UPLOAD_BYTES:
         raise PhotoError("Studio beam scene exceeds the preview upload limit", 413)
     vertices, material_ids, pbr, config, _ = decode_upload(
         raw, saved_objects, spectral_root)
+    vertices, material_ids, config = _subject_custody(
+        vertices, material_ids, config, subject_present)
     if config.get("transport") != "fixed:3" or not config.get("fixtures"):
         raise PhotoError("Native Studio beams need the RGB fixture scene")
     candidates = config["fixtures"].get("optics_receiver_candidates")
