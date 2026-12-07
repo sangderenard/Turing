@@ -578,7 +578,7 @@ let cameraEntryError=null;
 function showCameraEntryError(error){
   if(!cameraEntryError)cameraEntryError={text:cameraTripodStatus.textContent,hidden:cameraTripodStatus.hidden};
   cameraEntryError.message=String(error?.message??error);
-  cameraTripodStatus.hidden=false;cameraTripodStatus.textContent=cameraEntryError.message;
+  cameraTripodStatus.hidden=cameraTripodRefused;cameraTripodStatus.textContent=cameraEntryError.message;
 }
 function clearCameraEntryError(){
   const prior=cameraEntryError;cameraEntryError=null;
