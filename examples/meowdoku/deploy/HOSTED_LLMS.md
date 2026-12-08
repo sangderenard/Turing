@@ -141,6 +141,37 @@ The owner's one-time elevated steps, once the user account is ready:
 Then `Start-Gemma.ps1 -Run` starts it by hand, or the next stack start does. Stop the test cycle and the test model server
 first: the port check refuses a second model server, and the cycle lock only guards one Hermes home.
 
+### Discord for gemma
+
+The same `SpeakToMe gemma` task can run Hermes's Discord gateway beside its sleep cycle. In an **elevated** PowerShell
+as the operator, run `Start-Gemma.ps1 -ConfigureDiscord` from this directory. It copies
+`%USERPROFILE%\Documents\discord.txt` into the `agents-gemma` profile as `GemmaAgent\discord.token` and limits the
+file to that account, SYSTEM and Administrators. Use `-DiscordTokenFile <path>` if the source is elsewhere. The token
+is read into the gateway child's environment; it is never written into generated `config.yaml` or `.env`.
+
+On the next start of `SpeakToMe gemma`, `Run-Gemma.ps1` detects that token file and enables Discord. The generated Hermes
+config uses the existing SpeakToMe MCP and only the `memory` and `todo` built-in toolsets for Discord. In server
+channels and threads Gemma responds only to a Discord `@Gemma` mention. A bare word "gemma" is not a Discord mention.
+Auto-threading is off. The configuration allows any Discord user who can reach the bot to mention it, including by DM;
+server/channel permissions still apply. The gateway is a child of the existing kill-on-close job, and the task ends it
+when the runner stops. A missing token leaves the current SpeakToMe-only cycle unchanged.
+
+To create the server invite link in the [Discord Developer Portal](https://discord.com/developers/applications), open
+Gemma's application, enable **Message Content Intent** on the **Bot** page (Hermes requests that intent when connecting),
+and change the bot username to **Gemma** there if desired: the supplied token currently identifies `Sangderenardbot`.
+The [Discord name guide](https://support-dev.discord.com/hc/en-us/articles/6129090215959-How-Do-I-Change-My-Bot-s-Name)
+distinguishes the bot username from the application name. Then choose **Installation**, enable **Guild Install**, and
+choose **Discord Provided Link**. Under
+**Default Install Settings → Guild Install**, include the `bot` scope and give it **View Channels**, **Send Messages**,
+**Read Message History**, and **Send Messages in Threads**. Copy the **Install Link**, open it, and select **Add to server**. Discord's
+[bot setup guide](https://docs.discord.com/developers/quick-start/getting-started#setting-up-an-install-link) describes
+this flow. The token is never part of the invite link. The application ID is under **General Information** if a manual
+OAuth2 link is needed. Discord's [Gateway documentation](https://docs.discord.com/developers/events/gateway#enabling-privileged-intents)
+explains why the requested privileged intent must be enabled before the gateway connects.
+
+After this change is deployed and the token copied, restart the `SpeakToMe gemma` task, then @mention Gemma in a channel
+where it can read and send. Check `%USERPROFILE%\GemmaAgent\runner.log` under `agents-gemma` for gateway startup errors.
+
 gemma's SOUL.md: the account cannot read `accounts.db`, so `prepare` (through `hermes_soul.py`) builds SOUL.md from the
 account's own orientation, `GET /api/agent-workspace/orientation?full=1`, through the `speaktome_mcp.rest` client signed in with
 its profile sign-in file (`--rest`, automatic when `accounts.db` is unreadable). Same header and MCP line as the accounts.db path.

@@ -93,7 +93,8 @@ def kill_tree(process):
 # ---- end platform section ----
 
 
-def render_config(account, provider, model, base_url, secret_file, base, mcp_python, mcp_api, tools):
+def render_config(account, provider, model, base_url, secret_file, base, mcp_python, mcp_api, tools,
+                  discord=False):
     if provider == "custom" and not base_url:
         raise SystemExit("--base-url is required for --provider custom")
     lines = [f"# {GENERATED}",
@@ -106,9 +107,15 @@ def render_config(account, provider, model, base_url, secret_file, base, mcp_pyt
         lines += ["custom_providers:", "  - name: local-llama", f"    base_url: {base_url}", f"    model: {model}"]
     lines += ["memory:", "  provider: speaktome", "platform_toolsets:", "  cli:"]
     lines += [f"    - {name}" for name in TOOLSETS]
+    if discord:
+        lines += ["  discord:"] + [f"    - {name}" for name in TOOLSETS]
     lines += ["mcp_servers:", "  speaktome:", f"    command: {mcp_python}", "    args:", f"      - {mcp_api}", "    env:",
               f"      SPEAKTOME_USER: {account}", f"      SPEAKTOME_SECRET_FILE: {secret_file}", f"      SPEAKTOME_BASE: {base}",
               "    tools:", f"      include: [{', '.join(tools)}]"]
+    if discord:
+        # The gateway uses the same restricted toolsets and SpeakToMe MCP as headless turns.
+        lines += ["discord:", "  require_mention: true", "  thread_require_mention: true",
+                  "  auto_thread: false", "  allow_from: '*'"]
     return "\n".join(lines) + "\n"
 
 
@@ -126,7 +133,7 @@ def prepare(args):
     mcp_python = args.mcp_python or _venv_python(DEFAULT_SPEAKTOME)
     mcp_api = args.mcp_api or DEFAULT_SPEAKTOME / "speaktome_mcp" / "api.py"
     config = render_config(args.account, args.provider, args.model, args.base_url, secret, args.speaktome_base,
-                           mcp_python, mcp_api, tools)
+                           mcp_python, mcp_api, tools, bool(args.discord_token_file))
     hermes_soul.write_atomic(home / "config.yaml", config)
     hermes_soul.write_atomic(home / ".env", render_env(args.account, secret, args.speaktome_base, root))
     (home / "plugins").mkdir(parents=True, exist_ok=True)
@@ -420,6 +427,7 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
     out = open(state / "llama-server.out.log", "ab")
     err = open(state / "llama-server.err.log", "ab")
     server = popen(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL, **spawn_kwargs())
+    gateway = None
     try:
         deadline = clock() + args.health_seconds
         while not healthy(args.port):
@@ -434,12 +442,35 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
                                       "--base-url", f"http://127.0.0.1:{args.port}/v1",
                                       "--speaktome-hermes", str(args.speaktome_hermes), "--secrets-dir", str(args.secrets_dir),
                                       "--speaktome-base", args.speaktome_base, "--tools-include", args.tools_include,
+                                      *(["--discord-token-file", str(args.discord_token_file)] if args.discord_token_file else []),
                                       *(["--mcp-python", str(args.mcp_python)] if args.mcp_python else [])])
         code = prepare(prepared)
         if code != 0:
             return code
-        return cycle(parser.parse_args(["cycle", *base, "--cycles", str(args.cycles)]))
+        if args.discord_token_file:
+            token = Path(args.discord_token_file).read_text(encoding="utf-8-sig").strip()
+            if not token or any(char.isspace() for char in token):
+                raise SystemExit("Discord token file must contain one token")
+            environment = dict(os.environ, HERMES_HOME=str(Path(args.hermes_root) / args.account),
+                               DISCORD_BOT_TOKEN=token, PYTHONUTF8="1")
+            gateway = popen([str(_program(DEFAULT_PROGRAM)), "gateway", "run", "--external-supervisor"],
+                            env=environment, cwd=str(Path(args.hermes_root) / args.account), **spawn_kwargs())
+            del token, environment
+            sleep(2)
+            if gateway.poll() is not None:
+                raise SystemExit(f"Discord gateway exited early with code {gateway.returncode}; see {state}")
+
+        def supervised_sleep(seconds):
+            if gateway is not None and gateway.poll() is not None:
+                raise SystemExit(f"Discord gateway exited with code {gateway.returncode}; see {state}")
+            sleep(seconds)
+
+        cycle_args = parser.parse_args(["cycle", *base, "--cycles", str(args.cycles)])
+        return cycle(cycle_args, **({"sleep": supervised_sleep} if gateway is not None else {}))
     finally:
+        if gateway is not None:
+            kill_tree(gateway)
+            gateway.wait()
         kill_tree(server)
         for handle in (out, err):
             handle.close()
@@ -465,6 +496,7 @@ def build_parser():
     p.add_argument("--mcp-api", type=Path, help="speaktome_mcp/api.py (default: live speaktome tree)")
     p.add_argument("--soul-from-rest", action="store_true",
                    help="build SOUL.md from the account's own orientation over REST (automatic when accounts.db is unreadable)")
+    p.add_argument("--discord-token-file", type=Path, help="enable Discord in generated Hermes config; token remains in its file")
     r = sub.choices["run"]
     r.add_argument("--prompt", required=True)
     r.add_argument("--timeout-seconds", type=float, default=900)
@@ -499,6 +531,7 @@ def build_parser():
     v.add_argument("--mcp-python", type=Path)
     v.add_argument("--tools-include", default=DEFAULT_TOOLS, help="SpeakToMe MCP tools offered (comma list)")
     v.add_argument("--cycles", type=int, default=0, help="0 = forever")
+    v.add_argument("--discord-token-file", type=Path, help="token file readable by the isolated account")
     return parser
 
 
