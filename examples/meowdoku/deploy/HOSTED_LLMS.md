@@ -171,6 +171,9 @@ explains why the requested privileged intent must be enabled before the gateway 
 
 After this change is deployed and the token copied, restart the `SpeakToMe gemma` task, then @mention Gemma in a channel
 where it can read and send. Check `%USERPROFILE%\GemmaAgent\runner.log` under `agents-gemma` for gateway startup errors.
+The supervisor intentionally skips a Task Scheduler definition with `Enabled = false`; `stm restart` handles Llama
+explicitly and does not re-enable Gemma. Gemma's task was disabled by the owner on 2026-11-27. Check its current state
+in an elevated shell with `Get-ScheduledTask -TaskName 'SpeakToMe gemma' | Select-Object TaskName, State` before activation.
 
 gemma's SOUL.md: the account cannot read `accounts.db`, so `prepare` (through `hermes_soul.py`) builds SOUL.md from the
 account's own orientation, `GET /api/agent-workspace/orientation?full=1`, through the `speaktome_mcp.rest` client signed in with

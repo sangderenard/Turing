@@ -10,3 +10,8 @@ and a gateway child beside the existing cycle. The token is not placed in source
 `tests/test_hermes_agent.py` measured 15 passed with the service Python in this worktree. This is a launcher/config
 receipt, not a Discord connection or a live Gemma reply: the token has not been installed in `agents-gemma` and the
 running task has not been restarted. No compiler or native-code test was run.
+
+2026-12-08 review follow-up (MEASURED, Windows): the Discord token is now written to a staging file only after its
+restricted ACL has been applied and checked. A forced `Set-Acl` failure with a dummy token leaves an earlier installation
+unchanged. A Discord gateway exit warns and leaves Gemma's SpeakToMe cycle running. The focused Hermes tests now measure
+17 passed; PowerShell syntax and `git diff --check` pass. Live Discord behavior remains unmeasured.

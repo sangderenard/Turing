@@ -14,6 +14,46 @@ if ($GrantRead -or $Register -or $ConfigureDiscord) {
         throw 'GrantRead, Register and ConfigureDiscord require an elevated PowerShell after Set-AgentBox created agents-gemma'
     }
 }
+function Install-DiscordTokenFile([string]$Source, [string]$Target, [string]$AgentAccount) {
+    # No token bytes enter a new file until its ACL is applied and verified. An ACL failure leaves an earlier token intact.
+    $staged = Join-Path (Split-Path -Parent $Target) ("discord-token-$([guid]::NewGuid().ToString('N')).tmp")
+    [IO.File]::Open($staged, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
+    try {
+        $acl = Get-Acl -LiteralPath $staged
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($old in @($acl.Access)) { $acl.RemoveAccessRuleAll($old) }
+        foreach ($who in @($AgentAccount, 'SYSTEM', 'Administrators')) {
+            $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                $who, [System.Security.AccessControl.FileSystemRights]::Read,
+                [System.Security.AccessControl.AccessControlType]::Allow)
+            if ($who -ne $AgentAccount) {
+                $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                    $who, [System.Security.AccessControl.FileSystemRights]::FullControl,
+                    [System.Security.AccessControl.AccessControlType]::Allow)
+            }
+            $acl.AddAccessRule($rule)
+        }
+        Set-Acl -LiteralPath $staged -AclObject $acl
+        $wanted = @(
+            ([Security.Principal.NTAccount]$AgentAccount).Translate([Security.Principal.SecurityIdentifier]).Value,
+            'S-1-5-18', 'S-1-5-32-544'
+        )
+        $installed = Get-Acl -LiteralPath $staged
+        $actual = @($installed.Access)
+        if (-not $installed.AreAccessRulesProtected -or $actual.Count -ne 3) { throw 'Discord token ACL verification failed' }
+        foreach ($entry in $actual) {
+            $sid = $entry.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            $rights = if ($sid -eq $wanted[0]) { [Security.AccessControl.FileSystemRights]::Read }
+                      else { [Security.AccessControl.FileSystemRights]::FullControl }
+            if ($sid -notin $wanted -or $entry.AccessControlType -ne 'Allow' -or
+                ($entry.FileSystemRights -band $rights) -ne $rights) { throw 'Discord token ACL verification failed' }
+        }
+        [IO.File]::WriteAllBytes($staged, [IO.File]::ReadAllBytes($Source))
+        [IO.File]::Move($staged, $Target, $true)
+    } finally {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    }
+}
 if ($ConfigureDiscord) {
     $source = if ($DiscordTokenFile) { $DiscordTokenFile } else {
         Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'discord.txt'
@@ -25,22 +65,7 @@ if ($ConfigureDiscord) {
     $state = Join-Path $profile 'GemmaAgent'
     New-Item -ItemType Directory -Force -Path $state | Out-Null
     $target = Join-Path $state 'discord.token'
-    Copy-Item -LiteralPath $source -Destination $target -Force
-    $acl = Get-Acl -LiteralPath $target
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($old in @($acl.Access)) { $acl.RemoveAccessRuleAll($old) }
-    foreach ($who in @($account, 'SYSTEM', 'Administrators')) {
-        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
-            $who, [System.Security.AccessControl.FileSystemRights]::Read,
-            [System.Security.AccessControl.AccessControlType]::Allow)
-        if ($who -ne $account) {
-            $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
-                $who, [System.Security.AccessControl.FileSystemRights]::FullControl,
-                [System.Security.AccessControl.AccessControlType]::Allow)
-        }
-        $acl.AddAccessRule($rule)
-    }
-    Set-Acl -LiteralPath $target -AclObject $acl
+    Install-DiscordTokenFile $source $target $account
     Write-Host "Discord token installed for $account at $target (contents not shown). Restart the gemma task to use it."
     exit 0
 }

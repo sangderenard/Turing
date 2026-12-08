@@ -332,3 +332,35 @@ def test_serve_starts_discord_gateway_with_token_only_in_child_environment(tmp_p
     assert "private-test-token" not in str(calls[1][0])
     assert "sleep" in calls[2][1]
     assert len(killed) == 2
+
+
+def test_discord_gateway_failure_does_not_stop_speaktome_cycle(tmp_path, monkeypatch, capsys):
+    token_file = tmp_path / "discord.token"
+    token_file.write_text("private-test-token\n", encoding="utf-8")
+    events = []
+    monkeypatch.setattr(A, "prepare", lambda args: 0)
+    monkeypatch.setattr(A, "cycle", lambda args, **kwargs: events.append("cycle") or 0)
+    monkeypatch.setattr(A, "kill_tree", lambda process: events.append("kill"))
+
+    class ExitedGateway(_FakeServer):
+        returncode = 1
+
+        def poll(self):
+            return 1
+
+    processes = iter([_FakeServer(), ExitedGateway()])
+    assert A.serve(_serve_args(tmp_path, "--discord-token-file", str(token_file)),
+                   tie=lambda: "children are tied", listening=lambda port: False,
+                   healthy=lambda port: True, popen=lambda *a, **k: next(processes), sleep=lambda _: None) == 0
+    assert events == ["cycle", "kill"]
+    assert "SpeakToMe cycle continues" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows token ACL provisioning")
+def test_token_acl_failure_preserves_previous_installation():
+    script = ROOT / "tests" / "gemma_discord_acl_failure_check.ps1"
+    installer = ROOT / "examples" / "meowdoku" / "deploy" / "Start-Gemma.ps1"
+    done = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script), str(installer)],
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr or done.stdout
+    assert "ACL failure preserved previous token" in done.stdout

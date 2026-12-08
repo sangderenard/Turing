@@ -458,11 +458,18 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
             del token, environment
             sleep(2)
             if gateway.poll() is not None:
-                raise SystemExit(f"Discord gateway exited early with code {gateway.returncode}; see {state}")
+                print(f"warning: Discord gateway exited early with code {gateway.returncode}; Gemma's SpeakToMe cycle continues",
+                      file=sys.stderr)
+                gateway.wait()
+                gateway = None
 
         def supervised_sleep(seconds):
+            nonlocal gateway
             if gateway is not None and gateway.poll() is not None:
-                raise SystemExit(f"Discord gateway exited with code {gateway.returncode}; see {state}")
+                print(f"warning: Discord gateway exited with code {gateway.returncode}; Gemma's SpeakToMe cycle continues",
+                      file=sys.stderr)
+                gateway.wait()
+                gateway = None
             sleep(seconds)
 
         cycle_args = parser.parse_args(["cycle", *base, "--cycles", str(args.cycles)])
