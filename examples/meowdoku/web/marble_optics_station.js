@@ -23,6 +23,8 @@ const finite=v=>typeof v==='number'&&Number.isFinite(v);
 const clone=v=>JSON.parse(JSON.stringify(v));
 // Saved optical models arrive newest first with their save time; show it so the newest fit is plain.
 const savedAt=model=>finite(model.saved_at)?`${new Date(model.saved_at*1000).toISOString().slice(0,16).replace('T',' ')} UTC · `:'';
+const sourceRuns=record=>Array.isArray(record?.source_runs)?record.source_runs:[];
+const scanCount=record=>Array.isArray(record?.source_runs)?` · ${record.source_runs.length} scan(s)`:'';
 
 export function defaultPoseMixer(){return {enabled:false,gimbal:null,post:null,
   knobs:{'gimbal-yaw':.5,'gimbal-pitch':.5,'post-height':.5}};}
@@ -999,7 +1001,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           const choice=el('select',`${prefix}-transform-model`);
           const authored=el('option',null,'Authored glass material');authored.value='';choice.append(authored);
           for(const model of archiveData.models){
-            const option=el('option',null,`${savedAt(model)}${model.record.measurements} paths · ${model.record.source_runs.length} scan(s) · ${model.id.slice(-12)}`);
+            const option=el('option',null,`${savedAt(model)}${model.record.measurements} paths${scanCount(model.record)} · ${model.id.slice(-12)}`);
             option.value=model.id;choice.append(option);
           }
           choice.value=modelSelected;
@@ -1011,7 +1013,7 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           const choice=el('select',`${prefix}-point-model`);
           const authored=el('option',null,'Trace exact glass');authored.value='';choice.append(authored);
           for(const model of archiveData.point_models){
-            const option=el('option',null,`${savedAt(model)}${model.record.measured_edges} linked points · ${model.record.source_runs.length} scan(s) · ${model.id.slice(-12)}`);
+            const option=el('option',null,`${savedAt(model)}${model.record.measured_edges} linked points${scanCount(model.record)} · ${model.id.slice(-12)}`);
             option.value=model.id;choice.append(option);
           }
           choice.value=pointModelSelected;
@@ -1019,18 +1021,18 @@ export function createOpticsStationControls(container,catalogue,onChange=()=>{},
           label.append(choice);archive.append(label);
         }
         for(const model of archiveData?.models??[]){
-          const link=el('a',null,`Save clear sphere fit · ${model.record.measurements} measured paths · ${model.record.source_runs.length} scan(s)`);
+          const link=el('a',null,`Save clear sphere fit · ${model.record.measurements} measured paths${scanCount(model.record)}`);
           link.href=`/api/studio/optical_transform/${archiveData.object_digest}/model/${model.id}`;
           link.setAttribute('download',`${model.id}.json`);archive.append(link);
         }
         for(const model of archiveData?.point_models??[]){
-          const link=el('a',null,`Save point model · ${model.record.measured_edges} linked points · ${model.record.source_runs.length} scan(s)`);
+          const link=el('a',null,`Save point model · ${model.record.measured_edges} linked points${scanCount(model.record)}`);
           link.href=`/api/studio/optical_transform/${archiveData.object_digest}/point_model/${model.id}`;
           link.setAttribute('download',`${model.id}.json`);archive.append(link);
           const probe=model.record.differential_probe;
           if(probe)archive.append(el('p',null,`${probe.supported_edges}/${probe.sampled_edges} sampled branches have four-axis differential support${probe.phase_fit_rms_cycles_max===null||probe.phase_fit_rms_cycles_max===undefined?'':`; sampled optical-path fit RMS reaches ${probe.phase_fit_rms_cycles_max.toFixed(2)} wavelength cycles`}.`));
           const heldout=(archiveData.runs??[]).filter(run=>pointGraph(run)&&
-            !model.record.source_runs.some(source=>source.run===run.run));
+            !sourceRuns(model.record).some(source=>source?.run===run.run));
           if(validatePointKernel&&heldout.length){
             const row=el('div');row.className='wide';
             const label=el('label',null,'Held-out native scan '),choice=el('select');
