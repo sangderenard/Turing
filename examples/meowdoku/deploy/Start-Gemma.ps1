@@ -59,14 +59,44 @@ if ($ConfigureDiscord) {
         Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'discord.txt'
     }
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing Discord token file: $source" }
-    $profile = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\$account" } |
-                Select-Object -First 1).LocalPath
-    if (-not $profile) { throw "No Windows profile for $account" }
-    $state = Join-Path $profile 'GemmaAgent'
-    New-Item -ItemType Directory -Force -Path $state | Out-Null
-    $target = Join-Path $state 'discord.token'
-    Install-DiscordTokenFile $source $target $account
-    Write-Host "Discord token installed for $account at $target (contents not shown). Restart the gemma task to use it."
+    $registeredTask = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    $wasEnabled = $registeredTask -and $registeredTask.State -ne 'Disabled'
+    $wasRunning = $registeredTask -and $registeredTask.State -eq 'Running'
+    $disabledForSetup = $false
+    try {
+        if ($wasEnabled) {
+            Disable-ScheduledTask -TaskName $task | Out-Null
+            $disabledForSetup = $true
+            if ($wasRunning) {
+                Stop-ScheduledTask -TaskName $task
+                $deadline = [DateTime]::UtcNow.AddSeconds(90)
+                while (Get-NetTCPConnection -LocalPort 11436 -State Listen -ErrorAction SilentlyContinue) {
+                    if ([DateTime]::UtcNow -ge $deadline) { throw 'Gemma model server did not stop within 90 seconds' }
+                    Start-Sleep -Seconds 1
+                }
+            }
+        }
+        # The gateway runs as agents-gemma, which cannot update the shared Hermes venv.
+        # Provision its pinned Discord adapter with Hermes's own dependency installer
+        # while this elevated setup step owns the environment, before copying the token.
+        $hermesPython = Join-Path $workspace 'srv\tools\hermes-agent\0.19.0\venv\Scripts\python.exe'
+        if (-not (Test-Path -LiteralPath $hermesPython -PathType Leaf)) { throw "Missing Hermes Python: $hermesPython" }
+        & $hermesPython -c "from tools.lazy_deps import ensure; ensure('platform.discord', prompt=False)"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not install Hermes Discord dependencies' }
+        $profile = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\$account" } |
+                    Select-Object -First 1).LocalPath
+        if (-not $profile) { throw "No Windows profile for $account" }
+        $state = Join-Path $profile 'GemmaAgent'
+        New-Item -ItemType Directory -Force -Path $state | Out-Null
+        $target = Join-Path $state 'discord.token'
+        Install-DiscordTokenFile $source $target $account
+    } finally {
+        if ($disabledForSetup) {
+            Enable-ScheduledTask -TaskName $task | Out-Null
+            if ($wasRunning) { Start-ScheduledTask -TaskName $task }
+        }
+    }
+    Write-Host "Discord token and adapter installed for $account (contents not shown). $task restarted if it was running."
     exit 0
 }
 if ($GrantRead) {
