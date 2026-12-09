@@ -961,6 +961,7 @@ _MATH_IMPORTS = {
     "asinh": 1, "acosh": 1, "atanh": 1,
 }
 #: Scalar trigonometric SSA operations implemented by the existing libm imports.
+_VALIDATION_IMPORT = "turing_validation_error"
 _SSA_MATH_IMPORT_OPS = {"Atan2": "atan2", "atan2": "atan2", "Sin": "sin", "sin": "sin", "Cos": "cos", "cos": "cos"}
 _PTR_DTYPES = frozenset({"ptr", "pointer"})
 _OP_DROP = 0x1A
@@ -1170,7 +1171,9 @@ def emit_ssa_module_to_wasm_core(
     # -- internal signatures and the function index space --------------------
     # Imports first, then the entry, then every other reachable function in
     # closure order (``WasmFunction`` documents the rule).
-    import_names = sorted(symbol for symbol in externs if symbol in _MATH_IMPORTS)
+    # The validation runtime first (the direct lane's one import), then math.
+    import_names = ([_VALIDATION_IMPORT] if _VALIDATION_IMPORT in externs else []) + sorted(
+        symbol for symbol in externs if symbol in _MATH_IMPORTS)
     import_index = {symbol: index for index, symbol in enumerate(import_names)}
     others = [fname for fname in reachable if fname != function_name]
     function_index = {function_name: len(import_names)}
@@ -1379,6 +1382,16 @@ def emit_ssa_module_to_wasm_core(
             return False
         args = instruction.args
         result = instruction.res
+        if symbol == _VALIDATION_IMPORT:
+            # A signal core's fault (ir_identities' guarded tails). The
+            # direct lane reports the code and returns before its outputs
+            # are written; here the faulting function may owe its caller
+            # results, so after reporting the invocation traps: the export
+            # call throws and nothing it was writing is published.
+            builder.i32_const(int(instruction.attributes.get("error_code", 0)))
+            builder.call(import_index[symbol])
+            builder.raw(0x00)   # unreachable
+            return True
         opcode = _WASM_UNARY_INTRINSICS.get(symbol)
         if opcode is not None:
             if len(args) != 1 or result is None or value_kind(result) != "f64":
@@ -1538,6 +1551,21 @@ def emit_ssa_module_to_wasm_core(
                 "core Wasm has no untyped absence value; lower an optional "
                 "to explicit presence and payload values before emission",
             ))
+            return
+        if operation == "Pi" and instruction.res is not None:
+            # The shared materialisation the direct lane, C and LLVM use.
+            from .bounded_constants import materialize_pi
+
+            materialization = materialize_pi(
+                instruction.attributes.get("constant_solver") or "literal",
+                instruction.attributes.get("requested_epsilon"),
+            )
+            if materialization.value is None:
+                shortfalls.append(WasmEmissionShortfall(
+                    operation, "pi materialisation was rejected"))
+                return
+            builder.value_const(float(materialization.value))
+            builder.local_set(slot_for(env, instruction.res, "f64"))
             return
         if operation == "Const":
             if "values" in instruction.attributes and instruction.res is not None:
@@ -2503,6 +2531,8 @@ def emit_ssa_module_to_wasm_core(
 
     binary = b""
     imports = [
+        WasmImport(module="turing", field=symbol, kind="func", parameter_types=("i32",))
+        if symbol == _VALIDATION_IMPORT else
         WasmImport(
             module="math", field=symbol, kind="func",
             parameter_types=("f64",) * _MATH_IMPORTS[symbol],
@@ -2599,7 +2629,8 @@ def emit_ssa_module_to_wasm_core(
         output_dtypes=tuple(sorted(output_dtypes.items())),
         output_elements=tuple(sorted(output_elements.items())),
         reserved_bytes=aggregate_end,
-        imports=tuple(("math", symbol, _MATH_IMPORTS[symbol]) for symbol in import_names),
+        imports=tuple(("turing", symbol, 1) if symbol == _VALIDATION_IMPORT
+                      else ("math", symbol, _MATH_IMPORTS[symbol]) for symbol in import_names),
         functions=tuple(
             (item.name, tuple(item.parameter_types), tuple(item.result_types))
             for item in further

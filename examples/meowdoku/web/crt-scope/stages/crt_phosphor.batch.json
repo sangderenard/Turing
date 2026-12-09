@@ -1,0 +1,196 @@
+{
+ "schema": "turing.wasm-law-batch.v1",
+ "law": "crt_phosphor",
+ "entry": "crt_phosphor_batch",
+ "capacity": 32768,
+ "contract": "deploy",
+ "trig_solver": "continuous",
+ "parameters": [
+  [
+   "i32",
+   0
+  ],
+  [
+   "f64",
+   1
+  ],
+  [
+   "f64",
+   2
+  ],
+  [
+   "f64",
+   3
+  ],
+  [
+   "buffer",
+   4
+  ],
+  [
+   "f64",
+   5
+  ],
+  [
+   "f64",
+   6
+  ],
+  [
+   "buffer",
+   7
+  ],
+  [
+   "buffer",
+   8
+  ],
+  [
+   "buffer",
+   9
+  ],
+  [
+   "f64",
+   10
+  ],
+  [
+   "buffer",
+   11
+  ],
+  [
+   "buffer",
+   12
+  ],
+  [
+   "f64",
+   13
+  ],
+  [
+   "buffer",
+   14
+  ],
+  [
+   "buffer",
+   15
+  ],
+  [
+   "buffer",
+   16
+  ],
+  [
+   "buffer",
+   17
+  ]
+ ],
+ "columns": [
+  {
+   "name": "aging_coefficient",
+   "id": 1,
+   "role": "shared",
+   "dtype": "float64"
+  },
+  {
+   "name": "bimolecular_rate",
+   "id": 2,
+   "role": "shared",
+   "dtype": "float64"
+  },
+  {
+   "name": "center_count",
+   "id": 3,
+   "role": "shared",
+   "dtype": "float64"
+  },
+  {
+   "name": "dose",
+   "id": 4,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "excitation_energy",
+   "id": 5,
+   "role": "shared",
+   "dtype": "float64"
+  },
+  {
+   "name": "fast_lifetime",
+   "id": 6,
+   "role": "shared",
+   "dtype": "float64"
+  },
+  {
+   "name": "fast_population",
+   "id": 7,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "frame_interval",
+   "id": 8,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "hit_time",
+   "id": 9,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "initial_efficiency",
+   "id": 10,
+   "role": "shared",
+   "dtype": "float64"
+  },
+  {
+   "name": "slow_population",
+   "id": 11,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "texel_energy",
+   "id": 12,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "trap_branching",
+   "id": 13,
+   "role": "shared",
+   "dtype": "float64"
+  },
+  {
+   "name": "fast_population_next",
+   "id": 14,
+   "role": "output",
+   "dtype": "float64"
+  },
+  {
+   "name": "slow_population_next",
+   "id": 15,
+   "role": "output",
+   "dtype": "float64"
+  },
+  {
+   "name": "dose_next",
+   "id": 16,
+   "role": "output",
+   "dtype": "float64"
+  },
+  {
+   "name": "luminance",
+   "id": 17,
+   "role": "output",
+   "dtype": "float64"
+  }
+ ],
+ "reserved_bytes": 8,
+ "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ]
+ ],
+ "bytes": 9971,
+ "sha256": "605aa32341acbea13398cd1c69163567f315afbdf43ed47e9d7b94075f967803"
+}

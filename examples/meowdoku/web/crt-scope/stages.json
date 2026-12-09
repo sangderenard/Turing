@@ -3,7 +3,7 @@
  "law": "engine_toy/crt_scope_law.py",
  "compiler": {
   "repository": "turing",
-  "revision": "main 79cdbb1be + claude/half-integer-pow-identity b6066b10a (review b75eb927)",
+  "revision": "main 79cdbb1be + claude/half-integer-pow-identity (wasm-law-batch, uncommitted)",
   "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
   "work_contract": "deploy",
   "trig_solver": "continuous"
@@ -1337,7 +1337,8 @@
     ]
    ],
    "bytes": 4082,
-   "sha256": "8088bca1d24f5d27021f64dc56d0fb8504f55b7efbed2e28ec9907ae5875e047"
+   "sha256": "8088bca1d24f5d27021f64dc56d0fb8504f55b7efbed2e28ec9907ae5875e047",
+   "batch": "stages/crt_texel.batch.json"
   },
   {
    "stage": "crt_phosphor",
@@ -1416,7 +1417,8 @@
     ]
    ],
    "bytes": 10799,
-   "sha256": "054fe9778bb8373015a7a7c75b1ef7ed3edd726921cf3b5e99c220cfdbf30955"
+   "sha256": "054fe9778bb8373015a7a7c75b1ef7ed3edd726921cf3b5e99c220cfdbf30955",
+   "batch": "stages/crt_phosphor.batch.json"
   }
  ]
 }

@@ -3,6 +3,8 @@
 // over the law stages compiled to WebAssembly (stages.json). Pure: no DOM,
 // runs in a worker or in Node.
 
+import { TuringWasmLawBatch } from "./turing-wasm-law-batch.js";
+
 const IO = 128;
 const SEQ = ["crt_timebase", "crt_amplifiers", "crt_supply"];
 const WANT = ["screen_x", "screen_y", "sigma_x", "sigma_y", "stretch_x", "stretch_y",
@@ -26,9 +28,31 @@ export async function loadStages(manifest, bytesOf) {
       inputs: s.inputs.map(([n, o]) => [n, (IO + o) / 8]),
       outputs: s.outputs.map(([n, o]) => [n, (IO + o) / 8]),
     };
+    // A turing.wasm-law-batch.v1 kernel of the same law: rows in, one call.
+    if (s.batch) stages[s.stage].batch = await TuringWasmLawBatch.load(s.batch, { bytesOf });
   }
   return stages;
 }
+
+// The batch interface over a per-call stage, for a build without batch
+// kernels: the same columns, looped here instead of in Wasm.
+class PerCallBatch {
+  constructor(stage, capacity) {
+    this.stage = stage; this.capacity = capacity; this.shared = {}; this.cols = new Map();
+    for (const [n] of [...stage.inputs, ...stage.outputs]) this.cols.set(n, new Float64Array(capacity));
+  }
+  input(n) { return this.cols.get(n); }
+  output(n) { return this.cols.get(n); }
+  run(count) {
+    const { mem, fn, inputs, outputs } = this.stage;
+    for (let i = 0; i < count; i++) {
+      for (const [n, j] of inputs) mem[j] = n in this.shared ? this.shared[n] : this.cols.get(n)[i];
+      fn(IO);
+      for (const [n, j] of outputs) this.cols.get(n)[i] = mem[j];
+    }
+  }
+}
+const batchOf = (stage, capacity) => stage.batch || (stage.perCall ||= new PerCallBatch(stage, capacity));
 
 // One row through one stage: inputs read from `row`, outputs written back.
 function run(stage, row) {
@@ -151,26 +175,41 @@ export class Scope {
     let sig = T;
     for (const hit of batches) for (let k = 0; k < S; k++) sig = Math.max(sig, hit[col.sigma_x + k], hit[col.sigma_y + k]);
     const r = Math.min(MAX_WINDOW, Math.ceil((4 * sig) / T));
-    const tex = stages.crt_texel, trow = this.base(), touched = [];
+    // Every (landing, window texel) pair is one row of the texel law, written
+    // straight into the batch kernel's columns; one call per full batch.
+    const tex = batchOf(stages.crt_texel, 1 << 17), cap = tex.capacity, touched = [];
+    tex.shared.texel_area = this.base().texel_area;
+    const inCol = WANT.map(n => tex.input(n)), tx = tex.input("texel_x"), ty = tex.input("texel_y");
+    const got = tex.output("texel_energy"), rowIdx = new Int32Array(cap), rowT = new Float64Array(cap);
+    let n = 0;
+    const flush = () => {
+      if (!n) return;
+      tex.run(n);
+      for (let j = 0; j < n; j++) {
+        const idx = rowIdx[j], e = finite(got[j]);
+        if (!mark[idx]) { mark[idx] = 1; touched.push(idx); }
+        energy[idx] += e; when[idx] += e * rowT[j];
+      }
+      n = 0;
+    };
     batches.forEach((hit, b) => {
       for (let k = 0; k < S; k++) {
         if (!(hit[col.deposited_energy + k] > 0)) continue;
-        for (let w = 0; w < W; w++) trow[WANT[w]] = hit[w * S + k];
-        const ix = Math.floor(trow.screen_x / T + G / 2), iy = Math.floor(trow.screen_y / T + G / 2);
+        const ix = Math.floor(hit[col.screen_x + k] / T + G / 2), iy = Math.floor(hit[col.screen_y + k] / T + G / 2);
         const t = (b * S + k) * dt;
         for (let oy = -r; oy <= r; oy++) {
           const py = iy + oy; if (py < 0 || py >= G) continue;
           for (let ox = -r; ox <= r; ox++) {
             const px = ix + ox; if (px < 0 || px >= G) continue;
-            trow.texel_x = (px + 0.5 - G / 2) * T; trow.texel_y = (py + 0.5 - G / 2) * T;
-            run(tex, trow);
-            const got = finite(trow.texel_energy), idx = py * G + px;
-            if (!mark[idx]) { mark[idx] = 1; touched.push(idx); }
-            energy[idx] += got; when[idx] += got * t;
+            for (let w = 0; w < W; w++) inCol[w][n] = hit[w * S + k];
+            tx[n] = (px + 0.5 - G / 2) * T; ty[n] = (py + 0.5 - G / 2) * T;
+            rowIdx[n] = py * G + px; rowT[n] = t;
+            if (++n === cap) flush();
           }
         }
       }
     });
+    flush();
     this.window = r;
     const dirty = [];
     if (!this.persist) {   // raw monitor: the mean deposit of these frames
@@ -178,24 +217,33 @@ export class Scope {
       for (const i of touched) { lum[i] = energy[i] / nb; dirty.push(i); }
       this.shown = touched;
     } else {
-      const FI = nb * S * dt, ph = stages.crt_phosphor, prow = this.base();
-      const step = (i, e, at, interval) => {
-        prow.fast_population = this.fast[i]; prow.slow_population = this.slow[i]; prow.dose = this.dose[i];
-        prow.texel_energy = e; prow.hit_time = at; prow.frame_interval = interval;
-        run(ph, prow);
-        this.fast[i] = prow.fast_population_next; this.slow[i] = prow.slow_population_next;
-        this.dose[i] = prow.dose_next;
-        return prow.luminance;
-      };
+      // The phosphor law over the dirty texels as one batch call, after one
+      // call that catches sleeping texels up over their dark time.
+      const FI = nb * S * dt, ph = batchOf(stages.crt_phosphor, 1 << 15), base = this.base();
+      for (const k of ["aging_coefficient", "bimolecular_rate", "center_count", "excitation_energy",
+        "fast_lifetime", "initial_efficiency", "trap_branching"]) ph.shared[k] = base[k];
+      const P = ["fast_population", "slow_population", "dose", "texel_energy", "hit_time", "frame_interval"]
+        .map(n => ph.input(n));
+      const [pf, ps, pd, pe, pt, pi] = P;
+      const of = ph.output("fast_population_next"), os = ph.output("slow_population_next");
+      const od = ph.output("dose_next"), ol = ph.output("luminance");
       for (const i of this.liveList) { dirty.push(i); mark[i] |= 2; }
       for (const i of touched) if (!(mark[i] & 2)) dirty.push(i);
-      for (const i of dirty) {
-        const owed = this.clock - this.last[i];   // a sleeping texel's dark time
-        if (owed > 0 && (this.fast[i] > 0 || this.slow[i] > 0)) step(i, 0, 0, owed);
+      const sweep = (list, row) => {   // one call over `list`; row(i, j) fills row j
+        for (let a = 0; a < list.length; a += ph.capacity) {
+          const part = list.slice(a, a + ph.capacity);
+          part.forEach((i, j) => { pf[j] = this.fast[i]; ps[j] = this.slow[i]; pd[j] = this.dose[i]; row(i, j); });
+          ph.run(part.length);
+          part.forEach((i, j) => { this.fast[i] = of[j]; this.slow[i] = os[j]; this.dose[i] = od[j]; lum[i] = ol[j]; });
+        }
+      };
+      const owed = dirty.filter(i => this.clock > this.last[i] && (this.fast[i] > 0 || this.slow[i] > 0));
+      sweep(owed, (i, j) => { pe[j] = 0; pt[j] = 0; pi[j] = this.clock - this.last[i]; });
+      sweep(dirty, (i, j) => {
         const e = mark[i] & 1 ? energy[i] : 0;
-        lum[i] = step(i, e, e > 0 ? when[i] / Math.max(e, 1e-300) : 0, FI);
+        pe[j] = e; pt[j] = e > 0 ? when[i] / Math.max(e, 1e-300) : 0; pi[j] = FI;
         this.last[i] = this.clock + FI;
-      }
+      });
       this.clock += FI;
     }
     for (const i of touched) { energy[i] = 0; when[i] = 0; }

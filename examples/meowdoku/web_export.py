@@ -617,8 +617,12 @@ def main(argv: list[str] | None = None) -> int:
     for asset in ("ascii-motion.html", "ascii-motion-pass.js", "ascii-motion-kernels.zip"):
         shutil.copyfile(HERE / "web" / asset, out / asset)
     # [CRT-SCOPE] engine_toy's CRT oscilloscope: the crt_scope_law stages as Wasm, built by the workspace's
-    # engine_toy/build_crt_scope_page.py (version v2-d8d754867f3816f2, stages.json names the compiler revision).
+    # engine_toy/build_crt_scope_page.py (version v3-6bdd6556d45555ef, stages.json names the compiler revision).
     shutil.copytree(HERE / "web" / "crt-scope", out / "crt-scope", dirs_exist_ok=True)
+    # [LAW-BATCH] the host for turing.wasm-law-batch.v1 kernels (src/compiler/wasm_law_batch.py), at the
+    # site root for any page, and beside the scope, which imports it as its own file.
+    for target in (out / "turing-wasm-law-batch.js", out / "crt-scope" / "turing-wasm-law-batch.js"):
+        shutil.copyfile(HERE / "web" / "turing-wasm-law-batch.js", target)
     for name in ("index.html", "pages.js", "palette.html", "palette.js", "palette-theme.js", "play.html", "app.js", "marble_controls.js", "marble_mesh.js", "dice_mesh.js", "marble_mass.js", "marble_roll.js", "marble_studio.html", "marble_studio.js", "bodies.js", "pilot_timeline.js", "pilot_clock.js", "game_clock.js", "world_zoom.js", "world_curve.js", "compute.js", "compute_state.js", "recording.js", "replay_layers.js", "gravity.js", "particle_styles.js", "noise_filter.js", "share.js", "lifecycle.js", "wheel_blur.js", "tipjar.js", "qr_wall.js", "wordle_layout.js", "mobroad.js", "loading_panel.js", "loading_anim.js", "loading_record.js", "octet_codec.js", "access.js", "shader.html", "loading_params.js", "loading_view.html", "studio.html", "studio.js", "log.html", "log.js", "log_view.js", "local_log.js", "settings_reset.js", "tickets.html", "tickets.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
     shutil.copyfile(HERE.parent / "mobile_reference_app" / "web" / "turing-wasm-shell.js", out / "turing-wasm-shell.js")

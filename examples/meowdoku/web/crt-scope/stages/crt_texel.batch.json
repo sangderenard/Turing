@@ -1,0 +1,146 @@
+{
+ "schema": "turing.wasm-law-batch.v1",
+ "law": "crt_texel",
+ "entry": "crt_texel_batch",
+ "capacity": 131072,
+ "contract": "deploy",
+ "trig_solver": "continuous",
+ "parameters": [
+  [
+   "i32",
+   0
+  ],
+  [
+   "buffer",
+   1
+  ],
+  [
+   "buffer",
+   2
+  ],
+  [
+   "buffer",
+   3
+  ],
+  [
+   "buffer",
+   4
+  ],
+  [
+   "buffer",
+   5
+  ],
+  [
+   "buffer",
+   6
+  ],
+  [
+   "buffer",
+   7
+  ],
+  [
+   "buffer",
+   8
+  ],
+  [
+   "f64",
+   9
+  ],
+  [
+   "buffer",
+   10
+  ],
+  [
+   "buffer",
+   11
+  ],
+  [
+   "buffer",
+   12
+  ]
+ ],
+ "columns": [
+  {
+   "name": "cos_incidence",
+   "id": 1,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "deposited_energy",
+   "id": 2,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "screen_x",
+   "id": 3,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "screen_y",
+   "id": 4,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "sigma_x",
+   "id": 5,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "sigma_y",
+   "id": 6,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "stretch_x",
+   "id": 7,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "stretch_y",
+   "id": 8,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "texel_area",
+   "id": 9,
+   "role": "shared",
+   "dtype": "float64"
+  },
+  {
+   "name": "texel_x",
+   "id": 10,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "texel_y",
+   "id": 11,
+   "role": "input",
+   "dtype": "float64"
+  },
+  {
+   "name": "texel_energy",
+   "id": 12,
+   "role": "output",
+   "dtype": "float64"
+  }
+ ],
+ "reserved_bytes": 8,
+ "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ]
+ ],
+ "bytes": 4041,
+ "sha256": "248401326870cc144007b6d0e7bae3acc7b93ed35bc0582ae2efe162486e4720"
+}
