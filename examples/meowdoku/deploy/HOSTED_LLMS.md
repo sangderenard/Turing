@@ -146,7 +146,11 @@ first: the port check refuses a second model server, and the cycle lock only gua
 The same `SpeakToMe gemma` task can run Hermes's Discord gateway beside its sleep cycle. In an **elevated** PowerShell
 as the operator, run `Start-Gemma.ps1 -ConfigureDiscord` from this directory. It copies
 `%USERPROFILE%\Documents\discord.txt` into the `agents-gemma` profile as `GemmaAgent\discord.token` and limits the
-file to that account, SYSTEM and Administrators. Use `-DiscordTokenFile <path>` if the source is elsewhere. The token
+file to that account, SYSTEM and Administrators. It also installs Hermes's pinned Discord adapter dependencies into
+the shared Hermes venv using Hermes's `platform.discord` dependency installer. When the `SpeakToMe gemma` task is running,
+the configuration step disables and stops it, waits for its model server to exit, then restores and restarts the task.
+This prevents the Apache supervisor from restarting the task during dependency installation. Use
+`-DiscordTokenFile <path>` if the source is elsewhere. The token
 is read into the gateway child's environment; it is never written into generated `config.yaml` or `.env`.
 
 On the next start of `SpeakToMe gemma`, `Run-Gemma.ps1` detects that token file and enables Discord. The generated Hermes
