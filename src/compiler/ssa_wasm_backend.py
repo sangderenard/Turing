@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ..transmogrifier.ssa import Function, IRModule
-from .hierarchical_plan import TENSOR_OPERATION_SCALAR_SPELLING
+from .hierarchical_plan import PREDICATE_OPERATIONS, TENSOR_OPERATION_SCALAR_SPELLING
 from .output_publication import (
     function_output_publications,
     publication_surface_plan,
@@ -962,6 +962,84 @@ _MATH_IMPORTS = {
 }
 #: Scalar trigonometric SSA operations implemented by the existing libm imports.
 _VALIDATION_IMPORT = "turing_validation_error"
+
+# --- fused elementwise lanes (the LLVM lane's, ssa_llvm_backend._FUSED_*) ----
+# A batched law lowers to repository calls (binary_double,
+# binary_scalar_double, unary_double), each a full pass over the batch
+# through a per-element call to a dispatcher that tests an opcode that is a
+# CONSTANT at the call site, with a static arena for every intermediate.  The
+# LLVM lane emits a run of such calls over one element count as ONE loop that
+# keeps each element's chain in registers and stores only what something
+# outside the run reads; LLVM's optimizer then has nothing left to recover.
+# Wasm has no optimizer behind it, so the module lane does the same here.  The
+# spellings are the LLVM table's, operation by operation (maximum is the
+# ``a > b ? a : b`` select, not f64.max; mod is ``a - floor(a/b)*b``); an
+# operation the kernel computes through a ``math`` import calls that same
+# import.  An opcode without a spelling ends a run and keeps the kernel call.
+# Each entry: (operand count, emit(builder, operand locals, import index)).
+def _fused_compare(opcode):
+    return 2, lambda b, a, _i: b.local_get(a[0]).local_get(a[1]).raw(opcode, 0xB8)
+
+
+def _fused_import(symbol, arity):
+    def emit(b, a, imports):
+        for local in a:
+            b.local_get(local)
+        b.call(imports[symbol])
+    return arity, emit, symbol
+
+
+def _fused_select(compare):
+    return 2, lambda b, a, _i: (
+        b.local_get(a[0]).local_get(a[1]).local_get(a[0]).local_get(a[1])
+        .raw(compare, 0x1B))
+
+
+_WASM_FUSED_BINARY = {
+    "ADD": (2, lambda b, a, _i: b.local_get(a[0]).local_get(a[1]).raw(0xA0)),
+    "SUB": (2, lambda b, a, _i: b.local_get(a[0]).local_get(a[1]).raw(0xA1)),
+    "MUL": (2, lambda b, a, _i: b.local_get(a[0]).local_get(a[1]).raw(0xA2)),
+    "DIV": (2, lambda b, a, _i: b.local_get(a[0]).local_get(a[1]).raw(0xA3)),
+    "MOD": (2, lambda b, a, _i: (
+        b.local_get(a[0]).local_get(a[0]).local_get(a[1]).raw(0xA3, 0x9C)
+        .local_get(a[1]).raw(0xA2, 0xA1))),
+    "FLOORDIV": (2, lambda b, a, _i: b.local_get(a[0]).local_get(a[1]).raw(0xA3, 0x9C)),
+    "LT": _fused_compare(0x63), "GT": _fused_compare(0x64),
+    "LE": _fused_compare(0x65), "GE": _fused_compare(0x66),
+    "EQ": _fused_compare(0x61), "NE": _fused_compare(0x62),
+    "MAXIMUM": _fused_select(0x64), "MINIMUM": _fused_select(0x63),
+    "LOGICAL_AND": (2, lambda b, a, _i: (
+        b.local_get(a[0]).value_const(0.0).raw(0x62).local_get(a[1]).value_const(0.0)
+        .raw(0x62, 0x71, 0xB8))),
+    "LOGICAL_OR": (2, lambda b, a, _i: (
+        b.local_get(a[0]).value_const(0.0).raw(0x62).local_get(a[1]).value_const(0.0)
+        .raw(0x62, 0x72, 0xB8))),
+    "POW": _fused_import("pow", 2),
+    "ATAN2": _fused_import("atan2", 2),
+}
+# hierarchical_plan.TENSOR_OPERATION_SCALAR_SPELLING names -> the table keys.
+_SPAN_ELEMENTWISE_KEYS = {
+    "Add": "ADD", "Sub": "SUB", "Mul": "MUL", "Div": "DIV", "Mod": "MOD",
+    "FloorDiv": "FLOORDIV", "Pow": "POW", "Lt": "LT", "Le": "LE", "Gt": "GT",
+    "Ge": "GE", "Eq": "EQ", "Ne": "NE", "Max": "MAXIMUM", "Min": "MINIMUM",
+    "LAnd": "LOGICAL_AND", "LOr": "LOGICAL_OR", "Neg": "NEG", "Abs": "ABS",
+    "Sqrt": "SQRT", "Exp": "EXP", "Log": "LOG", "LNot": "LOGICAL_NOT",
+}
+_WASM_FUSED_UNARY = {
+    "SQRT": (1, lambda b, a, _i: b.local_get(a[0]).raw(0x9F)),
+    "NEG": (1, lambda b, a, _i: b.local_get(a[0]).raw(0x9A)),
+    "ABS": (1, lambda b, a, _i: b.local_get(a[0]).raw(0x99)),
+    "ROUND": (1, lambda b, a, _i: b.local_get(a[0]).raw(0x9E)),
+    "TRUNC": (1, lambda b, a, _i: b.local_get(a[0]).raw(0x9D)),
+    "FLOOR": (1, lambda b, a, _i: b.local_get(a[0]).raw(0x9C)),
+    "CEIL": (1, lambda b, a, _i: b.local_get(a[0]).raw(0x9B)),
+    "LOGICAL_NOT": (1, lambda b, a, _i: b.local_get(a[0]).value_const(0.0).raw(0x61, 0xB8)),
+    "EXP": _fused_import("exp", 1),
+    "LOG": _fused_import("log", 1),
+    "TANH": _fused_import("tanh", 1),
+    "SIN": _fused_import("sin", 1),
+    "COS": _fused_import("cos", 1),
+}
 _SSA_MATH_IMPORT_OPS = {"Atan2": "atan2", "atan2": "atan2", "Sin": "sin", "sin": "sin", "Cos": "cos", "cos": "cos"}
 _PTR_DTYPES = frozenset({"ptr", "pointer"})
 _OP_DROP = 0x1A
@@ -2135,6 +2213,9 @@ def emit_ssa_module_to_wasm_core(
                 builder.call(import_index[symbol])
                 builder.local_set(slot_for(env, instruction.res, "f64"))
             return
+        if ((operation in TENSOR_OPERATION_SCALAR_SPELLING or operation == "equal")
+                and emit_span_elementwise(env, instruction)):
+            return
         if operation in TENSOR_OPERATION_SCALAR_SPELLING or operation == "equal":
             shapes = tuple(
                 tuple(getattr(argument, "shape", ()) or ())
@@ -2151,6 +2232,88 @@ def emit_ssa_module_to_wasm_core(
         shortfalls.append(WasmEmissionShortfall(
             operation, f"{env.function.name}: no module-lane WASM spelling"
         ))
+
+    def emit_span_elementwise(env, instruction) -> bool:
+        """A bare elementwise tensor operation whose result is a span, as one
+        loop: the LLVM lane's array-operation rule (an elementwise result of
+        rank > 0 is a whole-array assignment, never its first cell).  Span
+        operands share the result's static shape; rank-0 operands are read
+        once.  Each element is spelled as the fused lanes spell it; a
+        predicate the SSA declares boolean is stored as an i32 0/1, the
+        element the span Cast reads.  False leaves the named refusal."""
+
+        nonlocal aggregate_end
+        result = instruction.res
+        shape = tuple(int(n) for n in (getattr(result, "shape", None) or ())) if result is not None else ()
+        if not shape:
+            return False
+        scalar_name = TENSOR_OPERATION_SCALAR_SPELLING.get(str(instruction.op).casefold())
+        key = _SPAN_ELEMENTWISE_KEYS.get(scalar_name or "")
+        table = _WASM_FUSED_UNARY if len(instruction.args) == 1 else _WASM_FUSED_BINARY
+        spelling = None if key is None else table.get(key)
+        if spelling is None or spelling[0] != len(instruction.args):
+            return False
+        if len(spelling) > 2 and spelling[2] not in import_index:
+            return False
+        result_kind = value_kind(result)
+        if result_kind not in ("f64", "i32") or (
+                result_kind == "i32" and scalar_name not in PREDICATE_OPERATIONS):
+            return False
+        for argument in instruction.args:
+            if value_kind(argument) != "f64":
+                return False
+            argument_shape = tuple(int(n) for n in (getattr(argument, "shape", None) or ()))
+            if argument_shape and argument_shape != shape:
+                return False
+            if int(argument.id) not in env.slots:
+                return False
+        from math import prod
+        count = prod(shape)
+        width = 8 if result_kind == "f64" else 4
+        destination = env.slots.get(int(result.id))
+        if destination is None:
+            start = (aggregate_end + width - 1) // width * width
+            aggregate_end = start + count * width
+            destination = slot_for(env, result, "i32")
+            builder.i32_const(start).local_set(destination)
+            env.pointer_element_kind[int(result.id)] = result_kind
+        scalars: dict[int, int] = {}
+        for argument in instruction.args:
+            if getattr(argument, "shape", None) or int(argument.id) in scalars:
+                continue
+            local = builder.declare_local("f64")
+            push(env, argument)
+            if env.kinds.get(int(argument.id)) == "i32":
+                builder.load()      # a rank-0 cell
+            builder.local_set(local)
+            scalars[int(argument.id)] = local
+        index = builder.declare_local("i32")
+        builder.i32_const(0).local_set(index)
+        builder.block().loop()
+        builder.local_get(index).i32_const(count).raw(OP_I32_GE_S).br_if(1)
+        operands = []
+        for argument in instruction.args:
+            if int(argument.id) in scalars:
+                operands.append(scalars[int(argument.id)])
+                continue
+            local = builder.declare_local("f64")
+            push(env, argument)
+            builder.local_get(index).i32_const(3).raw(_OP_I32_SHL).raw(OP_I32_ADD)
+            builder.load().local_set(local)
+            operands.append(local)
+        value = builder.declare_local("f64")
+        spelling[1](builder, operands, import_index)
+        builder.local_set(value)
+        builder.local_get(destination)
+        builder.local_get(index).i32_const(3 if width == 8 else 2).raw(_OP_I32_SHL).raw(OP_I32_ADD)
+        builder.local_get(value)
+        if result_kind == "i32":
+            builder.raw(0xAA).i32_store_width(32)     # 0.0/1.0 -> 0/1
+        else:
+            builder.store()
+        builder.local_get(index).i32_const(1).raw(OP_I32_ADD).local_set(index)
+        builder.br(0).end().end()
+        return True
 
     def emit_call(env, instruction) -> None:
         """``call`` a module function with the LLVM-style internal ABI."""
@@ -2355,7 +2518,203 @@ def emit_ssa_module_to_wasm_core(
             if argument is not None and value_kind(argument) is not None
         ), "f64")
 
+    from math import prod as _prod
+
+    fused_plans: dict[str, tuple[dict, set]] = {}
+
+    def fusable_elementwise(instruction, constants):
+        """``ssa_llvm_backend._fusable_elementwise`` for this lane: ``(kind,
+        spelling, arrays, scalars, count, reverse)`` or None."""
+
+        from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+            C_TENSOR_OPCODE_ORDER,
+        )
+
+        callee = instruction.attributes.get("callee")
+        if str(instruction.op) not in {"Call", "call"} or callee not in {
+                "binary_double", "binary_scalar_double", "unary_double"}:
+            return None
+        result = instruction.res
+        if result is None or value_kind(result) != "f64" or not tuple(result.shape or ()):
+            return None
+        position = instruction.attributes.get("ssa_output_argument")
+        arguments = list(instruction.args)
+        if (type(position) is not int or not 0 <= position < len(arguments)
+                or int(arguments[position].id) != int(result.id)):
+            return None
+        del arguments[position]
+
+        def constant(value):
+            held = constants.get(int(value.id))
+            return None if held is None or held != int(held) else int(held)
+
+        def opcode_name(value):
+            code = constant(value)
+            try:
+                return None if code is None else str(C_TENSOR_OPCODE_ORDER[code])
+            except IndexError:
+                return None
+
+        def count_of(value):
+            return _prod(tuple(int(n) for n in (value.shape or ()))) if value.shape else 1
+
+        def spelled(table, value):
+            spelling = table.get(opcode_name(value) or "")
+            if spelling is not None and len(spelling) > 2 and spelling[2] not in import_index:
+                return None   # its math import is not in this module
+            return spelling
+
+        count = count_of(result)
+        if callee == "unary_double":
+            if len(arguments) != 3:
+                return None
+            source, count_value, opcode_value = arguments
+            spelling = spelled(_WASM_FUSED_UNARY, opcode_value)
+            if (spelling is None or constant(count_value) != count
+                    or value_kind(source) != "f64" or count_of(source) != count):
+                return None
+            return "unary", spelling, [source], [], count, False
+        if callee == "binary_double":
+            if len(arguments) != 4:
+                return None
+            left, right, count_value, opcode_value = arguments
+            spelling = spelled(_WASM_FUSED_BINARY, opcode_value)
+            if (spelling is None or constant(count_value) != count
+                    or value_kind(left) != "f64" or value_kind(right) != "f64"
+                    or count_of(left) != count or count_of(right) != count):
+                return None
+            return "binary", spelling, [left, right], [], count, False
+        if len(arguments) != 5:
+            return None
+        source, scalar, count_value, opcode_value, reverse_value = arguments
+        spelling = spelled(_WASM_FUSED_BINARY, opcode_value)
+        reverse = constant(reverse_value)
+        if (spelling is None or reverse is None or constant(count_value) != count
+                or value_kind(source) != "f64" or value_kind(scalar) != "f64"
+                or count_of(source) != count or count_of(scalar) != 1):
+            return None
+        return "scalar", spelling, [source], [scalar], count, bool(reverse)
+
+    def fused_plan(function):
+        """The function's fused runs: head instruction -> (hoisted Consts,
+        steps, values to store), and every instruction a run spells."""
+
+        held = fused_plans.get(function.name)
+        if held is not None:
+            return held
+        constants: dict[int, float] = {}
+        uses: dict[int, int] = {}
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                for argument in instruction.args:
+                    if argument is not None:
+                        uses[int(argument.id)] = uses.get(int(argument.id), 0) + 1
+                if (str(instruction.op) == "Const" and instruction.res is not None
+                        and "values" not in instruction.attributes):
+                    value = instruction.attributes.get(
+                        "constant", instruction.attributes.get("value"))
+                    if type(value) in (int, float):
+                        constants[int(instruction.res.id)] = value
+        heads: dict[int, tuple] = {}
+        handled: set[int] = set()
+        for block in function.blocks.values():
+            instructions = block.instrs
+            index = 0
+            while index < len(instructions):
+                step = fusable_elementwise(instructions[index], constants)
+                if step is None:
+                    index += 1
+                    continue
+                run, hoisted, probe = [(instructions[index], step)], [], index + 1
+                pending = []
+                while probe < len(instructions):
+                    candidate = instructions[probe]
+                    if str(candidate.op) == "Const":
+                        pending.append(candidate)
+                        probe += 1
+                        continue
+                    following = fusable_elementwise(candidate, constants)
+                    if following is None or following[4] != step[4]:
+                        break
+                    hoisted.extend(pending)
+                    pending = []
+                    run.append((candidate, following))
+                    probe += 1
+                # A run of one still drops the dispatcher call per element.
+                run_ids = {int(item.res.id) for item, _ in run}
+                inside: dict[int, int] = {}
+                for _item, item_step in run:
+                    for operand in (*item_step[2], *item_step[3]):
+                        if int(operand.id) in run_ids:
+                            inside[int(operand.id)] = inside.get(int(operand.id), 0) + 1
+                stored = {
+                    value_id for value_id in run_ids
+                    # less the out-argument self reference
+                    if uses.get(value_id, 0) - inside.get(value_id, 0) - 1 > 0}
+                heads[id(run[0][0])] = (tuple(hoisted), tuple(run), stored)
+                handled.update(id(item) for item in hoisted)
+                handled.update(id(item) for item, _ in run[1:])
+                index = probe - len(pending)
+        fused_plans[function.name] = (heads, handled)
+        return heads, handled
+
+    def emit_fused_run(env, hoisted, run, stored) -> None:
+        for constant in hoisted:
+            emit_straight_instruction(env, constant)
+        for item, _step in run:
+            if int(item.res.id) in stored:
+                ensure_call_output_arena(env, item)
+        count = run[0][1][4]
+        index = builder.declare_local("i32")
+        byte = builder.declare_local("i32")
+        registers: dict[int, int] = {}
+        hoisted_scalars: dict[int, int] = {}
+        # Scalar operands, read once before the loop: a cell or a value.
+        for _item, step in run:
+            for scalar in step[3]:
+                if int(scalar.id) in hoisted_scalars:
+                    continue
+                local = builder.declare_local("f64")
+                if env.kinds.get(int(scalar.id)) == "f64":
+                    push(env, scalar)
+                else:
+                    push(env, scalar)
+                    builder.load()
+                builder.local_set(local)
+                hoisted_scalars[int(scalar.id)] = local
+        builder.i32_const(0).local_set(index)
+        builder.block().loop()
+        builder.local_get(index).i32_const(count).raw(OP_I32_GE_S).br_if(1)
+        builder.local_get(index).i32_const(3).raw(_OP_I32_SHL).local_set(byte)
+        loaded: dict[int, int] = {}
+
+        def element(operand) -> int:
+            operand_id = int(operand.id)
+            for table in (registers, hoisted_scalars, loaded):
+                if operand_id in table:
+                    return table[operand_id]
+            local = builder.declare_local("f64")
+            push(env, operand)
+            builder.local_get(byte).raw(OP_I32_ADD).load().local_set(local)
+            loaded[operand_id] = local
+            return local
+
+        for item, (kind, (_arity, spell, *_symbol), arrays, scalars, _count, reverse) in run:
+            operands = [element(value) for value in (*arrays, *scalars)]
+            if reverse:
+                operands.reverse()
+            result = builder.declare_local("f64")
+            spell(builder, operands, import_index)
+            builder.local_set(result)
+            registers[int(item.res.id)] = result
+            if int(item.res.id) in stored:
+                push(env, item.res)
+                builder.local_get(byte).raw(OP_I32_ADD).local_get(result).store()
+        builder.local_get(index).i32_const(1).raw(OP_I32_ADD).local_set(index)
+        builder.br(0).end().end()
+
     def emit_cfg(function, env, on_return) -> None:
+        fused_heads, fused_handled = fused_plan(function)
         def prepare_phi(instruction):
             return slot_for(env, instruction.res, phi_kind(instruction))
 
@@ -2383,6 +2742,11 @@ def emit_ssa_module_to_wasm_core(
             return True
 
         def emit_instruction(instruction):
+            if id(instruction) in fused_handled:
+                return
+            if id(instruction) in fused_heads:
+                emit_fused_run(env, *fused_heads[id(instruction)])
+                return
             if str(instruction.op) in ("Call", "call"):
                 emit_call(env, instruction)
             else:

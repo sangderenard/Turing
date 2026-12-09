@@ -1,0 +1,188 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_yoke_solve__crt_yoke_solve",
+ "memory_bytes": 106504,
+ "reserved_bytes": 49160,
+ "imports": [
+  [
+   "math",
+   "acos",
+   1
+  ],
+  [
+   "math",
+   "acosh",
+   1
+  ],
+  [
+   "math",
+   "asin",
+   1
+  ],
+  [
+   "math",
+   "asinh",
+   1
+  ],
+  [
+   "math",
+   "atan",
+   1
+  ],
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "atanh",
+   1
+  ],
+  [
+   "math",
+   "cos",
+   1
+  ],
+  [
+   "math",
+   "cosh",
+   1
+  ],
+  [
+   "math",
+   "exp",
+   1
+  ],
+  [
+   "math",
+   "log",
+   1
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ],
+  [
+   "math",
+   "sin",
+   1
+  ],
+  [
+   "math",
+   "sinh",
+   1
+  ],
+  [
+   "math",
+   "tan",
+   1
+  ],
+  [
+   "math",
+   "tanh",
+   1
+  ]
+ ],
+ "inputs": [
+  "axis_along_u",
+  "axis_along_w",
+  "yoke_length",
+  "yoke_radius_of_curvature"
+ ],
+ "outputs": [
+  "yoke_sin_turn",
+  "yoke_cos_turn",
+  "yoke_half_turn"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "axis_along_u",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 49160
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "axis_along_w",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 57352
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "yoke_length",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 65544
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "yoke_radius_of_curvature",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 73736
+  },
+  {
+   "kind": "buffer",
+   "value_id": 58,
+   "role": "output",
+   "name": "yoke_sin_turn",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 81928
+  },
+  {
+   "kind": "buffer",
+   "value_id": 50,
+   "role": "output",
+   "name": "yoke_cos_turn",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 90120
+  },
+  {
+   "kind": "buffer",
+   "value_id": 60,
+   "role": "output",
+   "name": "yoke_half_turn",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 98312
+  }
+ ],
+ "constant_outputs": {},
+ "rows": 1024
+}

@@ -3,7 +3,7 @@
  "law": "engine_toy/crt_scope_law.py",
  "compiler": {
   "repository": "turing",
-  "revision": "main 79cdbb1be + claude/half-integer-pow-identity (wasm-law-batch, uncommitted)",
+  "revision": "main 79cdbb1be + claude/half-integer-pow-identity (fused wasm lanes, uncommitted)",
   "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
   "work_contract": "deploy",
   "trig_solver": "continuous"
@@ -327,7 +327,14 @@
     ]
    ],
    "bytes": 39661,
-   "sha256": "f7173d6265e18c1e328fa1c155c931587fab929b880b8fed150782fc06170466"
+   "sha256": "f7173d6265e18c1e328fa1c155c931587fab929b880b8fed150782fc06170466",
+   "batch": {
+    "module": "stages/crt_optics.batch.wasm",
+    "abi": "stages/crt_optics.batch.abi.json",
+    "rows": 1024,
+    "bytes": 12328,
+    "sha256": "8106f4fc3213537c04b5f14e1e62189760d59b4c2a5dce8832d430dd674b5fc8"
+   }
   },
   {
    "stage": "crt_y_plates",
@@ -386,7 +393,14 @@
     ]
    ],
    "bytes": 77291,
-   "sha256": "2ff4af68df4000cfa90acc8d613b153f44ea341e94874d30ad6c41bd670d2cb5"
+   "sha256": "2ff4af68df4000cfa90acc8d613b153f44ea341e94874d30ad6c41bd670d2cb5",
+   "batch": {
+    "module": "stages/crt_y_plates.batch.wasm",
+    "abi": "stages/crt_y_plates.batch.abi.json",
+    "rows": 1024,
+    "bytes": 12944,
+    "sha256": "754dffda7052209705bde974b01d367bf63fbf1040e3e0a6fbe07e99093746a6"
+   }
   },
   {
    "stage": "crt_x_plates",
@@ -453,7 +467,14 @@
     ]
    ],
    "bytes": 46272,
-   "sha256": "15635e19f105e8c35becef48034a81ea6168b027380607d43b5642c2806b5c60"
+   "sha256": "15635e19f105e8c35becef48034a81ea6168b027380607d43b5642c2806b5c60",
+   "batch": {
+    "module": "stages/crt_x_plates.batch.wasm",
+    "abi": "stages/crt_x_plates.batch.abi.json",
+    "rows": 1024,
+    "bytes": 12056,
+    "sha256": "5d725bf7ec006751c626148b056319fe6dfbe5f61c610e6b6f05ff8a8707f7b7"
+   }
   },
   {
    "stage": "crt_yoke_field",
@@ -528,7 +549,14 @@
     ]
    ],
    "bytes": 1740,
-   "sha256": "f967073c438db5af6a4a6c8dc186523ad2641961f598be8492019a90eb67f4f1"
+   "sha256": "f967073c438db5af6a4a6c8dc186523ad2641961f598be8492019a90eb67f4f1",
+   "batch": {
+    "module": "stages/crt_yoke_field.batch.wasm",
+    "abi": "stages/crt_yoke_field.batch.abi.json",
+    "rows": 1024,
+    "bytes": 7680,
+    "sha256": "c4871bcddcfbf2ab434f5714ff8635e3c4f9ebff786e1cee0b7992adcca2e91f"
+   }
   },
   {
    "stage": "crt_yoke_entry",
@@ -643,7 +671,14 @@
     ]
    ],
    "bytes": 944,
-   "sha256": "b7d30ddbaab82bd671063b0a11b629fbf18db43fb4a123fa889855636eb7dc40"
+   "sha256": "b7d30ddbaab82bd671063b0a11b629fbf18db43fb4a123fa889855636eb7dc40",
+   "batch": {
+    "module": "stages/crt_yoke_entry.batch.wasm",
+    "abi": "stages/crt_yoke_entry.batch.abi.json",
+    "rows": 1024,
+    "bytes": 8299,
+    "sha256": "38fe1c97f6b6531bafd92939313be062cfb204a5286ec2475f7702cd01a79667"
+   }
   },
   {
    "stage": "crt_yoke_turn",
@@ -722,7 +757,14 @@
     ]
    ],
    "bytes": 561,
-   "sha256": "e95b6d57fe1581d0de3fcc174c94ba5e381c4e75ae0b4eb421a6f962625910d8"
+   "sha256": "e95b6d57fe1581d0de3fcc174c94ba5e381c4e75ae0b4eb421a6f962625910d8",
+   "batch": {
+    "module": "stages/crt_yoke_turn.batch.wasm",
+    "abi": "stages/crt_yoke_turn.batch.abi.json",
+    "rows": 1024,
+    "bytes": 3783,
+    "sha256": "627cb1a7bf3503aa1d87aaef071910672c8d90eb6f8acccbfa5de4a0e9288e65"
+   }
   },
   {
    "stage": "crt_yoke_solve",
@@ -761,7 +803,14 @@
     ]
    ],
    "bytes": 516,
-   "sha256": "44623b26b2518a56fe8ca6f0a9b9a314afb0f0ca9bbb776395ec2780628babf8"
+   "sha256": "44623b26b2518a56fe8ca6f0a9b9a314afb0f0ca9bbb776395ec2780628babf8",
+   "batch": {
+    "module": "stages/crt_yoke_solve.batch.wasm",
+    "abi": "stages/crt_yoke_solve.batch.abi.json",
+    "rows": 1024,
+    "bytes": 6386,
+    "sha256": "b83fd4865da958964adc98d029bfeda3e561f544cabb22c01a7707fd3ea090e4"
+   }
   },
   {
    "stage": "crt_yoke_angle",
@@ -780,7 +829,14 @@
     ]
    ],
    "bytes": 226,
-   "sha256": "19f93e45db75e35beb9f04b220bbe8c30662c52d33c46e857a52740e4371cff4"
+   "sha256": "19f93e45db75e35beb9f04b220bbe8c30662c52d33c46e857a52740e4371cff4",
+   "batch": {
+    "module": "stages/crt_yoke_angle.batch.wasm",
+    "abi": "stages/crt_yoke_angle.batch.abi.json",
+    "rows": 1024,
+    "bytes": 2691,
+    "sha256": "35fa718953b73ac60197118233af064707eedb5982c17153929ecfa5ff837691"
+   }
   },
   {
    "stage": "crt_yoke_exit",
@@ -891,7 +947,14 @@
     ]
    ],
    "bytes": 810,
-   "sha256": "9adaa5c8f9eeb94b2bda8f9e2b8f1a40d8dd7dc3de79b6e0fd45d4c83b461142"
+   "sha256": "9adaa5c8f9eeb94b2bda8f9e2b8f1a40d8dd7dc3de79b6e0fd45d4c83b461142",
+   "batch": {
+    "module": "stages/crt_yoke_exit.batch.wasm",
+    "abi": "stages/crt_yoke_exit.batch.abi.json",
+    "rows": 1024,
+    "bytes": 4417,
+    "sha256": "9098475a32bc49968aa99a6aef3860846ccf142b8fd9d25f6c6479236c5bad2d"
+   }
   },
   {
    "stage": "crt_flight",
@@ -954,7 +1017,14 @@
     ]
    ],
    "bytes": 1487,
-   "sha256": "978be87bc82b807b8c63767e22095bdecac0fa2320531102f11b32802d572b8a"
+   "sha256": "978be87bc82b807b8c63767e22095bdecac0fa2320531102f11b32802d572b8a",
+   "batch": {
+    "module": "stages/crt_flight.batch.wasm",
+    "abi": "stages/crt_flight.batch.abi.json",
+    "rows": 1024,
+    "bytes": 9300,
+    "sha256": "def4262a49f6c3d961657da9175dcbb45b190de62a12bea060c03db969e0815b"
+   }
   },
   {
    "stage": "crt_hit",
@@ -1045,7 +1115,14 @@
     ]
    ],
    "bytes": 986,
-   "sha256": "d4456d44148ec85ed90007c56baafca50009263aca7a0f30a524151578613136"
+   "sha256": "d4456d44148ec85ed90007c56baafca50009263aca7a0f30a524151578613136",
+   "batch": {
+    "module": "stages/crt_hit.batch.wasm",
+    "abi": "stages/crt_hit.batch.abi.json",
+    "rows": 1024,
+    "bytes": 5176,
+    "sha256": "2fd8ed29e73408d679304c8d2e3184e39e89cece9672e1a5de156d6a63054722"
+   }
   },
   {
    "stage": "crt_landing",
@@ -1180,7 +1257,14 @@
     ]
    ],
    "bytes": 1247,
-   "sha256": "07ceab292a9eaa51be97d8bf4498295bfa0bee474f99f13d900beb95424b5534"
+   "sha256": "07ceab292a9eaa51be97d8bf4498295bfa0bee474f99f13d900beb95424b5534",
+   "batch": {
+    "module": "stages/crt_landing.batch.wasm",
+    "abi": "stages/crt_landing.batch.abi.json",
+    "rows": 1024,
+    "bytes": 9062,
+    "sha256": "b15d94a71a0e7c904adced2acdc68b763a92a58456fc6aee81e4edfae58e1e09"
+   }
   },
   {
    "stage": "crt_aluminium",
@@ -1231,7 +1315,14 @@
     ]
    ],
    "bytes": 62048,
-   "sha256": "d8569179a07b3e661a72589ad852548a7030f9f00df658300ae7e8158f3a07d4"
+   "sha256": "d8569179a07b3e661a72589ad852548a7030f9f00df658300ae7e8158f3a07d4",
+   "batch": {
+    "module": "stages/crt_aluminium.batch.wasm",
+    "abi": "stages/crt_aluminium.batch.abi.json",
+    "rows": 1024,
+    "bytes": 6437,
+    "sha256": "f117abf6ee5f496067f8a89cbcedec7a4ea3d4acfaa23de3e29b293624fb8457"
+   }
   },
   {
    "stage": "crt_spot",
@@ -1278,7 +1369,14 @@
     ]
    ],
    "bytes": 278,
-   "sha256": "e814c2ba77564a3bf54fb1427c9df90200190b229da008cf5b840c51b1fa7d8d"
+   "sha256": "e814c2ba77564a3bf54fb1427c9df90200190b229da008cf5b840c51b1fa7d8d",
+   "batch": {
+    "module": "stages/crt_spot.batch.wasm",
+    "abi": "stages/crt_spot.batch.abi.json",
+    "rows": 1024,
+    "bytes": 5388,
+    "sha256": "b8ec5e9a004b77d4db2806f0735062852c01fb60aae48221f1ef8ad612aead77"
+   }
   },
   {
    "stage": "crt_texel",
@@ -1338,7 +1436,13 @@
    ],
    "bytes": 4082,
    "sha256": "8088bca1d24f5d27021f64dc56d0fb8504f55b7efbed2e28ec9907ae5875e047",
-   "batch": "stages/crt_texel.batch.json"
+   "batch": {
+    "module": "stages/crt_texel.batch.wasm",
+    "abi": "stages/crt_texel.batch.abi.json",
+    "rows": 16384,
+    "bytes": 6982,
+    "sha256": "a2d25e1d989cc561ac1a45b50f174c44c26982f901c5ec24764af1808aa56dba"
+   }
   },
   {
    "stage": "crt_phosphor",
@@ -1418,7 +1522,13 @@
    ],
    "bytes": 10799,
    "sha256": "054fe9778bb8373015a7a7c75b1ef7ed3edd726921cf3b5e99c220cfdbf30955",
-   "batch": "stages/crt_phosphor.batch.json"
+   "batch": {
+    "module": "stages/crt_phosphor.batch.wasm",
+    "abi": "stages/crt_phosphor.batch.abi.json",
+    "rows": 4096,
+    "bytes": 8366,
+    "sha256": "feb2c6a6637e59dab3d99ca5c97951a947486a4e638dbb7532440021968381d5"
+   }
   }
  ]
 }

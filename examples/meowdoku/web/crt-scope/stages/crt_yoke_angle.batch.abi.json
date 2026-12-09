@@ -1,0 +1,53 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_yoke_angle__crt_yoke_angle",
+ "memory_bytes": 24584,
+ "reserved_bytes": 8200,
+ "imports": [
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ]
+ ],
+ "inputs": [
+  "yoke_half_turn"
+ ],
+ "outputs": [
+  "yoke_turn_angle"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "yoke_half_turn",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 8200
+  },
+  {
+   "kind": "buffer",
+   "value_id": 17,
+   "role": "output",
+   "name": "yoke_turn_angle",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 16392
+  }
+ ],
+ "constant_outputs": {},
+ "rows": 1024
+}

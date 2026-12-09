@@ -1,0 +1,287 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_hit__crt_hit",
+ "memory_bytes": 188424,
+ "reserved_bytes": 24584,
+ "imports": [
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ]
+ ],
+ "inputs": [
+  "earth_bx",
+  "earth_by",
+  "earth_bz",
+  "faceplate_radius",
+  "flight_time",
+  "gamma",
+  "rotation_current",
+  "rotation_length",
+  "rotation_turns",
+  "screen_z",
+  "shield_factor",
+  "velocity_x",
+  "velocity_y",
+  "velocity_z",
+  "yoke_exit_x",
+  "yoke_exit_y",
+  "yoke_exit_z"
+ ],
+ "outputs": [
+  "hit_x",
+  "hit_y",
+  "hit_z"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "earth_bx",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 24584
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "earth_by",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 32776
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "earth_bz",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 40968
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "faceplate_radius",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 49160
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "flight_time",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 57352
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "gamma",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 65544
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "rotation_current",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 73736
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "rotation_length",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 81928
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "rotation_turns",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 90120
+  },
+  {
+   "kind": "buffer",
+   "value_id": 9,
+   "role": "input",
+   "name": "screen_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 98312
+  },
+  {
+   "kind": "buffer",
+   "value_id": 10,
+   "role": "input",
+   "name": "shield_factor",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 106504
+  },
+  {
+   "kind": "buffer",
+   "value_id": 11,
+   "role": "input",
+   "name": "velocity_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 114696
+  },
+  {
+   "kind": "buffer",
+   "value_id": 12,
+   "role": "input",
+   "name": "velocity_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 122888
+  },
+  {
+   "kind": "buffer",
+   "value_id": 13,
+   "role": "input",
+   "name": "velocity_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 131080
+  },
+  {
+   "kind": "buffer",
+   "value_id": 14,
+   "role": "input",
+   "name": "yoke_exit_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 139272
+  },
+  {
+   "kind": "buffer",
+   "value_id": 15,
+   "role": "input",
+   "name": "yoke_exit_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 147464
+  },
+  {
+   "kind": "buffer",
+   "value_id": 16,
+   "role": "input",
+   "name": "yoke_exit_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 155656
+  },
+  {
+   "kind": "buffer",
+   "value_id": 114,
+   "role": "output",
+   "name": "hit_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 163848
+  },
+  {
+   "kind": "buffer",
+   "value_id": 115,
+   "role": "output",
+   "name": "hit_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 172040
+  },
+  {
+   "kind": "buffer",
+   "value_id": 116,
+   "role": "output",
+   "name": "hit_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 180232
+  }
+ ],
+ "constant_outputs": {},
+ "rows": 1024
+}

@@ -1,0 +1,435 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_yoke_entry__crt_yoke_entry",
+ "memory_bytes": 385032,
+ "reserved_bytes": 172040,
+ "imports": [
+  [
+   "math",
+   "acos",
+   1
+  ],
+  [
+   "math",
+   "acosh",
+   1
+  ],
+  [
+   "math",
+   "asin",
+   1
+  ],
+  [
+   "math",
+   "asinh",
+   1
+  ],
+  [
+   "math",
+   "atan",
+   1
+  ],
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "atanh",
+   1
+  ],
+  [
+   "math",
+   "cos",
+   1
+  ],
+  [
+   "math",
+   "cosh",
+   1
+  ],
+  [
+   "math",
+   "exp",
+   1
+  ],
+  [
+   "math",
+   "log",
+   1
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ],
+  [
+   "math",
+   "sin",
+   1
+  ],
+  [
+   "math",
+   "sinh",
+   1
+  ],
+  [
+   "math",
+   "tan",
+   1
+  ],
+  [
+   "math",
+   "tanh",
+   1
+  ]
+ ],
+ "inputs": [
+  "px_plates",
+  "py_plates",
+  "pz_after_x_plates",
+  "x_after_x_plates",
+  "y_after_x_plates",
+  "yoke_axis_x",
+  "yoke_axis_y",
+  "yoke_axis_z",
+  "yoke_dx",
+  "yoke_dy",
+  "yoke_dz",
+  "yoke_field_x",
+  "yoke_field_y",
+  "yoke_field_z",
+  "yoke_length",
+  "yoke_z",
+  "z_after_x_plates"
+ ],
+ "outputs": [
+  "yoke_entry_x",
+  "yoke_entry_y",
+  "yoke_entry_z",
+  "yoke_field_magnitude",
+  "p_along_field",
+  "p_across_field_x",
+  "p_across_field_y",
+  "p_across_field_z",
+  "p_across_magnitude"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "px_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 172040
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "py_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 180232
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "pz_after_x_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 188424
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "x_after_x_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 196616
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "y_after_x_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 204808
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "yoke_axis_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 213000
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "yoke_axis_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 221192
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "yoke_axis_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 229384
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "yoke_dx",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 237576
+  },
+  {
+   "kind": "buffer",
+   "value_id": 9,
+   "role": "input",
+   "name": "yoke_dy",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 245768
+  },
+  {
+   "kind": "buffer",
+   "value_id": 10,
+   "role": "input",
+   "name": "yoke_dz",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 253960
+  },
+  {
+   "kind": "buffer",
+   "value_id": 11,
+   "role": "input",
+   "name": "yoke_field_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 262152
+  },
+  {
+   "kind": "buffer",
+   "value_id": 12,
+   "role": "input",
+   "name": "yoke_field_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 270344
+  },
+  {
+   "kind": "buffer",
+   "value_id": 13,
+   "role": "input",
+   "name": "yoke_field_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 278536
+  },
+  {
+   "kind": "buffer",
+   "value_id": 14,
+   "role": "input",
+   "name": "yoke_length",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 286728
+  },
+  {
+   "kind": "buffer",
+   "value_id": 15,
+   "role": "input",
+   "name": "yoke_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 294920
+  },
+  {
+   "kind": "buffer",
+   "value_id": 16,
+   "role": "input",
+   "name": "z_after_x_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 303112
+  },
+  {
+   "kind": "buffer",
+   "value_id": 101,
+   "role": "output",
+   "name": "yoke_entry_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 311304
+  },
+  {
+   "kind": "buffer",
+   "value_id": 102,
+   "role": "output",
+   "name": "yoke_entry_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 319496
+  },
+  {
+   "kind": "buffer",
+   "value_id": 103,
+   "role": "output",
+   "name": "yoke_entry_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 327688
+  },
+  {
+   "kind": "buffer",
+   "value_id": 62,
+   "role": "output",
+   "name": "yoke_field_magnitude",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 335880
+  },
+  {
+   "kind": "buffer",
+   "value_id": 84,
+   "role": "output",
+   "name": "p_along_field",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 344072
+  },
+  {
+   "kind": "buffer",
+   "value_id": 92,
+   "role": "output",
+   "name": "p_across_field_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 352264
+  },
+  {
+   "kind": "buffer",
+   "value_id": 93,
+   "role": "output",
+   "name": "p_across_field_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 360456
+  },
+  {
+   "kind": "buffer",
+   "value_id": 94,
+   "role": "output",
+   "name": "p_across_field_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 368648
+  },
+  {
+   "kind": "buffer",
+   "value_id": 107,
+   "role": "output",
+   "name": "p_across_magnitude",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 376840
+  }
+ ],
+ "constant_outputs": {},
+ "rows": 1024
+}

@@ -1,0 +1,248 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_yoke_turn__crt_yoke_turn",
+ "memory_bytes": 188424,
+ "reserved_bytes": 49160,
+ "imports": [
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ]
+ ],
+ "inputs": [
+  "p_across_field_x",
+  "p_across_field_y",
+  "p_across_field_z",
+  "p_across_magnitude",
+  "yoke_axis_x",
+  "yoke_axis_y",
+  "yoke_axis_z",
+  "yoke_field_magnitude",
+  "yoke_field_x",
+  "yoke_field_y",
+  "yoke_field_z"
+ ],
+ "outputs": [
+  "yoke_turn_direction_x",
+  "yoke_turn_direction_y",
+  "yoke_turn_direction_z",
+  "yoke_radius_of_curvature",
+  "axis_along_u",
+  "axis_along_w"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "p_across_field_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 49160
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "p_across_field_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 57352
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "p_across_field_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 65544
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "p_across_magnitude",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 73736
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "yoke_axis_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 81928
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "yoke_axis_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 90120
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "yoke_axis_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 98312
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "yoke_field_magnitude",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 106504
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "yoke_field_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 114696
+  },
+  {
+   "kind": "buffer",
+   "value_id": 9,
+   "role": "input",
+   "name": "yoke_field_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 122888
+  },
+  {
+   "kind": "buffer",
+   "value_id": 10,
+   "role": "input",
+   "name": "yoke_field_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 131080
+  },
+  {
+   "kind": "buffer",
+   "value_id": 48,
+   "role": "output",
+   "name": "yoke_turn_direction_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 139272
+  },
+  {
+   "kind": "buffer",
+   "value_id": 49,
+   "role": "output",
+   "name": "yoke_turn_direction_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 147464
+  },
+  {
+   "kind": "buffer",
+   "value_id": 50,
+   "role": "output",
+   "name": "yoke_turn_direction_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 155656
+  },
+  {
+   "kind": "buffer",
+   "value_id": 33,
+   "role": "output",
+   "name": "yoke_radius_of_curvature",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 163848
+  },
+  {
+   "kind": "buffer",
+   "value_id": 47,
+   "role": "output",
+   "name": "axis_along_u",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 172040
+  },
+  {
+   "kind": "buffer",
+   "value_id": 55,
+   "role": "output",
+   "name": "axis_along_w",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 180232
+  }
+ ],
+ "constant_outputs": {},
+ "rows": 1024
+}

@@ -1,0 +1,500 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_landing__crt_landing",
+ "memory_bytes": 417800,
+ "reserved_bytes": 163848,
+ "imports": [
+  [
+   "math",
+   "acos",
+   1
+  ],
+  [
+   "math",
+   "acosh",
+   1
+  ],
+  [
+   "math",
+   "asin",
+   1
+  ],
+  [
+   "math",
+   "asinh",
+   1
+  ],
+  [
+   "math",
+   "atan",
+   1
+  ],
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "atanh",
+   1
+  ],
+  [
+   "math",
+   "cos",
+   1
+  ],
+  [
+   "math",
+   "cosh",
+   1
+  ],
+  [
+   "math",
+   "exp",
+   1
+  ],
+  [
+   "math",
+   "log",
+   1
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ],
+  [
+   "math",
+   "sin",
+   1
+  ],
+  [
+   "math",
+   "sinh",
+   1
+  ],
+  [
+   "math",
+   "tan",
+   1
+  ],
+  [
+   "math",
+   "tanh",
+   1
+  ]
+ ],
+ "inputs": [
+  "earth_bx",
+  "earth_by",
+  "earth_bz",
+  "faceplate_radius",
+  "faceplate_thickness",
+  "flight_time",
+  "glass_index",
+  "hit_x",
+  "hit_y",
+  "hit_z",
+  "lens_z",
+  "p_after_yoke_x",
+  "p_after_yoke_y",
+  "p_after_yoke_z",
+  "rotation_current",
+  "rotation_length",
+  "rotation_turns",
+  "screen_z",
+  "shield_factor",
+  "velocity_x",
+  "velocity_y",
+  "velocity_z"
+ ],
+ "outputs": [
+  "normal_x",
+  "normal_y",
+  "normal_z",
+  "cos_incidence",
+  "stretch_x",
+  "stretch_y",
+  "screen_x",
+  "screen_y",
+  "beam_path"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "earth_bx",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 163848
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "earth_by",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 172040
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "earth_bz",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 180232
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "faceplate_radius",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 188424
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "faceplate_thickness",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 196616
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "flight_time",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 204808
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "glass_index",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 213000
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "hit_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 221192
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "hit_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 229384
+  },
+  {
+   "kind": "buffer",
+   "value_id": 9,
+   "role": "input",
+   "name": "hit_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 237576
+  },
+  {
+   "kind": "buffer",
+   "value_id": 10,
+   "role": "input",
+   "name": "lens_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 245768
+  },
+  {
+   "kind": "buffer",
+   "value_id": 11,
+   "role": "input",
+   "name": "p_after_yoke_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 253960
+  },
+  {
+   "kind": "buffer",
+   "value_id": 12,
+   "role": "input",
+   "name": "p_after_yoke_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 262152
+  },
+  {
+   "kind": "buffer",
+   "value_id": 13,
+   "role": "input",
+   "name": "p_after_yoke_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 270344
+  },
+  {
+   "kind": "buffer",
+   "value_id": 14,
+   "role": "input",
+   "name": "rotation_current",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 278536
+  },
+  {
+   "kind": "buffer",
+   "value_id": 15,
+   "role": "input",
+   "name": "rotation_length",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 286728
+  },
+  {
+   "kind": "buffer",
+   "value_id": 16,
+   "role": "input",
+   "name": "rotation_turns",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 294920
+  },
+  {
+   "kind": "buffer",
+   "value_id": 17,
+   "role": "input",
+   "name": "screen_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 303112
+  },
+  {
+   "kind": "buffer",
+   "value_id": 18,
+   "role": "input",
+   "name": "shield_factor",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 311304
+  },
+  {
+   "kind": "buffer",
+   "value_id": 19,
+   "role": "input",
+   "name": "velocity_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 319496
+  },
+  {
+   "kind": "buffer",
+   "value_id": 20,
+   "role": "input",
+   "name": "velocity_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 327688
+  },
+  {
+   "kind": "buffer",
+   "value_id": 21,
+   "role": "input",
+   "name": "velocity_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 335880
+  },
+  {
+   "kind": "buffer",
+   "value_id": 58,
+   "role": "output",
+   "name": "normal_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 344072
+  },
+  {
+   "kind": "buffer",
+   "value_id": 59,
+   "role": "output",
+   "name": "normal_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 352264
+  },
+  {
+   "kind": "buffer",
+   "value_id": 89,
+   "role": "output",
+   "name": "normal_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 360456
+  },
+  {
+   "kind": "buffer",
+   "value_id": 132,
+   "role": "output",
+   "name": "cos_incidence",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 368648
+  },
+  {
+   "kind": "buffer",
+   "value_id": 141,
+   "role": "output",
+   "name": "stretch_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 376840
+  },
+  {
+   "kind": "buffer",
+   "value_id": 142,
+   "role": "output",
+   "name": "stretch_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 385032
+  },
+  {
+   "kind": "buffer",
+   "value_id": 137,
+   "role": "output",
+   "name": "screen_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 393224
+  },
+  {
+   "kind": "buffer",
+   "value_id": 138,
+   "role": "output",
+   "name": "screen_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 401416
+  },
+  {
+   "kind": "buffer",
+   "value_id": 100,
+   "role": "output",
+   "name": "beam_path",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 409608
+  }
+ ],
+ "constant_outputs": {},
+ "rows": 1024
+}

@@ -3,7 +3,7 @@
 // over the law stages compiled to WebAssembly (stages.json). Pure: no DOM,
 // runs in a worker or in Node.
 
-import { TuringWasmLawBatch } from "./turing-wasm-law-batch.js";
+import { TuringWasmProgram } from "./turing-wasm-shell.js";
 
 const IO = 128;
 const SEQ = ["crt_timebase", "crt_amplifiers", "crt_supply"];
@@ -28,31 +28,38 @@ export async function loadStages(manifest, bytesOf) {
       inputs: s.inputs.map(([n, o]) => [n, (IO + o) / 8]),
       outputs: s.outputs.map(([n, o]) => [n, (IO + o) / 8]),
     };
-    // A turing.wasm-law-batch.v1 kernel of the same law: rows in, one call.
-    if (s.batch) stages[s.stage].batch = await TuringWasmLawBatch.load(s.batch, { bytesOf });
+    // The same law as a batch core (turing.wasm-core-abi.v1): one call runs
+    // `rows` rows, every argument a column in the core's memory.
+    if (s.batch) {
+      const abi = JSON.parse(new TextDecoder().decode(await bytesOf(s.batch.abi)));
+      stages[s.stage].batch = new BatchCore(await TuringWasmProgram.fromBytes(await bytesOf(s.batch.module), abi), abi);
+    }
   }
   return stages;
 }
 
-// The batch interface over a per-call stage, for a build without batch
-// kernels: the same columns, looped here instead of in Wasm.
-class PerCallBatch {
-  constructor(stage, capacity) {
-    this.stage = stage; this.capacity = capacity; this.shared = {}; this.cols = new Map();
-    for (const [n] of [...stage.inputs, ...stage.outputs]) this.cols.set(n, new Float64Array(capacity));
+// A batch core's columns by name. The program grows its memory once, when
+// it is made, so the views stay valid. Rows past the ones written keep what
+// the last call left; their outputs are not read.
+class BatchCore {
+  constructor(program, abi) {
+    this.rows = abi.rows;
+    this.fn = program.instance.exports[abi.entrypoint];
+    this.args = abi.parameters.map(p => p.offset);
+    this.cols = new Map(abi.parameters.map(p => [`${p.role}:${p.name}`, program.view(p)]));
+    for (const [n, v] of Object.entries(abi.constant_outputs || {})) this.cols.set(`output:${n}`, new Float64Array(this.rows).fill(v));
+    this.inputs = abi.parameters.filter(p => p.role === "input").map(p => p.name);
+    this.outputs = [...abi.parameters.filter(p => p.role === "output").map(p => p.name), ...Object.keys(abi.constant_outputs || {})];
   }
-  input(n) { return this.cols.get(n); }
-  output(n) { return this.cols.get(n); }
-  run(count) {
-    const { mem, fn, inputs, outputs } = this.stage;
-    for (let i = 0; i < count; i++) {
-      for (const [n, j] of inputs) mem[j] = n in this.shared ? this.shared[n] : this.cols.get(n)[i];
-      fn(IO);
-      for (const [n, j] of outputs) this.cols.get(n)[i] = mem[j];
-    }
+  input(n) { return this.#col("input", n); }
+  output(n) { return this.#col("output", n); }
+  #col(role, n) {
+    const col = this.cols.get(`${role}:${n}`);
+    if (!col) throw new Error(`batch core: no ${role} column ${n}`);
+    return col;
   }
+  run() { this.fn(...this.args); }
 }
-const batchOf = (stage, capacity) => stage.batch || (stage.perCall ||= new PerCallBatch(stage, capacity));
 
 // One row through one stage: inputs read from `row`, outputs written back.
 function run(stage, row) {
@@ -146,19 +153,26 @@ export class Scope {
       prev = now;
     }
 
-    const beam = this.base();
-    const g = this.knobs.audio_gain;
-    const hit = new Float64Array(WANT.length * S);
+    // Timebase to landing is independent per sample: every beam stage runs
+    // once over the frame as a batch core, its output columns feeding the
+    // later stages' inputs; what no stage produces is the constant row.
+    const base = this.base(), g = this.knobs.audio_gain;
+    const cols = { ...per, ...stateCols, h_current: new Float64Array(S), v_current: new Float64Array(S) };
     for (let k = 0; k < S; k++) {
-      for (const n of this.seqOut) beam[n] = per[n][k];
-      for (const n in stateCols) beam[n] = stateCols[n][k];
       let h = this.knobs.h_current + (this.xy ? g * right[k + 1] : this.knobs.h_sweep * per.sweep_drive[k]);
       const v = this.knobs.v_current + g * left[k + 1];
       if (Math.abs(h) < 1e-9 && Math.abs(v) < 1e-9) h = 1e-9;
-      beam.h_current = h; beam.v_current = v;
-      for (const s of this.beam) run(stages[s], beam);
-      for (let w = 0; w < WANT.length; w++) hit[w * S + k] = finite(beam[WANT[w]]);
+      cols.h_current[k] = h; cols.v_current[k] = v;
     }
+    for (const s of this.beam) {
+      const core = stages[s].batch;
+      if (core.rows !== S) throw new Error(`${s}: batch core of ${core.rows} rows, frame of ${S}`);
+      for (const n of core.inputs) { const view = core.input(n); n in cols ? view.set(cols[n]) : view.fill(base[n]); }
+      core.run();
+      for (const n of core.outputs) cols[n] = core.output(n);
+    }
+    const hit = new Float64Array(WANT.length * S);
+    for (let w = 0; w < WANT.length; w++) { const c = cols[WANT[w]]; for (let k = 0; k < S; k++) hit[w * S + k] = finite(c[k]); }
     return hit;
   }
 
@@ -177,14 +191,15 @@ export class Scope {
     const r = Math.min(MAX_WINDOW, Math.ceil((4 * sig) / T));
     // Every (landing, window texel) pair is one row of the texel law, written
     // straight into the batch kernel's columns; one call per full batch.
-    const tex = batchOf(stages.crt_texel, 1 << 17), cap = tex.capacity, touched = [];
-    tex.shared.texel_area = this.base().texel_area;
+    const tex = stages.crt_texel.batch, cap = tex.rows, touched = [];
+    const tb = this.base();
+    for (const k of tex.inputs) if (!WANT.includes(k) && k !== "texel_x" && k !== "texel_y") tex.input(k).fill(tb[k]);
     const inCol = WANT.map(n => tex.input(n)), tx = tex.input("texel_x"), ty = tex.input("texel_y");
     const got = tex.output("texel_energy"), rowIdx = new Int32Array(cap), rowT = new Float64Array(cap);
     let n = 0;
     const flush = () => {
       if (!n) return;
-      tex.run(n);
+      tex.run();
       for (let j = 0; j < n; j++) {
         const idx = rowIdx[j], e = finite(got[j]);
         if (!mark[idx]) { mark[idx] = 1; touched.push(idx); }
@@ -219,9 +234,9 @@ export class Scope {
     } else {
       // The phosphor law over the dirty texels as one batch call, after one
       // call that catches sleeping texels up over their dark time.
-      const FI = nb * S * dt, ph = batchOf(stages.crt_phosphor, 1 << 15), base = this.base();
-      for (const k of ["aging_coefficient", "bimolecular_rate", "center_count", "excitation_energy",
-        "fast_lifetime", "initial_efficiency", "trap_branching"]) ph.shared[k] = base[k];
+      const FI = nb * S * dt, ph = stages.crt_phosphor.batch, base = this.base();
+      const PER_ROW = ["fast_population", "slow_population", "dose", "texel_energy", "hit_time", "frame_interval"];
+      for (const k of ph.inputs) if (!PER_ROW.includes(k)) ph.input(k).fill(base[k]);
       const P = ["fast_population", "slow_population", "dose", "texel_energy", "hit_time", "frame_interval"]
         .map(n => ph.input(n));
       const [pf, ps, pd, pe, pt, pi] = P;
@@ -230,10 +245,10 @@ export class Scope {
       for (const i of this.liveList) { dirty.push(i); mark[i] |= 2; }
       for (const i of touched) if (!(mark[i] & 2)) dirty.push(i);
       const sweep = (list, row) => {   // one call over `list`; row(i, j) fills row j
-        for (let a = 0; a < list.length; a += ph.capacity) {
-          const part = list.slice(a, a + ph.capacity);
+        for (let a = 0; a < list.length; a += ph.rows) {
+          const part = list.slice(a, a + ph.rows);
           part.forEach((i, j) => { pf[j] = this.fast[i]; ps[j] = this.slow[i]; pd[j] = this.dose[i]; row(i, j); });
-          ph.run(part.length);
+          ph.run();
           part.forEach((i, j) => { this.fast[i] = of[j]; this.slow[i] = os[j]; this.dose[i] = od[j]; lum[i] = ol[j]; });
         }
       };

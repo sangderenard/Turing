@@ -1,0 +1,318 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_phosphor__crt_phosphor",
+ "memory_bytes": 1228808,
+ "reserved_bytes": 671752,
+ "imports": [
+  [
+   "math",
+   "acos",
+   1
+  ],
+  [
+   "math",
+   "acosh",
+   1
+  ],
+  [
+   "math",
+   "asin",
+   1
+  ],
+  [
+   "math",
+   "asinh",
+   1
+  ],
+  [
+   "math",
+   "atan",
+   1
+  ],
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "atanh",
+   1
+  ],
+  [
+   "math",
+   "cos",
+   1
+  ],
+  [
+   "math",
+   "cosh",
+   1
+  ],
+  [
+   "math",
+   "exp",
+   1
+  ],
+  [
+   "math",
+   "log",
+   1
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ],
+  [
+   "math",
+   "sin",
+   1
+  ],
+  [
+   "math",
+   "sinh",
+   1
+  ],
+  [
+   "math",
+   "tan",
+   1
+  ],
+  [
+   "math",
+   "tanh",
+   1
+  ]
+ ],
+ "inputs": [
+  "aging_coefficient",
+  "bimolecular_rate",
+  "center_count",
+  "dose",
+  "excitation_energy",
+  "fast_lifetime",
+  "fast_population",
+  "frame_interval",
+  "hit_time",
+  "initial_efficiency",
+  "slow_population",
+  "texel_energy",
+  "trap_branching"
+ ],
+ "outputs": [
+  "fast_population_next",
+  "slow_population_next",
+  "dose_next",
+  "luminance"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "aging_coefficient",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 671752
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "bimolecular_rate",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 704520
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "center_count",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 737288
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "dose",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 770056
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "excitation_energy",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 802824
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "fast_lifetime",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 835592
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "fast_population",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 868360
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "frame_interval",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 901128
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "hit_time",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 933896
+  },
+  {
+   "kind": "buffer",
+   "value_id": 9,
+   "role": "input",
+   "name": "initial_efficiency",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 966664
+  },
+  {
+   "kind": "buffer",
+   "value_id": 10,
+   "role": "input",
+   "name": "slow_population",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 999432
+  },
+  {
+   "kind": "buffer",
+   "value_id": 11,
+   "role": "input",
+   "name": "texel_energy",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 1032200
+  },
+  {
+   "kind": "buffer",
+   "value_id": 12,
+   "role": "input",
+   "name": "trap_branching",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 1064968
+  },
+  {
+   "kind": "buffer",
+   "value_id": 72,
+   "role": "output",
+   "name": "fast_population_next",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 1097736
+  },
+  {
+   "kind": "buffer",
+   "value_id": 78,
+   "role": "output",
+   "name": "slow_population_next",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 1130504
+  },
+  {
+   "kind": "buffer",
+   "value_id": 30,
+   "role": "output",
+   "name": "dose_next",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 1163272
+  },
+  {
+   "kind": "buffer",
+   "value_id": 84,
+   "role": "output",
+   "name": "luminance",
+   "dtype": "float64",
+   "count": 4096,
+   "shape": [
+    4096
+   ],
+   "offset": 1196040
+  }
+ ],
+ "constant_outputs": {},
+ "rows": 4096
+}
