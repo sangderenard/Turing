@@ -236,6 +236,12 @@ def emit_ssa_function_to_wasm(
         licensed_inexact=contract.inexact_identities,
     )
     module = prepared.module
+    if str(trig_solver) == "continuous" and any(
+        str(instruction.op) in {"Exp", "Log"}
+        for block in module.functions[function_name].blocks.values()
+        for instruction in block.instrs
+    ):
+        module = _exp_log_signal_cores(module, function_name, contract)
     function = module.functions[function_name]
     input_names = tuple(function.metadata.get("argument_names", ()))
     output_names = tuple(function.metadata.get("output_names", ()))
@@ -814,6 +820,44 @@ _CAST_CONVERSIONS = {
     ("f64", "f32"): (0xB6,),  # f32.demote_f64 (fptrunc)
 }
 _INDEX_CONVERSIONS = {**_CONVERSIONS, ("i64", "i32"): (0xA7,)}
+
+
+def _exp_log_signal_cores(module, function_name, contract):
+    """Exp and Log as signal cores, for ``trig_solver="continuous"``.
+
+    The baked tables clamp their argument: exp covers [-30, 6] and log
+    [1/4, 64], so exp(-5000) came out as exp(-30) and a phosphor decay over
+    one frame went negative. The cores cover the whole double range and
+    give 0, inf, -inf and NaN where IEEE does. They use the split
+    two_product, as ``wasm_scalar_power_signal_cores`` does, because Wasm
+    has no single-rounding fma. A contract with ``inexact_identities``
+    (deploy, fast) gets the 1-limb cores, faithful to about 1.5 ulp; any
+    other gets the correctly rounded 2-limb cores.
+    """
+
+    import copy
+
+    from .identity_concordance import _ACTIVE_IDENTITY_BOOK
+    from .ir_identities import (
+        lower_transcendentals_to_signal_cores, two_product_flavor_scope,
+    )
+
+    transformed = copy.deepcopy(module)
+    own = transformed.metadata.get("identity_book")
+    token = _ACTIVE_IDENTITY_BOOK.set(own) if own is not None else None
+    try:
+        with two_product_flavor_scope("split"):
+            lower_transcendentals_to_signal_cores(
+                {function_name: transformed.functions[function_name]},
+                mode="scientific",
+                instruction_filter=lambda instruction:
+                    str(instruction.op) in {"Exp", "Log"},
+                core_width=1 if contract.inexact_identities else 2,
+            )
+    finally:
+        if token is not None:
+            _ACTIVE_IDENTITY_BOOK.reset(token)
+    return transformed
 
 
 @dataclass(frozen=True, slots=True)

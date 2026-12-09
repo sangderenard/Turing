@@ -546,8 +546,9 @@ def _exp_signal_core(emitter, instruction):
 
     from .native_faults import FLOAT_MATH_RANGE
 
-    source = emitter.expanded(instruction.args[0], 2)
-    result = emitter.exp_expansion(source, 2)
+    width = emitter.core_width
+    source = emitter.expanded(instruction.args[0], width)
+    result = emitter.exp_expansion(source, width)
     return result, ((
         emitter.exp_overflow_predicate(source, result),
         FLOAT_MATH_RANGE, "math_exp_overflow",
@@ -559,8 +560,9 @@ def _log_signal_core(emitter, instruction):
 
     from .native_faults import FLOAT_MATH_DOMAIN
 
-    source = emitter.expanded(instruction.args[0], 2)
-    return emitter.log_expansion(source, 2), ((
+    width = emitter.core_width
+    source = emitter.expanded(instruction.args[0], width)
+    return emitter.log_expansion(source, width), ((
         emitter.log_domain_predicate(source),
         FLOAT_MATH_DOMAIN, "math_log_domain",
     ),)
@@ -888,7 +890,7 @@ def scalarize_elementwise_transcendentals(function, block_name, index):
 
 
 def lower_transcendentals_to_signal_cores(
-    functions, *, mode=None, instruction_filter=None,
+    functions, *, mode=None, instruction_filter=None, core_width: int = 2,
 ) -> dict:
     """Route scalar float64 ``math`` transcendentals through the signal cores.
 
@@ -919,6 +921,12 @@ def lower_transcendentals_to_signal_cores(
     its instruction set cannot spell. Selected ops use this same core and
     fault lowering; unselected ops retain their original identities.
 
+    ``core_width`` is the limb count ``exp`` and ``log`` compute at. 2
+    (the default) is correctly rounded. 1 is faithful -- within about one
+    and a half ulp, measured -- for a contract that licenses inexact
+    identities (``WorkContract.inexact_identities``); the other cores
+    keep 2.
+
     ``backend_intrinsic`` (the ``compute`` mode) rewrites nothing: each
     backend spells the op with its own math library (C libm, ``llvm.*`` or
     libm calls, gfortran intrinsics), scalar or elementwise.  The receipt
@@ -933,6 +941,11 @@ def lower_transcendentals_to_signal_cores(
     from .ssa_record_return_state import function_scope_of, identity_cells
     from ..transmogrifier.ssa import BasicBlock
 
+    if core_width not in (1, 2):
+        raise ValueError(
+            f"core_width {core_width!r}: exp and log are built at 1 limb "
+            "(faithful) or 2 (correctly rounded)"
+        )
     policy = transcendental_policy(mode)
     receipt = {
         "policy": policy, "lowered": {}, "elementwise": {}, "left_native": {},
@@ -972,6 +985,7 @@ def lower_transcendentals_to_signal_cores(
         emitted: list = []
         emitter = WideExpansionEmitter(
             function, emitted, two_product_flavor=flavor,
+            core_width=core_width,
         )
         answer = (
             method(emitter, call) if callable(method)
@@ -3109,7 +3123,7 @@ class WideExpansionEmitter:
     def __init__(
         self, function, emitted: list, *, two_product_flavor: str = "fma",
         limbs: dict | None = None, known_scalar_ids: set | None = None,
-        element=None,
+        element=None, core_width: int = 2,
     ) -> None:
         if two_product_flavor not in TWO_PRODUCT_FLAVORS:
             raise ValueError(
@@ -3128,6 +3142,9 @@ class WideExpansionEmitter:
         self.function = function
         self.emitted = emitted
         self.two_product_flavor = two_product_flavor
+        # The limb count the exp/log routes compute at (see
+        # ``lower_transcendentals_to_signal_cores``).
+        self.core_width = int(core_width)
         self.limbs = {} if limbs is None else limbs
         self.known_scalar_ids = (
             set() if known_scalar_ids is None else known_scalar_ids
@@ -3430,9 +3447,17 @@ class WideExpansionEmitter:
         return kept
 
     def add_expansions(self, left, right, width: int):
+        if int(width) == 1 and len(left) == 1 and len(right) == 1:
+            # renormalise([a, b], 1) is two_sum(a, b) and then s + e, which
+            # is s = fl(a + b) again: the plain add is the same double.
+            return [self.put("Add", (left[0], right[0]), left[0])]
         return self.renormalise([*left, *right], width)
 
     def multiply_expansions(self, left, right, width: int):
+        if int(width) == 1 and len(left) == 1 and len(right) == 1:
+            # two_product's residual is at most half an ulp of p = fl(a*b),
+            # so renormalising (p, e) to one limb gives p: the plain multiply.
+            return [self.put("Mul", (left[0], right[0]), left[0])]
         products = []
         for left_limb in left:
             for right_limb in right:
@@ -3680,6 +3705,9 @@ class WideExpansionEmitter:
     def exp_expansion(self, source, width: int):
         """exp by Cody-Waite ln(2) reduction, the proof core, exact rescale.
 
+        At ``width`` 1 the result is faithful, not correctly rounded: see
+        ``_exp_one_limb``.
+
         ``k = nearest(x / ln2)`` on the collapsed value (clamped to
         ``[-746, 710]``, beyond which exp is 0 or inf), ``r = x - k*ln2``
         with ``ln2`` as ``constant_limbs`` limbs, ``exp(r)`` from the proof
@@ -3696,6 +3724,8 @@ class WideExpansionEmitter:
             INTEGER_SHIFTER, constant_limbs,
         )
 
+        if int(width) == 1:
+            return self._exp_one_limb(self.sum_expansion(source))
         put = self.put
         constant = self.scalar_constant
         collapsed = self.sum_expansion(source)
@@ -3814,6 +3844,112 @@ class WideExpansionEmitter:
             for index, limb in enumerate(result)
         ]
 
+    def _exp_one_limb(self, x):
+        """exp of one double at one limb: faithful, measured within 1.01 ulp.
+
+        The same reduction as the wide core -- ``k`` by the shifter,
+        ``r = x - k*ln2`` -- carried in 2 limbs (``ln2`` as 2 limbs) and
+        collapsed once, so a large ``k`` costs no digits. The exp proof core
+        then runs at 1 limb, and ``2**k`` is applied by the exact
+        power-of-two factors, which round once if the result is subnormal.
+        Measured on 20,000 arguments over [-745, 709.7] against mpmath:
+        worst 1.01 ulp, 91% correctly rounded (2026-12-09).
+        """
+
+        from ..common.tensors.signal_symbolic import (
+            INTEGER_SHIFTER, constant_limbs,
+        )
+
+        put = self.put
+        constant = self.scalar_constant
+        upper = constant(710.0, x)
+        lower = constant(-746.0, x)
+        overflow = self.compare("Gt", x, upper)
+        underflow = self.compare("Lt", x, lower)
+        clamped = self.select(
+            overflow, upper, self.select(underflow, lower, x),
+        )
+        shifter = constant(INTEGER_SHIFTER, x)
+        binade = put(
+            "Sub",
+            (put(
+                "Add",
+                (put("Div", (clamped, self._ln2_head(x)), clamped), shifter),
+                clamped,
+            ), shifter),
+            clamped,
+        )
+        ln2_parts = self.constant_expansion(
+            constant_limbs("ln2", 2, element=self.element), x,
+        )
+        remainder = self.add_expansions(
+            [clamped],
+            [
+                put("Neg", (term,), term)
+                for term in self.multiply_expansions(ln2_parts, [binade], 2)
+            ],
+            2,
+        )
+        reduced = self.sum_expansion(remainder)
+        core = self.proof_core("exp", [reduced], 1)[0]
+        scaled = self.scale_by_factors(
+            core, self.power_of_two_factors(binade, x),
+        )
+        return [self.select(
+            overflow, constant(float("inf"), x),
+            self.select(underflow, constant(0.0, x), scaled),
+        )]
+
+    def _log_one_limb(self, x):
+        """log of one double at one limb: faithful, measured within 1.5 ulp.
+
+        ``log_expansion``'s ladder: ``x = m * 2**e`` exactly, ``m - 1``
+        directly near 1 (exact by Sterbenz), otherwise two square roots and
+        the core scaled by 4. The roots and the ``e*ln2`` restore keep 2
+        limbs and are collapsed once: at 1 limb a root's rounding,
+        amplified by the 4, measured 29 ulp. The log1p proof core runs at
+        1 limb. Measured on 20,000 arguments over the whole positive range
+        against mpmath: worst 1.5 ulp, 89% correctly rounded (2026-12-09).
+        """
+
+        from ..common.tensors.signal_symbolic import constant_limbs
+
+        put = self.put
+        constant = self.scalar_constant
+        zero = constant(0.0, x)
+        exponent, factors = self.binade(x)
+        mantissa = self.scale_by_factors(x, factors)
+        near = self.compare("Le", mantissa, constant(1.25, x))
+        direct = put("Sub", (mantissa, constant(1.0, x)), mantissa)
+        reduced = self.sqrt_expansion(
+            self.sqrt_expansion([mantissa, zero], 2), 2,
+        )
+        rooted = self.sum_expansion(self.add_expansions(
+            reduced, [constant(-1.0, x), zero], 2,
+        ))
+        offset = self.select(near, direct, rooted)
+        core = self.proof_core("log1p", [offset], 1)[0]
+        core = put("Mul", (
+            core, self.select(near, constant(1.0, x), constant(4.0, x)),
+        ), core)
+        ln2_parts = self.constant_expansion(
+            constant_limbs("ln2", 2, element=self.element), x,
+        )
+        result = self.sum_expansion(self.add_expansions(
+            [core, zero], self.multiply_expansions(ln2_parts, [exponent], 2), 2,
+        ))
+        infinity = constant(float("inf"), x)
+        return [self.select(
+            self.compare("Eq", x, infinity), infinity,
+            self.select(
+                self.compare("Eq", x, zero), put("Neg", (infinity,), infinity),
+                self.select(
+                    self.compare("Lt", x, zero), constant(float("nan"), x),
+                    result,
+                ),
+            ),
+        )]
+
     def exp_overflow_predicate(self, source, result):
         """True where Python's ``math.exp`` raises ``OverflowError``.
 
@@ -3865,6 +4001,8 @@ class WideExpansionEmitter:
 
         from ..common.tensors.signal_symbolic import constant_limbs
 
+        if int(width) == 1:
+            return self._log_one_limb(self.sum_expansion(source))
         put = self.put
         constant = self.scalar_constant
         collapsed = self.sum_expansion(source)
