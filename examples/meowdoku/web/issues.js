@@ -127,15 +127,17 @@ async function show(id) {
     let before = ticket.next_before_version;
     const actorName = event => event.actor_username || `account ${event.actor_id}`;
     const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
-    history.append(el("h3", "History"), older, entries);
+    // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
+    const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
+    history.append(el("h3", "History"), older, historyFeedback, entries);
     for (const event of ticket.events) entries.append(historyEntry(event));
     older.onclick = async () => {
-      older.disabled = true;
+      older.disabled = true; historyFeedback.textContent = "";
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
         for (const event of [...previous.events].reverse()) entries.prepend(historyEntry(event));
         before = previous.next_before_version; older.hidden = before === null;
-      } catch (error) { feedback.textContent = error.message; }
+      } catch (error) { historyFeedback.textContent = `${error.message}. Try Load older history again.`; }
       finally { older.disabled = false; }
     };
     if (generation !== detailGeneration) return;
