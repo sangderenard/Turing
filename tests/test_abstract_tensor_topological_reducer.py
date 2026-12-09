@@ -48,6 +48,10 @@ class _StaticClassMethodFactory:
     def __init__(self, value):
         self.value = value
 
+    @classmethod
+    def make(cls, value):
+        return cls(value)
+
 
 class _RetainedScalarFieldOwner:
     def advance(self):
@@ -75,10 +79,6 @@ def test_retained_method_scalar_store_declares_receiver_field():
     assert graph.G.graph["class_table"][
         "_RetainedScalarFieldOwner"
     ]["fields"] == ("counter",)
-
-    @classmethod
-    def make(cls, value):
-        return cls(value)
 
 
 def test_concorded_value_class_retains_every_provenance_edge():
