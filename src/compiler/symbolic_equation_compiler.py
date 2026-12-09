@@ -465,6 +465,32 @@ def _compile_sympy_equations_uncached(
     resident = resident_identity_nodes(graph)
     for _node_id in nx.topological_sort(graph.G):
         post_law_value_axes(graph, int(_node_id), resident)
+    # Truth values of the law, read from the graph in operand order: a
+    # predicate's result, a Boolean literal, and a Select whose two arms are
+    # both truth values.  Program: engine_toy.probe_insert.GROUND_LEAD, whose
+    # ``settled`` is Piecewise((~short, near), (slow*dt <= -1, far),
+    # (False, True)).  Wrong records: the literal ``False`` (a ``const``
+    # whose payload is Python ``bool``) and the Select choosing between it
+    # and the comparison were both stamped the law's float64.  A precision
+    # section then promoted that float64 ``False`` with ``Precision.of``,
+    # and ``AbstractTensor.where(mask, comparison, wide False)`` returned a
+    # tensor of Precision objects, refused by ``plan_precision``'s capture.
+    # Rule: a value is bool when the graph says it is truth; every other
+    # value keeps the law's dtype.
+    truth: set[int] = set()
+    for _node_id in nx.topological_sort(graph.G):
+        data = graph.G.nodes[_node_id]
+        spelling = str(data.get("op") or data.get("type") or "")
+        arms = {str(role): int(parent) for parent, role in (data.get("parents") or ())}
+        if (
+            is_predicate_operation(spelling)
+            or (spelling.casefold() in {"const", "constant"}
+                and isinstance(data.get("constant"), bool))
+            or (spelling.casefold() == "select"
+                and {"if_true", "if_false"} <= set(arms)
+                and arms["if_true"] in truth and arms["if_false"] in truth)
+        ):
+            truth.add(int(_node_id))
     for _node_id, data in graph.G.nodes(data=True):
         # A relation's result is not a value of the model, it is a
         # predicate, and blanket float64 erased that. The backend cannot
@@ -472,9 +498,8 @@ def _compile_sympy_equations_uncached(
         # the SSA declared, so the value disagreed with its own rendering
         # and the first consumer of it -- a Piecewise select -- failed
         # verification. Declaring it here fixes every target at once.
-        spelling = str(data.get("op") or data.get("type") or "")
         data["tensor"] = {
-            "dtype": "bool" if is_predicate_operation(spelling) else dtype,
+            "dtype": "bool" if int(_node_id) in truth else dtype,
             "shape": (),
         }
         # Program: tests/test_graph_function_splicing.py (finite sum,

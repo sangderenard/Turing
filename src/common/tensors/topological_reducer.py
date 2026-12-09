@@ -1507,7 +1507,17 @@ def specialize_python_precision_widths(
             if isinstance(descriptor, Mapping) else None
         )
 
-    def publish_tensor(value_id: int, descriptor: Any) -> None:
+    def publish_tensor(value_id: int, descriptor: Any,
+                       from_ids: tuple[int, ...] = ()) -> None:
+        """Give ``value_id`` the descriptor copied from ``from_ids``.
+
+        The proven shape is DERIVED from the shape cells of the values the
+        descriptor was copied from.  Program: engine_toy.probe_insert.
+        GROUND_LEAD's precision section, ``t169 * t172`` (graph node 277):
+        its shape was copied from the ``precision_sin`` operand, but the post
+        named no cell, and 277 had no shape-state row of its own, so the book
+        refused ``Derived names no source cell``.  Rule: a copied shape cites
+        the operand's proven-shape and shape-state cells."""
         if not isinstance(descriptor, Mapping):
             return
         extents = tuple(descriptor.get("shape") or ())
@@ -1518,13 +1528,26 @@ def specialize_python_precision_widths(
         materialized.setdefault("rank", len(extents))
         target.nodes[int(value_id)]["tensor"] = materialized
         from ...compiler.identity_concordance import (
+            PROVEN_SHAPE_PAGE,
+            SHAPE_STATE_PAGE,
+            _shape_key,
+            current_identity_book,
             record_proven_shape,
             shape_scope_of,
         )
 
+        scope = shape_scope_of(metadata)
+        book = current_identity_book()
+        sources = tuple(
+            ref
+            for source_id in from_ids
+            for page in (PROVEN_SHAPE_PAGE, SHAPE_STATE_PAGE)
+            for ref in (book.latest_ref(page, (_shape_key(scope), int(source_id))),)
+            if ref is not None
+        )
         record_proven_shape(
-            shape_scope_of(metadata), int(value_id), extents,
-            materialized.get("dtype"), level=None,
+            scope, int(value_id), extents,
+            materialized.get("dtype"), level=None, sources=sources,
         )
 
     def call_return_identity(
@@ -1710,7 +1733,7 @@ def specialize_python_precision_widths(
             )
             source_tensor = tensor_descriptor(int(value_id))
             if source_tensor is not None:
-                publish_tensor(int(node_id), source_tensor)
+                publish_tensor(int(node_id), source_tensor, (int(value_id),))
         elif value_id is not None and is_pack and value_id in target:
             value_attributes = target.nodes[value_id].get("attributes") or {}
             leaves = tuple(map(int,
@@ -1768,7 +1791,7 @@ def specialize_python_precision_widths(
                 )
                 source_tensor = tensor_descriptor(int(leaves[0]))
                 if source_tensor is not None:
-                    publish_tensor(int(node_id), source_tensor)
+                    publish_tensor(int(node_id), source_tensor, (int(leaves[0]),))
         precision_flow_widths[int(node_id)] = int(width)
         seeded_tensor = tensor_descriptor(int(node_id))
         if seeded_tensor is not None:
@@ -1969,16 +1992,17 @@ def specialize_python_precision_widths(
                 for value_id in operand_ids
             )
             shaped_operands = tuple(
-                descriptor for descriptor in operand_tensors
+                (int(operand_id), descriptor)
+                for operand_id, descriptor in zip(operand_ids, operand_tensors)
                 if isinstance(descriptor, Mapping)
                 and tuple(descriptor.get("shape") or ())
             )
             if shaped_operands:
-                result_tensor = max(
+                source_id, result_tensor = max(
                     shaped_operands,
-                    key=lambda item: len(tuple(item.get("shape") or ())),
+                    key=lambda item: len(tuple(item[1].get("shape") or ())),
                 )
-                publish_tensor(int(node_id), result_tensor)
+                publish_tensor(int(node_id), result_tensor, (source_id,))
                 precision_flow_tensors[int(node_id)] = copy.deepcopy(
                     result_tensor
                 )
