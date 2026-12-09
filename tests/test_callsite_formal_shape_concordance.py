@@ -1270,9 +1270,12 @@ def test_dynamic_flatten_unsqueeze_and_shape_reshape_keep_exact_contract():
             "shape": (), "dtype": "int64", "rank": 1,
             "metadata_state": "dynamic",
         }
+        # unsqueeze(1) of a dynamic rank-1 span is (count, 1): the new unit
+        # axis lands after the only unknown (leading) extent, so the
+        # result keeps the dynamic-leading ``sequence_row_shape`` form.
         assert _tensor_descriptor_rule(graph, 3) == {
             "shape": (), "dtype": "int64", "rank": 2,
-            "metadata_state": "dynamic",
+            "metadata_state": "dynamic", "sequence_row_shape": (1,),
         }
         assert _tensor_descriptor_rule(graph, 5) == {
             "shape": (), "dtype": "int64", "rank": 1,
