@@ -791,6 +791,8 @@ async function main() {
   if (!who.signed_in) {
     try { sessionStorage.removeItem("meowdoku.radio.listening"); } catch (_error) {}
     actions.append(el("a", { class: "chip", href: "/palette.html", text: "Color game" }),
+      // [REPORTS] public signed-off reports are readable by anyone; signed in, the Tickets menu links them.
+      el("a", { class: "chip quiet", href: "/reports.html", text: "Reports" }),
       el("a", { class: "chip" + (who.shader ? " quiet" : ""), href: signInHref(), text: "Sign in" }),
       el("button", { class: "chip quiet", type: "button", disabled: "", text: "Register", title: "General registration is not open" }),
       el("a", { class: "chip quiet", href: "/register.html#alpha-form", text: "Alpha user request" }));

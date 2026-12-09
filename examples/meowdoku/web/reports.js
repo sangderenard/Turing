@@ -103,6 +103,13 @@
       const identity = await call('/api/whoami');
       $('scope').querySelector('[value="all"]').hidden = identity.role !== 'admin';
     } catch (error) { status(error.message); }
+    // "My reports" and "My group spaces" read /api/reports?scope=mine|shared, which needs an account: a signed-out
+    // visitor is offered the public list only.
+    for (const value of ['mine', 'shared']) {
+      const option = $('scope').querySelector(`[value="${value}"]`);
+      option.hidden = !account; option.disabled = !account;
+    }
+    if (!account && $('scope').value !== 'public') $('scope').value = 'public';
     await listing(); if (location.hash) await detail(location.hash.slice(1));
   })();
 })();
