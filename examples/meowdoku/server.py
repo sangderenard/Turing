@@ -879,7 +879,8 @@ def make_handler(sessions: Sessions):
                 self._set_cookie = []
                 self._json({"error": "shader tier"}, HTTPStatus.FORBIDDEN)
                 return True
-            if path not in access_mod.SHADER_FILES and path not in access_mod.SHADER_LOGIN_FILES:
+            if (path not in access_mod.SHADER_FILES and path not in access_mod.SHADER_LOGIN_FILES
+                    and not access_mod.public_static(path)):     # [PUBLIC-STATIC] declared static pages are served as they are
                 self.path = access_mod.SHADER_PAGE                # any other page address is the shader page
             super().do_GET()
             return True

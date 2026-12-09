@@ -336,6 +336,25 @@ def test_shader_tier_gets_the_shader_page_or_403(tiered):
     assert _get(port, "/api/loading_anim")[0] == 404                                      # (none recorded here) but reachable, not 403
 
 
+def test_shader_tier_serves_declared_public_static_pages(tiered):
+    port, set_tier, sessions = tiered
+    web = sessions.web_dir
+    (web / "ascii-motion.html").write_text("<html>ASCII-PAGE</html>", encoding="utf-8")
+    (web / "crt-scope" / "stages").mkdir(parents=True)
+    (web / "crt-scope" / "index.html").write_text("<html>SCOPE-PAGE</html>", encoding="utf-8")
+    (web / "crt-scope" / "stages" / "crt_flight.wasm").write_bytes(b"WASM-BYTES")
+    set_tier("shader")
+    status, body = _get(port, "/ascii-motion.html")
+    assert status == 200 and "ASCII-PAGE" in body
+    for path in ("/crt-scope/index.html", "/crt-scope/stages/crt_flight.wasm", "/crt-scope/"):
+        status, body = _get(port, path)
+        assert status == 200 and "SHADER-PAGE" not in body, path
+    for path in ("/crt-scope/../secret.json", "/crt-scope/%2e%2e/secret.json", "/crt-scope-x/index.html", "/play.html"):
+        status, body = _get(port, path)
+        assert status == 200 and "SHADER-PAGE" in body, path                                # nothing outside the declared pages
+    assert _get(port, "/api/catalog")[0] == 403                                                # the tier's APIs stay refused
+
+
 def test_normal_tiers_serve_the_game(tiered):
     port, set_tier, _ = tiered
     for tier in ("edit", "dev", "play"):
