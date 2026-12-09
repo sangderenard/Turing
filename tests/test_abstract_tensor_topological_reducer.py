@@ -12,6 +12,18 @@ import threading
 import networkx as nx
 import pytest
 
+from src.compiler.source_control_ingestion import UnadmittedSourceControlTopology
+
+# Native try/except is refused at source ingestion by the declared
+# native_exception_control_gap (see docs/DREAM_INTERPRETER_LIMITS.md).  Tests
+# that state what an admitted try must produce are pinned to that refusal:
+# any other failure stays red, and strict XPASS turns red once try is admitted.
+_TRY_NOT_ADMITTED = pytest.mark.xfail(
+    raises=UnadmittedSourceControlTopology,
+    strict=True,
+    reason="native try/except is refused by native_exception_control_gap",
+)
+
 from src.common.tensors.topological_reducer import (
     _concorded_static_parameter_bindings,
     _concord_source_value_class,
@@ -3539,6 +3551,7 @@ def discard(mapping, key, owner, temporary):
     assert del_attr["attributes"]["attribute"] == "cached"
 
 
+@_TRY_NOT_ADMITTED
 def test_try_value_survives_when_every_exception_handler_terminates():
     graph = ProcessGraph(materialize_memory=False)
     module = ast.parse(
@@ -3754,6 +3767,7 @@ def test_late_linked_python_graph_normalizes_attribute_load():
     assert data["attributes"]["attribute"] == "clamp_events"
 
 
+@_TRY_NOT_ADMITTED
 def test_try_else_consumes_the_successful_body_value_before_path_merge():
     """A try's structural else edge must not feed back through its value merge."""
 
