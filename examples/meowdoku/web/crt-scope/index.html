@@ -64,18 +64,20 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;c
         <div><label for="src0">CH1 · vertical yoke</label>
           <select id="src0"><option value="off">Off</option><option value="mic">Microphone</option>
             <option value="speaker">Speaker (screen or tab audio)</option><option value="tone">Test tone</option></select>
+          <select id="side0" hidden aria-label="CH1 side of a stereo source"><option value="left">Left channel</option><option value="right">Right channel</option><option value="mix">Mix (left + right)</option></select>
           <div class="row2" id="tone0" hidden><select id="wave0" aria-label="CH1 tone shape"></select><input id="freq0" type="number" min="1" max="20000" value="440" aria-label="CH1 tone frequency, Hz"></div>
         </div>
         <div><label for="src1">CH2 · horizontal in X-Y</label>
           <select id="src1"><option value="off">Off</option><option value="mic">Microphone</option>
             <option value="speaker">Speaker (screen or tab audio)</option><option value="tone">Test tone</option></select>
+          <select id="side1" hidden aria-label="CH2 side of a stereo source"><option value="right">Right channel</option><option value="left">Left channel</option><option value="mix">Mix (left + right)</option></select>
           <div class="row2" id="tone1" hidden><select id="wave1" aria-label="CH2 tone shape"></select><input id="freq1" type="number" min="1" max="20000" value="660" aria-label="CH2 tone frequency, Hz"></div>
         </div>
       </div>
       <div class="modes" style="margin-top:10px">
         <button id="hear" aria-pressed="false">Play tones on speaker</button>
       </div>
-      <p class="note" id="srcnote">CH1 drives the vertical yoke. CH2 drives the horizontal yoke when X-Y is on; otherwise the sweep does.</p>
+      <p class="note" id="srcnote">CH1 drives the vertical yoke. CH2 drives the horizontal yoke when X-Y is on; otherwise the sweep does. A stereo source splits: CH1 takes its left channel and CH2 its right, so the same speaker on both draws stereo X-Y. A mono source gives the same signal on either side.</p>
     </div>
 
     <div class="card">
@@ -236,11 +238,13 @@ function disconnect(c) {
   const ch = chans[c];
   if (ch.osc) { ch.osc.stop(); ch.osc.disconnect(); ch.osc = null; }
   if (ch.node) { ch.node.disconnect(); ch.node = null; }
+  if (ch.source) { ch.source.disconnect(); ch.source = null; }
 }
 async function setSource(c, kind) {
   const note = $("srcnote");
   note.classList.remove("warn");
   $("tone" + c).hidden = kind !== "tone";
+  $("side" + c).hidden = kind !== "mic" && kind !== "speaker";
   try {
     await ensureAudio();
     disconnect(c);
@@ -268,7 +272,19 @@ async function setSource(c, kind) {
     }
     const pick = ctx.createGain();   // mono into this channel of the merger
     pick.channelCount = 1; pick.channelCountMode = "explicit";
-    node.connect(pick); pick.connect(merger, 0, c);
+    const side = $("side" + c).value;
+    if (kind !== "tone" && side !== "mix") {
+      // One side of the source. Upmixed as speakers first, so a mono source
+      // (most microphones) is copied to both sides rather than leaving the
+      // right one silent; a stereo source passes through unchanged.
+      const up = ctx.createGain();
+      up.channelCount = 2; up.channelCountMode = "explicit"; up.channelInterpretation = "speakers";
+      const split = ctx.createChannelSplitter(2);
+      node.connect(up); up.connect(split); split.connect(pick, side === "left" ? 0 : 1);
+    } else {
+      node.connect(pick);       // mix: the speakers downmix, (L + R) / 2
+    }
+    pick.connect(merger, 0, c);
     chans[c].node = pick;
     if (kind !== "tone") chans[c].source = node;
   } catch (err) {
@@ -278,6 +294,7 @@ async function setSource(c, kind) {
 }
 for (const c of [0, 1]) {
   $("src" + c).addEventListener("change", e => setSource(c, e.target.value));
+  $("side" + c).addEventListener("change", () => setSource(c, $("src" + c).value));
   for (const id of ["wave", "freq"]) $(id + c).addEventListener("change", () => setSource(c, "tone"));
 }
 $("hear").addEventListener("click", async () => {
