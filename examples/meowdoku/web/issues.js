@@ -176,6 +176,9 @@ byId("create-form").onsubmit = async event => {
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; }
   finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
 };
+// Sign in brings the visitor back here with ?new=1, source and id intact (login.js reads ?next=),
+// so a report started from the site header is not lost behind the sign-in page.
+byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
 byId("new-ticket").onclick = openForm;
 byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
 byId("refresh").onclick = async () => { await load(); if (selected) await show(selected); };

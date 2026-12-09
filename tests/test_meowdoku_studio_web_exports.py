@@ -70,6 +70,17 @@ class StudioWebExports(unittest.TestCase):
         cancel = source[source.index('byId("cancel").onclick'):source.index('byId("refresh").onclick')]
         self.assertIn("consumeNewFlag();", cancel)
 
+    def test_issue_page_sign_in_returns_to_the_report(self):
+        # The header's "Report issue" lands a signed-out visitor on issues.html?new=1&source=...;
+        # the Sign in link must carry that address as ?next= so login.js brings them back to the form.
+        page = (WEB / "issues.html").read_text(encoding="utf-8")
+        self.assertIn('<a id="signin-link" href="/login.html">', page)
+        source = (WEB / "issues.js").read_text(encoding="utf-8")
+        self.assertIn('byId("signin-link").href = "/login.html?next=" + encodeURIComponent('
+                      'location.pathname + location.search + location.hash);', source)
+        self.assertIn('new URLSearchParams(location.search).get("next")',
+                      (WEB / "login.js").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
