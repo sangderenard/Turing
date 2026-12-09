@@ -66,7 +66,9 @@ async function show(id) {
     form.append(label, select, noteLabel, note, save, feedback);
     let updating = false;
     form.onsubmit = async event => {
-      event.preventDefault(); if (updating || !note.value.trim()) return;
+      event.preventDefault(); if (updating) return;
+      // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
+      if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
       updating = true; save.disabled = true; select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
