@@ -1865,8 +1865,19 @@ def test_dynamic_zeros_shape_tuple_states_rank_before_explicit_cast():
     )
     graph.G.add_edges_from(((0, 1), (1, 2)))
 
-    _book, token = begin_identity_book()
+    book, token = begin_identity_book()
     try:
+        # Constructor defaults read the call's identity cell (f2275a15a), so
+        # the hand-built graph is registered on the book as ingestion would.
+        scope = book.mint_scope("dynamic_zeros_shape_tuple", READ_SCOPE_FORK)
+        graph.G.graph["ingestion_value_scope"] = scope
+        for node_id, data in graph.G.nodes(data=True):
+            book.post(
+                INGESTION_VALUE, (scope, node_id),
+                NodeFact(data.get("type"), data.get("op"), data.get("label")),
+                stage=READ_SCOPE_FORK,
+                provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
+            )
         assert _tensor_descriptor_rule(graph, 2) == {
             "shape": (), "dtype": "unknown", "rank": 1,
             "metadata_state": "dynamic",
