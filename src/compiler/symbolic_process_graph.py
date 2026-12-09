@@ -586,7 +586,74 @@ def _exact_respelling(value):
         return 1 / sympy.sin(value.args[0])
     if isinstance(value, sympy.LambertW):
         return _lambertw_definition(value)
+    if isinstance(value, sympy.erf):
+        return _erf_definition(value)
     return None
+
+
+#: Where erf is +-1 in binary64: 1 - erf(x) < 2**-54 from 379/64 on
+#: (erfc(379/64) = 5.53e-17; erfc = 2**-54 at 5.92159).
+ERF_SATURATION = sympy.Rational(379, 64)
+
+
+def _erf_kummer_coefficients() -> tuple:
+    """``2**n / (2n+1)!!``: the series of ``1F1(1; 3/2; u)`` in ``u = x**2``.
+
+    Exact rationals. The order is the first at which the tail, bounded
+    geometrically once the term ratio ``2u/(2n+3)`` is below 1, is under
+    ``2**-60`` of the partial sum at ``u = ERF_SATURATION**2`` (99 terms).
+    """
+    from fractions import Fraction
+
+    radius = Fraction(ERF_SATURATION.p, ERF_SATURATION.q)
+    u = radius * radius
+    coefficients, coefficient, partial, term, n = [], Fraction(1), Fraction(0), Fraction(1), 0
+    while True:
+        coefficients.append(coefficient)
+        partial += term
+        n += 1
+        coefficient = coefficient * 2 / (2 * n + 1)
+        term = term * 2 * u / (2 * n + 1)
+        ratio = 2 * u / (2 * n + 3)
+        if ratio < 1 and term / (1 - ratio) < partial / 2 ** 60:
+            break
+    return tuple(sympy.Rational(c.numerator, c.denominator) for c in coefficients)
+
+
+def _erf_definition(value):
+    """``erf(x)`` as a subgraph of exp, Abs, Piecewise and arithmetic.
+
+    Kummer's transformation, ``erf(x) = (2/sqrt(pi)) x e^(-x**2)
+    1F1(1; 3/2; x**2)``: the hypergeometric series has positive terms only,
+    so its Horner sum in ``u = x**2`` cannot cancel, where erf's own Taylor
+    series alternates with terms reaching 1e14 at x = 6. The factor ``|x|``
+    keeps small arguments relatively accurate. At and beyond
+    ``ERF_SATURATION`` erf is +-1 in binary64, and the series argument is
+    selected to 0 there BEFORE its arithmetic, as ``_lambertw_definition``
+    selects its seeds, so no lane evaluates the series out of range. erf is
+    odd: the sign is applied last. Like Lambert W this is not an exact
+    identity but the function evaluated to the working precision, and no
+    process of its own: a law's erf lowers wherever exp and Piecewise do.
+    A NaN argument answers 1 (every comparison is false), not NaN.
+    """
+    if len(value.args) != 1:
+        raise ValueError(f"erf takes one argument, got {value.args!r}")
+    (argument,) = value.args
+    magnitude = sympy.Abs(argument)
+    inside = sympy.StrictLessThan(magnitude, ERF_SATURATION)
+    reduced = sympy.Piecewise((magnitude, inside), (0, True))
+    square = reduced * reduced
+    series = sympy.Integer(0)
+    for coefficient in reversed(_erf_kummer_coefficients()):
+        series = coefficient + square * series
+    # 2/sqrt(pi) as a 40-digit rational, as the coefficients are rationals:
+    # left symbolic, the batch lane spelled sqrt(pi) as a tensor kernel
+    # call with a scalar result that has no arena ("lacks a booked static
+    # arena", 2026-12-09).
+    scale = sympy.Rational(str(sympy.N(2 / sympy.sqrt(sympy.pi), 40)))
+    near = scale * reduced * sympy.exp(-square) * series
+    positive = sympy.Piecewise((near, inside), (1, True))
+    return sympy.Piecewise((-positive, sympy.StrictLessThan(argument, 0)), (positive, True))
 
 
 def _lambertw_definition(value):
