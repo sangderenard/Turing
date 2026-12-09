@@ -875,7 +875,8 @@ reduce_abstract_tensor_topology(graph)
 executable = graph.function_table.entry(
     graph.function_table.reference("kernel")
 ).graph.G
-print(json.dumps({
+# Progress lines carry the PID and timings; mark the payload line.
+print("STABLE-IDS " + json.dumps({
     "ids": list(executable.nodes),
     "tokens": executable.graph["ssa_identity_tokens"],
     "ops": [
@@ -893,7 +894,13 @@ print(json.dumps({
         text=True,
     ).stdout
 
-    assert first == second
+    def payload(stdout):
+        lines = [line for line in stdout.splitlines()
+                 if line.startswith("STABLE-IDS ")]
+        assert len(lines) == 1, stdout
+        return lines[0]
+
+    assert payload(first) == payload(second)
 
 
 def test_compiler_token_lexicon_learns_labeled_structural_contexts():
