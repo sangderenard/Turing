@@ -108,11 +108,13 @@ const WAVES = [["sine", "Sine"], ["square", "Square"], ["triangle", "Triangle"],
 for (const c of [0, 1]) $("wave" + c).innerHTML = WAVES.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
 
 const ctx = new (window.AudioContext || window.webkitAudioContext)();
-const worker = new Worker("worker.js", { type: "module" });
-const RING = 1 << 15, ringL = new Float32Array(RING), ringR = new Float32Array(RING);
-let head = 0, busy = false, ready = false, grid = 128, samples = 1024, knobs = {}, controls = [];
-let big = false, fpsAt = performance.now(), frames = 0;
-const level = [0, 0];   // peak |input| since the status line last showed it
+// Two threads: the sim runs the law on the audio clock and hands each frame's
+// landings to the draw thread over its own channel; the draw thread deposits
+// and paints whatever has arrived. Neither waits for the other or for this page.
+const sim = new Worker("worker.js", { type: "module" }), draw = new Worker("worker.js", { type: "module" });
+const both = (m, t) => { sim.postMessage(m, t); draw.postMessage(m, t); };
+let grid = 128, knobs = {}, controls = [];
+let big = false, fpsAt = performance.now(), frames = 0, simStat = null, lastDraw = null;
 const modes = { freeRun: true, xy: false, persist: false };
 
 const screen = $("screen"), g = screen.getContext("2d");
@@ -127,43 +129,46 @@ function graticule() {
 }
 g.fillStyle = "#050806"; g.fillRect(0, 0, screen.width, screen.height); graticule();
 
-worker.onmessage = ({ data: m }) => {
-  if (m.type === "ready") {
-    ready = true; grid = m.grid; samples = m.samples; knobs = m.knobs; controls = m.controls;
-    off.width = off.height = grid;
-    $("load").textContent = `${(m.bytes / 1e6).toFixed(2)} MB of law stages loaded`;
-    renderKnobs(); ask();
-  } else if (m.type === "frame") {
-    busy = false; frames++; ask();
-    og.putImageData(new ImageData(m.rgba, grid, grid), 0, 0);
-    g.imageSmoothingEnabled = true;
-    g.drawImage(off, 0, 0, screen.width, screen.height); graticule();
-    const now = performance.now();
-    if (now - fpsAt > 1000) {
-      $("status").innerHTML = `<span><b>${(frames * 1000 / (now - fpsAt)).toFixed(1)}</b> frames/s</span>` +
-        `<span>frame <b>${m.ms.toFixed(0)}</b> ms</span><span>window <b>${m.window}²</b> texels</span>` +
-        `<span>anode <b>${m.anode.toFixed(0)}</b> V</span><span>audio <b>${ctx.state === "running" ? ctx.sampleRate + " Hz" : "off"}</b></span>` +
-        `<span>CH1 peak <b id="lv0">${level[0].toFixed(3)}</b></span><span>CH2 peak <b id="lv1">${level[1].toFixed(3)}</b></span>`;
-      frames = 0; fpsAt = now; level[0] = level[1] = 0;
-    }
-  } else if (m.type === "knobs") {
-    knobs = m.knobs; renderKnobs();
-  } else if (m.type === "error") {
-    $("err").textContent = m.message; busy = false; setTimeout(ask, 1000);
+function paintFrame(m) {
+  frames++; lastDraw = m;
+  og.putImageData(new ImageData(m.rgba, grid, grid), 0, 0);
+  g.imageSmoothingEnabled = true;
+  g.drawImage(off, 0, 0, screen.width, screen.height); graticule();
+  const now = performance.now();
+  if (now - fpsAt > 1000 && simStat) {
+    const sm = simStat;
+    $("status").innerHTML =
+      `<span>sim <b>${sm.frames.toFixed(1)}</b> frames/s · <b>${sm.ms.toFixed(0)}</b> ms · <b>${(100 * sm.realtime).toFixed(0)}%</b> of real time</span>` +
+      `<span>draw <b>${(frames * 1000 / (now - fpsAt)).toFixed(1)}</b>/s · <b>${m.ms.toFixed(0)}</b> ms · ${m.batches} frame${m.batches > 1 ? "s" : ""} a pass · dropped <b>${m.dropped}</b></span>` +
+      `<span>window <b>${m.window}²</b> texels</span><span>anode <b>${sm.anode.toFixed(0)}</b> V</span>` +
+      `<span>audio <b>${ctx.state === "running" ? ctx.sampleRate + " Hz" : "off"}</b></span>` +
+      `<span>CH1 peak <b id="lv0">${sm.level[0].toFixed(3)}</b></span><span>CH2 peak <b id="lv1">${sm.level[1].toFixed(3)}</b></span>`;
+    frames = 0; fpsAt = now;
   }
+}
+const onError = m => { $("err").textContent = `${m.role}: ${m.message}`; };
+sim.onmessage = ({ data: m }) => {
+  if (m.type === "ready") {
+    grid = m.grid; knobs = m.knobs; controls = m.controls;
+    off.width = off.height = grid;
+    draw.postMessage({ type: "knobs", knobs });
+    $("load").textContent = `${(m.bytes / 1e6).toFixed(2)} MB of law stages loaded`;
+    renderKnobs();
+  } else if (m.type === "sim") {
+    simStat = m;
+  } else if (m.type === "knobs") {
+    knobs = m.knobs; renderKnobs(); draw.postMessage({ type: "knobs", knobs });
+  } else if (m.type === "error") onError(m);
 };
-worker.onerror = e => { $("err").textContent = e.message || "worker failed to start"; };
-worker.postMessage({ type: "init", rate: ctx.sampleRate });
-
-// The next frame is asked for as soon as one returns: the law, not the
-// display refresh, sets the pace.
-function ask() {
-  if (!ready || busy) return;
-  busy = true;
-  const n = samples + 1, left = new Float32Array(n), right = new Float32Array(n);
-  for (let i = 0; i < n; i++) { const j = (head - n + i + RING) % RING; left[i] = ringL[j]; right[i] = ringR[j]; }
-  for (let i = 0; i < n; i++) { level[0] = Math.max(level[0], Math.abs(left[i])); level[1] = Math.max(level[1], Math.abs(right[i])); }
-  worker.postMessage({ type: "frame", left, right }, [left.buffer, right.buffer]);
+draw.onmessage = ({ data: m }) => {
+  if (m.type === "frame") paintFrame(m);
+  else if (m.type === "error") onError(m);
+};
+for (const w of [sim, draw]) w.onerror = e => { $("err").textContent = e.message || "worker failed to start"; };
+{
+  const link = new MessageChannel();
+  sim.postMessage({ type: "init", role: "sim", rate: ctx.sampleRate, port: link.port1 }, [link.port1]);
+  draw.postMessage({ type: "init", role: "draw", rate: ctx.sampleRate, port: link.port2 }, [link.port2]);
 }
 
 // ---- knobs
@@ -186,18 +191,18 @@ document.addEventListener("click", e => {
   else if (mult) v *= step ** (d * k);
   else v += d * step * k;
   knobs[name] = v; $("v-" + name).textContent = fmt(v);
-  worker.postMessage({ type: "knob", name, value: v });
+  both({ type: "knob", name, value: v });
 });
 
 // ---- modes
 const toggle = (id, key, invert) => $(id).addEventListener("click", () => {
   modes[key] = !modes[key];
   $(id).setAttribute("aria-pressed", String(invert ? !modes[key] : modes[key]));
-  worker.postMessage({ type: "modes", ...modes });
+  both({ type: "modes", ...modes });
 });
 toggle("trig", "freeRun", true); toggle("xy", "xy"); toggle("persist", "persist");
-$("focus").addEventListener("click", () => worker.postMessage({ type: "autofocus" }));
-$("clear").addEventListener("click", () => worker.postMessage({ type: "clear" }));
+$("focus").addEventListener("click", () => sim.postMessage({ type: "autofocus" }));
+$("clear").addEventListener("click", () => draw.postMessage({ type: "clear" }));
 $("x10").addEventListener("click", () => { big = !big; $("x10").setAttribute("aria-pressed", String(big)); });
 
 // ---- audio: two sources into one stereo tap
@@ -210,9 +215,7 @@ async function ensureAudio() {
     await ctx.audioWorklet.addModule("audio_worklet.js");
     merger = ctx.createChannelMerger(2);
     tap = new AudioWorkletNode(ctx, "scope-tap", { numberOfInputs: 1, channelCount: 2, channelCountMode: "explicit" });
-    tap.port.onmessage = ({ data }) => {
-      for (let i = 0; i < data.l.length; i++) { ringL[head] = data.l[i]; ringR[head] = data.r[i]; head = (head + 1) % RING; }
-    };
+    tap.port.onmessage = ({ data }) => sim.postMessage({ type: "audio", l: data.l, r: data.r }, [data.l.buffer, data.r.buffer]);
     const mute = ctx.createGain(); mute.gain.value = 0;
     merger.connect(tap); tap.connect(mute); mute.connect(ctx.destination);
   }

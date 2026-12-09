@@ -90,10 +90,11 @@ export class Scope {
     this.knobs.focus_voltage = best;
   }
 
-  // left, right: Float32Array of S+1 audio samples. Returns the luminance grid.
-  frame(left, right) {
-    const { S, G, T, stages } = this;
-    const dt = this.params.dt;
+  // left, right: Float32Array of S+1 audio samples. One frame of the law,
+  // timebase to landing, sample by sample: the landing columns (WANT) packed
+  // as one Float64Array, column w at [w*S, (w+1)*S). The sim worker's half.
+  simulate(left, right) {
+    const { S, stages } = this;
     const row = this.base();
     const per = {}; for (const n of this.seqOut) per[n] = new Float64Array(S);
     const stateCols = {}; for (const n in this.state) stateCols[n] = new Float64Array(S);
@@ -114,7 +115,7 @@ export class Scope {
 
     const beam = this.base();
     const g = this.knobs.audio_gain;
-    const hit = {}; for (const n of WANT) hit[n] = new Float64Array(S);
+    const hit = new Float64Array(WANT.length * S);
     for (let k = 0; k < S; k++) {
       for (const n of this.seqOut) beam[n] = per[n][k];
       for (const n in stateCols) beam[n] = stateCols[n][k];
@@ -123,36 +124,51 @@ export class Scope {
       if (Math.abs(h) < 1e-9 && Math.abs(v) < 1e-9) h = 1e-9;
       beam.h_current = h; beam.v_current = v;
       for (const s of this.beam) run(stages[s], beam);
-      for (const n of WANT) hit[n][k] = finite(beam[n]);
+      for (let w = 0; w < WANT.length; w++) hit[w * S + k] = finite(beam[WANT[w]]);
     }
+    return hit;
+  }
 
-    // texel-sample pairs in a window around each landing point
+  // The draw worker's half: deposit every batch of landings (texel law over a
+  // window around each landing), then step the phosphor once over the time
+  // they span. Batches are consecutive frames, oldest first.
+  deposit(batches) {
+    const { S, G, T, stages } = this;
+    const dt = this.params.dt, W = WANT.length, nb = batches.length;
+    const col = Object.fromEntries(WANT.map((n, w) => [n, w * S]));
     let sig = T;
-    for (let k = 0; k < S; k++) sig = Math.max(sig, hit.sigma_x[k], hit.sigma_y[k]);
+    for (const hit of batches) for (let k = 0; k < S; k++) sig = Math.max(sig, hit[col.sigma_x + k], hit[col.sigma_y + k]);
     const r = Math.min(MAX_WINDOW, Math.ceil((4 * sig) / T));
     const energy = new Float64Array(G * G), when = new Float64Array(G * G);
     const tex = stages.crt_texel;
     const trow = this.base();
-    for (let k = 0; k < S; k++) {
-      if (!(hit.deposited_energy[k] > 0)) continue;
-      const ix = Math.floor(hit.screen_x[k] / T + G / 2), iy = Math.floor(hit.screen_y[k] / T + G / 2);
-      for (const n of WANT) trow[n] = hit[n][k];
-      for (let oy = -r; oy <= r; oy++) {
-        const py = iy + oy; if (py < 0 || py >= G) continue;
-        for (let ox = -r; ox <= r; ox++) {
-          const px = ix + ox; if (px < 0 || px >= G) continue;
-          trow.texel_x = (px + 0.5 - G / 2) * T; trow.texel_y = (py + 0.5 - G / 2) * T;
-          run(tex, trow);
-          const got = finite(trow.texel_energy), idx = py * G + px;
-          energy[idx] += got; when[idx] += got * k * dt;
+    batches.forEach((hit, b) => {
+      for (let k = 0; k < S; k++) {
+        if (!(hit[col.deposited_energy + k] > 0)) continue;
+        for (let w = 0; w < W; w++) trow[WANT[w]] = hit[w * S + k];
+        const ix = Math.floor(trow.screen_x / T + G / 2), iy = Math.floor(trow.screen_y / T + G / 2);
+        const t = (b * S + k) * dt;
+        for (let oy = -r; oy <= r; oy++) {
+          const py = iy + oy; if (py < 0 || py >= G) continue;
+          for (let ox = -r; ox <= r; ox++) {
+            const px = ix + ox; if (px < 0 || px >= G) continue;
+            trow.texel_x = (px + 0.5 - G / 2) * T; trow.texel_y = (py + 0.5 - G / 2) * T;
+            run(tex, trow);
+            const got = finite(trow.texel_energy), idx = py * G + px;
+            energy[idx] += got; when[idx] += got * t;
+          }
         }
       }
-    }
+    });
     for (let i = 0; i < G * G; i++) when[i] = energy[i] > 0 ? when[i] / Math.max(energy[i], 1e-300) : 0;
     this.window = r;
-    if (!this.persist) return energy;   // raw monitor: this frame's deposit only
+    if (!this.persist) {   // raw monitor: the mean deposit of these frames
+      if (nb > 1) for (let i = 0; i < G * G; i++) energy[i] /= nb;
+      return energy;
+    }
 
     const lum = new Float64Array(G * G), ph = stages.crt_phosphor, prow = this.base();
+    prow.frame_interval = nb * S * dt;
     for (let i = 0; i < G * G; i++) {
       prow.fast_population = this.fast[i]; prow.slow_population = this.slow[i]; prow.dose = this.dose[i];
       prow.texel_energy = energy[i]; prow.hit_time = when[i];
@@ -162,6 +178,9 @@ export class Scope {
     }
     return lum;
   }
+
+  // Both halves in one thread (the desktop launcher's frame; Node checks).
+  frame(left, right) { return this.deposit([this.simulate(left, right)]); }
 
   // The launcher's display: 99.9th-percentile peak with slow decay, gamma 0.55,
   // green phosphor with a little white in the hot core. RGBA, top row first.

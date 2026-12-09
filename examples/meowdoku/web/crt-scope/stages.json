@@ -3,7 +3,7 @@
  "law": "engine_toy/crt_scope_law.py",
  "compiler": {
   "repository": "turing",
-  "revision": "main 0fc2a1be5 + claude/wasm-share-value-locals 18b224089 (review 422aee42)",
+  "revision": "main 79cdbb1be + claude/half-integer-pow-identity b6066b10a (review b75eb927)",
   "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
   "work_contract": "deploy",
   "trig_solver": "continuous"
@@ -74,7 +74,7 @@
     ]
    ],
    "bytes": 694,
-   "sha256": "7f2c7169f81752fae152d49179dee28a5be701e520314503e7200dc0f2e18db2"
+   "sha256": "12f60d8011a42d1205ea4f566d45ee19e970986bebc1005d0e73e492c9be276b"
   },
   {
    "stage": "crt_amplifiers",
@@ -164,8 +164,8 @@
      152
     ]
    ],
-   "bytes": 4175,
-   "sha256": "d797f6a7c055c7b577861979e2c13481ae303d346fec4b40d8d7874c917ad69a"
+   "bytes": 4902,
+   "sha256": "ba94919b9e2ea689907c61b551146c43159749b1c091591dc5669fd08b53955a"
   },
   {
    "stage": "crt_supply",
@@ -243,8 +243,8 @@
      128
     ]
    ],
-   "bytes": 148838,
-   "sha256": "016b966b2d2d4754265e7ecf85171bea596d25ed9d3e7f4c485e12606348dbb6"
+   "bytes": 3860,
+   "sha256": "4b3a8e0ec6167a7d403598ac05ed522ad3c42a89bfa7464a8c00b4f8989c0089"
   },
   {
    "stage": "crt_optics",
@@ -326,8 +326,8 @@
      136
     ]
    ],
-   "bytes": 181433,
-   "sha256": "ae3fd427aab076e605218ad91aa77dc3a485b2ffce7b276cc8b5ffb1c1f9f0d4"
+   "bytes": 39661,
+   "sha256": "f7173d6265e18c1e328fa1c155c931587fab929b880b8fed150782fc06170466"
   },
   {
    "stage": "crt_y_plates",
@@ -385,8 +385,8 @@
      88
     ]
    ],
-   "bytes": 56762,
-   "sha256": "1c6dc3cd46104103139072fcd22736e173adb099ba3de2fc1d96b67c0abb7505"
+   "bytes": 77291,
+   "sha256": "2ff4af68df4000cfa90acc8d613b153f44ea341e94874d30ad6c41bd670d2cb5"
   },
   {
    "stage": "crt_x_plates",
@@ -452,8 +452,8 @@
      104
     ]
    ],
-   "bytes": 34590,
-   "sha256": "4ed10800a9eaa94ade8d75d02a9cf484b8688def7a503d823ffb19d8518d7eed"
+   "bytes": 46272,
+   "sha256": "15635e19f105e8c35becef48034a81ea6168b027380607d43b5642c2806b5c60"
   },
   {
    "stage": "crt_yoke_field",
@@ -527,8 +527,8 @@
      120
     ]
    ],
-   "bytes": 1747,
-   "sha256": "39155d4dc3913bc5ebc37120749c2b9ddc21d792378e1f3860c34ac85761dfa5"
+   "bytes": 1740,
+   "sha256": "f967073c438db5af6a4a6c8dc186523ad2641961f598be8492019a90eb67f4f1"
   },
   {
    "stage": "crt_yoke_entry",
@@ -642,8 +642,8 @@
      200
     ]
    ],
-   "bytes": 950,
-   "sha256": "d0abfc923eef25c29b9d3b904261a66fff4bbc5adacb5b2cd50873685cb8d870"
+   "bytes": 944,
+   "sha256": "b7d30ddbaab82bd671063b0a11b629fbf18db43fb4a123fa889855636eb7dc40"
   },
   {
    "stage": "crt_yoke_turn",
@@ -722,7 +722,7 @@
     ]
    ],
    "bytes": 561,
-   "sha256": "5c5274eb2e9d8fb6396e28fc5b3e17a65cdb05cade2721c0ed4007ddf38abff2"
+   "sha256": "e95b6d57fe1581d0de3fcc174c94ba5e381c4e75ae0b4eb421a6f962625910d8"
   },
   {
    "stage": "crt_yoke_solve",
@@ -756,12 +756,31 @@
      40
     ],
     [
-     "yoke_turn_angle",
+     "yoke_half_turn",
      48
     ]
    ],
-   "bytes": 1040944,
-   "sha256": "363ebf49f437a70ca86de7e7426ef2f43e7f8c146276636c06e179add84b1269"
+   "bytes": 516,
+   "sha256": "44623b26b2518a56fe8ca6f0a9b9a314afb0f0ca9bbb776395ec2780628babf8"
+  },
+  {
+   "stage": "crt_yoke_angle",
+   "file": "stages/crt_yoke_angle.wasm",
+   "entry": "crt_yoke_angle",
+   "inputs": [
+    [
+     "yoke_half_turn",
+     0
+    ]
+   ],
+   "outputs": [
+    [
+     "yoke_turn_angle",
+     8
+    ]
+   ],
+   "bytes": 226,
+   "sha256": "19f93e45db75e35beb9f04b220bbe8c30662c52d33c46e857a52740e4371cff4"
   },
   {
    "stage": "crt_yoke_exit",
@@ -872,7 +891,7 @@
     ]
    ],
    "bytes": 810,
-   "sha256": "ced84f992d16583e92aad8e78f91f8a88738dbb183650dabfe53da19a78755f4"
+   "sha256": "9adaa5c8f9eeb94b2bda8f9e2b8f1a40d8dd7dc3de79b6e0fd45d4c83b461142"
   },
   {
    "stage": "crt_flight",
@@ -934,8 +953,8 @@
      96
     ]
    ],
-   "bytes": 1394,
-   "sha256": "c8164ed37eddd81d8600cf69737cdd7a135afef396132d166521c8ebf38c9b05"
+   "bytes": 1487,
+   "sha256": "978be87bc82b807b8c63767e22095bdecac0fa2320531102f11b32802d572b8a"
   },
   {
    "stage": "crt_hit",
@@ -1026,7 +1045,7 @@
     ]
    ],
    "bytes": 986,
-   "sha256": "09302cb54880548c9967c6c83c22a8b298b4609e01d75aea7cb33879e8bc4d41"
+   "sha256": "d4456d44148ec85ed90007c56baafca50009263aca7a0f30a524151578613136"
   },
   {
    "stage": "crt_landing",
@@ -1160,8 +1179,8 @@
      240
     ]
    ],
-   "bytes": 1234,
-   "sha256": "faa7d95556053c35cf37e254db6c6608566542c552a45ddf9dee1f9c89ed117c"
+   "bytes": 1247,
+   "sha256": "07ceab292a9eaa51be97d8bf4498295bfa0bee474f99f13d900beb95424b5534"
   },
   {
    "stage": "crt_aluminium",
@@ -1211,8 +1230,8 @@
      72
     ]
    ],
-   "bytes": 44677,
-   "sha256": "6060d8d6f906a54da99f1e929b661b9048bbec1c6243fd133d36f7933109ac9a"
+   "bytes": 62048,
+   "sha256": "d8569179a07b3e661a72589ad852548a7030f9f00df658300ae7e8158f3a07d4"
   },
   {
    "stage": "crt_spot",
@@ -1259,7 +1278,7 @@
     ]
    ],
    "bytes": 278,
-   "sha256": "ed4054e4c9b5b3f30c6da6bcbed8e4a61d833d4a6e6c3efedffa31d7a6246a9f"
+   "sha256": "e814c2ba77564a3bf54fb1427c9df90200190b229da008cf5b840c51b1fa7d8d"
   },
   {
    "stage": "crt_texel",
@@ -1317,8 +1336,8 @@
      88
     ]
    ],
-   "bytes": 3526,
-   "sha256": "a7926028a563a788b78fc38a40582a1f85bab80c24a8a7500090513dd8cf66a8"
+   "bytes": 4082,
+   "sha256": "8088bca1d24f5d27021f64dc56d0fb8504f55b7efbed2e28ec9907ae5875e047"
   },
   {
    "stage": "crt_phosphor",
@@ -1396,8 +1415,8 @@
      128
     ]
    ],
-   "bytes": 8855,
-   "sha256": "84141e740349952c383b2fa054834889cf67711a0f072f6def180407f3602efd"
+   "bytes": 10799,
+   "sha256": "054fe9778bb8373015a7a7c75b1ef7ed3edd726921cf3b5e99c220cfdbf30955"
   }
  ]
 }
