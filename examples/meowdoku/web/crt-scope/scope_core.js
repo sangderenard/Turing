@@ -65,6 +65,15 @@ export class Scope {
   clear() {
     const n = this.G * this.G;
     this.fast = new Float64Array(n); this.slow = new Float64Array(n); this.dose = new Float64Array(n);
+    // The screen as the draw worker keeps it. `lum` is what is shown (0 where
+    // dark). `live` texels are stepped every pass; the others sleep, and
+    // `last` is the clock at their last step: with no energy the phosphor law
+    // composes exactly (fast: exp(-t/tau); slow: s/(1 + k s t)), so a
+    // sleeping texel is caught up in one step when the beam returns.
+    this.lum = new Float64Array(n); this.live = new Uint8Array(n); this.liveList = [];
+    this.last = new Float64Array(n); this.clock = 0;
+    this.energy = new Float64Array(n); this.when = new Float64Array(n); this.mark = new Uint8Array(n);
+    this.shown = []; this.dirty = []; this.shownPeak = 0;
   }
 
   // The arena's constant columns: the tube's parameters, then the knobs.
@@ -131,17 +140,18 @@ export class Scope {
 
   // The draw worker's half: deposit every batch of landings (texel law over a
   // window around each landing), then step the phosphor once over the time
-  // they span. Batches are consecutive frames, oldest first.
+  // they span, only where the beam landed or the screen still glows.
+  // Batches are consecutive frames, oldest first. Leaves this.dirty (the
+  // texels whose shown value may have changed) and returns this.lum.
   deposit(batches) {
     const { S, G, T, stages } = this;
     const dt = this.params.dt, W = WANT.length, nb = batches.length;
+    const { energy, when, mark, lum } = this;
     const col = Object.fromEntries(WANT.map((n, w) => [n, w * S]));
     let sig = T;
     for (const hit of batches) for (let k = 0; k < S; k++) sig = Math.max(sig, hit[col.sigma_x + k], hit[col.sigma_y + k]);
     const r = Math.min(MAX_WINDOW, Math.ceil((4 * sig) / T));
-    const energy = new Float64Array(G * G), when = new Float64Array(G * G);
-    const tex = stages.crt_texel;
-    const trow = this.base();
+    const tex = stages.crt_texel, trow = this.base(), touched = [];
     batches.forEach((hit, b) => {
       for (let k = 0; k < S; k++) {
         if (!(hit[col.deposited_energy + k] > 0)) continue;
@@ -155,27 +165,42 @@ export class Scope {
             trow.texel_x = (px + 0.5 - G / 2) * T; trow.texel_y = (py + 0.5 - G / 2) * T;
             run(tex, trow);
             const got = finite(trow.texel_energy), idx = py * G + px;
+            if (!mark[idx]) { mark[idx] = 1; touched.push(idx); }
             energy[idx] += got; when[idx] += got * t;
           }
         }
       }
     });
-    for (let i = 0; i < G * G; i++) when[i] = energy[i] > 0 ? when[i] / Math.max(energy[i], 1e-300) : 0;
     this.window = r;
+    const dirty = [];
     if (!this.persist) {   // raw monitor: the mean deposit of these frames
-      if (nb > 1) for (let i = 0; i < G * G; i++) energy[i] /= nb;
-      return energy;
+      for (const i of this.shown) if (!mark[i]) { lum[i] = 0; dirty.push(i); }
+      for (const i of touched) { lum[i] = energy[i] / nb; dirty.push(i); }
+      this.shown = touched;
+    } else {
+      const FI = nb * S * dt, ph = stages.crt_phosphor, prow = this.base();
+      const step = (i, e, at, interval) => {
+        prow.fast_population = this.fast[i]; prow.slow_population = this.slow[i]; prow.dose = this.dose[i];
+        prow.texel_energy = e; prow.hit_time = at; prow.frame_interval = interval;
+        run(ph, prow);
+        this.fast[i] = prow.fast_population_next; this.slow[i] = prow.slow_population_next;
+        this.dose[i] = prow.dose_next;
+        return prow.luminance;
+      };
+      for (const i of this.liveList) { dirty.push(i); mark[i] |= 2; }
+      for (const i of touched) if (!(mark[i] & 2)) dirty.push(i);
+      for (const i of dirty) {
+        const owed = this.clock - this.last[i];   // a sleeping texel's dark time
+        if (owed > 0 && (this.fast[i] > 0 || this.slow[i] > 0)) step(i, 0, 0, owed);
+        const e = mark[i] & 1 ? energy[i] : 0;
+        lum[i] = step(i, e, e > 0 ? when[i] / Math.max(e, 1e-300) : 0, FI);
+        this.last[i] = this.clock + FI;
+      }
+      this.clock += FI;
     }
-
-    const lum = new Float64Array(G * G), ph = stages.crt_phosphor, prow = this.base();
-    prow.frame_interval = nb * S * dt;
-    for (let i = 0; i < G * G; i++) {
-      prow.fast_population = this.fast[i]; prow.slow_population = this.slow[i]; prow.dose = this.dose[i];
-      prow.texel_energy = energy[i]; prow.hit_time = when[i];
-      run(ph, prow);
-      this.fast[i] = prow.fast_population_next; this.slow[i] = prow.slow_population_next;
-      this.dose[i] = prow.dose_next; lum[i] = prow.luminance;
-    }
+    for (const i of touched) { energy[i] = 0; when[i] = 0; }
+    for (const i of dirty) mark[i] = 0;
+    this.dirty = dirty;
     return lum;
   }
 
@@ -183,16 +208,38 @@ export class Scope {
   frame(left, right) { return this.deposit([this.simulate(left, right)]); }
 
   // The launcher's display: 99.9th-percentile peak with slow decay, gamma 0.55,
-  // green phosphor with a little white in the hot core. RGBA, top row first.
-  paint(lum, rgba) {
-    const G = this.G, sorted = Float64Array.from(lum).sort();
-    const p = sorted[Math.min(sorted.length - 1, Math.floor(0.999 * (sorted.length - 1)))];
+  // green phosphor with a little white in the hot core. Only the shown
+  // (non-zero) texels can set the percentile, so only they are ranked. The
+  // whole image is repainted when the scale has moved more than 5%; otherwise
+  // only the rectangle around this pass's dirty texels. A persistent texel
+  // whose colour rounds to black at this scale goes to sleep (lum 0).
+  // Returns {x, y, w, h, rgba}: a rectangle of the image, top row first.
+  paint() {
+    const G = this.G, lum = this.lum, dirty = this.dirty;
+    const values = dirty.map(i => lum[i]).filter(v => v > 0).sort((a, b) => b - a);
+    const rank = G * G - 1 - Math.floor(0.999 * (G * G - 1));
+    const p = values.length > rank ? values[rank] : 0;
     this.peak = Math.max(this.peak * 0.97, p, 1e-30);
-    const scale = this.knobs.exposure / this.peak;
-    for (let y = 0; y < G; y++) for (let x = 0; x < G; x++) {
-      const v = Math.min(1, Math.max(0, lum[y * G + x] * scale)) ** 0.55;
-      const o = ((G - 1 - y) * G + x) * 4, rb = v ** 3 * 150;
+    let x0 = 0, y0 = 0, x1 = G - 1, y1 = G - 1;
+    if (Math.abs(this.peak / (this.shownPeak || 1e-300) - 1) > 0.05) this.shownPeak = this.peak;
+    else if (!dirty.length) return null;
+    else {
+      x0 = G; y0 = G; x1 = -1; y1 = -1;
+      for (const i of dirty) { const x = i % G, y = G - 1 - ((i / G) | 0);
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    }
+    const scale = this.knobs.exposure / this.shownPeak;
+    if (this.persist) {   // the dimmest value that still shows at this scale
+      const floor = (0.5 / 255) ** (1 / 0.55) / scale, live = [];
+      for (const i of dirty) if (lum[i] >= floor) { this.live[i] = 1; live.push(i); } else { this.live[i] = 0; lum[i] = 0; }
+      this.liveList = live;
+    }
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const v = Math.min(1, Math.max(0, lum[(G - 1 - y) * G + x] * scale)) ** 0.55;
+      const o = ((y - y0) * w + (x - x0)) * 4, rb = v ** 3 * 150;
       rgba[o] = rb; rgba[o + 1] = v * 255; rgba[o + 2] = rb; rgba[o + 3] = 255;
     }
+    return { x: x0, y: y0, w, h, rgba };
   }
 }

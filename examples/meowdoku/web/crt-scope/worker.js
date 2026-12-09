@@ -58,12 +58,13 @@ function drawPass() {
     let batches = queue.splice(0);
     const fit = Math.max(1, Math.floor(PASS_MS / perFrameMs));
     if (batches.length > fit) { dropped += batches.length - fit; batches = batches.slice(-fit); }
-    const lum = scope.deposit(batches);
+    scope.deposit(batches);
     perFrameMs = 0.8 * perFrameMs + 0.2 * (performance.now() - t0) / batches.length;
-    const rgba = new Uint8ClampedArray(lum.length * 4);
-    scope.paint(lum, rgba);
-    postMessage({ type: "frame", rgba, ms: performance.now() - t0, batches: batches.length, dropped,
-      window: 2 * scope.window + 1 }, [rgba.buffer]);
+    const rect = scope.paint();   // only the rectangle that changed, or null
+    const stats = { ms: performance.now() - t0, batches: batches.length, dropped, window: 2 * scope.window + 1,
+      stepped: scope.dirty.length };
+    if (rect) postMessage({ type: "frame", rect, ...stats }, [rect.rgba.buffer]);
+    else postMessage({ type: "frame", rect: null, ...stats });
   } catch (err) { fail(err); }
   setTimeout(drawPass, 0);
 }
