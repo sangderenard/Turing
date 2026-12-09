@@ -82,6 +82,215 @@ _SCALAR_F64_COMPARISONS = {"Lt": "lt", "Le": "le", "Gt": "gt",
                            "Ge": "ge", "Eq": "eq", "Ne": "ne"}
 
 
+def _block_successors(block) -> tuple[str, ...]:
+    out: list[str] = []
+    for instruction in block.instrs:
+        operation = str(instruction.op)
+        if operation == "Br":
+            out.append(str(instruction.attributes.get("target")))
+        elif operation == "CondBr":
+            out.append(str(instruction.attributes.get("true_target")))
+            out.append(str(instruction.attributes.get("false_target")))
+    return tuple(out)
+
+
+def _shared_value_locals(function) -> tuple[dict[int, int], int] | None:
+    """Give values that are never alive together one WebAssembly local.
+
+    One local per SSA value is what the emitter declares otherwise, and an
+    expanded law exceeds the engine's local limit long before it is large:
+    the exact power cores the WASM identities inline put about 7,800 values
+    into each ``x**k``, though each copy is finished before the next begins.
+    This reads the CFG's liveness (a Phi's incoming value is used at the end
+    of its edge's source; the edge copy is parallel, see
+    ``_emit_wasm_phi_edge``), colours each value with the lowest local free
+    where it is defined, walking blocks in reverse postorder, and then
+    re-checks the colouring by an independent backward scan. A result never
+    takes a local of its own operands, since some spellings read an operand
+    after writing scratch. Returns ``(value id -> slot, slot count)``, or
+    None where the function is not strict SSA or the check fails: the caller
+    then keeps one local per value. The SSA itself is not changed.
+    """
+    import heapq
+
+    blocks = function.blocks
+    order = list(blocks)
+    if not order:
+        return None
+    successors = {name: _block_successors(blocks[name]) for name in order}
+    if any(target not in blocks for targets in successors.values() for target in targets):
+        return None
+    if any(order[0] in targets for targets in successors.values()):
+        # The arguments are loaded once, before the dispatcher; an entry that
+        # is branched back to would read them again from their slots.
+        return None
+    phi_uses: dict[str, set[int]] = {name: set() for name in order}  # per source block
+    phi_defs: dict[str, list[int]] = {name: [] for name in order}
+    body: dict[str, list] = {name: [] for name in order}
+    for name in order:
+        for instruction in blocks[name].instrs:
+            if str(instruction.op) == "Phi":
+                if instruction.res is None:
+                    return None
+                phi_defs[name].append(int(instruction.res.id))
+                incoming = tuple(instruction.attributes.get("incoming_blocks") or ())
+                for position, origin in enumerate(incoming):
+                    if position < len(instruction.args) and str(origin) in phi_uses:
+                        phi_uses[str(origin)].add(int(instruction.args[position].id))
+            else:
+                body[name].append(instruction)
+    entry_defs = [int(value.id) for value in function.args]
+
+    # Backward liveness to a fixed point. live_in excludes the block's Phi
+    # results; a Phi's operands are live out of the edge's source.
+    gen: dict[str, set[int]] = {}
+    kill: dict[str, set[int]] = {}
+    for name in order:
+        g: set[int] = set()
+        k: set[int] = set(phi_defs[name])
+        if name == order[0]:
+            k |= set(entry_defs)
+        for instruction in body[name]:
+            for arg in instruction.args:
+                if int(arg.id) not in k:
+                    g.add(int(arg.id))
+            if instruction.res is not None:
+                k.add(int(instruction.res.id))
+        g |= {v for v in phi_uses[name] if v not in k}
+        gen[name], kill[name] = g, k
+    live_in = {name: set() for name in order}
+    live_out = {name: set() for name in order}
+    changed = True
+    while changed:
+        changed = False
+        for name in reversed(order):
+            out = set(phi_uses[name])
+            for target in successors[name]:
+                out |= live_in[target]
+            new_in = gen[name] | (out - kill[name])
+            if out != live_out[name] or new_in != live_in[name]:
+                live_out[name], live_in[name], changed = out, new_in, True
+    if live_in[order[0]]:
+        return None  # a use with no definition on some path: not strict SSA
+
+    # Reverse postorder from the entry.
+    seen: set[str] = set()
+    postorder: list[str] = []
+    stack = [(order[0], iter(successors[order[0]]))]
+    seen.add(order[0])
+    while stack:
+        name, children = stack[-1]
+        child = next(children, None)
+        if child is None:
+            postorder.append(name)
+            stack.pop()
+        elif child not in seen:
+            seen.add(child)
+            stack.append((child, iter(successors[child])))
+    reachable = list(reversed(postorder))
+
+    colour: dict[int, int] = {}
+    count = 0
+
+    def colour_block(name: str) -> bool:
+        nonlocal count
+        live = set(live_in[name])
+        if any(v not in colour for v in live):
+            return False
+        busy = {colour[v] for v in live}
+        free = [c for c in range(count) if c not in busy]
+        heapq.heapify(free)
+
+        def take(value_id: int, exclude: set[int]) -> None:
+            nonlocal count
+            held = []
+            while free and free[0] in exclude:
+                held.append(heapq.heappop(free))
+            if free:
+                slot = heapq.heappop(free)
+            else:
+                slot = count
+                count += 1
+            for c in held:
+                heapq.heappush(free, c)
+            if value_id in colour:
+                raise ValueError(f"SSA value {value_id} defined twice")
+            colour[value_id] = slot
+
+        defs = list(phi_defs[name]) + (entry_defs if name == order[0] else [])
+        for value_id in defs:
+            take(value_id, set())
+            live.add(value_id)
+        last_use: dict[int, int] = {}
+        for index, instruction in enumerate(body[name]):
+            for arg in instruction.args:
+                last_use[int(arg.id)] = index
+        leaving = live_out[name]
+        for value_id in list(live):
+            if value_id not in leaving and value_id not in last_use:
+                live.discard(value_id)
+                heapq.heappush(free, colour[value_id])
+        for index, instruction in enumerate(body[name]):
+            if instruction.res is not None:
+                operands = {colour[int(a.id)] for a in instruction.args if int(a.id) in colour}
+                take(int(instruction.res.id), operands)
+                live.add(int(instruction.res.id))
+            dying = {int(a.id) for a in instruction.args}
+            if instruction.res is not None:
+                dying.add(int(instruction.res.id))
+            for value_id in dying:
+                if (value_id in live and value_id not in leaving
+                        and last_use.get(value_id, -1) <= index):
+                    live.discard(value_id)
+                    heapq.heappush(free, colour[value_id])
+        return True
+
+    try:
+        for name in reachable:
+            if not colour_block(name):
+                return None
+    except ValueError:
+        return None
+    every = set(entry_defs) | {
+        int(i.res.id) for b in blocks.values() for i in b.instrs if i.res is not None
+    }
+    for value_id in every - set(colour):  # unreachable definitions: own slot
+        colour[value_id] = count
+        count += 1
+
+    # Independent check: no two values alive at one point share a slot.
+    for name in reachable:
+        live = set(live_out[name])
+        held: dict[int, int] = {}
+        for v in live:
+            held[colour[v]] = held.get(colour[v], 0) + 1
+        if any(n > 1 for n in held.values()):
+            return None
+        for instruction in reversed(body[name]):
+            if instruction.res is not None:
+                rid = int(instruction.res.id)
+                if rid in live:
+                    live.discard(rid)
+                    held[colour[rid]] -= 1
+                if held.get(colour[rid], 0) or colour[rid] in {
+                        colour[int(a.id)] for a in instruction.args}:
+                    return None
+            for arg in instruction.args:
+                aid = int(arg.id)
+                if aid not in live:
+                    live.add(aid)
+                    held[colour[aid]] = held.get(colour[aid], 0) + 1
+                    if held[colour[aid]] > 1:
+                        return None
+        defs = list(phi_defs[name]) + (entry_defs if name == order[0] else [])
+        if set(live) - set(defs) != live_in[name]:
+            return None
+        at_entry = [colour[v] for v in set(live_in[name]) | set(defs)]
+        if len(at_entry) != len(set(at_entry)):
+            return None
+    return colour, count
+
+
 def _emit_wasm_phi_edge(function, source_block, target_block, *,
                         builder, destination_for, push_incoming, wat_lines=None):
     """Read every incoming Phi before writing any destination (parallel copy)."""
@@ -284,9 +493,20 @@ def emit_ssa_function_to_wasm(
     }
     for value in function.args:
         all_result_ids.add(int(value.id))
-    for value_id in sorted(all_result_ids):
-        locals_by_id[value_id] = builder.declare_local("f64")
-        wat_lines.append(f"    (local $t{value_id} f64)")
+    shared = _shared_value_locals(function) if contract.register_reuse else None
+    if shared is None:
+        for value_id in sorted(all_result_ids):
+            locals_by_id[value_id] = builder.declare_local("f64")
+            wat_lines.append(f"    (local $t{value_id} f64)")
+    else:
+        # The contract permits register reuse: values never alive together
+        # share a local (`_shared_value_locals`). The text names a value's
+        # local by its slot, so the .wat and the binary agree.
+        slots, slot_count = shared
+        declared = [builder.declare_local("f64") for _ in range(slot_count)]
+        wat_lines.extend(f"    (local $s{slot} f64)" for slot in range(slot_count))
+        for value_id in sorted(all_result_ids):
+            locals_by_id[value_id] = declared[slots[value_id]]
     use_dispatch = len(function.blocks) != 1 or any(
         str(instruction.op) in {"Br", "CondBr", "Phi"}
         for block in function.blocks.values() for instruction in block.instrs
@@ -706,6 +926,13 @@ def emit_ssa_function_to_wasm(
         wat_lines.insert(1, '  (import "turing" "turing_validation_error" '
                          '(func $turing_validation_error (param i32)))')
     wat_lines.extend(("  )", ")", ""))
+    if shared is not None:
+        import re as _re
+        slots = shared[0]
+        wat_lines = [
+            _re.sub(r"\$t(\d+)", lambda m: f"$s{slots[int(m.group(1))]}", line)
+            for line in wat_lines
+        ]
     arena_bytes = arena_base + (len(function.args) + len(outputs)) * 8
     binary = b"" if shortfalls else build_module(
         function_name=name,
