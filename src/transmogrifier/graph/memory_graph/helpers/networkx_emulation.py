@@ -357,8 +357,17 @@ class NetworkxEmulation:
         size = max(512, self.bit_tensor_memory_graph.hard_memory.size) if inherit_capacity else 0
         copied = backing_type(size=size).G
         copied.graph.update(self.graph.copy())
+        # Insert in this graph's own node order, never in the iteration order
+        # of ``selected``: callers pass sets of node ids, and ingestion ids
+        # are ``id()`` addresses, so set order changes from process to
+        # process. Later passes number structurally identical nodes (the two
+        # operand copies ``divmod`` normalization makes) by insertion order,
+        # so an address-ordered copy made the emitted program differ per run.
+        selected = set(selected)
         copied.add_nodes_from(
-            (node, self._node[node].copy()) for node in selected
+            (node, self._node[node].copy())
+            for node in self._node
+            if node in selected
         )
         copied.add_edges_from(
             (source, target, attributes.copy())
