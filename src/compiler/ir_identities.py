@@ -19,6 +19,10 @@ The exact/inexact split is a policy boundary, not an implementation detail:
   be opted into, so their numeric consequence is a measured delta rather than
   a silent default.
 
+Also inexact: a larger half-integer exponent, ``x**(k + 1/2)`` -> ``Sqrt(x)``
+times ``k`` multiplications by ``x`` (and ``Div(1, ...)`` when negative), up to
+``|k + 1/2| = 19/2``.
+
 ``x**1``, ``x**0`` and integer exponents beyond ``2`` are deliberately absent:
 ``x**1`` does not occur in any measured workload and needs use-rewriting,
 ``x**0`` differs at ``NaN``, and ``x**3`` as ``x*x*x`` rounds twice where a
@@ -40,6 +44,18 @@ _POW = ("Pow", "pow")
 _EXACT_EXPONENTS = (2.0, -1.0)
 # Exponents whose reduction changes bits; opt-in only (see module docstring).
 _INEXACT_EXPONENTS = (0.5, -0.5, -2.0)
+# Larger half-integer exponents, also opt-in: x**(k + 1/2) -> Sqrt(x) times k
+# multiplications by x, and its reciprocal for a negative exponent. Up to
+# |exponent| 19/2, the largest a measured law produces (a series in
+# s/sqrt(2(1+c)) to the ninth power, inlined, engine_toy crt_scope_law).
+_MAX_HALF_INTEGER_EXPONENT = 9.5
+
+
+def _half_integer(exponent) -> bool:
+    """True for +-3/2, +-5/2, ... up to _MAX_HALF_INTEGER_EXPONENT."""
+    doubled = 2.0 * float(exponent)
+    return (doubled.is_integer() and int(doubled) % 2 == 1
+            and 1.5 <= abs(exponent) <= _MAX_HALF_INTEGER_EXPONENT)
 
 
 def _module_watermark(functions) -> int:
@@ -106,7 +122,7 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
             dtype="float64", shape=(), stage=PRECISION_IDENTITIES,
         ), dtype="float64")
 
-    counts = {"pow_to_mul": 0, "pow_to_reciprocal": 0, "pow_to_sqrt": 0}
+    counts = {"pow_to_mul": 0, "pow_to_reciprocal": 0, "pow_to_sqrt": 0, "pow_half_integer": 0}
 
     for function in functions.values():
         # Exponent constants live in the same function as their Pow; ids are
@@ -154,12 +170,33 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
                     and instruction.res is not None
                 ):
                     exponent = constants.get(int(instruction.args[1].id))
-                if exponent is None or exponent not in allowed:
+                if exponent is None or not (exponent in allowed or (inexact and _half_integer(exponent))):
                     rewritten.append(instruction)
                     continue
 
                 base = instruction.args[0]
                 attributes = stripped(instruction)
+                if exponent not in allowed:
+                    # x**(k + 1/2) = Sqrt(x) * x * ... * x (k times); a
+                    # negative exponent is 1 over that. One square root and
+                    # k + 1 roundings, where the signal-core pow would run
+                    # an exp and a log.
+                    whole = int(abs(exponent) - 0.5)
+                    value = fresh(function, base)
+                    rewritten.append(Instr("Sqrt", [base], value, attributes=dict(attributes)))
+                    for step in range(whole):
+                        if step == whole - 1 and exponent > 0:
+                            rewritten.append(dataclasses.replace(
+                                instruction, op="Mul", args=[value, base], attributes=attributes))
+                            break
+                        product = fresh(function, value, base)
+                        rewritten.append(Instr("Mul", [value, base], product, attributes=dict(attributes)))
+                        value = product
+                    else:
+                        rewritten.append(dataclasses.replace(
+                            instruction, op="Div", args=[unit(base), value], attributes=attributes))
+                    counts["pow_half_integer"] += 1
+                    continue
                 if exponent == 2.0:
                     rewritten.append(dataclasses.replace(
                         instruction, op="Mul", args=[base, base],
