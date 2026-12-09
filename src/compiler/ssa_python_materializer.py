@@ -1763,10 +1763,22 @@ def materialize_precision_sections(
     input_names = [main.names[i] for i in inputs]
     section = _BodyMaterializer(function, argument_names={i: main.names[i] for i in inputs},
                                 tensor_vocabulary=tensor_vocabulary)
+    # A truth input has no width.  The section's comparisons and selections
+    # read it as a mask, and Precision.of would make a wide 0/1 number of it.
+    # Program: engine_toy.probe_insert.GROUND_LEAD, whose ``settled`` selects
+    # the literal False; the section promoted it and
+    # ``AbstractTensor.where(mask, comparison, wide False)`` returned a tensor
+    # of Precision objects.  Rule: the producer's declared dtype decides; a
+    # bool input enters the section as it is (a constant one stays constant),
+    # every other input is promoted as before.
+    declared = {int(i.res.id): str(i.res.dtype) for i in block.instrs if i.res is not None}
+    declared.update({int(f.id): str(getattr(f, "dtype", "")) for f in formals})
+    truth_inputs = {i for i in inputs if declared.get(i) == "bool"}
+    section.constant_ids = {i for i in truth_inputs if i in main.constant_ids}
     promote = [ast.parse(
         f"{n} = Precision.of(AbstractTensor.tensor({n}), {limbs})"
         if i in main.constant_ids else f"{n} = Precision.of({n}, {limbs})"
-    ).body[0] for i, n in zip(inputs, input_names)]
+    ).body[0] for i, n in zip(inputs, input_names) if i not in truth_inputs]
     for instruction in wide:
         section.step(instruction)
     read_later = {int(a.id) for i in after for a in i.args} | {int(v.id) for v in returned}
