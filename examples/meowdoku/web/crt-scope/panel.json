@@ -1,0 +1,261 @@
+{
+ "samples": 1024,
+ "grid": 128,
+ "span": 0.12,
+ "texel": 0.0009375,
+ "params": {
+  "mode": 0.0,
+  "phase": 0.0,
+  "signal": 0.0,
+  "signal_previous": 0.0,
+  "trigger_level": 0.0,
+  "trigger_slope": 1.0,
+  "sweep_time": 0.01,
+  "flyback_time": 0.0005,
+  "sweep_amplitude": 1.0,
+  "dt": 1e-06,
+  "x_plate": 0.0,
+  "x_plate_rate": 0.0,
+  "y_plate": 0.0,
+  "y_plate_rate": 0.0,
+  "x_gain": 0.0,
+  "y_gain": 0.0,
+  "decay_rate": 40000.0,
+  "ringing_frequency": 200000.0,
+  "slew_limit": 30000000.0,
+  "x_position_voltage": 0.0,
+  "y_position_voltage": 0.0,
+  "supply_voltage": 3000.0,
+  "supply_resistance": 1000000.0,
+  "anode_voltage": 2990.0,
+  "grid_voltage": -20.0,
+  "blanking_voltage": 200.0,
+  "gun_perveance": 2e-08,
+  "amplification_factor": 20.0,
+  "glass_permittivity": 6.0,
+  "coating_area": 0.03,
+  "glass_thickness": 0.003,
+  "focus_voltage": 1170.0,
+  "lens_radius": 0.004,
+  "crossover_distance": 0.03,
+  "astigmatism_voltage": 0.0,
+  "quad_radius": 0.003,
+  "quad_length": 0.01,
+  "aperture_radius": 0.0003,
+  "crossover_radius": 3e-05,
+  "cathode_temperature": 1100.0,
+  "y_plate_length": 0.02,
+  "y_plate_gap": 0.004,
+  "y_plate_z": 0.1,
+  "x_plate_length": 0.025,
+  "x_plate_gap": 0.006,
+  "x_plate_z": 0.13,
+  "neck_radius": 0.012,
+  "h_current": 0.0,
+  "v_current": 0.0,
+  "h_turns": 50.0,
+  "v_turns": 50.0,
+  "yoke_radius": 0.02,
+  "yoke_length": 0.05,
+  "yoke_z": 0.18,
+  "yoke_dx": 0.0,
+  "yoke_dy": 0.0,
+  "yoke_dz": 0.0,
+  "yoke_pitch": 0.0,
+  "yoke_yaw": 0.0,
+  "yoke_roll": 0.0,
+  "ferrite_mu": 1000.0,
+  "ferrite_radius": 0.03,
+  "earth_bx": 2e-05,
+  "earth_by": -4e-05,
+  "earth_bz": 3e-05,
+  "shield_factor": 5.0,
+  "rotation_turns": 200.0,
+  "rotation_current": 0.0,
+  "rotation_length": 0.3,
+  "screen_z": 0.45,
+  "faceplate_radius": 0.6,
+  "faceplate_thickness": 0.006,
+  "glass_index": 1.52,
+  "lens_z": 0.05,
+  "aluminium_thickness": 1e-07,
+  "aluminium_z": 13.0,
+  "aluminium_a": 0.02698,
+  "aluminium_density": 2700.0,
+  "aluminium_excitation": 2.65961321244e-17,
+  "sample_interval": 1e-06,
+  "texel_area": 8.7890625e-07,
+  "fast_population": 0.0,
+  "slow_population": 0.0,
+  "dose": 0.0,
+  "hit_time": 0.0,
+  "frame_interval": 0.001024,
+  "fast_lifetime": 4e-05,
+  "bimolecular_rate": 1e-09,
+  "trap_branching": 0.3,
+  "center_count": 1000000000000.0,
+  "excitation_energy": 1.4419589705999998e-18,
+  "initial_efficiency": 0.2,
+  "aging_coefficient": 0.0,
+  "texel_x": 0.0,
+  "texel_y": 0.0
+ },
+ "controls": [
+  [
+   "audio_gain",
+   1.1,
+   true,
+   "AUDIO -> V yoke A"
+  ],
+  [
+   "h_sweep",
+   1.1,
+   true,
+   "flyback sweep A"
+  ],
+  [
+   "sweep_time",
+   1.06,
+   true,
+   "TIME/DIV sweep s"
+  ],
+  [
+   "trigger_level",
+   0.05,
+   false,
+   "trigger level"
+  ],
+  [
+   "trigger_slope",
+   2.0,
+   false,
+   "trigger slope +/-"
+  ],
+  [
+   "y_gain",
+   1.06,
+   true,
+   "VOLTS/DIV y gain"
+  ],
+  [
+   "y_position_voltage",
+   2.0,
+   false,
+   "y position V"
+  ],
+  [
+   "x_gain",
+   1.06,
+   true,
+   "x gain"
+  ],
+  [
+   "x_position_voltage",
+   2.0,
+   false,
+   "x position V"
+  ],
+  [
+   "grid_voltage",
+   1.0,
+   false,
+   "INTENSITY grid V"
+  ],
+  [
+   "focus_voltage",
+   5.0,
+   false,
+   "FOCUS V"
+  ],
+  [
+   "astigmatism_voltage",
+   0.25,
+   false,
+   "ASTIG V"
+  ],
+  [
+   "rotation_current",
+   0.002,
+   false,
+   "TRACE ROTATION A"
+  ],
+  [
+   "h_current",
+   0.002,
+   false,
+   "yoke H offset A"
+  ],
+  [
+   "v_current",
+   0.002,
+   false,
+   "yoke V offset A"
+  ],
+  [
+   "yoke_roll",
+   0.02,
+   false,
+   "yoke roll rad"
+  ],
+  [
+   "yoke_pitch",
+   0.01,
+   false,
+   "yoke pitch rad"
+  ],
+  [
+   "yoke_yaw",
+   0.01,
+   false,
+   "yoke yaw rad"
+  ],
+  [
+   "yoke_dz",
+   0.002,
+   false,
+   "yoke slide m"
+  ],
+  [
+   "shield_factor",
+   1.1,
+   true,
+   "mu-metal shield factor"
+  ],
+  [
+   "supply_resistance",
+   1.1,
+   true,
+   "HV supply R ohm"
+  ],
+  [
+   "slew_limit",
+   1.1,
+   true,
+   "amp slew V/s"
+  ],
+  [
+   "ringing_frequency",
+   1.06,
+   true,
+   "amp ringing rad/s"
+  ],
+  [
+   "decay_rate",
+   1.06,
+   true,
+   "amp damping 1/s"
+  ],
+  [
+   "fast_lifetime",
+   1.1,
+   true,
+   "phosphor lifetime s"
+  ],
+  [
+   "exposure",
+   1.1,
+   true,
+   "display exposure"
+  ]
+ ]
+}

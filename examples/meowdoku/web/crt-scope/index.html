@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CRT oscilloscope</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a bench instrument, quiet and exact.
+   IDEA: the front panel of a tube oscilloscope.
+   PICTURE: the phosphor screen itself, live, behind its bezel and graticule.
+   COLOUR and TYPE: graphite case, P31 green phosphor, one amber accent for the selected source; Plex Sans Condensed like panel lettering.
+   LAYOUT: screen first and as large as the width allows; channel inputs, then the knobs, then the rest under More. */
+:root{color-scheme:dark;--case:#1c1f1d;--panel:#262a27;--edge:#3a403b;--ink:#dfe6df;--dim:#97a297;--phos:#5dff8a;--amber:#ffb340}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--case);color:var(--ink);font:16px/1.45 "IBM Plex Sans Condensed",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1100px;margin:0 auto;padding:max(12px,env(safe-area-inset-top)) 14px 40px;display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:900px){main{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);align-items:start}}
+h1{font-size:22px;line-height:1.1;margin:4px 0 2px;font-weight:600}
+.sub{color:var(--dim);font-size:14px;margin:0}
+.bezel{background:#0b0d0c;border:10px solid #2e332f;border-radius:22px;box-shadow:inset 0 0 40px #000,0 2px 0 #444;aspect-ratio:1;position:relative;overflow:hidden}
+.bezel canvas{position:absolute;inset:0;width:100%;height:100%;image-rendering:auto}
+.status{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--dim);font-size:13px;margin-top:6px}
+.status b{color:var(--ink);font-weight:600}
+.card{background:var(--panel);border:1px solid var(--edge);border-radius:12px;padding:12px}
+.card h2{font-size:16px;margin:0 0 8px;font-weight:600}
+.chans{display:grid;gap:10px;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+@media(max-width:420px){.chans{grid-template-columns:minmax(0,1fr)}}
+label{font-size:14px;color:var(--dim);display:block}
+select,button,input{font:inherit;font-size:16px;color:var(--ink);background:#1a1d1b;border:1px solid var(--edge);border-radius:8px;min-height:44px}
+select{width:100%;padding:0 8px}
+input[type=number]{width:100%;padding:0 8px}
+button{padding:0 12px;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+button[aria-pressed=true]{border-color:var(--phos);color:var(--phos)}
+.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px;margin-top:6px}
+.note{font-size:13px;color:var(--dim);margin:6px 0 0}
+.note.warn{color:var(--amber)}
+.modes{display:flex;flex-wrap:wrap;gap:8px}
+.knob{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--edge)}
+.knob:first-child{border-top:0}
+.knob .v{font-variant-numeric:tabular-nums;color:var(--phos);font-size:15px;white-space:nowrap}
+.knob .btns{display:flex;gap:4px}
+.knob .btns button{min-width:44px;padding:0}
+details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--dim)}
+.err{color:var(--amber);white-space:pre-wrap;font-size:13px}
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <h1>CRT oscilloscope</h1>
+    <p class="sub">The tube's physics, compiled from engine_toy's law to WebAssembly and run on this device, every sample, every texel.</p>
+    <div class="bezel" style="margin-top:10px"><canvas id="screen" width="720" height="720" aria-label="Phosphor screen"></canvas></div>
+    <div class="status" id="status"><span id="load">Loading the tube…</span></div>
+  </section>
+
+  <section style="display:grid;gap:14px">
+    <div class="card">
+      <h2>Inputs</h2>
+      <div class="chans">
+        <div><label for="src0">CH1 · vertical yoke</label>
+          <select id="src0"><option value="off">Off</option><option value="mic">Microphone</option>
+            <option value="speaker">Speaker (screen or tab audio)</option><option value="tone">Test tone</option></select>
+          <div class="row2" id="tone0" hidden><select id="wave0" aria-label="CH1 tone shape"></select><input id="freq0" type="number" min="1" max="20000" value="440" aria-label="CH1 tone frequency, Hz"></div>
+        </div>
+        <div><label for="src1">CH2 · horizontal in X-Y</label>
+          <select id="src1"><option value="off">Off</option><option value="mic">Microphone</option>
+            <option value="speaker">Speaker (screen or tab audio)</option><option value="tone">Test tone</option></select>
+          <div class="row2" id="tone1" hidden><select id="wave1" aria-label="CH2 tone shape"></select><input id="freq1" type="number" min="1" max="20000" value="660" aria-label="CH2 tone frequency, Hz"></div>
+        </div>
+      </div>
+      <div class="modes" style="margin-top:10px">
+        <button id="hear" aria-pressed="false">Play tones on speaker</button>
+      </div>
+      <p class="note" id="srcnote">CH1 drives the vertical yoke. CH2 drives the horizontal yoke when X-Y is on; otherwise the sweep does.</p>
+    </div>
+
+    <div class="card">
+      <h2>Modes</h2>
+      <div class="modes">
+        <button id="trig" aria-pressed="false">Trigger on CH1</button>
+        <button id="xy" aria-pressed="false">X-Y</button>
+        <button id="persist" aria-pressed="false">Phosphor persistence</button>
+        <button id="focus">Autofocus</button>
+        <button id="clear">Clear</button>
+        <button id="x10" aria-pressed="false">Steps ×10</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Front panel</h2>
+      <div id="knobs"></div>
+      <details><summary>More controls</summary><div id="more"></div></details>
+    </div>
+    <p class="note">Desktop browsers can share a tab's or the screen's sound as “Speaker”; phone browsers do not offer it, so on a phone use Test tone with “Play tones on speaker”, or the microphone.</p>
+    <div class="err" id="err"></div>
+  </section>
+</main>
+<script type="module">
+{
+const $ = id => document.getElementById(id);
+const PRIMARY = ["audio_gain", "h_sweep", "sweep_time", "trigger_level", "trigger_slope",
+  "y_position_voltage", "grid_voltage", "focus_voltage", "fast_lifetime", "exposure"];
+const WAVES = [["sine", "Sine"], ["square", "Square"], ["triangle", "Triangle"], ["sawtooth", "Saw"], ["harmonic", "Sine + 3rd"]];
+for (const c of [0, 1]) $("wave" + c).innerHTML = WAVES.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
+
+const ctx = new (window.AudioContext || window.webkitAudioContext)();
+const worker = new Worker("worker.js", { type: "module" });
+const RING = 1 << 15, ringL = new Float32Array(RING), ringR = new Float32Array(RING);
+let head = 0, busy = false, ready = false, grid = 128, samples = 1024, knobs = {}, controls = [];
+let big = false, fpsAt = performance.now(), frames = 0;
+const level = [0, 0];   // peak |input| since the status line last showed it
+const modes = { freeRun: true, xy: false, persist: false };
+
+const screen = $("screen"), g = screen.getContext("2d");
+const off = document.createElement("canvas"), og = off.getContext("2d");
+function graticule() {
+  const W = screen.width;
+  g.strokeStyle = "rgba(120,170,130,0.22)"; g.lineWidth = 1;
+  for (let i = 1; i < 10; i++) {
+    const p = Math.round(i * W / 10) + 0.5;
+    g.beginPath(); g.moveTo(p, 0); g.lineTo(p, W); g.moveTo(0, p); g.lineTo(W, p); g.stroke();
+  }
+}
+g.fillStyle = "#050806"; g.fillRect(0, 0, screen.width, screen.height); graticule();
+
+worker.onmessage = ({ data: m }) => {
+  if (m.type === "ready") {
+    ready = true; grid = m.grid; samples = m.samples; knobs = m.knobs; controls = m.controls;
+    off.width = off.height = grid;
+    $("load").textContent = `${(m.bytes / 1e6).toFixed(2)} MB of law stages loaded`;
+    renderKnobs(); ask();
+  } else if (m.type === "frame") {
+    busy = false; frames++; ask();
+    og.putImageData(new ImageData(m.rgba, grid, grid), 0, 0);
+    g.imageSmoothingEnabled = true;
+    g.drawImage(off, 0, 0, screen.width, screen.height); graticule();
+    const now = performance.now();
+    if (now - fpsAt > 1000) {
+      $("status").innerHTML = `<span><b>${(frames * 1000 / (now - fpsAt)).toFixed(1)}</b> frames/s</span>` +
+        `<span>frame <b>${m.ms.toFixed(0)}</b> ms</span><span>window <b>${m.window}²</b> texels</span>` +
+        `<span>anode <b>${m.anode.toFixed(0)}</b> V</span><span>audio <b>${ctx.state === "running" ? ctx.sampleRate + " Hz" : "off"}</b></span>` +
+        `<span>CH1 peak <b id="lv0">${level[0].toFixed(3)}</b></span><span>CH2 peak <b id="lv1">${level[1].toFixed(3)}</b></span>`;
+      frames = 0; fpsAt = now; level[0] = level[1] = 0;
+    }
+  } else if (m.type === "knobs") {
+    knobs = m.knobs; renderKnobs();
+  } else if (m.type === "error") {
+    $("err").textContent = m.message; busy = false; setTimeout(ask, 1000);
+  }
+};
+worker.onerror = e => { $("err").textContent = e.message || "worker failed to start"; };
+worker.postMessage({ type: "init", rate: ctx.sampleRate });
+
+// The next frame is asked for as soon as one returns: the law, not the
+// display refresh, sets the pace.
+function ask() {
+  if (!ready || busy) return;
+  busy = true;
+  const n = samples + 1, left = new Float32Array(n), right = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const j = (head - n + i + RING) % RING; left[i] = ringL[j]; right[i] = ringR[j]; }
+  for (let i = 0; i < n; i++) { level[0] = Math.max(level[0], Math.abs(left[i])); level[1] = Math.max(level[1], Math.abs(right[i])); }
+  worker.postMessage({ type: "frame", left, right }, [left.buffer, right.buffer]);
+}
+
+// ---- knobs
+const fmt = v => (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(3) : +v.toPrecision(4) + "");
+function knobRow([name, step, mult, label]) {
+  return `<div class="knob"><div><div>${label}</div><div class="v" id="v-${name}">${fmt(knobs[name])}</div></div>
+    <div class="btns"><button data-k="${name}" data-d="-1" aria-label="Lower ${label}">−</button>
+    <button data-k="${name}" data-d="1" aria-label="Raise ${label}">+</button></div></div>`;
+}
+function renderKnobs() {
+  const rows = controls.filter(c => c[0] in knobs);
+  $("knobs").innerHTML = PRIMARY.map(n => rows.find(c => c[0] === n)).filter(Boolean).map(knobRow).join("");
+  $("more").innerHTML = rows.filter(c => !PRIMARY.includes(c[0])).map(knobRow).join("");
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("button[data-k]"); if (!b) return;
+  const [name, step, mult] = controls.find(c => c[0] === b.dataset.k), d = +b.dataset.d, k = big ? 10 : 1;
+  let v = knobs[name];
+  if (name === "trigger_slope") v = -v;
+  else if (mult) v *= step ** (d * k);
+  else v += d * step * k;
+  knobs[name] = v; $("v-" + name).textContent = fmt(v);
+  worker.postMessage({ type: "knob", name, value: v });
+});
+
+// ---- modes
+const toggle = (id, key, invert) => $(id).addEventListener("click", () => {
+  modes[key] = !modes[key];
+  $(id).setAttribute("aria-pressed", String(invert ? !modes[key] : modes[key]));
+  worker.postMessage({ type: "modes", ...modes });
+});
+toggle("trig", "freeRun", true); toggle("xy", "xy"); toggle("persist", "persist");
+$("focus").addEventListener("click", () => worker.postMessage({ type: "autofocus" }));
+$("clear").addEventListener("click", () => worker.postMessage({ type: "clear" }));
+$("x10").addEventListener("click", () => { big = !big; $("x10").setAttribute("aria-pressed", String(big)); });
+
+// ---- audio: two sources into one stereo tap
+let tap = null, merger = null, micStream = null, shareStream = null;
+const chans = [{ node: null, osc: null }, { node: null, osc: null }];
+const hearGain = ctx.createGain(); hearGain.gain.value = 0.2; hearGain.connect(ctx.destination);
+let hear = false;
+async function ensureAudio() {
+  if (!tap) {
+    await ctx.audioWorklet.addModule("audio_worklet.js");
+    merger = ctx.createChannelMerger(2);
+    tap = new AudioWorkletNode(ctx, "scope-tap", { numberOfInputs: 1, channelCount: 2, channelCountMode: "explicit" });
+    tap.port.onmessage = ({ data }) => {
+      for (let i = 0; i < data.l.length; i++) { ringL[head] = data.l[i]; ringR[head] = data.r[i]; head = (head + 1) % RING; }
+    };
+    const mute = ctx.createGain(); mute.gain.value = 0;
+    merger.connect(tap); tap.connect(mute); mute.connect(ctx.destination);
+  }
+  if (ctx.state !== "running") await ctx.resume();
+}
+function harmonicWave() {
+  const real = new Float32Array([0, 0, 0, 0]), imag = new Float32Array([0, 0.7, 0, 0.3]);
+  return ctx.createPeriodicWave(real, imag);
+}
+function disconnect(c) {
+  const ch = chans[c];
+  if (ch.osc) { ch.osc.stop(); ch.osc.disconnect(); ch.osc = null; }
+  if (ch.node) { ch.node.disconnect(); ch.node = null; }
+}
+async function setSource(c, kind) {
+  const note = $("srcnote");
+  note.classList.remove("warn");
+  $("tone" + c).hidden = kind !== "tone";
+  try {
+    await ensureAudio();
+    disconnect(c);
+    if (kind === "off") return;
+    let node;
+    if (kind === "mic") {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser offers no microphone here (it needs HTTPS).");
+      micStream ||= await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      node = ctx.createMediaStreamSource(micStream);
+    } else if (kind === "speaker") {
+      if (!navigator.mediaDevices?.getDisplayMedia) throw new Error("This browser cannot share its speaker sound. On a phone, use Test tone with “Play tones on speaker”, or the microphone.");
+      if (!shareStream || !shareStream.getAudioTracks().some(t => t.readyState === "live")) {
+        shareStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        shareStream.getVideoTracks().forEach(t => t.stop());
+      }
+      if (!shareStream.getAudioTracks().length) throw new Error("No sound came with that share: pick a tab or the screen and tick “Share audio”.");
+      node = ctx.createMediaStreamSource(new MediaStream(shareStream.getAudioTracks()));
+    } else {
+      const osc = ctx.createOscillator(), wave = $("wave" + c).value;
+      if (wave === "harmonic") osc.setPeriodicWave(harmonicWave()); else osc.type = wave;
+      osc.frequency.value = +$("freq" + c).value || 440;
+      osc.start(); chans[c].osc = osc;
+      if (hear) osc.connect(hearGain);
+      node = osc;
+    }
+    const pick = ctx.createGain();   // mono into this channel of the merger
+    pick.channelCount = 1; pick.channelCountMode = "explicit";
+    node.connect(pick); pick.connect(merger, 0, c);
+    chans[c].node = pick;
+    if (kind !== "tone") chans[c].source = node;
+  } catch (err) {
+    $("src" + c).value = "off"; $("tone" + c).hidden = true;
+    note.textContent = err.message || String(err); note.classList.add("warn");
+  }
+}
+for (const c of [0, 1]) {
+  $("src" + c).addEventListener("change", e => setSource(c, e.target.value));
+  for (const id of ["wave", "freq"]) $(id + c).addEventListener("change", () => setSource(c, "tone"));
+}
+$("hear").addEventListener("click", async () => {
+  hear = !hear; $("hear").setAttribute("aria-pressed", String(hear));
+  await ensureAudio();
+  for (const ch of chans) if (ch.osc) { if (hear) ch.osc.connect(hearGain); else { try { ch.osc.disconnect(hearGain); } catch {} } }
+});
+}
+</script>
+</body>
+</html>
