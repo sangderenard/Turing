@@ -2651,11 +2651,13 @@ function controls() {
       'Drag to turn · scroll to zoom · hold D-pad to tilt the physical course';
     liveRay?.cameraChanged();syncStudioCameraButtons();
   };
-  const studioViewMode=()=>cameraEyeView?'camera':$('studio-walk-mode').checked?'walk':'plan';
+  // Orbit is the perspective outside view the Studio starts in; Plan is only the orthographic table setup view.
+  const studioViewMode=()=>cameraEyeView?'camera':$('studio-walk-mode').checked?'walk':
+    $('studio-table-setup').checked?'plan':'orbit';
   const studioAimMode=()=>cameraEyeView?cameraAimMode:studioWalker?.active?studioWalker.aimMode:
     $('studio-orbit-lock').checked?'orbit':'free';
   syncStudioCameraButtons=()=>{
-    const mode=studioViewMode(),next={camera:'walk',walk:'plan',plan:'camera'}[mode];
+    const mode=studioViewMode(),next={camera:'walk',walk:'plan',plan:'camera',orbit:'camera'}[mode];
     viewCycleButton.textContent=mode[0].toUpperCase()+mode.slice(1);
     viewCycleButton.setAttribute('aria-label',`Studio view: ${viewCycleButton.textContent}; next ${next}`);
     viewCycleButton.title=`Switch to ${next}`;
@@ -2665,7 +2667,7 @@ function controls() {
     aimToggleButton.setAttribute('aria-label',aim==='orbit'?'Orbit lock on; switch it off':'Orbit lock off; switch it on');
   };
   viewCycleButton.addEventListener('click',()=>{
-    const next={camera:'walk',walk:'plan',plan:'camera'}[studioViewMode()];
+    const next={camera:'walk',walk:'plan',plan:'camera',orbit:'camera'}[studioViewMode()];
     const aim=studioAimMode();
     if($('preview-engine').value!=='visual'){$('preview-engine').value='visual';$('preview-engine').dispatchEvent(new Event('change',{bubbles:true}));}
     if(next==='camera'){
