@@ -3,7 +3,7 @@
  "law": "engine_toy/crt_scope_law.py",
  "compiler": {
   "repository": "turing",
-  "revision": "main 79cdbb1be + claude/half-integer-pow-identity (fused wasm lanes, uncommitted)",
+  "revision": "main 79cdbb1be + claude/half-integer-pow-identity (circular signal cores, uncommitted)",
   "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
   "work_contract": "deploy",
   "trig_solver": "continuous"
@@ -164,8 +164,8 @@
      152
     ]
    ],
-   "bytes": 4902,
-   "sha256": "ba94919b9e2ea689907c61b551146c43159749b1c091591dc5669fd08b53955a"
+   "bytes": 159715,
+   "sha256": "092f6cfb9ec76a851db51db8a0744cc11e505b300a78311369545d7e4ea32a79"
   },
   {
    "stage": "crt_supply",
@@ -548,8 +548,8 @@
      120
     ]
    ],
-   "bytes": 1740,
-   "sha256": "f967073c438db5af6a4a6c8dc186523ad2641961f598be8492019a90eb67f4f1",
+   "bytes": 546822,
+   "sha256": "d7e7a8df1c503e64fae332c644a7df4c0439ae24ac827e13db97f87b5ce68385",
    "batch": {
     "module": "stages/crt_yoke_field.batch.wasm",
     "abi": "stages/crt_yoke_field.batch.abi.json",

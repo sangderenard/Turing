@@ -237,7 +237,7 @@ def emit_ssa_function_to_wasm(
     )
     module = prepared.module
     if str(trig_solver) == "continuous" and any(
-        str(instruction.op) in {"Exp", "Log"}
+        str(instruction.op) in _CONTINUOUS_SIGNAL_CORE_OPS
         for block in module.functions[function_name].blocks.values()
         for instruction in block.instrs
     ):
@@ -822,8 +822,23 @@ _CAST_CONVERSIONS = {
 _INDEX_CONVERSIONS = {**_CONVERSIONS, ("i64", "i32"): (0xA7,)}
 
 
+#: The ops ``trig_solver="continuous"`` realises as signal cores. The
+#: symbolic compiler spells sine and cosine ``Sin``/``Cos``; the cores route
+#: the math vocabulary (``ir_identities.TRANSCENDENTAL_SIGNAL_CORES``), so
+#: they are respelled as this lane's own tables already equate them
+#: (``_TABLE_OPS``, ``_SSA_MATH_IMPORT_OPS``).
+_CIRCULAR_MATH_SPELLING = {"Sin": "sin", "Cos": "cos"}
+_CONTINUOUS_SIGNAL_CORE_OPS = frozenset({"Exp", "Log", *_CIRCULAR_MATH_SPELLING})
+
+
 def _exp_log_signal_cores(module, function_name, contract):
-    """Exp and Log as signal cores, for ``trig_solver="continuous"``.
+    """Exp, Log, Sin and Cos as signal cores, for ``trig_solver="continuous"``.
+
+    Sine and cosine were an odd series through r^13 after reduction onto
+    [-pi/2, pi/2]: truncation up to (pi/2)^15/15! ~ 7e-10, so cos(0) came
+    out 1.0000000013 and a CRT yoke's unit axis exceeded 1. The circular
+    core (``circular_double``) is correctly rounded over the whole range and
+    faults on +-inf as Python does.
 
     The baked tables clamp their argument: exp covers [-30, 6] and log
     [1/4, 64], so exp(-5000) came out as exp(-30) and a phosphor decay over
@@ -843,6 +858,11 @@ def _exp_log_signal_cores(module, function_name, contract):
     )
 
     transformed = copy.deepcopy(module)
+    for block in transformed.functions[function_name].blocks.values():
+        for instruction in block.instrs:
+            spelled = _CIRCULAR_MATH_SPELLING.get(str(instruction.op))
+            if spelled is not None:
+                instruction.op = spelled
     own = transformed.metadata.get("identity_book")
     token = _ACTIVE_IDENTITY_BOOK.set(own) if own is not None else None
     try:
@@ -851,7 +871,7 @@ def _exp_log_signal_cores(module, function_name, contract):
                 {function_name: transformed.functions[function_name]},
                 mode="scientific",
                 instruction_filter=lambda instruction:
-                    str(instruction.op) in {"Exp", "Log"},
+                    str(instruction.op) in {"Exp", "Log", "sin", "cos"},
                 core_width=1 if contract.inexact_identities else 2,
             )
     finally:
