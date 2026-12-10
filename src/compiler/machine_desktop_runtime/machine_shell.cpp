@@ -18,7 +18,8 @@
 // page embeds, arranged as an owner tree (the bench, then each machine, each with controls, actions, shaders, inputs
 // and outputs). The shell routes input through it and applies an action with the document's rules (apply_action, the
 // web's applyMachineAction in C++), then draws the shaders over the photograph as the web page draws its nodes. The
-// diagnostic overlay (` toggles it, as on the web) holds the inspector, the cables and the action edges.
+// diagnostic overlay (` toggles it, as on the web) holds the inspector, the cables and the action edges. Text is drawn
+// from an ascii_diff stream atlas the desktop target bakes (machine_text_atlas.py).
 //
 // usage: machine_shell <desktop file> [--frames=N] [--actions=<file>]
 //   --frames: no window or sound card; run N frames and report
@@ -30,6 +31,7 @@
 //   exec <host exec-row declarations file>        exec.media.image, exec.media.sound, exec.media.rgba
 //   core <path>                                   a core root the exec rows may not work in (NODUS_EXEC_CORE_ROOTS)
 //   document <machine document file>
+//   text <text atlas description>                 the ascii_diff stream atlas the shell draws its text from
 //   media <placement> <sound field or -> <picture field or -> <image lines> <image pixels>
 //   sets <placement> <field> duration             a field a sound's loading sets: its length in seconds
 #include "machine_table.h"
@@ -39,9 +41,6 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
-#include "common/tensors/abstraction/kpath/kpath_fill.h"
-#include "common/tensors/abstraction/kpath/kpath_raster.h"
-#include "common/tensors/abstraction/kpath/kpath_shaper.h"
 
 #include <algorithm>
 #include <chrono>
@@ -62,7 +61,6 @@
 #include <vector>
 
 namespace {
-namespace kpath = nodus::tensors::kpath;
 
 struct Drive { std::string placement, sound, picture; std::uint64_t lines = 0, pixels = 0; };
 struct Desktop {
@@ -70,6 +68,7 @@ struct Desktop {
     std::vector<std::string> core;
     double rate = 48000.0;
     std::string document;
+    std::string text;          // the text atlas's description (machine_text_atlas.py)
     std::map<std::string, Drive> drives;                          // placement -> its drive
     std::map<std::string, std::string> duration_sets;             // placement -> the field a sound's length sets
 };
@@ -95,6 +94,7 @@ bool read_desktop(const std::string& path, Desktop& d, std::string& why) {
         else if (key == "exec") std::getline(s >> std::ws, d.exec);
         else if (key == "core") { std::string c; std::getline(s >> std::ws, c); d.core.push_back(c); }
         else if (key == "document") std::getline(s >> std::ws, d.document);
+        else if (key == "text") std::getline(s >> std::ws, d.text);
         else if (key == "media") {
             Drive m;
             s >> m.placement >> m.sound >> m.picture >> m.lines >> m.pixels;
@@ -709,119 +709,44 @@ bool read_action(const Document& doc, const std::string& line, Action& a, std::s
     return true;
 }
 
-// ---- text: the platform's UI font (the web page's system-ui), shaped and rasterized by Nodus's KPath: HarfBuzz
-// shaping (kpath::Shaper), each glyph's outline filled by KPath's fill plan and swept by its Gaussian tool. The
-// energy each glyph receives becomes an alpha texture, cached per font, size and glyph.
-struct Glyph { GLuint texture = 0; int w = 0, h = 0; float left = 0, top = 0; };
-struct Placed { const Glyph* glyph = nullptr; float x = 0; };
+// ---- text: an ascii_diff stream atlas baked by the desktop target (machine_text_atlas.py). Its rows are the glyphs'
+// cells flattened, so the bytes are also a cell_w x (cell_h * count) image, one glyph under the next; each glyph is
+// a quad onto its cell, scaled from the atlas's size to the size the text is drawn at.
 struct Fonts {
-    std::vector<std::string> files[2];                    // [0] the UI font and its fallbacks, [1] monospace
-    std::map<std::tuple<int, std::size_t, int>, std::unique_ptr<kpath::Shaper>> shapers;   // family, file, pixels
-    std::map<std::tuple<int, std::size_t, int, std::uint32_t>, Glyph> cache;
+    GLuint texture = 0;
+    int cell_w = 0, cell_h = 0, ascent = 0, size = 0, count = 0;
+    std::map<char32_t, int> rows;
 };
 
-bool open_fonts(Fonts& fonts) {
-    const char* windir = std::getenv("WINDIR");
-    const std::string dir = std::string(windir ? windir : "C:/Windows") + "/Fonts/";
-    for (const char* name : {"seguisb.ttf", "segoeui.ttf", "seguisym.ttf", "arial.ttf"})
-        if (std::filesystem::exists(dir + name)) fonts.files[0].push_back(dir + name);
-    for (const char* name : {"consolab.ttf", "consola.ttf", "cour.ttf"})
-        if (std::filesystem::exists(dir + name)) fonts.files[1].push_back(dir + name);
-    if (fonts.files[1].empty()) fonts.files[1] = fonts.files[0];
-    return !fonts.files[0].empty();
-}
-
-kpath::Shaper* shaper_of(Fonts& fonts, int family, std::size_t file, int pixels) {
-    auto& slot = fonts.shapers[std::make_tuple(family, file, pixels)];
-    if (!slot) {
-        slot = std::make_unique<kpath::Shaper>();
-        // outlines and advances come out in pixels: one point is one pixel at FreeType's default 72 dpi
-        if (!slot->load_font(fonts.files[family][file], float(pixels))) slot.reset();
+bool open_fonts(Fonts& fonts, const std::string& description, std::string& why) {
+    std::ifstream in(description);
+    if (!in) { why = "no text atlas " + description; return false; }
+    std::string line, rows_file;
+    while (std::getline(in, line)) {
+        std::istringstream f(line);
+        std::string key;
+        f >> key;
+        if (key == "cell") f >> fonts.cell_w >> fonts.cell_h;
+        else if (key == "ascent") f >> fonts.ascent;
+        else if (key == "size") f >> fonts.size;
+        else if (key == "rows") std::getline(f >> std::ws, rows_file);
+        else if (key == "glyph") { std::uint32_t c = 0; int row = 0; f >> c >> row; fonts.rows[char32_t(c)] = row; }
     }
-    return slot.get();
-}
-
-const Glyph& glyph_raster(Fonts& fonts, int family, std::size_t file, int pixels, std::uint32_t id) {
-    const auto key = std::make_tuple(family, file, pixels, id);
-    auto it = fonts.cache.find(key);
-    if (it != fonts.cache.end()) return it->second;
-    Glyph g;
-    kpath::GlyphOutline outline;
-    kpath::Shaper* shaper = shaper_of(fonts, family, file, pixels);
-    if (shaper && shaper->extract_outline(id, outline) && !outline.segments.empty()) {
-        // the glyph cut as a laser would: its contour, and a hatch fill one tool width apart
-        const kpath::MachineControlConfig machine;
-        kpath::GaussianToolParams tool;
-        tool.sigma_px = 0.5f;
-        const kpath::ToolCalibration cal = kpath::calibrate_gaussian_tool_impulse(64, tool);
-        kpath::FillPlanConfig fill;
-        fill.rule = kpath::FillRule::NonZeroWinding;
-        fill.pattern = kpath::FillPattern::Hatch;
-        fill.kerf = kpath::KerfMode::Center;
-        fill.tool.tool_width = 2.0f * std::max(cal.radius_at_value_fraction(0.05f), 0.5f);
-        fill.tool.overlap = 0.85f;
-        fill.safe_z = machine.safe_z;
-        fill.cut_z = machine.cut_z;
-        kpath::ArmatureProgram program = kpath::glyph_outline_to_armature_program(outline, machine.cut_z);
-        kpath::ArmatureProgram hatch;
-        if (kpath::plan_fill_for_glyph_outline(outline, hatch, fill))
-            program.points.insert(program.points.end(), hatch.points.begin(), hatch.points.end());
-        kpath::ProgramBounds bounds;
-        if (kpath::compute_program_bounds(program, bounds)) {
-            const float margin = 2.0f;
-            kpath::ProgramRasterTransform xform;
-            xform.scale = 1.0f;
-            xform.shift_x = margin - std::floor(bounds.min_x);
-            xform.shift_y = margin - std::floor(bounds.min_y);
-            xform.width_px = std::uint32_t(std::ceil(bounds.max_x) - std::floor(bounds.min_x) + 2 * margin + 1);
-            xform.height_px = std::uint32_t(std::ceil(bounds.max_y) - std::floor(bounds.min_y) + 2 * margin + 1);
-            kpath::TensorCanvas2D energy(xform.width_px, xform.height_px), temp(xform.width_px, xform.height_px);
-            kpath::rasterize_program_gaussian_with_thermal_transformed(program, energy, temp, machine, tool, xform);
-            // image row 0 is outline y = (height - 1) - shift_y; x 0 is outline x = -shift_x
-            g.w = int(xform.width_px);
-            g.h = int(xform.height_px);
-            g.left = -xform.shift_x;
-            g.top = float(g.h - 1) - xform.shift_y;
-            const float top = std::max(energy.max_value(), 1e-6f);
-            std::vector<std::uint8_t> alpha(std::size_t(g.w) * g.h);
-            for (std::size_t k = 0; k < alpha.size(); ++k)
-                alpha[k] = std::uint8_t(std::lround(255.0f * std::clamp(2.0f * energy.values[k] / top, 0.0f, 1.0f)));
-            glGenTextures(1, &g.texture);
-            glBindTexture(GL_TEXTURE_2D, g.texture);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, g.w, g.h, 0, GL_ALPHA, GL_UNSIGNED_BYTE, alpha.data());
-        }
-    }
-    return fonts.cache.emplace(key, g).first->second;
-}
-
-// The string shaped by HarfBuzz in the family's first font; a codepoint that font lacks is shaped alone in the
-// first fallback that has it. Returns each glyph's pen position, and the width.
-float shape_text(Fonts& fonts, int family, int pixels, const std::u32string& t, std::vector<Placed>* out) {
-    const auto& files = fonts.files[family];
-    float pen = 0;
-    auto run = [&](std::size_t file, const std::u32string& part) -> bool {
-        kpath::Shaper* shaper = shaper_of(fonts, family, file, pixels);
-        kpath::CodepointSequence seq;
-        for (char32_t c : part) seq.codepoints.push_back(std::uint32_t(c));
-        std::vector<kpath::Cluster> clusters;
-        if (!shaper || !shaper->shape(seq, clusters)) return false;
-        for (const auto& cl : clusters)
-            for (std::uint32_t id : cl.glyph_ids) if (id == 0 && file + 1 < files.size()) return false;
-        for (const auto& cl : clusters) {
-            if (out) for (std::uint32_t id : cl.glyph_ids) out->push_back({&glyph_raster(fonts, family, file, pixels, id), pen});
-            pen += cl.advance_x;
-        }
-        return true;
-    };
-    if (run(0, t)) return pen;
-    for (char32_t c : t) {
-        const std::u32string one(1, c);
-        for (std::size_t file = 0; file < files.size(); ++file) if (run(file, one)) break;
-    }
-    return pen;
+    const auto bytes = file_bytes(rows_file);
+    if (fonts.cell_w <= 0 || fonts.cell_h <= 0 || fonts.size <= 0 || bytes.empty() ||
+        bytes.size() % (std::size_t(fonts.cell_w) * fonts.cell_h)) { why = "the text atlas " + rows_file + " does not match its description"; return false; }
+    fonts.count = int(bytes.size() / (std::size_t(fonts.cell_w) * fonts.cell_h));
+    glGenTextures(1, &fonts.texture);
+    glBindTexture(GL_TEXTURE_2D, fonts.texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    // a few mip levels for text drawn smaller than the atlas; the cells' empty margins keep them from bleeding
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 2);
+    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, fonts.cell_w, fonts.cell_h * fonts.count, 0, GL_ALPHA, GL_UNSIGNED_BYTE,
+                 reinterpret_cast<const void*>(bytes.data()));
+    return true;
 }
 
 std::u32string utf32(const std::string& t) {
@@ -837,36 +762,38 @@ std::u32string utf32(const std::string& t) {
     return out;
 }
 
-float text_width(Fonts& fonts, int family, int pixels, const std::u32string& t) {
-    return shape_text(fonts, family, pixels, t, nullptr);
+// every glyph advances one cell; `family` is kept for the callers (the atlas has the one monospace face)
+float text_width(Fonts& fonts, int, int pixels, const std::u32string& t) {
+    return fonts.size ? float(t.size()) * fonts.cell_w * float(pixels) / fonts.size : 0.0f;
 }
 
 // Text with its baseline at y; `fit` > 0 cuts it with an ellipsis to that width, as the page's labels do.
 void draw_text(Fonts& fonts, int family, int pixels, float x, float y, std::string text, const float rgba[4],
                float fit = 0) {
-    if (pixels < 4) return;
+    if (pixels < 4 || !fonts.texture) return;
     std::u32string t = utf32(text);
     if (fit > 0 && text_width(fonts, family, pixels, t) > fit) {
         const std::u32string dots = U"\u2026";
         while (!t.empty() && text_width(fonts, family, pixels, t + dots) > fit) t.pop_back();
         t += dots;
     }
-    std::vector<Placed> placed;
-    shape_text(fonts, family, pixels, t, &placed);
+    const float s = float(pixels) / fonts.size, w = fonts.cell_w * s, h = fonts.cell_h * s;
+    const float top = std::round(y - fonts.ascent * s);
     glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, fonts.texture);
     glColor4fv(rgba);
-    for (const auto& p : placed) {
-        const Glyph& g = *p.glyph;
-        if (!g.texture) continue;
-        glBindTexture(GL_TEXTURE_2D, g.texture);
-        const float gx = std::round(x + p.x + g.left), gy = std::round(y - g.top);
-        glBegin(GL_QUADS);
-        glTexCoord2f(0, 0); glVertex2f(gx, gy);
-        glTexCoord2f(1, 0); glVertex2f(gx + g.w, gy);
-        glTexCoord2f(1, 1); glVertex2f(gx + g.w, gy + g.h);
-        glTexCoord2f(0, 1); glVertex2f(gx, gy + g.h);
-        glEnd();
+    glBegin(GL_QUADS);
+    for (std::size_t k = 0; k < t.size(); ++k) {
+        const auto it = fonts.rows.find(t[k]);
+        if (it == fonts.rows.end()) continue;
+        const float v0 = float(it->second) / fonts.count, v1 = float(it->second + 1) / fonts.count;
+        const float gx = std::round(x + k * w);
+        glTexCoord2f(0, v0); glVertex2f(gx, top);
+        glTexCoord2f(1, v0); glVertex2f(gx + w, top);
+        glTexCoord2f(1, v1); glVertex2f(gx + w, top + h);
+        glTexCoord2f(0, v1); glVertex2f(gx, top + h);
     }
+    glEnd();
     glDisable(GL_TEXTURE_2D);
 }
 
@@ -1464,7 +1391,7 @@ int main(int argc, char** argv) {
     if (!w.window) return fail(SDL_GetError());
     w.gl = SDL_GL_CreateContext(w.window);
     SDL_GL_SetSwapInterval(1);
-    if (!open_fonts(ui.fonts)) return fail("no UI font in the system's font folder");
+    if (!open_fonts(ui.fonts, d.text, why)) return fail(why);
     // the views' photographs, decoded by the same decoder as every medium
     for (auto& v : ui.doc.views) {
         const auto rgba = decode(b, "rgba", file_bytes(v.image));

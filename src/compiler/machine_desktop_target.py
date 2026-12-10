@@ -28,6 +28,7 @@ from typing import Any
 
 from src.compiler.abstract_ui_machine_page import machine_page_model
 from src.compiler.machine_document import machine_document, write_document_text
+from src.compiler.machine_text_atlas import bake_text_atlas, document_characters
 from src.compiler.machine_product import load_machine_origin
 
 SCHEMA = "nodus.machine-desktop.v1"
@@ -92,6 +93,8 @@ def build_desktop_target(origin: str | Path, out: str | Path, *, ffmpeg: str = D
         encoding="utf-8")), views)
     document = write_document_text(machine_document(model), out / f"{record['identity']}.document.txt", images=images)
     lines.append(f"document {document.as_posix()}")
+    text = bake_text_atlas(document_characters(document.read_text(encoding="utf-8")), out / "text-atlas.u8")
+    lines.append(f"text {text.as_posix()}")
     for placement, d in drives.items():
         lines.append(f"media {placement} {d['sound'] or '-'} {d['picture'] or '-'} {PICTURE_LINES} {PICTURE_PIXELS}")
         kind = record["kinds"][record["instances"][placement]]
