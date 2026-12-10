@@ -176,6 +176,27 @@ the program's own process and no Nodus instance is started. The program:
   pictures as textures, regions as hit areas, readouts, pointers and needles
   drawn by shader), and plays `audio_output` on an SDL audio device.
 
+**Pacing: the dt system through Nodus (owner, 2026-12-10).** A law is paired
+with a dt state, and the dt state sets the window it runs ahead. A greedy
+KPN left alone runs every process as far ahead of real time as its FIFOs
+allow. The native side is designed against a dt-system feature of Nodus
+that is assumed to exist (a parallel thread is compiling the parametric dt
+system now): each process's stages are laws registered with the dt system,
+their state columns are its parameters (it saves and restores them), and
+its window bounds how far a process runs ahead of the sinks. The machine
+product supplies what that needs and nothing more: per stage, its law, its
+state pairs, its parameters and its run (`sample`, `frame`, `texel`); per
+process, the `frame` it advances by; per edge, the packet. It does not
+choose a window or write a scheduler.
+
+The web keeps its own JavaScript FIFOs (`machine_web_runtime`: bounded
+MessageChannel credits, paced by the audio device) until the dt system
+offers a generic WebAssembly form; then the web target moves onto it and
+this section applies to both.
+
+Until then, the law-row mapping below is the substrate the dt system
+drives on the native side.
+
 A placement is one canvas MODULE as Nodus's law-row precedent builds it
 (`nodus/tests/law_row_canvas_test.cpp`: feed write -> law -> feed read, canvas
 mint blanks, lossless tensor FIFOs):
