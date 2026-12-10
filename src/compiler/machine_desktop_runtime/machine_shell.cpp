@@ -948,6 +948,8 @@ struct Ui {
     double next_repeat = 0;
     std::string pressed;                     // what the button went down on: a click needs the same target
     std::map<std::string, double> live;      // values the bench shows (a speaker cone's travel), read each frame
+    std::string zoomed;                      // the control the zoom shows, until zoom_until once nothing is in use
+    double zoom_until = 0;
 };
 
 const DocView& shown_view(const Ui& ui) {
@@ -1119,6 +1121,42 @@ using TabRects = std::vector<std::pair<std::string, std::array<float, 4>>>;
 
 // The bar: the bench's name, the view tabs, the status line (a notice for 8 s). Returns the title and the tabs, for
 // routing.
+// The zoom, as the web page's: while a control is in use (dragged, its pad open, hovered or focused) a large live copy
+// of its view framed on the control and what names or shows its state, in the bottom corner away from it. The copy is
+// draw_view at the zoom's scale, clipped to the panel; its picture is the view's photograph.
+void track_zoom(Ui& ui, double now) {
+    for (const std::string* id : {&ui.drag, &ui.pad, &ui.hover, &ui.focus}) {
+        const DocNode* n = node_of(ui.doc, *id);
+        if (n && !n->type.empty() && n->type != "show") { ui.zoomed = n->id; ui.zoom_until = now + 1.2; return; }
+    }
+    if (now > ui.zoom_until) ui.zoomed.clear();
+}
+
+void draw_zoom(Ui& ui, const DocView& v, int ww, int wh, float unit) {
+    const DocNode* n = node_of(ui.doc, ui.zoomed);
+    if (!n || n->view != v.name) return;
+    float x0 = n->x0, y0 = n->y0, x1 = n->x1, y1 = n->y1;
+    for (const auto& s : ui.doc.shaders)
+        if (s.of == n->id && s.view == v.name) {
+            x0 = std::min(x0, s.x0); y0 = std::min(y0, s.y0); x1 = std::max(x1, s.x1); y1 = std::max(y1, s.y1);
+        }
+    const float margin = 16 * unit, W = std::min(0.46f * ww, 560 * unit), H = 0.75f * W;
+    const float px = 0.5f * (x0 + x1) > 0.5f * v.width ? margin : ww - margin - W, py = wh - margin - H;
+    const float rw = std::max(x1 - x0, 1.0f) * 1.8f, rh = std::max(y1 - y0, 1.0f) * 1.8f;
+    Fit z;
+    z.unit = unit;
+    z.scale = std::min(W / rw, H / rh);
+    z.x = px + 0.5f * W - 0.5f * (x0 + x1) * z.scale;
+    z.y = py + 0.5f * H - 0.5f * (y0 + y1) * z.scale;
+    const float back[4] = {0.08f, 0.08f, 0.08f, 1};
+    fill_rect(px, py, px + W, py + H, back);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(GLint(px), GLint(wh - (py + H)), GLsizei(W), GLsizei(H));   // GL counts rows from the bottom
+    draw_view(ui, v, z, {});
+    glDisable(GL_SCISSOR_TEST);
+    rect_ring(px, py, px + W, py + H, 2 * unit, ACCENT);
+}
+
 TabRects draw_bar(Ui& ui, int ww, float unit, double now) {
     const float h = 44 * unit;
     fill_rect(0, 0, float(ww), h, BAR);
@@ -1568,6 +1606,8 @@ int main(int argc, char** argv) {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         draw_view(ui, view, f, pad);
+        track_zoom(ui, now);
+        draw_zoom(ui, view, ww, wh, unit);
         tabs = draw_bar(ui, ww, unit, now);
         if (ui.diagnostics) draw_diagnostics(ui, ww, wh, unit, now);
         SDL_GL_SwapWindow(w.window);

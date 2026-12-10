@@ -45,6 +45,10 @@
   background:var(--mp-out);border-radius:999px;padding:.25em .5em}
 .mp-switch{position:absolute;left:50%;top:50%;width:3px;height:42%;background:var(--mp-accent);transform-origin:50% 100%;border-radius:2px;pointer-events:none}
 .mp-bar h1{cursor:pointer}
+.mp-zoom{position:fixed;bottom:16px;right:16px;width:min(46vw,560px);aspect-ratio:4/3;overflow:hidden;z-index:15;pointer-events:none;
+  border-radius:10px;border:2px solid var(--mp-accent);background:#141414;box-shadow:0 10px 30px rgba(0,0,0,.6)}
+.mp-zoom.left{right:auto;left:16px}.mp-zoom[hidden]{display:none}
+.mp-zoom .mp-view{position:absolute;margin:0}
 .mp-side{position:fixed;right:12px;top:56px;bottom:12px;width:300px;overflow:auto;z-index:20;display:flex;flex-direction:column;gap:12px;
   background:rgba(38,35,31,.94);border-radius:8px;padding:8px}
 .mp-side[hidden]{display:none}.mp-figures{font-size:12px;color:#b9b0a2}
@@ -66,6 +70,7 @@
     <span class="mp-status" data-mp-status></span></header>
   <div class="mp-body">
     <section class="mp-stage" data-mp-stage></section>
+    <div class="mp-zoom" data-mp-zoom hidden aria-hidden="true"></div>
     <aside class="mp-side" data-mp-diagnostics hidden>
       <section class="mp-figures" data-mp-figures></section>
       <section class="mp-inspect" data-mp-inspect><p>Point at a control, socket or drive.</p></section>
@@ -221,26 +226,24 @@ function issue(source, type, destination, parameters) {
 }
 
 // ---- projection: one layer of nodes over each photograph
-const nodes = new Map(), elements = new Map();
+const nodes = new Map(), elements = new Map(), zoomElements = new Map();
 $("[data-mp-title]").textContent = model.label;
-for (const view of model.views) {
-  const tab = el("button", null, view.name); tab.dataset.identity = view.identity;
-  tab.dataset.interaction = "show"; tab.dataset.destination = view.identity;
-  actionEdges.register(view.identity, "show", view.identity);
-  $("[data-mp-tabs]").append(tab);
+const pct = (v, total) => `${(100 * v / total).toFixed(4)}%`;
+// One view's photograph and its layer of nodes. The stage's copy is the interactive one; the zoom panel's copy
+// (live: present() paints both) is a picture only, so it carries no identity, interaction or focus.
+function project(view, into, live) {
   const frame = el("div", "mp-view"); frame.dataset.view = view.identity;
-  frame.style.aspectRatio = `${view.width} / ${view.height}`; frame.style.maxWidth = `${view.width}px`;
-  const img = el("img"); img.src = view.image; img.alt = `${model.label}, ${view.name}`;
+  frame.style.aspectRatio = `${view.width} / ${view.height}`; frame.style.maxWidth = live ? `${view.width}px` : "none";
+  const img = el("img"); img.src = view.image; img.alt = live ? `${model.label}, ${view.name}` : "";
   const layer = el("div", "mp-layer");
   layer.append(document.createElementNS("http://www.w3.org/2000/svg", "svg"));
   layer.firstChild.setAttribute("viewBox", `0 0 ${view.width} ${view.height}`);
   frame.append(img, layer);
-  $("[data-mp-stage]").append(frame);
-  const pct = (v, total) => `${(100 * v / total).toFixed(4)}%`;
+  into.append(frame);
   for (const node of view.nodes) {
     if (node.role === "pointer") continue;            // the photograph's own pointer; a switch's position is drawn on its knob
-    nodes.set(node.id, {...node, view: view.identity});
-    const e = el("div", "mp-node"); e.dataset.identity = node.id; e.dataset.role = node.role;
+    if (live) nodes.set(node.id, {...node, view: view.identity});
+    const e = el("div", "mp-node"); e.dataset.role = node.role;
     const [x0, y0, x1, y1] = node.box;
     Object.assign(e.style, {left: pct(x0, view.width), top: pct(y0, view.height), width: pct(x1 - x0, view.width), height: pct(y1 - y0, view.height)});
     if (node.flow) e.dataset.flow = node.flow; if (node.carries) e.dataset.carries = node.carries;
@@ -252,17 +255,29 @@ for (const view of model.views) {
       const cells = node.integer_digits + node.decimal_digits + 1 + 2, aspect = (x1 - x0) / (y1 - y0);
       e.style.setProperty("--mp-fit", String(Math.min(0.62, 0.84 * aspect / (cells * 0.62))));
     }
-    if (node.interaction) {
-      e.dataset.interaction = node.interaction.type; e.dataset.destination = node.interaction.destination;
-      e.tabIndex = 0; e.setAttribute("aria-label", node.label || node.id);
-      actionEdges.register(node.id, node.interaction.type, node.interaction.destination);
+    if (live) {
+      e.dataset.identity = node.id;
+      if (node.interaction) {
+        e.dataset.interaction = node.interaction.type; e.dataset.destination = node.interaction.destination;
+        e.tabIndex = 0; e.setAttribute("aria-label", node.label || node.id);
+        actionEdges.register(node.id, node.interaction.type, node.interaction.destination);
+      }
     }
     if (node.role === "control" && node.control_positions) e.append(el("i", "mp-switch"));
     if (node.role === "media") e.append(el("span", "mp-medium"));
-    if (node.role === "screen") e.append(el("canvas"));
+    if (node.role === "screen" && live) e.append(el("canvas"));   // the zoom shows the photograph's screen
     if (node.role === "driver" && node.audio) e.append(el("span", "mp-audio", `♪ ${node.audio.channel === "left" ? "L" : "R"}`));
-    layer.append(e); elements.set(node.id, e);
+    layer.append(e); (live ? elements : zoomElements).set(node.id, e);
   }
+  return frame;
+}
+for (const view of model.views) {
+  const tab = el("button", null, view.name); tab.dataset.identity = view.identity;
+  tab.dataset.interaction = "show"; tab.dataset.destination = view.identity;
+  actionEdges.register(view.identity, "show", view.identity);
+  $("[data-mp-tabs]").append(tab);
+  project(view, $("[data-mp-stage]"), true);
+  project(view, $("[data-mp-zoom]"), false);
 }
 Object.assign(bench, machineQuantumAndLimits([...nodes.values()]));
 actionEdges.bind($("[data-mp-actions]"));
@@ -272,8 +287,9 @@ const fmt = v => typeof v === "number" ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1
 function present() {
   document.querySelectorAll(".mp-view").forEach(v => v.hidden = v.dataset.view !== bench.view);
   document.querySelectorAll("[data-mp-tabs] button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.destination === bench.view)));
-  for (const [id, node] of nodes) {
-    const e = elements.get(id), d = node.interaction?.destination;
+  for (const [id, node] of nodes) for (const [e, live] of [[elements.get(id), true], [zoomElements.get(id), false]]) {
+    if (!e) continue;
+    const d = node.interaction?.destination;
     if (node.role === "readout") {
       const v = Number(bench.settings[node.destination]);
       e.replaceChildren(el("span", null, v.toFixed(node.decimal_digits).padStart(node.integer_digits + node.decimal_digits + 1, " ")), el("small", null, node.unit));
@@ -292,7 +308,7 @@ function present() {
       const value = of.interaction && of.interaction.type !== "patch" ? bench.settings[of.interaction.destination] : null;
       const text = of.control_positions ? `${of.label} · ${of.control_positions[Math.round(Number(value) || 0)]}` : (of.label || "");
       e.replaceChildren(el("span", null, text));
-      const control = elements.get(of.id);
+      const control = live && elements.get(of.id);
       if (control && value != null && typeof value !== "object") control.title = `${of.label}: ${fmt(value)}`;
     } else if (node.role === "connector" || node.role === "jack") {
       e.classList.toggle("plugged", bench.cables.some(c => c.from === id || c.to === id));
@@ -310,8 +326,7 @@ function present() {
 }
 const centre = node => [(node.box[0] + node.box[2]) / 2, (node.box[1] + node.box[3]) / 2];
 function drawCables() {
-  for (const view of model.views) {
-    const svg = document.querySelector(`.mp-view[data-view="${CSS.escape(view.identity)}"] svg`);
+  for (const view of model.views) for (const svg of document.querySelectorAll(`.mp-view[data-view="${CSS.escape(view.identity)}"] svg`)) {
     svg.replaceChildren();
     for (const c of bench.cables) {
       const a = nodes.get(c.from), b = nodes.get(c.to);
@@ -390,13 +405,47 @@ root.addEventListener("pointermove", event => {
   const steps = Math.trunc((drag.y - event.clientY) / 6);
   if (steps) { drag.y -= steps * 6; issue(drag.id, "adjust", nodes.get(drag.id).interaction.destination, {delta: steps}); }
 });
-const release = event => { if (drag && event.pointerId === drag.pointer) drag = null; };
+const release = event => { if (drag && event.pointerId === drag.pointer) { drag = null; zoomOff(); } };
 for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) root.addEventListener(type, release);
 root.addEventListener("wheel", event => {
   const t = target(event); if (!t || !["adjust", "select"].includes(t.dataset.interaction)) return;
   event.preventDefault();
   issue(t.dataset.identity, t.dataset.interaction, t.dataset.destination, {delta: (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 10 : 1)});
 }, {passive: false});
+// ---- the zoom: while a control is in use (hovered, focused, turned or its pad open), a large live copy of its view
+// framed on the control and its label, in the corner away from it. Its picture is the view's photograph (a copy
+// blit); the zoom panel's layer is the same projection, painted by present().
+const zoom = $("[data-mp-zoom]");
+let zoomedId = null, zoomHide = null;
+function zoomTo(id) {
+  const node = nodes.get(id); if (!node || !node.interaction || node.interaction.type === "show") return;
+  clearTimeout(zoomHide); zoomHide = null;
+  const view = model.views.find(v => v.identity === node.view);
+  // the control and whatever names or shows its state (its label, its switch pointer)
+  let [x0, y0, x1, y1] = node.box;
+  for (const other of nodes.values()) if (other.of === id && other.view === node.view) {
+    x0 = Math.min(x0, other.box[0]); y0 = Math.min(y0, other.box[1]); x1 = Math.max(x1, other.box[2]); y1 = Math.max(y1, other.box[3]);
+  }
+  zoom.hidden = false;
+  zoom.classList.toggle("left", (x0 + x1) / 2 > view.width / 2);
+  const W = zoom.clientWidth, H = zoom.clientHeight;
+  const rw = Math.max(x1 - x0, 1) * 1.8, rh = Math.max(y1 - y0, 1) * 1.8;   // a margin of the panel around them
+  const k = Math.min(W / rw, H / rh), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  for (const frame of zoom.querySelectorAll(".mp-view")) {
+    frame.hidden = frame.dataset.view !== view.identity;
+    if (frame.hidden) continue;
+    Object.assign(frame.style, {width: `${view.width * k}px`, left: `${W / 2 - cx * k}px`, top: `${H / 2 - cy * k}px`});
+  }
+  zoomedId = id;
+}
+function zoomOff(wait = 1200) {
+  clearTimeout(zoomHide);
+  zoomHide = setTimeout(() => { if (!drag && !padFor) { zoom.hidden = true; zoomedId = null; } }, wait);
+}
+root.addEventListener("pointerover", event => { const t = target(event); if (t) zoomTo(t.dataset.identity); });
+root.addEventListener("pointerout", event => { if (target(event)) zoomOff(); });   // the next control's pointerover keeps it
+root.addEventListener("focusin", event => { const t = target(event); if (t) zoomTo(t.dataset.identity); });
+root.addEventListener("focusout", () => zoomOff());
 // ---- the turn pad: a tapped dial gets four buttons over it (fast left,
 // left, right, fast right; held, each repeats), where dragging a small dial
 // with a finger is unreliable
@@ -419,6 +468,7 @@ pad.addEventListener("pointerdown", event => {
 for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) pad.addEventListener(type, stopRepeat);
 pad.addEventListener("click", event => event.stopPropagation());
 function showPad(t) {
+  zoomTo(t.dataset.identity);
   padFor?.classList.remove("turning");
   padFor = t; t.classList.add("turning"); t.parentElement.append(pad); pad.hidden = false;
   inspect(t.dataset.identity);
@@ -433,7 +483,7 @@ function showPad(t) {
   const r = pad.getBoundingClientRect();
   pad.style.marginLeft = `${Math.max(frame.left - r.left, 0) + Math.min(frame.right - r.right, 0)}px`;
 }
-function hidePad() { padFor?.classList.remove("turning"); padFor = null; pad.hidden = true; stopRepeat(); }
+function hidePad() { padFor?.classList.remove("turning"); padFor = null; pad.hidden = true; stopRepeat(); zoomOff(); }
 document.addEventListener("keydown", event => { if (event.key === "Escape") hidePad(); });
 root.addEventListener("click", event => {
   const t = target(event);
