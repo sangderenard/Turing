@@ -251,7 +251,7 @@ try {
  if(!gl)throw Error('WebGL2 is unavailable');
  if(!gl.getExtension('EXT_color_buffer_float'))throw Error('EXT_color_buffer_float is unavailable');
  const {phong,...studio}=request;
- const resolved=await resolveStudioAgentSettings({...studio,operation:'ray-payload'},{assets,defaults:defaults??undefined});
+ const resolved=await resolveStudioAgentSettings({...studio,operation:'ray-payload'},{assets,defaults:defaults??undefined,aspect:width/height});
  const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
    prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops});
  const error=gl.getError();if(error)throw Error('WebGL error '+error);
