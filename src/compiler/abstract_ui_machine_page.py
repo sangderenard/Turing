@@ -170,7 +170,15 @@ MACHINE_PAGE_CSS = """
 .mp-layer{position:absolute;inset:0}.mp-layer svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
 .mp-node{position:absolute;border-radius:4px;outline:none;container-type:size}
 .mp-node[data-interaction]{cursor:pointer}.mp-node[data-interaction]:hover,.mp-node[data-interaction]:focus-visible{box-shadow:0 0 0 2px var(--mp-accent)}
-.mp-node[data-role=control]{border-radius:50%;cursor:ns-resize}
+.mp-node[data-role=control]{border-radius:50%;cursor:ns-resize;touch-action:none}
+.mp-node.turning{box-shadow:0 0 0 2px var(--mp-accent)}
+.mp-node[data-interaction]::before{content:"";position:absolute;left:50%;top:50%;width:max(100%,24px);height:max(100%,24px);transform:translate(-50%,-50%)}
+.mp-turn{flex-wrap:wrap;justify-content:center;width:max-content;max-width:224px}.mp-turn small{flex:1 0 100%;text-align:center;font:600 11px/1.2 system-ui,sans-serif;color:var(--mp-accent)}
+.mp-turn{position:absolute;z-index:5;display:flex;gap:4px;padding:4px;background:rgba(29,27,24,.94);border:1px solid var(--mp-accent);
+  border-radius:8px;transform:translate(-50%,calc(-100% - 6px));touch-action:manipulation;white-space:nowrap}
+.mp-turn.below{transform:translate(-50%,6px)}.mp-turn[hidden]{display:none}
+.mp-turn button{min-width:40px;height:40px;padding:0 6px;font:700 20px/1 system-ui,sans-serif;color:#1d1b18;background:var(--mp-accent);
+  border:0;border-radius:6px;cursor:pointer;touch-action:manipulation;user-select:none;-webkit-user-select:none}
 .mp-node[data-role=connector],.mp-node[data-role=jack]{border-radius:50%}
 .mp-node.normalled{box-shadow:0 0 0 1px currentColor;outline:1px dashed currentColor;outline-offset:3px}
 .mp-node.patch-pending{box-shadow:0 0 0 3px var(--mp-accent),0 0 12px var(--mp-accent)}
@@ -468,9 +476,23 @@ function status(text) { $("[data-mp-status]").textContent = text; }
 
 // ---- the one event host: input mechanics resolve to (interaction, destination)
 const root = $("[data-machine-page]");
-const target = event => event.target.closest?.("[data-interaction]");
+// the control a pointer means: touch areas reach at least 24 px, so they
+// overlap on a small photograph; of those under the pointer, the nearest centre
+const target = event => {
+  const hit = event.target.closest?.("[data-interaction]");
+  if (!hit || event.clientX == null || !hit.parentElement?.classList.contains("mp-layer")) return hit;
+  let best = hit, bestD = Infinity;
+  for (const e of hit.parentElement.querySelectorAll(":scope > [data-interaction]")) {
+    const r = e.getBoundingClientRect(), reachX = Math.max(r.width, 24) / 2, reachY = Math.max(r.height, 24) / 2;
+    const dx = event.clientX - (r.left + r.width / 2), dy = event.clientY - (r.top + r.height / 2);
+    if (Math.abs(dx) > reachX || Math.abs(dy) > reachY) continue;
+    const d = Math.hypot(dx / Math.max(r.width, 1), dy / Math.max(r.height, 1));
+    if (d < bestD) { best = e; bestD = d; }
+  }
+  return best;
+};
 let drag = null;
-root.addEventListener("pointerover", event => { const t = event.target.closest?.(".mp-node"); if (t) inspect(t.dataset.identity); });
+root.addEventListener("pointerover", event => { const t = target(event) || event.target.closest?.(".mp-node"); if (t?.dataset.identity) inspect(t.dataset.identity); });
 root.addEventListener("pointerdown", event => {
   const t = target(event); if (!t || t.dataset.interaction !== "adjust") return;
   if (drag) return;                                  // one drag at a time: its pointer alone moves or ends it
@@ -488,9 +510,52 @@ root.addEventListener("wheel", event => {
   event.preventDefault();
   issue(t.dataset.identity, t.dataset.interaction, t.dataset.destination, {delta: (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 10 : 1)});
 }, {passive: false});
+// ---- the turn pad: a tapped dial gets four buttons over it (fast left,
+// left, right, fast right; held, each repeats), where dragging a small dial
+// with a finger is unreliable
+const pad = el("div", "mp-turn"); pad.hidden = true;
+for (const [glyph, delta, label] of [["«", -10, "turn left fast"], ["‹", -1, "turn left"], ["›", 1, "turn right"], ["»", 10, "turn right fast"]]) {
+  const b = el("button", null, glyph); b.type = "button"; b.dataset.delta = String(delta); b.setAttribute("aria-label", label);
+  pad.append(b);
+}
+const name = el("small"); pad.prepend(name);             // which dial the pad turns
+let padFor = null, repeat = null;
+const turn = delta => { const t = padFor; if (t) issue(t.dataset.identity, t.dataset.interaction, t.dataset.destination, {delta}); };
+const stopRepeat = () => clearTimeout(repeat);
+pad.addEventListener("pointerdown", event => {
+  const b = event.target.closest("button"); if (!b) return;
+  event.preventDefault(); event.stopPropagation();
+  try { b.setPointerCapture(event.pointerId); } catch { /* a pointer the browser no longer tracks: no capture, still a press */ }
+  const delta = Number(b.dataset.delta); stopRepeat(); turn(delta);
+  const again = wait => { repeat = setTimeout(() => { turn(delta); again(90); }, wait); };
+  again(400);
+});
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) pad.addEventListener(type, stopRepeat);
+pad.addEventListener("click", event => event.stopPropagation());
+function showPad(t) {
+  padFor?.classList.remove("turning");
+  padFor = t; t.classList.add("turning"); t.parentElement.append(pad); pad.hidden = false;
+  name.textContent = nodes.get(t.dataset.identity)?.label || t.dataset.identity.split("/").pop();
+  inspect(t.dataset.identity);
+  pad.classList.remove("below"); pad.style.marginLeft = "0px";
+  pad.style.left = `${parseFloat(t.style.left) + parseFloat(t.style.width) / 2}%`; pad.style.top = t.style.top;
+  // below the dial when above would leave the photograph; never past its sides
+  const frame = t.parentElement.getBoundingClientRect();
+  if (pad.getBoundingClientRect().top < frame.top) {
+    pad.classList.add("below"); pad.style.top = `${parseFloat(t.style.top) + parseFloat(t.style.height)}%`;
+  }
+  const r = pad.getBoundingClientRect();
+  pad.style.marginLeft = `${Math.max(frame.left - r.left, 0) + Math.min(frame.right - r.right, 0)}px`;
+}
+function hidePad() { padFor?.classList.remove("turning"); padFor = null; pad.hidden = true; stopRepeat(); }
+document.addEventListener("keydown", event => { if (event.key === "Escape") hidePad(); });
 root.addEventListener("click", event => {
-  const t = target(event); if (!t) return;
+  const t = target(event);
+  if (!t || !["adjust", "select"].includes(t.dataset.interaction)) hidePad();
+  if (!t) return;
   const type = t.dataset.interaction, id = t.dataset.identity, destination = t.dataset.destination;
+  if (type === "adjust" || type === "select") showPad(t);
+  if (type === "show") hidePad();
   if (type === "select") issue(id, type, destination, {cycle: true});
   else if (type === "patch" || type === "show") issue(id, type, destination, {});
   else if (type === "load") pickMedium(id, destination);
