@@ -52,6 +52,7 @@
 .mp-side{position:fixed;right:12px;top:56px;bottom:12px;width:300px;overflow:auto;z-index:20;display:flex;flex-direction:column;gap:12px;
   background:rgba(38,35,31,.94);border-radius:8px;padding:8px}
 .mp-side[hidden]{display:none}.mp-figures{font-size:12px;color:#b9b0a2}
+.mp-errors{font:11px/1.35 ui-monospace,monospace;color:#ff9b8a}.mp-errors[hidden]{display:none}.mp-errors li{white-space:pre-wrap;word-break:break-word;margin:0 0 6px}
 .mp-side section,.mp-side details{background:#26231f;border:1px solid #3a352e;border-radius:8px;padding:10px 12px}
 .mp-inspect h2{font-size:14px;margin:0 0 6px}.mp-inspect dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:0;font-size:12px}
 .mp-inspect dt{color:#a39a8b}.mp-inspect dd{margin:0;word-break:break-all}
@@ -73,6 +74,7 @@
     <div class="mp-zoom" data-mp-zoom hidden aria-hidden="true"></div>
     <aside class="mp-side" data-mp-diagnostics hidden>
       <section class="mp-figures" data-mp-figures></section>
+      <details class="mp-errors" data-mp-errors-box hidden open><summary>Errors <span data-mp-error-count></span></summary><ol data-mp-errors></ol></details>
       <section class="mp-inspect" data-mp-inspect><p>Point at a control, socket or drive.</p></section>
       <details class="mp-cables" open><summary>Cables</summary><ol data-mp-cables></ol></details>
       <details class="mp-actions"><summary>Registered actions</summary><div data-mp-actions></div></details>
@@ -386,6 +388,16 @@ function inspect(id) {
 function status(text) { $("[data-mp-status]").textContent = text; }
 // the diagnostic overlay: off until ` (or a click on the bench's title) turns it on; the desktop shell's is the same
 function diagnose(text) { $("[data-mp-figures]").textContent = text; }
+// every error the page or its workers raise, newest first, kept in the diagnostics (any browser, no developer tools)
+const errors = [];
+function problem(source, error) {
+  const text = String(error?.stack || error?.message || error).split("\n").slice(0, 4).join("\n");
+  errors.unshift(`${new Date().toLocaleTimeString()} ${source}: ${text}`); errors.length = Math.min(errors.length, 30);
+  const list = $("[data-mp-errors]"); list.replaceChildren(...errors.map(e => Object.assign(document.createElement("li"), {textContent: e})));
+  $("[data-mp-errors-box]").hidden = false; $("[data-mp-error-count]").textContent = `(${errors.length})`;
+}
+addEventListener("error", e => problem("page", e.error || `${e.message} (${e.filename}:${e.lineno})`));
+addEventListener("unhandledrejection", e => problem("page", e.reason));
 const toggleDiagnostics = () => { const d = $("[data-mp-diagnostics]"); d.hidden = !d.hidden; };
 $("[data-mp-title]").addEventListener("click", toggleDiagnostics);
 document.addEventListener("keydown", event => { if (event.key === "`") toggleDiagnostics(); });
@@ -513,9 +525,9 @@ function pickMedium(id, destination) {
   input.click();
 }
 // ---- the page as a runtime sees it (model.runtime: an ES module's attach(page))
-const page = {model, bench, nodes, present, status, diagnose, media: new Map(), listeners: []};
+const page = {model, bench, nodes, present, status, diagnose, problem, media: new Map(), listeners: []};
 present();
-if (model.runtime) import(new URL(model.runtime, document.baseURI).href).then(m => m.attach(page)).catch(err => status(`runtime: ${err.message}`));
+if (model.runtime) import(new URL(model.runtime, document.baseURI).href).then(m => m.attach(page)).catch(err => { problem("runtime", err); status(`runtime: ${err.message}`); });
 diagnose(`${nodes.size} regions · ${Object.keys(bench.settings).length} settings · ${bench.cables.length} cables`);
 
 </script>
