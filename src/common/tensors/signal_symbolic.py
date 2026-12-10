@@ -433,6 +433,12 @@ def constant_rational(name: str, digits: int = 64) -> Fraction:
         return (2 * _atanh_rational(
                     Fraction(3, 7), _series_order(Fraction(3, 7), digits)
                 ) + 2 * constant_rational("ln2", digits))
+    if name == "ln4_3":
+        # ln(4/3) = 2*atanh(1/7): the restore of log's 3/4 scaling
+        # (WideExpansionEmitter._log_one_limb). 1/7 gains 1.7 digits a term.
+        return 2 * _atanh_rational(
+            Fraction(1, 7), _series_order(Fraction(1, 7), digits)
+        )
     raise KeyError(f"no derivation for constant {name!r}")
 
 

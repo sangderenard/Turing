@@ -269,3 +269,13 @@ def test_deploy_contract_routes_compute_mode_math_to_the_cores(tmp_path, lane):
     got = lane(tmp_path / "large", exp_only)(x=709.0, y=-1.0)
     want = _weighted([_rounded(mpmath.exp, value) for value in (709.0, -1.0, 0.75)])
     assert abs(got - want) <= 2 * math.ulp(want)
+    # log at 1 limb: the exponent read from the bits (``_bit_binade``) and
+    # the 3/4 split above m = 1.25; 1.4 sits in that upper range and
+    # 3e-310 is subnormal (the 2**600 lift).
+    with scoped_work_contract(PRESETS["deploy"]):
+        log_only = _lower(_program("np.log(a)"), mode="compute")
+    run = lane(tmp_path / "log", log_only)
+    for x, y in ((1.4, 3e-310), (1e300, 0.8)):
+        got = run(x=x, y=y)
+        want = _weighted([_rounded(mpmath.log, value) for value in (x, y, 0.75)])
+        assert abs(got - want) <= 4 * math.ulp(want)

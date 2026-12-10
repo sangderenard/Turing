@@ -51,6 +51,9 @@ _INEXACT_EXPONENTS = (0.5, -0.5, -2.0)
 # |exponent| 19/2, the largest a measured law produces (a series in
 # s/sqrt(2(1+c)) to the ninth power, inlined, engine_toy crt_scope_law).
 _MAX_HALF_INTEGER_EXPONENT = 9.5
+# Whole-number exponents spelled as multiplication under ``whole_powers``:
+# the scalar Wasm lane's own bound (``ssa_wasm_backend._MAX_UNROLLED_POWER``).
+_MAX_UNROLLED_POWER = 8
 
 
 def _half_integer(exponent) -> bool:
@@ -94,7 +97,9 @@ def _constant_value(instruction) -> float | None:
     return float(payload)
 
 
-def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict:
+def reduce_constant_exponent_pow(
+    functions, inexact: bool | None = None, *, whole_powers: bool = False,
+) -> dict:
     """Rewrite ``Pow(x, Const c)`` to cheaper exact primitives, in place.
 
     ``functions`` is a mapping of name -> repository SSA ``Function``.
@@ -103,6 +108,11 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
     ``TURING_POW_INEXACT`` variable as an override), so no flag threads
     through the compile entry points. Returns a count per rewrite kind, for
     logging and for tests.
+
+    ``whole_powers`` (with ``inexact``) also spells a whole-number exponent
+    ``3 <= |n| <= _MAX_UNROLLED_POWER`` as left-to-right multiplication (and
+    1 over it for a negative one), as the scalar Wasm lane spells it; one
+    rounding per multiply instead of the correctly rounded pow core.
     """
 
     if inexact is None:
@@ -124,7 +134,8 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
             dtype="float64", shape=(), stage=PRECISION_IDENTITIES,
         ), dtype="float64")
 
-    counts = {"pow_to_mul": 0, "pow_to_reciprocal": 0, "pow_to_sqrt": 0, "pow_half_integer": 0}
+    counts = {"pow_to_mul": 0, "pow_to_reciprocal": 0, "pow_to_sqrt": 0, "pow_half_integer": 0,
+              "pow_whole": 0}
 
     for function in functions.values():
         # Exponent constants live in the same function as their Pow; ids are
@@ -172,12 +183,47 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
                     and instruction.res is not None
                 ):
                     exponent = constants.get(int(instruction.args[1].id))
-                if exponent is None or not (exponent in allowed or (inexact and _half_integer(exponent))):
+                whole = (
+                    whole_powers and inexact and exponent is not None
+                    and float(exponent).is_integer()
+                    and 3 <= abs(int(exponent)) <= _MAX_UNROLLED_POWER
+                )
+                if exponent is None or not (
+                    exponent in allowed or whole
+                    or (inexact and _half_integer(exponent))
+                ):
                     rewritten.append(instruction)
                     continue
 
                 base = instruction.args[0]
                 attributes = stripped(instruction)
+                if whole:
+                    # Program: the CRT optics law's x**4, x**6, b**3 as
+                    # AbstractTensor ops under deploy (2026-12-09). Wrong
+                    # record: each became the 2-limb pow core, inlined per
+                    # element: a 2.2 MB batch module (Math.pow's: 12 KB) that
+                    # V8 refuses ("local count too large"). Rule (owner:
+                    # option 1): a whole-number power is repeated
+                    # multiplication, left to right, as the scalar Wasm lane
+                    # spells it (``ssa_wasm_backend._MAX_UNROLLED_POWER``).
+                    value = base
+                    steps = abs(int(exponent)) - 1
+                    for step in range(steps):
+                        if step == steps - 1 and exponent > 0:
+                            rewritten.append(dataclasses.replace(
+                                instruction, op="Mul", args=[value, base],
+                                attributes=attributes))
+                            break
+                        product = fresh(function, value, base)
+                        rewritten.append(Instr("Mul", [value, base], product,
+                                               attributes=dict(attributes)))
+                        value = product
+                    if exponent < 0:
+                        rewritten.append(dataclasses.replace(
+                            instruction, op="Div", args=[unit(base), value],
+                            attributes=attributes))
+                    counts["pow_whole"] += 1
+                    continue
                 if exponent not in allowed:
                     # x**(k + 1/2) = Sqrt(x) * x * ... * x (k times); a
                     # negative exponent is 1 over that. One square root and
@@ -1195,6 +1241,17 @@ def lower_transcendentals_to_signal_cores(
                 str(function.name), {},
             )
             counted[elementwise] = counted.get(elementwise, 0) + 1
+        if str(function.name) in receipt["elementwise"]:
+            # Program: the CRT optics law's ``b**2``, ``x**4``,
+            # ``I**Rational(3, 2)`` as AbstractTensor ops under deploy
+            # (2026-12-09). Wrong record: once scalarized here, each was
+            # sent straight to the general pow core, though the shell lowers
+            # a scalar ``Pow`` by a constant through
+            # ``reduce_constant_exponent_pow`` first. Rule: the element ops
+            # take the same reductions, in the same order, before the cores.
+            reduce_constant_exponent_pow(
+                {function.name: function}, whole_powers=True,
+            )
         while True:
             site = next(
                 (
@@ -3795,6 +3852,13 @@ class WideExpansionEmitter:
 
         put = self.put
         constant = self.scalar_constant
+        # A NaN count (exp of NaN) takes factors of 1: converting NaN to an
+        # integer traps in Wasm (``i64.trunc_f64_s``) and is undefined in C
+        # and LLVM. The value being scaled is NaN already and stays NaN.
+        # Measured: the CRT optics core trapped on a NaN row (2026-12-09).
+        count = self.select(
+            self.compare("Eq", count, count), count, constant(0.0, like),
+        )
         shifter = constant(INTEGER_SHIFTER, like)
         half = put("Sub", (put("Add", (
             put("Mul", (count, constant(0.5, like)), count), shifter,
@@ -4084,13 +4148,22 @@ class WideExpansionEmitter:
     def _log_one_limb(self, x):
         """log of one double at one limb: faithful, measured within 1.5 ulp.
 
-        ``log_expansion``'s ladder: ``x = m * 2**e`` exactly, ``m - 1``
-        directly near 1 (exact by Sterbenz), otherwise two square roots and
-        the core scaled by 4. The roots and the ``e*ln2`` restore keep 2
-        limbs and are collapsed once: at 1 limb a root's rounding,
-        amplified by the 4, measured 29 ulp. The log1p proof core runs at
-        1 limb. Measured on 20,000 arguments over the whole positive range
-        against mpmath: worst 1.5 ulp, 89% correctly rounded (2026-12-09).
+        ``x = m * 2**e`` exactly with ``m`` in ``[0.75, 1.5)``. Near 1
+        (``m <= 1.25``) the log1p core takes ``m - 1`` directly (exact by
+        Sterbenz), so ``log(1 - 2**-53)`` keeps every bit. Above, ``m``
+        is scaled by 3/4 exactly as the two-sum ``m - m/4 = hi + lo``;
+        ``hi - 1`` is exact by Sterbenz and lies in ``(-1/16, 1/8]``,
+        inside the core's radius, and
+        ``log(m) = log1p(hi - 1) + lo/hi + log(4/3)`` (``lo/hi`` is the
+        first-order term of ``log1p``; its square is below ``2**-100``).
+        The restore is carried in 2 limbs and collapsed once.
+
+        Program: the CRT aluminium law's two logs a row under deploy on
+        the Wasm module lane (2026-12-10). Wrong record: two 2-limb square
+        roots (about 70 of the core's 95 ns; ``Math.log``: 4.7) and a
+        20-step binade ladder (about 15) reduced the upper range. Rule:
+        the 3/4 scale above, and under the ``bits`` spelling the exponent
+        read from the double's bits (``_bit_binade``).
         """
 
         from ..common.tensors.signal_symbolic import constant_limbs
@@ -4098,38 +4171,112 @@ class WideExpansionEmitter:
         put = self.put
         constant = self.scalar_constant
         zero = constant(0.0, x)
-        exponent, factors = self.binade(x)
-        mantissa = self.scale_by_factors(x, factors)
-        near = self.compare("Le", mantissa, constant(1.25, x))
-        direct = put("Sub", (mantissa, constant(1.0, x)), mantissa)
-        reduced = self.sqrt_expansion(
-            self.sqrt_expansion([mantissa, zero], 2), 2,
-        )
-        rooted = self.sum_expansion(self.add_expansions(
-            reduced, [constant(-1.0, x), zero], 2,
-        ))
-        offset = self.select(near, direct, rooted)
-        core = self.proof_core("log1p", [offset], 1)[0]
-        core = put("Mul", (
-            core, self.select(near, constant(1.0, x), constant(4.0, x)),
-        ), core)
-        ln2_parts = self.constant_expansion(
-            constant_limbs("ln2", 2, element=self.element), x,
-        )
-        result = self.sum_expansion(self.add_expansions(
-            [core, zero], self.multiply_expansions(ln2_parts, [exponent], 2), 2,
-        ))
+        one = constant(1.0, x)
         infinity = constant(float("inf"), x)
+        # Positive finite arguments only reach the reduction; the others
+        # take their IEEE value below, and must not reach a conversion
+        # that traps (a NaN or negative bit pattern).
+        safe = self.select(
+            self.compare("Lt", x, infinity),
+            self.select(self.compare("Gt", x, zero), x, one),
+            one,
+        )
+        if active_power_of_two_spelling() == "bits":
+            exponent, mantissa = self._bit_binade(safe)
+        else:
+            exponent, factors = self.binade(safe)
+            mantissa = self.scale_by_factors(safe, factors)
+        near = self.compare("Le", mantissa, constant(1.25, x))
+        direct = put("Sub", (mantissa, one), mantissa)
+        quarter = put("Mul", (mantissa, constant(0.25, x)), mantissa)
+        high, low = self.two_sum(
+            mantissa, put("Neg", (quarter,), quarter),
+        )
+        offset = self.select(near, direct, put("Sub", (high, one), high))
+        tail = self.select(near, zero, put("Div", (low, high), low))
+        core = self.proof_core("log1p", [offset], 1)[0]
+        # Restore: e*ln2_hi is exact (Cody-Waite, 42-bit head), so two
+        # two-sums carry the large terms exactly and every small term
+        # (ln2's tail, ln(4/3)'s tail, lo/hi) lands in one correction.
+        ln2_high, ln2_low = _ln2_cody_waite()
+        quarter_high, quarter_low = constant_limbs("ln4_3", 2, element=self.element)
+        scaled = put("Mul", (exponent, constant(ln2_high, x)), exponent)
+        first, first_error = self.two_sum(
+            scaled, self.select(near, zero, constant(quarter_high, x)),
+        )
+        second, second_error = self.two_sum(first, core)
+        correction = put("Add", (
+            put("Add", (first_error, second_error), first_error),
+            put("Add", (
+                put("Mul", (exponent, constant(ln2_low, x)), exponent),
+                put("Add", (
+                    tail, self.select(near, zero, constant(quarter_low, x)),
+                ), tail),
+            ), tail),
+        ), first_error)
+        result = put("Add", (second, correction), second)
         return [self.select(
-            self.compare("Eq", x, infinity), infinity,
+            self.compare("Eq", x, x),
             self.select(
-                self.compare("Eq", x, zero), put("Neg", (infinity,), infinity),
+                self.compare("Eq", x, infinity), infinity,
                 self.select(
-                    self.compare("Lt", x, zero), constant(float("nan"), x),
-                    result,
+                    self.compare("Eq", x, zero), put("Neg", (infinity,), infinity),
+                    self.select(
+                        self.compare("Lt", x, zero), constant(float("nan"), x),
+                        result,
+                    ),
                 ),
             ),
+            x,
         )]
+
+    def _bit_binade(self, positive):
+        """``(e, m)`` with ``positive = m * 2**e`` exactly, ``m`` in ``[0.75, 1.5)``.
+
+        For a positive finite double only. Subnormals are first lifted by
+        ``2**600`` (exact). The biased exponent is read from the bits:
+        ``floor(float(bits) * 2**-52)``. The int64-to-double conversion can
+        round a mantissa field near all ones up into the next binade; then
+        ``m`` lands just below 1, which the range above still holds.
+        ``m = positive * 2**-e`` through ``power_of_two_bit_factors`` is
+        exact (``m`` is normal), and a last halving above 1.5 centres it.
+        """
+
+        put = self.put
+        constant = self.scalar_constant
+        like = positive
+        zero = constant(0.0, like)
+        tiny = self.compare("Lt", positive, constant(2.0 ** -1000, like))
+        lifted = put("Mul", (
+            positive, self.select(tiny, constant(2.0 ** 600, like), constant(1.0, like)),
+        ), positive)
+        word = self.reinterpret(
+            "BitCast", lifted, "int64", {"llvm_opcode": "bitcast"},
+        )
+        bits = self.reinterpret(
+            "SiToFp", word, str(like.dtype), {"llvm_opcode": "sitofp"},
+        )
+        biased = put("Floor", (
+            put("Mul", (bits, constant(2.0 ** -52, like)), bits),
+        ), bits)
+        exponent = put("Sub", (biased, constant(1023.0, like)), biased)
+        mantissa = self.scale_by_factors(
+            lifted,
+            self.power_of_two_bit_factors(
+                put("Neg", (exponent,), exponent), like,
+            ),
+        )
+        high = self.compare("Ge", mantissa, constant(1.5, like))
+        mantissa = put("Mul", (
+            mantissa, self.select(high, constant(0.5, like), constant(1.0, like)),
+        ), mantissa)
+        exponent = put("Add", (
+            exponent, self.select(high, constant(1.0, like), zero),
+        ), exponent)
+        exponent = put("Sub", (
+            exponent, self.select(tiny, constant(600.0, like), zero),
+        ), exponent)
+        return exponent, mantissa
 
     def exp_overflow_predicate(self, source, result):
         """True where Python's ``math.exp`` raises ``OverflowError``.
