@@ -20,23 +20,47 @@ def declared_exports():
             and isinstance(item.value, str)}
 
 
+def studio_module_graph():
+    pending = [WEB / "marble_studio.js"]
+    seen = set()
+    while pending:
+        path = pending.pop().resolve()
+        name = path.relative_to(WEB.resolve()).as_posix()
+        if name in seen or name in GENERATED:
+            continue
+        seen.add(name)
+        assert path.is_file(), name
+        for spec in IMPORT.findall(path.read_text(encoding="utf-8")):
+            dependency = path.parent / spec.split("?", 1)[0]
+            if dependency.suffix == ".js":
+                pending.append(dependency)
+    return seen
+
+
+def published_product_files():
+    tree = ast.parse((ROOT / "tools/publish_marble_studio_product.py").read_text(encoding="utf-8"))
+    names = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id == "MODULES":
+                names.update(node.value.func.value.value.split())
+            elif node.targets[0].id == "NOTICES":
+                names.update(item.value for item in node.value.elts)
+    return names
+
+
 class StudioWebExports(unittest.TestCase):
     def test_studio_module_graph_is_exported(self):
-        pending = [WEB / "marble_studio.js"]
-        seen = set()
-        while pending:
-            path = pending.pop().resolve()
-            name = path.relative_to(WEB.resolve()).as_posix()
-            if name in seen or name in GENERATED:
-                continue
-            seen.add(name)
-            self.assertTrue(path.is_file(), name)
-            for spec in IMPORT.findall(path.read_text(encoding="utf-8")):
-                dependency = path.parent / spec.split("?", 1)[0]
-                if dependency.suffix == ".js":
-                    pending.append(dependency)
+        seen = studio_module_graph()
         self.assertFalse(seen - declared_exports(),
                          "Unpublished Studio imports: " + str(sorted(seen - declared_exports())))
+
+    def test_studio_module_graph_is_in_the_published_product(self):
+        # tools/publish_marble_studio_product.py copies a fixed list; a module missing there 404s in the product.
+        published = published_product_files()
+        missing = studio_module_graph() - published
+        self.assertFalse(missing, "Studio imports missing from the published product: " + str(sorted(missing)))
+        self.assertIn("MEDIABUNNY_LICENSE.txt", published)
 
     def test_light_table_modules_are_exported(self):
         self.assertTrue({"marble_optics_station.js", "marble_table_setup_view.js"} <= declared_exports())
