@@ -6540,6 +6540,20 @@ def outstanding_region_value_obligations(graph: Any) -> tuple[int, ...]:
     )
 
 
+#: Element class -> storage dtype of a scalar sequence's region value.  A
+#: ``str`` element is its interned token (``ir_string_interning``: fnv1a-64,
+#: content-addressed), stored ``int64`` as ``authored_parameter_abi`` and the
+#: ProgramABI already declare it.  Program: ``reasons: list[str] = []``
+#: appended, then ``tuple(reasons)`` / ``reasons.clear()`` under a branch
+#: (dt_controller's ``step_with_dt_control_used``).  Wrong record: a string
+#: list was an opaque handle, and copying or clearing it under a branch
+#: refused in final concordance.  Rule: a list of strings is a list of int64
+#: tokens, lowered as ``list[int]`` is.
+_SCALAR_SEQUENCE_ELEMENT_DTYPES = {
+    "int": "int64", "float": "float64", "bool": "bool", "str": "int64",
+}
+
+
 def _build_shell_hierarchy_plan(
     shell: Any,
     _memo: dict[int, PlanClosure] | None = None,
@@ -9206,11 +9220,10 @@ def _build_shell_hierarchy_plan(
                 and attributes.get("aggregate_kind") is None
                 and str(attributes.get("result_class_ref") or "") == "builtins.list"
                 and str(attributes.get("sequence_element_class_ref") or "")
-                .removeprefix("builtins.") in {"int", "float", "bool"}
+                .removeprefix("builtins.") in _SCALAR_SEQUENCE_ELEMENT_DTYPES
             ):
-                return (record[0], record[1], {
-                    "int": "int64", "float": "float64", "bool": "bool",
-                }[str(attributes["sequence_element_class_ref"])
+                return (record[0], record[1], _SCALAR_SEQUENCE_ELEMENT_DTYPES[
+                    str(attributes["sequence_element_class_ref"])
                   .removeprefix("builtins.")]), _dtype_producer_cells(
                     graph, int(value_id),
                     attributes.get("sequence_element_annotation_cell"),
@@ -9230,12 +9243,10 @@ def _build_shell_hierarchy_plan(
             # for this very node), so a ``str`` row is int64.
             if attributes.get("aggregate_kind") in {"list", "tuple"} and (
                 str(attributes.get("sequence_element_class_ref") or "")
-                .removeprefix("builtins.") in {"int", "float", "bool", "str"}
+                .removeprefix("builtins.") in _SCALAR_SEQUENCE_ELEMENT_DTYPES
             ):
-                return (record[0], record[1], {
-                    "int": "int64", "float": "float64", "bool": "bool",
-                    "str": "int64",
-                }[str(attributes["sequence_element_class_ref"])
+                return (record[0], record[1], _SCALAR_SEQUENCE_ELEMENT_DTYPES[
+                    str(attributes["sequence_element_class_ref"])
                   .removeprefix("builtins.")]), _dtype_producer_cells(
                     graph, int(value_id),
                     *(attributes.get("callsite_sequence_element_class_cells")
