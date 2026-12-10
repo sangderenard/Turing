@@ -20,41 +20,6 @@
  },
  "steps": [
   {
-   "placement": "tone_ch1",
-   "module": "crt_tone_source",
-   "stage": "oscillator",
-   "key": "crt_tone_source.oscillator",
-   "run": "sample"
-  },
-  {
-   "placement": "tone_ch2",
-   "module": "crt_tone_source",
-   "stage": "oscillator",
-   "key": "crt_tone_source.oscillator",
-   "run": "sample"
-  },
-  {
-   "placement": "sampler",
-   "module": "crt_sampler",
-   "stage": "sampler",
-   "key": "crt_sampler.sampler",
-   "run": "sample"
-  },
-  {
-   "placement": "ab",
-   "module": "crt_ab_switch",
-   "stage": "ab_switch",
-   "key": "crt_ab_switch.ab_switch",
-   "run": "sample"
-  },
-  {
-   "placement": "raster",
-   "module": "crt_raster_source",
-   "stage": "raster_scan",
-   "key": "crt_raster_source.raster_scan",
-   "run": "sample"
-  },
-  {
    "placement": "scope",
    "module": "crt_scope_board",
    "stage": "crt_timebase",
@@ -144,6 +109,41 @@
    "stage": "crt_phosphor",
    "key": "crt_screen.crt_phosphor",
    "run": "texel"
+  },
+  {
+   "placement": "raster",
+   "module": "crt_raster_source",
+   "stage": "raster_scan",
+   "key": "crt_raster_source.raster_scan",
+   "run": "sample"
+  },
+  {
+   "placement": "tone_ch1",
+   "module": "crt_tone_source",
+   "stage": "oscillator",
+   "key": "crt_tone_source.oscillator",
+   "run": "sample"
+  },
+  {
+   "placement": "tone_ch2",
+   "module": "crt_tone_source",
+   "stage": "oscillator",
+   "key": "crt_tone_source.oscillator",
+   "run": "sample"
+  },
+  {
+   "placement": "ab",
+   "module": "crt_ab_switch",
+   "stage": "ab_switch",
+   "key": "crt_ab_switch.ab_switch",
+   "run": "sample"
+  },
+  {
+   "placement": "sampler",
+   "module": "crt_sampler",
+   "stage": "sampler",
+   "key": "crt_sampler.sampler",
+   "run": "sample"
   },
   {
    "placement": "speaker_left",
@@ -655,11 +655,7 @@
    "placement": "raster",
    "setting": "frame_store",
    "kind": "image",
-   "sets": {},
-   "start": {
-    "module": "crt_raster_source",
-    "file": "test_card.png"
-   }
+   "sets": {}
   },
   "sampler/sample": {
    "placement": "sampler",
@@ -735,7 +731,6 @@
     "stages": [
      {
       "stage": "crt_timebase",
-      "law": "engine_toy/crt_scope_board.py",
       "rows": "sample",
       "recurrence": true,
       "file": "stages/crt_scope_board.crt_timebase.wasm",
@@ -817,11 +812,11 @@
        ]
       ],
       "bytes": 864,
-      "sha256": "7af714645c00b01737feb74258452a46f51a6e6dd2449f83212b3ab6861e4507"
+      "sha256": "7af714645c00b01737feb74258452a46f51a6e6dd2449f83212b3ab6861e4507",
+      "law": "laws/crt-oscilloscope/crt_scope_board.crt_timebase.srepr"
      },
      {
       "stage": "crt_supply",
-      "law": "engine_toy/crt_emitter.py",
       "rows": "sample",
       "recurrence": true,
       "file": "stages/crt_emitter.crt_supply.wasm",
@@ -907,11 +902,11 @@
        ]
       ],
       "bytes": 3088,
-      "sha256": "afc0458313eef631ea5672e179a3e282c5d3a563f8e918e10bcf657039f3d5e9"
+      "sha256": "afc0458313eef631ea5672e179a3e282c5d3a563f8e918e10bcf657039f3d5e9",
+      "law": "laws/crt-oscilloscope/crt_emitter.crt_supply.srepr"
      },
      {
       "stage": "crt_optics",
-      "law": "engine_toy/crt_emitter.py",
       "rows": "sample",
       "recurrence": false,
       "file": "stages/crt_emitter.crt_optics.wasm",
@@ -1000,11 +995,11 @@
        "rows": 1024,
        "bytes": 19598,
        "sha256": "efc0a85bccb7509d699bf6d8cfaa262794bf3115a77c8ff9d101804c06db4b78"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_emitter.crt_optics.srepr"
      },
      {
       "stage": "crt_amplifiers",
-      "law": "engine_toy/crt_scope_board.py",
       "rows": "sample",
       "recurrence": true,
       "file": "stages/crt_scope_board.crt_amplifiers.wasm",
@@ -1114,11 +1109,11 @@
        ]
       ],
       "bytes": 159369,
-      "sha256": "2d8520dcc40385c39aa961a7b98ec20c5f202a1f7a5857d6b21efab06fb3aaa1"
+      "sha256": "2d8520dcc40385c39aa961a7b98ec20c5f202a1f7a5857d6b21efab06fb3aaa1",
+      "law": "laws/crt-oscilloscope/crt_scope_board.crt_amplifiers.srepr"
      },
      {
       "stage": "crt_y_plates",
-      "law": "engine_toy/crt_plates.py",
       "rows": "sample",
       "recurrence": false,
       "file": "stages/crt_plates.crt_y_plates.wasm",
@@ -1183,11 +1178,11 @@
        "rows": 1024,
        "bytes": 24429,
        "sha256": "347cf5da486d0c1bcdbdcfba4e958b08a6c2226cc88f6165ec8c80eafe04322d"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_plates.crt_y_plates.srepr"
      },
      {
       "stage": "crt_x_plates",
-      "law": "engine_toy/crt_plates.py",
       "rows": "sample",
       "recurrence": false,
       "file": "stages/crt_plates.crt_x_plates.wasm",
@@ -1264,11 +1259,11 @@
        "rows": 1024,
        "bytes": 21459,
        "sha256": "45f97ecee17de2091228a78fc400de3b5d1d3a1fe880b29278c26ed8dc9e02e9"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_plates.crt_x_plates.srepr"
      },
      {
       "stage": "crt_flight",
-      "law": "engine_toy/crt_envelope.py",
       "rows": "sample",
       "recurrence": false,
       "file": "stages/crt_envelope.crt_flight.wasm",
@@ -1337,11 +1332,11 @@
        "rows": 1024,
        "bytes": 9300,
        "sha256": "3941552ef19d14eac9d78f091b67c8bea5953d3a75ab811b68b9a8f8afd4b93f"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_envelope.crt_flight.srepr"
      },
      {
       "stage": "crt_hit",
-      "law": "engine_toy/crt_envelope.py",
       "rows": "sample",
       "recurrence": false,
       "file": "stages/crt_envelope.crt_hit.wasm",
@@ -1438,11 +1433,11 @@
        "rows": 1024,
        "bytes": 5176,
        "sha256": "01085e4bc7fc44fa080dee1799877eb0535aaa20d5c25b467287460f46dfe5f4"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_envelope.crt_hit.srepr"
      },
      {
       "stage": "crt_landing",
-      "law": "engine_toy/crt_envelope.py",
       "rows": "sample",
       "recurrence": false,
       "file": "stages/crt_envelope.crt_landing.wasm",
@@ -1583,11 +1578,11 @@
        "rows": 1024,
        "bytes": 9062,
        "sha256": "06e4a40ca98ad93b6bb728f85e89baee27d65a6da466fed8bb0b577647d7cd18"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_envelope.crt_landing.srepr"
      },
      {
       "stage": "crt_aluminium",
-      "law": "engine_toy/crt_envelope.py",
       "rows": "sample",
       "recurrence": false,
       "file": "stages/crt_envelope.crt_aluminium.wasm",
@@ -1644,11 +1639,11 @@
        "rows": 1024,
        "bytes": 10898,
        "sha256": "5dab72d497802d1b2163df0f3b33a1a2dcf663f59dc76a205710f8213dd5ec01"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_envelope.crt_aluminium.srepr"
      },
      {
       "stage": "crt_spot",
-      "law": "engine_toy/crt_envelope.py",
       "rows": "sample",
       "recurrence": false,
       "file": "stages/crt_envelope.crt_spot.wasm",
@@ -1701,11 +1696,11 @@
        "rows": 1024,
        "bytes": 5388,
        "sha256": "b8ec5e9a004b77d4db2806f0735062852c01fb60aae48221f1ef8ad612aead77"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_envelope.crt_spot.srepr"
      },
      {
       "stage": "crt_texel",
-      "law": "engine_toy/crt_screen.py",
       "rows": "texel",
       "recurrence": false,
       "file": "stages/crt_screen.crt_texel.wasm",
@@ -1778,11 +1773,11 @@
        "rows": 1024,
        "bytes": 36202,
        "sha256": "f1fc7f776baf003745f59c4dcfc39bfea6f2f389e18437a084c618fda22d0cf6"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_screen.crt_texel.srepr"
      },
      {
       "stage": "crt_phosphor",
-      "law": "engine_toy/crt_screen.py",
       "rows": "texel",
       "recurrence": false,
       "file": "stages/crt_screen.crt_phosphor.wasm",
@@ -1867,7 +1862,8 @@
        "rows": 4096,
        "bytes": 9369,
        "sha256": "ffa3438380a814c8002029d99d932e52a817c86ae27eed8aef61e3abb60f705c"
-      }
+      },
+      "law": "laws/crt-oscilloscope/crt_screen.crt_phosphor.srepr"
      }
     ]
    },
@@ -2045,317 +2041,8 @@
   }
  ],
  "compiled": {
-  "crt_tone_source.oscillator": {
-   "stage": "oscillator",
-   "law": "engine_toy/crt_tone_source.py",
-   "rows": "sample",
-   "recurrence": true,
-   "file": "stages/crt_tone_source.oscillator.wasm",
-   "entry": "oscillator",
-   "inputs": [
-    [
-     "am_depth",
-     0
-    ],
-    [
-     "am_input",
-     8
-    ],
-    [
-     "amplitude",
-     16
-    ],
-    [
-     "dt",
-     24
-    ],
-    [
-     "fm_deviation",
-     32
-    ],
-    [
-     "fm_input",
-     40
-    ],
-    [
-     "frequency",
-     48
-    ],
-    [
-     "phase",
-     56
-    ],
-    [
-     "sync_level",
-     64
-    ],
-    [
-     "waveform",
-     72
-    ]
-   ],
-   "outputs": [
-    [
-     "output_next",
-     80
-    ],
-    [
-     "sync_next",
-     88
-    ],
-    [
-     "phase_next",
-     96
-    ]
-   ],
-   "bytes": 155841,
-   "sha256": "b9c591e2384857d84e3e6fb570d95e5a8a8e76ea99d7c66f02f89d3ef6df5c0f"
-  },
-  "crt_sampler.sampler": {
-   "stage": "sampler",
-   "law": "engine_toy/crt_sampler.py",
-   "rows": "sample",
-   "recurrence": true,
-   "file": "stages/crt_sampler.sampler.wasm",
-   "entry": "sampler",
-   "inputs": [
-    [
-     "am_depth",
-     0
-    ],
-    [
-     "am_left",
-     8
-    ],
-    [
-     "am_right",
-     16
-    ],
-    [
-     "dt",
-     24
-    ],
-    [
-     "fm_depth",
-     32
-    ],
-    [
-     "fm_left",
-     40
-    ],
-    [
-     "fm_right",
-     48
-    ],
-    [
-     "left_sample",
-     56
-    ],
-    [
-     "length",
-     64
-    ],
-    [
-     "level",
-     72
-    ],
-    [
-     "play",
-     80
-    ],
-    [
-     "position_left",
-     88
-    ],
-    [
-     "position_right",
-     96
-    ],
-    [
-     "right_sample",
-     104
-    ]
-   ],
-   "outputs": [
-    [
-     "left_next",
-     112
-    ],
-    [
-     "right_next",
-     120
-    ],
-    [
-     "position_left_next",
-     128
-    ],
-    [
-     "position_right_next",
-     136
-    ]
-   ],
-   "bytes": 635,
-   "sha256": "3cf82fa284ff14da6d349e26987231e23dd31c27a1a29cbc7560151abc886c74"
-  },
-  "crt_ab_switch.ab_switch": {
-   "stage": "ab_switch",
-   "law": "engine_toy/crt_ab_switch.py",
-   "rows": "sample",
-   "recurrence": true,
-   "file": "stages/crt_ab_switch.ab_switch.wasm",
-   "entry": "ab_switch",
-   "inputs": [
-    [
-     "in_a_1",
-     0
-    ],
-    [
-     "in_a_2",
-     8
-    ],
-    [
-     "in_b_1",
-     16
-    ],
-    [
-     "in_b_2",
-     24
-    ],
-    [
-     "select_1",
-     32
-    ],
-    [
-     "select_2",
-     40
-    ]
-   ],
-   "outputs": [
-    [
-     "out_1",
-     48
-    ],
-    [
-     "out_2",
-     56
-    ]
-   ],
-   "bytes": 203,
-   "sha256": "30094bbde79e2c958eceb09fe1008fd708383b293f961c18688fb939c9be9ee7"
-  },
-  "crt_raster_source.raster_scan": {
-   "stage": "raster_scan",
-   "law": "engine_toy/crt_raster_source.py",
-   "rows": "sample",
-   "recurrence": true,
-   "file": "stages/crt_raster_source.raster_scan.wasm",
-   "entry": "raster_scan",
-   "inputs": [
-    [
-     "dt",
-     0
-    ],
-    [
-     "raster_h_retrace",
-     8
-    ],
-    [
-     "raster_line",
-     16
-    ],
-    [
-     "raster_lines",
-     24
-    ],
-    [
-     "raster_pixel",
-     32
-    ],
-    [
-     "raster_pixel_rate",
-     40
-    ],
-    [
-     "raster_pixels",
-     48
-    ],
-    [
-     "raster_scan",
-     56
-    ],
-    [
-     "raster_sync_level",
-     64
-    ],
-    [
-     "raster_v_retrace",
-     72
-    ],
-    [
-     "raster_video",
-     80
-    ],
-    [
-     "raster_x_amplitude",
-     88
-    ],
-    [
-     "raster_x_input",
-     96
-    ],
-    [
-     "raster_y_amplitude",
-     104
-    ],
-    [
-     "raster_y_input",
-     112
-    ],
-    [
-     "raster_z_black",
-     120
-    ],
-    [
-     "raster_z_blank",
-     128
-    ],
-    [
-     "raster_z_white",
-     136
-    ]
-   ],
-   "outputs": [
-    [
-     "raster_x_next",
-     144
-    ],
-    [
-     "raster_y_next",
-     152
-    ],
-    [
-     "raster_z_next",
-     160
-    ],
-    [
-     "raster_sync_next",
-     168
-    ],
-    [
-     "raster_pixel_next",
-     176
-    ],
-    [
-     "raster_line_next",
-     184
-    ]
-   ],
-   "bytes": 931,
-   "sha256": "933d4a9d728c36d69e32dad37cdca52eb0dd38a283fc38d4a203837eb084fb8e"
-  },
   "crt_scope_board.crt_timebase": {
    "stage": "crt_timebase",
-   "law": "engine_toy/crt_scope_board.py",
    "rows": "sample",
    "recurrence": true,
    "file": "stages/crt_scope_board.crt_timebase.wasm",
@@ -2437,11 +2124,11 @@
     ]
    ],
    "bytes": 864,
-   "sha256": "7af714645c00b01737feb74258452a46f51a6e6dd2449f83212b3ab6861e4507"
+   "sha256": "7af714645c00b01737feb74258452a46f51a6e6dd2449f83212b3ab6861e4507",
+   "law": "laws/crt-oscilloscope/crt_scope_board.crt_timebase.srepr"
   },
   "crt_emitter.crt_supply": {
    "stage": "crt_supply",
-   "law": "engine_toy/crt_emitter.py",
    "rows": "sample",
    "recurrence": true,
    "file": "stages/crt_emitter.crt_supply.wasm",
@@ -2527,11 +2214,11 @@
     ]
    ],
    "bytes": 3088,
-   "sha256": "afc0458313eef631ea5672e179a3e282c5d3a563f8e918e10bcf657039f3d5e9"
+   "sha256": "afc0458313eef631ea5672e179a3e282c5d3a563f8e918e10bcf657039f3d5e9",
+   "law": "laws/crt-oscilloscope/crt_emitter.crt_supply.srepr"
   },
   "crt_emitter.crt_optics": {
    "stage": "crt_optics",
-   "law": "engine_toy/crt_emitter.py",
    "rows": "sample",
    "recurrence": false,
    "file": "stages/crt_emitter.crt_optics.wasm",
@@ -2620,11 +2307,11 @@
     "rows": 1024,
     "bytes": 19598,
     "sha256": "efc0a85bccb7509d699bf6d8cfaa262794bf3115a77c8ff9d101804c06db4b78"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_emitter.crt_optics.srepr"
   },
   "crt_scope_board.crt_amplifiers": {
    "stage": "crt_amplifiers",
-   "law": "engine_toy/crt_scope_board.py",
    "rows": "sample",
    "recurrence": true,
    "file": "stages/crt_scope_board.crt_amplifiers.wasm",
@@ -2734,11 +2421,11 @@
     ]
    ],
    "bytes": 159369,
-   "sha256": "2d8520dcc40385c39aa961a7b98ec20c5f202a1f7a5857d6b21efab06fb3aaa1"
+   "sha256": "2d8520dcc40385c39aa961a7b98ec20c5f202a1f7a5857d6b21efab06fb3aaa1",
+   "law": "laws/crt-oscilloscope/crt_scope_board.crt_amplifiers.srepr"
   },
   "crt_plates.crt_y_plates": {
    "stage": "crt_y_plates",
-   "law": "engine_toy/crt_plates.py",
    "rows": "sample",
    "recurrence": false,
    "file": "stages/crt_plates.crt_y_plates.wasm",
@@ -2803,11 +2490,11 @@
     "rows": 1024,
     "bytes": 24429,
     "sha256": "347cf5da486d0c1bcdbdcfba4e958b08a6c2226cc88f6165ec8c80eafe04322d"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_plates.crt_y_plates.srepr"
   },
   "crt_plates.crt_x_plates": {
    "stage": "crt_x_plates",
-   "law": "engine_toy/crt_plates.py",
    "rows": "sample",
    "recurrence": false,
    "file": "stages/crt_plates.crt_x_plates.wasm",
@@ -2884,11 +2571,11 @@
     "rows": 1024,
     "bytes": 21459,
     "sha256": "45f97ecee17de2091228a78fc400de3b5d1d3a1fe880b29278c26ed8dc9e02e9"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_plates.crt_x_plates.srepr"
   },
   "crt_envelope.crt_flight": {
    "stage": "crt_flight",
-   "law": "engine_toy/crt_envelope.py",
    "rows": "sample",
    "recurrence": false,
    "file": "stages/crt_envelope.crt_flight.wasm",
@@ -2957,11 +2644,11 @@
     "rows": 1024,
     "bytes": 9300,
     "sha256": "3941552ef19d14eac9d78f091b67c8bea5953d3a75ab811b68b9a8f8afd4b93f"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_envelope.crt_flight.srepr"
   },
   "crt_envelope.crt_hit": {
    "stage": "crt_hit",
-   "law": "engine_toy/crt_envelope.py",
    "rows": "sample",
    "recurrence": false,
    "file": "stages/crt_envelope.crt_hit.wasm",
@@ -3058,11 +2745,11 @@
     "rows": 1024,
     "bytes": 5176,
     "sha256": "01085e4bc7fc44fa080dee1799877eb0535aaa20d5c25b467287460f46dfe5f4"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_envelope.crt_hit.srepr"
   },
   "crt_envelope.crt_landing": {
    "stage": "crt_landing",
-   "law": "engine_toy/crt_envelope.py",
    "rows": "sample",
    "recurrence": false,
    "file": "stages/crt_envelope.crt_landing.wasm",
@@ -3203,11 +2890,11 @@
     "rows": 1024,
     "bytes": 9062,
     "sha256": "06e4a40ca98ad93b6bb728f85e89baee27d65a6da466fed8bb0b577647d7cd18"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_envelope.crt_landing.srepr"
   },
   "crt_envelope.crt_aluminium": {
    "stage": "crt_aluminium",
-   "law": "engine_toy/crt_envelope.py",
    "rows": "sample",
    "recurrence": false,
    "file": "stages/crt_envelope.crt_aluminium.wasm",
@@ -3264,11 +2951,11 @@
     "rows": 1024,
     "bytes": 10898,
     "sha256": "5dab72d497802d1b2163df0f3b33a1a2dcf663f59dc76a205710f8213dd5ec01"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_envelope.crt_aluminium.srepr"
   },
   "crt_envelope.crt_spot": {
    "stage": "crt_spot",
-   "law": "engine_toy/crt_envelope.py",
    "rows": "sample",
    "recurrence": false,
    "file": "stages/crt_envelope.crt_spot.wasm",
@@ -3321,11 +3008,11 @@
     "rows": 1024,
     "bytes": 5388,
     "sha256": "b8ec5e9a004b77d4db2806f0735062852c01fb60aae48221f1ef8ad612aead77"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_envelope.crt_spot.srepr"
   },
   "crt_screen.crt_texel": {
    "stage": "crt_texel",
-   "law": "engine_toy/crt_screen.py",
    "rows": "texel",
    "recurrence": false,
    "file": "stages/crt_screen.crt_texel.wasm",
@@ -3398,11 +3085,11 @@
     "rows": 1024,
     "bytes": 36202,
     "sha256": "f1fc7f776baf003745f59c4dcfc39bfea6f2f389e18437a084c618fda22d0cf6"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_screen.crt_texel.srepr"
   },
   "crt_screen.crt_phosphor": {
    "stage": "crt_phosphor",
-   "law": "engine_toy/crt_screen.py",
    "rows": "texel",
    "recurrence": false,
    "file": "stages/crt_screen.crt_phosphor.wasm",
@@ -3487,11 +3174,319 @@
     "rows": 4096,
     "bytes": 9369,
     "sha256": "ffa3438380a814c8002029d99d932e52a817c86ae27eed8aef61e3abb60f705c"
-   }
+   },
+   "law": "laws/crt-oscilloscope/crt_screen.crt_phosphor.srepr"
+  },
+  "crt_raster_source.raster_scan": {
+   "stage": "raster_scan",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_raster_source.raster_scan.wasm",
+   "entry": "raster_scan",
+   "inputs": [
+    [
+     "dt",
+     0
+    ],
+    [
+     "raster_h_retrace",
+     8
+    ],
+    [
+     "raster_line",
+     16
+    ],
+    [
+     "raster_lines",
+     24
+    ],
+    [
+     "raster_pixel",
+     32
+    ],
+    [
+     "raster_pixel_rate",
+     40
+    ],
+    [
+     "raster_pixels",
+     48
+    ],
+    [
+     "raster_scan",
+     56
+    ],
+    [
+     "raster_sync_level",
+     64
+    ],
+    [
+     "raster_v_retrace",
+     72
+    ],
+    [
+     "raster_video",
+     80
+    ],
+    [
+     "raster_x_amplitude",
+     88
+    ],
+    [
+     "raster_x_input",
+     96
+    ],
+    [
+     "raster_y_amplitude",
+     104
+    ],
+    [
+     "raster_y_input",
+     112
+    ],
+    [
+     "raster_z_black",
+     120
+    ],
+    [
+     "raster_z_blank",
+     128
+    ],
+    [
+     "raster_z_white",
+     136
+    ]
+   ],
+   "outputs": [
+    [
+     "raster_x_next",
+     144
+    ],
+    [
+     "raster_y_next",
+     152
+    ],
+    [
+     "raster_z_next",
+     160
+    ],
+    [
+     "raster_sync_next",
+     168
+    ],
+    [
+     "raster_pixel_next",
+     176
+    ],
+    [
+     "raster_line_next",
+     184
+    ]
+   ],
+   "bytes": 931,
+   "sha256": "933d4a9d728c36d69e32dad37cdca52eb0dd38a283fc38d4a203837eb084fb8e",
+   "law": "laws/raster-source/crt_raster_source.raster_scan.srepr"
+  },
+  "crt_tone_source.oscillator": {
+   "stage": "oscillator",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_tone_source.oscillator.wasm",
+   "entry": "oscillator",
+   "inputs": [
+    [
+     "am_depth",
+     0
+    ],
+    [
+     "am_input",
+     8
+    ],
+    [
+     "amplitude",
+     16
+    ],
+    [
+     "dt",
+     24
+    ],
+    [
+     "fm_deviation",
+     32
+    ],
+    [
+     "fm_input",
+     40
+    ],
+    [
+     "frequency",
+     48
+    ],
+    [
+     "phase",
+     56
+    ],
+    [
+     "sync_level",
+     64
+    ],
+    [
+     "waveform",
+     72
+    ]
+   ],
+   "outputs": [
+    [
+     "output_next",
+     80
+    ],
+    [
+     "sync_next",
+     88
+    ],
+    [
+     "phase_next",
+     96
+    ]
+   ],
+   "bytes": 155841,
+   "sha256": "b9c591e2384857d84e3e6fb570d95e5a8a8e76ea99d7c66f02f89d3ef6df5c0f",
+   "law": "laws/tone-generator/crt_tone_source.oscillator.srepr"
+  },
+  "crt_ab_switch.ab_switch": {
+   "stage": "ab_switch",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_ab_switch.ab_switch.wasm",
+   "entry": "ab_switch",
+   "inputs": [
+    [
+     "in_a_1",
+     0
+    ],
+    [
+     "in_a_2",
+     8
+    ],
+    [
+     "in_b_1",
+     16
+    ],
+    [
+     "in_b_2",
+     24
+    ],
+    [
+     "select_1",
+     32
+    ],
+    [
+     "select_2",
+     40
+    ]
+   ],
+   "outputs": [
+    [
+     "out_1",
+     48
+    ],
+    [
+     "out_2",
+     56
+    ]
+   ],
+   "bytes": 203,
+   "sha256": "30094bbde79e2c958eceb09fe1008fd708383b293f961c18688fb939c9be9ee7",
+   "law": "laws/ab-switch/crt_ab_switch.ab_switch.srepr"
+  },
+  "crt_sampler.sampler": {
+   "stage": "sampler",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_sampler.sampler.wasm",
+   "entry": "sampler",
+   "inputs": [
+    [
+     "am_depth",
+     0
+    ],
+    [
+     "am_left",
+     8
+    ],
+    [
+     "am_right",
+     16
+    ],
+    [
+     "dt",
+     24
+    ],
+    [
+     "fm_depth",
+     32
+    ],
+    [
+     "fm_left",
+     40
+    ],
+    [
+     "fm_right",
+     48
+    ],
+    [
+     "left_sample",
+     56
+    ],
+    [
+     "length",
+     64
+    ],
+    [
+     "level",
+     72
+    ],
+    [
+     "play",
+     80
+    ],
+    [
+     "position_left",
+     88
+    ],
+    [
+     "position_right",
+     96
+    ],
+    [
+     "right_sample",
+     104
+    ]
+   ],
+   "outputs": [
+    [
+     "left_next",
+     112
+    ],
+    [
+     "right_next",
+     120
+    ],
+    [
+     "position_left_next",
+     128
+    ],
+    [
+     "position_right_next",
+     136
+    ]
+   ],
+   "bytes": 635,
+   "sha256": "3cf82fa284ff14da6d349e26987231e23dd31c27a1a29cbc7560151abc886c74",
+   "law": "laws/stereo-sampler/crt_sampler.sampler.srepr"
   },
   "crt_speaker.speaker": {
    "stage": "speaker",
-   "law": "engine_toy/crt_speaker.py",
    "rows": "sample",
    "recurrence": true,
    "file": "stages/crt_speaker.speaker.wasm",
@@ -3549,7 +3544,8 @@
     ]
    ],
    "bytes": 5292,
-   "sha256": "71533be78d06388def015f7ef8d0db6bcded539225701665ea331d07770662a6"
+   "sha256": "71533be78d06388def015f7ef8d0db6bcded539225701665ea331d07770662a6",
+   "law": "laws/speaker-cabinet/crt_speaker.speaker.srepr"
   }
  },
  "initial_media": {
@@ -3558,13 +3554,93 @@
  "compiler": {
   "repository": "turing",
   "revision": "5db45caf9",
-  "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
+  "entry": "compile_sympy_equations -> emit_ssa_function_to_wasm",
   "work_contract": "deploy",
   "trig_solver": "continuous"
  },
  "kpn": {
   "canvas": "bench.canvas",
   "contacts": {
+   "ab/ab-switch.in_a_1": [
+    4,
+    0
+   ],
+   "ab/ab-switch.in_a_2": [
+    4,
+    1
+   ],
+   "ab/ab-switch.in_b_1": [
+    4,
+    2
+   ],
+   "ab/ab-switch.in_b_2": [
+    4,
+    3
+   ],
+   "ab/ab-switch.out_1": [
+    4,
+    4
+   ],
+   "ab/ab-switch.out_2": [
+    4,
+    5
+   ],
+   "raster/raster-source.sync_output": [
+    1,
+    2
+   ],
+   "raster/raster-source.x_input": [
+    1,
+    0
+   ],
+   "raster/raster-source.x_output": [
+    1,
+    3
+   ],
+   "raster/raster-source.y_input": [
+    1,
+    1
+   ],
+   "raster/raster-source.y_output": [
+    1,
+    4
+   ],
+   "raster/raster-source.z_output": [
+    1,
+    5
+   ],
+   "sampler/stereo-sampler.am_left_input": [
+    5,
+    0
+   ],
+   "sampler/stereo-sampler.am_right_input": [
+    5,
+    1
+   ],
+   "sampler/stereo-sampler.fm_left_input": [
+    5,
+    2
+   ],
+   "sampler/stereo-sampler.fm_right_input": [
+    5,
+    3
+   ],
+   "sampler/stereo-sampler.left_output": [
+    5,
+    4
+   ],
+   "sampler/stereo-sampler.right_output": [
+    5,
+    5
+   ],
+   "scope/chassis/crt-oscilloscope.x_preamp_output": [
+    0,
+    4
+   ],
+   "scope/chassis/crt-oscilloscope.y_preamp_output": [
+    0,
+    5
+   ],
    "scope/chassis/crt-oscilloscope.z_axis_input": [
     0,
     0
@@ -3581,37 +3657,13 @@
     0,
     3
    ],
-   "scope/chassis/crt-oscilloscope.x_preamp_output": [
-    0,
-    4
-   ],
-   "scope/chassis/crt-oscilloscope.y_preamp_output": [
-    0,
-    5
-   ],
-   "raster/raster-source.x_input": [
-    1,
+   "speaker_left/speaker-cabinet.input": [
+    6,
     0
    ],
-   "raster/raster-source.y_input": [
-    1,
-    1
-   ],
-   "raster/raster-source.sync_output": [
-    1,
-    2
-   ],
-   "raster/raster-source.x_output": [
-    1,
-    3
-   ],
-   "raster/raster-source.y_output": [
-    1,
-    4
-   ],
-   "raster/raster-source.z_output": [
-    1,
-    5
+   "speaker_right/speaker-cabinet.input": [
+    7,
+    0
    ],
    "tone_ch1/tone-generator.am_input": [
     2,
@@ -3644,62 +3696,6 @@
    "tone_ch2/tone-generator.sync_output": [
     3,
     3
-   ],
-   "ab/ab-switch.in_a_1": [
-    4,
-    0
-   ],
-   "ab/ab-switch.in_a_2": [
-    4,
-    1
-   ],
-   "ab/ab-switch.in_b_1": [
-    4,
-    2
-   ],
-   "ab/ab-switch.in_b_2": [
-    4,
-    3
-   ],
-   "ab/ab-switch.out_1": [
-    4,
-    4
-   ],
-   "ab/ab-switch.out_2": [
-    4,
-    5
-   ],
-   "sampler/stereo-sampler.am_left_input": [
-    5,
-    0
-   ],
-   "sampler/stereo-sampler.am_right_input": [
-    5,
-    1
-   ],
-   "sampler/stereo-sampler.fm_left_input": [
-    5,
-    2
-   ],
-   "sampler/stereo-sampler.fm_right_input": [
-    5,
-    3
-   ],
-   "sampler/stereo-sampler.left_output": [
-    5,
-    4
-   ],
-   "sampler/stereo-sampler.right_output": [
-    5,
-    5
-   ],
-   "speaker_left/speaker-cabinet.input": [
-    6,
-    0
-   ],
-   "speaker_right/speaker-cabinet.input": [
-    7,
-    0
    ]
   }
  }

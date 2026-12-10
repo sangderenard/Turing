@@ -1,0 +1,95 @@
+"""The machine product origin (docs/MACHINE_PRODUCT_CONTRACT.md): written once,
+every file verified by hash on load, laws read back exactly, IO derived."""
+import json
+
+import pytest
+import sympy as sp
+
+from src.compiler.application_product import ExecutionProduct, ProductFile, TargetProduct
+from src.compiler.machine_product import (
+    add_machine_target, law_equations, load_machine_origin, write_machine_origin,
+)
+from src.compiler.machine_web_target import runtime_package
+
+x, y, phase, phase_next, drive = sp.symbols("x y phase phase_next drive")
+TONE = (sp.Eq(phase_next, sp.Mod(phase + 440 * sp.Symbol("dt"), 1)),
+        sp.Eq(y, sp.Piecewise((sp.sin(2 * sp.pi * phase), phase < 0.5), (0, True))))
+SPEAKER = (sp.Eq(drive, 2 * x),)
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 8
+
+
+def kinds():
+    tone = {"stages": [{"stage": "tone.tone", "run": "sample"}], "parameters": {"phase": 0.0},
+            "state": {"phase": "phase_next"}, "previous": {}, "lookups": {}, "media": {},
+            "sockets": {"out": {"column": "y", "flow": "out"}}, "audio": [], "displays": [],
+            "meters": [], "screen": None, "power": "power"}
+    speaker = {"stages": [{"stage": "speaker.speaker", "run": "frame"}], "parameters": {},
+               "state": {}, "previous": {}, "lookups": {}, "media": {},
+               "sockets": {"in": {"column": "x", "flow": "in"}}, "audio": ["drive"], "displays": [],
+               "meters": [], "screen": None, "power": None}
+    return {"tone-generator": tone, "speaker": speaker}
+
+
+def origin(root):
+    return write_machine_origin(
+        root, identity="bench", label="Bench", frame=8, canvas="CANVAS V4\n",
+        contacts={"tone/out": [0, 0], "speaker/in": [1, 0]}, kinds=kinds(),
+        laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.speaker"): SPEAKER},
+        instances={"tone": "tone-generator", "speaker": "speaker"},
+        settings={"tone/phase": 0.25, "dt": 1e-3},
+        model={"identity": "bench", "settings": {}, "cables": []},
+        views=[{"name": "front", "width": 4, "height": 2, "image": PNG, "regions": []}],
+        audio=[{"placement": "speaker", "column": "drive", "channel": "left"}])
+
+
+def test_origin_round_trip(tmp_path):
+    origin(tmp_path)
+    record = load_machine_origin(tmp_path)
+    assert law_equations(tmp_path, record, "tone-generator", "tone.tone") == TONE
+    assert law_equations(tmp_path, record, "speaker", "speaker.speaker") == SPEAKER
+    io = {r["capability"]: r for r in record["io"]}
+    assert io["audio_output"]["channels"] == [{"placement": "speaker", "column": "drive", "channel": "left"}]
+    assert io["display_double_buffer"]["views"] == [{"name": "front", "width": 4, "height": 2}]
+    package = runtime_package(record)
+    assert package["shared_values"] == {"dt": 1e-3}
+    assert package["audio"] == [{"column": "speaker__drive", "channel": "left"}]
+    assert [s["key"] for s in package["steps"]] == ["tone.tone", "speaker.speaker"]
+
+
+def test_a_changed_file_is_refused(tmp_path):
+    record = origin(tmp_path)
+    law = tmp_path / record["kinds"]["speaker"]["stages"][0]["law"]["path"]
+    law.write_text(sp.srepr([sp.Eq(drive, 3 * x)]), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match"):
+        load_machine_origin(tmp_path)
+
+
+def test_audio_must_be_a_kinds_column(tmp_path):
+    with pytest.raises(ValueError, match="not an audio column"):
+        write_machine_origin(
+            tmp_path, identity="b", label="b", frame=8, canvas="", contacts={}, kinds=kinds(),
+            laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.speaker"): SPEAKER},
+            instances={"tone": "tone-generator"}, settings={}, model={}, views=[],
+            audio=[{"placement": "tone", "column": "y", "channel": "left"}])
+
+
+def test_texel_stage_declares_its_batch(tmp_path):
+    bad = kinds()
+    bad["speaker"]["stages"] = [{"stage": "speaker.speaker", "run": "texel"}]
+    bad["speaker"]["screen"] = {"draw": {}}
+    with pytest.raises(ValueError, match="batch rows"):
+        write_machine_origin(
+            tmp_path, identity="b", label="b", frame=8, canvas="", contacts={}, kinds=bad,
+            laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.speaker"): SPEAKER},
+            instances={"speaker": "speaker"}, settings={}, model={}, views=[])
+
+
+def test_a_target_is_recorded(tmp_path):
+    origin(tmp_path)
+    (tmp_path / "targets" / "web").mkdir(parents=True)
+    (tmp_path / "targets" / "web" / "index.html").write_text("<!DOCTYPE html>", encoding="utf-8")
+    add_machine_target(tmp_path, "web", TargetProduct(ExecutionProduct(
+        "machine-web-runtime", ProductFile.from_root(tmp_path, "targets/web/index.html"))))
+    record = json.loads((tmp_path / "machine-product.json").read_text(encoding="utf-8"))
+    assert record["targets"]["web"]["execution"]["kind"] == "machine-web-runtime"
+    load_machine_origin(tmp_path)
