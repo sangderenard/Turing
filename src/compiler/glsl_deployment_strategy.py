@@ -9283,7 +9283,17 @@ def _build_shell_hierarchy_plan(
                 # with an element and refused the exact callsite-specialized
                 # graph.  Typed scalar sequences returned above; every other
                 # authored list/tuple aggregate is an opaque handle here.
-                attributes.get("producer_kind") == "aggregate"
+                # Program: ``reasons: list[str] = []``, appended under
+                # conditions, then ``bool(reasons)`` (dt_controller's
+                # ``step_with_dt_control_used``).  Wrong record: the
+                # annotation made the producer ``annotated_aggregate_binding``
+                # and this rule named only ``aggregate``, so the annotated
+                # list refused ("List ... has no settled dtype") where the
+                # same unannotated list lowered.  Rule: an annotated binding
+                # of a non-scalar element class is the same authored handle.
+                attributes.get("producer_kind") in {
+                    "aggregate", "annotated_aggregate_binding",
+                }
                 and attributes.get("aggregate_kind") in {"list", "tuple"}
             ):
                 # A record value is a handle onto its fields' storage; so is
