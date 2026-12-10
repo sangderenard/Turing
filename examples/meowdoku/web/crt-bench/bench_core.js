@@ -57,6 +57,21 @@ class BatchCore {
   run() { this.fn(...this.args); }
 }
 
+// The latest selection per drive: `begin(name)` starts a selection and
+// returns a function that stays true only while no later selection of the
+// same drive has begun. A slow decode that finishes after a newer choice is
+// then dropped, not published over it.
+export function selections() {
+  const latest = new Map();
+  return {
+    begin(name) {
+      const n = (latest.get(name) || 0) + 1;
+      latest.set(name, n);
+      return () => latest.get(name) === n;
+    },
+  };
+}
+
 // The network a set of cables makes: [{id, from: {placement, column},
 // to: {placement, column}, primed}]. A cable between two law columns, from
 // an output socket to an input socket, is an edge; the rest (ground, the

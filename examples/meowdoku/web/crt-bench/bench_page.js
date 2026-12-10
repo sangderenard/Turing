@@ -3,7 +3,7 @@
 // Every applied action is forwarded to the thread its instrument runs on; the scope's screen is
 // painted into its screen region; the speakers play once the page is
 // touched (a browser starts audio only on a gesture); the cones move.
-import { network } from "./bench_core.js";
+import { network, selections } from "./bench_core.js";
 
 const RATE = 48000;
 
@@ -144,34 +144,43 @@ export async function attach(page) {
   const videos = new Map();          // medium name -> the video playing into it
   const send = (spec, name, medium) =>
     hostOf.get(spec.placement).worker.postMessage({ type: "media", placement: spec.placement, name, medium }, [medium.lum?.buffer].filter(Boolean));
-  const loadMedium = async (name, file) => {
+  // `source` is a file, or a promise of one (the initial media's fetch): the
+  // selection begins at once, so a choice made while it loads wins
+  const chosen = selections();
+  const loadMedium = async (name, source) => {
     const spec = pkg.media[name];
-    if (!spec || !file) return;
+    if (!spec || !source) return;
+    const current = chosen.begin(name);
     const old = videos.get(name);
     if (old) { old.pause(); URL.revokeObjectURL(old.src); videos.delete(name); }
     try {
+      const file = await source;
+      if (!current() || !file) return;
       if (spec.kind === "audio") {
         const sound = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await file.arrayBuffer());
+        if (!current()) return;
         send(spec, name, { kind: "audio", rate: sound.sampleRate,
           channels: Array.from({ length: sound.numberOfChannels }, (_, i) => sound.getChannelData(i)) });
       } else if ((file.type || "").startsWith("video/")) {
         const video = Object.assign(document.createElement("video"), { muted: true, loop: true, playsInline: true, src: URL.createObjectURL(file) });
         videos.set(name, video);
         await video.play();
+        if (!current()) { video.pause(); URL.revokeObjectURL(video.src); return; }
         const grab = () => {
-          if (videos.get(name) !== video) return;
+          if (!current() || videos.get(name) !== video) return;
           if (video.videoWidth) send(spec, name, luminance(video, video.videoWidth, video.videoHeight));
           setTimeout(grab, 100);
         };
         grab();
       } else {
         const bitmap = await createImageBitmap(file);
+        if (!current()) return;
         send(spec, name, luminance(bitmap, bitmap.width, bitmap.height));
       }
     } catch (err) { page.status(`${file.name}: ${err.message}`); }
   };
   for (const [name, url] of Object.entries(pkg.initial_media || {})) {
-    fetch(url).then(r => r.blob()).then(b => loadMedium(name, b));
+    loadMedium(name, fetch(url).then(r => r.blob()));
   }
 
   page.listeners.push(action => {
