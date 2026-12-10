@@ -65460,8 +65460,16 @@ def _class_surface_ssa_program(
     # correctly rounded expansions here, once, so C, LLVM and Fortran
     # compile the same exact primitive ops instead of each host's libm.
     # After the dead sweeps for the same reason as the int power: the
-    # domain/range guards call the validation runtime.
-    lower_transcendentals_to_signal_cores(all_functions)
+    # domain/range guards call the validation runtime. A contract that
+    # licenses inexact identities (deploy, fast) takes the faithful 1-limb
+    # exp/log cores, as the Wasm scalar lane's ``_exp_log_signal_cores``
+    # does; every other contract the correctly rounded 2-limb cores.
+    from .work_contract import active_contract as _transcendental_contract
+
+    lower_transcendentals_to_signal_cores(
+        all_functions,
+        core_width=1 if _transcendental_contract().inexact_identities else 2,
+    )
 
     # Sequence descriptors are the canonical physical ABI.  A source value
     # may have been captured provisionally by a numerical region before its

@@ -844,9 +844,19 @@ def scalarize_elementwise_transcendentals(function, block_name, index):
         return created
 
     def mint(dtype: str) -> SSAValue:
+        # Program: the CRT texel core's ``t.exp()`` loop on the Wasm module
+        # lane (2026-12-09). Wrong record: the element ``Load`` was minted
+        # with no physical fields, and that lane spells a load only into a
+        # value whose posted physical dtype matches the pointer's element.
+        # Rule: each scalar the loop mints declares its element dtype as its
+        # physical one (``_declared_physical_dtype``), as other mints of
+        # storage-typed scalars do; an address (``ptr``) declares none.
+        from .precompile_to_ssa import _declared_physical_dtype
+
         return SSAValue(mint_ssa_value(
             function, PRECISION_IDENTITY_VALUE, (call.res,),
             dtype=dtype, shape=(), stage=PRECISION_IDENTITIES,
+            physical=None if dtype == "ptr" else _declared_physical_dtype(dtype),
         ), dtype=dtype, shape=())
 
     lowered = {"lowered_from": f"elementwise.{name}"}
@@ -2823,6 +2833,55 @@ def two_product_flavor_scope(flavor: str):
         _ACTIVE_TWO_PRODUCT_FLAVOR = held
 
 
+#: How the 1-limb exp core builds ``2**k``: ``"bits"`` -- two factors from
+#: their exponent bits (``FpToSi`` + ``BitCast``, ``power_of_two_bit_factors``)
+#: -- or ``"ladder"`` -- the compare/select ladder
+#: (``power_of_two_factors``), for a lane that holds every value as a double
+#: and spells no integer word (the scalar Wasm lane). Same exact factors
+#: either way; only the instruction count differs.
+POWER_OF_TWO_SPELLINGS = ("bits", "ladder")
+_ACTIVE_POWER_OF_TWO_SPELLING = "bits"
+
+
+def active_power_of_two_spelling() -> str:
+    return _ACTIVE_POWER_OF_TWO_SPELLING
+
+
+@_contextlib.contextmanager
+def power_of_two_spelling_scope(spelling: str):
+    """Lower every exp core built inside this scope with ``spelling``."""
+
+    global _ACTIVE_POWER_OF_TWO_SPELLING
+    if spelling not in POWER_OF_TWO_SPELLINGS:
+        raise ValueError(
+            f"unknown power-of-two spelling {spelling!r}; "
+            f"expected one of {POWER_OF_TWO_SPELLINGS}"
+        )
+    held = _ACTIVE_POWER_OF_TWO_SPELLING
+    _ACTIVE_POWER_OF_TWO_SPELLING = str(spelling)
+    try:
+        yield
+    finally:
+        _ACTIVE_POWER_OF_TWO_SPELLING = held
+
+
+@_functools.lru_cache(maxsize=None)
+def _ln2_cody_waite() -> tuple[float, float]:
+    """``(hi, lo)``: ln(2) as a 42-significant-bit head and the double
+    nearest the rest, both from ``signal_symbolic``'s exact rational, so
+    ``k * hi`` is exact for every ``|k| < 2**11`` (the 1-limb exp's ``k``
+    lies in [-1077, 1025])."""
+
+    from fractions import Fraction
+
+    from ..common.tensors.signal_symbolic import constant_rational
+
+    value = constant_rational("ln2", 40)
+    quantum = Fraction(1, 2 ** 43)      # ln2 in [1/2, 1): 42 significant bits
+    high = Fraction(round(value / quantum)) * quantum
+    return float(high), float(value - high)
+
+
 def _veltkamp_constant(element) -> float:
     """The splitting constant for a limb element.
 
@@ -3692,6 +3751,69 @@ class WideExpansionEmitter:
             value = self.put("Mul", (value, factor), value)
         return value
 
+    def reinterpret(self, op: str, value, dtype: str, attributes):
+        """One scalar conversion ``op`` of ``value`` into ``dtype``."""
+
+        shape = tuple(
+            (value.accounting or {}).get("precision_logical_shape")
+            or tuple(value.shape or ())
+        )
+        result = SSAValue(
+            self._mint(
+                self.function, self._limb_kind, (value,),
+                dtype=dtype, shape=shape, stage=self._stage,
+                physical=self._physical_of((value,), shape, dtype),
+            ),
+            dtype=dtype, shape=shape, device=value.device,
+            accounting={"precision_extent_source_id": int(value.id)},
+        )
+        self.emitted.append(Instr(op, [value], result, attributes={
+            **dict(attributes),
+            PRECISION_SECTION_ATTRIBUTE: True,
+            "lowered_from": "precision.reinterpret",
+        }))
+        return result
+
+    def power_of_two_bit_factors(self, count, like):
+        """Two exact factors whose product is ``2**count``, from exponent bits.
+
+        Program: the CRT texel core's four exps a row under deploy on the
+        Wasm module lane (2026-12-09). Wrong record: ``power_of_two_factors``
+        spent 11 compare/select/subtract steps per element building
+        ``2**k``, about 11 of the 1-limb exp core's 30 ns (``Math.exp``:
+        5.6 ns). Rule: ``count`` is an integer-valued float with
+        ``|count| <= 2044``. It is split as ``h = nearest(count/2)`` (the
+        shifter) and ``count - h``, both in ``[-1022, 1022]`` and of one
+        sign, so each ``2**m`` is a normal double whose bits are exactly
+        ``(m + 1023) * 2**52``: that product is an exact float, converted
+        to int64 and reinterpreted. A value multiplied by the two in turn
+        is exact while it stays normal and rounds once when the second
+        leaves the range, as the ladder's factors do.
+        """
+
+        from ..common.tensors.signal_symbolic import INTEGER_SHIFTER
+
+        put = self.put
+        constant = self.scalar_constant
+        shifter = constant(INTEGER_SHIFTER, like)
+        half = put("Sub", (put("Add", (
+            put("Mul", (count, constant(0.5, like)), count), shifter,
+        ), count), shifter), count)
+        rest = put("Sub", (count, half), count)
+        bias = constant(1023.0, like)
+        mantissa_bits = constant(2.0 ** 52, like)
+        factors = []
+        for exponent in (half, rest):
+            bits = put("Mul", (put("Add", (exponent, bias), exponent),
+                               mantissa_bits), exponent)
+            word = self.reinterpret(
+                "FpToSi", bits, "int64", {"llvm_opcode": "fptosi"},
+            )
+            factors.append(self.reinterpret(
+                "BitCast", word, str(like.dtype), {"llvm_opcode": "bitcast"},
+            ))
+        return factors
+
     def binade(self, collapsed):
         """``(e, factors)`` with ``collapsed * 2**-e`` in ``[0.75, 1.5)``.
 
@@ -3894,20 +4016,32 @@ class WideExpansionEmitter:
         ]
 
     def _exp_one_limb(self, x):
-        """exp of one double at one limb: faithful, measured within 1.01 ulp.
+        """exp of one double at one limb: faithful.
 
-        The same reduction as the wide core -- ``k`` by the shifter,
-        ``r = x - k*ln2`` -- carried in 2 limbs (``ln2`` as 2 limbs) and
-        collapsed once, so a large ``k`` costs no digits. The exp proof core
-        then runs at 1 limb, and ``2**k`` is applied by the exact
-        power-of-two factors, which round once if the result is subnormal.
-        Measured on 20,000 arguments over [-745, 709.7] against mpmath:
-        worst 1.01 ulp, 91% correctly rounded (2026-12-09).
+        ``k`` by the shifter, then the Cody-Waite reduction
+        ``r = (x - k*ln2_hi) - k*ln2_lo``: ``ln2_hi`` is ln(2) rounded to 42
+        significant bits (``_ln2_cody_waite``), so ``k*ln2_hi`` is exact for
+        ``|k| <= 1077`` and ``x - k*ln2_hi`` is exact by Sterbenz (``x`` lies
+        within ln2/2 of ``k*ln2``); only ``k*ln2_lo`` (about 2**-31 at most)
+        and the last subtraction round, the latter by the same half ulp of
+        ``r`` the 2-limb collapse rounded by. The exp proof core runs at 1
+        limb, and ``2**k`` is applied by exact power-of-two factors
+        (``power_of_two_bit_factors``, or the ladder under
+        ``power_of_two_spelling_scope("ladder")``), which round once if the
+        result is subnormal.
+
+        Program: the CRT texel core (4 exps a row) under deploy, 2026-12-09.
+        Wrong record: the reduction was carried in 2 limbs with
+        two-products (about 8 of the core's 30 ns) and ``2**k`` built by
+        the 11-step ladder (about 11 ns), against ``Math.exp``'s 5.6 ns.
+        Rule: the exact-by-construction reduction and the exponent-bit
+        factors. Measured on the Wasm module lane, 30,009 arguments over
+        [-745, 709.78] against mpmath: worst 1.083 ulp, 90.25% correctly
+        rounded, as the 2-limb reduction and ladder gave (1.083 ulp,
+        90.24%); 30 -> 9.7 ns per element (2026-12-09).
         """
 
-        from ..common.tensors.signal_symbolic import (
-            INTEGER_SHIFTER, constant_limbs,
-        )
+        from ..common.tensors.signal_symbolic import INTEGER_SHIFTER
 
         put = self.put
         constant = self.scalar_constant
@@ -3928,22 +4062,20 @@ class WideExpansionEmitter:
             ), shifter),
             clamped,
         )
-        ln2_parts = self.constant_expansion(
-            constant_limbs("ln2", 2, element=self.element), x,
-        )
-        remainder = self.add_expansions(
-            [clamped],
-            [
-                put("Neg", (term,), term)
-                for term in self.multiply_expansions(ln2_parts, [binade], 2)
-            ],
-            2,
-        )
-        reduced = self.sum_expansion(remainder)
+        high, low = _ln2_cody_waite()
+        exact = put("Sub", (
+            clamped, put("Mul", (binade, constant(high, x)), binade),
+        ), clamped)
+        reduced = put("Sub", (
+            exact, put("Mul", (binade, constant(low, x)), binade),
+        ), exact)
         core = self.proof_core("exp", [reduced], 1)[0]
-        scaled = self.scale_by_factors(
-            core, self.power_of_two_factors(binade, x),
+        factors = (
+            self.power_of_two_bit_factors(binade, x)
+            if active_power_of_two_spelling() == "bits"
+            else self.power_of_two_factors(binade, x)
         )
+        scaled = self.scale_by_factors(core, factors)
         return [self.select(
             overflow, constant(float("inf"), x),
             self.select(underflow, constant(0.0, x), scaled),

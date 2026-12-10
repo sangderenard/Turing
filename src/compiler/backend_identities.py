@@ -385,7 +385,7 @@ def _wasm_scalar_power_cores(module, outputs, *, backend, licensed_inexact):
         return module, dict(outputs), None
     from .ir_identities import (
         _constant_value, lower_transcendentals_to_signal_cores,
-        two_product_flavor_scope,
+        two_product_flavor_scope, power_of_two_spelling_scope,
     )
     from .identity_concordance import _ACTIVE_IDENTITY_BOOK
     from .ssa_wasm_backend import _MAX_UNROLLED_POWER
@@ -421,7 +421,9 @@ def _wasm_scalar_power_cores(module, outputs, *, backend, licensed_inexact):
     own = transformed.metadata.get("identity_book")
     token = _ACTIVE_IDENTITY_BOOK.set(own) if own is not None else None
     try:
-        with two_product_flavor_scope("split"):
+        # This lane holds every value as a double: no int64 word for the
+        # exponent-bit 2**k (``power_of_two_spelling_scope``).
+        with two_product_flavor_scope("split"), power_of_two_spelling_scope("ladder"):
             for name, ids in selected.items():
                 lower_transcendentals_to_signal_cores(
                     {name: transformed.functions[name]}, mode="scientific",

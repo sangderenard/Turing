@@ -5417,6 +5417,19 @@ class _FunctionEmitter:
             source_conversion = "uint" if op == "ZExt" else "int"
             interpreted = f"{source_conversion}({args[0]}, {source_kind})"
             return _native_integer_conversion(interpreted, str(instr.res.dtype or self.dtype))
+        if op == "BitCast" and len(args) == 1:
+            # Same-width reinterpretation, as C (``memcpy``) and LLVM
+            # (``bitcast``) spell it: the signal cores' exponent-bit
+            # ``2**m`` (``ir_identities.power_of_two_bit_factors``) reads an
+            # int64 word as a double. Fortran's ``transfer`` is that copy.
+            source_layout = resolve_dtype_layout(str(self._typed(instr.args[0]).dtype or self.dtype))
+            target_layout = resolve_dtype_layout(str(instr.res.dtype or self.dtype))
+            if (source_layout is None or target_layout is None
+                    or source_layout.byte_size != target_layout.byte_size):
+                return None
+            target_kind = str(target_layout.fortran_kind).split("(", 1)[1].rstrip(")")
+            mold = "0.0_" + target_kind if target_layout.kind == "float" else "0_" + target_kind
+            return f"transfer({args[0]}, {mold})"
         if op in {"Trunc", "FpToSi", "FpToUi"} and len(args) == 1:
             target_dtype = str(instr.res.dtype or self.dtype)
             target_layout = resolve_dtype_layout(target_dtype)

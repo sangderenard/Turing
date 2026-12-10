@@ -232,3 +232,40 @@ def test_backend_intrinsic_leaves_tensor_math_to_the_backend(tmp_path, lane):
         math.exp(value) + math.sin(value) for value in (0.5, 1.25, 0.75)
     ])
     assert abs(got - want) <= 8 * math.ulp(want)
+
+
+@LANES
+def test_deploy_contract_routes_compute_mode_math_to_the_cores(tmp_path, lane):
+    """Owner, 2026-12-09: deploy uses our own compiled exp on every lane.
+
+    The same compute-mode lowering that leaves ``np.exp``/``np.sin`` to the
+    backend (above) routes both through the signal cores under the deploy
+    work contract (``WorkContract.transcendentals``), at the faithful 1-limb
+    width its inexact identities license."""
+
+    from src.compiler.work_contract import PRESETS, scoped_work_contract
+
+    assert PRESETS["deploy"].transcendentals == "signal_cores"
+    with scoped_work_contract(PRESETS["deploy"]):
+        lowered = _lower(_program("np.exp(a) + np.sin(a)"), mode="compute")
+    module = lowered[0]
+    assert not _shaped_ops(module) & {"exp", "sin", "Exp"}
+    receipts = _receipts(module)
+    assert receipts and all(receipt["policy"] == "signal_cores" for receipt in receipts)
+    # Each op is in its own region, so each has its own receipt.
+    assert sorted(op for receipt in receipts for op in receipt["elementwise"]) == ["exp", "sin"]
+    assert not any(receipt["left_native"] for receipt in receipts)
+    run = lane(tmp_path, lowered)
+    got = run(x=0.5, y=1.25)
+    want = _weighted([
+        _rounded(mpmath.exp, value) + _rounded(mpmath.sin, value)
+        for value in (0.5, 1.25, 0.75)
+    ])
+    assert abs(got - want) <= 8 * math.ulp(want)
+    # k = 1023: the 1-limb core's 2**k is two exponent-bit factors
+    # (``power_of_two_bit_factors``), here 2**512 * 2**511.
+    with scoped_work_contract(PRESETS["deploy"]):
+        exp_only = _lower(_program("np.exp(a)"), mode="compute")
+    got = lane(tmp_path / "large", exp_only)(x=709.0, y=-1.0)
+    want = _weighted([_rounded(mpmath.exp, value) for value in (709.0, -1.0, 0.75)])
+    assert abs(got - want) <= 2 * math.ulp(want)
