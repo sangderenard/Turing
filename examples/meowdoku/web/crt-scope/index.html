@@ -39,6 +39,8 @@ button[aria-pressed=true]{border-color:var(--phos);color:var(--phos)}
 .note{font-size:13px;color:var(--dim);margin:6px 0 0}
 .note.warn{color:var(--amber)}
 .modes{display:flex;flex-wrap:wrap;gap:8px}
+.tune{display:grid;grid-template-columns:auto 44px 44px auto 44px 44px;align-items:center;gap:4px;margin-top:4px;font-size:13px;color:var(--dim)}
+.tune button{padding:0}
 .knob{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--edge)}
 .knob:first-child{border-top:0}
 .knob .v{font-variant-numeric:tabular-nums;color:var(--phos);font-size:15px;white-space:nowrap}
@@ -65,13 +67,15 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;c
           <select id="src0"><option value="off">Off</option><option value="mic">Microphone</option>
             <option value="speaker">Speaker (screen or tab audio)</option><option value="tone">Test tone</option></select>
           <select id="side0" hidden aria-label="CH1 side of a stereo source"><option value="left">Left channel</option><option value="right">Right channel</option><option value="mix">Mix (left + right)</option></select>
-          <div class="row2" id="tone0" hidden><select id="wave0" aria-label="CH1 tone shape"></select><input id="freq0" type="number" min="1" max="20000" value="440" aria-label="CH1 tone frequency, Hz"></div>
+          <div class="row2" id="tone0" hidden><select id="wave0" aria-label="CH1 tone shape"></select><input id="freq0" type="number" min="0.01" max="20000" step="0.01" value="440" aria-label="CH1 tone frequency, Hz"></div>
+          <div class="tune" id="tune0" hidden><span>Coarse</span><button data-tune="0" data-step="100" data-d="-1" aria-label="CH1 coarse down">−</button><button data-tune="0" data-step="100" data-d="1" aria-label="CH1 coarse up">+</button><span>Fine</span><button data-tune="0" data-step="1" data-d="-1" aria-label="CH1 fine down">−</button><button data-tune="0" data-step="1" data-d="1" aria-label="CH1 fine up">+</button></div>
         </div>
         <div><label for="src1">CH2 · X plates in X-Y</label>
           <select id="src1"><option value="off">Off</option><option value="mic">Microphone</option>
             <option value="speaker">Speaker (screen or tab audio)</option><option value="tone">Test tone</option></select>
           <select id="side1" hidden aria-label="CH2 side of a stereo source"><option value="right">Right channel</option><option value="left">Left channel</option><option value="mix">Mix (left + right)</option></select>
-          <div class="row2" id="tone1" hidden><select id="wave1" aria-label="CH2 tone shape"></select><input id="freq1" type="number" min="1" max="20000" value="660" aria-label="CH2 tone frequency, Hz"></div>
+          <div class="row2" id="tone1" hidden><select id="wave1" aria-label="CH2 tone shape"></select><input id="freq1" type="number" min="0.01" max="20000" step="0.01" value="660" aria-label="CH2 tone frequency, Hz"></div>
+          <div class="tune" id="tune1" hidden><span>Coarse</span><button data-tune="1" data-step="100" data-d="-1" aria-label="CH2 coarse down">−</button><button data-tune="1" data-step="100" data-d="1" aria-label="CH2 coarse up">+</button><span>Fine</span><button data-tune="1" data-step="1" data-d="-1" aria-label="CH2 fine down">−</button><button data-tune="1" data-step="1" data-d="1" aria-label="CH2 fine up">+</button></div>
         </div>
       </div>
       <div class="modes" style="margin-top:10px">
@@ -262,7 +266,7 @@ function disconnect(c) {
 async function setSource(c, kind) {
   const note = $("srcnote");
   note.classList.remove("warn");
-  $("tone" + c).hidden = kind !== "tone";
+  $("tone" + c).hidden = $("tune" + c).hidden = kind !== "tone";
   $("side" + c).hidden = kind !== "mic" && kind !== "speaker";
   try {
     await ensureAudio();
@@ -307,15 +311,35 @@ async function setSource(c, kind) {
     chans[c].node = pick;
     if (kind !== "tone") chans[c].source = node;
   } catch (err) {
-    $("src" + c).value = "off"; $("tone" + c).hidden = true;
+    $("src" + c).value = "off"; $("tone" + c).hidden = $("tune" + c).hidden = true;
     note.textContent = err.message || String(err); note.classList.add("warn");
   }
 }
 for (const c of [0, 1]) {
   $("src" + c).addEventListener("change", e => setSource(c, e.target.value));
   $("side" + c).addEventListener("change", () => setSource(c, $("src" + c).value));
-  for (const id of ["wave", "freq"]) $(id + c).addEventListener("change", () => setSource(c, "tone"));
+  $("wave" + c).addEventListener("change", () => setSource(c, "tone"));
+  $("freq" + c).addEventListener("change", () => tune(c, centiHz(+$("freq" + c).value)));
 }
+// ---- coarse and fine tuning, as on a synthesized signal generator: one
+// frequency, two knobs on adjacent digits. Coarse steps whole hertz, fine
+// hundredths; fine carries into the hertz going up through .99 and borrows
+// from them going down through .00, because both turn the same number. The
+// ×10 key steps each knob ten times as far. Retuning keeps the oscillator's
+// phase (no restart), as a generator's phase accumulator does.
+const centiHz = hz => Math.round((Number.isFinite(hz) ? hz : 440) * 100);
+function tune(c, centi) {
+  centi = Math.min(2000000, Math.max(1, centi));
+  $("freq" + c).value = (centi / 100).toFixed(2);
+  const osc = chans[c].osc;
+  if (osc) osc.frequency.setValueAtTime(centi / 100, ctx.currentTime);
+  else if ($("src" + c).value === "tone") setSource(c, "tone");
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("button[data-tune]"); if (!b) return;
+  const c = +b.dataset.tune;
+  tune(c, centiHz(+$("freq" + c).value) + +b.dataset.d * +b.dataset.step * (big ? 10 : 1));
+});
 // Inputs from the address: shown at once, started on the first tap (a page
 // may not start audio, a microphone or a screen share without one).
 {
@@ -324,7 +348,7 @@ for (const c of [0, 1]) {
     if (query.has("wave" + c) && WAVES.some(([v]) => v === query.get("wave" + c))) $("wave" + c).value = query.get("wave" + c);
     if (query.has("freq" + c) && +query.get("freq" + c) > 0) $("freq" + c).value = +query.get("freq" + c);
     if (query.has("side" + c) && ["left", "right", "mix"].includes(query.get("side" + c))) $("side" + c).value = query.get("side" + c);
-    $("src" + c).value = want[c]; $("tone" + c).hidden = want[c] !== "tone";
+    $("src" + c).value = want[c]; $("tone" + c).hidden = $("tune" + c).hidden = want[c] !== "tone";
     $("side" + c).hidden = want[c] !== "mic" && want[c] !== "speaker";
   }
   if (query.get("hear") === "1") { hear = true; $("hear").setAttribute("aria-pressed", "true"); }
