@@ -52,7 +52,7 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;c
 <main>
   <section>
     <h1>CRT oscilloscope</h1>
-    <p class="sub">The tube's physics, compiled from engine_toy's law to WebAssembly and run on this device, every sample, every texel.</p>
+    <p class="sub">A lab scope's tube, plates and amplifier board, each module's law compiled from engine_toy to WebAssembly and run on this device, every sample, every texel.</p>
     <div class="bezel" style="margin-top:10px"><canvas id="screen" width="720" height="720" aria-label="Phosphor screen"></canvas><canvas id="grat" width="720" height="720" aria-hidden="true"></canvas></div>
     <div class="status" id="status"><span id="load">Loading the tube…</span></div>
   </section>
@@ -61,13 +61,13 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;c
     <div class="card">
       <h2>Inputs</h2>
       <div class="chans">
-        <div><label for="src0">CH1 · vertical yoke</label>
+        <div><label for="src0">CH1 · Y plates</label>
           <select id="src0"><option value="off">Off</option><option value="mic">Microphone</option>
             <option value="speaker">Speaker (screen or tab audio)</option><option value="tone">Test tone</option></select>
           <select id="side0" hidden aria-label="CH1 side of a stereo source"><option value="left">Left channel</option><option value="right">Right channel</option><option value="mix">Mix (left + right)</option></select>
           <div class="row2" id="tone0" hidden><select id="wave0" aria-label="CH1 tone shape"></select><input id="freq0" type="number" min="1" max="20000" value="440" aria-label="CH1 tone frequency, Hz"></div>
         </div>
-        <div><label for="src1">CH2 · horizontal in X-Y</label>
+        <div><label for="src1">CH2 · X plates in X-Y</label>
           <select id="src1"><option value="off">Off</option><option value="mic">Microphone</option>
             <option value="speaker">Speaker (screen or tab audio)</option><option value="tone">Test tone</option></select>
           <select id="side1" hidden aria-label="CH2 side of a stereo source"><option value="right">Right channel</option><option value="left">Left channel</option><option value="mix">Mix (left + right)</option></select>
@@ -77,7 +77,7 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;c
       <div class="modes" style="margin-top:10px">
         <button id="hear" aria-pressed="false">Play tones on speaker</button>
       </div>
-      <p class="note" id="srcnote">CH1 drives the vertical yoke. CH2 drives the horizontal yoke when X-Y is on; otherwise the sweep does. A stereo source splits: CH1 takes its left channel and CH2 its right, so the same speaker on both draws stereo X-Y. A mono source gives the same signal on either side.</p>
+      <p class="note" id="srcnote">CH1 drives the Y plates through the vertical amplifier. CH2 drives the X plates when the X-Y switch is on; otherwise the timebase sweeps them. Full-scale audio is about ±1 V: the gain knobs set volts at the plates per input volt. A stereo source splits: CH1 takes its left channel and CH2 its right, so the same speaker on both draws stereo X-Y. A mono source gives the same signal on either side.</p>
     </div>
 
     <div class="card">
@@ -89,7 +89,10 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;c
         <button id="focus">Autofocus</button>
         <button id="clear">Clear</button>
         <button id="x10" aria-pressed="false">Steps ×10</button>
+        <button id="share">Share settings</button>
       </div>
+      <input id="shareurl" readonly hidden aria-label="Link to these settings" style="width:100%;margin-top:8px">
+      <p class="note" id="sharenote" hidden></p>
     </div>
 
     <div class="card">
@@ -104,7 +107,9 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;c
 <script type="module">
 {
 const $ = id => document.getElementById(id);
-const PRIMARY = ["audio_gain", "h_sweep", "sweep_time", "trigger_level", "trigger_slope",
+// the X-Y switch is the X-Y button, not a knob
+const BUTTONS = ["xy_mode"];
+const PRIMARY = ["y_gain", "x_gain", "sweep_time", "trigger_level", "trigger_slope",
   "y_position_voltage", "grid_voltage", "focus_voltage", "fast_lifetime", "exposure"];
 const WAVES = [["sine", "Sine"], ["square", "Square"], ["triangle", "Triangle"], ["sawtooth", "Saw"], ["harmonic", "Sine + 3rd"]];
 for (const c of [0, 1]) $("wave" + c).innerHTML = WAVES.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
@@ -115,7 +120,7 @@ const ctx = new (window.AudioContext || window.webkitAudioContext)();
 // and paints whatever has arrived. Neither waits for the other or for this page.
 const sim = new Worker("worker.js", { type: "module" }), draw = new Worker("worker.js", { type: "module" });
 const both = (m, t) => { sim.postMessage(m, t); draw.postMessage(m, t); };
-let grid = 128, knobs = {}, controls = [];
+let grid = 128, knobs = {}, controls = [], defaults = {};
 let big = false, fpsAt = performance.now(), frames = 0, simStat = null, lastDraw = null;
 const modes = { freeRun: true, xy: false, persist: false };
 
@@ -155,12 +160,25 @@ function paintFrame(m) {
     frames = 0; fpsAt = now;
   }
 }
+// ---- settings in the address: ?knob=value&xy=1&persist=1&src0=tone&wave0=sine&freq0=440...
+// A worker drops controls sent before its stages load, so each gets the
+// knobs and modes when it reports ready.
+const query = new URLSearchParams(location.search);
+let simReady = false, drawReady = false;
+const sync = w => { w.postMessage({ type: "knobs", knobs }); w.postMessage({ type: "modes", ...modes }); };
+const MODE_KEYS = { trig: ["freeRun", true], xy: ["xy", false], persist: ["persist", false] };
+for (const [id, [key, invert]] of Object.entries(MODE_KEYS)) if (query.has(id)) {
+  const on = query.get(id) === "1";
+  modes[key] = invert ? !on : on;
+  $(id).setAttribute("aria-pressed", String(on));
+}
 const onError = m => { $("err").textContent = `${m.role}: ${m.message}`; };
 sim.onmessage = ({ data: m }) => {
   if (m.type === "ready") {
-    grid = m.grid; knobs = m.knobs; controls = m.controls;
+    grid = m.grid; knobs = m.knobs; controls = m.controls; defaults = { ...knobs };
     off.width = off.height = grid;
-    draw.postMessage({ type: "knobs", knobs });
+    for (const [name] of controls) if (name in knobs && query.has(name) && Number.isFinite(+query.get(name))) knobs[name] = +query.get(name);
+    simReady = true; sync(sim); if (drawReady) sync(draw);
     $("load").textContent = `${(m.bytes / 1e6).toFixed(2)} MB of law stages loaded`;
     renderKnobs();
   } else if (m.type === "sim") {
@@ -170,7 +188,8 @@ sim.onmessage = ({ data: m }) => {
   } else if (m.type === "error") onError(m);
 };
 draw.onmessage = ({ data: m }) => {
-  if (m.type === "frame") paintFrame(m);
+  if (m.type === "ready") { drawReady = true; if (simReady) sync(draw); }
+  else if (m.type === "frame") paintFrame(m);
   else if (m.type === "error") onError(m);
 };
 for (const w of [sim, draw]) w.onerror = e => { $("err").textContent = e.message || "worker failed to start"; };
@@ -188,7 +207,7 @@ function knobRow([name, step, mult, label]) {
     <button data-k="${name}" data-d="1" aria-label="Raise ${label}">+</button></div></div>`;
 }
 function renderKnobs() {
-  const rows = controls.filter(c => c[0] in knobs);
+  const rows = controls.filter(c => c[0] in knobs && !BUTTONS.includes(c[0]));
   $("knobs").innerHTML = PRIMARY.map(n => rows.find(c => c[0] === n)).filter(Boolean).map(knobRow).join("");
   $("more").innerHTML = rows.filter(c => !PRIMARY.includes(c[0])).map(knobRow).join("");
 }
@@ -297,6 +316,44 @@ for (const c of [0, 1]) {
   $("side" + c).addEventListener("change", () => setSource(c, $("src" + c).value));
   for (const id of ["wave", "freq"]) $(id + c).addEventListener("change", () => setSource(c, "tone"));
 }
+// Inputs from the address: shown at once, started on the first tap (a page
+// may not start audio, a microphone or a screen share without one).
+{
+  const want = [0, 1].map(c => query.get("src" + c)).map(k => ["mic", "speaker", "tone"].includes(k) ? k : "off");
+  for (const c of [0, 1]) {
+    if (query.has("wave" + c) && WAVES.some(([v]) => v === query.get("wave" + c))) $("wave" + c).value = query.get("wave" + c);
+    if (query.has("freq" + c) && +query.get("freq" + c) > 0) $("freq" + c).value = +query.get("freq" + c);
+    if (query.has("side" + c) && ["left", "right", "mix"].includes(query.get("side" + c))) $("side" + c).value = query.get("side" + c);
+    $("src" + c).value = want[c]; $("tone" + c).hidden = want[c] !== "tone";
+    $("side" + c).hidden = want[c] !== "mic" && want[c] !== "speaker";
+  }
+  if (query.get("hear") === "1") { hear = true; $("hear").setAttribute("aria-pressed", "true"); }
+  if (want.some(k => k !== "off")) {
+    $("srcnote").textContent = "This link sets the inputs: tap anywhere to start them.";
+    const start = () => { for (const c of [0, 1]) if (want[c] !== "off" && $("src" + c).value === want[c]) setSource(c, want[c]); };
+    document.addEventListener("pointerdown", start, { once: true });
+  }
+}
+$("share").addEventListener("click", async () => {
+  const q = new URLSearchParams();
+  for (const [name] of controls) if (name in knobs && !BUTTONS.includes(name) && knobs[name] !== defaults[name]) q.set(name, String(knobs[name]));
+  for (const [id, [key, invert]] of Object.entries(MODE_KEYS)) {
+    const on = invert ? !modes[key] : modes[key];
+    if (on) q.set(id, "1");   // every mode is off by default
+  }
+  for (const c of [0, 1]) {
+    const kind = $("src" + c).value; if (kind === "off") continue;
+    q.set("src" + c, kind);
+    if (kind === "tone") { q.set("wave" + c, $("wave" + c).value); q.set("freq" + c, $("freq" + c).value); }
+    else q.set("side" + c, $("side" + c).value);
+  }
+  if (hear) q.set("hear", "1");
+  const url = location.origin + location.pathname + (q.toString() ? "?" + q : "");
+  $("shareurl").hidden = false; $("shareurl").value = url; $("shareurl").select();
+  let said = "Link to these settings:";
+  try { await navigator.clipboard.writeText(url); said = "Copied to the clipboard:"; } catch {}
+  $("sharenote").hidden = false; $("sharenote").textContent = said;
+});
 $("hear").addEventListener("click", async () => {
   hear = !hear; $("hear").setAttribute("aria-pressed", String(hear));
   await ensureAudio();

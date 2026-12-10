@@ -1,9 +1,14 @@
 {
  "schema": "crt-scope-stage-chain-v1",
- "law": "engine_toy/crt_scope_law.py",
+ "product": "lab_scope",
+ "modules": {
+  "tube": "electrostatic_tube",
+  "hv": "hv_supply",
+  "drive": "scope_amplifier"
+ },
  "compiler": {
   "repository": "turing",
-  "revision": "main 79cdbb1be + claude/half-integer-pow-identity (circular signal cores, uncommitted)",
+  "revision": "claude/half-integer-pow-identity 89115f5e9 + core_contract aliased_outputs",
   "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
   "work_contract": "deploy",
   "trig_solver": "continuous"
@@ -11,6 +16,9 @@
  "stages": [
   {
    "stage": "crt_timebase",
+   "law": "engine_toy/crt_scope_board.py",
+   "rows": "sample",
+   "recurrence": true,
    "file": "stages/crt_timebase.wasm",
    "entry": "crt_timebase",
    "inputs": [
@@ -53,122 +61,38 @@
     [
      "trigger_slope",
      72
+    ],
+    [
+     "xy_mode",
+     80
     ]
    ],
    "outputs": [
     [
      "mode_next",
-     80
+     88
     ],
     [
      "phase_next",
-     88
+     96
     ],
     [
      "sweep_drive",
-     96
+     104
     ],
     [
      "blank",
-     104
-    ]
-   ],
-   "bytes": 694,
-   "sha256": "12f60d8011a42d1205ea4f566d45ee19e970986bebc1005d0e73e492c9be276b"
-  },
-  {
-   "stage": "crt_amplifiers",
-   "file": "stages/crt_amplifiers.wasm",
-   "entry": "crt_amplifiers",
-   "inputs": [
-    [
-     "decay_rate",
-     0
-    ],
-    [
-     "dt",
-     8
-    ],
-    [
-     "ringing_frequency",
-     16
-    ],
-    [
-     "signal",
-     24
-    ],
-    [
-     "slew_limit",
-     32
-    ],
-    [
-     "sweep_drive",
-     40
-    ],
-    [
-     "x_gain",
-     48
-    ],
-    [
-     "x_plate",
-     56
-    ],
-    [
-     "x_plate_rate",
-     64
-    ],
-    [
-     "x_position_voltage",
-     72
-    ],
-    [
-     "y_gain",
-     80
-    ],
-    [
-     "y_plate",
-     88
-    ],
-    [
-     "y_plate_rate",
-     96
-    ],
-    [
-     "y_position_voltage",
-     104
-    ]
-   ],
-   "outputs": [
-    [
-     "x_plate_next",
      112
-    ],
-    [
-     "x_plate_rate_next",
-     120
-    ],
-    [
-     "y_plate_next",
-     128
-    ],
-    [
-     "y_plate_rate_next",
-     136
-    ],
-    [
-     "x_deflection_voltage",
-     144
-    ],
-    [
-     "y_deflection_voltage",
-     152
     ]
    ],
-   "bytes": 159715,
-   "sha256": "092f6cfb9ec76a851db51db8a0744cc11e505b300a78311369545d7e4ea32a79"
+   "bytes": 741,
+   "sha256": "262b0603a54c7d7aac016f5496e1c7ab42d9c179f2fa98748f1aefe8868b57e6"
   },
   {
    "stage": "crt_supply",
+   "law": "engine_toy/crt_emitter.py",
+   "rows": "sample",
+   "recurrence": true,
    "file": "stages/crt_supply.wasm",
    "entry": "crt_supply",
    "inputs": [
@@ -243,11 +167,14 @@
      128
     ]
    ],
-   "bytes": 3860,
-   "sha256": "4b3a8e0ec6167a7d403598ac05ed522ad3c42a89bfa7464a8c00b4f8989c0089"
+   "bytes": 3869,
+   "sha256": "499107d3d7d3f727d1f6dc2064ea58f400dcb9f881accd5c01994010bdcb1f2d"
   },
   {
    "stage": "crt_optics",
+   "law": "engine_toy/crt_emitter.py",
+   "rows": "sample",
+   "recurrence": false,
    "file": "stages/crt_optics.wasm",
    "entry": "crt_optics",
    "inputs": [
@@ -326,18 +253,123 @@
      136
     ]
    ],
-   "bytes": 39661,
-   "sha256": "f7173d6265e18c1e328fa1c155c931587fab929b880b8fed150782fc06170466",
+   "bytes": 39668,
+   "sha256": "7dab1cdd9ab3e501194e817c0f7cf81b658f09e0dd8e21477edae374f5fede7c",
    "batch": {
     "module": "stages/crt_optics.batch.wasm",
     "abi": "stages/crt_optics.batch.abi.json",
     "rows": 1024,
-    "bytes": 12328,
-    "sha256": "8106f4fc3213537c04b5f14e1e62189760d59b4c2a5dce8832d430dd674b5fc8"
+    "bytes": 12347,
+    "sha256": "953bc6f7333043d236c82f17d0fc9c3871673da3206f26f8823111f8e52d4fbe"
    }
   },
   {
+   "stage": "crt_amplifiers",
+   "law": "engine_toy/crt_scope_board.py",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_amplifiers.wasm",
+   "entry": "crt_amplifiers",
+   "inputs": [
+    [
+     "decay_rate",
+     0
+    ],
+    [
+     "dt",
+     8
+    ],
+    [
+     "ringing_frequency",
+     16
+    ],
+    [
+     "signal",
+     24
+    ],
+    [
+     "slew_limit",
+     32
+    ],
+    [
+     "sweep_drive",
+     40
+    ],
+    [
+     "x_gain",
+     48
+    ],
+    [
+     "x_plate",
+     56
+    ],
+    [
+     "x_plate_rate",
+     64
+    ],
+    [
+     "x_position_voltage",
+     72
+    ],
+    [
+     "x_signal",
+     80
+    ],
+    [
+     "xy_mode",
+     88
+    ],
+    [
+     "y_gain",
+     96
+    ],
+    [
+     "y_plate",
+     104
+    ],
+    [
+     "y_plate_rate",
+     112
+    ],
+    [
+     "y_position_voltage",
+     120
+    ]
+   ],
+   "outputs": [
+    [
+     "x_plate_next",
+     128
+    ],
+    [
+     "x_plate_rate_next",
+     136
+    ],
+    [
+     "y_plate_next",
+     144
+    ],
+    [
+     "y_plate_rate_next",
+     152
+    ],
+    [
+     "x_deflection_voltage",
+     160
+    ],
+    [
+     "y_deflection_voltage",
+     168
+    ]
+   ],
+   "bytes": 160161,
+   "sha256": "dff1775579c4e9a7ddd55bd390f99ec135c8a793406f9cdec71a6addf3ccd56d"
+  },
+  {
    "stage": "crt_y_plates",
+   "law": "engine_toy/crt_plates.py",
+   "rows": "sample",
+   "recurrence": false,
    "file": "stages/crt_y_plates.wasm",
    "entry": "crt_y_plates",
    "inputs": [
@@ -404,6 +436,9 @@
   },
   {
    "stage": "crt_x_plates",
+   "law": "engine_toy/crt_plates.py",
+   "rows": "sample",
+   "recurrence": false,
    "file": "stages/crt_x_plates.wasm",
    "entry": "crt_x_plates",
    "inputs": [
@@ -446,555 +481,82 @@
    ],
    "outputs": [
     [
-     "px_plates",
+     "deflected_x",
      72
     ],
     [
-     "x_after_x_plates",
+     "deflected_y",
      80
     ],
     [
-     "y_after_x_plates",
+     "deflected_z",
      88
     ],
     [
-     "z_after_x_plates",
+     "deflected_p_x",
      96
     ],
     [
-     "pz_after_x_plates",
+     "deflected_p_y",
      104
+    ],
+    [
+     "deflected_p_z",
+     112
     ]
    ],
-   "bytes": 46272,
-   "sha256": "15635e19f105e8c35becef48034a81ea6168b027380607d43b5642c2806b5c60",
+   "bytes": 46290,
+   "sha256": "239619f78fa9e12c14d2c3254051258c8b3d50f904d4ca5223e97547a2bf7cce",
    "batch": {
     "module": "stages/crt_x_plates.batch.wasm",
     "abi": "stages/crt_x_plates.batch.abi.json",
     "rows": 1024,
-    "bytes": 12056,
-    "sha256": "5d725bf7ec006751c626148b056319fe6dfbe5f61c610e6b6f05ff8a8707f7b7"
-   }
-  },
-  {
-   "stage": "crt_yoke_field",
-   "file": "stages/crt_yoke_field.wasm",
-   "entry": "crt_yoke_field",
-   "inputs": [
-    [
-     "ferrite_mu",
-     0
-    ],
-    [
-     "ferrite_radius",
-     8
-    ],
-    [
-     "h_current",
-     16
-    ],
-    [
-     "h_turns",
-     24
-    ],
-    [
-     "v_current",
-     32
-    ],
-    [
-     "v_turns",
-     40
-    ],
-    [
-     "yoke_pitch",
-     48
-    ],
-    [
-     "yoke_radius",
-     56
-    ],
-    [
-     "yoke_roll",
-     64
-    ],
-    [
-     "yoke_yaw",
-     72
-    ]
-   ],
-   "outputs": [
-    [
-     "yoke_field_x",
-     80
-    ],
-    [
-     "yoke_field_y",
-     88
-    ],
-    [
-     "yoke_field_z",
-     96
-    ],
-    [
-     "yoke_axis_x",
-     104
-    ],
-    [
-     "yoke_axis_y",
-     112
-    ],
-    [
-     "yoke_axis_z",
-     120
-    ]
-   ],
-   "bytes": 546822,
-   "sha256": "d7e7a8df1c503e64fae332c644a7df4c0439ae24ac827e13db97f87b5ce68385",
-   "batch": {
-    "module": "stages/crt_yoke_field.batch.wasm",
-    "abi": "stages/crt_yoke_field.batch.abi.json",
-    "rows": 1024,
-    "bytes": 7680,
-    "sha256": "c4871bcddcfbf2ab434f5714ff8635e3c4f9ebff786e1cee0b7992adcca2e91f"
-   }
-  },
-  {
-   "stage": "crt_yoke_entry",
-   "file": "stages/crt_yoke_entry.wasm",
-   "entry": "crt_yoke_entry",
-   "inputs": [
-    [
-     "px_plates",
-     0
-    ],
-    [
-     "py_plates",
-     8
-    ],
-    [
-     "pz_after_x_plates",
-     16
-    ],
-    [
-     "x_after_x_plates",
-     24
-    ],
-    [
-     "y_after_x_plates",
-     32
-    ],
-    [
-     "yoke_axis_x",
-     40
-    ],
-    [
-     "yoke_axis_y",
-     48
-    ],
-    [
-     "yoke_axis_z",
-     56
-    ],
-    [
-     "yoke_dx",
-     64
-    ],
-    [
-     "yoke_dy",
-     72
-    ],
-    [
-     "yoke_dz",
-     80
-    ],
-    [
-     "yoke_field_x",
-     88
-    ],
-    [
-     "yoke_field_y",
-     96
-    ],
-    [
-     "yoke_field_z",
-     104
-    ],
-    [
-     "yoke_length",
-     112
-    ],
-    [
-     "yoke_z",
-     120
-    ],
-    [
-     "z_after_x_plates",
-     128
-    ]
-   ],
-   "outputs": [
-    [
-     "yoke_entry_x",
-     136
-    ],
-    [
-     "yoke_entry_y",
-     144
-    ],
-    [
-     "yoke_entry_z",
-     152
-    ],
-    [
-     "yoke_field_magnitude",
-     160
-    ],
-    [
-     "p_along_field",
-     168
-    ],
-    [
-     "p_across_field_x",
-     176
-    ],
-    [
-     "p_across_field_y",
-     184
-    ],
-    [
-     "p_across_field_z",
-     192
-    ],
-    [
-     "p_across_magnitude",
-     200
-    ]
-   ],
-   "bytes": 944,
-   "sha256": "b7d30ddbaab82bd671063b0a11b629fbf18db43fb4a123fa889855636eb7dc40",
-   "batch": {
-    "module": "stages/crt_yoke_entry.batch.wasm",
-    "abi": "stages/crt_yoke_entry.batch.abi.json",
-    "rows": 1024,
-    "bytes": 8299,
-    "sha256": "38fe1c97f6b6531bafd92939313be062cfb204a5286ec2475f7702cd01a79667"
-   }
-  },
-  {
-   "stage": "crt_yoke_turn",
-   "file": "stages/crt_yoke_turn.wasm",
-   "entry": "crt_yoke_turn",
-   "inputs": [
-    [
-     "p_across_field_x",
-     0
-    ],
-    [
-     "p_across_field_y",
-     8
-    ],
-    [
-     "p_across_field_z",
-     16
-    ],
-    [
-     "p_across_magnitude",
-     24
-    ],
-    [
-     "yoke_axis_x",
-     32
-    ],
-    [
-     "yoke_axis_y",
-     40
-    ],
-    [
-     "yoke_axis_z",
-     48
-    ],
-    [
-     "yoke_field_magnitude",
-     56
-    ],
-    [
-     "yoke_field_x",
-     64
-    ],
-    [
-     "yoke_field_y",
-     72
-    ],
-    [
-     "yoke_field_z",
-     80
-    ]
-   ],
-   "outputs": [
-    [
-     "yoke_turn_direction_x",
-     88
-    ],
-    [
-     "yoke_turn_direction_y",
-     96
-    ],
-    [
-     "yoke_turn_direction_z",
-     104
-    ],
-    [
-     "yoke_radius_of_curvature",
-     112
-    ],
-    [
-     "axis_along_u",
-     120
-    ],
-    [
-     "axis_along_w",
-     128
-    ]
-   ],
-   "bytes": 561,
-   "sha256": "e95b6d57fe1581d0de3fcc174c94ba5e381c4e75ae0b4eb421a6f962625910d8",
-   "batch": {
-    "module": "stages/crt_yoke_turn.batch.wasm",
-    "abi": "stages/crt_yoke_turn.batch.abi.json",
-    "rows": 1024,
-    "bytes": 3783,
-    "sha256": "627cb1a7bf3503aa1d87aaef071910672c8d90eb6f8acccbfa5de4a0e9288e65"
-   }
-  },
-  {
-   "stage": "crt_yoke_solve",
-   "file": "stages/crt_yoke_solve.wasm",
-   "entry": "crt_yoke_solve",
-   "inputs": [
-    [
-     "axis_along_u",
-     0
-    ],
-    [
-     "axis_along_w",
-     8
-    ],
-    [
-     "yoke_length",
-     16
-    ],
-    [
-     "yoke_radius_of_curvature",
-     24
-    ]
-   ],
-   "outputs": [
-    [
-     "yoke_sin_turn",
-     32
-    ],
-    [
-     "yoke_cos_turn",
-     40
-    ],
-    [
-     "yoke_half_turn",
-     48
-    ]
-   ],
-   "bytes": 516,
-   "sha256": "44623b26b2518a56fe8ca6f0a9b9a314afb0f0ca9bbb776395ec2780628babf8",
-   "batch": {
-    "module": "stages/crt_yoke_solve.batch.wasm",
-    "abi": "stages/crt_yoke_solve.batch.abi.json",
-    "rows": 1024,
-    "bytes": 6386,
-    "sha256": "b83fd4865da958964adc98d029bfeda3e561f544cabb22c01a7707fd3ea090e4"
-   }
-  },
-  {
-   "stage": "crt_yoke_angle",
-   "file": "stages/crt_yoke_angle.wasm",
-   "entry": "crt_yoke_angle",
-   "inputs": [
-    [
-     "yoke_half_turn",
-     0
-    ]
-   ],
-   "outputs": [
-    [
-     "yoke_turn_angle",
-     8
-    ]
-   ],
-   "bytes": 226,
-   "sha256": "19f93e45db75e35beb9f04b220bbe8c30662c52d33c46e857a52740e4371cff4",
-   "batch": {
-    "module": "stages/crt_yoke_angle.batch.wasm",
-    "abi": "stages/crt_yoke_angle.batch.abi.json",
-    "rows": 1024,
-    "bytes": 2691,
-    "sha256": "35fa718953b73ac60197118233af064707eedb5982c17153929ecfa5ff837691"
-   }
-  },
-  {
-   "stage": "crt_yoke_exit",
-   "file": "stages/crt_yoke_exit.wasm",
-   "entry": "crt_yoke_exit",
-   "inputs": [
-    [
-     "p_across_field_x",
-     0
-    ],
-    [
-     "p_across_field_y",
-     8
-    ],
-    [
-     "p_across_field_z",
-     16
-    ],
-    [
-     "p_across_magnitude",
-     24
-    ],
-    [
-     "p_along_field",
-     32
-    ],
-    [
-     "yoke_cos_turn",
-     40
-    ],
-    [
-     "yoke_entry_x",
-     48
-    ],
-    [
-     "yoke_entry_y",
-     56
-    ],
-    [
-     "yoke_entry_z",
-     64
-    ],
-    [
-     "yoke_field_magnitude",
-     72
-    ],
-    [
-     "yoke_field_x",
-     80
-    ],
-    [
-     "yoke_field_y",
-     88
-    ],
-    [
-     "yoke_field_z",
-     96
-    ],
-    [
-     "yoke_radius_of_curvature",
-     104
-    ],
-    [
-     "yoke_sin_turn",
-     112
-    ],
-    [
-     "yoke_turn_angle",
-     120
-    ],
-    [
-     "yoke_turn_direction_x",
-     128
-    ],
-    [
-     "yoke_turn_direction_y",
-     136
-    ],
-    [
-     "yoke_turn_direction_z",
-     144
-    ]
-   ],
-   "outputs": [
-    [
-     "yoke_exit_x",
-     152
-    ],
-    [
-     "yoke_exit_y",
-     160
-    ],
-    [
-     "yoke_exit_z",
-     168
-    ],
-    [
-     "p_after_yoke_x",
-     176
-    ],
-    [
-     "p_after_yoke_y",
-     184
-    ],
-    [
-     "p_after_yoke_z",
-     192
-    ]
-   ],
-   "bytes": 810,
-   "sha256": "9adaa5c8f9eeb94b2bda8f9e2b8f1a40d8dd7dc3de79b6e0fd45d4c83b461142",
-   "batch": {
-    "module": "stages/crt_yoke_exit.batch.wasm",
-    "abi": "stages/crt_yoke_exit.batch.abi.json",
-    "rows": 1024,
-    "bytes": 4417,
-    "sha256": "9098475a32bc49968aa99a6aef3860846ccf142b8fd9d25f6c6479236c5bad2d"
+    "bytes": 12017,
+    "sha256": "196aa2edd3194dd4916f88db4425d7eeef31fc6e547ce9441632c89720de7c2e"
    }
   },
   {
    "stage": "crt_flight",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
    "file": "stages/crt_flight.wasm",
    "entry": "crt_flight",
    "inputs": [
     [
-     "faceplate_radius",
+     "deflected_p_x",
      0
     ],
     [
-     "p_after_yoke_x",
+     "deflected_p_y",
      8
     ],
     [
-     "p_after_yoke_y",
+     "deflected_p_z",
      16
     ],
     [
-     "p_after_yoke_z",
+     "deflected_x",
      24
     ],
     [
-     "screen_z",
+     "deflected_y",
      32
     ],
     [
-     "total_energy",
+     "deflected_z",
      40
     ],
     [
-     "yoke_exit_x",
+     "faceplate_radius",
      48
     ],
     [
-     "yoke_exit_y",
+     "screen_z",
      56
     ],
     [
-     "yoke_exit_z",
+     "total_energy",
      64
     ]
    ],
@@ -1017,86 +579,89 @@
     ]
    ],
    "bytes": 1487,
-   "sha256": "978be87bc82b807b8c63767e22095bdecac0fa2320531102f11b32802d572b8a",
+   "sha256": "c3fe0018ece6c121cb78c5873dcc0f791aa583f7fa97019b4ffcbf6baadc38c2",
    "batch": {
     "module": "stages/crt_flight.batch.wasm",
     "abi": "stages/crt_flight.batch.abi.json",
     "rows": 1024,
     "bytes": 9300,
-    "sha256": "def4262a49f6c3d961657da9175dcbb45b190de62a12bea060c03db969e0815b"
+    "sha256": "3941552ef19d14eac9d78f091b67c8bea5953d3a75ab811b68b9a8f8afd4b93f"
    }
   },
   {
    "stage": "crt_hit",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
    "file": "stages/crt_hit.wasm",
    "entry": "crt_hit",
    "inputs": [
     [
-     "earth_bx",
+     "deflected_x",
      0
     ],
     [
-     "earth_by",
+     "deflected_y",
      8
     ],
     [
-     "earth_bz",
+     "deflected_z",
      16
     ],
     [
-     "faceplate_radius",
+     "earth_bx",
      24
     ],
     [
-     "flight_time",
+     "earth_by",
      32
     ],
     [
-     "gamma",
+     "earth_bz",
      40
     ],
     [
-     "rotation_current",
+     "faceplate_radius",
      48
     ],
     [
-     "rotation_length",
+     "flight_time",
      56
     ],
     [
-     "rotation_turns",
+     "gamma",
      64
     ],
     [
-     "screen_z",
+     "rotation_current",
      72
     ],
     [
-     "shield_factor",
+     "rotation_length",
      80
     ],
     [
-     "velocity_x",
+     "rotation_turns",
      88
     ],
     [
-     "velocity_y",
+     "screen_z",
      96
     ],
     [
-     "velocity_z",
+     "shield_factor",
      104
     ],
     [
-     "yoke_exit_x",
+     "velocity_x",
      112
     ],
     [
-     "yoke_exit_y",
+     "velocity_y",
      120
     ],
     [
-     "yoke_exit_z",
+     "velocity_z",
      128
     ]
    ],
@@ -1115,74 +680,77 @@
     ]
    ],
    "bytes": 986,
-   "sha256": "d4456d44148ec85ed90007c56baafca50009263aca7a0f30a524151578613136",
+   "sha256": "20c8ed1fe05f12dca6c20e4232aaa9f97d360aafd4879dfd2f950f26cb89c388",
    "batch": {
     "module": "stages/crt_hit.batch.wasm",
     "abi": "stages/crt_hit.batch.abi.json",
     "rows": 1024,
     "bytes": 5176,
-    "sha256": "2fd8ed29e73408d679304c8d2e3184e39e89cece9672e1a5de156d6a63054722"
+    "sha256": "01085e4bc7fc44fa080dee1799877eb0535aaa20d5c25b467287460f46dfe5f4"
    }
   },
   {
    "stage": "crt_landing",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
    "file": "stages/crt_landing.wasm",
    "entry": "crt_landing",
    "inputs": [
     [
-     "earth_bx",
+     "deflected_p_x",
      0
     ],
     [
-     "earth_by",
+     "deflected_p_y",
      8
     ],
     [
-     "earth_bz",
+     "deflected_p_z",
      16
     ],
     [
-     "faceplate_radius",
+     "earth_bx",
      24
     ],
     [
-     "faceplate_thickness",
+     "earth_by",
      32
     ],
     [
-     "flight_time",
+     "earth_bz",
      40
     ],
     [
-     "glass_index",
+     "faceplate_radius",
      48
     ],
     [
-     "hit_x",
+     "faceplate_thickness",
      56
     ],
     [
-     "hit_y",
+     "flight_time",
      64
     ],
     [
-     "hit_z",
+     "glass_index",
      72
     ],
     [
-     "lens_z",
+     "hit_x",
      80
     ],
     [
-     "p_after_yoke_x",
+     "hit_y",
      88
     ],
     [
-     "p_after_yoke_y",
+     "hit_z",
      96
     ],
     [
-     "p_after_yoke_z",
+     "lens_z",
      104
     ],
     [
@@ -1257,17 +825,20 @@
     ]
    ],
    "bytes": 1247,
-   "sha256": "07ceab292a9eaa51be97d8bf4498295bfa0bee474f99f13d900beb95424b5534",
+   "sha256": "2f164984b4274052ec8eebb32bc4cfc78ac731f56c45c7c6e75ca192cab5e796",
    "batch": {
     "module": "stages/crt_landing.batch.wasm",
     "abi": "stages/crt_landing.batch.abi.json",
     "rows": 1024,
     "bytes": 9062,
-    "sha256": "b15d94a71a0e7c904adced2acdc68b763a92a58456fc6aee81e4edfae58e1e09"
+    "sha256": "06e4a40ca98ad93b6bb728f85e89baee27d65a6da466fed8bb0b577647d7cd18"
    }
   },
   {
    "stage": "crt_aluminium",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
    "file": "stages/crt_aluminium.wasm",
    "entry": "crt_aluminium",
    "inputs": [
@@ -1326,6 +897,9 @@
   },
   {
    "stage": "crt_spot",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
    "file": "stages/crt_spot.wasm",
    "entry": "crt_spot",
    "inputs": [
@@ -1380,6 +954,9 @@
   },
   {
    "stage": "crt_texel",
+   "law": "engine_toy/crt_screen.py",
+   "rows": "texel",
+   "recurrence": false,
    "file": "stages/crt_texel.wasm",
    "entry": "crt_texel",
    "inputs": [
@@ -1392,60 +969,71 @@
      8
     ],
     [
-     "screen_x",
+     "screen_previous_x",
      16
     ],
     [
-     "screen_y",
+     "screen_previous_y",
      24
     ],
     [
-     "sigma_x",
+     "screen_x",
      32
     ],
     [
-     "sigma_y",
+     "screen_y",
      40
     ],
     [
-     "stretch_x",
+     "sigma_x",
      48
     ],
     [
-     "stretch_y",
+     "sigma_y",
      56
     ],
     [
-     "texel_area",
+     "stretch_x",
      64
     ],
     [
-     "texel_x",
+     "stretch_y",
      72
     ],
     [
-     "texel_y",
+     "texel_area",
      80
+    ],
+    [
+     "texel_x",
+     88
+    ],
+    [
+     "texel_y",
+     96
     ]
    ],
    "outputs": [
     [
      "texel_energy",
-     88
+     104
     ]
    ],
-   "bytes": 4082,
-   "sha256": "8088bca1d24f5d27021f64dc56d0fb8504f55b7efbed2e28ec9907ae5875e047",
+   "bytes": 21320,
+   "sha256": "b1eaeed6dfecfe8d9ff9688139d4981e7d469e21ffbd8f9f8d69c57737390aa4",
    "batch": {
     "module": "stages/crt_texel.batch.wasm",
     "abi": "stages/crt_texel.batch.abi.json",
     "rows": 16384,
-    "bytes": 6982,
-    "sha256": "a2d25e1d989cc561ac1a45b50f174c44c26982f901c5ec24764af1808aa56dba"
+    "bytes": 33814,
+    "sha256": "37a79fb6478574608f5124990dae40654c3fda96a845a694addadc8f0c845b7a"
    }
   },
   {
    "stage": "crt_phosphor",
+   "law": "engine_toy/crt_screen.py",
+   "rows": "texel",
+   "recurrence": false,
    "file": "stages/crt_phosphor.wasm",
    "entry": "crt_phosphor",
    "inputs": [

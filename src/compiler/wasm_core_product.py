@@ -67,6 +67,13 @@ def core_contract(
     names.update({int(k): str(v) for k, v in dict(input_names or {}).items()})
     names.update({int(k): str(v) for k, v in dict(output_names or {}).items()})
     output_ids = set(int(v) for v in artifact.output_order)
+    # A result that IS one of the entry's formals (a law that passes an input
+    # through unchanged) has no buffer of its own: the caller reads it where
+    # it wrote the input. The parameter stays an input, and the result is
+    # reported as an alias of it; marking the parameter "output" would drop
+    # the input column, so the caller never fed it (engine_toy crt_x_plates'
+    # `deflected_p_y = py_plates`, 2026-12-09).
+    formal_ids = {int(formal.id) for formal in function.args}
     dtypes = dict(artifact.output_dtypes)
     shapes = dict(zip(artifact.buffer_order, artifact.buffer_shapes))
     elements = dict(artifact.output_elements)
@@ -77,7 +84,7 @@ def core_contract(
         descriptor: dict[str, Any] = {
             "kind": kind,
             "value_id": value_id,
-            "role": "output" if value_id in output_ids else "input",
+            "role": "output" if value_id in output_ids - formal_ids else "input",
             "name": names.get(value_id, f"value_{value_id}"),
         }
         control = controls.get(descriptor["name"], controls.get(field_of.get(value_id, "")))
@@ -112,6 +119,10 @@ def core_contract(
         "outputs": [p["name"] for p in parameters if p["role"] == "output"],
         "controls": {p["name"]: p["control"] for p in parameters if "control" in p},
         "parameters": parameters,
+        # results read from an input parameter's buffer: value id -> that input
+        "aliased_outputs": [
+            {"value_id": int(v), "input": names.get(int(v), f"value_{int(v)}")}
+            for v in artifact.output_order if int(v) in formal_ids],
     }
 
 

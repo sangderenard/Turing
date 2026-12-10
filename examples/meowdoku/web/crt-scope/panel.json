@@ -3,6 +3,7 @@
  "grid": 128,
  "span": 0.12,
  "texel": 0.0009375,
+ "product": "lab_scope",
  "params": {
   "mode": 0.0,
   "phase": 0.0,
@@ -10,6 +11,8 @@
   "signal_previous": 0.0,
   "trigger_level": 0.0,
   "trigger_slope": 1.0,
+  "xy_mode": 0.0,
+  "x_signal": 0.0,
   "sweep_time": 0.01,
   "flyback_time": 0.0005,
   "sweep_amplitude": 1.0,
@@ -18,8 +21,8 @@
   "x_plate_rate": 0.0,
   "y_plate": 0.0,
   "y_plate_rate": 0.0,
-  "x_gain": 0.0,
-  "y_gain": 0.0,
+  "x_gain": 200.0,
+  "y_gain": 200.0,
   "decay_rate": 40000.0,
   "ringing_frequency": 200000.0,
   "slew_limit": 30000000.0,
@@ -85,6 +88,8 @@
   "aluminium_excitation": 2.65961321244e-17,
   "sample_interval": 1e-06,
   "texel_area": 8.7890625e-07,
+  "screen_previous_x": 0.0,
+  "screen_previous_y": 0.0,
   "fast_population": 0.0,
   "slow_population": 0.0,
   "dose": 0.0,
@@ -98,21 +103,67 @@
   "initial_efficiency": 0.2,
   "aging_coefficient": 0.0,
   "texel_x": 0.0,
-  "texel_y": 0.0
+  "texel_y": 0.0,
+  "station_pixel": 0.0,
+  "station_line": 0.0,
+  "station_video": 0.0,
+  "station_pixel_rate": 48000.0,
+  "station_pixels": 64.0,
+  "station_front_porch": 2.0,
+  "station_sync_width": 6.0,
+  "station_back_porch": 8.0,
+  "station_lines": 48.0,
+  "station_blank_lines": 6.0,
+  "station_vsync_start": 1.0,
+  "station_vsync_lines": 3.0,
+  "sync_tip_level": 0.0,
+  "blanking_level": 0.3,
+  "black_level": 0.35,
+  "white_level": 1.0,
+  "tv_input": 0.0,
+  "tv_sync": 0.0,
+  "tv_v_integrator": 0.0,
+  "tv_h_mode": 0.0,
+  "tv_h_phase": 0.0,
+  "tv_v_mode": 0.0,
+  "tv_v_phase": 0.0,
+  "tv_sync_threshold": 0.15,
+  "tv_h_hold": 680.0,
+  "tv_h_retrace": 0.00025,
+  "tv_h_window": 0.1,
+  "tv_v_hold": 11.0,
+  "tv_v_retrace": 0.005,
+  "tv_v_window": 0.12,
+  "tv_v_integrator_time": 0.0015,
+  "tv_v_threshold": 0.5,
+  "tv_height": 0.6,
+  "tv_v_center": 0.0,
+  "tv_brightness": -135.0,
+  "tv_contrast": 150.0,
+  "h_centre_current": 0.0,
+  "v_centre_current": 0.0,
+  "h_mode": 0.0,
+  "h_yoke_current": 0.0,
+  "h_retrace_elapsed": 0.0,
+  "h_launch_current": 0.0,
+  "h_retrace_time": 0.00025,
+  "osc_phase": 0.0,
+  "h_frequency": 600.0,
+  "h_external_drive": 0.0,
+  "h_drive_edge_time": 1.0,
+  "s_cap_voltage": 1.0,
+  "h_yoke_inductance": 0.001,
+  "h_yoke_resistance": 0.1,
+  "retrace_capacitance": 6.4e-06,
+  "v_input": 0.0,
+  "v_yoke_current": 0.0,
+  "amp_gain": 100.0,
+  "amp_rail": 30.0,
+  "sense_resistance": 1.0,
+  "v_yoke_inductance": 0.01,
+  "v_yoke_resistance": 2.0
  },
  "controls": [
-  [
-   "audio_gain",
-   1.1,
-   true,
-   "AUDIO -> V yoke A"
-  ],
-  [
-   "h_sweep",
-   1.1,
-   true,
-   "flyback sweep A"
-  ],
   [
    "sweep_time",
    1.06,
@@ -130,6 +181,12 @@
    2.0,
    false,
    "trigger slope +/-"
+  ],
+  [
+   "xy_mode",
+   1.0,
+   false,
+   "X-Y switch (CH2 -> X)"
   ],
   [
    "y_gain",
@@ -180,42 +237,6 @@
    "TRACE ROTATION A"
   ],
   [
-   "h_current",
-   0.002,
-   false,
-   "yoke H offset A"
-  ],
-  [
-   "v_current",
-   0.002,
-   false,
-   "yoke V offset A"
-  ],
-  [
-   "yoke_roll",
-   0.02,
-   false,
-   "yoke roll rad"
-  ],
-  [
-   "yoke_pitch",
-   0.01,
-   false,
-   "yoke pitch rad"
-  ],
-  [
-   "yoke_yaw",
-   0.01,
-   false,
-   "yoke yaw rad"
-  ],
-  [
-   "yoke_dz",
-   0.002,
-   false,
-   "yoke slide m"
-  ],
-  [
    "shield_factor",
    1.1,
    true,
@@ -256,6 +277,12 @@
    1.1,
    true,
    "display exposure"
+  ],
+  [
+   "station_pixel_rate",
+   1.05,
+   true,
+   "station pixel clock /s"
   ]
  ]
 }

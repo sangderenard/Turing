@@ -86,15 +86,15 @@
   ]
  ],
  "inputs": [
+  "deflected_p_x",
+  "deflected_p_y",
+  "deflected_p_z",
+  "deflected_x",
+  "deflected_y",
+  "deflected_z",
   "faceplate_radius",
-  "p_after_yoke_x",
-  "p_after_yoke_y",
-  "p_after_yoke_z",
   "screen_z",
-  "total_energy",
-  "yoke_exit_x",
-  "yoke_exit_y",
-  "yoke_exit_z"
+  "total_energy"
  ],
  "outputs": [
   "velocity_x",
@@ -108,7 +108,7 @@
    "kind": "buffer",
    "value_id": 0,
    "role": "input",
-   "name": "faceplate_radius",
+   "name": "deflected_p_x",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -120,7 +120,7 @@
    "kind": "buffer",
    "value_id": 1,
    "role": "input",
-   "name": "p_after_yoke_x",
+   "name": "deflected_p_y",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -132,7 +132,7 @@
    "kind": "buffer",
    "value_id": 2,
    "role": "input",
-   "name": "p_after_yoke_y",
+   "name": "deflected_p_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -144,7 +144,7 @@
    "kind": "buffer",
    "value_id": 3,
    "role": "input",
-   "name": "p_after_yoke_z",
+   "name": "deflected_x",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -156,7 +156,7 @@
    "kind": "buffer",
    "value_id": 4,
    "role": "input",
-   "name": "screen_z",
+   "name": "deflected_y",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -168,7 +168,7 @@
    "kind": "buffer",
    "value_id": 5,
    "role": "input",
-   "name": "total_energy",
+   "name": "deflected_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -180,7 +180,7 @@
    "kind": "buffer",
    "value_id": 6,
    "role": "input",
-   "name": "yoke_exit_x",
+   "name": "faceplate_radius",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -192,7 +192,7 @@
    "kind": "buffer",
    "value_id": 7,
    "role": "input",
-   "name": "yoke_exit_y",
+   "name": "screen_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -204,7 +204,7 @@
    "kind": "buffer",
    "value_id": 8,
    "role": "input",
-   "name": "yoke_exit_z",
+   "name": "total_energy",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -261,6 +261,8 @@
    "offset": 131080
   }
  ],
+ "aliased_outputs": [],
  "constant_outputs": {},
+ "aliases": {},
  "rows": 1024
 }

@@ -1,15 +1,30 @@
-// The CRT scope's frame, as engine_toy's desktop launcher runs it
-// (E:/SpeakToMe/temp/crt-scope/launcher/crt_scope_launcher.py, Scope.frame),
-// over the law stages compiled to WebAssembly (stages.json). Pure: no DOM,
+// A CRT product's frame over its law stages compiled to WebAssembly
+// (stages.json: the chain of the modules installed in it, in dt order, as
+// engine_toy/crt_scope_dt.py runs it under the dt system). Pure: no DOM,
 // runs in a worker or in Node.
+//
+// Every stage is the manifest's: the recurrences (rows "sample",
+// "recurrence") run sample by sample, each state output x_next becoming
+// column x at once, as the dt system publishes it; the other sample stages
+// run once over the frame as batch cores; the screen's texel stages deposit
+// and glow. The inputs from outside are the probe jacks: CH1 is `signal`,
+// CH2 `x_signal` (the X-Y switch routes it to the X plates).
 
 import { TuringWasmProgram } from "./turing-wasm-shell.js";
 
 const IO = 128;
-const SEQ = ["crt_timebase", "crt_amplifiers", "crt_supply"];
+// Free run with no trigger input: the probe signal is dithered by this much
+// (V), alternating each sample, so the trigger fires whenever the signal is
+// near its level (crt_scope_dt.scope does the same).
+const FREE_RUN_DITHER = 1e-3;
 const WANT = ["screen_x", "screen_y", "sigma_x", "sigma_y", "stretch_x", "stretch_y",
   "cos_incidence", "deposited_energy"];
 const MAX_WINDOW = 8;
+// The texel law sweeps the spot from the previous landing to this one (one
+// sample interval of beam motion). A step longer than this many texels is
+// deposited as the point spot instead: its rows grow with its length, and so
+// far apart the swept energy per texel is faint (it is noise, not a trace).
+const MAX_SWEEP = 64;
 const BIG = Number.MAX_VALUE;
 
 // np.nan_to_num: NaN -> 0, +-inf -> the largest finite double
@@ -49,10 +64,13 @@ class BatchCore {
     this.cols = new Map(abi.parameters.map(p => [`${p.role}:${p.name}`, program.view(p)]));
     for (const [n, v] of Object.entries(abi.constant_outputs || {})) this.cols.set(`output:${n}`, new Float64Array(this.rows).fill(v));
     this.inputs = abi.parameters.filter(p => p.role === "input").map(p => p.name);
-    this.outputs = [...abi.parameters.filter(p => p.role === "output").map(p => p.name), ...Object.keys(abi.constant_outputs || {})];
+    // an output the law passes through from an input is that input's column
+    this.aliases = abi.aliases || {};
+    this.outputs = [...abi.parameters.filter(p => p.role === "output").map(p => p.name),
+      ...Object.keys(abi.constant_outputs || {}), ...Object.keys(this.aliases)];
   }
   input(n) { return this.#col("input", n); }
-  output(n) { return this.#col("output", n); }
+  output(n) { return n in this.aliases ? this.#col("input", this.aliases[n]) : this.#col("output", n); }
   #col(role, n) {
     const col = this.cols.get(`${role}:${n}`);
     if (!col) throw new Error(`batch core: no ${role} column ${n}`);
@@ -73,23 +91,27 @@ export class Scope {
   constructor(stages, manifest, panel, rate) {
     this.stages = stages;
     this.order = manifest.stages.map(s => s.stage);
-    this.beam = this.order.filter(s => !SEQ.includes(s) && s !== "crt_texel" && s !== "crt_phosphor");
+    const info = Object.fromEntries(manifest.stages.map(s => [s.stage, s]));
+    this.seq = this.order.filter(s => info[s].rows === "sample" && info[s].recurrence);
+    this.beam = this.order.filter(s => info[s].rows === "sample" && !info[s].recurrence);
     this.S = panel.samples; this.G = panel.grid; this.T = panel.span / panel.grid;
     const dt = 1 / rate;   // one law step per audio sample
     this.params = { ...panel.params, dt, sample_interval: dt, frame_interval: this.S * dt };
     this.controls = panel.controls;
     this.knobs = {};
     for (const [k] of this.controls) if (k in this.params) this.knobs[k] = this.params[k];
-    Object.assign(this.knobs, { audio_gain: 0.6, h_sweep: 0.7, exposure: 1.0 });
-    this.freeRun = true; this.xy = false; this.persist = false;
-    this.state = { mode: 0, phase: 0, x_plate: 0, x_plate_rate: 0, y_plate: 0, y_plate_rate: 0,
-      anode_voltage: this.params.anode_voltage };
+    this.knobs.exposure ??= 1.0;
+    this.freeRun = true; this.persist = false;
+    // The recurrences' state: each x_next output names column x, starting
+    // from the operating point (0 where it gives none).
+    this.stateNames = [...new Set(this.seq.flatMap(s => stages[s].outputs.map(([n]) => n)
+      .filter(n => n.endsWith("_next")).map(n => n.slice(0, -5))))];
+    this.state = Object.fromEntries(this.stateNames.map(n => [n, this.params[n] ?? 0]));
     // One plain pass of every stage over the parameters, so every column
-    // the arena holds is sensible before the first frame (the launcher's load).
+    // the arena holds is sensible before the first frame.
     this.seed = { ...this.params };
     for (const s of this.order) run(stages[s], this.seed);
-    this.seqOut = SEQ.flatMap(s => stages[s].outputs.map(([n]) => n));
-    this.peak = 1e-30;
+    this.seqOut = [...new Set(this.seq.flatMap(s => stages[s].outputs.map(([n]) => n)))];
     this.clear();
   }
 
@@ -104,15 +126,18 @@ export class Scope {
     this.lum = new Float64Array(n); this.live = new Uint8Array(n); this.liveList = [];
     this.last = new Float64Array(n); this.clock = 0;
     this.energy = new Float64Array(n); this.when = new Float64Array(n); this.mark = new Uint8Array(n);
-    this.shown = []; this.dirty = []; this.shownPeak = 0;
+    // The display scale starts over with the screen: persistent luminance and
+    // the raw monitor's deposit are different quantities, and a peak carried
+    // across a persistence toggle (decaying 3% a pass) left the raw trace
+    // black for minutes.
+    this.shown = []; this.dirty = []; this.shownPeak = 0; this.peak = 1e-30;
+    this.previousLanding = null;   // [x, y] of the last lit sample deposited
   }
 
   // The arena's constant columns: the tube's parameters, then the knobs.
   base() {
     const row = { ...this.seed };
     for (const [k, v] of Object.entries(this.knobs)) if (k in row) row[k] = v;
-    // The yoke law has no zero-field branch (it divides by |B|): 1 nA residual.
-    if (Math.abs(this.knobs.h_current) < 1e-9 && Math.abs(this.knobs.v_current) < 1e-9) row.h_current = 1e-9;
     return row;
   }
 
@@ -130,40 +155,35 @@ export class Scope {
     this.knobs.focus_voltage = best;
   }
 
-  // left, right: Float32Array of S+1 audio samples. One frame of the law,
-  // timebase to landing, sample by sample: the landing columns (WANT) packed
-  // as one Float64Array, column w at [w*S, (w+1)*S). The sim worker's half.
+  // left, right: Float32Array of S+1 probe samples (V), CH1 and CH2. One
+  // frame of the law, sample by sample: the landing columns (WANT) packed as
+  // one Float64Array, column w at [w*S, (w+1)*S). The sim worker's half.
   simulate(left, right) {
     const { S, stages } = this;
     const row = this.base();
-    const per = {}; for (const n of this.seqOut) per[n] = new Float64Array(S);
-    const stateCols = {}; for (const n in this.state) stateCols[n] = new Float64Array(S);
-    const slope = this.knobs.trigger_slope;
-    const trig = k => (this.freeRun ? (k % 2 === 0 ? -1 : 1) * slope : left[k]);
-    let prev = trig(0);
+    const cols = {};
+    for (const n of [...this.seqOut, ...this.stateNames, "signal", "signal_previous", "x_signal"]) cols[n] = new Float64Array(S);
+    const dither = k => (this.freeRun ? (k % 2 === 0 ? -1 : 1) * FREE_RUN_DITHER * this.knobs.trigger_slope : 0);
+    const probe = k => left[k] + dither(k);
+    let prev = probe(0);
     for (let k = 0; k < S; k++) {
-      const now = trig(k + 1);
-      row.signal = now; row.signal_previous = prev;
-      for (const n in this.state) { row[n] = this.state[n]; stateCols[n][k] = this.state[n]; }
-      for (const s of SEQ) run(stages[s], row);
-      for (const n of this.seqOut) per[n][k] = row[n];
-      this.state = { mode: row.mode_next, phase: row.phase_next, x_plate: row.x_plate_next,
-        x_plate_rate: row.x_plate_rate_next, y_plate: row.y_plate_next,
-        y_plate_rate: row.y_plate_rate_next, anode_voltage: row.anode_voltage_next };
+      const now = probe(k + 1);
+      row.signal = now; row.signal_previous = prev; row.x_signal = right[k + 1];
+      for (const n of this.stateNames) row[n] = this.state[n];
+      for (const s of this.seq) {
+        run(stages[s], row);
+        // the dt system writes x_next to column x at once
+        for (const [n] of stages[s].outputs) if (n.endsWith("_next")) row[n.slice(0, -5)] = row[n];
+      }
+      for (const n in cols) cols[n][k] = row[n];
+      for (const n of this.stateNames) this.state[n] = row[n];
       prev = now;
     }
 
-    // Timebase to landing is independent per sample: every beam stage runs
-    // once over the frame as a batch core, its output columns feeding the
-    // later stages' inputs; what no stage produces is the constant row.
-    const base = this.base(), g = this.knobs.audio_gain;
-    const cols = { ...per, ...stateCols, h_current: new Float64Array(S), v_current: new Float64Array(S) };
-    for (let k = 0; k < S; k++) {
-      let h = this.knobs.h_current + (this.xy ? g * right[k + 1] : this.knobs.h_sweep * per.sweep_drive[k]);
-      const v = this.knobs.v_current + g * left[k + 1];
-      if (Math.abs(h) < 1e-9 && Math.abs(v) < 1e-9) h = 1e-9;
-      cols.h_current[k] = h; cols.v_current[k] = v;
-    }
+    // The rest of the beam's path is independent per sample: every stage
+    // runs once over the frame as a batch core, its output columns feeding
+    // the later stages' inputs; what no stage produces is the constant row.
+    const base = this.base();
     for (const s of this.beam) {
       const core = stages[s].batch;
       if (core.rows !== S) throw new Error(`${s}: batch core of ${core.rows} rows, frame of ${S}`);
@@ -179,9 +199,11 @@ export class Scope {
   // The draw worker's half: deposit every batch of landings (texel law over a
   // window around each landing), then step the phosphor once over the time
   // they span, only where the beam landed or the screen still glows.
-  // Batches are consecutive frames, oldest first. Leaves this.dirty (the
-  // texels whose shown value may have changed) and returns this.lum.
-  deposit(batches) {
+  // Batches are consecutive frames, oldest first; `joined` says the first
+  // follows the last deposit without a gap (false after dropped frames, so
+  // no sweep is drawn across the gap). Leaves this.dirty (the texels whose
+  // shown value may have changed) and returns this.lum.
+  deposit(batches, joined = true) {
     const { S, G, T, stages } = this;
     const dt = this.params.dt, W = WANT.length, nb = batches.length;
     const { energy, when, mark, lum } = this;
@@ -193,8 +215,10 @@ export class Scope {
     // straight into the batch kernel's columns; one call per full batch.
     const tex = stages.crt_texel.batch, cap = tex.rows, touched = [];
     const tb = this.base();
-    for (const k of tex.inputs) if (!WANT.includes(k) && k !== "texel_x" && k !== "texel_y") tex.input(k).fill(tb[k]);
+    const ROW = [...WANT, "texel_x", "texel_y", "screen_previous_x", "screen_previous_y"];
+    for (const k of tex.inputs) if (!ROW.includes(k)) tex.input(k).fill(tb[k]);
     const inCol = WANT.map(n => tex.input(n)), tx = tex.input("texel_x"), ty = tex.input("texel_y");
+    const px0 = tex.input("screen_previous_x"), py0 = tex.input("screen_previous_y");
     const got = tex.output("texel_energy"), rowIdx = new Int32Array(cap), rowT = new Float64Array(cap);
     let n = 0;
     const flush = () => {
@@ -207,16 +231,30 @@ export class Scope {
       }
       n = 0;
     };
+    // The window is the capsule around the segment from the previous landing
+    // to this one: the texels within r of it (a point when there is none).
+    let previous = joined ? this.previousLanding : null, longSteps = 0;
     batches.forEach((hit, b) => {
       for (let k = 0; k < S; k++) {
-        if (!(hit[col.deposited_energy + k] > 0)) continue;
-        const ix = Math.floor(hit[col.screen_x + k] / T + G / 2), iy = Math.floor(hit[col.screen_y + k] / T + G / 2);
+        const x1 = hit[col.screen_x + k], y1 = hit[col.screen_y + k];
+        if (!(hit[col.deposited_energy + k] > 0)) { previous = null; continue; }
+        let [x0, y0] = previous || [x1, y1];
+        previous = [x1, y1];
+        const fx1 = x1 / T + G / 2, fy1 = y1 / T + G / 2;
+        let fx0 = x0 / T + G / 2, fy0 = y0 / T + G / 2;
+        if (Math.hypot(fx1 - fx0, fy1 - fy0) > MAX_SWEEP) { longSteps++; x0 = x1; y0 = y1; fx0 = fx1; fy0 = fy1; }
+        const vx = fx1 - fx0, vy = fy1 - fy0, vv = vx * vx + vy * vy, reach = (r + 0.5) * (r + 0.5);
         const t = (b * S + k) * dt;
-        for (let oy = -r; oy <= r; oy++) {
-          const py = iy + oy; if (py < 0 || py >= G) continue;
-          for (let ox = -r; ox <= r; ox++) {
-            const px = ix + ox; if (px < 0 || px >= G) continue;
+        const ylo = Math.max(0, Math.floor(Math.min(fy0, fy1)) - r), yhi = Math.min(G - 1, Math.floor(Math.max(fy0, fy1)) + r);
+        const xlo = Math.max(0, Math.floor(Math.min(fx0, fx1)) - r), xhi = Math.min(G - 1, Math.floor(Math.max(fx0, fx1)) + r);
+        for (let py = ylo; py <= yhi; py++) {
+          for (let px = xlo; px <= xhi; px++) {
+            const cx = px + 0.5 - fx0, cy = py + 0.5 - fy0;   // texel centre from the segment's start
+            const u = vv > 0 ? Math.min(1, Math.max(0, (cx * vx + cy * vy) / vv)) : 0;
+            const ex = cx - u * vx, ey = cy - u * vy;
+            if (ex * ex + ey * ey > reach) continue;
             for (let w = 0; w < W; w++) inCol[w][n] = hit[w * S + k];
+            px0[n] = x0; py0[n] = y0;
             tx[n] = (px + 0.5 - G / 2) * T; ty[n] = (py + 0.5 - G / 2) * T;
             rowIdx[n] = py * G + px; rowT[n] = t;
             if (++n === cap) flush();
@@ -224,6 +262,8 @@ export class Scope {
         }
       }
     });
+    this.previousLanding = previous;
+    this.longSteps = longSteps;
     flush();
     this.window = r;
     const dirty = [];

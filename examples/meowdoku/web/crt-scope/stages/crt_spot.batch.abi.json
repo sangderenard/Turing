@@ -209,6 +209,8 @@
    "offset": 90120
   }
  ],
+ "aliased_outputs": [],
  "constant_outputs": {},
+ "aliases": {},
  "rows": 1024
 }

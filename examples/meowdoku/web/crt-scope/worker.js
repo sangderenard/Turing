@@ -57,8 +57,9 @@ function drawPass() {
     const t0 = performance.now();
     let batches = queue.splice(0);
     const fit = Math.max(1, Math.floor(PASS_MS / perFrameMs));
-    if (batches.length > fit) { dropped += batches.length - fit; batches = batches.slice(-fit); }
-    scope.deposit(batches);
+    let joined = true;
+    if (batches.length > fit) { dropped += batches.length - fit; batches = batches.slice(-fit); joined = false; }
+    scope.deposit(batches, joined);
     perFrameMs = 0.8 * perFrameMs + 0.2 * (performance.now() - t0) / batches.length;
     const rect = scope.paint();   // only the rectangle that changed, or null
     const stats = { ms: performance.now() - t0, batches: batches.length, dropped, window: 2 * scope.window + 1,
@@ -98,7 +99,8 @@ onmessage = async ({ data: m }) => {
     } else if (m.type === "knobs") {
       Object.assign(scope.knobs, m.knobs);
     } else if (m.type === "modes") {
-      scope.freeRun = m.freeRun; scope.xy = m.xy;
+      // the X-Y button is the amplifier board's X-Y switch
+      scope.freeRun = m.freeRun; if ("xy_mode" in scope.knobs) scope.knobs.xy_mode = m.xy ? 1 : 0;
       if (scope.persist !== m.persist) { scope.persist = m.persist; scope.clear(); }
     } else if (m.type === "autofocus") {
       scope.autofocus();

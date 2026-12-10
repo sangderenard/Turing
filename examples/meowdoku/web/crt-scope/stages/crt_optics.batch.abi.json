@@ -255,7 +255,7 @@
   },
   {
    "kind": "buffer",
-   "value_id": 188,
+   "value_id": 189,
    "role": "output",
    "name": "focus_x",
    "dtype": "float64",
@@ -267,7 +267,7 @@
   },
   {
    "kind": "buffer",
-   "value_id": 189,
+   "value_id": 190,
    "role": "output",
    "name": "focus_y",
    "dtype": "float64",
@@ -279,7 +279,7 @@
   },
   {
    "kind": "buffer",
-   "value_id": 201,
+   "value_id": 202,
    "role": "output",
    "name": "alpha_x",
    "dtype": "float64",
@@ -291,7 +291,7 @@
   },
   {
    "kind": "buffer",
-   "value_id": 202,
+   "value_id": 203,
    "role": "output",
    "name": "alpha_y",
    "dtype": "float64",
@@ -303,7 +303,7 @@
   },
   {
    "kind": "buffer",
-   "value_id": 216,
+   "value_id": 217,
    "role": "output",
    "name": "waist_x",
    "dtype": "float64",
@@ -315,7 +315,7 @@
   },
   {
    "kind": "buffer",
-   "value_id": 218,
+   "value_id": 219,
    "role": "output",
    "name": "waist_y",
    "dtype": "float64",
@@ -326,6 +326,8 @@
    "offset": 544776
   }
  ],
+ "aliased_outputs": [],
  "constant_outputs": {},
+ "aliases": {},
  "rows": 1024
 }

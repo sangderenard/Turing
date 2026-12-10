@@ -1,8 +1,8 @@
 {
  "schema": "turing.wasm-core-abi.v1",
  "entrypoint": "crt_x_plates__crt_x_plates",
- "memory_bytes": 569352,
- "reserved_bytes": 454664,
+ "memory_bytes": 561160,
+ "reserved_bytes": 446472,
  "imports": [
   [
    "math",
@@ -97,11 +97,11 @@
   "y_at_x_plates"
  ],
  "outputs": [
-  "px_plates",
-  "x_after_x_plates",
-  "y_after_x_plates",
-  "z_after_x_plates",
-  "pz_after_x_plates"
+  "deflected_x",
+  "deflected_y",
+  "deflected_z",
+  "deflected_p_x",
+  "deflected_p_z"
  ],
  "controls": {},
  "parameters": [
@@ -115,7 +115,7 @@
    "shape": [
     1024
    ],
-   "offset": 454664
+   "offset": 446472
   },
   {
    "kind": "buffer",
@@ -127,7 +127,7 @@
    "shape": [
     1024
    ],
-   "offset": 462856
+   "offset": 454664
   },
   {
    "kind": "buffer",
@@ -139,7 +139,7 @@
    "shape": [
     1024
    ],
-   "offset": 471048
+   "offset": 462856
   },
   {
    "kind": "buffer",
@@ -151,7 +151,7 @@
    "shape": [
     1024
    ],
-   "offset": 479240
+   "offset": 471048
   },
   {
    "kind": "buffer",
@@ -163,7 +163,7 @@
    "shape": [
     1024
    ],
-   "offset": 487432
+   "offset": 479240
   },
   {
    "kind": "buffer",
@@ -175,7 +175,7 @@
    "shape": [
     1024
    ],
-   "offset": 495624
+   "offset": 487432
   },
   {
    "kind": "buffer",
@@ -187,7 +187,7 @@
    "shape": [
     1024
    ],
-   "offset": 503816
+   "offset": 495624
   },
   {
    "kind": "buffer",
@@ -199,7 +199,7 @@
    "shape": [
     1024
    ],
-   "offset": 512008
+   "offset": 503816
   },
   {
    "kind": "buffer",
@@ -211,13 +211,25 @@
    "shape": [
     1024
    ],
+   "offset": 512008
+  },
+  {
+   "kind": "buffer",
+   "value_id": 198,
+   "role": "output",
+   "name": "deflected_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
    "offset": 520200
   },
   {
    "kind": "buffer",
-   "value_id": 195,
+   "value_id": 163,
    "role": "output",
-   "name": "px_plates",
+   "name": "deflected_y",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -227,9 +239,9 @@
   },
   {
    "kind": "buffer",
-   "value_id": 198,
+   "value_id": 140,
    "role": "output",
-   "name": "x_after_x_plates",
+   "name": "deflected_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -239,9 +251,9 @@
   },
   {
    "kind": "buffer",
-   "value_id": 170,
+   "value_id": 196,
    "role": "output",
-   "name": "y_after_x_plates",
+   "name": "deflected_p_x",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -251,29 +263,26 @@
   },
   {
    "kind": "buffer",
-   "value_id": 140,
+   "value_id": 202,
    "role": "output",
-   "name": "z_after_x_plates",
+   "name": "deflected_p_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
     1024
    ],
    "offset": 552968
-  },
+  }
+ ],
+ "aliased_outputs": [
   {
-   "kind": "buffer",
-   "value_id": 202,
-   "role": "output",
-   "name": "pz_after_x_plates",
-   "dtype": "float64",
-   "count": 1024,
-   "shape": [
-    1024
-   ],
-   "offset": 561160
+   "value_id": 2,
+   "input": "py_plates"
   }
  ],
  "constant_outputs": {},
+ "aliases": {
+  "deflected_p_y": "py_plates"
+ },
  "rows": 1024
 }

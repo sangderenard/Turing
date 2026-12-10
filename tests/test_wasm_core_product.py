@@ -82,6 +82,47 @@ def test_contract_offsets_are_the_node_harness_layout(core):
         execution.close()
 
 
+PASS_LAW = '''
+def hold(x, v, dt):
+    x_next = x + dt * v
+    return x_next, v
+'''
+
+
+def test_a_result_that_is_an_input_stays_an_input_and_is_an_alias():
+    # A law that returns an input unchanged has no output buffer for it: the
+    # contract keeps the parameter an input (so the caller still feeds it)
+    # and names the result an alias of it.
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        PASS_LAW, "hold", python_bindings={"AbstractTensor": AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        name="hold_batched", runtime_closure_only=True,
+        extraction_contract=batch_contract("hold", ("x", "v", "dt"), BATCH),
+        progress_bars=False,
+    )
+    artifact = emit_ssa_module_to_wasm_core(module, exports[0], entry_name=exports[0])
+    assert artifact.complete, artifact.shortfalls
+    contract = core_contract(artifact, module, exports[0])
+    assert contract["inputs"] == ["x", "v", "dt"]
+    assert contract["outputs"] == ["x_next"]
+    by_name = {p["name"]: p for p in contract["parameters"]}
+    assert contract["aliased_outputs"] == [{"value_id": by_name["v"]["value_id"], "input": "v"}]
+    feeds = {by_name[name]["value_id"]: value for name, value in FEEDS.items()}
+    execution = prepare_wasm_core_execution(artifact, feeds)
+    try:
+        execution.run()
+        np.testing.assert_array_equal(execution.buffers[by_name["x_next"]["value_id"]],
+                                      FEEDS["x"] + 0.05 * FEEDS["v"])
+        np.testing.assert_array_equal(execution.buffers[by_name["v"]["value_id"]], FEEDS["v"])
+    finally:
+        execution.close()
+
+
 def test_the_page_shell_binding_runs_the_module_from_bytes(core, tmp_path):
     artifact, module, entry = core
     contract = core_contract(artifact, module, entry)

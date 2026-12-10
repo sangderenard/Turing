@@ -86,6 +86,9 @@
   ]
  ],
  "inputs": [
+  "deflected_p_x",
+  "deflected_p_y",
+  "deflected_p_z",
   "earth_bx",
   "earth_by",
   "earth_bz",
@@ -97,9 +100,6 @@
   "hit_y",
   "hit_z",
   "lens_z",
-  "p_after_yoke_x",
-  "p_after_yoke_y",
-  "p_after_yoke_z",
   "rotation_current",
   "rotation_length",
   "rotation_turns",
@@ -126,7 +126,7 @@
    "kind": "buffer",
    "value_id": 0,
    "role": "input",
-   "name": "earth_bx",
+   "name": "deflected_p_x",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -138,7 +138,7 @@
    "kind": "buffer",
    "value_id": 1,
    "role": "input",
-   "name": "earth_by",
+   "name": "deflected_p_y",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -150,7 +150,7 @@
    "kind": "buffer",
    "value_id": 2,
    "role": "input",
-   "name": "earth_bz",
+   "name": "deflected_p_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -162,7 +162,7 @@
    "kind": "buffer",
    "value_id": 3,
    "role": "input",
-   "name": "faceplate_radius",
+   "name": "earth_bx",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -174,7 +174,7 @@
    "kind": "buffer",
    "value_id": 4,
    "role": "input",
-   "name": "faceplate_thickness",
+   "name": "earth_by",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -186,7 +186,7 @@
    "kind": "buffer",
    "value_id": 5,
    "role": "input",
-   "name": "flight_time",
+   "name": "earth_bz",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -198,7 +198,7 @@
    "kind": "buffer",
    "value_id": 6,
    "role": "input",
-   "name": "glass_index",
+   "name": "faceplate_radius",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -210,7 +210,7 @@
    "kind": "buffer",
    "value_id": 7,
    "role": "input",
-   "name": "hit_x",
+   "name": "faceplate_thickness",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -222,7 +222,7 @@
    "kind": "buffer",
    "value_id": 8,
    "role": "input",
-   "name": "hit_y",
+   "name": "flight_time",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -234,7 +234,7 @@
    "kind": "buffer",
    "value_id": 9,
    "role": "input",
-   "name": "hit_z",
+   "name": "glass_index",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -246,7 +246,7 @@
    "kind": "buffer",
    "value_id": 10,
    "role": "input",
-   "name": "lens_z",
+   "name": "hit_x",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -258,7 +258,7 @@
    "kind": "buffer",
    "value_id": 11,
    "role": "input",
-   "name": "p_after_yoke_x",
+   "name": "hit_y",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -270,7 +270,7 @@
    "kind": "buffer",
    "value_id": 12,
    "role": "input",
-   "name": "p_after_yoke_y",
+   "name": "hit_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -282,7 +282,7 @@
    "kind": "buffer",
    "value_id": 13,
    "role": "input",
-   "name": "p_after_yoke_z",
+   "name": "lens_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -495,6 +495,8 @@
    "offset": 409608
   }
  ],
+ "aliased_outputs": [],
  "constant_outputs": {},
+ "aliases": {},
  "rows": 1024
 }

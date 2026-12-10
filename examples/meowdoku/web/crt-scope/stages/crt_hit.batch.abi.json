@@ -16,6 +16,9 @@
   ]
  ],
  "inputs": [
+  "deflected_x",
+  "deflected_y",
+  "deflected_z",
   "earth_bx",
   "earth_by",
   "earth_bz",
@@ -29,10 +32,7 @@
   "shield_factor",
   "velocity_x",
   "velocity_y",
-  "velocity_z",
-  "yoke_exit_x",
-  "yoke_exit_y",
-  "yoke_exit_z"
+  "velocity_z"
  ],
  "outputs": [
   "hit_x",
@@ -45,7 +45,7 @@
    "kind": "buffer",
    "value_id": 0,
    "role": "input",
-   "name": "earth_bx",
+   "name": "deflected_x",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -57,7 +57,7 @@
    "kind": "buffer",
    "value_id": 1,
    "role": "input",
-   "name": "earth_by",
+   "name": "deflected_y",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -69,7 +69,7 @@
    "kind": "buffer",
    "value_id": 2,
    "role": "input",
-   "name": "earth_bz",
+   "name": "deflected_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -81,7 +81,7 @@
    "kind": "buffer",
    "value_id": 3,
    "role": "input",
-   "name": "faceplate_radius",
+   "name": "earth_bx",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -93,7 +93,7 @@
    "kind": "buffer",
    "value_id": 4,
    "role": "input",
-   "name": "flight_time",
+   "name": "earth_by",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -105,7 +105,7 @@
    "kind": "buffer",
    "value_id": 5,
    "role": "input",
-   "name": "gamma",
+   "name": "earth_bz",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -117,7 +117,7 @@
    "kind": "buffer",
    "value_id": 6,
    "role": "input",
-   "name": "rotation_current",
+   "name": "faceplate_radius",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -129,7 +129,7 @@
    "kind": "buffer",
    "value_id": 7,
    "role": "input",
-   "name": "rotation_length",
+   "name": "flight_time",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -141,7 +141,7 @@
    "kind": "buffer",
    "value_id": 8,
    "role": "input",
-   "name": "rotation_turns",
+   "name": "gamma",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -153,7 +153,7 @@
    "kind": "buffer",
    "value_id": 9,
    "role": "input",
-   "name": "screen_z",
+   "name": "rotation_current",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -165,7 +165,7 @@
    "kind": "buffer",
    "value_id": 10,
    "role": "input",
-   "name": "shield_factor",
+   "name": "rotation_length",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -177,7 +177,7 @@
    "kind": "buffer",
    "value_id": 11,
    "role": "input",
-   "name": "velocity_x",
+   "name": "rotation_turns",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -189,7 +189,7 @@
    "kind": "buffer",
    "value_id": 12,
    "role": "input",
-   "name": "velocity_y",
+   "name": "screen_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -201,7 +201,7 @@
    "kind": "buffer",
    "value_id": 13,
    "role": "input",
-   "name": "velocity_z",
+   "name": "shield_factor",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -213,7 +213,7 @@
    "kind": "buffer",
    "value_id": 14,
    "role": "input",
-   "name": "yoke_exit_x",
+   "name": "velocity_x",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -225,7 +225,7 @@
    "kind": "buffer",
    "value_id": 15,
    "role": "input",
-   "name": "yoke_exit_y",
+   "name": "velocity_y",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -237,7 +237,7 @@
    "kind": "buffer",
    "value_id": 16,
    "role": "input",
-   "name": "yoke_exit_z",
+   "name": "velocity_z",
    "dtype": "float64",
    "count": 1024,
    "shape": [
@@ -282,6 +282,8 @@
    "offset": 180232
   }
  ],
+ "aliased_outputs": [],
  "constant_outputs": {},
+ "aliases": {},
  "rows": 1024
 }

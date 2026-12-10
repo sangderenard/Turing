@@ -616,8 +616,9 @@ def main(argv: list[str] | None = None) -> int:
     export_shadow_fragment(out / "shaders" / "base_material.webgl.shadow.frag.glsl")
     for asset in ("ascii-motion.html", "ascii-motion-pass.js", "ascii-motion-kernels.zip"):
         shutil.copyfile(HERE / "web" / asset, out / asset)
-    # [CRT-SCOPE] engine_toy's CRT oscilloscope: the crt_scope_law stages as Wasm, built by the workspace's
-    # engine_toy/build_crt_scope_page.py (version v5-3745473012602b08, stages.json names the compiler revision).
+    # [CRT-SCOPE] engine_toy's CRT lab scope: the law stages of its installed modules as Wasm, built by the
+    # workspace's engine_toy/build_crt_scope_page.py (version v6-909d77dccf877e8d, stages.json names the
+    # compiler revision).
     shutil.copytree(HERE / "web" / "crt-scope", out / "crt-scope", dirs_exist_ok=True)
     # Its Wasm shell is the reference app's, copied from that one source (review 31410430: two
     # committed copies would drift).
