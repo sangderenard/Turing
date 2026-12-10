@@ -31,6 +31,8 @@
         "examples/meowdoku/deploy/studio_defaults.json",
         "--studio-node",
         "C:/dev/Powershell/srv/tools/node/node.exe",
+        "--studio-chrome",
+        "C:/Program Files/Google/Chrome/Application/chrome.exe",
         "--fabric-row-host",
         "C:/dev/Powershell/srv/state/products/fabric-row/spring_network_nodus_host.exe",
         "--fabric-row-plugin",

@@ -2955,7 +2955,8 @@ def make_handler(sessions: Sessions):
                 except PictureError as error:
                     return self._json({"error": str(error)}, error.status)
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json" if file_match[2].endswith(".json") else "text/plain; charset=utf-8")
+                self.send_header("Content-Type", "application/json" if file_match[2].endswith(".json") else
+                             "image/png" if file_match[2].endswith(".png") else "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
@@ -5928,6 +5929,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="[SHOW] a baked Studio settings record (JSON); without it every picture request must carry its settings")
     parser.add_argument("--studio-node", default=None,
                         help="[SHOW] Node executable for Studio scene requests; resolved when a request runs")
+    parser.add_argument("--studio-chrome", default=None,
+                        help="[SHOW] Chrome executable for Studio Phong pictures (headless, software WebGL2); without it phong requests are refused")
     parser.add_argument("--fabric-row-host", default=None, help="persistent native Nodus spring-row host executable")
     parser.add_argument("--fabric-row-plugin", default=None, help="native Nodus spring-row plugin DLL")
     parser.add_argument("--fabric-core-dir", default=None, help="directory containing the Nodus tensor-core DLL")
@@ -6045,12 +6048,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[fabric] native Nodus row UDP receiver on loopback:{args.fabric_udp_port}", flush=True)
     startup.step("studio")
     if args.studio_nodus_port and args.studio_assets:               # [SHOW] settings -> Nodus -> owned photo job
-        from meowdoku import studio_agent, studio_pictures
+        from meowdoku import studio_agent, studio_phong, studio_pictures
         sessions.studio_pictures = studio_pictures.StudioPictures(
             port=args.studio_nodus_port, prefix=args.studio_nodus_prefix,
             products=studio_agent.StudioAgentProducts(Path(args.studio_assets),
                                                       defaults=Path(args.studio_defaults) if args.studio_defaults else None,
-                                                      node=args.studio_node),
+                                                      node=args.studio_node,
+                                                      settings_phong_host=studio_phong.StudioPhongSettingsHost(
+                                                          chrome=Path(args.studio_chrome), assets=Path(args.studio_assets),
+                                                          defaults=Path(args.studio_defaults) if args.studio_defaults else None)
+                                                      if args.studio_chrome else None),
             store_dir=sessions.state.jobs_dir / "studio-product", photo_jobs=sessions.marble_photos,
             saved_objects_for=sessions.marble_objects.for_account, obj_assets=sessions.obj_assets, registry=sessions.jobs,
             claim=lambda account_id, digest: sessions.accounts.claim(account_id, "marble_photo", digest))

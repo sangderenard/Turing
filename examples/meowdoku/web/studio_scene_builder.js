@@ -14,7 +14,7 @@ import {studioRoomBounds,studioRoomFaces,WINDOW_GLASS_THICKNESS_MM} from './marb
 import {stageProgrammerFaces} from './marble_stage_programmer.js';
 import {defaultStudioTable,tableFloorDrop,studioTableFaces,FLOOR_FIXTURE_INDICES} from './marble_studio_table.js';
 import {studioGoboFaces} from './marble_studio_gobos.js';
-import {opticsStationGeometry,opticsBenchFaces,opticsEmitterAllocations,writeOpticsEmitterRows,opticsEmissionRecords} from './marble_optics_station.js';
+import {opticsStationGeometry,opticsBenchFaces,opticsEmitterAllocations,writeOpticsEmitterRows,opticsEmissionRecords,opticsSubjectSeat} from './marble_optics_station.js';
 import {STUDIO_OPTICS_MATERIAL_BASE} from './marble_materials.js';
 import {studioLightStandFaces} from './marble_light_stand_settings.js';
 import {backdropSupportFaces} from './marble_backdrop_supports.js';
@@ -637,7 +637,7 @@ export function studioSceneMaterials(assets,objectSnapshot,lighting) {
   }
   const data=tables.pbr.data,stride=tables.pbr.table.floats_per_record;
   initializeStudioFixtureRows(data,stride,fixtureMaterialBase);
-  return {ids,pbr:{data,stride},fixtureMaterialBase};
+  return {ids,pbr:{data,stride},fixtureMaterialBase,tables};
 }
 
 /** Build the exact exposure scene around an already prepared object snapshot.
@@ -667,4 +667,16 @@ export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOr
   const records=new Map((lighting.materialEdits?.materials??[]).filter(m=>m.optical).map(m=>[materials.ids[m.name],m.optical]));
   const fixtures=buildStudioPhotoFixtures({lighting,materials,subject,rayOriginM,shopEmissionProfiles,solo,timedExposure,opticsParts,importedScene,getOpticalRecord:id=>records.get(id)});
   return {fixtures,object_center_m:rayOriginM.map((v,i)=>v+subject.subjectCenter[i]*subject.unitM),camera:structuredClone(camera),objectSnapshot};
+}
+
+// The subject's preview pose: upright at its scale's centre, or held in the
+// optics station's subject gimbal when one is placed on the table.
+export function seatStudioSubject(transform,{station,opticsParts,roomScale,table}) {
+  transform.subjectRotation=[[1,0,0],[0,1,0],[0,0,1]];
+  if(station&&opticsParts.size){
+    const seat=opticsSubjectSeat(station,opticsParts,{bounds:studioRoomBounds(roomScale,tableFloorDrop(table)),table,unitM:transform.unitM});
+    if(seat){transform.subjectCenter=seat.center;transform.subjectRotation=seat.rotation;
+      transform.gimbalPose=seat.gimbalPose;}
+  }
+  return transform;
 }

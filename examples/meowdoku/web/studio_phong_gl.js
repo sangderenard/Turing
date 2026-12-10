@@ -3,12 +3,33 @@
 // textures, flat sampler arrays, face meshes and depth-sorted glass. Moved
 // verbatim from marble_studio.js; the WebGL2 context is the only parameter.
 import {STUDIO_RUNTIME_MATERIAL_ROWS} from "./marble_materials.js";
+import {STUDIO_LIGHTS} from "./marble_light_strengths.js";
+import {STUDIO_RELIEF_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
 import {fieldCategoryRuns} from "./marble_field_categories.js";
-import {copiedResponseSources,bindResponseIdentity} from "./marble_response_lineage.js";
+import {copiedResponseSources,bindResponseIdentity,copyResponseIdentity} from "./marble_response_lineage.js";
+import {withSceneCategory} from "./marble_field_categories.js";
 import {triangleCentres,transparentTriangleOrder,transparentDepthCategories} from "./marble_glass_preview.js";
 import {TABLE_TOP_Y} from "./marble_studio_table.js";
 
 export function createStudioPhongGl(gl) {
+  function compile(type, source) {
+    const shader = gl.createShader(type); gl.shaderSource(shader, source); gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    return shader;
+  }
+  function program(vertex, fragment) {
+    const p = gl.createProgram(); gl.attachShader(p, compile(gl.VERTEX_SHADER, vertex));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fragment)); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+  // The material tables, UV pages, field volume, shadow maps and thermal
+  // table each sit on a fixed texture unit.
+  function bindStudioPhongSamplers(shader) {
+    gl.useProgram(shader);
+    for (const [name,unit] of Object.entries({turing_ssbo_pbr:0,turing_ssbo_phong:1,turing_ssbo_enamel:2,turing_ssbo_texstack:3,
+      uEmitUv:4,uColorUv:5,uDepthUv:6,uRemitUv:7,uFieldVolume:8,uShadowMaps:9,turing_ssbo_thermal_k:10})) gl.uniform1i(gl.getUniformLocation(shader,name),unit);
+  }
   function floatTexture(table, unit, authoredRows = table.data.length / table.floats_per_record) {
     // 20 spare records reserved for runtime-authored materials (the Studio
     // light fixtures: 10 distinct emissive rows + 1 shared black housing row +
@@ -107,5 +128,49 @@ export function createStudioPhongGl(gl) {
       setCategory(run.category);gl.drawElements(gl.TRIANGLES,run.count,gl.UNSIGNED_INT,run.first*4);
     } else gl.drawElements(gl.TRIANGLES,result.count,gl.UNSIGNED_INT,0);
   }
-  return {floatTexture,flatArray,mesh,dispose,transparentMesh,drawTransparent};
+  return {program,bindStudioPhongSamplers,floatTexture,flatArray,mesh,dispose,transparentMesh,drawTransparent};
+}
+
+// The Studio's runtime material rows (fixture, shop, optics emitters and the
+// relief rows) take their texstack and Phong terms here, before any frame.
+export function initializeStudioPhongRuntimeRows(tables,ids,FIXTURE_MAT_BASE) {
+{
+      const texStride=tables.texstack.table.floats_per_record;
+      const texBase=(slot)=>(FIXTURE_MAT_BASE+slot)*texStride;
+      // Fixed, Shop and optics emitter rows; the relief rows between them keep their own init.
+      const emitterSlots=[...Array(STUDIO_RELIEF_MATERIAL_BASE).keys(),
+        ...Array.from({length:STUDIO_OPTICS_MATERIAL_ROWS},(_,i)=>STUDIO_OPTICS_MATERIAL_BASE+i)];
+      for (const slot of emitterSlots) {
+        const b=texBase(slot);
+        for (let i=0;i<texStride;i++) tables.texstack.data[b+i]=0;
+        tables.texstack.data[b+0]=-1; tables.texstack.data[b+1]=-1; tables.texstack.data[b+3]=-1; // emit/color/remit layer: no UV texture
+        tables.texstack.data[b+8]=1; // emit_gain
+        // The 10 light-role rows (0-9; housing/label stay plain diffuse)
+        // use the shader's real emissive-lobe model (profile 1): emission
+        // shaped by NdotV^direct_lobe_power, so each fixture actually reads
+        // as a real light bulb/panel -- brightest face-on, falling off
+        // toward its edges -- instead of a flat, uniformly-lit card.
+        if (slot<STUDIO_LIGHTS.length) { tables.texstack.data[b+10]=2.2; tables.texstack.data[b+11]=1; }
+      }
+      tables.texstack.update();
+    }
+    const ph=tables.phong,phStride=ph.table.floats_per_record;
+    for(let i=0;i<16;i++)ph.data.copyWithin((FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE+i)*phStride,ids.white_plaster*phStride,(ids.white_plaster+1)*phStride);
+    ph.update();
+}
+
+// Furniture and subject glass share one world-space triangle sort: the
+// subject's transparent faces move into the world by its model matrix.
+export function studioSceneGlassFaces({model,subjectFaces,worldFaces,importedFaces}) {
+    const transformPoint=(m,[x,y,z])=>[m[0]*x+m[4]*y+m[8]*z+m[12],m[1]*x+m[5]*y+m[9]*z+m[13],m[2]*x+m[6]*y+m[10]*z+m[14]];
+  const normal=n=>{
+    const p=[model[0]*n[0]+model[4]*n[1]+model[8]*n[2],model[1]*n[0]+model[5]*n[1]+model[9]*n[2],
+      model[2]*n[0]+model[6]*n[1]+model[10]*n[2]];
+    return p.map(v=>v/Math.hypot(...p));
+  };
+  const faces=subjectFaces.map(face=>{
+    const [a,b,c,id,ns,gid=0]=face;
+    return copyResponseIdentity(face,[transformPoint(model,a),transformPoint(model,b),transformPoint(model,c),id,ns.map(normal),gid]);
+  });
+    return [...worldFaces,...withSceneCategory(importedFaces,'room'),...withSceneCategory(faces,'subject')];
 }

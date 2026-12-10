@@ -25,10 +25,10 @@ const finiteJSON=(value)=>JSON.stringify(value,(_key,item)=>{
   return item;
 });
 
-export async function buildStudioAgentProduct(request,{assets,defaults}={}){
-  fields(request,['schema','operation','settings','photo','objAssets'],'Studio agent request');
-  if(request.schema!==STUDIO_AGENT_SCHEMA)throw Error('Unsupported Studio agent schema');
-  if(!['scene','ray-payload'].includes(request.operation))throw Error('Choose scene or ray-payload');
+// A request's settings, resolved: "default" keys, validated lighting and
+// camera, the registered OBJ assets and the product-stage scene. Shared by the
+// ray payload and the headless Studio Phong host.
+export async function resolveStudioAgentSettings(request,{assets,defaults}={}){
   // A whole settings record replaces the baked one. Inside an explicit record,
   // the string "default" for object, lighting or camera names that key's baked
   // record (a REST caller need not resend the baked subject); nothing merges.
@@ -65,6 +65,13 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
       materialRows:catalogueMaterialRows(asset,assets.material_index)}),digest:asset.digest,mode:scene.placement};
   }
   const prepared=await prepareObjectSnapshot(settings.object);
+  return {settings,camera,importedScene,prepared,materialNames};
+}
+export async function buildStudioAgentProduct(request,{assets,defaults}={}){
+  fields(request,['schema','operation','settings','photo','objAssets'],'Studio agent request');
+  if(request.schema!==STUDIO_AGENT_SCHEMA)throw Error('Unsupported Studio agent schema');
+  if(!['scene','ray-payload'].includes(request.operation))throw Error('Choose scene or ray-payload');
+  const {settings,camera,importedScene,prepared,materialNames}=await resolveStudioAgentSettings(request,{assets,defaults});
   // The same engine_toy light-table parts the Studio page places.
   const opticsParts=opticsCatalogue(assets.lightTableParts);
   const scene=buildStudioScene({lighting:settings.lighting,objectSnapshot:prepared.value,

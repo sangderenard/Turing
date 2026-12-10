@@ -42,7 +42,8 @@ def product_bytes(product: dict, *, content_type: str | None = None) -> bytes:
 
 
 class StudioAgentProducts:
-    def __init__(self, assets: Path, *, defaults: Path | None = None, node: str | None = None, timeout: float = 60, phong_host=None):
+    def __init__(self, assets: Path, *, defaults: Path | None = None, node: str | None = None, timeout: float = 60, phong_host=None,
+                 settings_phong_host=None):
         self.assets = Path(assets).resolve(strict=True)
         self.defaults = Path(defaults).resolve(strict=True) if defaults is not None else None
         self.node = node
@@ -50,6 +51,8 @@ class StudioAgentProducts:
             raise StudioAgentError("Invalid Studio worker timeout")
         self.timeout = timeout
         self.phong_host = phong_host
+        # studio_phong.StudioPhongSettingsHost: the page's Phong draw of a settings record.
+        self.settings_phong_host = settings_phong_host
 
     def build(self, request: dict) -> dict:
         """Product preparation inside an authorized Nodus dispatch.
@@ -64,6 +67,12 @@ class StudioAgentProducts:
             if self.phong_host is None:
                 raise StudioAgentError("This host has no trusted captured Studio Phong scene")
             product = self.phong_host.render(request["camera"])
+            product_bytes(product, content_type="image/png")
+            return product
+        if isinstance(request, dict) and request.get("operation") == "phong":
+            if self.settings_phong_host is None:
+                raise StudioAgentError("This host has no Studio Phong renderer")
+            product = self.settings_phong_host.render(request)
             product_bytes(product, content_type="image/png")
             return product
         raw = json.dumps(request, allow_nan=False, separators=(",", ":")).encode()
