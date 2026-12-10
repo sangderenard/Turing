@@ -15252,6 +15252,19 @@ def _ordinary_conditional_control_programs(
             if not {"body", "orelse"}.issubset(phi_parents):
                 continue
             merged_id = int(phi_data.get("value_id", phi_node_id))
+            # Program: ``t = (a, b); if flag: t = (b, a)`` then ``t[0] +
+            # t[1]``.  Wrong record: the merged tuple was carried as one
+            # value, so its tuple arm needed a binding no lowering gives
+            # ("carried-name-arm-missing").  Rule: a merge the book gives a
+            # member layout is carried by its member Phis (collected here
+            # by the same conditional id); the whole is not a carried value.
+            if phi_attributes.get("producer_kind") == "aggregate_phi":
+                from .resident_sequence_materialization import (
+                    merge_has_member_layout,
+                )
+
+                if merge_has_member_layout(graph.G, merged_id):
+                    continue
             binding_name = phi_attributes.get("binding_name")
             if (
                 phi_attributes.get("initial_value_id") is None

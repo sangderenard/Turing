@@ -12783,45 +12783,20 @@ def _field_slot_ops(
     # arena) named no declared storage and ``len`` became an unaccounted
     # formal.  Rule: a tuple display that a tuple ``aggregate_phi`` merges
     # with a tuple sequence (a snapshot) is born as a local sequence of its
-    # members, as an iterated tuple display is.
-    def _tuple_snapshot_arm(arm_data: Mapping[str, Any]) -> bool:
-        arm_attributes = arm_data.get("attributes") or {}
-        return (
-            arm_attributes.get("aggregate_kind") == "tuple"
-            and arm_attributes.get("producer_kind")
-            == "aggregate_materialization"
-        )
+    # members, as an iterated tuple display is.  Read from the book
+    # (``branch_carried_tuple_ids``): a tuple merge the reducer gives no
+    # member layout has a length the branch decides, and it and each tuple
+    # arm it merges are runtime sequences.
+    from .resident_sequence_materialization import branch_carried_tuple_ids
 
-    merged_tuple_display_ids = set()
-    for _phi_id, phi in graph_obj.nodes(data=True):
-        phi_attributes = phi.get("attributes") or {}
-        if not (
-            phi_attributes.get("producer_kind") == "aggregate_phi"
-            and phi_attributes.get("aggregate_kind") == "tuple"
-        ):
-            continue
-        arms = tuple(
-            int(parent) for parent, role in phi.get("parents") or ()
-            if str(role) in {"body", "orelse"} and parent in graph_obj
-        )
-        if not any(_tuple_snapshot_arm(graph_obj.nodes[arm]) for arm in arms):
-            continue
-        merged_tuple_display_ids.update(
-            arm for arm in arms
-            if (graph_obj.nodes[arm].get("attributes") or {}).get(
-                "aggregate_kind"
-            ) == "tuple"
-            and (graph_obj.nodes[arm].get("attributes") or {}).get(
-                "producer_kind"
-            ) == "aggregate"
-        )
+    carried_tuples = branch_carried_tuple_ids(graph_obj)
     for node_id in sorted(graph_obj.nodes(), key=lambda value: int(value)):
         data = graph_obj.nodes[node_id]
         attributes = data.get("attributes") or {}
         aggregate_kind = attributes.get("aggregate_kind")
         snapshot = (aggregate_kind == "tuple" and (
             attributes.get("producer_kind") == "aggregate_materialization"
-            or int(node_id) in merged_tuple_display_ids
+            or int(data.get("value_id", node_id)) in carried_tuples
             or (attributes.get("variadic_positional_parameter")
                 and attributes.get("source_aggregate_layout_row"))
             or (
@@ -15293,6 +15268,20 @@ def _attach_graph_control_expressions(
                 for alias in (*block.carried_aliases, *guarded_results):
                     value_id = int(alias[index])
                     if value_id == int(alias[2]):
+                        continue
+                    # Program: ``t = (3, 4); if flag: t = (1, 2); len(t)``.
+                    # Wrong record: the arm's tuple was given the control
+                    # expression of its TRUTH test (``sequence_nonempty``),
+                    # so the arm's value became ``len > 0``, an arena was
+                    # minted for the display and its capacity/status were
+                    # "never defined".  Rule: an arm value is a value, not a
+                    # test.  An aggregate arm is carried by its own storage
+                    # or by its member Phis (the book's member layout),
+                    # never by a scalar expression of the whole aggregate.
+                    if (
+                        graph_obj.nodes.get(value_id, {}).get("attributes")
+                        or {}
+                    ).get("aggregate_kind") in _TRUTHINESS_AGGREGATE_KINDS:
                         continue
                     expression = _graph_control_expression(
                         graph_obj, value_id, resident=resident,

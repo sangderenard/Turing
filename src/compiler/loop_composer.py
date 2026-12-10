@@ -1429,7 +1429,32 @@ def loop_requires_iterative_control(graph: Any, plan: LoopPlan) -> bool:
     )
 
 
-def _loop_activity_layout(graph: Any, loop_id: int) -> tuple | None:
+def loops_never_iterate(graph: Any, plans: Iterable[LoopPlan]) -> bool:
+    """Every plan's loop provably runs zero times and has no ``else`` arm.
+
+    The planner names such a loop ``CONSTANT`` ("the loop has no iterations")
+    from its static trip count.  Its body never runs, so nothing the body
+    holds -- an authored ``if``/``break``/``return``, a call, a keyed delete,
+    an indexed store, a failure site, a collection mutation -- can take
+    effect; every carried name leaves the loop holding its entry value.  A
+    ``for ... else`` arm DOES run on zero trips, so a loop with one is not
+    admitted here.
+    """
+    plans = tuple(plans)
+    if not plans:
+        return False
+    for plan in plans:
+        if plan.strategy is not LoopStrategy.CONSTANT or plan.loop.trip_count != 0:
+            return False
+        expression = graph.G.nodes.get(int(plan.loop.node_id), {}).get("expr_obj")
+        if not isinstance(expression, (ast.For, ast.AsyncFor)) or expression.orelse:
+            return False
+    return True
+
+
+def _loop_activity_layout(
+    graph: Any, loop_id: int, *, never_iterates: bool = False,
+) -> tuple | None:
     """``(scope, loop occurrence, body rows)`` when a ``for`` loop's ingested
     activity can be unrolled per iteration; ``None`` otherwise.
 
@@ -1473,6 +1498,11 @@ def _loop_activity_layout(graph: Any, loop_id: int) -> tuple | None:
     )
     if not body:
         return None
+    # A loop that never iterates (``loops_never_iterate``) unrolls to zero
+    # copies of its body: every edge into or out of the body -- a ``break``
+    # or ``return`` included -- is dropped with it, so no edge shape refuses.
+    if never_iterates:
+        return scope, occurrence, body
     for _scope, before, after, relation in book.page(_EDGE).scope_rows(scope):
         leaves, enters = before.row in body, after.row in body
         if leaves == enters:
@@ -1688,6 +1718,10 @@ def _unroll_loop_activity(
     for row in tuple(book.page(SOURCE_TERMINAL_RETURN).scope_rows(scope)):
         _scope, authored = row
         enter, leave, owners = book.page(SOURCE_TERMINAL_RETURN).latest(row)
+        if enter.row in body or leave.row in body:
+            # Only a zero-trip loop is unrolled with a return in its body
+            # (``_loop_activity_layout``); none of its copies exist.
+            continue
         carry(SOURCE_TERMINAL_RETURN, row, (unrolled, authored),
               (point(enter.row, None), point(leave.row, None), owners),
               authored, point(enter.row, None), point(leave.row, None))
@@ -2104,6 +2138,16 @@ def evaporate_unrolled_loops(
         loop_id = int(plan.loop.node_id)
         if loop_id in handled_loop_ids:
             continue
+        # Program: ``for boundary in tuple(sorted({... for v in ()})): if
+        # boundary > t: dt = minimum(dt, ...); break`` (dt_controller's
+        # ``run_superstep`` with no event boundaries).  Wrong record: the
+        # planner proved zero trips (``CONSTANT``), but the body's ``if`` and
+        # ``break`` blocked evaporation and the override kept the loop
+        # iterative; its never-bound target ``boundary`` then had no dtype
+        # and lowering refused.  Rule: a loop that provably runs zero times
+        # (and has no ``else`` arm) has no body to protect; it evaporates,
+        # and every carried name leaves it holding its entry value.
+        never_iterates = loops_never_iterate(graph, (plan,))
         # Program: ``d = {1: 5, 2: 6}; for i in range(1): d[3] = n + i;
         # del d[2]`` then ``len(d)`` (corpus c711).  Wrong record: unrolling
         # copies the body's values and collection effects, and a keyed
@@ -2118,7 +2162,7 @@ def evaporate_unrolled_loops(
         )
 
         storage_aliases = _loop_carried_storage_aliases(graph.G)
-        if any(
+        if not never_iterates and any(
             int(node_id) in graph.G
             and (
                 graph.G.nodes[int(node_id)].get("type") == "DelItem"
@@ -2133,6 +2177,7 @@ def evaporate_unrolled_loops(
         if group is not None and plan is not group[0]:
             continue
         selected_plans = group or (plan,)
+        never_iterates = loops_never_iterate(graph, selected_plans)
         # Program: ``def bump(xs: list[int], n: int) -> None: for i in
         # range(4): xs[i % 2] += n`` called as ``bump(xs, n)`` (corpus c375).
         # Wrong record: an in-place store into a list the loop does not
@@ -2145,7 +2190,7 @@ def evaporate_unrolled_loops(
         # retained loop runs the store where the body states it.  Every
         # member of a nested group is checked against its own carried
         # bindings, since the group unrolls jointly from its first member.
-        if any(
+        if not never_iterates and any(
             int(node_id) in graph.G
             and graph.G.nodes[int(node_id)].get("type") == "IndexedStore"
             and int(node_id) not in {
@@ -2203,7 +2248,9 @@ def evaporate_unrolled_loops(
                 f"iterable_constant={type(loop.iterable_constant).__name__}",
                 file=sys.stderr, flush=True,
             )
-        if blocked_by_control or blocked_by_constructor:
+        if not never_iterates and (
+            blocked_by_control or blocked_by_constructor
+        ):
             continue
         # Program: ``try: for i in range(4): total = total + 12 // (i - n)``.
         # Wrong record: evaporation copied the body into one straight-line
@@ -2211,7 +2258,7 @@ def evaporate_unrolled_loops(
         # the later iterations ran on (179 for Python's 150).  Rule: a loop
         # that holds a failure site (``source_failure_site``, posted by the
         # reducer) keeps its iterative control; the site's exit leaves it.
-        if any(
+        if not never_iterates and any(
             _loop_occurrence(graph, member.loop.node_id) in failure_site_loops
             for member in selected_plans
         ):
@@ -2223,7 +2270,7 @@ def evaporate_unrolled_loops(
         # append/add/extend call per iteration, deleting the source loop would
         # delete the mutation. Preserve iterative control so ordinary
         # sequence-SSA lowering owns the complete effect.
-        if any(
+        if not never_iterates and any(
             effect.mode in {
                 LoopStateEffectMode.SEQUENCE_MUTATION,
                 LoopStateEffectMode.MAPPING_MUTATION,
@@ -2631,7 +2678,9 @@ def evaporate_unrolled_loops(
         # layout gets its own unrolled activity graph; its clones are bound
         # there (``_unroll_loop_activity``), not to the authored body points.
         activity_layout = (
-            _loop_activity_layout(graph, int(loop.node_id))
+            _loop_activity_layout(
+                graph, int(loop.node_id), never_iterates=never_iterates,
+            )
             if group is None else None
         )
         clone_activity_owned[0] = activity_layout is not None
@@ -2944,6 +2993,24 @@ def evaporate_unrolled_loops(
                 ),
                 (int(final_value),),
             )
+        # Program: ``for b in (): if b > t: dt = minimum(dt, b - t); break``
+        # then ``step(dt)`` (dt_controller's ``run_superstep``).  Wrong
+        # record: ``dt`` is bound only on the break path (``break_bindings``:
+        # pre-loop value, break value); the post-loop read named the break
+        # value, a body node, and with zero copies nothing replaced it ("lacks
+        # an ingested evaluation point").  Rule: a loop that never iterates
+        # never breaks, so each break-bound name leaves it holding its
+        # pre-loop value.
+        if never_iterates:
+            for member in selected_plans:
+                for _name, initial, continuation in member.loop.break_bindings:
+                    if int(continuation) not in graph.G or int(initial) not in graph.G:
+                        continue
+                    if int(continuation) != int(initial):
+                        carried_finals[int(continuation)] = int(initial)
+                    _replace_parent_value(
+                        graph, int(continuation), (int(initial),),
+                    )
         # Program: ``xs = [0, 0]; for i in range(4): xs = [i + n, i]`` then
         # ``xs[0] * 100`` (corpus c245; lanes plan C2).  Wrong record: the
         # structural fold had already read ``xs[0]`` at the loop exit as the
@@ -4573,14 +4640,24 @@ def _trip_count(start: Any, stop: Any, step: Any) -> int | None:
 def _static_iterable_expression(
     expression: ast.AST | None,
     specializations: dict[str, object],
+    known_value: Any = None,
 ) -> tuple[object, ...] | None:
-    """Evaluate structural iterable syntax from compiler-known literals only."""
+    """Evaluate structural iterable syntax from compiler-known literals only.
+
+    ``known_value(member)`` -> ``(known, value)`` reads the value the graph
+    already settled for a sub-expression (a specialized formal's constant
+    node), so nested iterables see what the outer graph knows.
+    """
 
     def resolve(node: ast.AST):
         if isinstance(node, ast.Constant):
             return node.value
         if isinstance(node, ast.Name) and node.id in specializations:
             return specializations[node.id]
+        if isinstance(node, ast.Name) and known_value is not None:
+            known, value = known_value(node)
+            if known:
+                return value
         if isinstance(node, ast.Attribute) and not node.attr.startswith("_"):
             base = resolve(node.value)
             try:
@@ -4614,6 +4691,40 @@ def _static_iterable_expression(
                 "zip": zip,
             }[node.func.id]
             return constructor(*args, **keywords)
+        # Program: ``for b in tuple(sorted({float(v) for v in bounds if
+        # lo < float(v) < hi})):`` with ``bounds`` specialized to ``()``
+        # (dt_controller's ``run_superstep``).  Wrong record: the
+        # comprehension and the ``tuple(sorted(...))`` around it were not
+        # structural iterable syntax here, so the loop had no static trip
+        # count although it provably runs zero times.  Rule: an ordering or
+        # sequence constructor of a known iterable is known, and a
+        # comprehension whose first generator ranges over a known-empty
+        # iterable is empty (its element and predicates never run).
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"tuple", "list", "sorted", "reversed", "set", "frozenset"}
+            and len(node.args) == 1
+            and not node.keywords
+            and not isinstance(node.args[0], ast.Starred)
+        ):
+            argument = resolve(node.args[0])
+            if node.func.id in {"set", "frozenset"} and len(tuple(argument)):
+                # A non-empty set's iteration order is not source order.
+                raise ValueError("a non-empty set is no ordered literal")
+            return {
+                "tuple": tuple, "list": list, "sorted": sorted,
+                "reversed": lambda items: tuple(reversed(tuple(items))),
+                "set": lambda items: (), "frozenset": lambda items: (),
+            }[node.func.id](argument)
+        if (
+            isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp))
+            and node.generators
+            and not node.generators[0].is_async
+        ):
+            if not len(tuple(resolve(node.generators[0].iter))):
+                return ()
+            raise ValueError("a non-empty comprehension is no literal here")
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -5580,10 +5691,32 @@ class LoopComposer:
         iterable_constant = None
         count = _trip_count(start, stop, step)
         if count is None and iterator_kind != "arithmetic_sequence":
+            def known_value(member):
+                known, value = _constant(graph, graph_node_for_ast(member))
+                return (known and value is not None), value
+
             iterable_constant = _static_iterable_expression(
                 iterator_expression,
                 dict(graph.G.graph.get("planner_specializations") or {}),
+                known_value=known_value,
             )
+            # ``for b in boundary_values`` reads a name; its iterable node
+            # holds the bound expression (``tuple(sorted({...}))``).
+            bound_expression = (
+                graph.G.nodes[int(iterable_node)].get("expr_obj")
+                if iterable_node is not None and int(iterable_node) in graph.G
+                else None
+            )
+            if (
+                iterable_constant is None
+                and isinstance(bound_expression, ast.AST)
+                and bound_expression is not iterator_expression
+            ):
+                iterable_constant = _static_iterable_expression(
+                    bound_expression,
+                    dict(graph.G.graph.get("planner_specializations") or {}),
+                    known_value=known_value,
+                )
             if iterable_constant is not None:
                 count = len(iterable_constant)
         if (
@@ -5949,10 +6082,13 @@ class LoopComposer:
                 ))
             )
         }
+        # A loop that provably runs zero times (``loops_never_iterate``) has
+        # no authored control or recurrence to preserve: its body never
+        # runs.  It keeps its ``CONSTANT`` plan and evaporates.
         protected = {
             int(plan.loop.node_id)
             for plan in plans
-            if (
+            if not loops_never_iterate(graph, (plan,)) and (
                 _source_loop_control_work(graph, plan.loop) is not None
                 or len(plan.loop.carried_bindings) > 1
                 or (

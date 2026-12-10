@@ -997,12 +997,18 @@ def _promote_conditional_sequence_aliases(
     # reconstructing a source kind from graph-node attributes.
     in_place_sequence_kinds = {"dict", "set", "unique"}
     sequence_kinds = copyable_sequence_kinds | in_place_sequence_kinds
+    # A tuple merged from branches is copied by the branch as a list is
+    # (``branch_carried_tuple_ids``); it is spelled ``list`` here so every
+    # copy rule below treats its arena as the list's.  No other tuple is.
+    carried_tuples = branch_carried_tuple_ids(graph_obj)
     resident_by_value: dict[int, int] = {}
     kind_by_value: dict[int, str] = {}
     for node_id, data in graph_obj.nodes(data=True):
         attributes = data.get("attributes") or {}
         value_id = int(data.get("value_id", node_id))
         kind = str(attributes.get("aggregate_kind") or "")
+        if kind == "tuple" and value_id in carried_tuples:
+            kind = "list"
         if (not kind and str(data.get("op") or data.get("type") or "").casefold()
                 == "input"):
             # Authored nullable parameter annotations publish the same exact
@@ -4324,6 +4330,71 @@ def _scalar_constant_member(row: Mapping[str, Any]) -> Any:
         return expression.value
     literal = attributes.get("value", row.get("constant"))
     return literal if isinstance(literal, (bool, int, float, str)) else None
+
+
+def merge_has_member_layout(graph_obj: Any, merged_id: int) -> bool:
+    """Whether the book gives a conditional aggregate merge member Phis.
+
+    The reducer's ``post_conditional_aggregate_layout`` posts a
+    ``SOURCE_AGGREGATE_LAYOUT`` for a merge of equal-length arm layouts:
+    one member Phi per position.  Such a merge is carried by those member
+    Phis; the merged aggregate itself is never a carried value.
+    """
+
+    from .concordance_declarations import (
+        SOURCE_AGGREGATE_LAYOUT, SourceAggregateLayout,
+    )
+    from .identity_concordance import current_identity_book
+
+    aggregate_scope = graph_obj.graph.get("source_aggregate_layout_scope")
+    if aggregate_scope is None:
+        return False
+    return isinstance(
+        current_identity_book().page(SOURCE_AGGREGATE_LAYOUT).latest(
+            (aggregate_scope, int(merged_id)),
+        ),
+        SourceAggregateLayout,
+    )
+
+
+def branch_carried_tuple_ids(graph_obj: Any) -> frozenset[int]:
+    """Value ids of tuples whose length is decided at run time by a branch.
+
+    Program: ``floor_reasons: tuple[str, ...] = ()`` then ``if c:
+    floor_reasons = tuple(reasons)`` (dt_controller's
+    ``step_with_dt_control_used``; minimal ``t = (); if flag: t = (1, 2);
+    len(t)``).  Wrong record: a tuple was lowered only as a fixed display,
+    so a merge of tuple arms had no arena, no copy and no birth (final
+    concordance: capacity/status "never defined").  Rule, read from the
+    book: the reducer's ``post_conditional_aggregate_layout`` gives a tuple
+    merge of equal-length arm layouts a member layout
+    (``SOURCE_AGGREGATE_LAYOUT``: member Phis, a fixed tuple).  A tuple
+    merge the book gives no member layout has a length the branch decides
+    at run time: it is a runtime sequence, and so is each tuple arm it
+    merges; they lower as a list does.  Nothing grows a tuple, so its rows
+    are only ever its birth or a whole copy.  Every other tuple keeps its
+    fixed-display lowering.
+    """
+
+    carried: set[int] = set()
+    for node_id, data in graph_obj.nodes(data=True):
+        attributes = data.get("attributes") or {}
+        if (attributes.get("aggregate_kind") != "tuple"
+                or attributes.get("producer_kind") not in {
+                    "aggregate_phi", "aggregate_merge",
+                }):
+            continue
+        merged_id = int(data.get("value_id", node_id))
+        if merge_has_member_layout(graph_obj, merged_id):
+            continue
+        carried.add(merged_id)
+        for parent, role in data.get("parents") or ():
+            if str(role) not in {"body", "orelse"} or parent not in graph_obj:
+                continue
+            arm = graph_obj.nodes[parent]
+            if (arm.get("attributes") or {}).get("aggregate_kind") == "tuple":
+                carried.add(int(arm.get("value_id", parent)))
+    return frozenset(carried)
 
 
 def _list_merged_from_branches(graph_obj: Any, node_id: int) -> bool:

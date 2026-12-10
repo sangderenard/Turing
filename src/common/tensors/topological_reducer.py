@@ -10670,6 +10670,17 @@ def _normalize_lexical_values(
                     f"value={int(merged_id)} recorded={incumbent!r}"
                 )
             return incumbent_cell
+        # Program: ``t = (a, b); if flag: t = (b, a)`` then ``t[0] + t[1]``.
+        # Wrong record: each member Phi named the TEST value as its
+        # conditional while the statement's merge names the ``if`` itself,
+        # so the conditional (which collects its Phis by that id) never
+        # carried the members: ``t[0]`` became a function input
+        # ("carried-name-arm-missing").  Rule: a member Phi belongs to the
+        # conditional its merge belongs to; an expression-form merge (no
+        # statement id) keeps its test.
+        conditional_id = (
+            graph.G.nodes[int(merged_id)].get("attributes") or {}
+        ).get("source_conditional_id", int(test_id))
         members = []
         for index, (body_member, else_member) in enumerate(zip(
             body_layout.members, else_layout.members,
@@ -10687,7 +10698,7 @@ def _normalize_lexical_values(
                 member_id = new_node(
                     "Phi", f"aggregate member {index}",
                     attributes={
-                        "source_conditional_id": int(test_id),
+                        "source_conditional_id": int(conditional_id),
                         "aggregate_parent_value_id": int(merged_id),
                         "aggregate_index": int(index),
                     },
@@ -18743,11 +18754,21 @@ def _normalize_lexical_values(
                 # (one row) and ``active[2] = 5`` faulted out of range.
                 # Rule: an annotation declares the binding's kind; the
                 # replication that produced the value stays its producer.
+                # Program: ``floor_reasons: tuple[str, ...] = ()`` then
+                # ``floor_reasons = tuple(reasons)`` (dt_controller's
+                # ``step_with_dt_control_used``).  Wrong record: the
+                # annotation replaced the conversion's
+                # ``aggregate_materialization`` producer, so no snapshot
+                # copied ``reasons``' rows into the tuple and the branch
+                # copied an arena nothing wrote.  Same rule: a conversion
+                # stays its producer.
                 aggregate_attributes.update({
                     "producer_kind": (
-                        "sequence_replication"
-                        if aggregate_attributes.get("producer_kind")
-                        == "sequence_replication"
+                        aggregate_attributes["producer_kind"]
+                        if aggregate_attributes.get("producer_kind") in {
+                            "sequence_replication",
+                            "aggregate_materialization",
+                        }
                         else "annotated_aggregate_binding"
                     ),
                     "aggregate_kind": aggregate_kind,
