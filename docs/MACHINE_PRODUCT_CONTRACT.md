@@ -184,12 +184,20 @@ Nodus engine statically (`canvas_tables_static`, `nodus_runtime`,
 `NODUS_HEADLESS_STATIC`: the image `frontend_shell` is), so the canvas runs in
 the program's own process and no Nodus instance is started. The program:
 
-- loads the origin's canvas through `nodus_headless_load_file`;
-- registers each kind's process law as a CPU law row
-  (`cpu_fabric_dispatch_tool.h`, layout `nodus.cpu-law-row.v1` written by
-  `tools/build_law_nodus_row.py`), compiled from the origin's law files;
-- exchanges packets with the canvas only at declared canvas ports: settings
-  in, audio channels, screen landings and displays out;
+- before it loads the canvas, gives its law rows their library, as
+  `nodus/tests/law_row_canvas_test.cpp` does: one `KernelLibrarySession`, a
+  Card, a Put of every feed (parameters and settings, state, samples), and
+  `register_law_program(law, feed write, feed read)` for every stage of every
+  placement (ids `nodus.law.cpu.<placement>.<stage>`, one feed base each), each
+  law a CPU law row (`cpu_fabric_dispatch_tool.h`, layout
+  `nodus.cpu-law-row.v1` written by `tools/build_law_nodus_row.py`) compiled
+  from the origin's law files;
+- loads the origin's canvas through `nodus_headless_load_file`; rows found in
+  the file bind to the programs registered under their ids;
+- turns a setting by a Put to its parameter feed (library request 2), not
+  through the canvas;
+- reads audio channels, screen landings and displays from the bench canvas's
+  output canvas ports;
 - presents the views with SDL and GL (the AbstractUI page lowered to GLSL:
   pictures as textures, regions as hit areas, readouts, pointers and needles
   drawn by shader), and plays `audio_output` on an SDL audio device.
@@ -215,15 +223,20 @@ this section applies to both.
 Until then, the law-row mapping below is the substrate the dt system
 drives on the native side.
 
-A placement is one canvas MODULE as Nodus's law-row precedent builds it
-(`nodus/tests/law_row_canvas_test.cpp`: feed write -> law -> feed read, canvas
-mint blanks, lossless tensor FIFOs):
+A placement is a canvas of its own: its sockets are that canvas's ports (IN
+and OUT), and it runs as a canvas row (`canvas_row`) of the bench canvas, on
+a thread of its own (exec mode Free), as every machine has a worker of its
+own on the web. Inside, each stage is built as Nodus's law-row precedent
+builds it (`nodus/tests/law_row_canvas_test.cpp`: feed write -> law -> feed
+read, canvas mint blanks, lossless tensor FIFOs):
 
 | origin | Nodus |
 |---|---|
 | each `sample` stage | its own CPU law row, in dt order, `steps` = `frame`, `batch` = 1, `state` pairs from `kinds.state`, parameters from `parameters` and `settings`; one stage's output feed is the next stage's input feed in the state library (feeds are library addresses, `cpu_fabric_dispatch_tool.h`), so the rows chain without copies |
 | each `frame` stage | a CPU law row with `batch` = `frame`, `steps` = 1, after it |
-| an edge | an EDGE of the canvas, F64 packets of `frame` samples |
+| a cable | an EDGE of the bench canvas between two machine rows' ports, F64 packets of `frame` samples |
+| the packets into a stage | joined into its feed write's one packet by an `abstract_tensor_cat` row |
+| a stage's feed read `[feeds, frame]` | split into one packet per column by `abstract_tensor_gather` rows |
 | a setting turned | a parameter feed `Put` (library request 2) before the next packet |
 | power off / on | the module's rows unbound / bound; its outgoing edges carry silent packets |
 | audio, screen landings, displays | output canvas ports the host reads; a screen's texel stages run in the host's draw |
