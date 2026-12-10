@@ -1,20 +1,21 @@
-// A bench of instruments run from their compiled laws (bench.json: an
+// A bench of instruments as a Kahn process network (bench.json: an
 // engine-toy.bench-package.v1 with its compiled stages). Pure: no DOM, runs
 // in a worker or in Node.
 //
-// Every instrument keeps its own columns, named `<placement>__<column>`, in
-// one store; `dt` is shared. Each kind's stage is compiled once and
-// instantiated once per placement, so its constant inputs stay in its own
-// memory. A cable from an output socket to an input socket makes the input
-// read the output's column (the bench_laws rule, here applied to whatever
-// cables the page holds); an unpatched switched input reads the input it is
-// normalled to.
+// Each instrument is a process: its own laws over its own columns, one
+// frame (`pkg.frame` samples) at a time. Each cable is an edge, a FIFO of
+// frame packets (one Float64Array of that many samples) with one writer:
+// the output's column, recorded every sample of the writer's frame. The
+// reader takes one packet from each edge it reads and runs its frame over
+// them, sample by sample. A process runs when every edge it reads holds a
+// packet and every edge it writes has room (blocking reads, bounded
+// writes), so what it computes does not depend on how the processes are
+// spread over threads. Every hop delays a signal by one frame. An edge that
+// closes a loop starts with one silent packet (the network's delay).
 //
-// One frame is `pkg.frame` samples. Sample steps run one sample at a time
-// in the package's dt order, each state output x_next becoming column x at
-// once, as the dt system publishes it. Frame steps then run once over the
-// frame as batch cores. A screen's landings are packed for its draw
-// (scope_core.js Scope.deposit). The speakers' columns are the audio.
+// Within a frame a process runs as before: its sample steps a sample at a
+// time in dt order, each x_next becoming x at once; its frame steps once
+// over the frame as batch cores; a screen's landings packed for its draw.
 
 import { TuringWasmProgram } from "./turing-wasm-shell.js";
 
@@ -23,10 +24,11 @@ const BIG = Number.MAX_VALUE;
 const finite = v => (v !== v ? 0 : v === Infinity ? BIG : v === -Infinity ? -BIG : v);
 const IMPORTS = { turing: { turing_validation_error() {} } };
 
-// The compiled stages the package names, each once: {key: {entry, module, batch}}.
-export async function loadKinds(pkg, bytesOf) {
+// The compiled stages `keys` names (all the package's when omitted), each once.
+export async function loadKinds(pkg, bytesOf, keys = Object.keys(pkg.compiled)) {
   const kinds = {};
-  for (const [key, entry] of Object.entries(pkg.compiled)) {
+  for (const key of keys) {
+    const entry = pkg.compiled[key];
     const kind = { entry, module: await WebAssembly.compile(await bytesOf(entry.file)) };
     if (entry.batch) {
       const abi = JSON.parse(new TextDecoder().decode(await bytesOf(entry.batch.abi)));
@@ -55,29 +57,65 @@ class BatchCore {
   run() { this.fn(...this.args); }
 }
 
-export class Bench {
-  constructor(pkg, kinds, rate) {
-    this.pkg = pkg; this.kinds = kinds;
+// The network a set of cables makes: [{id, from: {placement, column},
+// to: {placement, column}, primed}]. A cable between two law columns, from
+// an output socket to an input socket, is an edge; the rest (ground, the
+// reference no law models) carry nothing. An edge that closes a loop is
+// primed with one silent packet.
+export function network(pkg, cables) {
+  const sockets = pkg.sockets, edges = [];
+  for (const c of cables) {
+    const a = sockets[c.from], b = sockets[c.to];
+    if (a && b && a.column && b.column && a.flow === "out" && b.flow === "in") {
+      edges.push({ id: `${a.placement}.${a.column}>${b.placement}.${b.column}`,
+        from: { placement: a.placement, column: a.column }, to: { placement: b.placement, column: b.column }, primed: false });
+    }
+  }
+  // depth-first over the processes: an edge back to one on the current path closes a loop
+  const out = new Map(Object.keys(pkg.instances).map(p => [p, []]));
+  for (const e of edges) out.get(e.from.placement).push(e);
+  const state = new Map();
+  const visit = p => {
+    state.set(p, 1);
+    for (const e of out.get(p)) {
+      const q = e.to.placement;
+      if (state.get(q) === 1) e.primed = true;
+      else if (!state.has(q)) visit(q);
+    }
+    state.set(p, 2);
+  };
+  for (const p of out.keys()) if (!state.has(p)) visit(p);
+  return edges;
+}
+
+// One instrument's laws. `inputs` {column: edgeId} are the columns it reads
+// from edges; `outputs` {edgeId: column} the columns it writes to them.
+export class Process {
+  constructor(pkg, kinds, placement, rate) {
+    this.pkg = pkg; this.placement = placement;
     this.S = pkg.frame; this.rate = rate; this.dt = 1 / rate;
-    this.shared = new Set(pkg.shared);
-    this.index = new Map(); this.store = new Float64Array(256); this.size = 0;
-    for (const [p, cols] of Object.entries(pkg.columns)) for (const [c, v] of Object.entries(cols)) this.store[this.col(`${p}__${c}`)] = v;
+    this.steps = pkg.steps.filter(s => s.placement === placement);
+    this.index = new Map(); this.store = new Float64Array(64); this.size = 0;
+    for (const [c, v] of Object.entries(pkg.columns[placement] || {})) this.store[this.col(c)] = v;
     for (const [c, v] of Object.entries(pkg.shared_values || {})) this.store[this.col(c)] = v;
     this.store[this.col("dt")] = this.dt;
-    for (const sc of pkg.screens) for (const [c, what] of Object.entries(sc.clock)) {
-      this.store[this.col(`${sc.placement}__${c}`)] = what === "frame" ? this.S * this.dt : this.dt;
+    this.screen = pkg.screens.find(s => s.placement === placement) || null;
+    if (this.screen) for (const [what, c] of Object.entries(this.screen.clock)) {
+      this.store[this.col(c)] = what === "frame_interval" ? this.S * this.dt : this.dt;
     }
-    // one instance of a kind's stage per placement
-    this.sample = pkg.steps.filter(s => s.run === "sample").map(s => {
+    this.sample = this.steps.filter(s => s.run === "sample").map(s => {
       const kind = kinds[s.key], instance = new WebAssembly.Instance(kind.module, IMPORTS);
       return { ...s, fn: instance.exports[kind.entry.entry], mem: new Float64Array(instance.exports.memory.buffer), kind };
     });
-    this.frameSteps = pkg.steps.filter(s => s.run === "frame");
-    this.media = {};          // `placement/setting` -> loaded medium
-    this.rebind([]);
+    this.frameSteps = this.steps.filter(s => s.run === "frame").map(s => ({ ...s, core: kinds[s.key].batch }));
+    this.closures = {};
+    for (const s of Object.values(pkg.sockets)) if (s.placement === placement && s.closure && s.flow === "in") this.closures[s.column] = s.closure;
+    this.audio = pkg.audio.filter(a => a.column.startsWith(`${placement}__`)).map(a => ({ ...a, column: a.column.slice(placement.length + 2) }));
+    this.displays = pkg.displays.filter(d => d.column.startsWith(`${placement}__`)).map(d => ({ ...d, column: d.column.slice(placement.length + 2) }));
+    this.media = {};
+    this.wire({}, {});
   }
 
-  // the store's slot for a column, made on first use
   col(name) {
     let i = this.index.get(name);
     if (i === undefined) {
@@ -88,91 +126,67 @@ export class Bench {
     return i;
   }
 
-  resolve(p, c) {
-    if (this.shared.has(c)) return c;
-    const own = `${p}__${c}`;
-    return this.binding.get(own) ?? own;
+  // where a column this process reads lives: an edge's slot when a cable
+  // brings it, the column it is normalled to when unpatched, else its own
+  resolve(c) {
+    if (c in this.inputs) return `edge:${this.inputs[c]}`;
+    if (c in this.closures) return this.resolve(this.closures[c]);
+    return c;
   }
 
-  // cables: [{from, to}] socket part ids, as the page holds them
-  rebind(cables) {
-    const sockets = this.pkg.sockets, binding = new Map();
-    this.unmodelled = [];
-    for (const c of cables) {
-      const a = sockets[c.from], b = sockets[c.to];
-      if (a && b && a.column && b.column && a.flow === "out" && b.flow === "in") binding.set(`${b.placement}__${b.column}`, `${a.placement}__${a.column}`);
-      else this.unmodelled.push(c);
-    }
-    for (const s of Object.values(sockets)) {
-      const own = `${s.placement}__${s.column}`;
-      if (s.closure && s.flow === "in" && !binding.has(own)) {
-        const to = `${s.placement}__${s.closure}`;
-        binding.set(own, binding.get(to) ?? to);
-      }
-    }
-    this.binding = binding;
-    this.compile();
-  }
-
-  // Each sample step's inputs and outputs as store slots. An input is
-  // dynamic when a step, a lookup or a previous-value column writes its slot
-  // within the frame; the others are written into the instance once, here
-  // and on every set().
-  compile() {
-    const written = new Set();
+  wire(inputs, outputs) {
+    this.inputs = inputs; this.outputs = outputs;
+    this.reads = Object.values(inputs).filter((e, i, a) => a.indexOf(e) === i);
+    this.inSlots = this.reads.map(e => this.col(`edge:${e}`));
+    const written = new Set(this.inSlots);
     for (const st of this.sample) for (const [n] of st.kind.entry.outputs) {
-      written.add(this.col(`${st.placement}__${n}`));
-      if (n.endsWith("_next")) written.add(this.col(`${st.placement}__${n.slice(0, -5)}`));
+      written.add(this.col(n));
+      if (n.endsWith("_next")) written.add(this.col(n.slice(0, -5)));
     }
-    this.lookups = this.pkg.lookups.map(l => {
-      const slot = this.col(`${l.placement}__${l.column}`); written.add(slot);
-      return { ...l, slot, at: l.at.map(c => this.col(this.resolve(l.placement, c))),
-        grid: (l.grid || []).map(c => this.col(this.resolve(l.placement, c))), medium: `${l.placement}/${l.media}` };
+    this.lookups = this.pkg.lookups.filter(l => l.placement === this.placement).map(l => {
+      const slot = this.col(l.column); written.add(slot);
+      return { ...l, slot, at: l.at.map(c => this.col(this.resolve(c))), grid: (l.grid || []).map(c => this.col(this.resolve(c))),
+        medium: `${l.placement}/${l.media}` };
     });
-    this.previous = this.pkg.previous.map(p => {
-      const slot = this.col(`${p.placement}__${p.column}`); written.add(slot);
-      return { slot, of: this.col(this.resolve(p.placement, p.of)) };
+    this.previous = this.pkg.previous.filter(p => p.placement === this.placement).map(p => {
+      const slot = this.col(p.column); written.add(slot);
+      return { slot, of: this.col(this.resolve(p.of)) };
     });
     for (const st of this.sample) {
-      const io = (n, o) => [(IO + o) / 8, this.col(this.resolve(st.placement, n))];
-      const inputs = st.kind.entry.inputs.map(([n, o]) => io(n, o));
+      const inputs = st.kind.entry.inputs.map(([n, o]) => [(IO + o) / 8, this.col(this.resolve(n))]);
       st.dyn = inputs.filter(([, s]) => written.has(s)).flat();
       st.fixed = inputs.filter(([, s]) => !written.has(s));
-      st.outs = st.kind.entry.outputs.flatMap(([n, o]) => [(IO + o) / 8, this.col(`${st.placement}__${n}`),
-        n.endsWith("_next") ? this.col(`${st.placement}__${n.slice(0, -5)}`) : -1]);
+      st.outs = st.kind.entry.outputs.flatMap(([n, o]) => [(IO + o) / 8, this.col(n),
+        n.endsWith("_next") ? this.col(n.slice(0, -5)) : -1]);
     }
     this.written = written;
-    this.refresh();
-    // what a frame keeps per sample: the frame steps' inputs that change
-    // within it, and the audio
-    const keep = new Set();
-    for (const s of this.frameSteps) {
-      const core = this.kinds[s.key].batch;
-      for (const n of core.inputs) { const slot = this.col(this.resolve(s.placement, n)); if (written.has(slot)) keep.add(slot); }
+    // what a frame keeps per sample: what it sends on edges, what its frame
+    // steps read that changes within it, what it plays
+    const keep = new Set(Object.values(outputs).map(c => this.col(c)));
+    for (const s of this.frameSteps) for (const n of s.core.inputs) {
+      const slot = this.col(this.resolve(n)); if (written.has(slot)) keep.add(slot);
     }
-    for (const a of this.pkg.audio) keep.add(this.col(a.column));
+    for (const a of this.audio) keep.add(this.col(a.column));
     this.keep = [...keep];
-    this.frameCols = new Map(this.keep.map(s => [s, new Float64Array(this.S)]));
+    this.kept = new Map(this.keep.map(s => [s, new Float64Array(this.S)]));
+    this.refresh();
   }
 
   refresh() {
     for (const st of this.sample) for (const [m, s] of st.fixed) st.mem[m] = this.store[s];
   }
 
-  // a page setting, `placement/column`
-  set(name, value) {
-    const [p, c] = name.split("/");
+  set(column, value) {
     if (typeof value !== "number") return;
-    this.store[this.col(`${p}__${c}`)] = value;
+    this.store[this.col(column)] = value;
     this.refresh();
   }
 
-  // a loaded medium: {kind: "audio", rate, channels} or {kind: "image", width, height, lum}
   load(name, medium) {
     this.media[name] = medium;
     const spec = this.pkg.media[name];
-    if (spec) for (const [c, what] of Object.entries(spec.sets)) {
-      if (what === "duration" && medium.kind === "audio") this.store[this.col(`${spec.placement}__${c}`)] = medium.channels[0].length / medium.rate;
+    if (spec && spec.placement === this.placement) for (const [c, what] of Object.entries(spec.sets)) {
+      if (what === "duration" && medium.kind === "audio") this.store[this.col(c)] = medium.channels[0].length / medium.rate;
     }
     this.refresh();
   }
@@ -192,13 +206,16 @@ export class Bench {
     return m.lum[y * m.width + x];
   }
 
-  // One frame. Returns {screens: {placement: landing columns packed as one
-  // Float64Array, column w at [w*S, (w+1)*S)}, audio: [left, right]
-  // Float32Arrays, displays: {setting: value}}.
-  frame() {
-    const { S, store, sample, lookups, previous, keep, frameCols } = this;
-    const cols = keep.map(s => frameCols.get(s));
+  // One frame. `packets` {edgeId: Float64Array} holds one packet of every
+  // edge it reads. Returns {packets: {edgeId: Float64Array} for every edge
+  // it writes, hit (a screen's landings, column w at [w*S, (w+1)*S)) or
+  // null, audio: [{channel, samples: Float32Array}], displays}.
+  frame(packets) {
+    const { S, store, sample, lookups, previous, keep, kept } = this;
+    const ins = this.reads.map(e => packets[e]), inSlots = this.inSlots;
+    const cols = keep.map(s => kept.get(s));
     for (let k = 0; k < S; k++) {
+      for (let j = 0; j < ins.length; j++) store[inSlots[j]] = ins[j][k];
       for (const l of lookups) store[l.slot] = this.lookup(l);
       for (const st of sample) {
         const mem = st.mem, dyn = st.dyn, outs = st.outs;
@@ -212,38 +229,33 @@ export class Bench {
       for (let j = 0; j < keep.length; j++) cols[j][k] = store[keep[j]];
       for (const p of previous) store[p.slot] = store[p.of];
     }
+    const sent = {};
+    for (const [e, c] of Object.entries(this.outputs)) sent[e] = Float64Array.from(kept.get(this.col(c)));
 
-    // the frame steps over every sample at once; what changes within the
-    // frame comes from its columns, the rest from the store
-    const out = new Map();
-    for (const s of this.frameSteps) {
-      const core = this.kinds[s.key].batch;
-      if (core.rows !== S) throw new Error(`${s.key}: batch core of ${core.rows} rows, frame of ${S}`);
-      for (const n of core.inputs) {
-        const slot = this.col(this.resolve(s.placement, n)), view = core.input(n), own = `${s.placement}__${n}`;
-        if (out.has(own)) view.set(out.get(own));
-        else if (frameCols.has(slot)) view.set(frameCols.get(slot));
-        else view.fill(store[slot]);
+    let hit = null;
+    if (this.frameSteps.length) {
+      const out = new Map();
+      for (const s of this.frameSteps) {
+        const core = s.core;
+        if (core.rows !== S) throw new Error(`${s.key}: batch core of ${core.rows} rows, frame of ${S}`);
+        for (const n of core.inputs) {
+          const slot = this.col(this.resolve(n)), view = core.input(n);
+          if (out.has(n)) view.set(out.get(n));
+          else if (kept.has(slot)) view.set(kept.get(slot));
+          else view.fill(store[slot]);
+        }
+        core.run();
+        for (const n of core.outputs) out.set(n, Float64Array.from(core.output(n)));
       }
-      core.run();
-      for (const n of core.outputs) out.set(`${s.placement}__${n}`, Float64Array.from(core.output(n)));
+      if (this.screen) {
+        const L = this.screen.landing;
+        hit = new Float64Array(L.length * S);
+        L.forEach((n, w) => { const c = out.get(n); for (let k = 0; k < S; k++) hit[w * S + k] = c ? finite(c[k]) : 0; });
+      }
     }
-    const screens = {};
-    for (const sc of this.pkg.screens) {
-      const W = sc.landing.length, hit = new Float64Array(W * S);
-      sc.landing.forEach((n, w) => {
-        const c = out.get(`${sc.placement}__${n}`);
-        for (let k = 0; k < S; k++) hit[w * S + k] = c ? finite(c[k]) : 0;
-      });
-      screens[sc.placement] = hit;
-    }
-    const audio = [new Float32Array(S), new Float32Array(S)];
-    for (const a of this.pkg.audio) {
-      const c = frameCols.get(this.col(a.column)), ch = audio[a.channel === "right" ? 1 : 0];
-      for (let k = 0; k < S; k++) ch[k] += c[k];
-    }
+    const audio = this.audio.map(a => ({ channel: a.channel, samples: Float32Array.from(kept.get(this.col(a.column))) }));
     const displays = {};
-    for (const d of this.pkg.displays) displays[d.setting] = store[this.col(d.column)];
-    return { screens, audio, displays };
+    for (const d of this.displays) displays[d.setting] = store[this.col(d.column)];
+    return { packets: sent, hit, audio, displays };
   }
 }

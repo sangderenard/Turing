@@ -1,0 +1,140 @@
+// The processes one thread hosts, and the edges they read and write.
+//
+// An edge is a bounded FIFO of frame packets with one writer. When both its
+// ends are on this thread it is a queue here; otherwise it is a
+// MessagePort: the writer posts each packet (transferred, not copied) and
+// the reader posts back one credit for each packet it takes. A writer holds
+// `CAPACITY` credits, less one for an edge primed with a silent packet, and
+// spends one per packet: with none left it waits, so no edge holds more than
+// CAPACITY packets and the network runs at the pace of its slowest reader.
+//
+// What sets the pace: a process that writes no edge (a terminal: the
+// speakers, a scope feeding nothing) runs at real time, by the credits of
+// the audio worklet it plays into, or by the clock until it has one. Every
+// other process runs as soon as what it reads has arrived and what it writes
+// has room. With `paced: false` (a check in Node) terminals run at once.
+
+import { Process } from "./bench_core.js";
+
+export const CAPACITY = 3;
+export const AUDIO_CAPACITY = 4;
+const BUDGET_MS = 12;
+
+export class Host {
+  constructor(pkg, kinds, placements, rate, { paced = true, post = () => {}, limit = Infinity, observe = null } = {}) {
+    this.pkg = pkg; this.rate = rate; this.paced = paced; this.post = post; this.limit = limit; this.observe = observe;
+    this.period = (pkg.frame / rate) * 1000;
+    this.processes = new Map(placements.map(p => [p, new Process(pkg, kinds, p, rate)]));
+    this.edges = new Map();
+    this.audio = new Map();          // placement -> {channel: {port, credits}}
+    this.screen = null;              // port to the draw worker
+    this.due = new Map();            // terminal -> next frame time (ms)
+    this.frames = new Map(placements.map(p => [p, 0])); this.total = new Map(placements.map(p => [p, 0]));
+    this.busyMs = 0; this.scheduled = false; this.displayAt = 0;
+  }
+
+  // `edges` every edge with an end here; `ports` {edgeId: MessagePort} for
+  // those whose other end is elsewhere. Packets in flight are dropped.
+  wire(edges, ports = {}) {
+    for (const e of this.edges.values()) if (e.port) e.port.onmessage = null;
+    this.edges = new Map();
+    for (const spec of edges) {
+      const e = { ...spec, queue: [], credits: CAPACITY, port: ports[spec.id] || null,
+        reader: this.processes.has(spec.to.placement), writer: this.processes.has(spec.from.placement) };
+      if (spec.primed) {
+        if (e.reader) e.queue.push(new Float64Array(this.pkg.frame));
+        if (e.writer) e.credits -= 1;
+      }
+      if (e.port) e.port.onmessage = ({ data }) => {
+        if (data.credit) e.credits += data.credit;
+        else if (data.packet) e.queue.push(data.packet);
+        this.schedule();
+      };
+      this.edges.set(e.id, e);
+    }
+    for (const [p, proc] of this.processes) {
+      const inputs = {}, outputs = {};
+      for (const e of this.edges.values()) {
+        if (e.to.placement === p) inputs[e.to.column] = e.id;
+        if (e.from.placement === p) outputs[e.id] = e.from.column;
+      }
+      proc.wire(inputs, outputs);
+      proc.ins = [...new Set(Object.values(inputs))].map(id => this.edges.get(id));
+      proc.outs = Object.keys(outputs).map(id => this.edges.get(id));
+    }
+    this.schedule();
+  }
+
+  playInto(placement, channel, port) {
+    const sinks = this.audio.get(placement) || {};
+    sinks[channel] = { port, credits: AUDIO_CAPACITY };
+    port.onmessage = ({ data }) => { if (data.credit) { sinks[channel].credits += data.credit; this.schedule(); } };
+    this.audio.set(placement, sinks);
+    this.schedule();
+  }
+
+  // can this process run a frame now? (and, if the clock paces it, when)
+  ready(p, proc, now) {
+    if (this.total.get(p) >= this.limit) return false;
+    for (const e of proc.ins) if (!e.queue.length) return false;
+    for (const e of proc.outs) if (e.credits <= 0) return false;
+    if (!this.paced || proc.outs.length) return true;
+    const sinks = this.audio.get(p);
+    if (sinks && proc.audio.length) return proc.audio.every(a => sinks[a.channel] && sinks[a.channel].credits > 0);
+    let due = this.due.get(p) ?? now;
+    if (now - due > 4 * this.period) due = now;          // fell behind (a hidden tab): start over
+    if (now < due) return false;
+    this.due.set(p, due + this.period);
+    return true;
+  }
+
+  run(p, proc) {
+    const packets = {};
+    for (const e of proc.ins) {
+      packets[e.id] = e.queue.shift();
+      if (e.writer) e.credits += 1; else e.port.postMessage({ credit: 1 });
+    }
+    const out = proc.frame(packets);
+    for (const e of proc.outs) {
+      const packet = out.packets[e.id];
+      e.credits -= 1;
+      if (e.reader) e.queue.push(packet); else e.port.postMessage({ packet }, [packet.buffer]);
+    }
+    if (out.hit && this.screen) this.screen.postMessage({ placement: p, hit: out.hit }, [out.hit.buffer]);
+    const sinks = this.audio.get(p);
+    for (const a of out.audio) {
+      const sink = sinks && sinks[a.channel];
+      if (sink) { sink.credits -= 1; sink.port.postMessage({ samples: a.samples }, [a.samples.buffer]); }
+    }
+    if (this.observe) this.observe(p, out);
+    this.lastDisplays = { ...this.lastDisplays, ...out.displays };
+    this.frames.set(p, this.frames.get(p) + 1); this.total.set(p, this.total.get(p) + 1);
+    return out;
+  }
+
+  // Run every ready process until none is, or the thread's budget is spent.
+  pump() {
+    this.scheduled = false;
+    const t0 = performance.now();
+    let ran = true;
+    while (ran && performance.now() - t0 < BUDGET_MS) {
+      ran = false;
+      const now = performance.now();
+      for (const [p, proc] of this.processes) if (this.ready(p, proc, now)) { this.run(p, proc); ran = true; }
+    }
+    this.busyMs += performance.now() - t0;
+    if (t0 - this.displayAt > 50 && this.lastDisplays) { this.post({ type: "displays", values: this.lastDisplays }); this.displayAt = t0; }
+    if (ran) this.schedule();
+    else if (this.paced && this.due.size) {
+      const next = Math.min(...this.due.values()) - performance.now();
+      if (next > 0) { this.scheduled = true; setTimeout(() => this.pump(), next); }
+      else this.schedule();
+    }
+  }
+
+  schedule() {
+    if (this.scheduled) return;
+    this.scheduled = true;
+    setTimeout(() => this.pump(), 0);
+  }
+}
