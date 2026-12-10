@@ -1,0 +1,293 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_x_plates__crt_x_plates",
+ "memory_bytes": 905224,
+ "reserved_bytes": 790536,
+ "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ],
+  [
+   "math",
+   "acos",
+   1
+  ],
+  [
+   "math",
+   "acosh",
+   1
+  ],
+  [
+   "math",
+   "asin",
+   1
+  ],
+  [
+   "math",
+   "asinh",
+   1
+  ],
+  [
+   "math",
+   "atan",
+   1
+  ],
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "atanh",
+   1
+  ],
+  [
+   "math",
+   "cos",
+   1
+  ],
+  [
+   "math",
+   "cosh",
+   1
+  ],
+  [
+   "math",
+   "exp",
+   1
+  ],
+  [
+   "math",
+   "log",
+   1
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ],
+  [
+   "math",
+   "sin",
+   1
+  ],
+  [
+   "math",
+   "sinh",
+   1
+  ],
+  [
+   "math",
+   "tan",
+   1
+  ],
+  [
+   "math",
+   "tanh",
+   1
+  ]
+ ],
+ "inputs": [
+  "neck_radius",
+  "p0",
+  "py_plates",
+  "pz_after_y_plates",
+  "x_deflection_voltage",
+  "x_plate_gap",
+  "x_plate_length",
+  "x_plate_z",
+  "y_at_x_plates"
+ ],
+ "outputs": [
+  "deflected_x",
+  "deflected_y",
+  "deflected_z",
+  "deflected_p_x",
+  "deflected_p_z"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "neck_radius",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 790536
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "p0",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 798728
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "py_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 806920
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "pz_after_y_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 815112
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "x_deflection_voltage",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 823304
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "x_plate_gap",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 831496
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "x_plate_length",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 839688
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "x_plate_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 847880
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "y_at_x_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 856072
+  },
+  {
+   "kind": "buffer",
+   "value_id": 198,
+   "role": "output",
+   "name": "deflected_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 864264
+  },
+  {
+   "kind": "buffer",
+   "value_id": 163,
+   "role": "output",
+   "name": "deflected_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 872456
+  },
+  {
+   "kind": "buffer",
+   "value_id": 140,
+   "role": "output",
+   "name": "deflected_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 880648
+  },
+  {
+   "kind": "buffer",
+   "value_id": 196,
+   "role": "output",
+   "name": "deflected_p_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 888840
+  },
+  {
+   "kind": "buffer",
+   "value_id": 202,
+   "role": "output",
+   "name": "deflected_p_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 897032
+  }
+ ],
+ "aliased_outputs": [
+  {
+   "value_id": 2,
+   "input": "py_plates"
+  }
+ ],
+ "constant_outputs": {},
+ "aliases": {
+  "deflected_p_y": "py_plates"
+ },
+ "rows": 1024
+}

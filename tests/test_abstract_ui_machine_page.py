@@ -55,3 +55,12 @@ def test_document_carries_the_model_and_system_root():
     assert model["views"][0]["identity"] == "machine-page:bench/view/front"
     assert model["cables"][0]["to"] == "scope/amp.ch1_jack"
     assert "<html" in ui.document().lower()
+
+
+def test_a_runtime_attaches_through_the_model():
+    ui = project_machine_page(BENCH, [VIEW], runtime="bench_page.js")
+    assert ui.model["runtime"] == "bench_page.js"
+    script = next(p.source for p in ui.packets if p.language == "javascript")
+    # every applied action reaches the runtime's listeners after the bench takes it
+    assert "page.listeners.forEach(listen => listen(action))" in script
+    assert "runtime" not in project_machine_page(BENCH, [VIEW]).model

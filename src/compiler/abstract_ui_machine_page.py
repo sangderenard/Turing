@@ -91,10 +91,17 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
 
 
 def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, Any]], *,
-                         title: str | None = None) -> AbstractUI:
+                         title: str | None = None, runtime: str | None = None) -> AbstractUI:
     """The AbstractUI object for a bench: `bench` = {identity, label,
     instances, settings, cables}; `views` = [{name, image, width, height,
-    regions}] (image: a URL the page loads, a data: URL for a single file)."""
+    regions}] (image: a URL the page loads, a data: URL for a single file).
+
+    `runtime`, when given, is the URL of an ES module whose `attach(page)`
+    runs the bench's laws from the page: `page` = {model, bench, nodes,
+    present, status, media, listeners}. Every applied action is passed to
+    each function in `listeners` after the bench state takes it; a loaded
+    medium's file is `media.get(destination)`; the runtime may write live
+    values into `bench.settings` and call `present()`."""
     identity = str(bench["identity"])
     root = f"machine-page:{identity}"
     settings = dict(bench["settings"])
@@ -119,6 +126,7 @@ def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, 
         "cables": [dict(c) for c in bench.get("cables", ())],
         "views": view_data,
         "action_mezzanine": system_action_mezzanine_model(root),
+        **({"runtime": str(runtime)} if runtime else {}),
     }
     model_json = json.dumps(model, separators=(",", ":")).replace("</", "<\\/")
     prefix = f"{root}:machine-page"
@@ -223,7 +231,7 @@ const bench = {
       const at = Math.round(Number(this.settings[action.destination]) || 0);
       this.settings[action.destination] = p.cycle ? (at + 1) % n : Math.min(n - 1, Math.max(0, at + p.delta));
     } else if (action.type === "load") {
-      this.settings[action.destination] = {name: p.name, width: p.width, height: p.height};
+      this.settings[action.destination] = {...p};
     } else if (action.type === "show") {
       this.view = action.destination;
     } else if (action.type === "patch") {
@@ -282,6 +290,7 @@ const actionEdges = {
       if (!row) throw new Error(`Issued action names an unknown edge: ${action.edge}`);
       row.count += 1; row.lastIssuedAt = action.issued_at;
       bench.apply(action);
+      page.listeners.forEach(listen => listen(action));
     });
     this.rows.forEach(row => {
       if (!row.element) return;
@@ -488,16 +497,19 @@ root.addEventListener("keydown", event => {
   else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); t.click(); }
 });
 function pickMedium(id, destination) {
-  const input = $("[data-mp-file]");
+  const input = $("[data-mp-file]"), accepts = nodes.get(id).accepts || ["image"];
+  input.accept = accepts.map(kind => `${kind}/*`).join(",");
   input.onchange = () => {
     const file = input.files[0]; if (!file) return;
-    const image = new Image();
-    image.onload = () => { issue(id, "load", destination, {name: file.name, width: image.naturalWidth, height: image.naturalHeight}); URL.revokeObjectURL(image.src); };
-    image.src = URL.createObjectURL(file); input.value = "";
+    page.media.set(destination, file); input.value = "";
+    issue(id, "load", destination, {name: file.name, type: file.type, size: file.size});
   };
   input.click();
 }
+// ---- the page as a runtime sees it (model.runtime: an ES module's attach(page))
+const page = {model, bench, nodes, present, status, media: new Map(), listeners: []};
 present();
+if (model.runtime) import(new URL(model.runtime, document.baseURI).href).then(m => m.attach(page)).catch(err => status(`runtime: ${err.message}`));
 status(`${nodes.size} regions · ${Object.keys(bench.settings).length} settings · ${bench.cables.length} cables`);
 """
 
