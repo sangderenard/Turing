@@ -5232,23 +5232,41 @@ class _ControlSSABuilder(TiledObject):
         tag_column, _target_id, fact = tag_columns[union_column]
         result_fact = self.native_value_type_abi.get(int(result_id))
         if result_fact is not None:
-            signature = tuple(
-                tuple(result_fact.get(name, ()))
-                if isinstance(result_fact, Mapping)
-                else tuple(getattr(result_fact, name, ()))
-                for name in ("alternatives", "tags")
-            )
-            column_signature = tuple(
-                tuple(fact.get(name, ()))
-                if isinstance(fact, Mapping)
-                else tuple(getattr(fact, name, ()))
-                for name in ("alternatives", "tags")
-            )
+            # The projection below builds the result from the column's
+            # physical arms, so a result ABI that agrees on identities and
+            # tags but not on an arm's storage, dtype, rank or shape would be
+            # published against the wrong layout.  Compare the whole
+            # physical view, arm by arm.
+            def _abi_field(abi: Any, name: str) -> tuple:
+                return tuple(
+                    abi.get(name, ()) if isinstance(abi, Mapping)
+                    else getattr(abi, name, ())
+                )
+
+            def _abi_signature(abi: Any) -> tuple:
+                return (
+                    _abi_field(abi, "alternatives"),
+                    _abi_field(abi, "tags"),
+                    tuple(
+                        (str(arm.identity), str(arm.storage), str(arm.dtype),
+                         int(arm.rank), tuple(map(int, arm.shape)))
+                        for arm in _abi_field(abi, "physical_alternatives")
+                    ),
+                )
+
+            signature = _abi_signature(result_fact)
+            column_signature = _abi_signature(fact)
             if signature != column_signature:
+                differing = sorted({
+                    layout[0]
+                    for layout in set(signature[2]) ^ set(column_signature[2])
+                })
                 raise ValueError(
                     "native union lookup result disagrees with its column "
                     f"type ABI: sequence={int(sequence_id)}, "
-                    f"result={int(result_id)}, column={column_signature!r}, "
+                    f"result={int(result_id)}, "
+                    f"differing_arms={differing!r}, "
+                    f"column={column_signature!r}, "
                     f"result_abi={signature!r}"
                 )
         arms = self.sequence_native_value_union_columns(int(sequence_id))[
