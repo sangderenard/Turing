@@ -72,6 +72,23 @@ export function selections() {
   };
 }
 
+// The cables a Nodus canvas (CANVAS V4: bench_canvas.py) holds, as socket
+// identities: each EDGE's writer and reader contacts, by the package's
+// contact map (pkg.kpn.contacts). The canvas is the bench's wiring for any
+// host; a page starts from it and re-patches by socket.
+export function canvasCables(pkg, text) {
+  const socket = new Map(Object.entries(pkg.kpn.contacts).map(([id, [m, c]]) => [`${m}:${c}`, id]));
+  const cables = [];
+  for (const line of text.split(/\r?\n/)) {
+    const f = line.split(" ");
+    if (f[0] !== "EDGE") continue;
+    const from = socket.get(`${f[1]}:${f[2]}`), to = socket.get(`${f[3]}:${f[4]}`);
+    if (!from || !to) throw new Error(`canvas edge ${line}: no such contact`);
+    cables.push({ from, to });
+  }
+  return cables;
+}
+
 // The network a set of cables makes: [{id, from: {placement, column},
 // to: {placement, column}, primed}]. A cable between two law columns, from
 // an output socket to an input socket, is an edge; the rest (ground, the

@@ -655,7 +655,11 @@
    "placement": "raster",
    "setting": "frame_store",
    "kind": "image",
-   "sets": {}
+   "sets": {},
+   "start": {
+    "module": "crt_raster_source",
+    "file": "test_card.png"
+   }
   },
   "sampler/sample": {
    "placement": "sampler",
@@ -712,6 +716,7 @@
    "samples": 1024,
    "grid": 128,
    "span": 0.146,
+   "draw": "scope_core.js",
    "clock": {
     "sample_interval": "dt",
     "frame_interval": "frame"
@@ -3556,5 +3561,146 @@
   "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
   "work_contract": "deploy",
   "trig_solver": "continuous"
+ },
+ "kpn": {
+  "canvas": "bench.canvas",
+  "contacts": {
+   "scope/chassis/crt-oscilloscope.z_axis_input": [
+    0,
+    0
+   ],
+   "scope/drive/scope_amplifier.ch1_jack": [
+    0,
+    1
+   ],
+   "scope/drive/scope_amplifier.ch2_jack": [
+    0,
+    2
+   ],
+   "scope/drive/scope_amplifier.ext_trigger_jack": [
+    0,
+    3
+   ],
+   "scope/chassis/crt-oscilloscope.x_preamp_output": [
+    0,
+    4
+   ],
+   "scope/chassis/crt-oscilloscope.y_preamp_output": [
+    0,
+    5
+   ],
+   "raster/raster-source.x_input": [
+    1,
+    0
+   ],
+   "raster/raster-source.y_input": [
+    1,
+    1
+   ],
+   "raster/raster-source.sync_output": [
+    1,
+    2
+   ],
+   "raster/raster-source.x_output": [
+    1,
+    3
+   ],
+   "raster/raster-source.y_output": [
+    1,
+    4
+   ],
+   "raster/raster-source.z_output": [
+    1,
+    5
+   ],
+   "tone_ch1/tone-generator.am_input": [
+    2,
+    0
+   ],
+   "tone_ch1/tone-generator.fm_input": [
+    2,
+    1
+   ],
+   "tone_ch1/tone-generator.output": [
+    2,
+    2
+   ],
+   "tone_ch1/tone-generator.sync_output": [
+    2,
+    3
+   ],
+   "tone_ch2/tone-generator.am_input": [
+    3,
+    0
+   ],
+   "tone_ch2/tone-generator.fm_input": [
+    3,
+    1
+   ],
+   "tone_ch2/tone-generator.output": [
+    3,
+    2
+   ],
+   "tone_ch2/tone-generator.sync_output": [
+    3,
+    3
+   ],
+   "ab/ab-switch.in_a_1": [
+    4,
+    0
+   ],
+   "ab/ab-switch.in_a_2": [
+    4,
+    1
+   ],
+   "ab/ab-switch.in_b_1": [
+    4,
+    2
+   ],
+   "ab/ab-switch.in_b_2": [
+    4,
+    3
+   ],
+   "ab/ab-switch.out_1": [
+    4,
+    4
+   ],
+   "ab/ab-switch.out_2": [
+    4,
+    5
+   ],
+   "sampler/stereo-sampler.am_left_input": [
+    5,
+    0
+   ],
+   "sampler/stereo-sampler.am_right_input": [
+    5,
+    1
+   ],
+   "sampler/stereo-sampler.fm_left_input": [
+    5,
+    2
+   ],
+   "sampler/stereo-sampler.fm_right_input": [
+    5,
+    3
+   ],
+   "sampler/stereo-sampler.left_output": [
+    5,
+    4
+   ],
+   "sampler/stereo-sampler.right_output": [
+    5,
+    5
+   ],
+   "speaker_left/speaker-cabinet.input": [
+    6,
+    0
+   ],
+   "speaker_right/speaker-cabinet.input": [
+    7,
+    0
+   ]
+  }
  }
 }

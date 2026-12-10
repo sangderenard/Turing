@@ -1,0 +1,39 @@
+CANVAS V4
+1600 900 56
+OFFSET 0 0
+MODULE 40 80 420 320 4 2 0 0 scope (crt-oscilloscope)
+MODULE 520 80 420 320 2 4 0 0 raster (raster-source)
+MODULE 1000 80 420 320 2 2 0 0 tone_ch1 (tone-generator)
+MODULE 1480 80 420 320 2 2 0 0 tone_ch2 (tone-generator)
+MODULE 40 440 420 320 4 2 0 0 ab (ab-switch)
+MODULE 520 440 420 320 4 2 0 0 sampler (stereo-sampler)
+MODULE 1000 440 420 320 1 0 0 0 speaker_left (speaker-cabinet)
+MODULE 1480 440 420 320 1 0 0 0 speaker_right (speaker-cabinet)
+ROWS 0 7 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 engine_toy.crt-oscilloscope 2 0 1 0 2 0 1 0
+ROWS 1 7 0 0 1 0 0 0 1 0 1 0 1 1 engine_toy.raster-source 2 0 1 0 2 0 1 0 2 0 1 0 2 0 1 0
+ROWS 2 5 0 0 1 0 0 0 1 0 1 0 1 1 engine_toy.tone-generator 2 0 1 0 2 0 1 0
+ROWS 3 5 0 0 1 0 0 0 1 0 1 0 1 1 engine_toy.tone-generator 2 0 1 0 2 0 1 0
+ROWS 4 7 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 engine_toy.ab-switch 2 0 1 0 2 0 1 0
+ROWS 5 7 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 engine_toy.stereo-sampler 2 0 1 0 2 0 1 0
+ROWS 6 2 0 0 1 0 1 0 1 1 engine_toy.speaker-cabinet
+ROWS 7 2 0 0 1 0 1 0 1 1 engine_toy.speaker-cabinet
+EDGE 2 2 4 0 2 0
+EDGE 3 2 4 1 2 0
+EDGE 5 4 4 2 2 0
+EDGE 5 5 4 3 2 0
+EDGE 4 4 1 0 2 0
+EDGE 4 5 1 1 2 0
+EDGE 1 3 0 2 2 0
+EDGE 1 4 0 1 2 0
+EDGE 1 5 0 0 2 0
+EDGE 1 2 0 3 2 0
+EDGE 0 4 6 0 2 0
+EDGE 0 5 7 0 2 0
+NODE 0 0 4 2 2 2 2 2 2 2
+NODE 1 1 2 2 2 4 2 2 2 2
+NODE 2 2 2 2 2 2 2 2
+NODE 3 3 2 2 2 2 2 2
+NODE 4 4 4 2 2 2 2 2 2 2
+NODE 5 5 4 2 2 2 2 2 2 2
+NODE 6 6 1 2 0
+NODE 7 7 1 2 0
