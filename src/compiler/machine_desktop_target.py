@@ -7,6 +7,8 @@ nothing else (docs/MACHINE_PRODUCT_CONTRACT.md) and writes the desktop product i
     bench/                    every kind's machine table and law rows, and the bench file (tools/build_machine_bench)
     views/                    the origin's photographs
     exec-rows.txt             the host's declared exec rows: the media decoder (FFmpeg, stdin to raw values)
+    <identity>.document.txt   the machine document (machine_document.py): the page model the web page embeds,
+                              as the owner tree the shell presents and routes input through
     <identity>.desktop.txt    nodus.machine-desktop.v1: what the shell reads (machine_shell.cpp's header)
 
 A drive (and a medium the bench starts with) decodes a picture to PICTURE_LINES x PICTURE_PIXELS, its channels R, G,
@@ -24,6 +26,9 @@ from pathlib import Path
 import shutil
 from typing import Any
 
+from src.compiler.abstract_ui_machine_page import machine_page_model
+from src.compiler.machine_document import machine_document, write_document_text
+from src.compiler.machine_text_atlas import bake_text_atlas, document_characters
 from src.compiler.machine_product import load_machine_origin
 
 SCHEMA = "nodus.machine-desktop.v1"
@@ -69,25 +74,27 @@ def build_desktop_target(origin: str | Path, out: str | Path, *, ffmpeg: str = D
     lines += [f"core {Path(c).resolve().as_posix()}" for c in protected]
     (out / "views").mkdir(exist_ok=True)
     drives: dict[str, dict[str, Any]] = {}
+    views, images = [], {}
     for view in record["presentation"]["views"]:
         image = out / "views" / Path(view["image"]["path"]).name
         shutil.copyfile(origin / view["image"]["path"], image)
-        lines.append(f"view {view['name']} {int(view['width'])} {int(view['height'])} {image.as_posix()}")
-        for region in json.loads((origin / view["regions"]["path"]).read_text(encoding="utf-8")):
-            role = region["role"]
-            if role not in ("control", "media", "screen"):
-                continue
-            placement = region["id"].split("/", 1)[0]
-            column = region.get("setting") if role == "media" else (region.get("law_column") or region.get("setting"))
-            x0, y0, x1, y1 = (float(v) for v in region["box_px"])
-            lines.append(" ".join(str(v) for v in (
-                "region", view["name"], role, f"{x0:.1f}", f"{y0:.1f}", f"{x1:.1f}", f"{y1:.1f}", placement,
-                column or "-", float(region.get("control_step") or 1.0), int(bool(region.get("control_multiplicative"))),
-                len(region.get("control_positions") or ()), region["id"])))
-            if role == "media":
+        images[view["name"]] = image.as_posix()
+        regions = json.loads((origin / view["regions"]["path"]).read_text(encoding="utf-8"))
+        views.append({"name": view["name"], "width": view["width"], "height": view["height"],
+                      "image": image.as_posix(), "regions": regions})
+        for region in regions:
+            if region["role"] == "media":
+                placement = region["id"].split("/", 1)[0]
                 drives[placement] = {"sound": region.get("setting") if "audio" in (region.get("accepts") or ()) else None,
                                      "picture": region.get("picture") or (region.get("setting") if "image" in (
                                          region.get("accepts") or ()) else None)}
+    # The presentation: the same page model the web page embeds, arranged as the machine document
+    model = machine_page_model(json.loads((origin / record["presentation"]["model"]["path"]).read_text(
+        encoding="utf-8")), views)
+    document = write_document_text(machine_document(model), out / f"{record['identity']}.document.txt", images=images)
+    lines.append(f"document {document.as_posix()}")
+    text = bake_text_atlas(document_characters(document.read_text(encoding="utf-8")), out / "text-atlas.u8")
+    lines.append(f"text {text.as_posix()}")
     for placement, d in drives.items():
         lines.append(f"media {placement} {d['sound'] or '-'} {d['picture'] or '-'} {PICTURE_LINES} {PICTURE_PIXELS}")
         kind = record["kinds"][record["instances"][placement]]
