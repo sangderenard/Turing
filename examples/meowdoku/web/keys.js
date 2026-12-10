@@ -137,6 +137,8 @@ try {
   if (!who.signed_in) { $("identity").innerHTML = 'Please <a href="/login.html?next=' + encodeURIComponent(location.pathname + location.search + location.hash) + '">sign in</a> to manage keys.'; }
   else {
     $("identity").textContent = "Signed in as " + who.username + ".";
+    // A password manager files the recovery passphrase under this name, not over the sign-in password.
+    for (const field of document.querySelectorAll(".file-key-account")) field.value = who.username + " (file key recovery)";
     $("paper-box").hidden = false; $("general-box").hidden = false;
     const conversations = await json("/api/messages/conversations");
     for (const contact of conversations.contacts || []) {
