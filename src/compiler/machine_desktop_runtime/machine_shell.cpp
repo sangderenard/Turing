@@ -508,10 +508,22 @@ void turn(Bench& b, const Region& r, int detents) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) return fail("usage: machine_shell <desktop file> [--frames=N]");
+    if (argc < 2)
+        return fail("usage: machine_shell <desktop file> [--frames=N] [--drop=<placement>,<file>]... "
+                    "[--set=<placement>/<column>=<value>]...");
     int headless_frames = 0;
-    for (int k = 2; k < argc; ++k)
-        if (std::strncmp(argv[k], "--frames=", 9) == 0) headless_frames = std::atoi(argv[k] + 9);
+    // --drop: a file dropped on a placement's drive, as the window's drop does; --set: a setting written, as a
+    // control turned writes it. Both happen before the first frame, in the order given.
+    std::vector<std::pair<std::string, std::string>> drops, sets;
+    for (int k = 2; k < argc; ++k) {
+        const std::string a = argv[k];
+        if (a.rfind("--frames=", 0) == 0) headless_frames = std::atoi(a.c_str() + 9);
+        else if (a.rfind("--drop=", 0) == 0 && a.find(',') != std::string::npos)
+            drops.push_back({a.substr(7, a.find(',') - 7), a.substr(a.find(',') + 1)});
+        else if (a.rfind("--set=", 0) == 0 && a.find('=', 6) != std::string::npos)
+            sets.push_back({a.substr(6, a.find('=', 6) - 6), a.substr(a.find('=', 6) + 1)});
+        else return fail("unknown argument " + a);
+    }
     Desktop d;
     std::string why;
     if (!read_desktop(argv[1], d, why)) return fail(why);
@@ -521,6 +533,14 @@ int main(int argc, char** argv) {
     std::printf("%s: %zu machines, %zu cables, %zu silent inputs, speakers %zu, decoders %zu\n", b.bench.identity.c_str(),
                 b.bench.machines.size(), b.bench.cables.size(), b.made.inputs.size(), b.speakers.size(), b.decoder.size());
     const std::uint64_t S = b.bench.frame;
+    for (const auto& [placement, path] : drops)
+        std::printf("drop on %s: %s\n", placement.c_str(), load_file(b, d, placement, path).c_str());
+    for (const auto& [name, value] : sets) {
+        const auto slash = name.find('/');
+        if (slash == std::string::npos) return fail("--set wants <placement>/<column>: " + name);
+        if (!write_setting(b, name.substr(0, slash), name.substr(slash + 1), std::strtod(value.c_str(), nullptr)))
+            return fail("no setting " + name);
+    }
 
     if (headless_frames > 0) {
         // the connections without a window: run N frames as the sound card would pull them, and report the sound
