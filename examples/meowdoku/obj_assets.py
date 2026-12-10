@@ -259,6 +259,8 @@ class Store:
     def put(self, value, account_id):
         if account_id is None:
             raise AssetError('Log in to add an OBJ asset', 401)
+        if isinstance(value, dict) and 'studio_part' in value:
+            value = studio_part_source(value)
         if not isinstance(value, dict) or set(value) not in ({'name', 'obj'}, {'name', 'obj', 'mtl'}):
             raise AssetError('Expected name, obj and optional mtl text')
         if not isinstance(value['name'], str) or not 1 <= len(value['name'].strip()) <= 80:
@@ -343,3 +345,35 @@ def subject_packet(asset, shell):
     packed = np.empty(len(positions), dtype=[('positions', '<f4', (9,)), ('normals', '<f4', (9,)), ('id', '<u4')])
     packed['positions'], packed['normals'], packed['id'] = positions, normals, shell
     return packed
+
+
+def _engine_toy():
+    """engine_toy beside this repository (web_export's rule), or ENGINE_TOY_ROOT."""
+    import sys
+    root = (Path(os.environ["ENGINE_TOY_ROOT"]).resolve() if os.environ.get("ENGINE_TOY_ROOT")
+            else Path(__file__).resolve().parents[3] / "engine_toy")
+    if str(root) not in sys.path:
+        sys.path.append(str(root))
+    return root
+
+
+def studio_part_source(value):
+    """{name, studio_part, yaw_deg?} -> {name, obj, mtl}: an engine_toy machine as an OBJ source.
+
+    The part is one of studio_parts.studio_part_catalog()'s parts or instruments (the same catalogue
+    web_export gives Studio); engine_toy/machine_obj.py writes it, one group per body, each named
+    by its Studio catalogue material. The result is stored like any uploaded OBJ."""
+    if set(value) - {'name', 'studio_part', 'yaw_deg'} or not isinstance(value.get('studio_part'), str):
+        raise AssetError('Expected name, studio_part and optional yaw_deg')
+    yaw = value.get('yaw_deg', 0.0)
+    if isinstance(yaw, bool) or not isinstance(yaw, (int, float)) or not math.isfinite(yaw) or abs(yaw) > 360:
+        raise AssetError('yaw_deg must be a finite angle within one turn')
+    _engine_toy()
+    import machine_obj
+    from studio_parts import studio_part_catalog
+    catalog = studio_part_catalog()
+    entries = {entry['key']: entry for entry in [*catalog['parts'], *catalog.get('instruments', [])]}
+    if value['studio_part'] not in entries:
+        raise AssetError('No such Studio part', 404)
+    obj, mtl = machine_obj.part_obj(entries[value['studio_part']], float(yaw))
+    return {'name': value.get('name'), 'obj': obj, 'mtl': mtl}

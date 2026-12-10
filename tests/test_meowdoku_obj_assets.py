@@ -266,3 +266,24 @@ catch(error){console.log(error.message);}
         obj_assets.subject_ids(asset, design, {'glass': 0})
     with pytest.raises(obj_assets.AssetError):
         obj_assets.subject_ids(asset, {**design, 'material_mode': 'mtl'}, index)
+
+
+def test_an_engine_toy_part_becomes_an_owned_obj_source(library, monkeypatch):
+    """POST /api/obj_assets {name, studio_part}: the server writes the machine with engine_toy's machine_obj."""
+    engine_toy = Path(os.environ.get('ENGINE_TOY_ROOT', ROOT.parent / 'engine_toy'))
+    if not (engine_toy / 'machine_obj.py').exists():
+        pytest.skip('engine_toy/machine_obj.py is not beside this checkout; set ENGINE_TOY_ROOT')
+    monkeypatch.setenv('ENGINE_TOY_ROOT', str(engine_toy))
+    store, alice, bob = library
+    digest = store.put({'name': 'Lab scope', 'studio_part': 'crt-oscilloscope', 'yaw_deg': 180}, alice)['digest']
+    geometry = store.get(digest, alice)['geometry']
+    assert 'metal_aluminum' in geometry['material_names'] and len(geometry['material_ids']) > 1000
+    assert store.source(digest, alice).startswith(b'mtllib crt-oscilloscope.mtl')
+    with pytest.raises(obj_assets.AssetError):
+        store.get(digest, bob)
+    with pytest.raises(obj_assets.AssetError, match='No such Studio part'):
+        store.put({'name': 'Nothing', 'studio_part': 'no-such-part'}, alice)
+    with pytest.raises(obj_assets.AssetError, match='yaw_deg'):
+        store.put({'name': 'Lab scope', 'studio_part': 'crt-oscilloscope', 'yaw_deg': float('nan')}, alice)
+    with pytest.raises(obj_assets.AssetError):
+        store.put({'name': 'Lab scope', 'studio_part': 'crt-oscilloscope', 'obj': 'v 0 0 0'}, alice)
