@@ -179,11 +179,12 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-role=label]{display:flex;align-items:center;justify-content:center;color:#f2eee6;overflow:hidden;
   text-align:center;pointer-events:none;white-space:nowrap}
 .mp-node[data-role=label] span{font:600 72cqh/1 system-ui,sans-serif;letter-spacing:.02em;overflow:hidden;text-overflow:ellipsis;max-width:100%}
-.mp-node[data-role=readout]{display:flex;align-items:center;justify-content:flex-end;padding:0 6%;
+.mp-node[data-role=readout]{display:flex;align-items:center;justify-content:flex-end;
   background:linear-gradient(#a9b49a,#97a387);color:#1e241a;white-space:pre;
   border-radius:2px;box-shadow:inset 0 0 6px rgba(0,0,0,.45);pointer-events:none;overflow:hidden}
 .mp-node[data-role=readout] span{font:700 calc(var(--mp-fit) * 100cqh)/1 "Consolas","DejaVu Sans Mono",monospace}
 .mp-node[data-role=readout] small{font:600 calc(var(--mp-fit) * 40cqh)/1 system-ui,sans-serif;margin-left:.3em;align-self:flex-end;padding-bottom:14cqh}
+.mp-node[data-role=readout] > :last-child{margin-right:6cqw}
 .mp-node[data-role=media] .mp-medium{position:absolute;left:8%;bottom:8%;font:22cqh/1 system-ui;color:#2a2620;white-space:nowrap;overflow:hidden;max-width:84%}
 .mp-node[data-role=screen]{border-radius:6px;pointer-events:none}.mp-node[data-role=screen] canvas{width:100%;height:100%;border-radius:6px}
 .mp-node[data-role=driver]{border-radius:50%;pointer-events:none;box-shadow:0 0 0 1px rgba(255,210,79,.0);transition:transform 40ms linear}
