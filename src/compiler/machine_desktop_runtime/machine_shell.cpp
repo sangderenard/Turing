@@ -1140,7 +1140,7 @@ void draw_zoom(Ui& ui, const DocView& v, int ww, int wh, float unit) {
         if (s.of == n->id && s.view == v.name) {
             x0 = std::min(x0, s.x0); y0 = std::min(y0, s.y0); x1 = std::max(x1, s.x1); y1 = std::max(y1, s.y1);
         }
-    const float margin = 16 * unit, W = std::min(0.46f * ww, 560 * unit), H = 0.75f * W;
+    const float margin = 12 * unit, W = std::min(0.24f * ww, 280 * unit), H = 0.75f * W;
     const float px = 0.5f * (x0 + x1) > 0.5f * v.width ? margin : ww - margin - W, py = wh - margin - H;
     const float rw = std::max(x1 - x0, 1.0f) * 1.8f, rh = std::max(y1 - y0, 1.0f) * 1.8f;
     Fit z;

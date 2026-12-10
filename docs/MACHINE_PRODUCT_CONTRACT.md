@@ -151,8 +151,8 @@ A view is target-neutral: the web lowers it to HTML over the picture; a GL
 host draws the picture as a texture and the regions as hit areas and overlays.
 
 **The zoom.** While a control is in use (dragged, its turn pad open, hovered
-or focused) both hosts show a large live copy of its view in the bottom
-corner away from it, framed on the control and the shaders that name or show
+or focused) both hosts show a small live copy of its view tucked into the
+bottom corner away from it (a quarter of the width, at most 280 points), framed on the control and the shaders that name or show
 its state (its label, its switch pointer), with a margin of 0.8 of that box.
 The copy is the same projection at the zoom's scale: the web page projects
 each view twice and `present()` paints both; the shell calls `draw_view` with
