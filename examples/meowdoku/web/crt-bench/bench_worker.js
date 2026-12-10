@@ -93,6 +93,7 @@ function apply(m) {
     if (m.type === "wire") host.wire(m.edges, m.ports);
     else if (m.type === "screen") host.screen = m.port;
     else if (m.type === "audio") host.playInto(m.placement, m.channel, m.port);
+    else if (m.type === "audio-off") host.stopPlaying();
     else if (m.type === "set") set(m.name, m.value);
     else if (m.type === "media") host?.processes.get(m.placement)?.load(m.name, m.medium);
   } catch (err) { fail(err); }

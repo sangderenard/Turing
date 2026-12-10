@@ -31,7 +31,13 @@ export class Host {
     this.due = new Map();            // terminal -> next frame time (ms)
     this.frames = new Map(placements.map(p => [p, 0])); this.total = new Map(placements.map(p => [p, 0]));
     this.busyMs = 0; this.scheduled = false; this.displayAt = 0;
+    // run again as soon as the thread is free: a message to itself, not
+    // setTimeout(0), which browsers hold back 4 ms once it repeats
+    this.tick = new MessageChannel();
+    this.tick.port1.onmessage = () => this.pump();
   }
+
+  close() { this.tick.port1.close(); this.tick.port2.close(); }
 
   // `edges` every edge with an end here; `ports` {edgeId: MessagePort} for
   // those whose other end is elsewhere. Packets in flight are dropped.
@@ -70,6 +76,14 @@ export class Host {
     sinks[channel] = { port, credits: AUDIO_CAPACITY };
     port.onmessage = ({ data }) => { if (data.credit) { sinks[channel].credits += data.credit; this.schedule(); } };
     this.audio.set(placement, sinks);
+    this.schedule();
+  }
+
+  // the computer's speakers stopped taking frames (the audio context was
+  // suspended or closed): the speakers go back to the clock
+  stopPlaying() {
+    for (const sinks of this.audio.values()) for (const s of Object.values(sinks)) s.port.onmessage = null;
+    this.audio.clear();
     this.schedule();
   }
 
@@ -135,6 +149,6 @@ export class Host {
   schedule() {
     if (this.scheduled) return;
     this.scheduled = true;
-    setTimeout(() => this.pump(), 0);
+    this.tick.port2.postMessage(0);
   }
 }

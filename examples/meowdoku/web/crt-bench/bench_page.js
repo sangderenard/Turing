@@ -25,7 +25,8 @@ export async function attach(page) {
   const placements = Object.keys(pkg.instances);
   const cost = p => pkg.steps.filter(s => s.placement === p && s.run !== "texel")
     .reduce((n, s) => n + (s.run === "frame" ? 4 : 1), 0);
-  const threads = Math.max(1, Math.min(placements.length, (navigator.hardwareConcurrency || 4) - 2));
+  const asked = Number(new URLSearchParams(location.search).get("threads"));
+  const threads = Math.max(1, Math.min(placements.length, asked || Math.max(2, (navigator.hardwareConcurrency || 4) - 2)));
   const shares = Array.from({ length: threads }, () => ({ placements: [], load: 0 }));
   for (const p of [...placements].sort((a, b) => cost(b) - cost(a))) {
     const share = shares.reduce((a, b) => (b.load < a.load ? b : a));
@@ -85,23 +86,38 @@ export async function attach(page) {
     } else if (m.type === "error") page.status(`thread: ${m.message.split("\n")[0]}`);
   };
 
-  // the speakers: started on the first touch; each channel's frames go
-  // straight from its speaker's thread to the worklet, which paces them
-  let context = null;
-  const start = async () => {
-    if (context) return;
-    context = new AudioContext({ sampleRate: RATE });
-    await context.audioWorklet.addModule(new URL("bench_audio.js", import.meta.url));
-    const out = new AudioWorkletNode(context, "bench-out", { outputChannelCount: [2] });
-    out.connect(context.destination);
+  // the speakers: started on the first touch. Only while the audio context
+  // is running does it pace the speakers (each channel's frames straight
+  // from its speaker's thread to the worklet, a credit back per frame
+  // played); suspended or closed, they go back to the clock, so a sound
+  // card that stops pulling never stalls the bench.
+  let context = null, out = null, playing = false;
+  const connect = () => {
+    const running = context.state === "running";
+    if (running === playing) return;
+    playing = running;
+    if (!running) { for (const h of hosts) h.worker.postMessage({ type: "audio-off" }); return; }
     for (const a of pkg.audio) {
       const placement = a.column.split("__")[0], ch = new MessageChannel();
       out.port.postMessage({ channel: a.channel, port: ch.port2, gain: 1 }, [ch.port2]);
       hostOf.get(placement).worker.postMessage({ type: "audio", placement, channel: a.channel, port: ch.port1 }, [ch.port1]);
     }
   };
-  document.addEventListener("pointerdown", start, { once: true });
-  document.addEventListener("keydown", start, { once: true });
+  const start = async () => {
+    try {
+      if (!context) {
+        context = new AudioContext({ sampleRate: RATE });
+        await context.audioWorklet.addModule(new URL("bench_audio.js", import.meta.url));
+        out = new AudioWorkletNode(context, "bench-out", { outputChannelCount: [2] });
+        out.connect(context.destination);
+        context.onstatechange = connect;
+      }
+      if (context.state === "suspended") await context.resume();
+      connect();
+    } catch (err) { page.status(`audio: ${err.message}`); }
+  };
+  document.addEventListener("pointerdown", start);
+  document.addEventListener("keydown", start);
 
   // a loaded floppy: decoded here, its samples or pixels sent to the laws
   const decode = async (file, kind) => {

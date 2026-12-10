@@ -10,6 +10,7 @@ class BenchOut extends AudioWorkletProcessor {
     this.gain = 1;
     this.port.onmessage = ({ data }) => {
       if (data.port) {
+        if (this.channels[data.channel]) this.channels[data.channel].port.close();
         const ch = { queue: [], at: 0, port: data.port };
         data.port.onmessage = ({ data: f }) => { if (f.samples) ch.queue.push(f.samples); };
         this.channels[data.channel] = ch;
