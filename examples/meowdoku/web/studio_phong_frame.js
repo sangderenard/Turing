@@ -25,6 +25,7 @@ import {withSceneCategory} from './marble_field_categories.js';
 import {chaseViewMatrix} from './marble_chase_camera.js';
 import {shiftedProjection} from './marble_camera_movements.js';
 import {OBJECT_CENTER} from './marble_photo.js';
+import {machinePageCamera,machinePageLayout} from './studio_machine_page.js';
 
 const identity=()=>new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
 function multiply(a,b){const o=new Float32Array(16);
@@ -41,7 +42,10 @@ function perspective(aspect,fovDegrees,far,near){
 // gl: a WebGL2 context sized width x height. shaders: the page's vertex and
 // fragment sources. prepared: prepareObjectSnapshot's result for settings.object.
 // importedScene: the agent's resolved product-stage scene, or null.
-export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,camera,importedScene=null,width,height,exposureStops=0}){
+// machinePage: {page, camera (the settings record's, with its photographic
+// lens and back)} to photograph the imported machine for a web interface
+// (studio_machine_page.js): the camera is solved, and the crop and regions returned.
+export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,camera,importedScene=null,width,height,exposureStops=0,machinePage=null}){
   const G=createStudioPhongGl(gl),opticsParts=opticsCatalogue(assets.lightTableParts);
   const source=shaders.fragment.replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
   const P=G.program(shaders.vertex,source);
@@ -119,6 +123,13 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
 
   // The photographic camera: metres about OBJECT_CENTER, in Studio units.
   const studio=m=>m.map((v,i)=>(v-OBJECT_CENTER[i])/subject.unitM);
+  let solved=null;
+  if(machinePage){
+    if(!importedScene)throw new Error('A machine page photographs an imported product-stage scene');
+    solved=machinePageCamera({camera:machinePage.camera,scene:importedScene,unitM:subject.unitM,objectCenter:OBJECT_CENTER,
+      aspect:width/height,page:machinePage.page});
+    camera=solved.camera;
+  }
   const eye=studio(camera.eye_m),target=studio(camera.target_m);
   const view=chaseViewMatrix({eye,target});
   const clip=studioCameraClip(subject,Math.hypot(...eye.map((v,i)=>v-target[i])),room,target);
@@ -141,6 +152,15 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
     sceneGlass:sceneGlass.count>0,liveRays:false,atmosphere:{sigma:0,albedo:0,g:0,previewGain:0},ribbonEye:eye,nativeBeamSegments:[]});
   pass.drawScene();
   gl.finish();
-  return {lights:registeredFixtures.length,triangles:[tableSet,standSet,shopSet,importedSet,subjectInterior,subjectGlass]
+  let page=null;
+  if(machinePage){
+    const PV=multiply(cameraProjection,view);
+    const project=p=>{const v=[0,0,0,0];for(let r=0;r<4;r++)v[r]=PV[r]*p[0]+PV[4+r]*p[1]+PV[8+r]*p[2]+PV[12+r];
+      return [(v[0]/v[3]+1)/2*width,(1-v[1]/v[3])/2*height];};
+    page={...machinePageLayout({project,scene:importedScene,page:machinePage.page,width,height}),
+      camera:{eye_m:camera.eye_m,distance_m:solved.distance_m,shift:solved.shift,fov_degrees:camera.fov_degrees,
+        focal_length_m:camera.focal_length_m,camera_back:camera.camera_back??null}};
+  }
+  return {machinePage:page,lights:registeredFixtures.length,triangles:[tableSet,standSet,shopSet,importedSet,subjectInterior,subjectGlass]
     .reduce((n,set)=>n+set.opaque.length+set.transparent.length,0)};
 }

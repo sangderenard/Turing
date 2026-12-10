@@ -297,3 +297,49 @@ def test_a_phong_picture_is_a_png_product_and_never_a_ray_job(service):
     with pytest.raises(studio_pictures.PictureError):
         service.product_file(8, entry.id, "picture.png")
     assert service.photo_jobs.calls == []
+
+
+def test_a_machine_page_takes_its_regions_from_the_machine_never_the_caller(tmp_path, monkeypatch):
+    from meowdoku import obj_assets
+    digest = 'd' * 64
+    library = Library({digest: {'digest': digest, 'source_sha256': 'e' * 64, 'geometry': 'scene'}})
+    asked = []
+
+    def regions(machine, source_sha256):
+        asked.append((machine, source_sha256))
+        if machine["studio_part"] != "crt-oscilloscope":
+            raise obj_assets.AssetError('The scene asset is not this Studio part at this turn', 409)
+        return {"regions": [{"id": "knob", "role": "control", "points_m": [[0, 0, 0]]}],
+                "obj_bounds_m": {"min": [0, 0, 0], "max": [1, 1, 1]}}
+    monkeypatch.setattr(obj_assets, "studio_part_regions", regions)
+    made = studio_pictures.StudioPictures(port=1, prefix="studio.product", products=Products(None), store_dir=tmp_path,
+                                          photo_jobs=Recorder(), saved_objects_for=lambda account: account,
+                                          claim=lambda account, digest: None, obj_assets=library, connect=refuse,
+                                          log=lambda text: None)
+    try:
+        settings = {"lighting": {}, "camera": {}, "scene": {"source_asset": digest, "width": 1, "placement": "place",
+                                                            "material_mode": "studio-catalogue"}}
+        page = {"machine": {"studio_part": "crt-oscilloscope"}, "oblique": [0.2, 0.2]}
+        receipt = made.submit(7, ["account:7"], lambda: True, {"request_id": "page", "settings": settings,
+                                                                "phong": {"width": 64, "height": 48, "machine_page": page}})
+        entry = made.entries[receipt["compute_id"]]
+        assert entry.request["phong"]["machine_page"] == {"oblique": [0.2, 0.2], **regions(page["machine"], 'e' * 64)}
+        assert asked[0] == ({"studio_part": "crt-oscilloscope"}, 'e' * 64)
+        for bad, status in (({**page, "regions": []}, 400), ({"oblique": [0, 0]}, 400),
+                            ({"machine": {"studio_part": "other"}}, 409)):
+            with pytest.raises(studio_pictures.PictureError) as refused:
+                made.submit(7, ["account:7"], lambda: True, {"request_id": "bad", "settings": settings,
+                                                             "phong": {"width": 64, "height": 48, "machine_page": bad}})
+            assert refused.value.status == status
+        raw = b"\x89PNG\r\n\x1a\nbytes"
+        layout = {"width": 60, "height": 40, "crop": {"x": 2, "y": 4, "width": 60, "height": 40}, "camera": {},
+                  "regions": [{"id": "knob", "role": "control", "box_px": [1, 2, 3, 4]}]}
+        product = {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(raw).hexdigest(),
+                   "blob": base64.b64encode(raw).decode(), "machine_page": layout}
+        entry.result = made._phong_commit(entry, product)
+        entry.end("committed")
+        assert entry.result["machine_page_url"] == f"/api/compute/requests/{entry.id}/files/machine_page.json"
+        assert made.product_file(7, entry.id, "picture.png") == raw
+        assert json.loads(made.product_file(7, entry.id, "machine_page.json")) == layout
+    finally:
+        made.close()
