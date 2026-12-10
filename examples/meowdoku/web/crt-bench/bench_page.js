@@ -66,26 +66,30 @@ export async function attach(page) {
   let drawn = "";
   const speed = new Map();
   let context = null;
+  // a problem stays on the status line, after the speeds, for 8 s
+  let notice = "", noticeUntil = 0;
+  const say = text => { notice = text; noticeUntil = performance.now() + 8000; report(); };
   const report = () => {
     const laws = [...speed.values()];
     const worst = laws.length ? Math.min(...laws.map(s => s.realtime)) : 0;
     const busy = laws.length ? Math.max(...laws.map(s => s.busy)) : 0;
     const sound = !context ? "sound: touch the page" : `sound ${context.state} at ${context.sampleRate} Hz`;
-    page.status(`${hosts.length} threads · laws ${(100 * worst).toFixed(0)}% of real time · busiest thread ${(100 * busy).toFixed(0)}% · ${drawn} · ${sound}`);
+    const problem = performance.now() < noticeUntil ? ` · ${notice}` : "";
+    page.status(`${hosts.length} threads · laws ${(100 * worst).toFixed(0)}% of real time · busiest thread ${(100 * busy).toFixed(0)}% · ${drawn} · ${sound}${problem}`);
   };
   draw.onmessage = ({ data: m }) => {
     if (m.type === "ready" && canvas) { canvas.width = canvas.height = m.grid; g.fillStyle = "#000"; g.fillRect(0, 0, m.grid, m.grid); }
     else if (m.type === "frame" && m.rect) {
       g.putImageData(new ImageData(m.rect.rgba, m.rect.w, m.rect.h), m.rect.x, m.rect.y);
       drawn = `draw ${m.ms.toFixed(0)} ms · dropped ${m.dropped}`;
-    } else if (m.type === "error") page.status(`draw: ${m.message.split("\n")[0]}`);
+    } else if (m.type === "error") say(`draw: ${m.message.split("\n")[0]}`);
   };
   for (const h of hosts) h.worker.onmessage = ({ data: m }) => {
     if (m.type === "displays") { Object.assign(page.bench.settings, m.values); page.present(); }
     else if (m.type === "stats") {
       const slowest = Math.min(...Object.values(m.frames)) * m.frame / RATE / m.seconds;
       speed.set(h, { realtime: slowest, busy: m.busy }); report();
-    } else if (m.type === "error") page.status(`thread: ${m.message.split("\n")[0]}`);
+    } else if (m.type === "error") say(`thread: ${m.message.split("\n")[0]}`);
   };
 
   // the speakers: started on the first touch. Only while the audio context
@@ -123,8 +127,8 @@ export async function attach(page) {
         });
       }
       if (context.state !== "running") context.resume().catch(() => {});
-      ready.then(() => { connect(); report(); }, err => page.status(`audio: ${err.message}`));
-    } catch (err) { page.status(`audio: ${err.message}`); }
+      ready.then(() => { connect(); report(); }, err => say(`audio: ${err.message}`));
+    } catch (err) { say(`audio: ${err.message}`); }
   };
   for (const type of ["pointerdown", "pointerup", "touchend", "click", "keydown"]) document.addEventListener(type, start);
 
@@ -151,6 +155,7 @@ export async function attach(page) {
     const spec = pkg.media[name];
     if (!spec || !source) return;
     const current = chosen.begin(name);
+    const label = () => source?.name || pkg.media[name].setting || name;   // a file's name, else the drive's
     const old = videos.get(name);
     if (old) { old.pause(); URL.revokeObjectURL(old.src); videos.delete(name); }
     try {
@@ -177,7 +182,9 @@ export async function attach(page) {
         if (!current()) return;
         send(spec, name, luminance(bitmap, bitmap.width, bitmap.height));
       }
-    } catch (err) { page.status(`${file.name}: ${err.message}`); }
+    } catch (err) {
+      if (current()) say(`${label()}: ${err?.message || err}`);   // a superseded load reports nothing
+    }
   };
   for (const [name, url] of Object.entries(pkg.initial_media || {})) {
     loadMedium(name, fetch(url).then(r => r.blob()));
