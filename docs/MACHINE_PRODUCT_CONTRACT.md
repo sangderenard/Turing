@@ -177,7 +177,7 @@ origin's network and kinds with each stage's compiled Wasm (`stages/`). Host:
 workers as threads, MessageChannels as FIFOs across them, an audio worklet as
 the device.
 
-### 2.2 `desktop` (contract; the host is the next work)
+### 2.2 `desktop`
 
 `execution.kind = "machine-desktop-host"`: one native program. It links the
 Nodus engine statically (`canvas_tables_static`, `nodus_runtime`,
@@ -263,8 +263,9 @@ frames, the preamp outputs exactly, every landing column within 7.8e-16
 relative, at 12.8x to 18.8x real time on one thread.
 
 **Media and lookups** (owner, 2026-12-10: media load whole into memory). A
-medium is loaded whole into a Nodus tensor (image `[height, width]` of
-luminance, audio `[channels, samples]`, float32 as the web holds them); the
+medium is loaded whole into a Nodus tensor (image `[channels, height, width]`,
+its channels R, G, B and alpha, each lookup reading one; audio
+`[channels, samples]`; float32 as the web holds them); the
 machine's field for the medium (`uint64`) holds its handle, so any size loads
 without changing the class. A lookup is a declaration on the first sample
 stage's law row (`CpuLawLookup`, `cpu_fabric_dispatch_tool.h`): before each
@@ -290,10 +291,42 @@ sample by sample (the web) gives the same values when no stage reads a later
 stage's output of the same frame: checked for every kind of the CRT bench
 2026-12-10 (none does). A kind that did would need its state pair instead.
 
-Open before the host can be generated:
+**The shell.** `src/compiler/machine_desktop_runtime/machine_shell.cpp` is the
+program; it builds in the Nodus tree as a host (`-DNODUS_HOSTS=<that
+directory>`), so it links that tree's engine, SDL3 and OpenGL.
+`src/compiler/machine_desktop_target.py` writes what it reads from the origin
+alone: the bench (`tools/build_machine_bench.py`), the views' photographs, the
+host's exec-row declarations and `<identity>.desktop.txt`
+(`nodus.machine-desktop.v1`). The shell:
 
-- **decoding** a file into a medium is the host's (the web decodes in the
-  page); the bench names its starting media by file.
+- runs the bench canvas with every machine table in exec mode Free;
+- decodes media through Nodus's own exec rows (`exec_row.h`, the host's
+  declarations: FFmpeg reading the file on stdin, writing raw float32 or RGBA
+  on stdout), each a table of the same canvas with a port in and a port out.
+  A picture becomes `[4, lines, pixels]`, its channels R, G, B and alpha
+  (the frame store's lookups read one channel each), a sound stereo
+  `[channels, samples]` at the bench's rate; its handle goes into the
+  machine's medium field, the rate field and the field its loading sets (the
+  sound's length) are written as the web's loading writes them. The bench's
+  starting media and the views' photographs go through the same decoder;
+- turns a control by writing its machine's field (every element), with the
+  page's rule: a knob adds or multiplies by its step per detent, a switch
+  steps through its positions;
+- feeds silence to every input no cable reaches, plays the speakers' audio
+  ports through SDL, and runs the bench only as far ahead of the sound card as
+  a few frames;
+- shows the view's photograph letterboxed, its regions the click routes
+  (Tab: the other side; a dropped file goes to the drive under the pointer).
+
+Open:
+
+- **colour tubes**: a screen of its own, one deflection and three guns (the
+  raster generator's Z R, Z G and Z B, or a colour vector source's), its
+  phosphor stage evaluated per shadow-mask hole (one sample per triad dot,
+  the mask blocking every other beam position) rather than on a dense grid,
+  so its cost goes with the mask's hole count.
+- **a keyer**: the compositor the video signal's KEY wire is for (fill and
+  key over a background).
 - **the screen's draw** on the desktop: the texel and phosphor stages as
   compute (GLSL) or CPU law rows, and the phosphor presented as a texture in
   the view's screen region.

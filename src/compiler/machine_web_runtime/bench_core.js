@@ -302,7 +302,8 @@ export class Process {
     if (px < 0 || ln < 0 || px >= gw || ln >= gh) return 0;
     const x = Math.min(m.width - 1, Math.floor(((px + 0.5) / gw) * m.width));
     const y = Math.min(m.height - 1, Math.floor(((ln + 0.5) / gh) * m.height));
-    return m.lum[y * m.width + x];
+    const ch = m.channels[Math.min(l.channel || 0, m.channels.length - 1)];
+    return ch[y * m.width + x];
   }
 
   // One frame. `packets` {edgeId: Float64Array} holds one packet of every

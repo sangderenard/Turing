@@ -55,7 +55,9 @@ console.log(`canvas: ${canvasCables(pkg, canvasText).length} cables are its edge
 const ids = es => es.map(e => `${e.id}${e.primed ? "*" : ""}`).sort().join(" ");
 if (ids(fromCanvas) !== ids(edges)) fail(`the canvas's network differs from the page's:\n${ids(fromCanvas)}\n${ids(edges)}`);
 console.log(`canvas: ${fromCanvas.length} FIFOs between ${Object.keys(pkg.instances).length} modules, as the page wires them`);
-const card = { kind: "image", width: 4, height: 4, lum: new Float32Array(16).fill(1) };
+const tone = { kind: "audio", rate: 48000, channels: [0, 1].map(c =>
+  Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(2 * Math.PI * (440 + 110 * c) * i / 48000))) };
+const card = { kind: "image", width: 4, height: 4, channels: [0, 1, 2, 3].map(() => new Float32Array(16).fill(1)) };
 console.log(`${Object.keys(pkg.compiled).length} stages; ${Object.keys(pkg.instances).length} processes; ${edges.length} edges`,
   `(${edges.filter(e => e.primed).length} primed)`);
 
@@ -77,7 +79,10 @@ async function run(groups, { off = [], cycle = false } = {}) {
     if (!h.processes.has(p) || typeof v !== "number") continue;
     if (c === "power") h.power(p, v >= 0.5); else h.set(p, c, v);
   }
-  hostOf.get("raster").load("raster", "raster/frame_store", card);
+  hostOf.get("sampler").load("sampler", "sampler/frame_store", card);
+  // a sound on the sampler's floppy, playing: the speakers' source
+  hostOf.get("sampler").load("sampler", "sampler/sample", tone);
+  hostOf.get("sampler").set("sampler", "play", 1);
   if (cycle) for (const [p, h] of hostOf) { h.power(p, false); h.power(p, true); }
   for (const p of off) hostOf.get(p).power(p, false);
   const plan = new Map(hosts.map(h => [h, { edges: [], ports: {} }]));
@@ -115,15 +120,19 @@ console.log(`one host and a host per machine (${all.length}): identical landings
 
 // power: switched off and on again, every machine runs as before (built
 // afresh with what it was given); the scope switched off, the network runs
-// on with its beam off and the speakers it feeds silent
+// on with its beam off; the machine feeding the speakers switched off, they
+// go silent
 const cycled = await run([all], { cycle: true });
 if (!same(one.hits, cycled.hits)) fail("a power cycle changes the screen");
 for (const ch of Object.keys(one.audio)) if (!same(one.audio[ch], cycled.audio[ch])) fail(`a power cycle changes speaker ${ch}`);
 const dark = await run([all], { off: [sc.placement] });
 if (dark.hits.length !== one.hits.length) fail("the scope switched off stopped the network");
 if (dark.hits.some(h => h.some(v => v !== 0))) fail("the scope switched off still lands a beam");
-if (Object.values(dark.audio).some(fs => fs.some(f => f.some(v => v !== 0)))) fail("the scope switched off still drives the speakers");
-console.log("power: a cycled bench runs as before; the scope off, its beam and the speakers it feeds go quiet");
+const speakers = new Set(pkg.audio.map(a => a.column.split("__")[0]));   // "<placement>__<column>"
+const feeder = edges.find(e => speakers.has(e.to.placement))?.from.placement;
+const mute = await run([all], { off: [feeder] });
+if (Object.values(mute.audio).some(fs => fs.some(f => f.some(v => v !== 0)))) fail(`${feeder} switched off still drives the speakers`);
+console.log(`power: a cycled bench runs as before; the scope off, its beam goes; ${feeder} off, the speakers it feeds go quiet`);
 
 // what it does: the beam lands and moves; the speakers sound
 const scope = new Scope(await loadStages(sc.manifest, bytes), sc.manifest, sc.panel, rate);

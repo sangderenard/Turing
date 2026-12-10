@@ -22,7 +22,8 @@ rows that read and write it need, in a frame of ``S`` samples:
 * a parameter holds 1, or ``S`` when a frame stage reads it (a frame stage reads every column ``S`` wide): the
   host writes a setting into all of its values;
 * a lookup's medium (``uint64``) holds 1: the handle of a Nodus tensor the host loads the whole medium into
-  (image ``[height, width]`` luminance, audio ``[channels, samples]``), 0 for none; an audio medium's sample
+  (image ``[channels, height, width]``, its channels R, G, B and alpha, 0 .. 1; audio
+  ``[channels, samples]``), 0 for none; an audio medium's sample
   rate is the field ``<medium>_rate``. A lookup's target holds ``S``: the row writes it before each step.
 
 ``<kind>.machine-table.txt`` -- the table (``nodus.machine-table.v1``)::
@@ -36,7 +37,7 @@ rows that read and write it need, in a frame of ``S`` samples:
     bind <stage> <column> <field>                 a stage column read from another field
     input <socket> <field>                        one Input row each, in this order
     previous <field> <of>                         field[k] = of[k - 1], field[S] the carry
-    lookup <stage> image <target> <medium> <pixel> <line> <pixels> <lines>
+    lookup <stage> image <target> <medium> <channel> <pixel> <line> <pixels> <lines>
     lookup <stage> audio <target> <medium> <channel> <time> <rate field>
                                                   read before each step of the stage (the first sample stage)
     output <name> <field>                         sockets, then "screen.<column>" for each landing column, then
@@ -170,7 +171,8 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
             grid = [alias.get(c, c) for c in lk["grid"]]
             for column in (*at, *grid):
                 need(column, 1, "float64")
-            lines_lookup.append(f"lookup {first} image {target} {medium} {' '.join(at)} {' '.join(grid)}")
+            lines_lookup.append(f"lookup {first} image {target} {medium} {int(lk.get('channel', 0))} "
+                                f"{' '.join(at)} {' '.join(grid)}")
         elif lk["kind"] == "audio":
             rate_field = f"{medium}_rate"
             for column in (*at, rate_field):

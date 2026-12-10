@@ -138,18 +138,21 @@ export async function attach(page) {
   // A sound floppy takes an audio file or a video's soundtrack; a picture
   // floppy takes an image, or a video, which plays into the frame store
   // about ten frames a second for as long as it stays loaded.
-  const luminance = (source, sw, sh) => {
+  // a picture's channels R, G, B and alpha, each 0 .. 1 (an image without
+  // alpha is opaque), as the frame store's lookups read them by channel
+  const picture = (source, sw, sh) => {
     const scale = Math.min(1, 256 / Math.max(sw, sh));
     const w = Math.max(1, Math.round(sw * scale)), h = Math.max(1, Math.round(sh * scale));
     const c = new OffscreenCanvas(w, h), x = c.getContext("2d", { willReadFrequently: true });
     x.drawImage(source, 0, 0, w, h);
-    const rgba = x.getImageData(0, 0, w, h).data, lum = new Float32Array(w * h);
-    for (let i = 0; i < w * h; i++) lum[i] = (0.2126 * rgba[4 * i] + 0.7152 * rgba[4 * i + 1] + 0.0722 * rgba[4 * i + 2]) / 255;
-    return { kind: "image", width: w, height: h, lum };
+    const rgba = x.getImageData(0, 0, w, h).data;
+    const channels = [0, 1, 2, 3].map(() => new Float32Array(w * h));
+    for (let i = 0; i < w * h; i++) for (let k = 0; k < 4; k++) channels[k][i] = rgba[4 * i + k] / 255;
+    return { kind: "image", width: w, height: h, channels };
   };
   const videos = new Map();          // medium name -> the video playing into it
   const send = (spec, name, medium) =>
-    hostOf.get(spec.placement).worker.postMessage({ type: "media", placement: spec.placement, name, medium }, [medium.lum?.buffer].filter(Boolean));
+    hostOf.get(spec.placement).worker.postMessage({ type: "media", placement: spec.placement, name, medium }, medium.kind === "image" ? medium.channels.map(c => c.buffer) : []);
   // `source` is a file, or a promise of one (the initial media's fetch): the
   // selection begins at once, so a choice made while it loads wins
   const chosen = selections();
@@ -175,14 +178,14 @@ export async function attach(page) {
         if (!current()) { video.pause(); URL.revokeObjectURL(video.src); return; }
         const grab = () => {
           if (!current() || videos.get(name) !== video) return;
-          if (video.videoWidth) send(spec, name, luminance(video, video.videoWidth, video.videoHeight));
+          if (video.videoWidth) send(spec, name, picture(video, video.videoWidth, video.videoHeight));
           setTimeout(grab, 100);
         };
         grab();
       } else {
         const bitmap = await createImageBitmap(file);
         if (!current()) return;
-        send(spec, name, luminance(bitmap, bitmap.width, bitmap.height));
+        send(spec, name, picture(bitmap, bitmap.width, bitmap.height));
       }
     } catch (err) {
       if (current()) say(`${label()}: ${err?.message || err}`);   // a superseded load reports nothing
@@ -200,7 +203,16 @@ export async function attach(page) {
     } else if (action.type === "patch") {
       wire(true);
     } else if (action.type === "load") {
-      loadMedium(action.destination, page.media.get(action.destination));
+      // a drive that also names a `picture` medium takes a sound, a picture, or a video (its frames into the
+      // picture, its soundtrack into the sound); any other drive loads its one medium
+      const file = page.media.get(action.destination), type = file?.type || "";
+      const drive = [...page.nodes.values()].find(n => n.interaction?.destination === action.destination);
+      const picture = drive?.picture && `${action.destination.split("/")[0]}/${drive.picture}`;
+      if (!picture) loadMedium(action.destination, file);
+      else {
+        if (!type.startsWith("image/")) loadMedium(action.destination, file);
+        if (type.startsWith("image/") || type.startsWith("video/")) loadMedium(picture, file);
+      }
     }
   });
 }
