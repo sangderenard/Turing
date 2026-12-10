@@ -222,3 +222,54 @@ def test_compiled_scene_transport_compresses_without_losing_artifact_bytes(monke
     for bad in ({**packed,'bytes':packed['bytes']-1},{**packed,'sha256':'0'*64},
                 {**packed,'gzip_base64':packed['gzip_base64'][:-8]}):
         with pytest.raises(ValueError):studio_scene_operation.unpack_compiled_bundle(bad)
+
+
+class Library:
+    """The OBJ library seam: assets by digest, refused like obj_assets.Store."""
+    def __init__(self, assets):
+        self.assets, self.reads = assets, []
+
+    def get(self, digest, account_id=None, *, geometry=True):
+        from meowdoku.obj_assets import AssetError
+        self.reads.append((digest, account_id))
+        if digest not in self.assets:
+            raise AssetError('OBJ asset unavailable', 404)
+        return self.assets[digest]
+
+
+def test_obj_assets_come_from_the_library_never_the_request(tmp_path):
+    scene_digest, subject_digest = 'a' * 64, 'b' * 64
+    library = Library({scene_digest: {'digest': scene_digest, 'geometry': 'scene'},
+                       subject_digest: {'digest': subject_digest, 'geometry': 'subject'}})
+    made = studio_pictures.StudioPictures(port=1, prefix="studio.product", products=Products(None), store_dir=tmp_path,
+                                          photo_jobs=Recorder(), saved_objects_for=lambda account: account,
+                                          claim=lambda account, digest: None, obj_assets=library, connect=refuse,
+                                          log=lambda text: None)
+    try:
+        settings = {"object": {"design": {"base-shape": "obj", "source_asset": subject_digest}},
+                    "lighting": {}, "camera": {},
+                    "scene": {"source_asset": scene_digest, "width": 1, "placement": "place",
+                              "material_mode": "studio-catalogue"}}
+        receipt = made.submit(7, ["account:7"], lambda: True, {"request_id": "stage", "settings": settings})
+        entry = made.entries[receipt["picture_id"]]
+        assert [asset["digest"] for asset in entry.request["objAssets"]] == [subject_digest, scene_digest]
+        assert library.reads == [(subject_digest, 7), (scene_digest, 7)]
+        with pytest.raises(studio_pictures.PictureError):
+            made.submit(7, ["account:7"], lambda: True, {"request_id": "own", "settings": settings, "objAssets": []})
+        missing = {**settings, "scene": {**settings["scene"], "source_asset": "c" * 64}}
+        with pytest.raises(studio_pictures.PictureError) as refused:
+            made.submit(7, ["account:7"], lambda: True, {"request_id": "missing", "settings": missing})
+        assert refused.value.status == 404
+        plain = made.submit(7, ["account:7"], lambda: True, {"request_id": "plain", "settings": {"lighting": {}}})
+        assert "objAssets" not in made.entries[plain["picture_id"]].request
+    finally:
+        made.close()
+    bare = studio_pictures.StudioPictures(port=1, prefix="studio.product", products=Products(None), store_dir=tmp_path / "b",
+                                          photo_jobs=Recorder(), saved_objects_for=lambda account: account,
+                                          claim=lambda account, digest: None, connect=refuse, log=lambda text: None)
+    try:
+        with pytest.raises(studio_pictures.PictureError) as refused:
+            bare.submit(7, ["account:7"], lambda: True, {"request_id": "stage", "settings": settings})
+        assert refused.value.status == 503
+    finally:
+        bare.close()

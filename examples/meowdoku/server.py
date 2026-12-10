@@ -6052,7 +6052,7 @@ def main(argv: list[str] | None = None) -> int:
                                                       defaults=Path(args.studio_defaults) if args.studio_defaults else None,
                                                       node=args.studio_node),
             store_dir=sessions.state.jobs_dir / "studio-product", photo_jobs=sessions.marble_photos,
-            saved_objects_for=sessions.marble_objects.for_account, registry=sessions.jobs,
+            saved_objects_for=sessions.marble_objects.for_account, obj_assets=sessions.obj_assets, registry=sessions.jobs,
             claim=lambda account_id, digest: sessions.accounts.claim(account_id, "marble_photo", digest))
         print(f"[studio] pictures go through Nodus port {args.studio_nodus_port} ({args.studio_nodus_prefix})", flush=True)
     startup.step("task port")

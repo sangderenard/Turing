@@ -8,6 +8,9 @@ globalThis.fetch=()=>{throw Error('No network allowed for detached scene generat
 const {buildStudioAgentProduct}=await import('../examples/meowdoku/web/marble_studio_agent.js');
 const root=new URL('../',import.meta.url);
 const {assets,authoring}=JSON.parse(await readFile(new URL('tests/fixtures/studio_scene_builder_authoring.json',root),'utf8'));
+// The fixture predates the optics station: an empty light-table catalogue, no part placed.
+const {OPTICS_PARTS_SCHEMA}=await import('../examples/meowdoku/web/marble_optics_station.js');
+assets.lightTableParts??={schema:OPTICS_PARTS_SCHEMA,unit:'m',parts:[]};
 const settings={object:authoring.object,lighting:authoring.lighting,
   camera:{eye_m:[0,.08,.07],target_m:[0,.08,.18],fov_degrees:18,aperture_radius_m:.002,focus_distance_m:.11}};
 const request={schema:'turing.studio-agent-request.v1',operation:'scene',settings};

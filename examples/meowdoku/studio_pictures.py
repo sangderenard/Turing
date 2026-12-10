@@ -91,7 +91,7 @@ class NodusComputeRequests:
     PhotoJobs remains the photo-specific GPU admission/lifecycle owner.
     """
 
-    def __init__(self, *, port, prefix, products, store_dir, photo_jobs, saved_objects_for, claim,
+    def __init__(self, *, port, prefix, products, store_dir, photo_jobs, saved_objects_for, claim, obj_assets=None,
                  host_id=7101, engine_id=7102, nodus_tools=adapter.DEFAULT_NODUS_TOOLS, connect=None, log=print, operations=None, registry=None):
         if not isinstance(port, int) or not 0 < port < 65536 or not isinstance(prefix, str) or not prefix:
             raise ValueError("a Studio Nodus port and prefix are required")
@@ -109,6 +109,7 @@ class NodusComputeRequests:
             declared[name] = operation
         self.operations = MappingProxyType(declared)
         self.photo_jobs, self.saved_objects_for, self.claim = photo_jobs, saved_objects_for, claim
+        self.obj_assets = obj_assets    # the account OBJ library (obj_assets.Store); None: OBJ subjects refused
         self.host_id, self.engine_id, self.log = int(host_id), int(engine_id), log
         self.native, payload = adapter.nodus_modules(nodus_tools)
         store_dir = Path(store_dir)
@@ -135,7 +136,30 @@ class NodusComputeRequests:
         if not isinstance(body, dict) or set(body) - {"request_id", "settings", "photo"}:
             raise PictureError("expected request_id and optional settings, photo")
         request = self._studio_request({key: body[key] for key in ("settings", "photo") if key in body}, "ray-payload")
+        request = self._with_obj_assets(account_id, request)
         return self._enqueue(account_id, owners, authorized, body.get("request_id"), request, "studio.ray-photo", False)
+
+    def _with_obj_assets(self, account_id, request):
+        """An OBJ subject or an imported product-stage scene names its asset by digest; the asset itself comes from the
+        account's OBJ library here, never from the caller (the Studio agent fetches nothing). Visibility is the
+        library's own rule."""
+        settings = request.get("settings") if isinstance(request.get("settings"), dict) else {}
+        design = (settings.get("object") or {}).get("design") if isinstance(settings.get("object"), dict) else None
+        digests = []
+        if isinstance(design, dict) and design.get("base-shape") == "obj":
+            digests.append(design.get("source_asset"))
+        if isinstance(settings.get("scene"), dict):
+            digests.append(settings["scene"].get("source_asset"))
+        if not digests:
+            return request
+        if self.obj_assets is None:
+            raise PictureError("this host has no OBJ library for imported subjects or scenes", 503)
+        from meowdoku.obj_assets import AssetError
+        try:
+            assets = [self.obj_assets.get(digest, account_id) for digest in dict.fromkeys(digests)]
+        except AssetError as error:
+            raise PictureError(str(error), error.status) from error
+        return {**request, "objAssets": assets}
 
     def _studio_request(self, arguments, operation):
         if not isinstance(arguments, dict) or set(arguments) - {"settings", "photo"}:
@@ -173,6 +197,8 @@ class NodusComputeRequests:
         operation = body["operation"]
         self.capability(operation)
         request = self.operations[operation].prepare(body["arguments"])
+        if operation in ("studio.ray-photo", "studio.scene"):
+            request = self._with_obj_assets(account_id, request)
         return self._enqueue(account_id, owners, authorized, body["request_id"], request, operation, True)
 
     def _enqueue(self, account_id, owners, authorized, request_id, request, operation, compute):

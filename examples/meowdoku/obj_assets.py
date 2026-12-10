@@ -311,8 +311,30 @@ class Store:
         return self.get(digest, verified_owner_id, geometry=False)
 
 
+def subject_ids(asset, design, index):
+    """Per-face Studio material ids, as web/marble_imported_object.js assigns them.
+
+    studio-shell: the design's shell material on every face. studio-catalogue:
+    each OBJ material name is a Studio catalogue material and each face takes
+    its catalogue row."""
+    mode = design.get("material_mode")
+    faces = len(asset['geometry']['vertices']) // 9
+    if mode == "studio-shell":
+        return np.full(faces, index[design["shell"]], dtype='<u4')
+    if mode == "studio-catalogue":
+        names = asset['geometry']['material_names']
+        missing = [name for name in names if name not in index]
+        if missing:
+            raise AssetError(f"OBJ materials are not Studio catalogue materials: {', '.join(missing)}")
+        rows = np.asarray([index[name] for name in names], dtype='<u4')
+        return rows[np.asarray(asset['geometry']['material_ids'], dtype=np.int64)]
+    raise AssetError("Choose the Studio shell override or Studio catalogue materials")
+
+
 def subject_packet(asset, shell):
-    """Use the supplied float32 face order and geometric flat normals."""
+    """Use the supplied float32 face order and geometric flat normals.
+
+    ``shell`` is one material id for every face, or one id per face."""
     positions = np.asarray(asset['geometry']['vertices'], dtype='<f4').reshape(-1, 9)
     tri = positions.astype(np.float64).reshape(-1, 3, 3)
     cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])

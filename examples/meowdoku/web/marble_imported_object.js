@@ -33,11 +33,27 @@ export async function ensureObjAsset(digest,{fetcher=globalThis.fetch}={}) {
   if(asset.digest!==digest)throw new Error('OBJ asset identity mismatch');
   return registerObjAsset(asset);
 }
-export function importedObjectGeometry(design,shell) {
-  if(design.material_mode!=='studio-shell')throw new Error('Choose the explicit Studio shell material override');
-  if(!Number.isInteger(shell)||shell<0)throw new Error('Invalid subject material');
+// Two material modes. studio-shell: one Studio material over every face.
+// studio-catalogue: every OBJ material name is a Studio catalogue material
+// (an engine_toy machine's exported Studio materials), and each face takes
+// that catalogue row, so no MTL value is reinterpreted.
+export function importedObjectGeometry(design,shell,catalogue=null) {
   const asset=assets.get(design.source_asset);
   if(!asset)throw new Error('Load the supplied OBJ asset before building its subject');
+  let material;
+  if(design.material_mode==='studio-shell') {
+    if(!Number.isInteger(shell)||shell<0)throw new Error('Invalid subject material');
+    material=()=>shell;
+  } else if(design.material_mode==='studio-catalogue') {
+    const names=asset.geometry.material_names,ids=asset.geometry.material_ids;
+    if(!catalogue||!Array.isArray(names))throw new Error('Studio catalogue materials need the catalogue index and the OBJ material names');
+    const rows=names.map(name=>{
+      if(!Object.hasOwn(catalogue,name)||!Number.isInteger(catalogue[name]))
+        throw new Error(`OBJ material ${name} is not a Studio catalogue material`);
+      return catalogue[name];
+    });
+    material=face=>rows[ids[face]];
+  } else throw new Error('Choose the Studio shell override or Studio catalogue materials');
   const v=asset.geometry.vertices,glass=[];
   for(let i=0;i<v.length;i+=9) {
     const a=v.slice(i,i+3),b=v.slice(i+3,i+6),c=v.slice(i+6,i+9);
@@ -45,7 +61,7 @@ export function importedObjectGeometry(design,shell) {
     const n=[u[1]*w[2]-u[2]*w[1],u[2]*w[0]-u[0]*w[2],u[0]*w[1]-u[1]*w[0]],length=Math.hypot(...n);
     if(!(length>0))throw new Error('Supplied OBJ contains a degenerate triangle');
     const normal=n.map(x=>x/length);
-    glass.push([a,b,c,shell,[normal.slice(),normal.slice(),normal.slice()]]);
+    glass.push([a,b,c,material(i/9),[normal.slice(),normal.slice(),normal.slice()]]);
   }
   return {interior:[],glass,triangleCount:glass.length,ribbons:[],tubes:[],confetti:[],bubbles:[],
     imported:true,sourceAsset:design.source_asset,mechanicsResolved:false,

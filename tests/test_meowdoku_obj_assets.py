@@ -232,3 +232,37 @@ def test_guest_public_source_and_photo_admission_without_asset_write(library, tm
         assets.publish(source, None, attribution='Guest replacement credit')
     assert exc.value.status == 403
     assert {p.name: p.read_bytes() for p in assets.directory.iterdir()} == before
+
+
+def test_catalogue_materials_match_javascript_and_refuse_unknown_names(library, tmp_path):
+    """studio-catalogue: each OBJ material name is a Studio catalogue material; Python and the JS builder agree."""
+    store, alice, _ = library
+    obj = ('mtllib parts.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\n'
+           'usemtl metal_aluminum\nf 1 2 3\nusemtl black_matte_paint\nf 1 3 4\n')
+    mtl = 'newmtl metal_aluminum\nKd 0.7 0.7 0.7\nnewmtl black_matte_paint\nKd 0.02 0.02 0.02\n'
+    digest = store.put({'name': 'Two parts', 'obj': obj, 'mtl': mtl}, alice)['digest']
+    asset = store.get(digest, alice)
+    index = {'metal_aluminum': 10, 'black_matte_paint': 38, 'glass': 0}
+    design = {'source_asset': digest, 'material_mode': 'studio-catalogue', 'shell': 'glass'}
+    ids = obj_assets.subject_ids(asset, design, index)
+    assert ids.tolist() == [10, 38]
+    packet = obj_assets.subject_packet(asset, ids)
+    path = tmp_path / 'asset.json'; path.write_text(json.dumps(asset))
+    script = """
+import fs from 'node:fs';
+import {registerObjAsset,importedObjectGeometry} from './examples/meowdoku/web/marble_imported_object.js';
+import {geometrySha256} from './examples/meowdoku/web/marble_object.js';
+const asset=registerObjAsset(JSON.parse(fs.readFileSync(process.argv[1],'utf8')));
+const index={metal_aluminum:10,black_matte_paint:38,glass:0};
+console.log(await geometrySha256(importedObjectGeometry({source_asset:asset.digest,material_mode:'studio-catalogue'},0,index)));
+try{importedObjectGeometry({source_asset:asset.digest,material_mode:'studio-catalogue'},0,{glass:0});console.log('accepted');}
+catch(error){console.log(error.message);}
+"""
+    result = subprocess.run(['node', '--input-type=module', '-e', script, str(path)], cwd=ROOT, check=True, capture_output=True, text=True, timeout=15)
+    digest_line, refusal = result.stdout.strip().splitlines()
+    assert digest_line == hashlib.sha256(packet.tobytes()).hexdigest()
+    assert 'not a Studio catalogue material' in refusal
+    with pytest.raises(obj_assets.AssetError, match='not Studio catalogue materials'):
+        obj_assets.subject_ids(asset, design, {'glass': 0})
+    with pytest.raises(obj_assets.AssetError):
+        obj_assets.subject_ids(asset, {**design, 'material_mode': 'mtl'}, index)

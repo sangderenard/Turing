@@ -645,7 +645,7 @@ export function studioSceneMaterials(assets,objectSnapshot,lighting) {
  * camera and rayOriginM come from the existing photographic camera owner.
  * Object hashing/preparation and photo packing/submission remain caller-owned.
  */
-export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOriginM,shopEmissionProfiles,solo=null,timedExposure=false,opticsParts=null}) {
+export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOriginM,shopEmissionProfiles,solo=null,timedExposure=false,opticsParts=null,importedScene=null}) {
   if(lighting?.version!==1||!lighting.controls||!lighting.poses||!lighting.table||!lighting.scale||!lighting.shopLights)
     throw new TypeError('A complete resolved Studio lighting profile is required.');
   if(!objectSnapshot?.geometry_sha256)throw new TypeError('A prepared object snapshot is required.');
@@ -665,6 +665,6 @@ export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOr
   lighting=validateStudioLighting(lighting,studioLightingFields(names),names);
   const subject=studioScaleTransform(lighting.scale,Number(objectSnapshot.physical['radius-mm']),lighting.table.enabled,lighting.table.relief);
   const records=new Map((lighting.materialEdits?.materials??[]).filter(m=>m.optical).map(m=>[materials.ids[m.name],m.optical]));
-  const fixtures=buildStudioPhotoFixtures({lighting,materials,subject,rayOriginM,shopEmissionProfiles,solo,timedExposure,opticsParts,getOpticalRecord:id=>records.get(id)});
+  const fixtures=buildStudioPhotoFixtures({lighting,materials,subject,rayOriginM,shopEmissionProfiles,solo,timedExposure,opticsParts,importedScene,getOpticalRecord:id=>records.get(id)});
   return {fixtures,object_center_m:rayOriginM.map((v,i)=>v+subject.subjectCenter[i]*subject.unitM),camera:structuredClone(camera),objectSnapshot};
 }

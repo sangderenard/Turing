@@ -13,7 +13,7 @@ const publishedStudio = document.documentElement.dataset.meowdokuStatic === "stu
 if (!publishedStudio) await import("./loading_panel.js");
 import {ensureObjAsset, importedMechanics} from "./marble_imported_object.js";
 import {readObjSceneArchive} from './marble_scene_archive.js';
-import {importedSceneFaces} from './marble_imported_scene.js';
+import {importedSceneFaces,importedSceneSupportY} from './marble_imported_scene.js';
 // A close-up on the same exported Pluck Phong shader and MaterialDatabase
 // tables used by the game. All edits are local to this preview.
 import { marbleMass } from "./marble_mass.js";
@@ -971,11 +971,11 @@ async function refreshObjSubjects(selected='') {
 }
 function sceneGeometry(channel='studio'){
   if(!importedSceneAsset)return null;
-  const table=studioTableState(channel),bounds=studioRoomBounds(studioRoomScale(channel),tableFloorDrop(table));
+  const table=studioTableState(channel);
   const placement=$('scene-placement').value;
   const width=Number($('scene-width').value);
   if(!Number.isFinite(width)||width<.05||width>8)throw new Error('Scene width must be 0.05–8 Studio units');
-  const supportY=placement==='place'&&table.enabled?TABLE_TOP_Y:bounds.floorY;
+  const supportY=importedSceneSupportY({placement,table,roomScale:studioRoomScale(channel)});
   const key=JSON.stringify([importedSceneAsset.digest,width,supportY,FIXTURE_MAT_BASE]);
   if(sceneGeometryCache.has(key))return sceneGeometryCache.get(key);
   const result=importedSceneFaces(importedSceneAsset,{width,supportY,

@@ -56,7 +56,7 @@ export function applyPhysical(root, physical) {
 
 export function buildMarbleObjectGeometry(design, materialIds, {detail="full"}={}) {
   const d=design,m=materialIds;
-  if(d["base-shape"]==="obj")return importedObjectGeometry(d,m.shell);
+  if(d["base-shape"]==="obj")return importedObjectGeometry(d,m.shell,m.catalogue);
   const bubbles=bubbleCount(d);
   if(bubbles) {
     // The canonical host owns placement; view-dependent LOD never owns it.
@@ -122,7 +122,7 @@ export function materialIdsForDesign(design,index,extra) {
     throw new RangeError("invalid saved ribbon materials");
   return {ribbons:names?.map(name=>index[name]),shell:index[design.shell],eye:index[design.eye],accent:index[design.accent],
     confetti:index[design["confetti-material"]],mark:index[design["mark-material"]],
-    coated:extra.coated,paintA:extra.paintA,paintB:extra.paintB};
+    coated:extra.coated,paintA:extra.paintA,paintB:extra.paintB,catalogue:index};
 }
 
 export function geometryFromSavedMarbleObject(snapshot,{detail="full"}={}) {

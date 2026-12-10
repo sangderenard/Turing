@@ -9,6 +9,7 @@ import {validateStudioLighting} from './marble_studio_lighting.js';
 import {studioLightingFields} from './studio_lighting_fields.js';
 import {STUDIO_LIGHTS} from './marble_light_strengths.js';
 import {opticsCatalogue} from './marble_optics_station.js';
+import {importedSceneFaces,importedSceneSupportY,catalogueMaterialRows} from './marble_imported_scene.js';
 
 export const STUDIO_AGENT_SCHEMA='turing.studio-agent-request.v1';
 const object=(value,label)=>{
@@ -29,7 +30,7 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
   if(request.schema!==STUDIO_AGENT_SCHEMA)throw Error('Unsupported Studio agent schema');
   if(!['scene','ray-payload'].includes(request.operation))throw Error('Choose scene or ray-payload');
   const settings=structuredClone(request.settings??defaults);
-  fields(settings,['object','lighting','camera'],'Studio settings');
+  fields(settings,['object','lighting','camera','scene'],'Studio settings');
   object(settings.object,'Studio object');object(settings.lighting,'Studio lighting');
   const camera=validatePhotoFocus(object(settings.camera,'Studio camera'));
   const materialNames=Object.keys(assets.material_index);
@@ -40,12 +41,28 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
   for(const asset of request.objAssets??[])registerObjAsset(asset);
   if(settings.object.design?.['base-shape']==='obj'&&!(request.objAssets??[]).some(asset=>asset.digest===settings.object.design.source_asset))
     throw Error('Supply the referenced existing OBJ asset in objAssets');
+  // An imported OBJ scene on the product stage (the page's Scene ZIP import).
+  // Over this contract only catalogue-named materials are admitted: the page's
+  // MTL-row writer is not part of the agent, and no MTL row is approximated.
+  let importedScene=null;
+  if(settings.scene!==undefined){
+    const scene=settings.scene;
+    fields(scene,['source_asset','width','placement','material_mode'],'Studio scene');
+    if(scene.material_mode!=='studio-catalogue')throw Error('Scene materials must be studio-catalogue over this contract');
+    if(!Number.isFinite(scene.width)||scene.width<.05||scene.width>8)throw Error('Scene width must be 0.05–8 Studio units');
+    const asset=(request.objAssets??[]).find(item=>item.digest===scene.source_asset);
+    if(!asset)throw Error('Supply the referenced existing OBJ asset in objAssets');
+    const supportY=importedSceneSupportY({placement:scene.placement,table:settings.lighting.table,
+      roomScale:Number(settings.lighting.controls['room-scale']||3)});
+    importedScene={...importedSceneFaces(asset,{width:scene.width,supportY,
+      materialRows:catalogueMaterialRows(asset,assets.material_index)}),digest:asset.digest,mode:scene.placement};
+  }
   const prepared=await prepareObjectSnapshot(settings.object);
   // The same engine_toy light-table parts the Studio page places.
   const opticsParts=opticsCatalogue(assets.lightTableParts);
   const scene=buildStudioScene({lighting:settings.lighting,objectSnapshot:prepared.value,
     materials:studioSceneMaterials(assets,prepared.value,settings.lighting),camera,rayOriginM:OBJECT_CENTER,
-    shopEmissionProfiles:assets.emitterProfiles,timedExposure:request.operation==='ray-payload',opticsParts});
+    shopEmissionProfiles:assets.emitterProfiles,timedExposure:request.operation==='ray-payload',opticsParts,importedScene});
   finiteJSON(scene);
   if(request.operation==='scene'){
     if(request.photo!==undefined)throw Error('Photo options require ray-payload');
@@ -75,7 +92,7 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
     const lighting=validateStudioLighting(entry.lighting,studioLightingFields(materialNames),materialNames);
     const next=buildStudioScene({lighting,objectSnapshot:prepared.value,
       materials:studioSceneMaterials(assets,prepared.value,lighting),camera,rayOriginM:OBJECT_CENTER,
-      shopEmissionProfiles:assets.emitterProfiles,timedExposure:true,opticsParts}).fixtures;
+      shopEmissionProfiles:assets.emitterProfiles,timedExposure:true,opticsParts,importedScene}).fixtures;
     states.push({tick:entry.tick,fixtures:next});
   }
   // Match recordStudioExposureFrames: a state slice always carries emitter
