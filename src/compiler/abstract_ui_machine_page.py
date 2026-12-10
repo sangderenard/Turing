@@ -165,9 +165,9 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-role=label] span{font:600 72cqh/1 system-ui,sans-serif;letter-spacing:.02em;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .mp-node[data-role=readout]{display:flex;align-items:center;justify-content:flex-end;padding:0 6%;
   background:linear-gradient(#a9b49a,#97a387);color:#1e241a;white-space:pre;
-  border-radius:2px;box-shadow:inset 0 0 6px rgba(0,0,0,.45);pointer-events:none}
-.mp-node[data-role=readout] span{font:700 62cqh/1 "Consolas","DejaVu Sans Mono",monospace;letter-spacing:.06em}
-.mp-node[data-role=readout] small{font:600 26cqh/1 system-ui,sans-serif;margin-left:.4em;align-self:flex-end;padding-bottom:12cqh}
+  border-radius:2px;box-shadow:inset 0 0 6px rgba(0,0,0,.45);pointer-events:none;overflow:hidden}
+.mp-node[data-role=readout] span{font:700 calc(var(--mp-fit) * 100cqh)/1 "Consolas","DejaVu Sans Mono",monospace}
+.mp-node[data-role=readout] small{font:600 calc(var(--mp-fit) * 40cqh)/1 system-ui,sans-serif;margin-left:.3em;align-self:flex-end;padding-bottom:14cqh}
 .mp-node[data-role=media] .mp-medium{position:absolute;left:8%;bottom:8%;font:22cqh/1 system-ui;color:#2a2620;white-space:nowrap;overflow:hidden;max-width:84%}
 .mp-node[data-role=screen]{border-radius:6px;pointer-events:none}.mp-node[data-role=screen] canvas{width:100%;height:100%;border-radius:6px}
 .mp-switch{position:absolute;left:50%;top:50%;width:3px;height:42%;background:var(--mp-accent);transform-origin:50% 100%;border-radius:2px;pointer-events:none}
@@ -179,6 +179,7 @@ MACHINE_PAGE_CSS = """
 .mp-side li button{margin-left:6px;font-size:11px;background:none;color:#e57a5a;border:1px solid #6a3b2d;border-radius:4px;cursor:pointer}
 .action-edge-row{display:grid;grid-template-columns:1fr auto;gap:6px;font-size:11px;padding:2px 4px;border-radius:4px}
 .action-edge-row.recent{background:rgba(255,179,64,.25)}.edge-count{color:#a39a8b}
+.mp-cable-tag{font:600 13px system-ui,sans-serif;fill:#ffd24f;paint-order:stroke;stroke:#141414;stroke-width:3px}
 .mp-cable{fill:none;stroke-linecap:round;stroke-width:5;stroke:#141414}.mp-cable-core{fill:none;stroke-width:1.5;stroke-linecap:round;opacity:.9}
 @media (max-width:900px){.mp-body{flex-direction:column}.mp-side{flex-basis:auto;position:static;width:100%}}
 """
@@ -310,6 +311,12 @@ for (const view of model.views) {
     Object.assign(e.style, {left: pct(x0, view.width), top: pct(y0, view.height), width: pct(x1 - x0, view.width), height: pct(y1 - y0, view.height)});
     if (node.flow) e.dataset.flow = node.flow; if (node.carries) e.dataset.carries = node.carries;
     if (node.role === "jack") e.dataset.flow = "in";
+    // a readout's digits, point and unit (about two digits wide) fit its width and height:
+    // the font is a share of the window's height, limited by its width (a digit is .62 em)
+    if (node.role === "readout") {
+      const cells = node.integer_digits + node.decimal_digits + 1 + 2, aspect = (x1 - x0) / (y1 - y0);
+      e.style.setProperty("--mp-fit", String(Math.min(0.62, 0.84 * aspect / (cells * 0.62))));
+    }
     if (node.interaction) {
       e.dataset.interaction = node.interaction.type; e.dataset.destination = node.interaction.destination;
       e.tabIndex = 0; e.setAttribute("aria-label", node.label || node.id);
@@ -375,7 +382,27 @@ function drawCables() {
     svg.replaceChildren();
     for (const c of bench.cables) {
       const a = nodes.get(c.from), b = nodes.get(c.to);
-      if (!a || !b || a.view !== view.identity || b.view !== view.identity) continue;
+      if (!a || !b) continue;
+      if (a.view !== view.identity && b.view !== view.identity) continue;
+      if (a.view !== b.view) {
+        // the cable leaves this view: it runs from its socket over the case edge it is nearest to
+        const here = a.view === view.identity ? a : b, there = here === a ? b : a;
+        const [x0, y0] = centre(here), right = x0 > view.width / 2, x1 = right ? view.width + 6 : -6;
+        const otherView = model.views.find(v => v.identity === there.view)?.name || "other side";
+        const d = `M${x0},${y0} C${x0},${y0 + 60} ${x1},${y0 + 40} ${x1},${y0 - 10}`;
+        for (const cls of ["mp-cable", "mp-cable-core"]) {
+          const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          path.setAttribute("d", d); path.setAttribute("class", cls);
+          if (cls === "mp-cable-core") path.setAttribute("stroke", c.carries === "ground" ? "#9be27a" : "#ffd24f");
+          svg.append(path);
+        }
+        const tag = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        tag.setAttribute("class", "mp-cable-tag"); tag.setAttribute("x", String(right ? view.width - 10 : 10));
+        tag.setAttribute("y", String(y0 + 70)); tag.setAttribute("text-anchor", right ? "end" : "start");
+        tag.textContent = `${here === a ? "to" : "from"} ${otherView}: ${there.label || there.id.split(".").pop()}`;
+        svg.append(tag);
+        continue;
+      }
       const [x0, y0] = centre(a), [x1, y1] = centre(b);
       // a hanging cable: drops below its lower end by a share of its span
       const sag = 0.18 * Math.hypot(x1 - x0, y1 - y0) + 30, my = Math.max(y0, y1) + sag;
