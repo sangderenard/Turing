@@ -9012,6 +9012,29 @@ def _build_shell_hierarchy_plan(
                                 *class_answer.proof_cells,
                             ))
                         )
+            # ``for r in rows`` over ``rows: list[list[float]]``: the loop
+            # target is one row of a nested sequence.  Its graph Input has
+            # the list class and a primitive element class but no
+            # ``aggregate_kind`` (it is not a folded collection).  Its record
+            # is the element class, as for a folded collection below: the
+            # child arena ``bind_nested_row`` selects the row from is typed
+            # by this record (issue 302ced86).
+            if (
+                str(node.get("op") or node.get("type") or "").casefold()
+                == "input"
+                and attributes.get("binding_kind") == "loop"
+                and attributes.get("aggregate_kind") is None
+                and str(attributes.get("result_class_ref") or "") == "builtins.list"
+                and str(attributes.get("sequence_element_class_ref") or "")
+                .removeprefix("builtins.") in {"int", "float", "bool"}
+            ):
+                return (record[0], record[1], {
+                    "int": "int64", "float": "float64", "bool": "bool",
+                }[str(attributes["sequence_element_class_ref"])
+                  .removeprefix("builtins.")]), _dtype_producer_cells(
+                    graph, int(value_id),
+                    attributes.get("sequence_element_annotation_cell"),
+                )
             # A collection the callsite specialization folded from its
             # actual (an unannotated ``atoms`` bound to ``[a, b]``) keeps
             # the element class the call edge settled

@@ -542,3 +542,123 @@ def test_a_none_guarded_operator_arm_keeps_its_ifexp_union():
         == "conditional_native_type_tag"
     }
     assert len(unions & tagged) == 2
+
+
+def test_a_union_valued_mapping_store_types_its_string_key_column():
+    # ``{'a': a, 'c': s}`` with ``s: None | int`` stores through the tagged
+    # (union) table writer.  That writer copied the key column dtype from
+    # the declaration, which nothing had refined, so the mapping published
+    # ``('unknown', 'unknown')`` and final concordance refused it with
+    # "column 0 is declared a key but holds 'unknown'".  The key operand is
+    # a string token (int64); the tagged writer must concord it exactly as
+    # the untagged writer does.  (The union lookup has its own test below;
+    # this test checks only the key-column finding.)
+    from src.compiler.identity_concordance import ConcordanceRefusal
+
+    source = (
+        "def root(a: int, b: int, flag: int) -> int:\n"
+        "    s = None if flag > 0 else b\n"
+        "    m = {'a': a, 'c': s}\n"
+        "    v = m['c']\n"
+        "    if v is None:\n"
+        "        return -1\n"
+        "    return v\n"
+    )
+    try:
+        lower_ast_source_to_ssa(
+            source, "root", name="union_valued_mapping_key",
+            extraction_contract=_PROGRAM_CONTRACT, progress=lambda _: None,
+        )
+        refusal = ""
+    except ConcordanceRefusal as error:
+        refusal = str(error)
+    assert "is declared a key but holds" not in refusal, refusal
+
+
+class _ReachedTaggedLookupProjection(Exception):
+    pass
+
+
+def _arm_layout(arm, **changes):
+    from dataclasses import replace
+
+    if "shape" in changes:
+        changes.setdefault("rank", len(changes["shape"]))
+    return replace(arm, **changes)
+
+
+def _with_int_arm(fact, **changes):
+    from dataclasses import replace
+
+    return replace(fact, physical_alternatives=tuple(
+        _arm_layout(arm, **changes) if str(arm.identity) == "builtins.int"
+        else arm
+        for arm in fact.physical_alternatives
+    ))
+
+
+@pytest.mark.parametrize("column_arm, result_arm, refused", [
+    # Control: a result ABI equal to the column's passes the guard.
+    ({}, {}, None),
+    ({}, {"dtype": "float64"}, "dtype"),
+    ({}, {"storage": "span"}, "storage"),
+    # Same rank, dtype, storage, identities and tags; one dimension differs.
+    ({"shape": (3,)}, {"shape": (4,)}, "shape"),
+    # Control for the shape case: equal rank-1 layouts pass the guard.
+    ({"shape": (3,)}, {"shape": (3,)}, None),
+], ids=["matching", "dtype", "storage", "shape", "matching-rank-1"])
+def test_a_tagged_lookup_refuses_a_result_abi_with_a_different_arm_layout(
+    monkeypatch, column_arm, result_arm, refused,
+):
+    # ``m = {'a': a, 'c': s}; v = m['c']`` with ``s: None | int`` reads the
+    # union column through ``_emit_tagged_table_lookup``, which publishes the
+    # result from the column's physical arms.  A result ABI that agreed on
+    # identities and tags but not on an arm's dtype, storage or shape passed
+    # the old guard and was silently published against the column's layout.
+    # The fixture hands the lookup a synthetic result ABI (the int arm
+    # changed) and stops at the projection, so each case isolates the guard.
+    from src.compiler import precompile_to_ssa as lowering
+
+    original = lowering._ControlSSABuilder._emit_tagged_table_lookup
+
+    def lookup(self, result_id, query_id, sequence_id, descriptor,
+               tag_columns, **kwargs):
+        (column, (tag, target, fact)), = tag_columns.items()
+        column_fact = _with_int_arm(fact, **column_arm)
+        self.native_value_type_abi[int(result_id)] = _with_int_arm(
+            column_fact, **result_arm,
+        )
+
+        def projection(_sequence_id):
+            raise _ReachedTaggedLookupProjection()
+
+        self.sequence_native_value_union_columns = projection
+        return original(
+            self, result_id, query_id, sequence_id, descriptor,
+            {column: (tag, target, column_fact)}, **kwargs,
+        )
+
+    monkeypatch.setattr(
+        lowering._ControlSSABuilder, "_emit_tagged_table_lookup", lookup,
+    )
+    source = (
+        "def root(a: int, b: int, flag: int) -> int:\n"
+        "    s = None if flag > 0 else b\n"
+        "    m = {'a': a, 'c': s}\n"
+        "    v = m['c']\n"
+        "    if v is None:\n"
+        "        return -1\n"
+        "    return v\n"
+    )
+    expected = (
+        _ReachedTaggedLookupProjection if refused is None else ValueError
+    )
+    with pytest.raises(expected) as raised:
+        lower_ast_source_to_ssa(
+            source, "root", name="tagged_lookup_arm_layout",
+            extraction_contract=_PROGRAM_CONTRACT, progress=lambda _: None,
+        )
+    if refused is not None:
+        message = str(raised.value)
+        assert "native union lookup result disagrees" in message, message
+        assert "differing_arms=['builtins.int']" in message, message

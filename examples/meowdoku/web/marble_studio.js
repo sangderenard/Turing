@@ -67,7 +67,7 @@ import {createOpticalMaterialControls} from "./marble_studio_optical.js";
 import {restoreOpticalSurfaceRows,prepareOpticalSnapshot} from "./marble_optical_authoring.js";
 import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
 import {createStudioPhongGl,initializeStudioPhongRuntimeRows,studioSceneGlassFaces} from "./studio_phong_gl.js";
-import {studioPhongLights} from "./studio_phong_lights.js";
+import {studioPhongLights,studioPhongEmissiveMeshLights} from "./studio_phong_lights.js";
 import {studioPhongScenePass} from "./studio_phong_draw.js";
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
@@ -3056,9 +3056,12 @@ async function frame(now=0) {
     // light per the shader's `uLightGroupId[i] == vGroupId` self-skip.
     // Spot cone angles come from the authored shape vocabulary shared with
     // the ray-traced photo path (ray_order.py's scrim/grid/snoot/bare).
-    const registeredFixtures=studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:displayedShop.emitters,
+    const registeredFixtures=[...studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:displayedShop.emitters,
       opticsEmitters:displayedOpticsEmitters,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record},
-      emissionProfiles:shopEmissionProfiles});
+      emissionProfiles:shopEmissionProfiles}),
+      ...studioPhongEmissiveMeshLights(importedSceneAsset?sceneGeometry().faces:[],
+        {data:tables.pbr.data,stride:tables.pbr.table.floats_per_record})];
+    if(registeredFixtures.length>100)throw new Error('Studio Phong has more than 100 emissive surfaces');
     // Fixture geometry and its material rows are built once per frame, before any face is drawn.
     {
       const pbrStride=tables.pbr.table.floats_per_record;

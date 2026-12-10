@@ -137,6 +137,12 @@ class StudioPhongSettingsTests(unittest.TestCase):
                         {**PHONG, "phong": {"width": 64, "height": 48, "shader": "x"}}, {**PHONG, "url": "https://example.com"}):
                 with self.assertRaises(StudioAgentError):
                     host.render(bad)
+            for window in ({"x": -1, "y": 0, "width": 4, "height": 4},
+                           {"x": 62, "y": 0, "width": 4, "height": 4},
+                           {"x": 0, "y": 0, "width": 0, "height": 4},
+                           {"x": 0, "y": 0, "width": 4, "height": 4, "url": "x"}):
+                with self.assertRaisesRegex(StudioAgentError, "sensor_window"):
+                    host.render({**PHONG, "phong": {**PHONG["phong"], "sensor_window": window}})
 
     def test_serves_only_the_exported_web_folder(self):
         with tempfile.TemporaryDirectory() as folder:
