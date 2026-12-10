@@ -39,7 +39,7 @@ MACHINE_PAGE_SCHEMA = "abstract-ui-machine-page-v0"
 
 #: region roles a page draws, and the interaction each interactive one declares
 _INTERACTIONS = {"media": "load", "connector": "patch", "jack": "patch"}
-_ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media"}
+_ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media", "driver"}
 
 
 def _placement(identity: str) -> str:
@@ -74,6 +74,13 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
         else:
             if role == "readout":
                 node["destination"] = _setting_name(placement, region["setting"])
+            elif role == "driver":
+                # a speaker cone: moved by its band's envelope; a woofer also names
+                # the column the page plays on its channel
+                node["destination"] = _setting_name(placement, region["column"])
+                if region.get("audio"):
+                    node["audio"] = {**region["audio"],
+                                     "column": _setting_name(placement, region["audio"]["column"])}
             nodes.append(node)
             continue
         if kind != "patch" and destination not in settings:
@@ -170,6 +177,9 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-role=readout] small{font:600 calc(var(--mp-fit) * 40cqh)/1 system-ui,sans-serif;margin-left:.3em;align-self:flex-end;padding-bottom:14cqh}
 .mp-node[data-role=media] .mp-medium{position:absolute;left:8%;bottom:8%;font:22cqh/1 system-ui;color:#2a2620;white-space:nowrap;overflow:hidden;max-width:84%}
 .mp-node[data-role=screen]{border-radius:6px;pointer-events:none}.mp-node[data-role=screen] canvas{width:100%;height:100%;border-radius:6px}
+.mp-node[data-role=driver]{border-radius:50%;pointer-events:none;box-shadow:0 0 0 1px rgba(255,210,79,.0);transition:transform 40ms linear}
+.mp-node[data-role=driver] .mp-audio{position:absolute;right:-4%;top:-4%;font:700 max(10px,9cqh)/1 system-ui,sans-serif;color:#141414;
+  background:var(--mp-out);border-radius:999px;padding:.25em .5em}
 .mp-switch{position:absolute;left:50%;top:50%;width:3px;height:42%;background:var(--mp-accent);transform-origin:50% 100%;border-radius:2px;pointer-events:none}
 .mp-side{flex:0 0 300px;display:flex;flex-direction:column;gap:12px;position:sticky;top:12px}
 .mp-side section,.mp-side details{background:#26231f;border:1px solid #3a352e;border-radius:8px;padding:10px 12px}
@@ -325,6 +335,7 @@ for (const view of model.views) {
     if (node.role === "control" && node.control_positions) e.append(el("i", "mp-switch"));
     if (node.role === "media") e.append(el("span", "mp-medium"));
     if (node.role === "screen") e.append(el("canvas"));
+    if (node.role === "driver" && node.audio) e.append(el("span", "mp-audio", `♪ ${node.audio.channel === "left" ? "L" : "R"}`));
     layer.append(e); elements.set(node.id, e);
   }
 }
@@ -353,6 +364,10 @@ function present() {
       const n = node.control_positions.length, at = Math.round(Number(bench.settings[d]) || 0);
       const angle = -node.control_sweep_deg / 2 + (n > 1 ? at * node.control_sweep_deg / (n - 1) : 0);
       e.querySelector(".mp-switch").style.transform = `translate(-50%,-100%) rotate(${angle}deg)`;
+    } else if (node.role === "driver") {
+      // the cone moves out with its band's envelope (0 .. 1 of full travel)
+      const travel = Math.min(1, Math.max(0, Number(bench.settings[node.destination]) || 0));
+      e.style.transform = `scale(${1 + 0.06 * travel})`;
     } else if (node.role === "media") {
       const medium = bench.settings[d]; e.querySelector(".mp-medium").textContent = medium?.name ? `▣ ${medium.name}` : "";
     } else if (node.role === "label") {

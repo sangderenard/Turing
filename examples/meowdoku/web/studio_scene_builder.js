@@ -204,7 +204,9 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
     'table-right-filter','under-filter'];
   const bare=emissionProfiles?.records?.find(record=>record.key==='led_cool_white')?.preview_chromaticity;
   for(let i=0;i<roleColor.length;i++)if(control(`${filterIds[i]}-off`))roleColor[i]=bare??[1,1,1];
-  const roleStrength=STUDIO_LIGHTS.map(({id,strengthId})=>solo&&solo!==id?0:Number(control(strengthId))/10);
+  // The table stage lights (roles 7, 8) can be taken off the stage: not drawn, no stand, no light.
+  const tableLightsOff=control("table-lights-enabled")===false;
+  const roleStrength=STUDIO_LIGHTS.map(({id,strengthId},i)=>(solo&&solo!==id)||(tableLightsOff&&(i===7||i===8))?0:Number(control(strengthId))/10);
   const keyShape=control("key-shape"), keyIsHard=keyShape==="grid"||keyShape==="snoot";
   const aimAt=(p)=>{const d=p.map((v)=>-v);const n=Math.max(1e-6,Math.hypot(...d));return d.map((v)=>v/n);};
   // Kickers graze the subject's near edge (their own side) rather than
@@ -251,11 +253,13 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
       role.pos=role.pos.map((v,i)=>v+(i===1?floorY+0.02-low:0));
     }
   }
+  if(tableLightsOff)fixtureRoles=fixtureRoles.map(role=>role.roleIndex===7||role.roleIndex===8?{...role,hidden:true}:role);
   return {fixtureRoles, roleColor, roleStrength};
 }
 export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}) {
   const faces=[];
   for (const role of fixtureRoles) {
+    if(role.hidden)continue;
     const first=faces.length,components=[],componentGroups=[];
     const roleId=STUDIO_LIGHTS[role.roleIndex].id,bodyId=`fixture-${roleId}`;
     const describe=(id,start,count,sourceConstruction,intendedShape,arguments_)=>{
@@ -409,7 +413,7 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
   const goboFaces=onPart=>studioGoboFaces(lighting.gobos,ids,onPart);
   const lightStandFaces=offStage((fixtureRoles,onPart)=>{
     const state=lighting.lightStands;if(!state?.enabled)return [];
-    return studioLightStandFaces(state,fixtureRoles,ids,bounds.floorY,{...options,onPart,
+    return studioLightStandFaces(state,fixtureRoles.filter(role=>!role.hidden),ids,bounds.floorY,{...options,onPart,
       fixtureVertices:role=>buildStudioFixtureFaces([role],housingMat,undefined,ids).flatMap(face=>face.slice(0,3))});
   });
   const backdropHolderFaces=offStage(onPart=>{
