@@ -208,9 +208,18 @@ export class Scope {
     const dt = this.params.dt, W = WANT.length, nb = batches.length;
     const { energy, when, mark, lum } = this;
     const col = Object.fromEntries(WANT.map((n, w) => [n, w * S]));
-    let sig = T;
-    for (const hit of batches) for (let k = 0; k < S; k++) sig = Math.max(sig, hit[col.sigma_x + k], hit[col.sigma_y + k]);
-    const r = Math.min(MAX_WINDOW, Math.ceil((4 * sig) / T));
+    // The window reaches 4 sigma of the widest spot. The oblique stretch
+    // lengthens the spot along one axis by 1/cos_incidence (crt_screen.py:
+    // the stretch matrix's eigenvalue), so that is the bound used. No floor
+    // of one texel: a spot of 0.4 texel floored to sigma = 1 texel made a
+    // 9x9 window where 5x5 reaches 4 sigma, and half the rows deposited
+    // under 1e-12 of the peak (measured on v6, 2026-12-09).
+    let sig = 0;
+    for (const hit of batches) for (let k = 0; k < S; k++) {
+      const c = hit[col.cos_incidence + k];
+      sig = Math.max(sig, Math.max(hit[col.sigma_x + k], hit[col.sigma_y + k]) / (c > 0 ? c : 1));
+    }
+    const r = Math.max(1, Math.min(MAX_WINDOW, Math.ceil((4 * sig) / T)));
     // Every (landing, window texel) pair is one row of the texel law, written
     // straight into the batch kernel's columns; one call per full batch.
     const tex = stages.crt_texel.batch, cap = tex.rows, touched = [];

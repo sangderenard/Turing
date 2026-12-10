@@ -8,7 +8,7 @@
  },
  "compiler": {
   "repository": "turing",
-  "revision": "claude/half-integer-pow-identity 89115f5e9 + core_contract aliased_outputs",
+  "revision": "claude/half-integer-pow-identity 578ace4f3 + deploy pow/log fixes",
   "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
   "work_contract": "deploy",
   "trig_solver": "continuous"
@@ -167,8 +167,8 @@
      128
     ]
    ],
-   "bytes": 3869,
-   "sha256": "499107d3d7d3f727d1f6dc2064ea58f400dcb9f881accd5c01994010bdcb1f2d"
+   "bytes": 3033,
+   "sha256": "c9219067eed75025acc5aa9fa5bcfeafc84aeb89064702715bae4c8c9b0e2613"
   },
   {
    "stage": "crt_optics",
@@ -253,14 +253,14 @@
      136
     ]
    ],
-   "bytes": 39668,
-   "sha256": "7dab1cdd9ab3e501194e817c0f7cf81b658f09e0dd8e21477edae374f5fede7c",
+   "bytes": 11446,
+   "sha256": "acbe8ad5fac04c0f39f5ec8b621dd3cd9046dbfc240341d947321f0dbaec3343",
    "batch": {
     "module": "stages/crt_optics.batch.wasm",
     "abi": "stages/crt_optics.batch.abi.json",
     "rows": 1024,
-    "bytes": 12347,
-    "sha256": "953bc6f7333043d236c82f17d0fc9c3871673da3206f26f8823111f8e52d4fbe"
+    "bytes": 19598,
+    "sha256": "efc0a85bccb7509d699bf6d8cfaa262794bf3115a77c8ff9d101804c06db4b78"
    }
   },
   {
@@ -362,8 +362,8 @@
      168
     ]
    ],
-   "bytes": 160161,
-   "sha256": "dff1775579c4e9a7ddd55bd390f99ec135c8a793406f9cdec71a6addf3ccd56d"
+   "bytes": 159315,
+   "sha256": "4b8a7fc09f917e6071e24697e83ea0aa06aac4ddb10ea41bd25040bcbf261771"
   },
   {
    "stage": "crt_y_plates",
@@ -424,14 +424,14 @@
      88
     ]
    ],
-   "bytes": 77291,
-   "sha256": "2ff4af68df4000cfa90acc8d613b153f44ea341e94874d30ad6c41bd670d2cb5",
+   "bytes": 20854,
+   "sha256": "b8ee04fcd7160ae8bb0324a75e8bb3532fdff0f7e2ce882be362190e2e0369dc",
    "batch": {
     "module": "stages/crt_y_plates.batch.wasm",
     "abi": "stages/crt_y_plates.batch.abi.json",
     "rows": 1024,
-    "bytes": 12944,
-    "sha256": "754dffda7052209705bde974b01d367bf63fbf1040e3e0a6fbe07e99093746a6"
+    "bytes": 24429,
+    "sha256": "347cf5da486d0c1bcdbdcfba4e958b08a6c2226cc88f6165ec8c80eafe04322d"
    }
   },
   {
@@ -505,14 +505,14 @@
      112
     ]
    ],
-   "bytes": 46290,
-   "sha256": "239619f78fa9e12c14d2c3254051258c8b3d50f904d4ca5223e97547a2bf7cce",
+   "bytes": 16376,
+   "sha256": "bfa967405e61e52262addfb6dc7683992e759f2ba3ee1f7e6472065e2c4992e4",
    "batch": {
     "module": "stages/crt_x_plates.batch.wasm",
     "abi": "stages/crt_x_plates.batch.abi.json",
     "rows": 1024,
-    "bytes": 12017,
-    "sha256": "196aa2edd3194dd4916f88db4425d7eeef31fc6e547ce9441632c89720de7c2e"
+    "bytes": 21459,
+    "sha256": "45f97ecee17de2091228a78fc400de3b5d1d3a1fe880b29278c26ed8dc9e02e9"
    }
   },
   {
@@ -885,14 +885,14 @@
      72
     ]
    ],
-   "bytes": 62048,
-   "sha256": "d8569179a07b3e661a72589ad852548a7030f9f00df658300ae7e8158f3a07d4",
+   "bytes": 8994,
+   "sha256": "cbe18ded93c67b0092d6c9046e09e2d451b652c5b6b98f1fa71b5f1fd036e8db",
    "batch": {
     "module": "stages/crt_aluminium.batch.wasm",
     "abi": "stages/crt_aluminium.batch.abi.json",
     "rows": 1024,
-    "bytes": 6437,
-    "sha256": "f117abf6ee5f496067f8a89cbcedec7a4ea3d4acfaa23de3e29b293624fb8457"
+    "bytes": 10898,
+    "sha256": "5dab72d497802d1b2163df0f3b33a1a2dcf663f59dc76a205710f8213dd5ec01"
    }
   },
   {
@@ -1019,14 +1019,14 @@
      104
     ]
    ],
-   "bytes": 21320,
-   "sha256": "b1eaeed6dfecfe8d9ff9688139d4981e7d469e21ffbd8f9f8d69c57737390aa4",
+   "bytes": 16827,
+   "sha256": "a62751b99a2d8b82fa43f07704a455edfcb513b5abd97fa8d9fca735167971b5",
    "batch": {
     "module": "stages/crt_texel.batch.wasm",
     "abi": "stages/crt_texel.batch.abi.json",
-    "rows": 16384,
-    "bytes": 33814,
-    "sha256": "37a79fb6478574608f5124990dae40654c3fda96a845a694addadc8f0c845b7a"
+    "rows": 1024,
+    "bytes": 36202,
+    "sha256": "f1fc7f776baf003745f59c4dcfc39bfea6f2f389e18437a084c618fda22d0cf6"
    }
   },
   {
@@ -1108,14 +1108,14 @@
      128
     ]
    ],
-   "bytes": 10799,
-   "sha256": "054fe9778bb8373015a7a7c75b1ef7ed3edd726921cf3b5e99c220cfdbf30955",
+   "bytes": 8290,
+   "sha256": "e0cefcbfb0c6df4474e82190c04a9ea5a5e8e553c443da296ae1b1f6e32c72bb",
    "batch": {
     "module": "stages/crt_phosphor.batch.wasm",
     "abi": "stages/crt_phosphor.batch.abi.json",
     "rows": 4096,
-    "bytes": 8366,
-    "sha256": "feb2c6a6637e59dab3d99ca5c97951a947486a4e638dbb7532440021968381d5"
+    "bytes": 9369,
+    "sha256": "ffa3438380a814c8002029d99d932e52a817c86ae27eed8aef61e3abb60f705c"
    }
   }
  ]

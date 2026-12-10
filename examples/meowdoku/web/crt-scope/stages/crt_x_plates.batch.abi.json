@@ -1,9 +1,14 @@
 {
  "schema": "turing.wasm-core-abi.v1",
  "entrypoint": "crt_x_plates__crt_x_plates",
- "memory_bytes": 561160,
- "reserved_bytes": 446472,
+ "memory_bytes": 905224,
+ "reserved_bytes": 790536,
  "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ],
   [
    "math",
    "acos",
@@ -115,7 +120,7 @@
    "shape": [
     1024
    ],
-   "offset": 446472
+   "offset": 790536
   },
   {
    "kind": "buffer",
@@ -127,7 +132,7 @@
    "shape": [
     1024
    ],
-   "offset": 454664
+   "offset": 798728
   },
   {
    "kind": "buffer",
@@ -139,7 +144,7 @@
    "shape": [
     1024
    ],
-   "offset": 462856
+   "offset": 806920
   },
   {
    "kind": "buffer",
@@ -151,7 +156,7 @@
    "shape": [
     1024
    ],
-   "offset": 471048
+   "offset": 815112
   },
   {
    "kind": "buffer",
@@ -163,7 +168,7 @@
    "shape": [
     1024
    ],
-   "offset": 479240
+   "offset": 823304
   },
   {
    "kind": "buffer",
@@ -175,7 +180,7 @@
    "shape": [
     1024
    ],
-   "offset": 487432
+   "offset": 831496
   },
   {
    "kind": "buffer",
@@ -187,7 +192,7 @@
    "shape": [
     1024
    ],
-   "offset": 495624
+   "offset": 839688
   },
   {
    "kind": "buffer",
@@ -199,7 +204,7 @@
    "shape": [
     1024
    ],
-   "offset": 503816
+   "offset": 847880
   },
   {
    "kind": "buffer",
@@ -211,7 +216,7 @@
    "shape": [
     1024
    ],
-   "offset": 512008
+   "offset": 856072
   },
   {
    "kind": "buffer",
@@ -223,7 +228,7 @@
    "shape": [
     1024
    ],
-   "offset": 520200
+   "offset": 864264
   },
   {
    "kind": "buffer",
@@ -235,7 +240,7 @@
    "shape": [
     1024
    ],
-   "offset": 528392
+   "offset": 872456
   },
   {
    "kind": "buffer",
@@ -247,7 +252,7 @@
    "shape": [
     1024
    ],
-   "offset": 536584
+   "offset": 880648
   },
   {
    "kind": "buffer",
@@ -259,7 +264,7 @@
    "shape": [
     1024
    ],
-   "offset": 544776
+   "offset": 888840
   },
   {
    "kind": "buffer",
@@ -271,7 +276,7 @@
    "shape": [
     1024
    ],
-   "offset": 552968
+   "offset": 897032
   }
  ],
  "aliased_outputs": [

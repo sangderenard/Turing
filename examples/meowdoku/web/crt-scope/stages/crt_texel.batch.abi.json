@@ -1,9 +1,14 @@
 {
  "schema": "turing.wasm-core-abi.v1",
  "entrypoint": "crt_texel__crt_texel",
- "memory_bytes": 21889056,
- "reserved_bytes": 20054048,
+ "memory_bytes": 1630240,
+ "reserved_bytes": 1515552,
  "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ],
   [
    "math",
    "acos",
@@ -111,11 +116,11 @@
    "role": "input",
    "name": "cos_incidence",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 20054048
+   "offset": 1515552
   },
   {
    "kind": "buffer",
@@ -123,11 +128,11 @@
    "role": "input",
    "name": "deposited_energy",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 20185120
+   "offset": 1523744
   },
   {
    "kind": "buffer",
@@ -135,11 +140,11 @@
    "role": "input",
    "name": "screen_previous_x",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 20316192
+   "offset": 1531936
   },
   {
    "kind": "buffer",
@@ -147,11 +152,11 @@
    "role": "input",
    "name": "screen_previous_y",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 20447264
+   "offset": 1540128
   },
   {
    "kind": "buffer",
@@ -159,11 +164,11 @@
    "role": "input",
    "name": "screen_x",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 20578336
+   "offset": 1548320
   },
   {
    "kind": "buffer",
@@ -171,11 +176,11 @@
    "role": "input",
    "name": "screen_y",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 20709408
+   "offset": 1556512
   },
   {
    "kind": "buffer",
@@ -183,11 +188,11 @@
    "role": "input",
    "name": "sigma_x",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 20840480
+   "offset": 1564704
   },
   {
    "kind": "buffer",
@@ -195,11 +200,11 @@
    "role": "input",
    "name": "sigma_y",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 20971552
+   "offset": 1572896
   },
   {
    "kind": "buffer",
@@ -207,11 +212,11 @@
    "role": "input",
    "name": "stretch_x",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 21102624
+   "offset": 1581088
   },
   {
    "kind": "buffer",
@@ -219,11 +224,11 @@
    "role": "input",
    "name": "stretch_y",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 21233696
+   "offset": 1589280
   },
   {
    "kind": "buffer",
@@ -231,11 +236,11 @@
    "role": "input",
    "name": "texel_area",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 21364768
+   "offset": 1597472
   },
   {
    "kind": "buffer",
@@ -243,11 +248,11 @@
    "role": "input",
    "name": "texel_x",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 21495840
+   "offset": 1605664
   },
   {
    "kind": "buffer",
@@ -255,27 +260,27 @@
    "role": "input",
    "name": "texel_y",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 21626912
+   "offset": 1613856
   },
   {
    "kind": "buffer",
-   "value_id": 776,
+   "value_id": 673,
    "role": "output",
    "name": "texel_energy",
    "dtype": "float64",
-   "count": 16384,
+   "count": 1024,
    "shape": [
-    16384
+    1024
    ],
-   "offset": 21757984
+   "offset": 1622048
   }
  ],
  "aliased_outputs": [],
  "constant_outputs": {},
  "aliases": {},
- "rows": 16384
+ "rows": 1024
 }
