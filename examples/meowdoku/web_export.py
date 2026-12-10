@@ -230,7 +230,7 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     material_extras = {}
     reference_names = {name for name in MATERIAL_CATALOG if name.startswith("reference_") or name.startswith("fabric_")}
     # Light-table bench hardware appends after the fabrics, in catalogue order.
-    reference_names |= set(BENCH_HARDWARE)
+    reference_names |= set(BENCH_HARDWARE) | {"vu_dial_gloss_white", "vu_pointer_orange_glass"}
     for name, material in MATERIAL_CATALOG.items():
         if name in reference_names:
             continue

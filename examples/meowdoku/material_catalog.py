@@ -184,3 +184,16 @@ MATERIAL_CATALOG["blackened_steel"] = _surface(
 MATERIAL_CATALOG["sf5_prism_glass"] = _surface(
     (1.0, 1.0, 1.0), roughness=0.0, transmission=1.0, opacity=0.0,
     ior=1.6726855961765683, spec_strength=1.0, shininess=260)
+
+# The receiver meter's separate enamel card. The existing texture-stack remit
+# term returns a small fraction of incident light with a warm body colour; it
+# is a steady-state coating preview, not a temporal phosphorescent afterglow.
+MATERIAL_CATALOG["vu_dial_gloss_white"] = {
+    **_surface((0.96, 0.92, 0.85), roughness=0.075,
+               spec_strength=0.82, shininess=220, grain=0.002),
+    "remit_gain": 0.12,
+}
+MATERIAL_CATALOG["vu_pointer_orange_glass"] = _surface(
+    (0.96, 0.36, 0.04), roughness=0.045, transmission=1.0,
+    opacity=0.0, ior=1.54, spec_strength=0.96, shininess=260,
+    inner_color=(0.82, 0.19, 0.015))
