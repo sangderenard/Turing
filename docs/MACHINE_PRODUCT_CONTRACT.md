@@ -182,7 +182,7 @@ mint blanks, lossless tensor FIFOs):
 
 | origin | Nodus |
 |---|---|
-| the kind's `sample` stages, in dt order | one CPU law row running step 1c, `steps` = `frame`, `batch` = 1, `state` pairs from `kinds.state`, parameters from `parameters` and `settings` |
+| each `sample` stage | its own CPU law row, in dt order, `steps` = `frame`, `batch` = 1, `state` pairs from `kinds.state`, parameters from `parameters` and `settings`; one stage's output feed is the next stage's input feed in the state library (feeds are library addresses, `cpu_fabric_dispatch_tool.h`), so the rows chain without copies |
 | each `frame` stage | a CPU law row with `batch` = `frame`, `steps` = 1, after it |
 | an edge | an EDGE of the canvas, F64 packets of `frame` samples |
 | a setting turned | a parameter feed `Put` (library request 2) before the next packet |
@@ -191,16 +191,11 @@ mint blanks, lossless tensor FIFOs):
 
 Open in this contract before the host can be generated:
 
-- **one step of several stages.** A CPU law row runs one law product a
-  step. The symbolic compiler lowers a law's equations as simultaneous
-  (`compile_sympy_equations` refuses an output read by another equation:
-  "simultaneous next-state outputs cannot be RHS inputs", checked
-  2026-12-10), so a kind's sample stages are not one law by concatenation.
-  Either the law product of a step is the stages lowered in sequence as one
-  function (the compiler's job: a sequenced piece), or the row runs a
-  sequence of law entries a step (Nodus's job). Substituting one stage into
-  the next is an identity, but it inlines whole stages (the scope's
-  amplifiers alone are 159 KB of Wasm) and is not the choice to make here.
+Running each stage over the whole frame before the next (rows) instead of
+sample by sample (the web) gives the same values when no stage reads a later
+stage's output of the same frame: checked for every kind of the CRT bench
+2026-12-10 (none does). A kind that did would need its state pair instead.
+
 - **lookups** (step 1b) read a medium at a position the law computed the
   sample before. On the web the host does it between samples; in a law row
   steps run inside the library, so the medium must enter the law as a
