@@ -9410,6 +9410,7 @@ def _normalize_lexical_values(
     parameter_sequence_element_classes: dict[str, str] = {}
     parameter_mapping_value_classes: dict[str, str] = {}
     parameter_sequence_member_classes: dict[str, tuple[str, ...]] = {}
+    parameter_sequence_inner_element_classes: dict[str, str] = {}
     parameter_mapping_key_classes: dict[str, str] = {}
     known_class_identities = {
         record.identity for record in navigation_table.classes
@@ -9842,6 +9843,28 @@ def _normalize_lexical_values(
             elif element_identity in known_class_identities:
                 parameter_sequence_element_classes[argument.arg] = str(
                     element_identity
+                )
+            # Issue 302ced86.  Program: ``def f(rows: list[list[float]])``
+            # then ``for r in rows: for x in r: total += x``.  Wrong
+            # record: the element annotation is a Subscript, not a Name, so
+            # nothing was recorded; ``r`` and ``x`` had no class and the sum
+            # took no dtype ("region value ... has no settled dtype").
+            # Rule: an element annotated ``list[C]`` with C one primitive
+            # class declares the element class ``builtins.list`` and the
+            # inner element class C, both from the same annotation cell.
+            elif (
+                aggregate_kind == "list"
+                and isinstance(element, ast.Subscript)
+                and isinstance(element.value, ast.Name)
+                and element.value.id == "list"
+                and isinstance(element.slice, ast.Name)
+                and element.slice.id in primitive_class_identities
+            ):
+                parameter_sequence_element_classes[argument.arg] = (
+                    "builtins.list"
+                )
+                parameter_sequence_inner_element_classes[argument.arg] = (
+                    primitive_class_identities[element.slice.id]
                 )
         # Issue c2a20f27.  Program: ``def total(rows: Sequence[Row])`` then
         # ``for row in rows: result += row.value``.  ``typing.Sequence`` has
@@ -10792,6 +10815,13 @@ def _normalize_lexical_values(
                     "sequence_element_class_ref": str(element_class),
                     "sequence_element_annotation_cell": annotation_cell,
                 })
+                inner_class = parameter_sequence_inner_element_classes.get(
+                    name
+                )
+                if inner_class is not None:
+                    attributes["sequence_inner_element_class_ref"] = str(
+                        inner_class
+                    )
             member_classes = parameter_sequence_member_classes.get(name)
             if member_classes is not None and annotation_cell is not None:
                 attributes.update({
@@ -11869,6 +11899,18 @@ def _normalize_lexical_values(
         if declaration is not None:
             class_identity = ".".join(declaration.row)
         target_attributes["result_class_ref"] = str(class_identity)
+        inner_class = iterator_attributes.get(
+            "sequence_inner_element_class_ref"
+        )
+        if inner_class is not None and str(class_identity) == "builtins.list":
+            # Issue 302ced86: the element of ``list[list[C]]`` is itself a
+            # list of C; the same annotation cell declares its elements, so
+            # ``for x in r`` projects C.  No aggregate_kind is stamped on
+            # ``r``: that would demand a sequence arena it does not own.
+            target_attributes["sequence_element_class_ref"] = str(inner_class)
+            target_attributes["sequence_element_annotation_cell"] = (
+                annotation_cell
+            )
         sources = tuple(dict.fromkeys(filter(None, (
             annotation_cell, declaration,
             node_identity_cell(graph, int(iterator_value)),
