@@ -10,7 +10,9 @@
 // and the shift must lie within the movements' travel or the request fails.
 // Regions (the machine's controls, jacks, label regions and raster, in its
 // OBJ coordinates) are carried through the imported scene's own placement and
-// projected by the frame's own matrices into the cropped picture.
+// projected by the frame's own matrices into the cropped picture; a region
+// that declares the way it faces (normal_m) is kept only if it faces the camera,
+// so a back view maps the back's sockets and not the front's knobs behind it.
 import {resolveStudioPhotographicCamera} from './marble_studio_agent.js';
 import {FOCUS_MAX_M} from './marble_lens_controls.js';
 
@@ -30,6 +32,8 @@ export function validateMachinePage(page){
     if(!r||typeof r!=='object'||typeof r.id!=='string'||typeof r.role!=='string'||!Array.isArray(r.points_m)||
         !r.points_m.length||r.points_m.length>8||!r.points_m.every(p=>Array.isArray(p)&&p.length===3&&p.every(Number.isFinite)))
       throw new Error('Each machine_page region has an id, a role and 1..8 points_m');
+    if(r.normal_m!==undefined&&!(Array.isArray(r.normal_m)&&r.normal_m.length===3&&r.normal_m.every(Number.isFinite)))
+      throw new Error('A machine_page region normal_m is three numbers');
   }
   // The OBJ's own box: the asset geometry is the importer's recentred, uniformly
   // rescaled copy of the OBJ, so the two boxes fix the map between them exactly.
@@ -91,7 +95,10 @@ export function machinePageLayout({project,scene,page,width,height}){
   const g=scene.geometryBounds,o=page.objBounds;
   const k=o?(g.max[0]-g.min[0])/(o.max[0]-o.min[0]):1;
   const toGeometry=p=>p.map((v,i)=>g.min[i]+(v-o.min[i])*k);
-  const regions=page.regions.map(({points_m,...r})=>{const q=box(points_m.map(p=>scene.place(toGeometry(p))));
+  // the camera looks along -Z at the front (machinePageCamera): a region whose
+  // face turns away from it (normal_m, the way it faces) is on a hidden side
+  const facing=r=>r.normal_m===undefined||r.normal_m[2]>0;
+  const regions=page.regions.filter(facing).map(({points_m,...r})=>{const q=box(points_m.map(p=>scene.place(toGeometry(p))));
     return {...r,box_px:[q[0]-crop[0],q[1]-crop[1],q[2]-crop[0],q[3]-crop[1]].map(round)};});
   return {crop:{x:crop[0],y:crop[1],width:crop[2]-crop[0],height:crop[3]-crop[1]},regions};
 }

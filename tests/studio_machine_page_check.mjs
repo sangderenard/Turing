@@ -33,4 +33,12 @@ assert.deepEqual(regions[0].box_px,[Math.min(q[0][0],q[1][0])-crop.x,Math.min(q[
 for(const bad of [{oblique:[0.9,0]},{regions:[{id:'x',role:'control',points_m:[[0,0,0]]}]},{extra:1},{pad:0.5}])
   assert.throws(()=>validateMachinePage(bad),undefined,JSON.stringify(bad));
 assert.throws(()=>machinePageCamera({camera:{},scene,unitM,objectCenter,aspect,page}),/photographic/);
+// a region facing away from the camera (a back socket in a front view) is dropped
+{const sided=validateMachinePage({oblique:[0.25,0.2],pad:0.05,margin:0,obj_bounds_m:{min:[0,10,20],max:[140,80,200]},
+  regions:[{id:'front',role:'control',points_m:[[10,20,30]],normal_m:[0,0,1]},
+           {id:'back',role:'connector',points_m:[[10,20,30]],normal_m:[0,0,-1]},
+           {id:'any',role:'label',points_m:[[10,20,30]]}]});
+ assert.deepEqual(machinePageLayout({project,scene,page:sided,width:W,height:H}).regions.map(r=>r.id),['front','any']);
+ assert.throws(()=>validateMachinePage({regions:[{id:'x',role:'c',points_m:[[0,0,0]],normal_m:[0,1]}],
+   obj_bounds_m:{min:[0,0,0],max:[1,1,1]}}),/normal_m/);}
 console.log('studio machine page: ok');
