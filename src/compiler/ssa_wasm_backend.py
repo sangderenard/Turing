@@ -1442,6 +1442,21 @@ def emit_ssa_module_to_wasm_core(
         # the function's own scratch; an ``output`` is the function's own
         # result span, which the LLVM lane receives as a result pointer and
         # this lane allocates in the function's static frame and returns.
+        #
+        # Its element class is physical: the posted ``ssa_value`` fact's
+        # physical dtype (``physical_kind`` reads the same), falling back to
+        # the descriptor. ``SSATensorDescriptor.dtype`` is the value's
+        # LOGICAL dtype (``register_tensor`` writes ``value.dtype`` and sizes
+        # ``byte_size`` from the physical one). Program: ``where(c, x < 2,
+        # y < 1)`` in a batched law (crt_texel's erf saturation test,
+        # 2026-12-09) lowers to ``where_double`` over float64 spans; its
+        # result's descriptor reads bool with 8-byte elements. Wrong record:
+        # comparing that logical bool with the float64 requirement refused a
+        # correctly booked arena.
+        physical = posted_ssa_value_fact(env.function, value_id, book=book)
+        element_class = str(
+            physical.physical_dtype if physical is not None and physical.physical_dtype
+            else descriptor.dtype if descriptor is not None else "").casefold()
         if (requirement is None or requirement.dynamic
                 or requirement.element_count is None
                 or tuple(output.shape or ()) != tuple(requirement.shape)
@@ -1450,13 +1465,17 @@ def emit_ssa_module_to_wasm_core(
                     or descriptor.metadata_state != "static"
                     or int(descriptor.data_value_id) != value_id
                     or tuple(descriptor.shape) != tuple(requirement.shape)
-                    or str(descriptor.dtype).casefold()
-                        != str(requirement.dtype).casefold()))):
+                    or element_class != str(requirement.dtype).casefold()))):
             shortfalls.append(WasmEmissionShortfall(
                 "Call", f"{env.function.name}: output %t{value_id} shaped "
                 f"{tuple(output.shape or ())} lacks a booked static arena "
                 f"(requirement {None if requirement is None else (requirement.element_count, tuple(requirement.shape))}, "
-                f"descriptor {None if descriptor is None else descriptor.storage!r})",
+                f"descriptor {None if descriptor is None else descriptor.storage!r}; "
+                f"dynamic={None if requirement is None else requirement.dynamic}, "
+                f"metadata={None if descriptor is None else descriptor.metadata_state!r}, "
+                f"data=%t{None if descriptor is None else descriptor.data_value_id}, "
+                f"dtype={None if requirement is None else requirement.dtype!r}/"
+                f"{element_class!r})",
             ))
             return
         spelling = str(requirement.dtype).casefold()
@@ -2344,6 +2363,24 @@ def emit_ssa_module_to_wasm_core(
         builder.br(0).end().end()
         return True
 
+    scalar_cells: dict[tuple[str, int], int] = {}
+
+    def scalar_cell(env, value) -> int:
+        """Store an f64 local's current value in its one-element static cell
+        and return the cell's address (the cell is booked once per value)."""
+
+        nonlocal aggregate_end
+        key = (env.function.name, int(value.id))
+        address = scalar_cells.get(key)
+        if address is None:
+            address = (aggregate_end + 7) // 8 * 8
+            aggregate_end = address + 8
+            scalar_cells[key] = address
+        builder.i32_const(address)
+        push(env, value)
+        builder.store()
+        return address
+
     def emit_call(env, instruction) -> None:
         """``call`` a module function with the LLVM-style internal ABI."""
 
@@ -2358,7 +2395,23 @@ def emit_ssa_module_to_wasm_core(
             return
         ensure_call_output_arena(env, instruction)
         param_kinds, result_kinds = signatures[callee_name]
-        for actual, kind in zip(instruction.args, param_kinds):
+        output_position = instruction.attributes.get("ssa_output_argument")
+        for position, (actual, kind) in enumerate(zip(instruction.args, param_kinds)):
+            if (kind == "i32" and position != output_position
+                    and not tuple(actual.shape or ())
+                    and env.kinds.get(int(actual.id)) == "f64"):
+                # Program: a batched law whose planned region 0 computes
+                # a rank-0 constant (``sqrt(2)`` scaled; crt_texel's swept
+                # spot, 2026-12-09) that later regions read as the scalar
+                # operand of ``binary_scalar_double``. Pointer-ness closes
+                # through that kernel's formal to the region formals, but
+                # the caller holds the value in an f64 local (loaded from
+                # region 0's result). Wrong record: "%t143 is f64; no exact
+                # conversion to i32". Rule: a rank-0 value read where an
+                # address is formal is passed as a one-element cell of this
+                # frame holding it -- the LLVM lane's one-element alloca.
+                builder.i32_const(scalar_cell(env, actual))
+                continue
             if not push_as(env, actual, kind, "Call", _INDEX_CONVERSIONS):
                 return
         builder.call(function_index[callee_name])
@@ -2564,7 +2617,17 @@ def emit_ssa_module_to_wasm_core(
                 "binary_double", "binary_scalar_double", "unary_double"}:
             return None
         result = instruction.res
-        if result is None or value_kind(result) != "f64" or not tuple(result.shape or ()):
+        # A rank-0 result is a count-1 step, as in ssa_llvm_backend's
+        # ``_fusable_elementwise`` (no rank test there). Program: a batched
+        # law carrying ``sqrt(2)`` (``math.sqrt(2.0)``; crt_texel's swept
+        # spot, 2026-12-09) plans ``unary_double(%1, %2, 1, sqrt)`` over
+        # rank-0 cells. Wrong record: excluded here, the call reached the
+        # kernel-call path, which has no pointer for a rank-0 value this lane
+        # keeps in a local ("no exact conversion to i32", "lacks a booked
+        # static arena"). Rule: the run reads and writes rank-0 values in
+        # their locals (``emit_fused_run``); LLVM reads them from their
+        # one-element allocas.
+        if result is None or value_kind(result) != "f64":
             return None
         position = instruction.attributes.get("ssa_output_argument")
         arguments = list(instruction.args)
@@ -2691,7 +2754,7 @@ def emit_ssa_module_to_wasm_core(
         for constant in hoisted:
             emit_straight_instruction(env, constant)
         for item, _step in run:
-            if int(item.res.id) in stored:
+            if int(item.res.id) in stored and tuple(item.res.shape or ()):
                 ensure_call_output_arena(env, item)
         count = run[0][1][4]
         index = builder.declare_local("i32")
@@ -2727,6 +2790,8 @@ def emit_ssa_module_to_wasm_core(
             for table in (registers, hoisted_scalars, loaded):
                 if operand_id in table:
                     return table[operand_id]
+            if not tuple(operand.shape or ()) and env.kinds.get(operand_id) == "f64":
+                return env.slots[operand_id]    # a rank-0 value is its local
             local = builder.declare_local("f64")
             push(env, operand)
             builder.local_get(byte).raw(OP_I32_ADD).load().local_set(local)
@@ -2741,7 +2806,11 @@ def emit_ssa_module_to_wasm_core(
             spell(builder, operands, import_index)
             builder.local_set(result)
             registers[int(item.res.id)] = result
-            if int(item.res.id) in stored:
+            if int(item.res.id) in stored and not tuple(item.res.shape or ()):
+                # a rank-0 result lives in its own local, as every scalar here
+                builder.local_get(result)
+                builder.local_set(slot_for(env, item.res, "f64"))
+            elif int(item.res.id) in stored:
                 push(env, item.res)
                 builder.local_get(byte).raw(OP_I32_ADD).local_get(result).store()
         builder.local_get(index).i32_const(1).raw(OP_I32_ADD).local_set(index)
@@ -2916,6 +2985,14 @@ def emit_ssa_module_to_wasm_core(
                 ))
                 return
             for value, kind in zip(instruction.args, result_kinds):
+                if (kind == "i32" and not tuple(value.shape or ())
+                        and env.kinds.get(int(value.id)) == "f64"):
+                    # The caller reads this result through an address (it
+                    # GEPs and Loads it), as from the LLVM lane's alloca: a
+                    # rank-0 result held in a local is returned as its
+                    # one-element cell (``scalar_cell``; crt_texel region 0).
+                    builder.i32_const(scalar_cell(env, value))
+                    continue
                 if not push_as(env, value, kind, "Ret", _INDEX_CONVERSIONS):
                     return
 

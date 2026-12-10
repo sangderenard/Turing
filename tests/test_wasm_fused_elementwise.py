@@ -90,3 +90,89 @@ def test_fused_lanes_equal_the_kernel_calls(tmp_path, monkeypatch):
                                     capture_output=True, check=True).stdout)
     assert got["fused"] == got["kernel"]
     assert all(np.isfinite(column).all() for column in map(np.asarray, got["fused"]))
+
+
+SCALAR_LAW = '''
+import math
+
+def scaled(x):
+    t0 = 0.5
+    t1 = 2.0
+    t2 = math.sqrt(t1)
+    t5 = x.sqrt()
+    t3 = t0 * t2
+    return t3 * t5
+'''
+
+
+def test_rank0_constant_kernel_is_a_count_one_run(tmp_path):
+    """``math.sqrt(2.0)`` in a batched law (the printed source of SymPy's
+    ``sqrt(x/2)``) plans ``unary_double`` over rank-0 cells. The lane emits it
+    as a count-1 fused step in locals, as the LLVM lane does over one-element
+    allocas, instead of refusing the kernel call (crt_texel, 2026-12-09)."""
+    import math
+
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        SCALAR_LAW, "scaled", python_bindings={"AbstractTensor": AbstractTensor, "math": math},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        name="scaled_batched", runtime_closure_only=True,
+        extraction_contract=batch_contract("scaled", ("x",), BATCH),
+        progress_bars=False,
+    )
+    entry = exports[0]
+    core = emit_ssa_module_to_wasm_core(module, entry, entry_name=entry)
+    assert core.complete, core.shortfalls
+    xs = np.linspace(0.1, 9.0, BATCH)
+    (tmp_path / "core.wasm").write_bytes(core.binary)
+    spec = {"modules": {"core": str(tmp_path / "core.wasm")},
+            "contracts": {"core": core_contract(core, module, entry)}, "feeds": {"x": xs.tolist()}}
+    got = json.loads(subprocess.run(["node", "-e", _NODE], input=json.dumps(spec), text=True,
+                                    capture_output=True, check=True).stdout)
+    want = [0.5 * math.sqrt(2.0) * math.sqrt(x) for x in xs]
+    assert got["core"][0] == want
+
+
+MASK_SELECT_LAW = '''
+def pick(x, y):
+    c = x > 0.5
+    a = x < 2.0
+    b = y < 1.0
+    m = AbstractTensor.where(c, a, b)
+    return AbstractTensor.where(m, x * 3.0, y)
+'''
+
+
+def test_selected_mask_books_its_physical_arena(tmp_path):
+    """A selection between two masks lowers to ``where_double`` over float64
+    spans while its descriptor keeps the logical ``bool``; the arena check
+    reads the posted physical dtype (crt_texel's erf saturation test,
+    2026-12-09) and the result is NumPy's bit for bit."""
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        MASK_SELECT_LAW, "pick", python_bindings={"AbstractTensor": AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        name="pick_batched", runtime_closure_only=True,
+        extraction_contract=batch_contract("pick", ("x", "y"), BATCH),
+        progress_bars=False,
+    )
+    entry = exports[0]
+    core = emit_ssa_module_to_wasm_core(module, entry, entry_name=entry)
+    assert core.complete, core.shortfalls
+    rng = np.random.default_rng(3)
+    x, y = rng.uniform(0, 3, BATCH), rng.uniform(0, 2, BATCH)
+    (tmp_path / "core.wasm").write_bytes(core.binary)
+    spec = {"modules": {"core": str(tmp_path / "core.wasm")},
+            "contracts": {"core": core_contract(core, module, entry)},
+            "feeds": {"x": x.tolist(), "y": y.tolist()}}
+    got = json.loads(subprocess.run(["node", "-e", _NODE], input=json.dumps(spec), text=True,
+                                    capture_output=True, check=True).stdout)
+    assert got["core"][0] == np.where(np.where(x > 0.5, x < 2.0, y < 1.0), x * 3.0, y).tolist()
