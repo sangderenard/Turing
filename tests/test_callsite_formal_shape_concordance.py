@@ -1270,9 +1270,12 @@ def test_dynamic_flatten_unsqueeze_and_shape_reshape_keep_exact_contract():
             "shape": (), "dtype": "int64", "rank": 1,
             "metadata_state": "dynamic",
         }
+        # unsqueeze(1) of a dynamic rank-1 span is (count, 1): the new unit
+        # axis lands after the only unknown (leading) extent, so the
+        # result keeps the dynamic-leading ``sequence_row_shape`` form.
         assert _tensor_descriptor_rule(graph, 3) == {
             "shape": (), "dtype": "int64", "rank": 2,
-            "metadata_state": "dynamic",
+            "metadata_state": "dynamic", "sequence_row_shape": (1,),
         }
         assert _tensor_descriptor_rule(graph, 5) == {
             "shape": (), "dtype": "int64", "rank": 1,
@@ -1430,9 +1433,14 @@ def test_exact_record_view_is_bound_to_forwarded_method_receiver_formal():
                     stage=READ_SCOPE_FORK,
                     provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
                 )
-        # Settle the generic field descriptor first.  Publishing the exact
-        # receiver record must withdraw this stale state and recompute it.
-        assert _tensor_descriptor(callee, 1) is None
+        # Settle the generic field descriptor first: the class-wide span
+        # declaration is a complete dynamic boundary with an unknown dtype
+        # (dc1096f8f).  Publishing the exact receiver record must withdraw
+        # this stale state and recompute it.
+        assert _tensor_descriptor(callee, 1) == {
+            "shape": (), "dtype": "unknown", "rank": 1,
+            "metadata_state": "dynamic",
+        }
         caller_view = _post_source_value_record_view(
             caller, 7, exact, sources=(node_identity_cell(caller, 7),),
         )
@@ -1865,8 +1873,19 @@ def test_dynamic_zeros_shape_tuple_states_rank_before_explicit_cast():
     )
     graph.G.add_edges_from(((0, 1), (1, 2)))
 
-    _book, token = begin_identity_book()
+    book, token = begin_identity_book()
     try:
+        # Constructor defaults read the call's identity cell (f2275a15a), so
+        # the hand-built graph is registered on the book as ingestion would.
+        scope = book.mint_scope("dynamic_zeros_shape_tuple", READ_SCOPE_FORK)
+        graph.G.graph["ingestion_value_scope"] = scope
+        for node_id, data in graph.G.nodes(data=True):
+            book.post(
+                INGESTION_VALUE, (scope, node_id),
+                NodeFact(data.get("type"), data.get("op"), data.get("label")),
+                stage=READ_SCOPE_FORK,
+                provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
+            )
         assert _tensor_descriptor_rule(graph, 2) == {
             "shape": (), "dtype": "unknown", "rank": 1,
             "metadata_state": "dynamic",
