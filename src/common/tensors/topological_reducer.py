@@ -2928,6 +2928,27 @@ def _source_read_names(node: Any) -> set[str]:
     }
 
 
+def presence_test_subject(test: Any) -> str | None:
+    """``x`` when ``test`` is the presence test ``x is not None``; else None.
+
+    An optional value is a payload plus its presence: ``x is not None`` reads
+    that presence.  Two such tests of the same version of ``x`` are the same
+    question, so a name one of them bound is bound under the other.
+    """
+
+    if (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.IsNot)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value is None
+    ):
+        return test.left.id
+    return None
+
+
 def _source_entry_names(node: Any) -> set[str]:
     """Names whose entry version a control statement can observe: the names
     it reads (``_source_read_names``) and the names it binds in its own
@@ -8619,6 +8640,11 @@ def _normalize_lexical_values(
     normal_continuation_cells: dict[tuple[str, int], Any] = {}
     deleted_names: set[str] = set()
     identity_bindings: dict[str, list[int]] = {}
+    # Names bound only in the body of a presence test (``if x is not None:``)
+    # with no earlier version: name -> (x, x's version at the test, value).
+    # A later body under the same presence test of the same version of x
+    # reads that value (``presence_test_subject``).
+    presence_bindings: dict[str, tuple[str, int, int]] = {}
     # Exact AST ownership of assignment sites, not a source-line containment
     # guess. ``position = size`` executed inside a retained loop captures
     # THIS iteration's size; the same assignment before it freezes its seed.
@@ -21299,6 +21325,31 @@ def _normalize_lexical_values(
             # boundary is the CURSOR (which cell is current per field row).
             before_field_cells = dict(field_state_cursor)
             body_environment = dict(before)
+            # Program: ``if m is not None: t = f(m); ...`` then later ``if m
+            # is not None: g(t)`` (dt_controller's ``STController.pi_update``
+            # with its optional ``dt_min``).  Wrong record: ``t`` is bound in
+            # one arm only, so the merge dropped it and the second read became
+            # an ``external`` Input with no producer and no dtype.  Rule: a
+            # body entered under the same presence test of the same version of
+            # ``m`` is a path on which ``t`` was bound; it reads that value.
+            # Any other read of ``t`` still finds no binding and refuses, as
+            # Python's would raise UnboundLocalError.
+            presence_subject = presence_test_subject(body_statement.test)
+            presence_version = (
+                None if presence_subject is None
+                else before.get(presence_subject)
+            )
+            if isinstance(presence_version, int):
+                for bound_name, (subject, version, value) in tuple(
+                    presence_bindings.items()
+                ):
+                    if (
+                        subject == presence_subject
+                        and version == presence_version
+                        and bound_name not in body_environment
+                        and int(value) in graph.G
+                    ):
+                        body_environment[bound_name] = int(value)
             environment.clear()
             environment.update(body_environment)
             body_result = None
@@ -21514,6 +21565,20 @@ def _normalize_lexical_values(
                     if body_value == else_value:
                         if body_value is not None:
                             environment[name] = body_value
+                        continue
+                    if (
+                        isinstance(presence_version, int)
+                        and isinstance(body_value, int)
+                        and else_value is None
+                        and not body_statement.orelse
+                    ):
+                        # Bound only where ``presence_subject`` is present:
+                        # no merged version exists; a later body under the
+                        # same presence test reads it (see the arm entry).
+                        presence_bindings[name] = (
+                            str(presence_subject), int(presence_version),
+                            int(body_value),
+                        )
                         continue
                     if failure_exit_guard and else_value is None:
                         # Bound first in the protected body: no exit carries
