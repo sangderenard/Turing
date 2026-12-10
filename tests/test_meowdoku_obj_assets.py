@@ -287,3 +287,13 @@ def test_an_engine_toy_part_becomes_an_owned_obj_source(library, monkeypatch):
         store.put({'name': 'Lab scope', 'studio_part': 'crt-oscilloscope', 'yaw_deg': float('nan')}, alice)
     with pytest.raises(obj_assets.AssetError):
         store.put({'name': 'Lab scope', 'studio_part': 'crt-oscilloscope', 'obj': 'v 0 0 0'}, alice)
+    # a machine page's regions: only for exactly this machine's OBJ, in that OBJ's box
+    sha = store.get(digest, alice, geometry=False)['source_sha256']
+    mapped = obj_assets.studio_part_regions({'studio_part': 'crt-oscilloscope', 'yaw_deg': 180}, sha)
+    roles = {r['role'] for r in mapped['regions']}
+    assert roles == {'control', 'label', 'jack', 'screen'}
+    lo, hi = mapped['obj_bounds_m']['min'], mapped['obj_bounds_m']['max']
+    assert all(lo[a] - 1e-6 <= p[a] <= hi[a] + 1e-6 for r in mapped['regions'] for p in r['points_m'] for a in range(3))
+    with pytest.raises(obj_assets.AssetError) as refused:
+        obj_assets.studio_part_regions({'studio_part': 'crt-oscilloscope', 'yaw_deg': 0}, sha)
+    assert refused.value.status == 409

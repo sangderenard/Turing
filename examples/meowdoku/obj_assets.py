@@ -377,3 +377,36 @@ def studio_part_source(value):
         raise AssetError('No such Studio part', 404)
     obj, mtl = machine_obj.part_obj(entries[value['studio_part']], float(yaw))
     return {'name': value.get('name'), 'obj': obj, 'mtl': mtl}
+
+
+def studio_part_regions(value, source_sha256):
+    """{studio_part, yaw_deg?} -> {regions, obj_bounds_m}: the machine page regions of that
+    engine_toy machine (engine_toy/machine_obj.py part_regions), in the coordinates of the OBJ
+    it writes, and that OBJ's box.
+
+    The scene asset must be that exact OBJ: its source digest is compared with the
+    OBJ machine_obj writes for the same part and turn, so regions never describe a
+    different machine than the one photographed."""
+    if (not isinstance(value, dict) or set(value) - {'studio_part', 'yaw_deg'}
+            or not isinstance(value.get('studio_part'), str)):
+        raise AssetError('Expected studio_part and optional yaw_deg')
+    yaw = value.get('yaw_deg', 0.0)
+    if isinstance(yaw, bool) or not isinstance(yaw, (int, float)) or not math.isfinite(yaw) or abs(yaw) > 360:
+        raise AssetError('yaw_deg must be a finite angle within one turn')
+    _engine_toy()
+    import machine_obj
+    from studio_parts import studio_part_catalog
+    catalog = studio_part_catalog()
+    entries = {entry['key']: entry for entry in [*catalog['parts'], *catalog.get('instruments', [])]}
+    if value['studio_part'] not in entries:
+        raise AssetError('No such Studio part', 404)
+    entry = entries[value['studio_part']]
+    obj, _mtl = machine_obj.part_obj(entry, float(yaw))
+    if hashlib.sha256(obj.encode('utf-8')).hexdigest() != source_sha256:
+        raise AssetError('The scene asset is not this Studio part at this turn', 409)
+    # The OBJ's own box: the importer recentres and rescales the mesh uniformly, so
+    # this box and the asset geometry's box fix where each region lands.
+    points = [[float(x) for x in line.split()[1:4]] for line in obj.splitlines() if line.startswith('v ')]
+    bounds = {'min': [min(p[a] for p in points) for a in range(3)],
+              'max': [max(p[a] for p in points) for a in range(3)]}
+    return {'regions': machine_obj.part_regions(entry, float(yaw)), 'obj_bounds_m': bounds}

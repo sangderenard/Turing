@@ -241,6 +241,7 @@ def run_headless_page(chrome, prefix, files, timeout, done, receipts, *, label="
 # assets.json, the folder the page itself is served from; nothing else on disk.
 SETTINGS_SCRIPT = b'''import {resolveStudioAgentSettings} from './marble_studio_agent.js';
 import {renderStudioPhongFrame} from './studio_phong_frame.js';
+import {validateMachinePage} from './studio_machine_page.js';
 try {
  const get=p=>fetch(p).then(r=>{if(!r.ok)throw Error(p+' '+r.status);return p.endsWith('.json')?r.json():r.text();});
  const [request,assets,defaults,vertex,fragment]=await Promise.all(['request.json','assets.json','defaults.json',
@@ -252,10 +253,20 @@ try {
  if(!gl.getExtension('EXT_color_buffer_float'))throw Error('EXT_color_buffer_float is unavailable');
  const {phong,...studio}=request;
  const resolved=await resolveStudioAgentSettings({...studio,operation:'ray-payload'},{assets,defaults:defaults??undefined,aspect:width/height});
+ const page=request.phong.machine_page?validateMachinePage(request.phong.machine_page):null;
  const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
-   prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops});
+   prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops,
+   machinePage:page&&{page,camera:resolved.settings.camera}});
  const error=gl.getError();if(error)throw Error('WebGL error '+error);
- await fetch('receipt',{method:'POST',body:JSON.stringify({ok:true,frame:{...frame,width,height,data_url:canvas.toDataURL('image/png')}})});
+ let picture=canvas;
+ if(frame.machinePage){
+  // the machine page's crop: the machine's projected box, from the drawn frame
+  const {x,y,width:w,height:h}=frame.machinePage.crop;
+  picture=document.createElement('canvas');picture.width=w;picture.height=h;
+  picture.getContext('2d').drawImage(canvas,x,y,w,h,0,0,w,h);
+ }
+ await fetch('receipt',{method:'POST',body:JSON.stringify({ok:true,frame:{...frame,width:picture.width,height:picture.height,
+   data_url:picture.toDataURL('image/png')}})});
 } catch(error) {
  await fetch('receipt',{method:'POST',body:JSON.stringify({ok:false,error:String(error?.stack||error).slice(0,2048)})});
 }
@@ -295,7 +306,8 @@ class StudioPhongSettingsHost:
         if not isinstance(request, dict) or request.get("operation") != "phong":
             raise StudioAgentError("A phong request is required")
         phong = request.get("phong")
-        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops"} or
+        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page"} or
+                not isinstance(phong.get("machine_page", {}), dict) or
                 any(type(phong.get(k)) is not int or not 16 <= phong[k] <= 2048 for k in ("width", "height")) or
                 not isinstance(phong.get("exposure_stops", 0), (int, float)) or
                 not -16 <= phong.get("exposure_stops", 0) <= 16):
@@ -325,9 +337,19 @@ class StudioPhongSettingsHost:
         if not isinstance(data_url, str) or not data_url.startswith("data:image/png;base64,"):
             raise StudioAgentError("Studio Phong did not return a PNG")
         png = base64.b64decode(data_url.split(",", 1)[1], validate=True)
+        # A machine page is cropped to the machine; otherwise the PNG is the frame asked for.
+        page = frame.get("machinePage") if "machine_page" in phong else None
+        size = ((page["crop"]["width"], page["crop"]["height"]) if isinstance(page, dict) and isinstance(page.get("crop"), dict)
+                else (phong["width"], phong["height"]))
         if (len(png) > MAX_BYTES or png[:8] != b"\x89PNG\r\n\x1a\n" or len(png) < 24 or
-                int.from_bytes(png[16:20], "big") != phong["width"] or
-                int.from_bytes(png[20:24], "big") != phong["height"]):
+                ("machine_page" in phong and not isinstance(page, dict)) or
+                not all(type(v) is int and 0 < v <= limit for v, limit in zip(size, (phong["width"], phong["height"]))) or
+                int.from_bytes(png[16:20], "big") != size[0] or
+                int.from_bytes(png[20:24], "big") != size[1]):
             raise StudioAgentError("Studio Phong PNG dimensions or size differ")
-        return {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(png).hexdigest(),
-                "blob": base64.b64encode(png).decode()}
+        product = {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(png).hexdigest(),
+                   "blob": base64.b64encode(png).decode()}
+        if page is not None:
+            product["machine_page"] = {"width": size[0], "height": size[1], "crop": page["crop"],
+                                       "camera": page["camera"], "regions": page["regions"]}
+        return product

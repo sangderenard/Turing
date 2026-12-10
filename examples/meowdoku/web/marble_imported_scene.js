@@ -60,6 +60,9 @@ export function importedSceneFaces(asset,{width,supportY,materialBase=null,mater
     faces.push([a,b,c,row(materials[i]),[normal,normal,normal]]);
   }
   const height=(maxY-minY)*scale,depth=(maxZ-minZ)*scale;
-  return {faces,rows:pbr.length/16,pbr,scale,bounds:{width,height,depth},
+  // place: a point in the asset geometry's coordinates, carried by the same placement;
+  // geometryBounds: that geometry's box, before placement.
+  const place=p=>[(p[0]-cx)*scale,supportY+(p[1]-minY)*scale,(p[2]-cz)*scale];
+  return {faces,rows:pbr.length/16,pbr,scale,place,geometryBounds:{min:[minX,minY,minZ],max:[maxX,maxY,maxZ]},bounds:{width,height,depth},
     frame:{center:[0,supportY+height/2,0],radius:Math.hypot(width,height,depth)/2}};
 }
