@@ -1,9 +1,14 @@
 {
  "schema": "turing.wasm-core-abi.v1",
  "entrypoint": "crt_aluminium__crt_aluminium",
- "memory_bytes": 155656,
- "reserved_bytes": 73736,
+ "memory_bytes": 221192,
+ "reserved_bytes": 139272,
  "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ],
   [
    "math",
    "acos",
@@ -111,7 +116,7 @@
    "shape": [
     1024
    ],
-   "offset": 73736
+   "offset": 139272
   },
   {
    "kind": "buffer",
@@ -123,7 +128,7 @@
    "shape": [
     1024
    ],
-   "offset": 81928
+   "offset": 147464
   },
   {
    "kind": "buffer",
@@ -135,7 +140,7 @@
    "shape": [
     1024
    ],
-   "offset": 90120
+   "offset": 155656
   },
   {
    "kind": "buffer",
@@ -147,7 +152,7 @@
    "shape": [
     1024
    ],
-   "offset": 98312
+   "offset": 163848
   },
   {
    "kind": "buffer",
@@ -159,7 +164,7 @@
    "shape": [
     1024
    ],
-   "offset": 106504
+   "offset": 172040
   },
   {
    "kind": "buffer",
@@ -171,7 +176,7 @@
    "shape": [
     1024
    ],
-   "offset": 114696
+   "offset": 180232
   },
   {
    "kind": "buffer",
@@ -183,7 +188,7 @@
    "shape": [
     1024
    ],
-   "offset": 122888
+   "offset": 188424
   },
   {
    "kind": "buffer",
@@ -195,7 +200,7 @@
    "shape": [
     1024
    ],
-   "offset": 131080
+   "offset": 196616
   },
   {
    "kind": "buffer",
@@ -207,7 +212,7 @@
    "shape": [
     1024
    ],
-   "offset": 139272
+   "offset": 204808
   },
   {
    "kind": "buffer",
@@ -219,7 +224,7 @@
    "shape": [
     1024
    ],
-   "offset": 147464
+   "offset": 213000
   }
  ],
  "aliased_outputs": [],

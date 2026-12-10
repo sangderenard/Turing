@@ -1,32 +1,12 @@
 {
  "schema": "turing.wasm-core-abi.v1",
  "entrypoint": "crt_phosphor__crt_phosphor",
- "memory_bytes": 1228808,
- "reserved_bytes": 671752,
+ "memory_bytes": 1654792,
+ "reserved_bytes": 1097736,
  "imports": [
   [
-   "math",
-   "acos",
-   1
-  ],
-  [
-   "math",
-   "acosh",
-   1
-  ],
-  [
-   "math",
-   "asin",
-   1
-  ],
-  [
-   "math",
-   "asinh",
-   1
-  ],
-  [
-   "math",
-   "atan",
+   "turing",
+   "turing_validation_error",
    1
   ],
   [
@@ -36,53 +16,8 @@
   ],
   [
    "math",
-   "atanh",
-   1
-  ],
-  [
-   "math",
-   "cos",
-   1
-  ],
-  [
-   "math",
-   "cosh",
-   1
-  ],
-  [
-   "math",
-   "exp",
-   1
-  ],
-  [
-   "math",
-   "log",
-   1
-  ],
-  [
-   "math",
    "pow",
    2
-  ],
-  [
-   "math",
-   "sin",
-   1
-  ],
-  [
-   "math",
-   "sinh",
-   1
-  ],
-  [
-   "math",
-   "tan",
-   1
-  ],
-  [
-   "math",
-   "tanh",
-   1
   ]
  ],
  "inputs": [
@@ -118,7 +53,7 @@
    "shape": [
     4096
    ],
-   "offset": 671752
+   "offset": 1097736
   },
   {
    "kind": "buffer",
@@ -130,7 +65,7 @@
    "shape": [
     4096
    ],
-   "offset": 704520
+   "offset": 1130504
   },
   {
    "kind": "buffer",
@@ -142,7 +77,7 @@
    "shape": [
     4096
    ],
-   "offset": 737288
+   "offset": 1163272
   },
   {
    "kind": "buffer",
@@ -154,7 +89,7 @@
    "shape": [
     4096
    ],
-   "offset": 770056
+   "offset": 1196040
   },
   {
    "kind": "buffer",
@@ -166,7 +101,7 @@
    "shape": [
     4096
    ],
-   "offset": 802824
+   "offset": 1228808
   },
   {
    "kind": "buffer",
@@ -178,7 +113,7 @@
    "shape": [
     4096
    ],
-   "offset": 835592
+   "offset": 1261576
   },
   {
    "kind": "buffer",
@@ -190,7 +125,7 @@
    "shape": [
     4096
    ],
-   "offset": 868360
+   "offset": 1294344
   },
   {
    "kind": "buffer",
@@ -202,7 +137,7 @@
    "shape": [
     4096
    ],
-   "offset": 901128
+   "offset": 1327112
   },
   {
    "kind": "buffer",
@@ -214,7 +149,7 @@
    "shape": [
     4096
    ],
-   "offset": 933896
+   "offset": 1359880
   },
   {
    "kind": "buffer",
@@ -226,7 +161,7 @@
    "shape": [
     4096
    ],
-   "offset": 966664
+   "offset": 1392648
   },
   {
    "kind": "buffer",
@@ -238,7 +173,7 @@
    "shape": [
     4096
    ],
-   "offset": 999432
+   "offset": 1425416
   },
   {
    "kind": "buffer",
@@ -250,7 +185,7 @@
    "shape": [
     4096
    ],
-   "offset": 1032200
+   "offset": 1458184
   },
   {
    "kind": "buffer",
@@ -262,7 +197,7 @@
    "shape": [
     4096
    ],
-   "offset": 1064968
+   "offset": 1490952
   },
   {
    "kind": "buffer",
@@ -274,7 +209,7 @@
    "shape": [
     4096
    ],
-   "offset": 1097736
+   "offset": 1523720
   },
   {
    "kind": "buffer",
@@ -286,7 +221,7 @@
    "shape": [
     4096
    ],
-   "offset": 1130504
+   "offset": 1556488
   },
   {
    "kind": "buffer",
@@ -298,7 +233,7 @@
    "shape": [
     4096
    ],
-   "offset": 1163272
+   "offset": 1589256
   },
   {
    "kind": "buffer",
@@ -310,7 +245,7 @@
    "shape": [
     4096
    ],
-   "offset": 1196040
+   "offset": 1622024
   }
  ],
  "aliased_outputs": [],

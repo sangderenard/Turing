@@ -970,6 +970,9 @@ class WasmCoreArtifact:
 _WASM_UNARY_OPS = {
     "Sqrt": 0x9F, "sqrt": 0x9F, "Floor": 0x9C, "floor": 0x9C,
     "Ceil": 0x9B, "ceil": 0x9B, "Trunc": 0x9D, "trunc": 0x9D,
+    # Repository Round is ties-to-even (C nearbyint, LLVM llvm.roundeven):
+    # f64.nearest, as the scalar lane spells it. The signal cores' pow uses it.
+    "Round": 0x9E,
 }
 _WASM_INTEGRAL_UNARY = {"floor", "ceil", "trunc"}
 _WASM_UNARY_INTRINSICS = {
@@ -2186,6 +2189,26 @@ def emit_ssa_module_to_wasm_core(
                 if all(push_as(env,a,"i32",operation) for a in instruction.args):
                     builder.raw(0x71 if operation=="LAnd" else 0x72).local_set(slot_for(env,instruction.res,"i32"))
             else: shortfalls.append(WasmEmissionShortfall(operation,"logical operands must be boolean i32"))
+            return
+        _bool = {"bool", "i1"}
+        if (operation in {"And", "Or", "Not"} and instruction.res is not None
+                and str(instruction.res.dtype).casefold() in _bool
+                and instruction.args
+                and all(str(a.dtype).casefold() in _bool for a in instruction.args)):
+            # Program: the signal cores' pow (``_pow_signal_core``) under
+            # deploy on this lane, the CRT optics stage (2026-12-09). Wrong
+            # record: its guard predicates are bool ``And``/``Or``/``Not``
+            # with no ``llvm_opcode``, read as integer bit operations and
+            # refused. Rule: on bools (i32 0/1 here) they are the logical
+            # operations, as ``LAnd``/``LOr`` above and the scalar lane's
+            # ``Not`` of a bool spell them.
+            if operation == "Not":
+                if len(instruction.args) == 1 and push_as(env, instruction.args[0], "i32", operation):
+                    builder.raw(0x45).local_set(slot_for(env, instruction.res, "i32"))  # i32.eqz
+            elif len(instruction.args) == 2 and all(
+                    push_as(env, a, "i32", operation) for a in instruction.args):
+                builder.raw(0x71 if operation == "And" else 0x72).local_set(
+                    slot_for(env, instruction.res, "i32"))
             return
         if operation in {"And", "Or", "Xor", "Shl", "AShr"}:
             bitops = {
