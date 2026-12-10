@@ -1482,8 +1482,15 @@ def configure_publication_limits(state, targets):
 
 
 def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=DT_CHANNEL_NAMES,
-                       controls=None):
+                       controls=None, dt_dtype="float64"):
     """The state's span fields plus the dt system's own records.
+
+    ``dt_dtype`` is the bit depth of simulation time: every formal named
+    ``dt`` (the controller's, the generated step's, each law's) and the
+    entry's ``round_dt``/``dt_initial`` are declared that scalar dtype.  The
+    controller carries ``dt`` as an AbstractTensor scalar and ``advance``
+    may receive it restored to a float (``_restore_type``), so both classes
+    are expected.  ``dx`` is space, not time, and stays float64.
 
     ``controls`` maps a state column to the semantic action or shell resource
     a shell fills it from before each round (``{"select_row":
@@ -1592,15 +1599,17 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
     ]
     values += [
         {"function": entry, "parameter": name, "storage": "scalar",
-         "dtype": "float64", "rank": 0, "python_type": "builtins.float"}
-        for name in ("round_dt", "dt_initial", "dx")
+         "dtype": dtype, "rank": 0, "python_type": "builtins.float"}
+        for name, dtype in (
+            ("round_dt", dt_dtype), ("dt_initial", dt_dtype), ("dx", "float64"),
+        )
     ]
     # ``advance_pieces`` is this program's advance callback, reached only as
     # ``run_superstep``'s ``advance``; its ``dt`` is declared the way the policy
     # declares ``symbolic_fluid_advance``'s (a scalar float the controller
     # hands every attempt).
     values.append({"function": "advance_pieces", "parameter": "dt", "storage": "scalar",
-                   "dtype": "float64", "rank": 0, "python_type": "builtins.float"})
+                   "dtype": dt_dtype, "rank": 0, "python_type": "builtins.float"})
     return policy.with_program_abi(
         {"records": records, "bindings": bindings, "values": values}
     ).with_execution_file(_CONTRACTS / "vehicle_full_native_execution.yaml")
