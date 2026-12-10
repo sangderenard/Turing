@@ -164,6 +164,7 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-interaction]{cursor:pointer}.mp-node[data-interaction]:hover,.mp-node[data-interaction]:focus-visible{box-shadow:0 0 0 2px var(--mp-accent)}
 .mp-node[data-role=control]{border-radius:50%;cursor:ns-resize}
 .mp-node[data-role=connector],.mp-node[data-role=jack]{border-radius:50%}
+.mp-node.normalled{box-shadow:0 0 0 1px currentColor;outline:1px dashed currentColor;outline-offset:3px}
 .mp-node.patch-pending{box-shadow:0 0 0 3px var(--mp-accent),0 0 12px var(--mp-accent)}
 .mp-node.plugged::after{content:"";position:absolute;inset:18%;border-radius:50%;border:2px solid currentColor;opacity:.9}
 .mp-node[data-flow=in]{color:var(--mp-in)}.mp-node[data-flow=out]{color:var(--mp-out)}.mp-node[data-carries=ground]{color:var(--mp-gnd)}
@@ -380,6 +381,7 @@ function present() {
     } else if (node.role === "connector" || node.role === "jack") {
       e.classList.toggle("plugged", bench.cables.some(c => c.from === id || c.to === id));
       e.classList.toggle("patch-pending", bench.pending === id);
+      e.classList.toggle("normalled", Boolean(node.closure) && !bench.cables.some(c => c.to === id));
     }
   }
   drawCables();
@@ -441,6 +443,10 @@ function inspect(id) {
   const d = node.interaction?.destination ?? node.destination;
   if (d && d in bench.settings) rows.push(["value", JSON.stringify(bench.settings[d])]);
   for (const k of ["carries", "flow", "connector", "input", "control_step", "control_positions", "kind"]) if (node[k] != null) rows.push([k, JSON.stringify(node[k])]);
+  if (node.closure) {
+    const from = [...nodes.values()].find(n => n.view === node.view && n.carries === node.closure && n.id.split("/")[0] === node.id.split("/")[0]);
+    rows.push(["unplugged", `reads ${from?.label || node.closure}`]);
+  }
   const cable = bench.cables.find(c => c.from === id || c.to === id);
   if (cable) rows.push(["cable", `${cable.from} → ${cable.to}`]);
   const dl = el("dl"); rows.forEach(([k, v]) => dl.append(el("dt", null, k), el("dd", null, String(v))));
