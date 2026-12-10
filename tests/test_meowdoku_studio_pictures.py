@@ -273,3 +273,27 @@ def test_obj_assets_come_from_the_library_never_the_request(tmp_path):
         assert refused.value.status == 503
     finally:
         bare.close()
+
+
+def test_a_phong_picture_is_a_png_product_and_never_a_ray_job(service):
+    service.products.defaults = None
+    with pytest.raises(studio_pictures.PictureError):
+        service.submit(7, ["account:7"], lambda: True, {"request_id": "p1", "phong": {"width": 64, "height": 48}})
+    settings = {"object": {}, "lighting": {}, "camera": {}}
+    for bad in ({"phong": {"width": 64, "height": 48}, "photo": {}}, {"phong": "64x48"}):
+        with pytest.raises(studio_pictures.PictureError):
+            service.submit(7, ["account:7"], lambda: True, {"request_id": "p2", "settings": settings, **bad})
+    receipt = service.submit(7, ["account:7"], lambda: True,
+                             {"request_id": "p3", "settings": settings, "phong": {"width": 64, "height": 48}})
+    entry = service.entries[receipt["compute_id"]]
+    assert entry.operation == "studio.phong" and entry.request["operation"] == "phong"
+    raw = b"\x89PNG\r\n\x1a\nbytes"
+    product = {"content_type": "image/png", "encoding": "base64",
+               "sha256": hashlib.sha256(raw).hexdigest(), "blob": base64.b64encode(raw).decode()}
+    entry.result = service._phong_commit(entry, product)
+    entry.end("committed")
+    assert entry.result["picture_url"] == f"/api/compute/requests/{entry.id}/files/picture.png"
+    assert service.product_file(7, entry.id, "picture.png") == raw
+    with pytest.raises(studio_pictures.PictureError):
+        service.product_file(8, entry.id, "picture.png")
+    assert service.photo_jobs.calls == []

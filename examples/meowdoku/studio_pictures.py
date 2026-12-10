@@ -100,6 +100,8 @@ class NodusComputeRequests:
         declared = {
             "studio.ray-photo": ComputeOperation("photo_submit", lambda args: self._studio_request(args, "ray-payload"), products.build, self._photo_commit),
             "studio.scene": ComputeOperation("photo_submit", lambda args: self._studio_request(args, "scene"), products.build, self._product_commit),
+            # The page's own Phong draw from the same settings, as a PNG product; no ray job.
+            "studio.phong": ComputeOperation("photo_submit", lambda args: self._studio_request(args, "phong"), products.build, self._phong_commit),
             "studio.scene-physics": ComputeOperation("photo_submit", self._physics_request,
                                                       studio_scene_operation.build_scene_request, self._physics_commit),
         }
@@ -133,11 +135,14 @@ class NodusComputeRequests:
     # ---- the surface the REST handler uses ----------------------------------------------------------------------
     def submit(self, account_id, owners, authorized, body) -> dict:
         """Queue one picture for an authenticated account. ``authorized()`` is rechecked before any side effect."""
-        if not isinstance(body, dict) or set(body) - {"request_id", "settings", "photo"}:
-            raise PictureError("expected request_id and optional settings, photo")
-        request = self._studio_request({key: body[key] for key in ("settings", "photo") if key in body}, "ray-payload")
+        if not isinstance(body, dict) or set(body) - {"request_id", "settings", "photo", "phong"}:
+            raise PictureError("expected request_id and optional settings, photo or phong")
+        # phong: the page's Phong draw of the same settings, a PNG; otherwise the ray-traced photo job.
+        operation = "phong" if "phong" in body else "ray-payload"
+        request = self._studio_request({key: body[key] for key in ("settings", "photo", "phong") if key in body}, operation)
         request = self._with_obj_assets(account_id, request)
-        return self._enqueue(account_id, owners, authorized, body.get("request_id"), request, "studio.ray-photo", False)
+        return self._enqueue(account_id, owners, authorized, body.get("request_id"), request,
+                             "studio.phong" if operation == "phong" else "studio.ray-photo", operation == "phong")
 
     def _with_obj_assets(self, account_id, request):
         """An OBJ subject or an imported product-stage scene names its asset by digest; the asset itself comes from the
@@ -162,10 +167,12 @@ class NodusComputeRequests:
         return {**request, "objAssets": assets}
 
     def _studio_request(self, arguments, operation):
-        if not isinstance(arguments, dict) or set(arguments) - {"settings", "photo"}:
-            raise PictureError("Studio arguments accept settings and photo only")
+        if not isinstance(arguments, dict) or set(arguments) - {"settings", "photo", "phong"}:
+            raise PictureError("Studio arguments accept settings, photo and phong only")
         if operation == "scene" and "photo" in arguments:
             raise PictureError("scene preparation does not accept photo options")
+        if (operation == "phong") != ("phong" in arguments) or (operation == "phong" and "photo" in arguments):
+            raise PictureError("phong options belong to a Phong picture, and photo options to a ray photo")
         if any(not isinstance(value, dict) for value in arguments.values()):
             raise PictureError("settings and photo must be objects")
         if "settings" not in arguments and self.products.defaults is None:
@@ -197,7 +204,7 @@ class NodusComputeRequests:
         operation = body["operation"]
         self.capability(operation)
         request = self.operations[operation].prepare(body["arguments"])
-        if operation in ("studio.ray-photo", "studio.scene"):
+        if operation in ("studio.ray-photo", "studio.scene", "studio.phong"):
             request = self._with_obj_assets(account_id, request)
         return self._enqueue(account_id, owners, authorized, body["request_id"], request, operation, True)
 
@@ -257,6 +264,8 @@ class NodusComputeRequests:
 
     def product_file(self, account_id, compute_id, name):
         receipt = self.status(account_id, compute_id)
+        if receipt.get("operation") == "studio.phong" and name == "picture.png":
+            return studio_agent.product_bytes(self.product(account_id, compute_id), content_type="image/png")
         if receipt.get("operation") != "studio.scene-physics":
             raise PictureError("compiled Studio file not found", 404)
         product = self.product(account_id, compute_id)
@@ -291,6 +300,11 @@ class NodusComputeRequests:
         temporary.replace(path)
         return {"product_url": "/api/compute/requests/" + entry.id + "/product",
                 "sha256": product["sha256"], "content_type": product["content_type"]}
+
+    def _phong_commit(self, entry, product):
+        studio_agent.product_bytes(product, content_type="image/png")
+        result = self._product_commit(entry, product)
+        return {**result, "picture_url": "/api/compute/requests/" + entry.id + "/files/picture.png"}
 
     def _photo_commit(self, entry, product):
         job = studio_agent.commit_studio_ray(product, authorize=entry.authorized, photo_jobs=self.photo_jobs,

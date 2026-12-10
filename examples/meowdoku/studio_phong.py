@@ -114,97 +114,7 @@ try {
         files = {**self.sources, "index.html": page, "run.js": script,
                  "scene.json": self.scene, "camera.json": json.dumps(camera).encode()}
 
-        class Handler(BaseHTTPRequestHandler):
-            def setup(self):
-                super().setup()
-                self.connection.settimeout(5)
-
-            def log_message(self, *args):
-                pass
-
-            def allowed(self):
-                return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
-
-            def do_GET(self):
-                name = self.path[len(prefix):] if self.path.startswith(prefix) else ""
-                if not self.allowed() or name not in files:
-                    self.send_error(404)
-                    return
-                raw = files[name]
-                self.send_response(200)
-                self.send_header("Content-Type", "text/javascript" if name.endswith(".js") else
-                                 "application/json" if name.endswith(".json") else "text/html")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'")
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def do_POST(self):
-                origin = f"http://127.0.0.1:{self.server.server_port}"
-                if (not self.allowed() or self.path != prefix + "receipt" or
-                        self.headers.get("Origin") != origin or done.is_set()):
-                    self.send_error(404)
-                    return
-                try:
-                    size = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < size <= MAX_BYTES:
-                        raise ValueError("receipt size")
-                    raw = self.rfile.read(size)
-                    if len(raw) != size:
-                        raise ValueError("incomplete receipt")
-                    value = json.loads(raw)
-                    if not isinstance(value, dict):
-                        raise ValueError("receipt object")
-                except (ValueError, OSError):
-                    self.send_error(400)
-                    return
-                receipts.append(value)
-                self.send_response(204)
-                self.end_headers()
-                done.set()
-
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        httpd.daemon_threads = True
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with tempfile.TemporaryDirectory(prefix="studio-phong-", ignore_cleanup_errors=True) as profile:
-                command = [str(self.chrome), "--headless=new", "--no-first-run", "--disable-extensions",
-                           "--disable-background-networking", "--disable-sync", "--no-default-browser-check",
-                           "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-                           f"--user-data-dir={profile}", f"http://127.0.0.1:{httpd.server_port}{prefix}index.html"]
-                process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                                           start_new_session=os.name != "nt")
-                try:
-                    if not done.wait(self.timeout):
-                        raise StudioAgentError("Captured Studio Phong render timed out")
-                finally:
-                    # Headless Chrome has child processes. Terminate only this
-                    # disposable invocation, never a user's browser/profile.
-                    if os.name == "nt":
-                        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    else:
-                        try:
-                            os.killpg(process.pid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        if os.name == "nt":
-                            process.kill()
-                        else:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        process.wait(timeout=5)
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-            thread.join(timeout=2)
+        run_headless_page(self.chrome, prefix, files, self.timeout, done, receipts)
         result = receipts[0]
         if result.get("ok") is not True:
             raise StudioAgentError(str(result.get("error", "Captured Studio render failed"))[:2048])
@@ -221,3 +131,203 @@ try {
             raise StudioAgentError("Captured Studio PNG dimensions or size differ")
         return {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(raw).hexdigest(),
                 "blob": base64.b64encode(raw).decode()}
+
+
+def run_headless_page(chrome, prefix, files, timeout, done, receipts, *, label="Captured Studio Phong render"):
+    """Serve files (a name -> bytes mapping, or a function returning bytes or
+    None) on a disposable loopback origin, open prefix+index.html in headless
+    Chrome on SwiftShader, and return once one receipt POST arrives."""
+    def lookup(name):
+        return files(name) if callable(files) else files.get(name)
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(5)
+
+        def log_message(self, *args):
+            pass
+
+        def allowed(self):
+            return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+
+        def do_GET(self):
+            name = self.path[len(prefix):] if self.path.startswith(prefix) else ""
+            raw = lookup(name) if self.allowed() else None
+            if raw is None:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript" if name.endswith(".js") else
+                             "application/json" if name.endswith(".json") else
+                             "text/plain" if name.endswith(".glsl") else "text/html")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            if (not self.allowed() or self.path != prefix + "receipt" or
+                    self.headers.get("Origin") != origin or done.is_set()):
+                self.send_error(404)
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= MAX_BYTES:
+                    raise ValueError("receipt size")
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise ValueError("incomplete receipt")
+                value = json.loads(raw)
+                if not isinstance(value, dict):
+                    raise ValueError("receipt object")
+            except (ValueError, OSError):
+                self.send_error(400)
+                return
+            receipts.append(value)
+            self.send_response(204)
+            self.end_headers()
+            done.set()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="studio-phong-", ignore_cleanup_errors=True) as profile:
+            command = [str(chrome), "--headless=new", "--no-first-run", "--disable-extensions",
+                       "--disable-background-networking", "--disable-sync", "--no-default-browser-check",
+                       "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+                       f"--user-data-dir={profile}", f"http://127.0.0.1:{httpd.server_port}{prefix}index.html"]
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                       start_new_session=os.name != "nt")
+            try:
+                if not done.wait(timeout):
+                    raise StudioAgentError(label + " timed out")
+            finally:
+                # Headless Chrome has child processes. Terminate only this
+                # disposable invocation, never a user's browser/profile.
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    if os.name == "nt":
+                        process.kill()
+                    else:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2)
+
+
+# The page's Phong draw from a settings record: the same resolution as the ray
+# picture (resolveStudioAgentSettings) and the page's own scene builders, light
+# registration and draw (studio_phong_frame.js). Modules and the exported
+# shaders load on demand from the exported web folder that holds the trusted
+# assets.json, the folder the page itself is served from; nothing else on disk.
+SETTINGS_SCRIPT = b'''import {resolveStudioAgentSettings} from './marble_studio_agent.js';
+import {renderStudioPhongFrame} from './studio_phong_frame.js';
+try {
+ const get=p=>fetch(p).then(r=>{if(!r.ok)throw Error(p+' '+r.status);return p.endsWith('.json')?r.json():r.text();});
+ const [request,assets,defaults,vertex,fragment]=await Promise.all(['request.json','assets.json','defaults.json',
+   'shaders/base_material.webgl.studio.vert.glsl','shaders/base_material.webgl.shadow.frag.glsl'].map(get));
+ const {width,height,exposure_stops:exposureStops=0}=request.phong;
+ const canvas=document.querySelector('canvas');canvas.width=width;canvas.height=height;
+ const gl=canvas.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});
+ if(!gl)throw Error('WebGL2 is unavailable');
+ if(!gl.getExtension('EXT_color_buffer_float'))throw Error('EXT_color_buffer_float is unavailable');
+ const {phong,...studio}=request;
+ const resolved=await resolveStudioAgentSettings({...studio,operation:'ray-payload'},{assets,defaults:defaults??undefined,aspect:width/height});
+ const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
+   prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops});
+ const error=gl.getError();if(error)throw Error('WebGL error '+error);
+ await fetch('receipt',{method:'POST',body:JSON.stringify({ok:true,frame:{...frame,width,height,data_url:canvas.toDataURL('image/png')}})});
+} catch(error) {
+ await fetch('receipt',{method:'POST',body:JSON.stringify({ok:false,error:String(error?.stack||error).slice(0,2048)})});
+}
+'''
+
+
+class StudioPhongSettingsHost:
+    """Render one Studio Phong still from a settings record in headless Chrome.
+
+    Trusted startup names Chrome, the material catalogue and the baked
+    defaults. A request is the Studio agent request (settings, objAssets) plus
+    phong={width,height[,exposure_stops]}; it supplies no path, URL or GLSL.
+    """
+    def __init__(self, *, chrome: Path, assets: Path, defaults: Path | None = None, timeout=120, modules: Path | None = None):
+        if type(timeout) not in (int, float) or not 0 < timeout <= 300:
+            raise StudioAgentError("Phong timeout must be 0..300 seconds")
+        self.chrome = Path(chrome).resolve(strict=True)
+        self.timeout = timeout
+        assets = Path(assets).resolve(strict=True)
+        self.assets = assets.read_bytes()
+        self.shaders = assets.parent / "shaders"
+        # modules: a source web folder for checks run before an export.
+        self.modules = Path(modules).resolve(strict=True) if modules else assets.parent
+        self.defaults = Path(defaults).resolve(strict=True).read_bytes() if defaults else b"null"
+        self.lock = threading.Lock()
+
+    def web_file(self, name):
+        # Only the web folder's own modules and shaders, by plain relative name.
+        parts = name.split("/")
+        if (not name or any(part in ("", ".", "..") for part in parts) or "\\" in name or ":" in name or
+                not (name.endswith(".js") and len(parts) == 1 or name.endswith(".glsl") and parts[0] == "shaders" and len(parts) == 2)):
+            return None
+        path = self.modules / name if len(parts) == 1 else self.shaders / parts[1]
+        return path.read_bytes() if path.is_file() else None
+
+    def render(self, request):
+        if not isinstance(request, dict) or request.get("operation") != "phong":
+            raise StudioAgentError("A phong request is required")
+        phong = request.get("phong")
+        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops"} or
+                any(type(phong.get(k)) is not int or not 16 <= phong[k] <= 2048 for k in ("width", "height")) or
+                not isinstance(phong.get("exposure_stops", 0), (int, float)) or
+                not -16 <= phong.get("exposure_stops", 0) <= 16):
+            raise StudioAgentError("phong needs integer width and height 16..2048 and exposure_stops -16..16")
+        if set(request) - {"schema", "operation", "settings", "objAssets", "phong"}:
+            raise StudioAgentError("Unknown Studio phong request field")
+        raw = json.dumps(request, allow_nan=False, separators=(",", ":")).encode()
+        if len(raw) > MAX_BYTES:
+            raise StudioAgentError("Studio request exceeds byte budget")
+        if not self.lock.acquire(blocking=False):
+            raise StudioAgentError("Studio Phong host is busy")
+        try:
+            token = secrets.token_hex(32)
+            prefix = "/" + token + "/"
+            done, receipts = threading.Event(), []
+            fixed = {"index.html": b'<!doctype html><meta charset="utf-8"><canvas></canvas><script type="module" src="run.js"></script>',
+                     "run.js": SETTINGS_SCRIPT, "request.json": raw, "assets.json": self.assets, "defaults.json": self.defaults}
+            run_headless_page(self.chrome, prefix, lambda name: fixed.get(name) or self.web_file(name),
+                              self.timeout, done, receipts, label="Studio Phong render")
+        finally:
+            self.lock.release()
+        result = receipts[0]
+        if result.get("ok") is not True:
+            raise StudioAgentError(str(result.get("error", "Studio Phong render failed"))[:2048])
+        frame = result.get("frame", {})
+        data_url = frame.get("data_url", "")
+        if not isinstance(data_url, str) or not data_url.startswith("data:image/png;base64,"):
+            raise StudioAgentError("Studio Phong did not return a PNG")
+        png = base64.b64decode(data_url.split(",", 1)[1], validate=True)
+        if (len(png) > MAX_BYTES or png[:8] != b"\x89PNG\r\n\x1a\n" or len(png) < 24 or
+                int.from_bytes(png[16:20], "big") != phong["width"] or
+                int.from_bytes(png[20:24], "big") != phong["height"]):
+            raise StudioAgentError("Studio Phong PNG dimensions or size differ")
+        return {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(png).hexdigest(),
+                "blob": base64.b64encode(png).decode()}

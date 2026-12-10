@@ -7,7 +7,7 @@ import {createStudioWalk} from './marble_studio_walk.js';
 import {createStudioInventory,studioAssemblyPersistence} from './marble_studio_inventory.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
-import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows,studioBlackFeltMapper} from './studio_scene_builder.js';
+import {seatStudioSubject,STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,buildStudioFixtureFaces,createStudioSceneGeometry,buildStudioPhotoFixtures,initializeStudioFixtureRows,studioBlackFeltMapper} from './studio_scene_builder.js';
 // Reuse the server loading panel; its boot hold covers Studio asset/GPU setup.
 const publishedStudio = document.documentElement.dataset.meowdokuStatic === "studio";
 if (!publishedStudio) await import("./loading_panel.js");
@@ -66,6 +66,9 @@ import {validateSceneMaterialEdits} from "./marble_scene_materials.js";
 import {createOpticalMaterialControls} from "./marble_studio_optical.js";
 import {restoreOpticalSurfaceRows,prepareOpticalSnapshot} from "./marble_optical_authoring.js";
 import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
+import {createStudioPhongGl,initializeStudioPhongRuntimeRows,studioSceneGlassFaces} from "./studio_phong_gl.js";
+import {studioPhongLights} from "./studio_phong_lights.js";
+import {studioPhongScenePass} from "./studio_phong_draw.js";
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
 import {requestStudioCompiledProduct,prepareStudioNativeCandidate} from "./marble_studio_native.js";
@@ -217,17 +220,6 @@ let lastDofOptics=null;
 function dofStatus(text){const out=$("studio-dof-status");if(out&&out.textContent!==text)out.textContent=text;}
 if (!gl) message.textContent = "WebGL 2 is required for this studio";
 
-function compile(type, source) {
-  const shader = gl.createShader(type); gl.shaderSource(shader, source); gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
-  return shader;
-}
-function program(vertex, fragment) {
-  const p = gl.createProgram(); gl.attachShader(p, compile(gl.VERTEX_SHADER, vertex));
-  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fragment)); gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
-  return p;
-}
 const identity = () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 function multiply(a, b) {
   const o = new Float32Array(16);
@@ -260,40 +252,8 @@ const integer = (p, name, value) => gl.uniform1i(loc(p, name), value);
 const hex = linearRgbToHex;
 const rgb = hexToLinearRgb;
 
-function floatTexture(table, unit, authoredRows = table.data.length / table.floats_per_record) {
-  // 20 spare records reserved for runtime-authored materials (the Studio
-  // light fixtures: 10 distinct emissive rows + 1 shared black housing row +
-  // 1 bright debug-label row, then 8 shop emitters), beyond authored rows.
-  let data = new Float32Array((authoredRows + STUDIO_RUNTIME_MATERIAL_ROWS)*table.floats_per_record);
-  const width = 256;
-  data.set(table.data);
-  const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  const result={data,table,update:null,original:data.slice(),ensureRows(rows){
-    const needed=rows*table.floats_per_record;
-    if(needed<=data.length)return;
-    const maxHeight=gl.getParameter(gl.MAX_TEXTURE_SIZE);
-    if(Math.ceil(needed/width)>maxHeight)throw new Error(`Imported material table exceeds this GPU's ${maxHeight}-row texture capacity`);
-    const grown=new Float32Array(needed);grown.set(data);data=grown;result.data=data;
-  }};
-  const update = () => { const height=Math.max(1,Math.ceil(data.length/width));
-    const padded = new Float32Array(width * height); padded.set(data);
-    gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, padded); };
-  result.update=update;update();return result;
-}
-function flatArray(unit, pixel, size=1) {
-  const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, size>1?gl.LINEAR:gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, size>1?gl.LINEAR:gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  const pixels=new Uint8Array(size*size*2*4);
-  for(let i=0;i<pixels.length;i+=4)pixels.set(pixel,i);
-  gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, size, size, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-  return tex;
-}
+// GPU resources for the Phong view: shared with the headless Studio host.
+const {program,floatTexture,flatArray,mesh,dispose,transparentMesh,drawTransparent,bindStudioPhongSamplers}=createStudioPhongGl(gl);
 function studioUvScreenMaterial(part){
   const state=opticsStationState('studio'),index=state.parts.findIndex(p=>p.id===part&&
     opticsParts.get(p.part)?.bodies.some(body=>body.screen));
@@ -332,70 +292,6 @@ function setStudioUvPage(page){
     studioUvNote.hidden=false;
   }else studioUvNote.hidden=true;
   tex?.update();tables?.pbr?.update();
-}
-function mesh(faces) {
-  const count=faces.length*3;
-  const pos=new Float32Array(count*3),normal=new Float32Array(count*3);
-  const material=new Int32Array(count),group=new Int32Array(count),uv=new Float32Array(count*2);
-  for(let faceIndex=0;faceIndex<faces.length;faceIndex++){
-    const [a,b,c,id,n,gid=0,faceUv]=faces[faceIndex];
-    if(faceUv&&(!Array.isArray(faceUv)||faceUv.length!==3||faceUv.some(pair=>
-      !Array.isArray(pair)||pair.length!==2||!pair.every(Number.isFinite))))
-      throw new Error('Studio face UVs need three finite pairs');
-    for(let k=0;k<3;k++){
-      const vertex=faceIndex*3+k,point=[a,b,c][k],offset=vertex*3;
-      pos.set(point,offset);normal.set(n[k],offset);material[vertex]=id;group[vertex]=gid;
-      if(faceUv)uv.set(faceUv[k],vertex*2);
-    }
-  }
-  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
-  const buffers = [];
-  for (const [index, data, integerAttribute, components] of [[0,pos,false,3],[1,normal,false,3],[2,material,true,1],[3,uv,false,2],[4,group,true,1]]) {
-    const buffer = gl.createBuffer(); buffers.push(buffer); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); gl.enableVertexAttribArray(index);
-    if (integerAttribute) gl.vertexAttribIPointer(index, components, gl.INT, 0, 0);
-    else gl.vertexAttribPointer(index, components, gl.FLOAT, false, 0, 0);
-  }
-  gl.bindVertexArray(null);
-  const categories=faces.map(face=>face.sceneCategory??null);
-  const resource={ vao, buffers, count, categories, categoryRuns:fieldCategoryRuns(categories) };
-  const responseSources=copiedResponseSources(faces);
-  if(responseSources) {
-    resource.responseSources=responseSources;
-    // Receiver calls this only after checking the exact scene/camera revision.
-    resource.bindResponseLineage=lineage=>bindResponseIdentity(gl,resource,lineage);
-  }
-  return resource;
-}
-function dispose(mesh) {
-  if (!mesh) return;
-  gl.deleteVertexArray(mesh.vao); for (const buffer of mesh.buffers) gl.deleteBuffer(buffer);
-}
-function transparentMesh(faces) {
-  const result=mesh(faces),buffer=gl.createBuffer();
-  result.buffers.push(buffer);result.indexBuffer=buffer;
-  result.centres=triangleCentres(faces);result.sortAxis=null;
-  result.depthCategories=transparentDepthCategories(faces);
-  result.slabFaces=new Map();
-  faces.forEach((face,i)=>{if(face.tabletop)result.slabFaces.set(i,face[4][0]);});
-  gl.bindVertexArray(result.vao);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);
-  gl.bindVertexArray(null);
-  return result;
-}
-function drawTransparent(result,modelView,setCategory=null) {
-  gl.bindVertexArray(result.vao);
-  // Centroid depths depend on view direction. Slab facing also depends on eye position.
-  const sortView=result.slabFaces?.size?modelView:[modelView[2],modelView[6],modelView[10]];
-  if(!result.sortAxis||sortView.some((v,k)=>v!==result.sortAxis[k])) {
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,result.indexBuffer);
-    const order=transparentTriangleOrder(result.centres,modelView,result.slabFaces,result.depthCategories,TABLE_TOP_Y);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,order,gl.DYNAMIC_DRAW);
-    result.sortedCategoryRuns=fieldCategoryRuns(result.categories,order);
-    result.sortAxis=Array.from(sortView);
-  }
-  if(setCategory)for(const run of result.sortedCategoryRuns) {
-    setCategory(run.category);gl.drawElements(gl.TRIANGLES,run.count,gl.UNSIGNED_INT,run.first*4);
-  } else gl.drawElements(gl.TRIANGLES,result.count,gl.UNSIGNED_INT,0);
 }
 function digitFaces(char, center, dir, scale, materialId) {
   const g=glyphMeshes[char];
@@ -1608,14 +1504,8 @@ function studioSubjectTransform(saved = false, channel = saved ? "exposure" : "s
   const radiusMm = saved && savedPhotoRadius !== null ? savedPhotoRadius * 1000 : Number($("radius-mm").value);
   const table=studioTableState(channel);
   const transform=studioScaleTransform(studioRenderState(channel)?.scale ?? studioLighting?.scale?.getState() ?? defaultStudioScale(),radiusMm,table.enabled,table.relief);
-  transform.subjectRotation=[[1,0,0],[0,1,0],[0,0,1]];
-  const station=stationOverride===undefined?opticsStationState(channel):stationOverride;
-  if(station&&opticsParts.size){
-    const seat=opticsSubjectSeat(station,opticsParts,{bounds:studioRoomBounds(studioRoomScale(channel),studioFloorDrop(channel)),table,unitM:transform.unitM});
-    if(seat){transform.subjectCenter=seat.center;transform.subjectRotation=seat.rotation;
-      transform.gimbalPose=seat.gimbalPose;}
-  }
-  return transform;
+  return seatStudioSubject(transform,{station:stationOverride===undefined?opticsStationState(channel):stationOverride,
+    opticsParts,roomScale:studioRoomScale(channel),table});
 }
 function studioPreviewSubjectTransform() {
   try {lastPreviewSubjectTransform = studioSubjectTransform();}
@@ -2115,22 +2005,12 @@ function rebuildTable() {
 function transparentSet(model,includeSubject=true) {
   const key=Array.from(model).join(",")+':'+includeSubject+':'+cameraTripodKey+':'+cameraEyeView;
   if(sceneGlassKey!==key) {
-    const normal=n=>{
-      const p=[model[0]*n[0]+model[4]*n[1]+model[8]*n[2],model[1]*n[0]+model[5]*n[1]+model[9]*n[2],
-        model[2]*n[0]+model[6]*n[1]+model[10]*n[2]];
-      return p.map(v=>v/Math.hypot(...p));
-    };
-    const faces=(includeSubject?marbleTransparentFaces:[]).map(face=>{
-      const [a,b,c,id,ns,gid=0]=face;
-      return copyResponseIdentity(face,[transformPoint(model,a),transformPoint(model,b),transformPoint(model,c),id,ns.map(normal),gid]);
-    });
     const replacing=!!importedSceneAsset&&$('scene-placement').value==='replace';
-    dispose(sceneGlass);sceneGlass=transparentMesh([
-      ...(!replacing?tableTransparentFaces:[]),...(!replacing?standTransparentFaces:[]),
-      ...(!replacing?shopTransparentFaces:[]),
-      ...(!replacing&&!cameraEyeView?cameraTripodTransparentFaces:[]),
-      ...withSceneCategory(importedSceneTransparentFaces,'room'),
-      ...withSceneCategory(faces,'subject')]);sceneGlassKey=key;
+    dispose(sceneGlass);sceneGlass=transparentMesh(studioSceneGlassFaces({model,
+      subjectFaces:includeSubject?marbleTransparentFaces:[],
+      worldFaces:replacing?[]:[...tableTransparentFaces,...standTransparentFaces,...shopTransparentFaces,
+        ...(!cameraEyeView?cameraTripodTransparentFaces:[])],
+      importedFaces:importedSceneTransparentFaces}));sceneGlassKey=key;
   }
   return sceneGlass;
 }
@@ -3093,48 +2973,11 @@ async function frame(now=0) {
     }catch(error){if(phongCube){studioDof.cancel();dofActive=false;}phongCube=null;opticsError=error.message;}
     const clip=studioCameraClip(subject,cameraDistance,studioRoomBounds(studioRoomScale(),studioFloorDrop()),studioOrbitTarget);
     const viewFar=simOn?30:clip.far,viewNear=chase?Math.min(.01,chase.radius*.2):simOn ? .01 : clip.near;
-    let drawingProgram=P;
-    let shadowMatrices=[];
-    // While a cube face is drawn every view-space matrix turns into that face's camera, and the
-    // projection is the face's 90 degree square; otherwise this is the camera's own projection.
-    let faceRotation=null;
-    const faced=matrix=>faceRotation?multiply(faceRotation,matrix):matrix;
     const cameraProjection=tableView?tableView.projection:shiftedProjection(perspective(w/h,viewFovDegrees,viewFar,viewNear),dofCamera);
     const faceProjection=perspective(1,90,viewFar,viewNear);
-    const setTransform=(matrix,shadowModel=null)=>{ const m=faced(matrix);gl.uniformMatrix4fv(loc(drawingProgram,"uMV"),false,m);
-      gl.uniformMatrix4fv(loc(drawingProgram,"uMVP"),false,multiply(faceRotation?faceProjection:cameraProjection,m));
-      if(shadowMatrices.length)gl.uniformMatrix4fv(loc(drawingProgram,"uShadowMatrices[0]"),false,
-        new Float32Array(shadowMatrices.flatMap(light=>Array.from(shadowModel?multiply(light,shadowModel):light)))); };
-    const opaqueDraws=[],transparentDraws=[];
-    let scalarFieldActive=false;
-    const setFieldCategory=category=>{
-      const enabled=fieldCategoryEnabled(lightField?.categoryMask??0,category);
-      integer(drawingProgram,"uFieldCategoryDisabled",Number(!enabled));
-      if(!secondaryActive)field(drawingProgram,"uFieldGain",Number(scalarFieldActive&&enabled));
-    };
-    const drawOwnedMesh=(resource,category=null)=>{
-      if(secondaryActive)lightField.bindResponseLineage(resource);
-      gl.bindVertexArray(resource.vao);
-      if(secondaryActive||scalarFieldActive)for(const run of resource.categoryRuns) {
-        setFieldCategory(run.category??category);gl.drawArrays(gl.TRIANGLES,run.first,run.count);
-      } else gl.drawArrays(gl.TRIANGLES,0,resource.count);
-    };
-    const drawOwnedTransparent=(resource,matrix,category=null)=>{
-      if(secondaryActive)lightField.bindResponseLineage(resource);
-      return drawTransparent(resource,faced(matrix),secondaryActive||scalarFieldActive?group=>setFieldCategory(group??category):null);
-    };
-    const drawOpaqueMesh=(resource,matrix,emissionDirect=false,category=null,shadowModel=null)=>{
-      if(!resource?.count)return;
-      setTransform(matrix,shadowModel);drawOwnedMesh(resource,category);
-      if(secondaryActive)opaqueDraws.push({resource,matrix,emissionDirect,category});
-    };
-    const drawGlassMesh=(resource,matrix,sorted=true,category=null,shadowModel=null)=>{
-      if(!resource?.count)return;
-      if(secondaryActive||dofActive)transparentDraws.push({resource,matrix,sorted,category});
-      if(secondaryActive)return;
-      setTransform(matrix,shadowModel);if(sorted)drawOwnedTransparent(resource,matrix,category);
-      else drawOwnedMesh(resource,category);
-    };
+    const atmosphere={sigma:Number(studioControlValue('atmosphere-extinction')??0),
+      albedo:Number(studioControlValue('atmosphere-albedo')??0)/100,g:Number(studioControlValue('atmosphere-g')??0)/100,
+      previewGain:Number(studioControlValue('laser-haze')??25)/100};
     // Real room fixtures, each a fixed scene object nailed in place in the
     // room, exactly like the checkerboard backdrop/floor -- none of them
     // move with the camera. Positions/colours shared with studioLightRig()
@@ -3213,59 +3056,9 @@ async function frame(now=0) {
     // light per the shader's `uLightGroupId[i] == vGroupId` self-skip.
     // Spot cone angles come from the authored shape vocabulary shared with
     // the ray-traced photo path (ray_order.py's scrim/grid/snoot/bare).
-    const coneAngles={bare:null, scrim:[70,40], grid:[45,25], snoot:[18,8]};
-    const lightPos=[], lightColor=[], lightIntensity=[], lightGroup=[], lightSpotDir=[], lightSpotCone=[];
-    // Shop fixtures enter the same registration loop as the original disk/panel
-    // fixtures. Their position and area come from the actual emissive mesh;
-    // no separate triangle sample lights or invented directional cones.
-    // Preserve every laser when the shader's 100-light array cannot hold every
-    // forward-face triangle. The single centroid keeps the same total area.
-    const useOpticsFaceSamples=fixtureRoles.length+displayedShop.emitters.length+
-      displayedOpticsEmitters.reduce((n,emitter)=>n+emitter.samples.length,0)<=100;
-    // Pluck's shadow array is indexed by light number. Put the two table
-    // fixtures first so their depth layers cover the assembled Machine parts.
-    const fixtureOrder=[7,8,...fixtureRoles.map((_,i)=>i).filter(i=>i!==7&&i!==8)];
-    const registeredFixtures=[...fixtureOrder.map(i=>({...fixtureRoles[i],color:roleColor[i],strength:roleStrength[i]})),
-      ...displayedShop.emitters.map(emitter=>({pos:emitter.position,area:emitter.surfaceAreaStudio,
-        mat:emitter.groupId,shape:"bare",strength:1,
-        color:Array.from(tables.pbr.data.slice(emitter.materialId*tables.pbr.table.floats_per_record+8,
-          emitter.materialId*tables.pbr.table.floats_per_record+11))})),
-      ...displayedOpticsEmitters.flatMap(emitter=>(useOpticsFaceSamples?emitter.samples:
-        [{position:emitter.position,areaStudio:emitter.surfaceAreaStudio}]).map(sample=>{
-        const angular=shopEmissionProfiles.records.find(record=>record.key===emitter.profile)?.preview_phong_angular;
-        return {pos:sample.position,area:sample.areaStudio,mat:emitter.groupId,
-          dir:emitter.direction,coneCos:angular?[angular.cos_inner,angular.cos_outer]:null,
-          angularGain:angular?.radiance_gain??1,strength:1,shape:'bare',
-          color:Array.from(tables.pbr.data.slice(emitter.materialId*tables.pbr.table.floats_per_record+8,
-            emitter.materialId*tables.pbr.table.floats_per_record+11))};
-      }))];
-    const setLights=()=>{
-    const lightView=faced(view);
-    lightPos.length=lightColor.length=lightIntensity.length=lightGroup.length=lightSpotDir.length=lightSpotCone.length=0;
-    for (const role of registeredFixtures) {
-      const area=role.area??(role.round?Math.PI*role.radius*role.radius:4*role.halfW*role.halfH);
-      lightPos.push(transformPoint(lightView, role.pos));
-      lightColor.push(role.angularGain?role.color.map(channel=>channel*role.angularGain):role.color);
-      lightIntensity.push(area*role.strength);
-      lightGroup.push(role.mat);
-      const cone=role.coneCos??coneAngles[role.shape];
-      if (cone) {
-        const d=role.dir, viewDir=[lightView[0]*d[0]+lightView[4]*d[1]+lightView[8]*d[2],
-          lightView[1]*d[0]+lightView[5]*d[1]+lightView[9]*d[2], lightView[2]*d[0]+lightView[6]*d[1]+lightView[10]*d[2]];
-        lightSpotDir.push(viewDir);
-        lightSpotCone.push(role.coneCos??[Math.cos(cone[1]*Math.PI/180), Math.cos(cone[0]*Math.PI/180)]);
-      } else { lightSpotDir.push([0,0,0]); lightSpotCone.push([0,0]); }
-    }
-    gl.uniform1i(loc(P,"uNumLights"),lightPos.length);
-    for (let i=0;i<lightPos.length;i++) {
-      gl.uniform3fv(loc(P,`uLightPos[${i}]`),lightPos[i]);
-      gl.uniform3fv(loc(P,`uLightColor[${i}]`),lightColor[i]);
-      gl.uniform1f(loc(P,`uLightIntensity[${i}]`),lightIntensity[i]);
-      gl.uniform1i(loc(P,`uLightGroupId[${i}]`),lightGroup[i]);
-      gl.uniform3fv(loc(P,`uLightSpotDir[${i}]`),lightSpotDir[i]);
-      gl.uniform2fv(loc(P,`uLightSpotCone[${i}]`),lightSpotCone[i]);
-    }
-    };
+    const registeredFixtures=studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:displayedShop.emitters,
+      opticsEmitters:displayedOpticsEmitters,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record},
+      emissionProfiles:shopEmissionProfiles});
     // Fixture geometry and its material rows are built once per frame, before any face is drawn.
     {
       const pbrStride=tables.pbr.table.floats_per_record;
@@ -3289,169 +3082,25 @@ async function frame(now=0) {
     if (fixtureMeshes) dispose(fixtureMeshes);
     fixtureMeshes=mesh(fixtureFaces);
     // One view of the scene: the camera's, or one cube face.
-    let shadowPrepared=false;
-    const drawScene=()=>{
-    if(!shadowPrepared){
-      const casters=[];
-      const add=(resource,model=null)=>{if(resource?.count)casters.push({resource,model});};
-      if(!simOn&&!replacingScene){
-        add(tableOpaque);add(cableOpaque);add(standOpaque);add(shopOpaque);
-        if(studioControlValue('checker')){add(checkerMesh);add(backdropMesh);}
-      }
-      add(importedSceneMesh);
-      if(simOn){add(sim.cageOpaque,caseM);for(const model of particleObjects)add(interior,model);}
-      else if(studioMarbleInWorld()){
-        const model=multiply(object,preview);add(interior,model);add(glassOpaque,model);
-      }
-      const room=studioRoomBounds(studioRoomScale(),studioFloorDrop());
-      const far=Math.hypot(room.rightX-room.leftX,room.ceilingY-room.floorY,room.frontZ-room.backZ)+8;
-      shadowMatrices=studioShadow.render(registeredFixtures.slice(0,2),casters,far);
-      shadowPrepared=true;
+    {
+      const extinctionOut=$("atmosphere-extinction-out");if(extinctionOut)extinctionOut.textContent=`${atmosphere.sigma.toFixed(1)} m⁻¹`;
+      const albedoOut=$("atmosphere-albedo-out");if(albedoOut)albedoOut.textContent=`${Math.round(atmosphere.albedo*100)}%`;
+      const gOut=$("atmosphere-g-out");if(gOut)gOut.textContent=atmosphere.g.toFixed(2);
+      const hazeOut=$("laser-haze-out");if(hazeOut)hazeOut.textContent=`${Math.round(atmosphere.previewGain*100)}%`;
     }
-    opaqueDraws.length=0;transparentDraws.length=0;scalarFieldActive=false;
-    setTransform(mv);setLights();
-    field(P,"uLightCalibration",1); field(P,"uExposure",2**Number(phongExposure?.value??0)); field(P,"uFieldGain",0);
-    integer(P,"uLinearOutput",Number(secondaryActive||linearRecording&&dofActive));
-    if(!secondaryActive&&lightField?.hasReceivers)scalarFieldActive=lightField.bind(P,faced(view),subject.unitM,OBJECT_CENTER);
-    field(P,"uAmbientFloorGain",0); // no invisible indirect-light floor: pure emitter lighting only
-    gl.uniformMatrix3fv(loc(P,"uCatCcmMatrix"),false,new Float32Array([1,0,0,0,1,0,0,0,1]));
-    integer(P,"uEnableSpecular",1); integer(P,"uEnableEmissionDirect",0); integer(P,"uRenderPass",0);
-    integer(P,"uThermalEmission",0); field(P,"uThermalGain",0); field(P,"uThermalRefK",1000); field(P,"uThermalFloorK",720);
-    integer(P,"uShadowEnabled",Number(shadowMatrices.length>0)); integer(P,"uShadowLightCount",shadowMatrices.length);
-    gl.uniform2f(loc(P,"uShadowTexelSize"),1/studioShadow.size,1/studioShadow.size);
-    field(P,"uShadowBias",.0015);
-    if(shadowMatrices.length)gl.uniformMatrix4fv(loc(P,"uShadowMatrices[0]"),false,
-      new Float32Array(shadowMatrices.flatMap(matrix=>Array.from(matrix))));
-    gl.vertexAttribI4i(4,0,0,0,0); gl.vertexAttribI4i(5,1,0,0,0); gl.vertexAttrib3f(6,0,0,0); gl.vertexAttrib2f(3,0,0);
-    gl.vertexAttribI4ui(7,0,0,0,0);
-    gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
-    gl.disable(gl.BLEND); gl.depthMask(true);
-    if (!simOn&&!replacingScene&&tableOpaque?.count) {
-      drawOpaqueMesh(tableOpaque,view);setTransform(mv);
-    }
-    if(!simOn&&!replacingScene&&cableOpaque?.count){
-      drawOpaqueMesh(cableOpaque,view);setTransform(mv);
-    }
-    if(!simOn&&!replacingScene&&!cameraEyeView&&cameraTripodMesh?.count){
-      drawOpaqueMesh(cameraTripodMesh,view);setTransform(mv);
-    }
-    if(tableView){const grid=tableSetupGridMesh(tableView,h,subject.unitM*1000);if(grid?.count){drawOpaqueMesh(grid,view);setTransform(mv);}}
-    if(!replacingScene&&standOpaque?.count) {
-      drawOpaqueMesh(standOpaque,view);setTransform(mv);
-    }
-    if (simOn&&sim.cageOpaque) {
-      drawOpaqueMesh(sim.cageOpaque,multiply(view,caseM));setTransform(mv);
-    } else if (!simOn&&!replacingScene&&studioControlValue("checker") && checkerMesh) {
-      drawOpaqueMesh(checkerMesh,view,false,STUDIO_SCENE_PART_GROUP.room);
-      if (backdropMesh && backdropMesh.count) {
-        drawOpaqueMesh(backdropMesh,view,false,STUDIO_SCENE_PART_GROUP.backdrop);
-      }
-      setTransform(mv);
-    }
-    if(importedSceneMesh?.count){
-      integer(P,"uEnableEmissionDirect",1);
-      drawOpaqueMesh(importedSceneMesh,view,false,STUDIO_SCENE_PART_GROUP.room);
-      integer(P,"uEnableEmissionDirect",0);setTransform(mv);
-    }
-    // Real emissive light-fixture geometry: visible quads, sized and shaped
-    // per photographic role, each with its own PBR row (not shared) so its
-    // glow brightness is genuinely linked to its own power slider below --
-    // rewritten every frame as baseColor*liveStrength, not a fixed boot-time
-    // value. A slightly larger, slightly recessed black "housing" quad sits
-    // behind each glowing panel (its own non-emissive matte material), so
-    // every fixture reads as a real light body with a visible lit face, not
-    // a bare floating rectangle. These are what the user actually sees as
-    // "the lights" -- not an invisible point the uLightPos/uLightIntensity
-    // uniforms above still separately drive for the marble's own shading.
-    // Each panel faces the subject at the room's origin (aimAt below).
-    integer(P,"uEnableEmissionDirect",1);
-    // key/background/kickerL/kickerR/fill are real world-space coordinates
-    // (fixed room constants, or the live camera axis for fill), exactly
-    // like the checkerboard backdrop and the marble itself -- drawn with
-    // the same `view` matrix, not an identity-transform shortcut.
-    if(!replacingScene)drawOpaqueMesh(fixtureMeshes,view,true,STUDIO_SCENE_PART_GROUP.fixture);
-    if(!replacingScene&&shopOpaque?.count)drawOpaqueMesh(shopOpaque,view,true);
-    integer(P,"uEnableEmissionDirect",0);
-    setTransform(mv);
-    if(haveParticle&&(simOn||studioMarbleInWorld())) for(const model of simOn?particleObjects:[object]) {
-      const modelView=simOn?multiply(view,model):mv;
-      setTransform(modelView);
-      gl.disable(gl.BLEND);gl.depthMask(true);
-      drawOpaqueMesh(interior,modelView,false,simOn?null:"subject",model);
-      gl.disable(gl.BLEND);gl.depthMask(true);
-      drawOpaqueMesh(glassOpaque,modelView,false,simOn?null:"subject",model);
-      gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
-      if(!simOn&&(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||cameraTripodTransparentFaces.length||importedSceneTransparentFaces.length)) {
-        drawGlassMesh(transparentSet(multiply(object,preview)),view);
-      } else drawGlassMesh(glass,modelView,true,simOn?null:"subject",model);
-    }
-    if(!simOn&&!studioMarbleInWorld()&&
-       (tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||cameraTripodTransparentFaces.length||importedSceneTransparentFaces.length))
-      drawGlassMesh(transparentSet(multiply(object,preview),false),view);
-    if(simOn&&sim.cageGlass) {
-      setTransform(multiply(view,caseM));gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
-      drawGlassMesh(sim.cageGlass,multiply(view,caseM),false);
-    }
-    if(simOn&&standGlass?.count) {
-      setTransform(view);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);drawGlassMesh(standGlass,view);
-    }
-    if(simOn&&shopGlass?.count) {
-      setTransform(view);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);drawGlassMesh(shopGlass,view);
-    }
-    if(secondaryActive) {
-      secondaryField.finish({linearOutput:linearRecording&&dofActive,
-        bind:shader=>lightField.bindSecondary(shader,view,subject.unitM,OBJECT_CENTER),
-        drawOpaque(shader){drawingProgram=shader;for(const {resource,matrix,emissionDirect,category}of opaqueDraws){
-          integer(shader,"uEnableEmissionDirect",Number(emissionDirect));setTransform(matrix);
-          drawOwnedMesh(resource,category);}},
-        drawTransparent(shader){drawingProgram=shader;integer(shader,"uEnableEmissionDirect",0);
-          for(const {resource,matrix,sorted,category}of transparentDraws){setTransform(matrix);
-            if(sorted)drawOwnedTransparent(resource,matrix,category);else drawOwnedMesh(resource,category);}}});
-      drawingProgram=P;gl.useProgram(P);setTransform(mv);
-    }
-    if(dofActive&&transparentDraws.length) {
-      // The color pass blended glass without writing depth. Give the lens its
-      // nearest visible glass depth instead of the opaque table behind it.
-      // This depth-only pass does not alter any of the finished glass colors.
-      const priorDepthFunc=gl.getParameter(gl.DEPTH_FUNC),priorColorMask=gl.getParameter(gl.COLOR_WRITEMASK);
-      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.BLEND);
-      gl.colorMask(false,false,false,false);gl.depthMask(true);
-      try {
-        for(const {resource,matrix} of transparentDraws) {
-          setTransform(matrix);gl.bindVertexArray(resource.vao);
-          gl.drawArrays(gl.TRIANGLES,0,resource.count);
-        }
-      } finally {
-        gl.bindVertexArray(null);gl.colorMask(...priorColorMask);gl.depthFunc(priorDepthFunc);
-      }
-    }
-    // Live rays owns its laser image through the native T5 sensor and air medium.
-    // The Phong beam display belongs only to the Phong preview.
-    if(!simOn&&!replacingScene&&!$('live-rays')?.checked&&laserRibbons){
-      const sigma=Number(studioControlValue('atmosphere-extinction')??0);
-      const albedo=Number(studioControlValue('atmosphere-albedo')??0)/100;
-      const g=Number(studioControlValue('atmosphere-g')??0)/100;
-      const previewGain=Number(studioControlValue('laser-haze')??25)/100;
-      const room=studioRoomBounds(studioRoomScale(),studioFloorDrop());
-      const roomDepthM=(room.frontZ-room.backZ)*subject.unitM;
-      const haze=particulatePreviewHaze(sigma,albedo,roomDepthM,previewGain);
-      const extinctionOut=$("atmosphere-extinction-out");if(extinctionOut)extinctionOut.textContent=`${sigma.toFixed(1)} m⁻¹`;
-      const albedoOut=$("atmosphere-albedo-out");if(albedoOut)albedoOut.textContent=`${Math.round(albedo*100)}%`;
-      const gOut=$("atmosphere-g-out");if(gOut)gOut.textContent=g.toFixed(2);
-      const hazeOut=$("laser-haze-out");if(hazeOut)hazeOut.textContent=`${Math.round(previewGain*100)}%`;
-      const ribbonEye=tableView?.eye??(studioWalker?.active?studioWalker.pose().eye:controlledStudioPose().eye);
-      laserRibbons.draw({emitters:displayedOpticsEmitters,
-        nativeSegments:nativeBeamReadyScene===nativeBeamSceneKey()?nativeBeamSegments:[],
-        rayOriginM:OBJECT_CENTER,pbr:tables.pbr.data,
-        stride:tables.pbr.table.floats_per_record,haze,unitM:subject.unitM,
-        asymmetryG:g,cameraEye:ribbonEye,
-        mvp:multiply(faceRotation?faceProjection:cameraProjection,faced(view)),
-        time:sceneNow/1000,exposure:2**Number(phongExposure?.value??0),
-        linearOutput:linearRecording&&dofActive});
-      gl.useProgram(P);setTransform(mv);
-    }
-    gl.depthMask(true); gl.disable(gl.BLEND); gl.bindVertexArray(null);
-    };
+    const pass=studioPhongScenePass({gl,P,view,mv,simOn,replacingScene,subject,lightField,tableView,sim,dofActive,secondaryActive,
+      linearRecording,preview,object,caseM,particleObjects,haveParticle,interior,glassOpaque,glass,tableOpaque,cableOpaque,
+      standOpaque,shopOpaque,checkerMesh,backdropMesh,importedSceneMesh,cameraTripodMesh,cameraEyeView,fixtureMeshes,standGlass,
+      shopGlass,studioShadow,registeredFixtures,secondaryField,laserRibbons,displayedOpticsEmitters,tables,sceneNow,
+      cameraProjection,faceProjection,drawTransparent,transparentSet,
+      checker:!!studioControlValue("checker"),marbleInWorld:studioMarbleInWorld(),
+      roomBounds:studioRoomBounds(studioRoomScale(),studioFloorDrop()),exposureStops:Number(phongExposure?.value??0),
+      tableGridMesh:tableView?tableSetupGridMesh(tableView,h,subject.unitM*1000):null,
+      sceneGlass:!!(tableTransparentFaces.length||standTransparentFaces.length||shopTransparentFaces.length||cameraTripodTransparentFaces.length||importedSceneTransparentFaces.length),
+      liveRays:!!$('live-rays')?.checked,atmosphere,
+      ribbonEye:tableView?.eye??(studioWalker?.active?studioWalker.pose().eye:controlledStudioPose().eye),
+      nativeBeamSegments:nativeBeamReadyScene===nativeBeamSceneKey()?nativeBeamSegments:[]});
+    const {drawScene,setTransform}=pass;
     if(phongCube){
       // Each face draws into its own tile of the atlas; faces the frame never reaches stay cleared.
       const N=phongCube.faceSize;gl.enable(gl.SCISSOR_TEST);
@@ -3460,9 +3109,9 @@ async function frame(now=0) {
           const x=face.tile[0]*N,y=face.tile[1]*N;gl.viewport(x,y,N,N);gl.scissor(x,y,N,N);
           gl.depthMask(true);gl.colorMask(true,true,true,true);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
           if(!face.needed)continue;
-          faceRotation=face.matrix;drawScene();
+          pass.faceRotation=face.matrix;drawScene();
         }
-      }finally{faceRotation=null;gl.disable(gl.SCISSOR_TEST);gl.viewport(0,0,w,h);}
+      }finally{pass.faceRotation=null;gl.disable(gl.SCISSOR_TEST);gl.viewport(0,0,w,h);}
       setTransform(mv);
     } else drawScene();
     const lighting=studioRenderState("studio");
@@ -3563,29 +3212,7 @@ async function boot() {
     // emit_gain=1 and emit_layer=-1 (no UV emission texture override) for
     // all reserved rows so the emission written to pbr.data above actually
     // reaches the screen.
-    {
-      const texStride=tables.texstack.table.floats_per_record;
-      const texBase=(slot)=>(FIXTURE_MAT_BASE+slot)*texStride;
-      // Fixed, Shop and optics emitter rows; the relief rows between them keep their own init.
-      const emitterSlots=[...Array(STUDIO_RELIEF_MATERIAL_BASE).keys(),
-        ...Array.from({length:STUDIO_OPTICS_MATERIAL_ROWS},(_,i)=>STUDIO_OPTICS_MATERIAL_BASE+i)];
-      for (const slot of emitterSlots) {
-        const b=texBase(slot);
-        for (let i=0;i<texStride;i++) tables.texstack.data[b+i]=0;
-        tables.texstack.data[b+0]=-1; tables.texstack.data[b+1]=-1; tables.texstack.data[b+3]=-1; // emit/color/remit layer: no UV texture
-        tables.texstack.data[b+8]=1; // emit_gain
-        // The 10 light-role rows (0-9; housing/label stay plain diffuse)
-        // use the shader's real emissive-lobe model (profile 1): emission
-        // shaped by NdotV^direct_lobe_power, so each fixture actually reads
-        // as a real light bulb/panel -- brightest face-on, falling off
-        // toward its edges -- instead of a flat, uniformly-lit card.
-        if (slot<STUDIO_LIGHTS.length) { tables.texstack.data[b+10]=2.2; tables.texstack.data[b+11]=1; }
-      }
-      tables.texstack.update();
-    }
-    const ph=tables.phong,phStride=ph.table.floats_per_record;
-    for(let i=0;i<16;i++)ph.data.copyWithin((FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE+i)*phStride,ids.white_plaster*phStride,(ids.white_plaster+1)*phStride);
-    ph.update();
+    initializeStudioPhongRuntimeRows(tables,ids,FIXTURE_MAT_BASE);
     const names=Object.keys(ids).filter((name)=>Number.isInteger(ids[name])).sort();
     registerMaterialFeatures(ids,id=>Array.from({length:16},(_,k)=>read('pbr',id,k)));
     for (const [select,initial] of [["shell","marble_clear_glass"],["confetti-material","metal_gold"],["mark-material","metal_gold"],["backdrop-material","stone_onyx"],
@@ -3688,11 +3315,7 @@ async function boot() {
     copyCoating(); copyPaint(); checkerMesh=checkerboard(); backdropMesh=backdropRoll();rebuildTable();
     if ($("backdrop-layers-out")) $("backdrop-layers-out").value=$("backdrop-layers").value;
     if ($("room-scale-out")) $("room-scale-out").value=$("room-scale").value;
-    for(const shader of [P,fieldPrimary].filter(Boolean)) {
-      gl.useProgram(shader);
-      for (const [name,unit] of Object.entries({turing_ssbo_pbr:0,turing_ssbo_phong:1,turing_ssbo_enamel:2,turing_ssbo_texstack:3,
-        uEmitUv:4,uColorUv:5,uDepthUv:6,uRemitUv:7,uFieldVolume:8,uShadowMaps:9,turing_ssbo_thermal_k:10})) integer(shader,name,unit);
-    }
+    for(const shader of [P,fieldPrimary].filter(Boolean))bindStudioPhongSamplers(shader);
     gl.useProgram(P);
     studioUvEmit=flatArray(4,[0,255,128,255],256);
     studioUvColor=flatArray(5,[255,255,255,255],256);

@@ -111,3 +111,106 @@ class StudioPhongTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from meowdoku.studio_phong import StudioPhongSettingsHost  # noqa: E402
+
+PHONG = {"schema": "turing.studio-agent-request.v1", "operation": "phong", "phong": {"width": 64, "height": 48}}
+
+
+class StudioPhongSettingsTests(unittest.TestCase):
+    def host(self, folder, **kwargs):
+        web = Path(folder) / "web"
+        (web / "shaders").mkdir(parents=True)
+        (web / "assets.json").write_text("{}")
+        (web / "a.js").write_text("export const a=1;")
+        (web / "shaders" / "s.glsl").write_text("void main(){}")
+        (Path(folder) / "secret.py").write_text("no")
+        return StudioPhongSettingsHost(chrome=Path(sys.executable), assets=web / "assets.json", **kwargs)
+
+    def test_request_bounds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            host = self.host(folder)
+            for bad in ({**PHONG, "operation": "ray-payload"}, {**PHONG, "phong": {"width": 15, "height": 48}},
+                        {**PHONG, "phong": {"width": 64, "height": 2049}}, {**PHONG, "phong": {"width": 64.0, "height": 48}},
+                        {**PHONG, "phong": {"width": 64, "height": 48, "exposure_stops": 17}},
+                        {**PHONG, "phong": {"width": 64, "height": 48, "shader": "x"}}, {**PHONG, "url": "https://example.com"}):
+                with self.assertRaises(StudioAgentError):
+                    host.render(bad)
+
+    def test_serves_only_the_exported_web_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            host = self.host(folder)
+            self.assertEqual(host.web_file("a.js"), b"export const a=1;")
+            self.assertEqual(host.web_file("shaders/s.glsl"), b"void main(){}")
+            for name in ("../secret.py", "assets.json", "shaders/../a.js", "shaders/x/s.glsl", "C:/x.js", "a\\b.js", "", "missing.js"):
+                self.assertIsNone(host.web_file(name), name)
+
+    def test_page_runs_and_reports_through_the_loopback_page(self):
+        with tempfile.TemporaryDirectory() as folder:
+            host = self.host(folder)
+            def browser(command, **kwargs):
+                base = command[-1].rsplit("/", 1)[0]
+                origin = "/".join(command[-1].split("/")[:3])
+                for name in ("run.js", "a.js", "shaders/s.glsl", "request.json", "defaults.json"):
+                    with urlopen(base + "/" + name, timeout=2) as response:
+                        self.assertEqual(response.status, 200)
+                with urlopen(base + "/request.json", timeout=2) as response:
+                    self.assertEqual(json.loads(response.read())["phong"], PHONG["phong"])
+                with self.assertRaises(HTTPError):
+                    urlopen(base + "/../secret.py", timeout=2)
+                with urlopen(Request(base + "/receipt", data=b'{"ok":false,"error":"no WebGL2"}',
+                                     headers={"Origin": origin}), timeout=2):
+                    pass
+                process = Mock()
+                process.pid = 123456789
+                return process
+            with patch("meowdoku.studio_phong.subprocess.Popen", side_effect=browser), \
+                    patch("meowdoku.studio_phong.subprocess.run"), patch("meowdoku.studio_phong.os.killpg", create=True):
+                with self.assertRaisesRegex(StudioAgentError, "no WebGL2"):
+                    host.render(PHONG)
+            self.assertFalse(host.lock.locked())
+
+    def test_agent_routes_phong_to_the_settings_host_only(self):
+        raw = b"png"
+        product = {"content_type": "image/png", "encoding": "base64",
+                   "sha256": hashlib.sha256(raw).hexdigest(), "blob": base64.b64encode(raw).decode()}
+        with tempfile.TemporaryDirectory() as folder:
+            assets = Path(folder) / "assets.json"
+            assets.write_text("{}")
+            host = Mock()
+            host.render.return_value = product
+            worker = StudioAgentProducts(assets, node="node", settings_phong_host=host)
+            self.assertEqual(worker.build(PHONG), product)
+            host.render.assert_called_once_with(PHONG)
+            worker.settings_phong_host = None
+            with self.assertRaisesRegex(StudioAgentError, "no Studio Phong renderer"):
+                worker.build(PHONG)
+
+    @unittest.skipUnless(os.environ.get("STUDIO_PHONG_GL_CHECK"), "opt-in actual Chrome software-WebGL render")
+    def test_actual_machine_on_the_product_stage(self):
+        # The lab scope from engine_toy's catalogue, on the product stage, drawn by the page's own Phong.
+        from meowdoku import obj_assets
+        sys.path.insert(0, str(ROOT / "examples/meowdoku"))   # material_catalog, as the server imports it
+        source = obj_assets.studio_part_source({"name": "scope", "studio_part": "crt-oscilloscope", "yaw_deg": 180})
+        with tempfile.TemporaryDirectory() as folder:
+            store = obj_assets.Store(Path(folder), None, Path(os.environ["SPECTRAL_ANALYZER_ROOT"]))
+            asset = {"digest": hashlib.sha256(source["obj"].encode()).hexdigest(), "name": "scope",
+                     "geometry": store._parse(source["obj"], source["mtl"])}
+        host = StudioPhongSettingsHost(chrome=Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                                       assets=Path(os.environ.get("STUDIO_PHONG_ASSETS", ROOT / "build/meowdoku/web/assets.json")),
+                                       defaults=ROOT / "examples/meowdoku/deploy/studio_defaults.json",
+                                       modules=ROOT / "examples/meowdoku/web", timeout=240)
+        camera = {"fov_degrees": 30, "aperture_radius_m": 0.002, "focus_distance_m": 1.5,
+                  "eye_m": [-0.5864, 0.2611, -1.1231], "target_m": [0, -0.195, 0.18]}
+        request = {**PHONG, "phong": {"width": 320, "height": 240},
+                   "settings": {"object": "default", "lighting": "default", "camera": camera,
+                                "scene": {"source_asset": asset["digest"], "width": 1.2467191601049867,
+                                          "placement": "place", "material_mode": "studio-catalogue"}},
+                   "objAssets": [asset]}
+        with_scope = product_bytes(host.render(request), content_type="image/png")
+        bare = {**{k: v for k, v in request.items() if k != "objAssets"},
+                "settings": {k: v for k, v in request["settings"].items() if k != "scene"}}
+        without = product_bytes(host.render(bare), content_type="image/png")
+        self.assertEqual(with_scope[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertNotEqual(with_scope, without)

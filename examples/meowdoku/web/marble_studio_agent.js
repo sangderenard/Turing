@@ -10,6 +10,9 @@ import {studioLightingFields} from './studio_lighting_fields.js';
 import {STUDIO_LIGHTS} from './marble_light_strengths.js';
 import {opticsCatalogue} from './marble_optics_station.js';
 import {importedSceneFaces,importedSceneSupportY,catalogueMaterialRows} from './marble_imported_scene.js';
+import {cameraWithLens} from './marble_lens_controls.js';
+import {cameraMovements} from './marble_camera_movements.js';
+import {cameraBack} from './marble_camera_back.js';
 
 export const STUDIO_AGENT_SCHEMA='turing.studio-agent-request.v1';
 const object=(value,label)=>{
@@ -25,10 +28,27 @@ const finiteJSON=(value)=>JSON.stringify(value,(_key,item)=>{
   return item;
 });
 
-export async function buildStudioAgentProduct(request,{assets,defaults}={}){
-  fields(request,['schema','operation','settings','photo','objAssets'],'Studio agent request');
-  if(request.schema!==STUDIO_AGENT_SCHEMA)throw Error('Unsupported Studio agent schema');
-  if(!['scene','ray-payload'].includes(request.operation))throw Error('Choose scene or ray-payload');
+// A request's settings, resolved: "default" keys, validated lighting and
+// camera, the registered OBJ assets and the product-stage scene. Shared by the
+// ray payload and the headless Studio Phong host.
+// The page's photographic controls, as a settings record: the lens panel's
+// custom analytical lens (focal length, f-number, focus), film back, extension
+// and projection, then the camera movements (shift, tilt). Resolved by the
+// page's own cameraWithLens and cameraMovements. Lens profiles from the lens
+// collection are not part of this contract yet.
+export function resolveStudioPhotographicCamera(camera,aspect){
+  if(camera.photographic===undefined)return camera;
+  const {photographic,...tripod}=camera;
+  fields(photographic,['lens','focal_mm','f_number','focus_mm','back','extension_mm','projection','shift','tilt_degrees'],'Studio photographic camera');
+  if(photographic.lens!=='custom')throw Error('The photographic lens must be "custom" (focal_mm, f_number) over this contract');
+  const back=photographic.back==null?null:object(photographic.back,'Studio camera back');
+  if(back)fields(back,['key','width_mm','height_mm'],'Studio camera back');
+  const lensed=cameraWithLens(tripod,{key:'custom',focalMm:photographic.focal_mm,fNumber:photographic.f_number,
+    focusMm:photographic.focus_mm,back:back?cameraBack(back.key,back.width_mm,back.height_mm):null,
+    extensionMm:photographic.extension_mm??0,projection:photographic.projection??'rectilinear'},[],aspect);
+  return cameraMovements(lensed,{shift:photographic.shift??[0,0],tiltDegrees:photographic.tilt_degrees??[0,0]});
+}
+export async function resolveStudioAgentSettings(request,{assets,defaults,aspect=1}={}){
   // A whole settings record replaces the baked one. Inside an explicit record,
   // the string "default" for object, lighting or camera names that key's baked
   // record (a REST caller need not resend the baked subject); nothing merges.
@@ -39,7 +59,7 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
     settings[key]=structuredClone(defaults[key]);
   }
   object(settings.object,'Studio object');object(settings.lighting,'Studio lighting');
-  const camera=validatePhotoFocus(object(settings.camera,'Studio camera'));
+  const camera=validatePhotoFocus(resolveStudioPhotographicCamera(object(settings.camera,'Studio camera'),aspect));
   const materialNames=Object.keys(assets.material_index);
   settings.lighting=validateStudioLighting(settings.lighting,studioLightingFields(materialNames),materialNames);
   // Supplied OBJ bytes must already be present. No arbitrary URL fetch or
@@ -65,6 +85,14 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
       materialRows:catalogueMaterialRows(asset,assets.material_index)}),digest:asset.digest,mode:scene.placement};
   }
   const prepared=await prepareObjectSnapshot(settings.object);
+  return {settings,camera,importedScene,prepared,materialNames};
+}
+export async function buildStudioAgentProduct(request,{assets,defaults}={}){
+  fields(request,['schema','operation','settings','photo','objAssets'],'Studio agent request');
+  if(request.schema!==STUDIO_AGENT_SCHEMA)throw Error('Unsupported Studio agent schema');
+  if(!['scene','ray-payload'].includes(request.operation))throw Error('Choose scene or ray-payload');
+  const photoAspect=request.photo?.width&&request.photo?.height?request.photo.width/request.photo.height:1;
+  const {settings,camera,importedScene,prepared,materialNames}=await resolveStudioAgentSettings(request,{assets,defaults,aspect:photoAspect});
   // The same engine_toy light-table parts the Studio page places.
   const opticsParts=opticsCatalogue(assets.lightTableParts);
   const scene=buildStudioScene({lighting:settings.lighting,objectSnapshot:prepared.value,
