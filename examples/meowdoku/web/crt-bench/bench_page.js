@@ -65,11 +65,13 @@ export async function attach(page) {
   const g = canvas?.getContext("2d");
   let drawn = "";
   const speed = new Map();
+  let context = null;
   const report = () => {
     const laws = [...speed.values()];
     const worst = laws.length ? Math.min(...laws.map(s => s.realtime)) : 0;
     const busy = laws.length ? Math.max(...laws.map(s => s.busy)) : 0;
-    page.status(`${hosts.length} threads · laws ${(100 * worst).toFixed(0)}% of real time · busiest thread ${(100 * busy).toFixed(0)}% · ${drawn}`);
+    const sound = !context ? "sound: touch the page" : `sound ${context.state} at ${context.sampleRate} Hz`;
+    page.status(`${hosts.length} threads · laws ${(100 * worst).toFixed(0)}% of real time · busiest thread ${(100 * busy).toFixed(0)}% · ${drawn} · ${sound}`);
   };
   draw.onmessage = ({ data: m }) => {
     if (m.type === "ready" && canvas) { canvas.width = canvas.height = m.grid; g.fillStyle = "#000"; g.fillRect(0, 0, m.grid, m.grid); }
@@ -91,9 +93,9 @@ export async function attach(page) {
   // from its speaker's thread to the worklet, a credit back per frame
   // played); suspended or closed, they go back to the clock, so a sound
   // card that stops pulling never stalls the bench.
-  let context = null, out = null, playing = false;
+  let out = null, playing = false;
   const connect = () => {
-    const running = context.state === "running";
+    const running = !!out && context.state === "running";
     if (running === playing) return;
     playing = running;
     if (!running) { for (const h of hosts) h.worker.postMessage({ type: "audio-off" }); return; }
@@ -103,41 +105,70 @@ export async function attach(page) {
       hostOf.get(placement).worker.postMessage({ type: "audio", placement, channel: a.channel, port: ch.port1 }, [ch.port1]);
     }
   };
-  const start = async () => {
+  // A phone starts audio only from inside a touch: the context is made and
+  // resumed synchronously in the gesture's handler, before anything awaits.
+  // A device that will not run at the bench's rate gets its own; the
+  // worklet then resamples.
+  let ready = null;
+  const start = () => {
     try {
       if (!context) {
-        context = new AudioContext({ sampleRate: RATE });
-        await context.audioWorklet.addModule(new URL("bench_audio.js", import.meta.url));
-        out = new AudioWorkletNode(context, "bench-out", { outputChannelCount: [2] });
-        out.connect(context.destination);
-        context.onstatechange = connect;
+        try { context = new AudioContext({ sampleRate: RATE }); } catch { context = new AudioContext(); }
+        context.onstatechange = () => { connect(); report(); };
+        ready = context.audioWorklet.addModule(new URL("bench_audio.js", import.meta.url)).then(() => {
+          out = new AudioWorkletNode(context, "bench-out", { outputChannelCount: [2] });
+          out.port.postMessage({ rate: RATE / context.sampleRate });
+          out.connect(context.destination);
+          connect(); report();
+        });
       }
-      if (context.state === "suspended") await context.resume();
-      connect();
+      if (context.state !== "running") context.resume().catch(() => {});
+      ready.then(() => { connect(); report(); }, err => page.status(`audio: ${err.message}`));
     } catch (err) { page.status(`audio: ${err.message}`); }
   };
-  document.addEventListener("pointerdown", start);
-  document.addEventListener("keydown", start);
+  for (const type of ["pointerdown", "pointerup", "touchend", "click", "keydown"]) document.addEventListener(type, start);
 
-  // a loaded floppy: decoded here, its samples or pixels sent to the laws
-  const decode = async (file, kind) => {
-    if (kind === "audio") {
-      const sound = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await file.arrayBuffer());
-      return { kind, rate: sound.sampleRate, channels: Array.from({ length: sound.numberOfChannels }, (_, i) => sound.getChannelData(i)) };
-    }
-    const bitmap = await createImageBitmap(file), scale = Math.min(1, 256 / Math.max(bitmap.width, bitmap.height));
-    const w = Math.max(1, Math.round(bitmap.width * scale)), h = Math.max(1, Math.round(bitmap.height * scale));
-    const c = new OffscreenCanvas(w, h), x = c.getContext("2d");
-    x.drawImage(bitmap, 0, 0, w, h);
+  // a loaded floppy: decoded here, its samples or pixels sent to the laws.
+  // A sound floppy takes an audio file or a video's soundtrack; a picture
+  // floppy takes an image, or a video, which plays into the frame store
+  // about ten frames a second for as long as it stays loaded.
+  const luminance = (source, sw, sh) => {
+    const scale = Math.min(1, 256 / Math.max(sw, sh));
+    const w = Math.max(1, Math.round(sw * scale)), h = Math.max(1, Math.round(sh * scale));
+    const c = new OffscreenCanvas(w, h), x = c.getContext("2d", { willReadFrequently: true });
+    x.drawImage(source, 0, 0, w, h);
     const rgba = x.getImageData(0, 0, w, h).data, lum = new Float32Array(w * h);
     for (let i = 0; i < w * h; i++) lum[i] = (0.2126 * rgba[4 * i] + 0.7152 * rgba[4 * i + 1] + 0.0722 * rgba[4 * i + 2]) / 255;
-    return { kind, width: w, height: h, lum };
+    return { kind: "image", width: w, height: h, lum };
   };
+  const videos = new Map();          // medium name -> the video playing into it
+  const send = (spec, name, medium) =>
+    hostOf.get(spec.placement).worker.postMessage({ type: "media", placement: spec.placement, name, medium }, [medium.lum?.buffer].filter(Boolean));
   const loadMedium = async (name, file) => {
     const spec = pkg.media[name];
     if (!spec || !file) return;
-    try { hostOf.get(spec.placement).worker.postMessage({ type: "media", placement: spec.placement, name, medium: await decode(file, spec.kind) }); }
-    catch (err) { page.status(`${file.name}: ${err.message}`); }
+    const old = videos.get(name);
+    if (old) { old.pause(); URL.revokeObjectURL(old.src); videos.delete(name); }
+    try {
+      if (spec.kind === "audio") {
+        const sound = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await file.arrayBuffer());
+        send(spec, name, { kind: "audio", rate: sound.sampleRate,
+          channels: Array.from({ length: sound.numberOfChannels }, (_, i) => sound.getChannelData(i)) });
+      } else if ((file.type || "").startsWith("video/")) {
+        const video = Object.assign(document.createElement("video"), { muted: true, loop: true, playsInline: true, src: URL.createObjectURL(file) });
+        videos.set(name, video);
+        await video.play();
+        const grab = () => {
+          if (videos.get(name) !== video) return;
+          if (video.videoWidth) send(spec, name, luminance(video, video.videoWidth, video.videoHeight));
+          setTimeout(grab, 100);
+        };
+        grab();
+      } else {
+        const bitmap = await createImageBitmap(file);
+        send(spec, name, luminance(bitmap, bitmap.width, bitmap.height));
+      }
+    } catch (err) { page.status(`${file.name}: ${err.message}`); }
   };
   for (const [name, url] of Object.entries(pkg.initial_media || {})) {
     fetch(url).then(r => r.blob()).then(b => loadMedium(name, b));

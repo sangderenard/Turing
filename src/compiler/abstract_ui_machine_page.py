@@ -187,6 +187,7 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-role=readout] > :last-child{margin-right:6cqw}
 .mp-node[data-role=media] .mp-medium{position:absolute;left:8%;bottom:8%;font:22cqh/1 system-ui;color:#2a2620;white-space:nowrap;overflow:hidden;max-width:84%}
 .mp-node[data-role=screen]{border-radius:6px;pointer-events:none}.mp-node[data-role=screen] canvas{width:100%;height:100%;border-radius:6px}
+.mp-node[data-role=screen][data-shape=round],.mp-node[data-role=screen][data-shape=round] canvas{border-radius:50%}
 .mp-node[data-role=driver]{border-radius:50%;pointer-events:none;box-shadow:0 0 0 1px rgba(255,210,79,.0);transition:transform 40ms linear}
 .mp-node[data-role=driver] .mp-audio{position:absolute;right:-4%;top:-4%;font:700 max(10px,9cqh)/1 system-ui,sans-serif;color:#141414;
   background:var(--mp-out);border-radius:999px;padding:.25em .5em}
@@ -331,6 +332,7 @@ for (const view of model.views) {
     const [x0, y0, x1, y1] = node.box;
     Object.assign(e.style, {left: pct(x0, view.width), top: pct(y0, view.height), width: pct(x1 - x0, view.width), height: pct(y1 - y0, view.height)});
     if (node.flow) e.dataset.flow = node.flow; if (node.carries) e.dataset.carries = node.carries;
+    if (node.shape) e.dataset.shape = node.shape;     // a round tube's screen is cropped to its faceplate
     if (node.role === "jack") e.dataset.flow = "in";
     // a readout's digits, point and unit (about two digits wide) fit its width and height:
     // the font is a share of the window's height, limited by its width (a digit is .62 em)

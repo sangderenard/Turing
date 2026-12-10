@@ -8,6 +8,7 @@ class BenchOut extends AudioWorkletProcessor {
     super();
     this.channels = {};              // name -> {queue, at, port}
     this.gain = 1;
+    this.step = 1;                   // bench samples per output sample (the bench's rate over the device's)
     this.port.onmessage = ({ data }) => {
       if (data.port) {
         if (this.channels[data.channel]) this.channels[data.channel].port.close();
@@ -16,14 +17,16 @@ class BenchOut extends AudioWorkletProcessor {
         this.channels[data.channel] = ch;
       }
       if (data.gain != null) this.gain = data.gain;
+      if (data.rate != null) this.step = data.rate;
     };
   }
   fill(ch, out) {
     for (let i = 0; i < out.length; i++) {
       const f = ch && ch.queue[0];
       if (!f) { out[i] = 0; continue; }
-      out[i] = f[ch.at] * this.gain;
-      if (++ch.at >= f.length) { ch.queue.shift(); ch.at = 0; ch.port.postMessage({ credit: 1 }); }
+      out[i] = f[Math.floor(ch.at)] * this.gain;
+      ch.at += this.step;
+      if (ch.at >= f.length) { ch.queue.shift(); ch.at -= f.length; ch.port.postMessage({ credit: 1 }); }
     }
   }
   process(_inputs, outputs) {

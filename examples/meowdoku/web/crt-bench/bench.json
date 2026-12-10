@@ -249,7 +249,7 @@
    "aluminium_density": 2700.0,
    "aluminium_excitation": 2.65961321244e-17,
    "sample_interval": 1e-06,
-   "texel_area": 8.7890625e-07,
+   "texel_area": 1.3010253906249999e-06,
    "screen_previous_x": 0.0,
    "screen_previous_y": 0.0,
    "fast_population": 0.0,
@@ -711,7 +711,7 @@
    "placement": "scope",
    "samples": 1024,
    "grid": 128,
-   "span": 0.12,
+   "span": 0.146,
    "clock": {
     "sample_interval": "dt",
     "frame_interval": "frame"
@@ -1869,7 +1869,7 @@
    "panel": {
     "samples": 1024,
     "grid": 128,
-    "span": 0.12,
+    "span": 0.146,
     "params": {
      "dt": 1e-06,
      "mode": 0.0,
@@ -1959,7 +1959,7 @@
      "aluminium_density": 2700.0,
      "aluminium_excitation": 2.65961321244e-17,
      "sample_interval": 1e-06,
-     "texel_area": 8.7890625e-07,
+     "texel_area": 1.3010253906249999e-06,
      "screen_previous_x": 0.0,
      "screen_previous_y": 0.0,
      "fast_population": 0.0,
