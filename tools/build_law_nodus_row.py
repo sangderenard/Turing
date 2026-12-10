@@ -63,6 +63,7 @@ def build(name: str, equations: Sequence[Any], state: Mapping[str, str], sample_
     """Lower ``equations`` as law ``name`` and stage its row product and manifest in ``directory``."""
 
     from src.compiler.native_package import pieces_from_equations
+    from src.transmogrifier.dtype_layout import by_llvm_type
 
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -122,7 +123,9 @@ def build(name: str, equations: Sequence[Any], state: Mapping[str, str], sample_
             "batch": int(batch), "inputs": list(arguments), "outputs": list(physical_names),
             "output_aliases": {column: physical_names[physical_outputs.index(piece.output_ids[column])]
                                for column in outputs if column not in physical_names},
-            "roles": role, "state": dict(state), "passthrough": passthrough}
+            "roles": role, "state": dict(state), "passthrough": passthrough,
+            "storage": {column: by_llvm_type(dtype).name   # the C lane storage class (dtype_layout)
+                        for column, dtype in zip((*arguments, *physical_names), artifact.buffer_dtypes)}}
 
 
 def _board(spec: str):

@@ -184,17 +184,16 @@ Nodus engine statically (`canvas_tables_static`, `nodus_runtime`,
 `NODUS_HEADLESS_STATIC`: the image `frontend_shell` is), so the canvas runs in
 the program's own process and no Nodus instance is started. The program:
 
-- before it loads the canvas, gives its law rows their library, as
-  `nodus/tests/law_row_canvas_test.cpp` does: one `KernelLibrarySession`, a
-  Card, a Put of every feed (parameters and settings, state, samples), and
-  `register_law_program(law, feed write, feed read)` for every stage of every
-  placement (ids `nodus.law.cpu.<placement>.<stage>`, one feed base each), each
-  law a CPU law row (`cpu_fabric_dispatch_tool.h`, layout
-  `nodus.cpu-law-row.v1` written by `tools/build_law_nodus_row.py`) compiled
-  from the origin's law files;
+- registers each machine kind's rows before it loads the canvas: the kind's
+  table class and machine table are printed by
+  `tools/build_machine_table.py` (`nodus.table-class.v1`,
+  `nodus.machine-table.v1`), each stage a CPU law row
+  (`cpu_fabric_dispatch_tool.h`, `nodus.cpu-law-row.v1` written by
+  `tools/build_law_nodus_row.py`) compiled from the origin's law files;
 - loads the origin's canvas through `nodus_headless_load_file`; rows found in
   the file bind to the programs registered under their ids;
-- turns a setting by a Put to its parameter feed (library request 2), not
+- turns a setting by writing its field in the machine's table object
+  (`nodus_headless_module_object_field`, every value of the field), not
   through the canvas;
 - reads audio channels, screen landings and displays from the bench canvas's
   output canvas ports;
@@ -223,23 +222,45 @@ this section applies to both.
 Until then, the law-row mapping below is the substrate the dt system
 drives on the native side.
 
-A placement is a canvas of its own: its sockets are that canvas's ports (IN
-and OUT), and it runs as a canvas row (`canvas_row`) of the bench canvas, on
-a thread of its own (exec mode Free), as every machine has a worker of its
-own on the web. Inside, each stage is built as Nodus's law-row precedent
-builds it (`nodus/tests/law_row_canvas_test.cpp`: feed write -> law -> feed
-read, canvas mint blanks, lossless tensor FIFOs):
+A machine is one stateful Nodus table (`nodus/include/table_object.h`,
+owner 2026-12-10). The table's representative class is the machine's columns,
+printed by Turing; the table holds one object of it, and every row of the
+table reads and writes that object's fields by name. The state is the
+table's, not a row's, so any row can be replaced while the machine keeps its
+state. The table runs on a thread of its own (exec mode Free), as every
+machine has a worker of its own on the web. Its rows, in order
+(`nodus/tests/machine_table_test.cpp` runs them):
+
+| rows | what they do |
+|---|---|
+| one Input row per input socket | the cable's packet onto the stack, in socket order |
+| feed write (`law_feed_write`, object mode) | each packet into its field |
+| feed previous (`law_feed_previous`) | each previous-sample field from its `of` field, carrying the last value in the field's extra element |
+| one CPU law row per `sample` stage | in the kind's order, `steps` = `frame`, `batch` = 1, on the fields; its state pairs carried in the object between packets |
+| one CPU law row per `frame` stage | after the sample stages, in the kind's order, `steps` = 1, `batch` = `frame` |
+| feed read (`law_feed_read`, object mode) | each output's field as a packet, the first output on top |
+| one Output row per output | output sockets, then the screen's landing columns, each its own port |
+
+The class (`build_machine_table.py`'s docstring has the rules): every column
+once; per-sample columns hold `frame` values, previous-sample columns
+`frame + 1`, a stage's state input 1, a parameter 1 or `frame` when a frame
+stage reads it (the host writes a setting into every value). A stage reading
+an earlier stage's state input reads that stage's next-state field (the
+web's store holds it as soon as the stage ran); an output that is one of its
+law's inputs unchanged (`passthrough`) is read from that input's field.
 
 | origin | Nodus |
 |---|---|
-| each `sample` stage | its own CPU law row, in dt order, `steps` = `frame`, `batch` = 1, `state` pairs from `kinds.state`, parameters from `parameters` and `settings`; one stage's output feed is the next stage's input feed in the state library (feeds are library addresses, `cpu_fabric_dispatch_tool.h`), so the rows chain without copies |
-| each `frame` stage | a CPU law row with `batch` = `frame`, `steps` = 1, after it |
-| a cable | an EDGE of the bench canvas between two machine rows' ports, F64 packets of `frame` samples |
-| the packets into a stage | joined into its feed write's one packet by an `abstract_tensor_cat` row |
-| a stage's feed read `[feeds, frame]` | split into one packet per column by `abstract_tensor_gather` rows |
-| a setting turned | a parameter feed `Put` (library request 2) before the next packet |
-| power off / on | the module's rows unbound / bound; its outgoing edges carry silent packets |
-| audio, screen landings, displays | output canvas ports the host reads; a screen's texel stages run in the host's draw |
+| a machine | one stateful table, its class the machine's columns |
+| a cable | an EDGE of the bench canvas between two machine tables' ports, F64 packets of `frame` samples |
+| a setting turned | its field written in the table's object before the next packet |
+| power off / on | the table's rows unbound / bound; its outgoing edges carry silent packets |
+| audio, screen landings, displays | output ports the host reads; a screen's texel stages run in the host's draw |
+
+Checked 2026-12-10: the whole lab scope (11 stages, 2 previous columns, 4
+inputs, 10 outputs) as one table matches the web's scope process over 16
+frames, the preamp outputs exactly, every landing column within 7.8e-16
+relative, at 12.8x to 18.8x real time on one thread.
 
 Open in this contract before the host can be generated:
 
@@ -254,8 +275,6 @@ stage's output of the same frame: checked for every kind of the CRT bench
   tensor input and the lookup become a gather the law performs. That
   changes the kinds' laws (a declared gather over a media column), not the
   host.
-- **previous** (step 1d) is a state pair in law-row terms (`of` as the next
-  state of `column`); it maps onto `state` without a law change.
 - **the screen's draw** on the desktop: the texel and phosphor stages as
   compute (GLSL) or CPU law rows, and the phosphor presented as a texture in
   the view's screen region.
