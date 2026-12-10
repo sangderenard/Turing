@@ -16,8 +16,9 @@ between them (``nodus.machine-bench.v1``)::
 A host (``nodus/include/machine_table.h``, ``add_machine_bench``) adds every machine as one table on its own,
 connects the cables as lossless edges, and gives every input no cable reaches a port of its own (silence until
 the host feeds it). The cables are the origin's network canvas edges between two law columns, output to input,
-as the web's ``bench_core.network`` takes them. A cable closing a loop would need a primed (silent) first packet,
-as the web primes it; the builder refuses a loop until the host primes one.
+as the web's ``bench_core.network`` takes them. A cable into a delayed input (its socket's ``delay_frames``, a
+tape monitor's return) starts with that many silent packets, which the host primes from the machine table's
+``delayed`` line; only such a cable may close a loop, and the builder refuses a loop without one.
 
     python tools/build_machine_bench.py <origin> <output dir> [--rate 48000]
 """
@@ -92,9 +93,11 @@ def build(origin: str | Path, directory: str | Path, *, rate: float = 48000.0) -
     for kind in dict.fromkeys(instances.values()):
         tables[kind] = build_table(origin, kind, directory / kind, rate=rate)["table"]
     edges = cables(origin, record)
-    closing = loops(list(instances), edges)
+    delayed = {(p, sb) for p, kind in instances.items()
+               for sb, spec in record["kinds"][kind]["sockets"].items() if spec.get("delay_frames")}
+    closing = loops(list(instances), [e for e in edges if (e[2], e[3]) not in delayed])
     if closing:
-        raise RuntimeError(f"cables {closing} close a loop; the host does not prime one yet")
+        raise RuntimeError(f"cables {closing} close a loop with no delayed input")
     lines = [BENCH_SCHEMA, f"bench {record['identity']}", f"frame {int(record['frame'])}", f"rate {float(rate)!r}"]
     lines += [f"machine {p} {k} {tables[k]}" for p, k in instances.items()]
     for name, value in record["settings"].items():

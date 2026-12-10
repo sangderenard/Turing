@@ -548,6 +548,7 @@ int main(int argc, char** argv) {
         std::printf("%d frames in %.3f s (%.1fx real time); speaker peaks %.4f %.4f\n", got, s,
                     got * double(S) / b.bench.rate / s, peak[0], peak[1]);
         nodus_headless_destroy(b.graph);
+        for (const auto h : b.made.primed) nodus_tensor_destroy(h);
         return 0;
     }
 
@@ -628,5 +629,6 @@ int main(int argc, char** argv) {
     SDL_DestroyWindow(w.window);
     SDL_Quit();
     nodus_headless_destroy(b.graph);
+    for (const auto h : b.made.primed) nodus_tensor_destroy(h);
     return 0;
 }

@@ -36,6 +36,8 @@ rows that read and write it need, in a frame of ``S`` samples:
     stage <run> <steps> <batch> <manifest>        in the order the table runs them
     bind <stage> <column> <field>                 a stage column read from another field
     input <socket> <field>                        one Input row each, in this order
+    delayed <socket> <frames>                     an input that reads its cable that many frames late (a tape
+                                                  monitor's return): its edge starts with that many silent packets
     previous <field> <of>                         field[k] = of[k - 1], field[S] the carry
     lookup <stage> image <target> <medium> <channel> <pixel> <line> <pixels> <lines>
     lookup <stage> audio <target> <medium> <channel> <time> <rate field>
@@ -202,6 +204,8 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
     table = [TABLE_SCHEMA, f"machine {kind}", f"frame {S}", f"rate {float(rate)!r}", f"class {class_path}",
              *lines_stage, *lines_bind, *lines_lookup,
              *(f"input {socket} {field_of(column)}" for socket, column in inputs),
+             *(f"delayed {socket} {int(s['delay_frames'])}" for socket, s in spec["sockets"].items()
+               if s["flow"] == "in" and s["column"] and s.get("delay_frames")),
              *(f"previous {column} {field_of(of)}" for column, of in previous.items()),
              *out_lines,
              *(f"value {f} {float(values[f])!r}" for f in storage if f in values)]

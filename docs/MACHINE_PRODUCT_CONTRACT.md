@@ -67,8 +67,12 @@ Semantics, the same on every target:
 - a process runs a frame when every edge it reads holds a packet and every
   edge it writes has room (blocking reads, bounded writes), so results do not
   depend on how processes are placed on threads;
-- each hop delays a signal by one frame; an edge that closes a loop starts
-  with one silent packet;
+- each hop delays a signal by one frame;
+- an input socket may declare `delay_frames` (a tape monitor's return, whose
+  playback trails its record): every edge into it starts with that many
+  silent packets, on the web and in Nodus. Only such an edge may close a
+  loop of machines; a loop without one is refused, by the bench's composer
+  and by the web runtime;
 - a socket with a `closure` reads its normal partner's column while nothing
   is plugged into it.
 
@@ -85,7 +89,7 @@ KindContract
   parameters  {column: default}
   state       {column: next column}         (x <- x_next after each sample)
   previous    {column: of}                  (column <- of at the previous sample)
-  sockets     {socket: {column, flow: in|out, closure?}}
+  sockets     {socket: {column, flow: in|out, closure?, delay_frames?}}
   lookups     {column: {media, kind, at, grid}}
   media       {name: {kind: image|audio, sets, start?: ProductFile}}
   audio       [column]                      (the columns it plays; where: the origin's audio)

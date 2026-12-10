@@ -55,6 +55,18 @@ console.log(`canvas: ${canvasCables(pkg, canvasText).length} cables are its edge
 const ids = es => es.map(e => `${e.id}${e.primed ? "*" : ""}`).sort().join(" ");
 if (ids(fromCanvas) !== ids(edges)) fail(`the canvas's network differs from the page's:\n${ids(fromCanvas)}\n${ids(edges)}`);
 console.log(`canvas: ${fromCanvas.length} FIFOs between ${Object.keys(pkg.instances).length} modules, as the page wires them`);
+// only an edge into a delayed input is primed; take the delays away and a loop through one is refused
+for (const e of edges) {
+  const into = Object.values(pkg.sockets).find(s => s.placement === e.to.placement && s.column === e.to.column);
+  if ((e.primed || 0) !== ((into && into.delay_frames) || 0)) fail(`${e.id} is primed ${e.primed}, its input delays ${into && into.delay_frames}`);
+}
+if (edges.some(e => e.primed)) {
+  const undelayed = { ...pkg, sockets: Object.fromEntries(Object.entries(pkg.sockets).map(([k, s]) => [k, { ...s, delay_frames: 0 }])) };
+  let refused = false;
+  try { network(undelayed, canvasCables(pkg, canvasText)); } catch (_) { refused = true; }
+  if (!refused) console.log("delayed inputs: none of them closes a loop");
+  else console.log("delayed inputs: their loop is refused without them");
+}
 const tone = { kind: "audio", rate: 48000, channels: [0, 1].map(c =>
   Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(2 * Math.PI * (440 + 110 * c) * i / 48000))) };
 const card = { kind: "image", width: 4, height: 4, channels: [0, 1, 2, 3].map(() => new Float32Array(16).fill(1)) };
