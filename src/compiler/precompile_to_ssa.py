@@ -4648,6 +4648,15 @@ class _ControlSSABuilder(TiledObject):
             default_literal is None
             and int(result_id) in self.table_lookup_required_ids
         )
+        tag_columns = self.sequence_native_type_tag_columns(int(sequence_id))
+        if tag_columns:
+            self._emit_tagged_table_lookup(
+                int(result_id), query_id, int(sequence_id), descriptor,
+                tag_columns, required=required,
+                default_literal=default_literal,
+                ownership=ownership, owner_ids=owner_ids,
+            )
+            return
         helper_name = self._sequence_helper_name(
             int(sequence_id),
             "lookup_or_default" if default_literal is not None
@@ -5049,6 +5058,26 @@ class _ControlSSABuilder(TiledObject):
                     "heterogeneous table writer arm count differs from its "
                     "authoritative column ABI"
                 )
+            # Program: ``m = {'a': a, 'c': s}`` with ``s: None | int``.
+            # Wrong record: this tagged writer copied the key column dtype
+            # from the declaration, which no writer had refined, so the
+            # mapping published ``('unknown', 'unknown')`` and final
+            # concordance refused a key column that is not integral.  Rule:
+            # the key operands claim their key columns through the same
+            # row-dtype concordance the untagged writer uses; the union value
+            # column claims nothing here (its arms own their dtypes).
+            descriptor = self._concord_table_store_row(
+                int(sequence_id), descriptor,
+                tuple(
+                    str(_canonical_sequence_dtype(
+                        dict(zip(descriptor.key_columns, query_values))[column].dtype
+                    ) or "unknown")
+                    if column in descriptor.key_columns else "unknown"
+                    for column in range(len(descriptor.column_value_ids))
+                ),
+                (*query_values, stored_value),
+                revise_columns=tuple(descriptor.key_columns),
+            )
             storage = self.sequence_storage_values[int(sequence_id)]
             physical_columns: list[SSAValue] = []
             physical_row: list[SSAValue] = []
@@ -5127,56 +5156,10 @@ class _ControlSSABuilder(TiledObject):
             str(_canonical_sequence_dtype(value.dtype) or "unknown")
             for value in (*query_values, *stored_values)
         )
-        if len(actual_dtypes) == len(descriptor.column_dtypes):
-            concorded_dtypes = concord_sequence_row_dtypes(
-                self.function_name,
-                {int(sequence_id): actual_dtypes},
-                source=f"{self.function_name}: table store operands",
-                sources=self._cells(
-                    self._sequence_contract_cell(int(sequence_id)),
-                    *query_values,
-                    *stored_values,
-                    *self.sequence_storage_values.get(
-                        int(sequence_id), ()
-                    ),
-                ) or (self._function_root(),),
-                stage=self._stage(),
-            )
-            if tuple(descriptor.column_dtypes) != concorded_dtypes:
-                descriptor = replace(
-                    descriptor, column_dtypes=concorded_dtypes,
-                )
-                self.sequence_descriptors[int(sequence_id)] = descriptor
-            row_dtype_cell = self._book().latest_ref(
-                SEQUENCE_ROW_DTYPE, (self.function_name, int(sequence_id)),
-            )
-            for value, dtype in zip(
-                self.sequence_storage_values[int(sequence_id)],
-                concorded_dtypes,
-            ):
-                if str(value.dtype or "unknown") in {
-                    "", "None", "unknown",
-                }:
-                    # Program: ``ssa_heap_allocation.
-                    # validate_heap_context_projection``'s keyed store.
-                    # Wrong record: the column storage (value 111) took the
-                    # concorded int64 here while its ``ssa_value`` row kept
-                    # 'unknown' ("unresolved evidence cannot erase resident
-                    # type").  Rule: as at the other concorded-column
-                    # writers, the resident change is a REVISE of its row
-                    # DERIVED from the row-dtype concordance it was read
-                    # from; a descriptor column is an arena.
-                    value.dtype = str(dtype)
-                    self._revise_value(
-                        value, row_dtype_cell,
-                        self._sequence_contract_cell(int(sequence_id)),
-                        stage=self._stage(),
-                        physical=(
-                            {"arena": True}
-                            if int(value.id) in descriptor.column_value_ids
-                            else KEEP_PHYSICAL
-                        ),
-                    )
+        descriptor = self._concord_table_store_row(
+            int(sequence_id), descriptor, actual_dtypes,
+            (*query_values, *stored_values),
+        )
         from .ir_sequence_tables import lower_table_store
 
         helper_name = self._sequence_helper_name(int(sequence_id), "store")
@@ -5204,6 +5187,352 @@ class _ControlSSABuilder(TiledObject):
             },
         )
         self._require_table_store_room(int(sequence_id), int(_effect_id))
+
+    def _emit_tagged_table_lookup(
+        self, result_id: int, query_id: Any, sequence_id: int,
+        descriptor: Any, tag_columns: dict, *, required: bool,
+        default_literal: Any, ownership: str, owner_ids: tuple[int, ...],
+    ) -> None:
+        """Read one row of a mapping whose value column is a native union.
+
+        Program: ``m = {'a': a, 'c': s}; v = m['c']`` with
+        ``s: None | int``.  Wrong record: the lookup helper was built from
+        the logical descriptor, whose union value column has no single
+        dtype, so it materialized dtype ``'unknown'`` and final concordance
+        refused it.  Rule: as the tagged writer and membership test do, the
+        lookup reads the physical row: each material arm column and the tag
+        column are outputs of one aggregate helper call; the tag and the arm
+        payloads publish the result as the same native union the column
+        declares.
+        """
+
+        from .ir_sequence_tables import lower_table_lookup
+
+        value_columns = tuple(
+            column
+            for column in range(len(descriptor.column_value_ids))
+            if column not in descriptor.key_columns
+        )
+        if (
+            default_literal is not None
+            or descriptor.child_table_pool is not None
+            or len(value_columns) != 1
+            or int(value_columns[0]) not in tag_columns
+            or any(int(column) in tag_columns
+                   for column in descriptor.key_columns)
+        ):
+            self.shortfalls.append(SSALoweringShortfall(
+                "ssa-table", "tagged-lookup", self.function_name,
+                f"table {int(sequence_id)}: only a required or plain lookup "
+                "of one native-union value column by untagged keys has an "
+                "exact physical row",
+            ))
+            return
+        union_column = int(value_columns[0])
+        tag_column, _target_id, fact = tag_columns[union_column]
+        result_fact = self.native_value_type_abi.get(int(result_id))
+        if result_fact is not None:
+            signature = tuple(
+                tuple(result_fact.get(name, ()))
+                if isinstance(result_fact, Mapping)
+                else tuple(getattr(result_fact, name, ()))
+                for name in ("alternatives", "tags")
+            )
+            column_signature = tuple(
+                tuple(fact.get(name, ()))
+                if isinstance(fact, Mapping)
+                else tuple(getattr(fact, name, ()))
+                for name in ("alternatives", "tags")
+            )
+            if signature != column_signature:
+                raise ValueError(
+                    "native union lookup result disagrees with its column "
+                    f"type ABI: sequence={int(sequence_id)}, "
+                    f"result={int(result_id)}, column={column_signature!r}, "
+                    f"result_abi={signature!r}"
+                )
+        arms = self.sequence_native_value_union_columns(int(sequence_id))[
+            union_column
+        ]
+        storage = self.sequence_storage_values[int(sequence_id)]
+        logical_shapes = tuple(descriptor.column_shapes or (
+            () for _value in descriptor.column_value_ids
+        ))
+        physical_columns: list[SSAValue] = []
+        physical_dtypes: list[str] = []
+        physical_shapes: list[tuple] = []
+        physical_keys: list[int] = []
+        arm_outputs: list[int] = []
+        tag_output = -1
+        for column in range(len(descriptor.column_value_ids)):
+            if column != union_column:
+                if column in descriptor.key_columns:
+                    physical_keys.append(len(physical_columns))
+                physical_columns.append(storage[column])
+                physical_dtypes.append(str(descriptor.column_dtypes[column]))
+                physical_shapes.append(tuple(logical_shapes[column]))
+                continue
+            for arm, arm_column in arms:
+                # The arm's ABI row owns its element dtype (as in the row
+                # projection); the arena cell may still be unrefined here.
+                arm_outputs.append(len(physical_columns))
+                physical_columns.append(arm_column)
+                physical_dtypes.append(
+                    "int64" if str(arm.storage) == "sequence"
+                    else str(arm.dtype or arm_column.dtype or "unknown")
+                )
+                physical_shapes.append(tuple(arm.shape or ()))
+            tag_output = len(physical_columns)
+            physical_columns.append(tag_column)
+            physical_dtypes.append("int64")
+            physical_shapes.append(())
+        physical_descriptor = replace(
+            descriptor,
+            column_value_ids=tuple(int(value.id) for value in physical_columns),
+            column_dtypes=tuple(physical_dtypes),
+            column_shapes=tuple(physical_shapes),
+            key_columns=tuple(physical_keys),
+        )
+        helper_name = self._sequence_helper_name(
+            int(sequence_id),
+            "tagged_lookup_required" if required else "tagged_lookup",
+        )
+        lowering = lower_table_lookup(
+            physical_descriptor,
+            function_name=helper_name,
+            default_parameter=False,
+            first_value_id=GLOBAL_MONOTONIC_IDS.peek(),
+            required=required,
+        )
+        self._register_sequence_lowering(lowering)
+        contract_cell = self._sequence_contract_cell(int(sequence_id))
+        query_values = self._table_query_values(query_id, descriptor)
+        output_physical = (*arm_outputs, tag_output)
+        result = self.fresh_value(
+            dtype="ssa.aggregate", transform=TABLE_LOOKUP,
+            operands=(contract_cell, *query_values),
+        )
+        outputs = tuple(
+            self.fresh_value(
+                dtype=physical_dtypes[physical], transform=LOAD,
+                operands=(result,),
+            )
+            for physical in output_physical
+        )
+        self.emit(
+            Handler.Call,
+            [*physical_columns, self.sequence_status_values[int(sequence_id)],
+             *query_values],
+            result,
+            attributes={
+                "callee": helper_name,
+                "source_linked": True,
+                "ssa_sequence_operation": "lookup",
+                "sequence_id": int(sequence_id),
+                "ssa_lookup_ownership": str(ownership),
+                "ssa_lookup_owner_ids": tuple(map(int, owner_ids)),
+                "output_ids": tuple(int(value.id) for value in outputs),
+                "result_convention": "ssa.aggregate",
+                "native_value_union_lookup_for_value_id": int(result_id),
+            },
+        )
+        for output_index, output in enumerate(outputs):
+            address = self.fresh_value(
+                dtype="ptr", transform=ADDRESS,
+                operands=(result, output_index),
+            )
+            self.emit(
+                Handler.GetElementPtr,
+                [result, self.constant_value(output_index, result)],
+                address,
+                attributes={
+                    "aggregate_index": int(output_index),
+                    "source_output_id": int(output.id),
+                    "mapping_lookup_projection": True,
+                },
+            )
+            self.emit(
+                Handler.Load, [address], output,
+                attributes={
+                    "aggregate_index": int(output_index),
+                    "source_output_id": int(output.id),
+                    "mapping_lookup_projection": True,
+                },
+            )
+        tag = outputs[-1]
+        alternatives = tuple(
+            fact.get("alternatives", ()) if isinstance(fact, Mapping)
+            else getattr(fact, "alternatives", ())
+        )
+        tags = tuple(
+            fact.get("tags", ()) if isinstance(fact, Mapping)
+            else getattr(fact, "tags", ())
+        )
+        tag.accounting.update({
+            "native_type_tag_for_value_id": int(result_id),
+            "native_type_alternatives": alternatives,
+            "native_type_tags": tags,
+        })
+        payload_by_column = {
+            int(arm_column.id): (output,)
+            for (_arm, arm_column), output in zip(arms, outputs[:-1])
+        }
+        physical = tuple(
+            fact.get("physical_alternatives", ())
+            if isinstance(fact, Mapping)
+            else getattr(fact, "physical_alternatives", ())
+        )
+        payloads = {}
+        for arm in physical:
+            identity = str(arm.identity)
+            if str(arm.storage) == "none":
+                payloads[identity] = ()
+                continue
+            column = self.variant_type_payload_columns.get((
+                int(sequence_id), union_column, identity,
+            ))
+            if column is None or int(column.id) not in payload_by_column:
+                raise ValueError(
+                    "native union lookup has no exact alternative payload "
+                    f"column: sequence={int(sequence_id)}, arm={identity!r}"
+                )
+            payload = payload_by_column[int(column.id)][0]
+            payload.accounting.update({
+                "native_value_union_alternative": identity,
+                "native_value_union_source_id": int(result_id),
+            })
+            payloads[identity] = (payload,)
+        material = {
+            int(value.id): value
+            for values in payloads.values() for value in values
+        }
+        self._bind(
+            int(result_id),
+            next(iter(material.values())) if len(material) == 1 else result,
+            BindingKind.SEQUENCE_RESULT,
+            contract_cell, *query_values,
+        )
+        self.native_value_type_tags[int(result_id)] = tag
+        # The read value's type ABI is the column's: the column's own
+        # writer (or projection consumer) row is its provenance.
+        book = self._book()
+        type_abi_cell = (
+            None if self.lexical_read_scope is None else
+            book.latest_ref(
+                VALUE_TYPE_ABI,
+                (self.lexical_read_scope, int(result_id)),
+            )
+        )
+        if type_abi_cell is None and self.lexical_read_scope is not None:
+            column_abi_cell = book.latest_ref(
+                VALUE_TYPE_ABI, (self.lexical_read_scope, int(_target_id)),
+            )
+            identity_cell = self._canonical_cell(int(result_id))
+            if column_abi_cell is None or identity_cell is None:
+                raise ValueError(
+                    "native union lookup has no identity/column ABI cells: "
+                    f"{self.function_name} value {int(result_id)}, "
+                    f"column writer {int(_target_id)}"
+                )
+            book.post(
+                VALUE_TYPE_ABI, (self.lexical_read_scope, int(result_id)),
+                fact, stage=self._stage(),
+                provenance=Derived(self._cells(
+                    identity_cell, column_abi_cell,
+                    *(
+                        cell for arm in physical
+                        for cell in getattr(arm, "source_cells", ())
+                    ),
+                )),
+                mode=Mode.REVISE,
+            )
+            self.native_value_type_abi[int(result_id)] = fact
+            type_abi_cell = book.latest_ref(
+                VALUE_TYPE_ABI, (self.lexical_read_scope, int(result_id)),
+            )
+        tag_cell = self._book().latest_ref(
+            SSA_VALUE, (self._scope(), int(tag.id)),
+        )
+        if type_abi_cell is None or tag_cell is None:
+            raise ValueError(
+                "native union lookup tag has no ABI/value provenance: "
+                f"{self.function_name} value {int(result_id)}"
+            )
+        self._book().post(
+            VALUE_TYPE_TAG,
+            (self._scope(), int(result_id), int(tag.id)),
+            ValueTypeTagFact(int(tag.id), alternatives, tags),
+            stage=self._stage(),
+            provenance=Derived(self._cells(type_abi_cell, tag_cell, result)),
+            mode=Mode.CONCORD,
+        )
+        self.native_value_union_payloads[int(result_id)] = payloads
+        self.publish_native_value_union(int(result_id), tag, fact)
+
+    def _concord_table_store_row(
+        self, sequence_id: int, descriptor: Any,
+        actual_dtypes: tuple[str, ...], operands: tuple[SSAValue, ...],
+        *, revise_columns: tuple[int, ...] | None = None,
+    ) -> Any:
+        """Refine a keyed table's row dtypes from one store's operands.
+
+        ``actual_dtypes`` is one claim per logical column (``unknown`` is no
+        claim).  The concorded row replaces the descriptor and the column
+        storage whose dtype was still unknown is revised from it; only
+        ``revise_columns`` are revised when given.
+        """
+        if len(actual_dtypes) == len(descriptor.column_dtypes):
+            concorded_dtypes = concord_sequence_row_dtypes(
+                self.function_name,
+                {int(sequence_id): actual_dtypes},
+                source=f"{self.function_name}: table store operands",
+                sources=self._cells(
+                    self._sequence_contract_cell(int(sequence_id)),
+                    *operands,
+                    *self.sequence_storage_values.get(
+                        int(sequence_id), ()
+                    ),
+                ) or (self._function_root(),),
+                stage=self._stage(),
+            )
+            if tuple(descriptor.column_dtypes) != concorded_dtypes:
+                descriptor = replace(
+                    descriptor, column_dtypes=concorded_dtypes,
+                )
+                self.sequence_descriptors[int(sequence_id)] = descriptor
+            row_dtype_cell = self._book().latest_ref(
+                SEQUENCE_ROW_DTYPE, (self.function_name, int(sequence_id)),
+            )
+            for column, (value, dtype) in enumerate(zip(
+                self.sequence_storage_values[int(sequence_id)],
+                concorded_dtypes,
+            )):
+                if revise_columns is not None and column not in revise_columns:
+                    continue
+                if str(value.dtype or "unknown") in {
+                    "", "None", "unknown",
+                }:
+                    # Program: ``ssa_heap_allocation.
+                    # validate_heap_context_projection``'s keyed store.
+                    # Wrong record: the column storage (value 111) took the
+                    # concorded int64 here while its ``ssa_value`` row kept
+                    # 'unknown' ("unresolved evidence cannot erase resident
+                    # type").  Rule: as at the other concorded-column
+                    # writers, the resident change is a REVISE of its row
+                    # DERIVED from the row-dtype concordance it was read
+                    # from; a descriptor column is an arena.
+                    value.dtype = str(dtype)
+                    self._revise_value(
+                        value, row_dtype_cell,
+                        self._sequence_contract_cell(int(sequence_id)),
+                        stage=self._stage(),
+                        physical=(
+                            {"arena": True}
+                            if int(value.id) in descriptor.column_value_ids
+                            else KEEP_PHYSICAL
+                        ),
+                    )
+        return descriptor
 
     def _require_table_store_room(self, sequence_id: int, effect_id: int) -> None:
         """Raise when the keyed store just emitted found no free row.
