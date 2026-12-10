@@ -2,37 +2,39 @@ CANVAS V4
 1600 900 56
 OFFSET 0 0
 MODULE 40 80 420 320 4 2 0 0 scope (crt-oscilloscope)
-MODULE 520 80 420 320 2 4 0 0 raster (raster-source)
-MODULE 1000 80 420 320 2 2 0 0 tone_ch1 (tone-generator)
-MODULE 1480 80 420 320 2 2 0 0 tone_ch2 (tone-generator)
+MODULE 520 80 420 320 3 5 0 0 raster (raster-source)
+MODULE 1000 80 420 320 3 3 0 0 tone_ch1 (tone-generator)
+MODULE 1480 80 420 320 3 3 0 0 tone_ch2 (tone-generator)
 MODULE 40 440 420 320 4 2 0 0 ab (ab-switch)
 MODULE 520 440 420 320 4 2 0 0 sampler (stereo-sampler)
 MODULE 1000 440 420 320 1 0 0 0 speaker_left (speaker-cabinet)
 MODULE 1480 440 420 320 1 0 0 0 speaker_right (speaker-cabinet)
 ROWS 0 19 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_scope_board.crt_timebase 1 0 1 1 turing.law.crt_emitter.crt_supply 1 0 1 1 turing.law.crt_emitter.crt_optics 1 0 1 1 turing.law.crt_scope_board.crt_amplifiers 1 0 1 1 turing.law.crt_plates.crt_y_plates 1 0 1 1 turing.law.crt_plates.crt_x_plates 1 0 1 1 turing.law.crt_envelope.crt_flight 1 0 1 1 turing.law.crt_envelope.crt_hit 1 0 1 1 turing.law.crt_envelope.crt_landing 1 0 1 1 turing.law.crt_envelope.crt_aluminium 1 0 1 1 turing.law.crt_envelope.crt_spot 1 0 1 1 turing.law.crt_screen.crt_texel 1 0 1 1 turing.law.crt_screen.crt_phosphor 2 0 1 0 2 0 1 0
-ROWS 1 7 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_raster_source.raster_scan 2 0 1 0 2 0 1 0 2 0 1 0 2 0 1 0
-ROWS 2 5 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_tone_source.oscillator 2 0 1 0 2 0 1 0
-ROWS 3 5 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_tone_source.oscillator 2 0 1 0 2 0 1 0
+ROWS 1 9 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_raster_source.raster_scan 2 0 1 0 2 0 1 0 2 0 1 0 2 0 1 0 2 0 1 0
+ROWS 2 7 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_tone_source.oscillator 2 0 1 0 2 0 1 0 2 0 1 0
+ROWS 3 7 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_tone_source.oscillator 2 0 1 0 2 0 1 0 2 0 1 0
 ROWS 4 7 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_ab_switch.ab_switch 2 0 1 0 2 0 1 0
 ROWS 5 7 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 1 0 1 1 turing.law.crt_sampler.sampler 2 0 1 0 2 0 1 0
 ROWS 6 2 0 0 1 0 1 0 1 1 turing.law.crt_speaker.speaker
 ROWS 7 2 0 0 1 0 1 0 1 1 turing.law.crt_speaker.speaker
-EDGE 2 2 4 0 2 0
-EDGE 3 2 4 1 2 0
+EDGE 2 3 4 0 2 0
+EDGE 3 3 4 1 2 0
 EDGE 5 4 4 2 2 0
 EDGE 5 5 4 3 2 0
-EDGE 4 4 1 0 2 0
-EDGE 4 5 1 1 2 0
-EDGE 1 3 0 2 2 0
-EDGE 1 4 0 1 2 0
-EDGE 1 5 0 0 2 0
-EDGE 1 2 0 3 2 0
+EDGE 4 4 1 1 2 0
+EDGE 4 5 1 2 2 0
+EDGE 1 5 0 2 2 0
+EDGE 1 6 0 1 2 0
+EDGE 1 7 0 0 2 0
+EDGE 1 4 0 3 2 0
+EDGE 1 3 2 2 0 0
+EDGE 2 4 3 2 0 0
 EDGE 0 4 6 0 2 0
 EDGE 0 5 7 0 2 0
 NODE 0 0 4 2 2 2 2 2 2 2
-NODE 1 1 2 2 2 4 2 2 2 2
-NODE 2 2 2 2 2 2 2 2
-NODE 3 3 2 2 2 2 2 2
+NODE 1 1 3 0 2 2 5 0 2 2 2 2
+NODE 2 2 3 2 2 0 3 2 0 2
+NODE 3 3 3 2 2 0 3 2 0 2
 NODE 4 4 4 2 2 2 2 2 2 2
 NODE 5 5 4 2 2 2 2 2 2 2
 NODE 6 6 1 2 0

@@ -37,17 +37,23 @@ machine-product.json
 ### 1.1 Network (the KPN is a Nodus canvas)
 
 `network.canvas` is a CANVAS V4 document (Nodus's own save format, written by
-`nodus_canvas_kpn`): a MODULE per placement, an EDGE per cable between two law
-columns, float64 NODE contracts. A module's contacts are its law sockets,
-inputs then outputs, in socket-identity order. `network.contacts` maps every
-law socket to `[module, contact]`, so a host joins a cable it is given at run
+`nodus_canvas_kpn`), and it is the bench: a MODULE per machine, a port
+(contact) per socket, an EDGE per cable, port to port. A module's contacts
+are its sockets, inputs then outputs, in socket-identity order; a socket a
+law reads or writes has a float64 contract (a FIFO of frame packets of its
+column), one no law models yet (the reference clock) an untyped one, so its
+cable is still an edge. Only a ground lead has no port. The interface and
+the canvas are one: a cable patched on the page is an edge added to the
+canvas, an unplugged one an edge removed (`bench_core.canvasWithCables`),
+and the network runs from the canvas's edges; the C++ host loads the same
+document into Nodus. `network.contacts` maps every
+socket to `[module, contact]`, so a host joins a cable it is given at run
 time to the same contacts; `network.modules` names each module's placement.
 
 The canvas is the graph description, as the dt system's piece contract has
-one (`examples/llvm_dt_system.py`, `dt_graph`'s node tree: a RoundNode's
-children in order are the causal order, its schedule the read discipline,
-an AdvanceNode a piece). A module is a round: its Tool rows, in order, are
-its stages' law rows (`turing.law.<stage key>`), read sequentially. Every
+one (`examples/llvm_dt_system.py`, `dt_graph`'s node tree). Between machines
+the graph is the edges. Inside a machine it is its law rows (`turing.law.
+<stage key>`), in the order the machine computes a sample. Every
 host runs what the canvas says and nothing else: Nodus loads it; the web
 reads the same rows (`bench_core.canvasSteps`) and refuses a runtime
 manifest that lists its own steps.

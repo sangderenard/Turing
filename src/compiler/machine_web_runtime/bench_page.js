@@ -3,7 +3,7 @@
 // Every applied action is forwarded to the thread its instrument runs on; the scope's screen is
 // painted into its screen region; the speakers play once the page is
 // touched (a browser starts audio only on a gesture); the cones move.
-import { canvasSteps, network, selections } from "./bench_core.js";
+import { canvasCables, canvasSteps, canvasWithCables, network, selections } from "./bench_core.js";
 
 const RATE = 48000;
 
@@ -14,7 +14,13 @@ const RATE = 48000;
 
 export async function attach(page) {
   const pkg = await fetch("bench.json").then(r => r.json());
-  canvasSteps(pkg, await fetch(pkg.kpn.canvas).then(r => r.text()));
+  // The bench is its Nodus canvas: each instrument a module, each cable on
+  // the page an edge port to port. Patching on the page rewrites the
+  // canvas's edges; the network runs from the canvas (page.canvas() is it,
+  // as Nodus loads it).
+  let canvasText = await fetch(pkg.kpn.canvas).then(r => r.text());
+  canvasSteps(pkg, canvasText);
+  page.canvas = () => canvasText;
   const worker = role => {
     const w = new Worker(new URL("bench_worker.js", import.meta.url), { type: "module" });
     w.onerror = e => page.status(`${role}: ${e.message}`);
@@ -39,7 +45,8 @@ export async function attach(page) {
 
   // the cables: an edge within a thread is its queue; between two, a channel
   const wire = () => {
-    const edges = network(pkg, page.bench.cables);
+    canvasText = canvasWithCables(pkg, canvasText, page.bench.cables);
+    const edges = network(pkg, canvasCables(pkg, canvasText));
     const plan = new Map(hosts.map(h => [h, { edges: [], ports: {}, transfer: [] }]));
     for (const e of edges) {
       const a = hostOf.get(e.from.placement), b = hostOf.get(e.to.placement);

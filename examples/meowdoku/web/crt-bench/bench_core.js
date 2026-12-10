@@ -104,6 +104,31 @@ export function canvasSteps(pkg, text) {
   return steps;
 }
 
+// The canvas with exactly these cables as its edges, port to port: a cable
+// on the page is a canvas EDGE from one machine's port to another's, and
+// patching on the page adds or removes that edge. A cable between two law
+// columns is a float64 FIFO (wire type 2); one between ports no law reads
+// yet (the reference clock) an untyped edge (0). A ground lead has no port.
+// A cable is written from its output port to its input port; two inputs
+// or two outputs are refused.
+const WIRE_F64 = 2, WIRE_UNTYPED = 0;
+export function canvasWithCables(pkg, text, cables) {
+  const contact = pkg.kpn.contacts, edges = [];
+  for (const c of cables) {
+    let a = c.from, b = c.to;
+    if (!(a in contact) || !(b in contact)) continue;          // a ground post: no port
+    if (pkg.sockets[a].flow === "in") [a, b] = [b, a];
+    if (pkg.sockets[a].flow !== "out" || pkg.sockets[b].flow !== "in")
+      throw new Error(`cable ${c.from} - ${c.to} joins two ${pkg.sockets[a].flow} sockets`);
+    const type = pkg.sockets[a].column && pkg.sockets[b].column ? WIRE_F64 : WIRE_UNTYPED;
+    edges.push(`EDGE ${contact[a][0]} ${contact[a][1]} ${contact[b][0]} ${contact[b][1]} ${type} 0`);
+  }
+  const lines = text.split(/\r?\n/).filter(l => !l.startsWith("EDGE "));
+  const at = lines.findIndex(l => l.startsWith("NODE "));
+  lines.splice(at < 0 ? lines.length : at, 0, ...edges);
+  return lines.join("\n");
+}
+
 export function canvasCables(pkg, text) {
   const socket = new Map(Object.entries(pkg.kpn.contacts).map(([id, [m, c]]) => [`${m}:${c}`, id]));
   const cables = [];

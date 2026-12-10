@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const dir = process.argv[2], frames = Number(process.argv[3] || 24);
-const { loadKinds, network, canvasCables, canvasSteps, selections } = await import(pathToFileURL(join(dir, "bench_core.js")).href);
+const { loadKinds, network, canvasCables, canvasSteps, canvasWithCables, selections } = await import(pathToFileURL(join(dir, "bench_core.js")).href);
 const { Host } = await import(pathToFileURL(join(dir, "bench_host.js")).href);
 const bytes = f => readFile(join(dir, f)).then(b => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
 const pkg = JSON.parse(await readFile(join(dir, "bench.json"), "utf8"));
@@ -26,6 +26,14 @@ const kinds = await loadKinds(pkg, bytes);
 const edges = network(pkg, model.cables);
 // the canvas a C++ (Nodus) host reads makes the same network as the page's cables
 const fromCanvas = network(pkg, canvasCables(pkg, canvasText));
+// the page's cables are the canvas's edges: writing the canvas's own cables back gives the same canvas
+const edgesOf = t => t.split(/\r?\n/).filter(l => l.startsWith("EDGE ")).sort().join("\n");
+if (edgesOf(canvasWithCables(pkg, canvasText, canvasCables(pkg, canvasText))) !== edgesOf(canvasText))
+  throw new Error("the canvas's cables do not write back as its edges");
+const unplugged = canvasWithCables(pkg, canvasText, canvasCables(pkg, canvasText).slice(1));
+if (edgesOf(unplugged).split("\n").length !== edgesOf(canvasText).split("\n").length - 1)
+  throw new Error("unplugging a cable does not remove its edge");
+console.log(`canvas: ${canvasCables(pkg, canvasText).length} cables are its edges, port to port`);
 const ids = es => es.map(e => `${e.id}${e.primed ? "*" : ""}`).sort().join(" ");
 if (ids(fromCanvas) !== ids(edges)) fail(`the canvas's network differs from the page's:\n${ids(fromCanvas)}\n${ids(edges)}`);
 console.log(`canvas: ${fromCanvas.length} FIFOs between ${Object.keys(pkg.instances).length} modules, as the page wires them`);
