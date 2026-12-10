@@ -42,21 +42,24 @@ machine-product.json
 are its sockets, inputs then outputs, in socket-identity order; a socket a
 law reads or writes has a float64 contract (a FIFO of frame packets of its
 column), one no law models yet (the reference clock) an untyped one, so its
-cable is still an edge. Only a ground lead has no port. The interface and
-the canvas are one: a cable patched on the page is an edge added to the
-canvas, an unplugged one an edge removed (`bench_core.canvasWithCables`),
-and the network runs from the canvas's edges; the C++ host loads the same
-document into Nodus. `network.contacts` maps every
+cable is still an edge. Only a ground lead has no port. The C++ host loads
+this document into Nodus, and Nodus runs it.
+
+The web target is not Nodus. Its runtime (`machine_web_runtime`) is a
+JavaScript prototype that reads the same canvas file for its wiring and
+writes the page's patching back into it (`bench_core.canvasWithCables`);
+its processes, FIFOs and scheduling are its own code, not Nodus's. That the
+two behave alike is a claim to be tested against Nodus running the canvas,
+not something the shared file establishes. `network.contacts` maps every
 socket to `[module, contact]`, so a host joins a cable it is given at run
 time to the same contacts; `network.modules` names each module's placement.
 
 The canvas is the graph description, as the dt system's piece contract has
 one (`examples/llvm_dt_system.py`, `dt_graph`'s node tree). Between machines
 the graph is the edges. Inside a machine it is its law rows (`turing.law.
-<stage key>`), in the order the machine computes a sample. Every
-host runs what the canvas says and nothing else: Nodus loads it; the web
-reads the same rows (`bench_core.canvasSteps`) and refuses a runtime
-manifest that lists its own steps.
+<stage key>`), in the order the machine computes a sample.  The web
+prototype takes its list of stages from these rows (`bench_core.canvasSteps`)
+rather than from a list of its own.
 
 Semantics, the same on every target:
 
