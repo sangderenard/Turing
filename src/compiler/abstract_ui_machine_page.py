@@ -34,6 +34,7 @@ from typing import Any, Mapping, Sequence
 
 from .abstract_ui import AbstractUI, AbstractUIPacket, javascript_with_system_root
 from .abstract_ui_actions import system_action_mezzanine_model
+from .machine_document import MACHINE_DOCUMENT_RULES_JS
 
 MACHINE_PAGE_SCHEMA = "abstract-ui-machine-page-v0"
 
@@ -90,18 +91,11 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
     return nodes
 
 
-def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, Any]], *,
-                         title: str | None = None, runtime: str | None = None) -> AbstractUI:
-    """The AbstractUI object for a bench: `bench` = {identity, label,
-    instances, settings, cables}; `views` = [{name, image, width, height,
-    regions}] (image: a URL the page loads, a data: URL for a single file).
-
-    `runtime`, when given, is the URL of an ES module whose `attach(page)`
-    runs the bench's laws from the page: `page` = {model, bench, nodes,
-    present, status, media, listeners}. Every applied action is passed to
-    each function in `listeners` after the bench state takes it; a loaded
-    medium's file is `media.get(destination)`; the runtime may write live
-    values into `bench.settings` and call `present()`."""
+def machine_page_model(bench: Mapping[str, Any], views: Sequence[Mapping[str, Any]], *,
+                       runtime: str | None = None) -> dict[str, Any]:
+    """The page model of a bench: what the web page embeds and the machine
+    document (machine_document.py) is arranged from, so both backends read
+    the same nodes."""
     identity = str(bench["identity"])
     root = f"machine-page:{identity}"
     settings = dict(bench["settings"])
@@ -117,7 +111,7 @@ def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, 
         for end in (cable["from"], cable["to"]):
             if end not in sockets:
                 raise KeyError(f"cable {cable['identity']!r} ends on {end!r}, no socket in any view")
-    model = {
+    return {
         "schema": MACHINE_PAGE_SCHEMA,
         "identity": root,
         "label": str(bench.get("label", identity)),
@@ -128,6 +122,22 @@ def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, 
         "action_mezzanine": system_action_mezzanine_model(root),
         **({"runtime": str(runtime)} if runtime else {}),
     }
+
+
+def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, Any]], *,
+                         title: str | None = None, runtime: str | None = None) -> AbstractUI:
+    """The AbstractUI object for a bench: `bench` = {identity, label,
+    instances, settings, cables}; `views` = [{name, image, width, height,
+    regions}] (image: a URL the page loads, a data: URL for a single file).
+
+    `runtime`, when given, is the URL of an ES module whose `attach(page)`
+    runs the bench's laws from the page: `page` = {model, bench, nodes,
+    present, status, media, listeners}. Every applied action is passed to
+    each function in `listeners` after the bench state takes it; a loaded
+    medium's file is `media.get(destination)`; the runtime may write live
+    values into `bench.settings` and call `present()`."""
+    model = machine_page_model(bench, views, runtime=runtime)
+    root = model["identity"]
     model_json = json.dumps(model, separators=(",", ":")).replace("</", "<\\/")
     prefix = f"{root}:machine-page"
     packets = (
@@ -136,7 +146,7 @@ def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, 
                          (f"{prefix}:html",)),
         AbstractUIPacket(f"{prefix}:model", "json", model_json, "application/json", "model"),
         AbstractUIPacket(f"{prefix}:script", "javascript",
-                         javascript_with_system_root(MACHINE_PAGE_JAVASCRIPT,
+                         javascript_with_system_root(MACHINE_DOCUMENT_RULES_JS + MACHINE_PAGE_JAVASCRIPT,
                                                      timer_identity=f"{root}/timer"),
                          "text/javascript", "behavior", (f"{prefix}:html", f"{prefix}:model")),
     )
@@ -144,11 +154,12 @@ def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, 
 
 
 MACHINE_PAGE_HTML = """<main class="machine-page" data-machine-page>
-  <header class="mp-bar"><h1 data-mp-title></h1><nav class="mp-tabs" data-mp-tabs></nav>
+  <header class="mp-bar"><h1 data-mp-title title="diagnostics (`)"></h1><nav class="mp-tabs" data-mp-tabs></nav>
     <span class="mp-status" data-mp-status></span></header>
   <div class="mp-body">
     <section class="mp-stage" data-mp-stage></section>
-    <aside class="mp-side">
+    <aside class="mp-side" data-mp-diagnostics hidden>
+      <section class="mp-figures" data-mp-figures></section>
       <section class="mp-inspect" data-mp-inspect><p>Point at a control, socket or drive.</p></section>
       <details class="mp-cables" open><summary>Cables</summary><ol data-mp-cables></ol></details>
       <details class="mp-actions"><summary>Registered actions</summary><div data-mp-actions></div></details>
@@ -197,7 +208,10 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-role=driver] .mp-audio{position:absolute;right:-4%;top:-4%;font:700 max(10px,9cqh)/1 system-ui,sans-serif;color:#141414;
   background:var(--mp-out);border-radius:999px;padding:.25em .5em}
 .mp-switch{position:absolute;left:50%;top:50%;width:3px;height:42%;background:var(--mp-accent);transform-origin:50% 100%;border-radius:2px;pointer-events:none}
-.mp-side{flex:0 0 300px;display:flex;flex-direction:column;gap:12px;position:sticky;top:12px}
+.mp-bar h1{cursor:pointer}
+.mp-side{position:fixed;right:12px;top:56px;bottom:12px;width:300px;overflow:auto;z-index:20;display:flex;flex-direction:column;gap:12px;
+  background:rgba(38,35,31,.94);border-radius:8px;padding:8px}
+.mp-side[hidden]{display:none}.mp-figures{font-size:12px;color:#b9b0a2}
 .mp-side section,.mp-side details{background:#26231f;border:1px solid #3a352e;border-radius:8px;padding:10px 12px}
 .mp-inspect h2{font-size:14px;margin:0 0 6px}.mp-inspect dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:0;font-size:12px}
 .mp-inspect dt{color:#a39a8b}.mp-inspect dd{margin:0;word-break:break-all}
@@ -207,7 +221,7 @@ MACHINE_PAGE_CSS = """
 .action-edge-row.recent{background:rgba(255,179,64,.25)}.edge-count{color:#a39a8b}
 .mp-cable-tag{font:600 13px system-ui,sans-serif;fill:#ffd24f;paint-order:stroke;stroke:#141414;stroke-width:3px}
 .mp-cable{fill:none;stroke-linecap:round;stroke-width:5;stroke:#141414}.mp-cable-core{fill:none;stroke-width:1.5;stroke-linecap:round;opacity:.9}
-@media (max-width:900px){.mp-body{flex-direction:column}.mp-side{flex-basis:auto;position:static;width:100%}}
+@media (max-width:900px){.mp-side{left:12px;width:auto}}
 """
 
 MACHINE_PAGE_JAVASCRIPT = r"""
@@ -224,52 +238,8 @@ const bench = {
   pending: null,
   quantum: {},          // the finest step among the controls sharing a setting: carry is plain arithmetic on it
   limits: {},
-  apply(action) {
-    const p = action.parameters || {};
-    if (action.type === "adjust") {
-      const node = nodes.get(action.source), step = node.control_step ?? 1, v = Number(this.settings[action.destination]);
-      let next = node.control_multiplicative ? v * Math.pow(step, p.delta) : v + step * p.delta;
-      const q = this.quantum[action.destination];
-      if (!node.control_multiplicative && q) next = Math.round(next / q) * q;
-      const [lo, hi] = this.limits[action.destination] || [-Infinity, Infinity];
-      this.settings[action.destination] = Math.min(hi, Math.max(lo, Number(next.toPrecision(12))));
-    } else if (action.type === "select") {
-      const node = nodes.get(action.source), n = node.control_positions.length;
-      const at = Math.round(Number(this.settings[action.destination]) || 0);
-      this.settings[action.destination] = p.cycle ? (at + 1) % n : Math.min(n - 1, Math.max(0, at + p.delta));
-    } else if (action.type === "load") {
-      this.settings[action.destination] = {...p};
-    } else if (action.type === "show") {
-      this.view = action.destination;
-    } else if (action.type === "patch") {
-      const socket = action.destination, cable = this.cables.find(c => c.from === socket || c.to === socket);
-      if (!this.pending) {
-        if (cable) { this.cables.splice(this.cables.indexOf(cable), 1); }   // unplug
-        else this.pending = socket;
-      } else if (this.pending === socket) {
-        this.pending = null;
-      } else if (cable) {
-        status(`${nodes.get(socket).label || socket} already has a cable`);
-        this.pending = null;
-      } else {
-        const a = nodes.get(this.pending), b = nodes.get(socket), ok = canPatch(a, b);
-        if (ok === true) {
-          const [from, to] = a.flow === "in" ? [b, a] : [a, b];
-          this.cables.push({identity: `patch_${this.cables.length + 1}_${Date.now() % 100000}`, from: from.id, to: to.id, carries: from.carries});
-        } else status(ok);
-        this.pending = null;
-      }
-    }
-  }
+  apply(action) { applyMachineAction(this, id => nodes.get(id), action, status); }
 };
-function canPatch(a, b) {
-  const ground = n => n.carries === "ground";
-  if (ground(a) || ground(b)) return ground(a) && ground(b) ? true : "ground posts join only ground posts";
-  if (a.connector !== b.connector) return `${a.connector} does not mate with ${b.connector}`;
-  const flow = n => n.role === "jack" ? "in" : n.flow;
-  if (flow(a) === flow(b)) return `both are ${flow(a) || "unmarked"}: a cable runs from an output to an input`;
-  return true;
-}
 
 // ---- action-edge table, clocked by the system timer
 const actionEdges = {
@@ -357,15 +327,7 @@ for (const view of model.views) {
     layer.append(e); elements.set(node.id, e);
   }
 }
-for (const node of nodes.values()) {
-  const d = node.interaction?.destination;
-  if (node.interaction?.type === "adjust" && !node.control_multiplicative)
-    bench.quantum[d] = Math.min(bench.quantum[d] ?? Infinity, node.control_step ?? 1);
-  if (node.role === "readout") {
-    const top = Math.pow(10, node.integer_digits) - Math.pow(10, -node.decimal_digits);
-    bench.limits[node.destination] = [0, top];
-  }
-}
+Object.assign(bench, machineQuantumAndLimits([...nodes.values()]));
 actionEdges.bind($("[data-mp-actions]"));
 
 // ---- presentation, from bench state
@@ -470,6 +432,11 @@ function inspect(id) {
   box.replaceChildren(el("h2", null, node.label || node.id.split("/").pop()), dl);
 }
 function status(text) { $("[data-mp-status]").textContent = text; }
+// the diagnostic overlay: off until ` (or a click on the bench's title) turns it on; the desktop shell's is the same
+function diagnose(text) { $("[data-mp-figures]").textContent = text; }
+const toggleDiagnostics = () => { const d = $("[data-mp-diagnostics]"); d.hidden = !d.hidden; };
+$("[data-mp-title]").addEventListener("click", toggleDiagnostics);
+document.addEventListener("keydown", event => { if (event.key === "`") toggleDiagnostics(); });
 
 // ---- the one event host: input mechanics resolve to (interaction, destination)
 const root = $("[data-machine-page]");
@@ -559,10 +526,10 @@ function pickMedium(id, destination) {
   input.click();
 }
 // ---- the page as a runtime sees it (model.runtime: an ES module's attach(page))
-const page = {model, bench, nodes, present, status, media: new Map(), listeners: []};
+const page = {model, bench, nodes, present, status, diagnose, media: new Map(), listeners: []};
 present();
 if (model.runtime) import(new URL(model.runtime, document.baseURI).href).then(m => m.attach(page)).catch(err => status(`runtime: ${err.message}`));
-status(`${nodes.size} regions · ${Object.keys(bench.settings).length} settings · ${bench.cables.length} cables`);
+diagnose(`${nodes.size} regions · ${Object.keys(bench.settings).length} settings · ${bench.cables.length} cables`);
 """
 
 __all__ = ["MACHINE_PAGE_SCHEMA", "machine_page_nodes", "project_machine_page"]

@@ -68,7 +68,7 @@ export async function attach(page) {
   let drawn = "";
   const speed = new Map();
   let context = null;
-  // a problem stays on the status line, after the speeds, for 8 s
+  // a problem stays on the status line for 8 s
   let notice = "", noticeUntil = 0;
   const say = text => { notice = text; noticeUntil = performance.now() + 8000; report(); };
   const report = () => {
@@ -76,8 +76,10 @@ export async function attach(page) {
     const worst = laws.length ? Math.min(...laws.map(s => s.realtime)) : 0;
     const busy = laws.length ? Math.max(...laws.map(s => s.busy)) : 0;
     const sound = !context ? "sound: touch the page" : `sound ${context.state} at ${context.sampleRate} Hz`;
-    const problem = performance.now() < noticeUntil ? ` · ${notice}` : "";
-    page.status(`${hosts.length} threads · laws ${(100 * worst).toFixed(0)}% of real time · busiest thread ${(100 * busy).toFixed(0)}% · ${drawn} · ${sound}${problem}`);
+    const problem = performance.now() < noticeUntil ? notice : "";
+    // the status line carries only what a user needs (starting the sound, a problem); the figures are diagnostics
+    page.status([context ? "" : "sound: touch the page", problem].filter(Boolean).join(" · "));
+    page.diagnose(`${hosts.length} threads · laws ${(100 * worst).toFixed(0)}% of real time · busiest thread ${(100 * busy).toFixed(0)}% · ${drawn} · ${sound}`);
   };
   draw.onmessage = ({ data: m }) => {
     if (m.type === "ready" && canvas) { canvas.width = canvas.height = m.grid; g.fillStyle = "#000"; g.fillRect(0, 0, m.grid, m.grid); }

@@ -44,7 +44,10 @@
 .mp-node[data-role=driver] .mp-audio{position:absolute;right:-4%;top:-4%;font:700 max(10px,9cqh)/1 system-ui,sans-serif;color:#141414;
   background:var(--mp-out);border-radius:999px;padding:.25em .5em}
 .mp-switch{position:absolute;left:50%;top:50%;width:3px;height:42%;background:var(--mp-accent);transform-origin:50% 100%;border-radius:2px;pointer-events:none}
-.mp-side{flex:0 0 300px;display:flex;flex-direction:column;gap:12px;position:sticky;top:12px}
+.mp-bar h1{cursor:pointer}
+.mp-side{position:fixed;right:12px;top:56px;bottom:12px;width:300px;overflow:auto;z-index:20;display:flex;flex-direction:column;gap:12px;
+  background:rgba(38,35,31,.94);border-radius:8px;padding:8px}
+.mp-side[hidden]{display:none}.mp-figures{font-size:12px;color:#b9b0a2}
 .mp-side section,.mp-side details{background:#26231f;border:1px solid #3a352e;border-radius:8px;padding:10px 12px}
 .mp-inspect h2{font-size:14px;margin:0 0 6px}.mp-inspect dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:0;font-size:12px}
 .mp-inspect dt{color:#a39a8b}.mp-inspect dd{margin:0;word-break:break-all}
@@ -54,16 +57,17 @@
 .action-edge-row.recent{background:rgba(255,179,64,.25)}.edge-count{color:#a39a8b}
 .mp-cable-tag{font:600 13px system-ui,sans-serif;fill:#ffd24f;paint-order:stroke;stroke:#141414;stroke-width:3px}
 .mp-cable{fill:none;stroke-linecap:round;stroke-width:5;stroke:#141414}.mp-cable-core{fill:none;stroke-width:1.5;stroke-linecap:round;opacity:.9}
-@media (max-width:900px){.mp-body{flex-direction:column}.mp-side{flex-basis:auto;position:static;width:100%}}
+@media (max-width:900px){.mp-side{left:12px;width:auto}}
 </style>
 </head>
 <body>
 <main class="machine-page" data-machine-page>
-  <header class="mp-bar"><h1 data-mp-title></h1><nav class="mp-tabs" data-mp-tabs></nav>
+  <header class="mp-bar"><h1 data-mp-title title="diagnostics (`)"></h1><nav class="mp-tabs" data-mp-tabs></nav>
     <span class="mp-status" data-mp-status></span></header>
   <div class="mp-body">
     <section class="mp-stage" data-mp-stage></section>
-    <aside class="mp-side">
+    <aside class="mp-side" data-mp-diagnostics hidden>
+      <section class="mp-figures" data-mp-figures></section>
       <section class="mp-inspect" data-mp-inspect><p>Point at a control, socket or drive.</p></section>
       <details class="mp-cables" open><summary>Cables</summary><ol data-mp-cables></ol></details>
       <details class="mp-actions"><summary>Registered actions</summary><div data-mp-actions></div></details>
@@ -96,6 +100,68 @@ const abstractUISystemTimer = (() => {
 })();
 
 
+function canPatch(a, b) {
+  const ground = n => n.carries === "ground";
+  if (ground(a) || ground(b)) return ground(a) && ground(b) ? true : "ground posts join only ground posts";
+  if (a.connector !== b.connector) return `${a.connector} does not mate with ${b.connector}`;
+  const flow = n => n.role === "jack" ? "in" : n.flow;
+  if (flow(a) === flow(b)) return `both are ${flow(a) || "unmarked"}: a cable runs from an output to an input`;
+  return true;
+}
+// the finest additive step among the controls sharing a setting (carry is plain arithmetic on it), and the range a
+// readout can show (a setting with a readout stays inside it); quantum_and_limits is the same derivation in Python
+function machineQuantumAndLimits(nodes) {
+  const quantum = {}, limits = {};
+  for (const node of nodes) {
+    const d = node.interaction?.destination;
+    if (node.interaction?.type === "adjust" && !node.control_multiplicative)
+      quantum[d] = Math.min(quantum[d] ?? Infinity, node.control_step ?? 1);
+    if (node.role === "readout") {
+      const top = Math.pow(10, node.integer_digits) - Math.pow(10, -node.decimal_digits);
+      limits[node.destination] = [0, top];
+    }
+  }
+  return {quantum, limits};
+}
+function applyMachineAction(state, nodeOf, action, say) {
+  const p = action.parameters || {};
+  if (action.type === "adjust") {
+    const node = nodeOf(action.source), step = node.control_step ?? 1, v = Number(state.settings[action.destination]);
+    let next = node.control_multiplicative ? v * Math.pow(step, p.delta) : v + step * p.delta;
+    const q = state.quantum[action.destination];
+    if (!node.control_multiplicative && q) next = Math.round(next / q) * q;
+    const [lo, hi] = state.limits[action.destination] || [-Infinity, Infinity];
+    state.settings[action.destination] = Math.min(hi, Math.max(lo, Number(next.toPrecision(12))));
+  } else if (action.type === "select") {
+    const node = nodeOf(action.source), n = node.control_positions.length;
+    const at = Math.round(Number(state.settings[action.destination]) || 0);
+    state.settings[action.destination] = p.cycle ? (at + 1) % n : Math.min(n - 1, Math.max(0, at + p.delta));
+  } else if (action.type === "load") {
+    state.settings[action.destination] = {...p};
+  } else if (action.type === "show") {
+    state.view = action.destination;
+  } else if (action.type === "patch") {
+    const socket = action.destination, cable = state.cables.find(c => c.from === socket || c.to === socket);
+    if (!state.pending) {
+      if (cable) { state.cables.splice(state.cables.indexOf(cable), 1); }   // unplug
+      else state.pending = socket;
+    } else if (state.pending === socket) {
+      state.pending = null;
+    } else if (cable) {
+      say(`${nodeOf(socket).label || socket} already has a cable`);
+      state.pending = null;
+    } else {
+      const a = nodeOf(state.pending), b = nodeOf(socket), ok = canPatch(a, b);
+      if (ok === true) {
+        const [from, to] = a.flow === "in" || a.role === "jack" ? [b, a] : [a, b];
+        state.serial = (state.serial || 0) + 1;
+        state.cables.push({identity: `patch_${state.serial}`, from: from.id, to: to.id, carries: from.carries});
+      } else say(ok);
+      state.pending = null;
+    }
+  }
+}
+
 const model = JSON.parse(document.getElementById("abstract-ui-model").textContent);
 const $ = selector => document.querySelector(selector);
 const el = (tag, className, text) => { const e = document.createElement(tag); if (className) e.className = className; if (text != null) e.textContent = text; return e; };
@@ -109,52 +175,8 @@ const bench = {
   pending: null,
   quantum: {},          // the finest step among the controls sharing a setting: carry is plain arithmetic on it
   limits: {},
-  apply(action) {
-    const p = action.parameters || {};
-    if (action.type === "adjust") {
-      const node = nodes.get(action.source), step = node.control_step ?? 1, v = Number(this.settings[action.destination]);
-      let next = node.control_multiplicative ? v * Math.pow(step, p.delta) : v + step * p.delta;
-      const q = this.quantum[action.destination];
-      if (!node.control_multiplicative && q) next = Math.round(next / q) * q;
-      const [lo, hi] = this.limits[action.destination] || [-Infinity, Infinity];
-      this.settings[action.destination] = Math.min(hi, Math.max(lo, Number(next.toPrecision(12))));
-    } else if (action.type === "select") {
-      const node = nodes.get(action.source), n = node.control_positions.length;
-      const at = Math.round(Number(this.settings[action.destination]) || 0);
-      this.settings[action.destination] = p.cycle ? (at + 1) % n : Math.min(n - 1, Math.max(0, at + p.delta));
-    } else if (action.type === "load") {
-      this.settings[action.destination] = {...p};
-    } else if (action.type === "show") {
-      this.view = action.destination;
-    } else if (action.type === "patch") {
-      const socket = action.destination, cable = this.cables.find(c => c.from === socket || c.to === socket);
-      if (!this.pending) {
-        if (cable) { this.cables.splice(this.cables.indexOf(cable), 1); }   // unplug
-        else this.pending = socket;
-      } else if (this.pending === socket) {
-        this.pending = null;
-      } else if (cable) {
-        status(`${nodes.get(socket).label || socket} already has a cable`);
-        this.pending = null;
-      } else {
-        const a = nodes.get(this.pending), b = nodes.get(socket), ok = canPatch(a, b);
-        if (ok === true) {
-          const [from, to] = a.flow === "in" ? [b, a] : [a, b];
-          this.cables.push({identity: `patch_${this.cables.length + 1}_${Date.now() % 100000}`, from: from.id, to: to.id, carries: from.carries});
-        } else status(ok);
-        this.pending = null;
-      }
-    }
-  }
+  apply(action) { applyMachineAction(this, id => nodes.get(id), action, status); }
 };
-function canPatch(a, b) {
-  const ground = n => n.carries === "ground";
-  if (ground(a) || ground(b)) return ground(a) && ground(b) ? true : "ground posts join only ground posts";
-  if (a.connector !== b.connector) return `${a.connector} does not mate with ${b.connector}`;
-  const flow = n => n.role === "jack" ? "in" : n.flow;
-  if (flow(a) === flow(b)) return `both are ${flow(a) || "unmarked"}: a cable runs from an output to an input`;
-  return true;
-}
 
 // ---- action-edge table, clocked by the system timer
 const actionEdges = {
@@ -242,15 +264,7 @@ for (const view of model.views) {
     layer.append(e); elements.set(node.id, e);
   }
 }
-for (const node of nodes.values()) {
-  const d = node.interaction?.destination;
-  if (node.interaction?.type === "adjust" && !node.control_multiplicative)
-    bench.quantum[d] = Math.min(bench.quantum[d] ?? Infinity, node.control_step ?? 1);
-  if (node.role === "readout") {
-    const top = Math.pow(10, node.integer_digits) - Math.pow(10, -node.decimal_digits);
-    bench.limits[node.destination] = [0, top];
-  }
-}
+Object.assign(bench, machineQuantumAndLimits([...nodes.values()]));
 actionEdges.bind($("[data-mp-actions]"));
 
 // ---- presentation, from bench state
@@ -355,6 +369,11 @@ function inspect(id) {
   box.replaceChildren(el("h2", null, node.label || node.id.split("/").pop()), dl);
 }
 function status(text) { $("[data-mp-status]").textContent = text; }
+// the diagnostic overlay: off until ` (or a click on the bench's title) turns it on; the desktop shell's is the same
+function diagnose(text) { $("[data-mp-figures]").textContent = text; }
+const toggleDiagnostics = () => { const d = $("[data-mp-diagnostics]"); d.hidden = !d.hidden; };
+$("[data-mp-title]").addEventListener("click", toggleDiagnostics);
+document.addEventListener("keydown", event => { if (event.key === "`") toggleDiagnostics(); });
 
 // ---- the one event host: input mechanics resolve to (interaction, destination)
 const root = $("[data-machine-page]");
@@ -444,10 +463,10 @@ function pickMedium(id, destination) {
   input.click();
 }
 // ---- the page as a runtime sees it (model.runtime: an ES module's attach(page))
-const page = {model, bench, nodes, present, status, media: new Map(), listeners: []};
+const page = {model, bench, nodes, present, status, diagnose, media: new Map(), listeners: []};
 present();
 if (model.runtime) import(new URL(model.runtime, document.baseURI).href).then(m => m.attach(page)).catch(err => status(`runtime: ${err.message}`));
-status(`${nodes.size} regions · ${Object.keys(bench.settings).length} settings · ${bench.cables.length} cables`);
+diagnose(`${nodes.size} regions · ${Object.keys(bench.settings).length} settings · ${bench.cables.length} cables`);
 
 </script>
 </body>
