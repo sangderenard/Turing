@@ -49,7 +49,7 @@ _INLINE = '''
 def helper(a):
     return a * 1.0
 
-def train(w, epochs):
+def train(w: float, epochs: int):
     total = helper(w)
     for _ in range(epochs):
         next_w = w - 0.05 * w
@@ -62,7 +62,7 @@ _TENSOR_METHOD = '''
 def helper(a):
     return a * 1.0
 
-def train(w, epochs):
+def train(w: float, epochs: int):
     total = helper(w)
     for _ in range(epochs):
         next_w = (w * 0.95).tanh()
@@ -75,7 +75,7 @@ _TWO_CARRIED = '''
 def helper(a):
     return a * 1.0
 
-def train(w, m, epochs):
+def train(w: float, m: float, epochs: int):
     total = helper(w)
     for _ in range(epochs):
         next_m = 0.9 * m + 0.1 * w
@@ -90,7 +90,7 @@ _CALL_ROUND_TRIP = '''
 def update(a):
     return a - 0.05 * a
 
-def train(w, epochs):
+def train(w: float, epochs: int):
     total = update(w)
     for _ in range(epochs):
         next_w = update(w)
@@ -103,7 +103,7 @@ _CALL_ON_ANOTHER_VALUE = '''
 def update(a):
     return a - 0.05 * a
 
-def train(w, seed, epochs):
+def train(w: float, seed: float, epochs: int):
     total = update(w)
     for _ in range(epochs):
         next_w = update(seed)
@@ -116,7 +116,7 @@ _CALL_THEN_ONE_OPERATION = '''
 def update(a):
     return a - 0.05 * a
 
-def train(w, epochs):
+def train(w: float, epochs: int):
     total = update(w)
     for _ in range(epochs):
         stepped = update(w)
@@ -130,7 +130,7 @@ _IDENTITY_ROUND_TRIP = '''
 def passthrough(a):
     return a
 
-def train(w, epochs):
+def train(w: float, epochs: int):
     total = passthrough(w)
     for _ in range(epochs):
         next_w = passthrough(w)
@@ -143,7 +143,7 @@ _TUPLE_ASSIGNMENT_ROUND_TRIP = '''
 def update(a, b):
     return a + 1.0, b + 2.0
 
-def train(a, b, epochs):
+def train(a: float, b: float, epochs: int):
     total = a + b
     for _ in range(epochs):
         a, b = update(a, b)
@@ -250,7 +250,7 @@ _TWO_CARRIED_NUMERIC = """
 def helper(a):
     return a * 1.0
 
-def train(w, m, n):
+def train(w: float, m: float, n: int):
     total = helper(w)
     for _ in range(n):
         next_m = m * 0.5 + w
@@ -326,7 +326,7 @@ def test_both_carried_values_are_actually_carried(start, second, epochs):
 
 _SHARED_VALUE_PROGRAMS = {
     "region-read": (
-        "def train(value, limit):\n"
+        "def train(value: float, limit: float):\n"
         "    total = 0.0\n"
         "    second = value\n"
         "    while total < limit:\n"
@@ -338,7 +338,7 @@ _SHARED_VALUE_PROGRAMS = {
     "call-argument": (
         "def helper(a):\n"
         "    return a * 2.0\n\n"
-        "def train(value, limit):\n"
+        "def train(value: float, limit: float):\n"
         "    total = 0.0\n"
         "    second = value\n"
         "    while total < limit:\n"
@@ -350,7 +350,7 @@ _SHARED_VALUE_PROGRAMS = {
     "call-two-operands": (
         "def helper(a, b):\n"
         "    return a + b\n\n"
-        "def train(value, count):\n"
+        "def train(value: float, count: int):\n"
         "    second = value\n"
         "    for _ in range(count):\n"
         "        second = helper(second, value)\n"
@@ -360,7 +360,7 @@ _SHARED_VALUE_PROGRAMS = {
     "predicate-region": (
         "def helper(a):\n"
         "    return a\n\n"
-        "def train(value, limit):\n"
+        "def train(value: float, limit: float):\n"
         "    total = 0.0\n"
         "    second = value\n"
         "    while total < value * limit:\n"
@@ -372,7 +372,7 @@ _SHARED_VALUE_PROGRAMS = {
     "predicate-direct": (
         "def helper(a):\n"
         "    return a\n\n"
-        "def train(value, limit):\n"
+        "def train(value: float, limit: float):\n"
         "    total = 0.0\n"
         "    second = value\n"
         "    while total < value:\n"
@@ -384,7 +384,7 @@ _SHARED_VALUE_PROGRAMS = {
     "for-exit": (
         "def helper(a):\n"
         "    return a\n\n"
-        "def train(value, count):\n"
+        "def train(value: float, count: int):\n"
         "    second = value\n"
         "    total = 0.0\n"
         "    for _ in range(count):\n"
@@ -396,7 +396,7 @@ _SHARED_VALUE_PROGRAMS = {
     "shared-update": (
         "def helper(a):\n"
         "    return a\n\n"
-        "def train(w, count):\n"
+        "def train(w: float, count: int):\n"
         "    total = w * 1.0\n"
         "    for _ in range(count):\n"
         "        w = w * 0.5\n"
