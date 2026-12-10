@@ -1,9 +1,14 @@
 {
  "schema": "turing.wasm-core-abi.v1",
  "entrypoint": "crt_optics__crt_optics",
- "memory_bytes": 552968,
- "reserved_bytes": 405512,
+ "memory_bytes": 847880,
+ "reserved_bytes": 700424,
  "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ],
   [
    "math",
    "acos",
@@ -119,7 +124,7 @@
    "shape": [
     1024
    ],
-   "offset": 405512
+   "offset": 700424
   },
   {
    "kind": "buffer",
@@ -131,7 +136,7 @@
    "shape": [
     1024
    ],
-   "offset": 413704
+   "offset": 708616
   },
   {
    "kind": "buffer",
@@ -143,7 +148,7 @@
    "shape": [
     1024
    ],
-   "offset": 421896
+   "offset": 716808
   },
   {
    "kind": "buffer",
@@ -155,7 +160,7 @@
    "shape": [
     1024
    ],
-   "offset": 430088
+   "offset": 725000
   },
   {
    "kind": "buffer",
@@ -167,7 +172,7 @@
    "shape": [
     1024
    ],
-   "offset": 438280
+   "offset": 733192
   },
   {
    "kind": "buffer",
@@ -179,7 +184,7 @@
    "shape": [
     1024
    ],
-   "offset": 446472
+   "offset": 741384
   },
   {
    "kind": "buffer",
@@ -191,7 +196,7 @@
    "shape": [
     1024
    ],
-   "offset": 454664
+   "offset": 749576
   },
   {
    "kind": "buffer",
@@ -203,7 +208,7 @@
    "shape": [
     1024
    ],
-   "offset": 462856
+   "offset": 757768
   },
   {
    "kind": "buffer",
@@ -215,7 +220,7 @@
    "shape": [
     1024
    ],
-   "offset": 471048
+   "offset": 765960
   },
   {
    "kind": "buffer",
@@ -227,7 +232,7 @@
    "shape": [
     1024
    ],
-   "offset": 479240
+   "offset": 774152
   },
   {
    "kind": "buffer",
@@ -239,7 +244,7 @@
    "shape": [
     1024
    ],
-   "offset": 487432
+   "offset": 782344
   },
   {
    "kind": "buffer",
@@ -251,7 +256,7 @@
    "shape": [
     1024
    ],
-   "offset": 495624
+   "offset": 790536
   },
   {
    "kind": "buffer",
@@ -263,7 +268,7 @@
    "shape": [
     1024
    ],
-   "offset": 503816
+   "offset": 798728
   },
   {
    "kind": "buffer",
@@ -275,7 +280,7 @@
    "shape": [
     1024
    ],
-   "offset": 512008
+   "offset": 806920
   },
   {
    "kind": "buffer",
@@ -287,7 +292,7 @@
    "shape": [
     1024
    ],
-   "offset": 520200
+   "offset": 815112
   },
   {
    "kind": "buffer",
@@ -299,7 +304,7 @@
    "shape": [
     1024
    ],
-   "offset": 528392
+   "offset": 823304
   },
   {
    "kind": "buffer",
@@ -311,7 +316,7 @@
    "shape": [
     1024
    ],
-   "offset": 536584
+   "offset": 831496
   },
   {
    "kind": "buffer",
@@ -323,7 +328,7 @@
    "shape": [
     1024
    ],
-   "offset": 544776
+   "offset": 839688
   }
  ],
  "aliased_outputs": [],
