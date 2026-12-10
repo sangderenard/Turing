@@ -863,7 +863,7 @@ def _exp_log_signal_cores(module, function_name, contract):
 
     from .identity_concordance import _ACTIVE_IDENTITY_BOOK
     from .ir_identities import (
-        lower_transcendentals_to_signal_cores, two_product_flavor_scope,
+        lower_transcendentals_to_signal_cores, two_product_flavor_scope, power_of_two_spelling_scope,
     )
 
     transformed = copy.deepcopy(module)
@@ -875,7 +875,9 @@ def _exp_log_signal_cores(module, function_name, contract):
     own = transformed.metadata.get("identity_book")
     token = _ACTIVE_IDENTITY_BOOK.set(own) if own is not None else None
     try:
-        with two_product_flavor_scope("split"):
+        # This lane holds every value as a double: no int64 word for the
+        # exponent-bit 2**k (``power_of_two_spelling_scope``).
+        with two_product_flavor_scope("split"), power_of_two_spelling_scope("ladder"):
             lower_transcendentals_to_signal_cores(
                 {function_name: transformed.functions[function_name]},
                 mode="scientific",
@@ -2099,6 +2101,28 @@ def emit_ssa_module_to_wasm_core(
                 builder.raw(0xAC)  # i64.extend_i32_s
                 builder.local_set(slot_for(env, instruction.res, "i64"))
             return
+        if operation == "BitCast":
+            # Same-width reinterpretation, as C (``memcpy``) and LLVM
+            # (``bitcast``) spell it: the signal cores' exponent-bit
+            # ``2**m`` (``power_of_two_bit_factors``) is an int64 word
+            # read as a double.
+            reinterpret = {("i64", "f64"): 0xBF,   # f64.reinterpret_i64
+                           ("f64", "i64"): 0xBD}   # i64.reinterpret_f64
+            source_kind = (value_kind(instruction.args[0])
+                           if len(instruction.args) == 1 else None)
+            target_kind = (value_kind(instruction.res)
+                           if instruction.res is not None else None)
+            opcode = reinterpret.get((source_kind, target_kind))
+            if opcode is None:
+                shortfalls.append(WasmEmissionShortfall(
+                    operation, f"bitcast {source_kind} to {target_kind} "
+                    "has no same-width Wasm reinterpretation",
+                ))
+                return
+            if push_as(env, instruction.args[0], source_kind, operation):
+                builder.raw(opcode)
+                builder.local_set(slot_for(env, instruction.res, target_kind))
+            return
         if operation in {"UiToFp", "SiToFp", "FpToSi"}:
             casts = {
                 ("UiToFp", "i32", "f64", "uitofp"): 0xB8,
@@ -2277,9 +2301,53 @@ def emit_ssa_module_to_wasm_core(
                 "instruction by name too)",
             ))
             return
+        if operation in {"clone", "copy", "detach"} and emit_span_copy(env, instruction):
+            return
         shortfalls.append(WasmEmissionShortfall(
             operation, f"{env.function.name}: no module-lane WASM spelling"
         ))
+
+    def emit_span_copy(env, instruction) -> bool:
+        """A static f64 span copied into fresh storage: the LLVM lane's
+        ``clone``/``copy``/``detach`` (``llvm.memcpy`` into the result's
+        storage).
+
+        Program: an AbstractTensor law's ``t.exp()`` in a batch region
+        under the deploy contract (the CRT texel core, 2026-12-09).  Wrong
+        record: the signal-core loop (``scalarize_elementwise_transcendentals``)
+        opens with ``clone`` of its operand as the result's buffer, and this
+        lane had no spelling for it.  Rule: as ``emit_span_elementwise``
+        books an unslotted span result, the result gets an arena of its
+        element count, and the operand's bytes are ``memory.copy``-ed into
+        it, as LLVM's memcpy does.
+        """
+
+        nonlocal aggregate_end
+        result = instruction.res
+        if result is None or len(instruction.args) != 1:
+            return False
+        source = instruction.args[0]
+        shape = tuple(getattr(result, "shape", None) or ())
+        if (not shape or not all(isinstance(extent, int) for extent in shape)
+                or tuple(getattr(source, "shape", None) or ()) != shape
+                or value_kind(result) != "f64" or value_kind(source) != "f64"
+                or int(source.id) not in env.slots):
+            return False
+        from math import prod
+        size = prod(shape) * 8
+        destination = env.slots.get(int(result.id))
+        if destination is None:
+            start = (aggregate_end + 7) // 8 * 8
+            aggregate_end = start + size
+            destination = slot_for(env, result, "i32")
+            builder.i32_const(start).local_set(destination)
+            env.pointer_element_kind[int(result.id)] = "f64"
+        builder.local_get(destination)
+        if not push_as(env, source, "i32", "clone"):
+            return True
+        builder.i32_const(size)
+        builder.raw(0xFC, 0x0A, 0x00, 0x00)  # memory.copy 0 0
+        return True
 
     def emit_span_elementwise(env, instruction) -> bool:
         """A bare elementwise tensor operation whose result is a span, as one

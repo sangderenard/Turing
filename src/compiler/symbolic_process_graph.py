@@ -594,18 +594,26 @@ def _exact_respelling(value):
 #: Where erf is +-1 in binary64: 1 - erf(x) < 2**-54 from 379/64 on
 #: (erfc(379/64) = 5.53e-17; erfc = 2**-54 at 5.92159).
 ERF_SATURATION = sympy.Rational(379, 64)
+#: Below this |x| erf is Kummer's series; from it on, 1 - erfc by the even
+#: continued fraction. Chosen for the fewest operations: the series needs
+#: 39 terms to 5/2 (99 to the saturation radius) and the fraction 15 levels
+#: from 5/2 (measured 2026-12-09, crt texel law; see _erf_definition).
+ERF_KUMMER_RADIUS = sympy.Rational(5, 2)
+#: Levels of the even fraction: the first count whose erfc is within 2**-58
+#: absolute of mpmath at 5/2, 11/4 and 7/2 (it converges faster as x grows).
+ERF_FRACTION_LEVELS = 15
 
 
-def _erf_kummer_coefficients() -> tuple:
+def _erf_kummer_coefficients(radius=ERF_KUMMER_RADIUS) -> tuple:
     """``2**n / (2n+1)!!``: the series of ``1F1(1; 3/2; u)`` in ``u = x**2``.
 
     Exact rationals. The order is the first at which the tail, bounded
     geometrically once the term ratio ``2u/(2n+3)`` is below 1, is under
-    ``2**-60`` of the partial sum at ``u = ERF_SATURATION**2`` (99 terms).
+    ``2**-60`` of the partial sum at ``u = radius**2`` (39 terms at 5/2).
     """
     from fractions import Fraction
 
-    radius = Fraction(ERF_SATURATION.p, ERF_SATURATION.q)
+    radius = Fraction(radius.p, radius.q)
     u = radius * radius
     coefficients, coefficient, partial, term, n = [], Fraction(1), Fraction(0), Fraction(1), 0
     while True:
@@ -627,20 +635,35 @@ def _erf_definition(value):
     1F1(1; 3/2; x**2)``: the hypergeometric series has positive terms only,
     so its Horner sum in ``u = x**2`` cannot cancel, where erf's own Taylor
     series alternates with terms reaching 1e14 at x = 6. The factor ``|x|``
-    keeps small arguments relatively accurate. At and beyond
-    ``ERF_SATURATION`` erf is +-1 in binary64, and the series argument is
-    selected to 0 there BEFORE its arithmetic, as ``_lambertw_definition``
-    selects its seeds, so no lane evaluates the series out of range. erf is
-    odd: the sign is applied last. Like Lambert W this is not an exact
-    identity but the function evaluated to the working precision, and no
-    process of its own: a law's erf lowers wherever exp and Piecewise do.
-    A NaN argument answers 1 (every comparison is false), not NaN.
+    keeps small arguments relatively accurate. The series is used below
+    ``ERF_KUMMER_RADIUS``; from there erf is ``1 - erfc`` with erfc as the
+    even (J-) continued fraction ``erfc(x) = (2/sqrt(pi)) x e^(-x**2) /
+    (2x**2 + 1 - 1*2/(2x**2 + 5 - 3*4/(2x**2 + 9 - ...)))``, whose levels
+    are all positive there (no cancellation) and where erfc <= 4.1e-4, so
+    its absolute error is what erf needs. The split replaced a 99-term
+    series over the whole range (2026-12-09): about 120 operations instead
+    of about 205, 117 -> 72 ns a row in the Wasm batch lane, and the worst
+    error against mpmath over [-7, 7] fell from 1.3e-15 to 4.4e-16. Each
+    branch's argument is selected BEFORE its arithmetic, as
+    ``_lambertw_definition`` selects its seeds: the series sees 0 outside
+    its radius, the fraction sees the radius inside it, and |x| is clamped
+    to ``ERF_SATURATION``, where erf is +-1 in binary64 (``1 - erfc``
+    rounds to 1 there), so no lane evaluates a branch out of range. One
+    ``exp(-x**2)`` of the clamped |x| serves both branches: in each one's
+    own range its argument is that |x|. erf is odd: the sign is applied
+    last. Like Lambert W this is not an exact identity but the function
+    evaluated to the working precision, and no process of its own: a law's
+    erf lowers wherever exp and Piecewise do. A NaN argument answers 1
+    (every comparison is false), not NaN.
     """
     if len(value.args) != 1:
         raise ValueError(f"erf takes one argument, got {value.args!r}")
     (argument,) = value.args
     magnitude = sympy.Abs(argument)
-    inside = sympy.StrictLessThan(magnitude, ERF_SATURATION)
+    clamped = sympy.Piecewise((magnitude, sympy.StrictLessThan(magnitude, ERF_SATURATION)),
+                              (ERF_SATURATION, True))
+    gauss = sympy.exp(-clamped * clamped)
+    inside = sympy.StrictLessThan(magnitude, ERF_KUMMER_RADIUS)
     reduced = sympy.Piecewise((magnitude, inside), (0, True))
     square = reduced * reduced
     series = sympy.Integer(0)
@@ -651,8 +674,14 @@ def _erf_definition(value):
     # call with a scalar result that has no arena ("lacks a booked static
     # arena", 2026-12-09).
     scale = sympy.Rational(str(sympy.N(2 / sympy.sqrt(sympy.pi), 40)))
-    near = scale * reduced * sympy.exp(-square) * series
-    positive = sympy.Piecewise((near, inside), (1, True))
+    near = scale * reduced * gauss * series
+    outer = sympy.Piecewise((ERF_KUMMER_RADIUS, inside), (clamped, True))
+    twice_square = 2 * outer * outer
+    fraction = twice_square + 4 * ERF_FRACTION_LEVELS + 1
+    for level in range(ERF_FRACTION_LEVELS, 0, -1):
+        fraction = twice_square + (4 * level - 3) - sympy.Integer((2 * level - 1) * (2 * level)) / fraction
+    far = 1 - scale * outer * gauss / fraction
+    positive = sympy.Piecewise((near, inside), (far, True))
     return sympy.Piecewise((-positive, sympy.StrictLessThan(argument, 0)), (positive, True))
 
 

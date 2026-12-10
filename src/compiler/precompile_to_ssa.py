@@ -35569,6 +35569,27 @@ def lower_control_sections_to_ssa(
             legalize_aggregate_adapters,
             propagate_repository_ssa_call_metadata,
         )
+        from .ssa_call_input_adapters import transcendental_policy
+
+        if transcendental_policy() == "signal_cores":
+            # Program: an AbstractTensor law's ``t.exp()`` in a batch region
+            # (the CRT texel core) under the deploy contract. Wrong record:
+            # the linking below wrote it as ``unary_double(EXP)``, whose arm
+            # calls the host's ``exp``, and the shell's transcendental pass
+            # ran later on a module with no ``exp`` left to route
+            # (2026-12-09). Rule: under ``signal_cores`` a section's float
+            # transcendentals become the cores here, BEFORE linking -- the
+            # order the shell's own pass has to its later tensor linking --
+            # so the elementwise loop's ``clone`` is lowered and its element
+            # addressing proved by the passes that follow, as on that path.
+            from .ir_identities import lower_transcendentals_to_signal_cores
+            from .work_contract import active_contract
+
+            compile_substage(f"SSA section {control_name}: transcendentals to signal cores")
+            lower_transcendentals_to_signal_cores(
+                module.functions,
+                core_width=1 if active_contract().inexact_identities else 2,
+            )
 
         report(
             f"tensor repository linking start; functions={len(module.functions)}"

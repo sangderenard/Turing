@@ -149,6 +149,12 @@ _HONORED_CALLSITE_DESCRIPTOR_REUSE = ("signature", "callsite")
 # scalar is held and computed in a double register and rounded at its store,
 # so a chain of float32 operations rounds once (more accurate, not float32).
 _HONORED_FLOAT32_SCALAR_REGISTER = ("float32", "float64")
+#: ``transcendentals``: ``None`` leaves the numeric mode's policy
+#: (``ssa_call_input_adapters.transcendental_policy``) as it is;
+#: ``signal_cores`` makes every float exp/log/trig the repository's own
+#: compiled cores under this contract whatever the mode, never the host's
+#: math library (``ir_identities.lower_transcendentals_to_signal_cores``).
+_HONORED_TRANSCENDENTALS = (None, "signal_cores")
 
 
 def _validate_depth(name, value):
@@ -254,6 +260,9 @@ class WorkContract:
     # quirky to be the default" -- float32 is computed as float32 unless a
     # contract asks for the wider register.
     float32_scalar_register: str = "float32"
+    # What computes a float exp/log/sin/... in native code; see
+    # ``_HONORED_TRANSCENDENTALS``. ``None``: the numeric mode decides.
+    transcendentals: str | None = None
     # Who defines the repository tensor kernels in native products:
     # ``repository`` (the authored, compensated kernels) or ``eigen``
     # (Eigen's GEMM linked in; a different numerical contract).  See
@@ -373,6 +382,11 @@ class WorkContract:
                 f"float32_scalar_register={self.float32_scalar_register!r} is "
                 f"not honored; honored: {_HONORED_FLOAT32_SCALAR_REGISTER}"
             )
+        if self.transcendentals not in _HONORED_TRANSCENDENTALS:
+            raise ValueError(
+                f"transcendentals={self.transcendentals!r} is not honored; "
+                f"honored: {_HONORED_TRANSCENDENTALS}"
+            )
         if self.callsite_descriptor_reuse not in _HONORED_CALLSITE_DESCRIPTOR_REUSE:
             raise ValueError(
                 f"callsite_descriptor_reuse={self.callsite_descriptor_reuse!r} "
@@ -416,6 +430,7 @@ class WorkContract:
             f"deployment={self.deployment}",
             f"callsite-descriptor-reuse={self.callsite_descriptor_reuse}",
             f"float32-scalar-register={self.float32_scalar_register}",
+            f"transcendentals={self.transcendentals or 'numeric-mode'}",
             f"graph-resident-regions={self.graph_resident_regions}",
             f"graph-workers={self.graph_workers}",
         ]
@@ -475,6 +490,11 @@ PRESETS: dict[str, WorkContract] = {
         # stays off here, so tuning does not change results.
         compiler_flags=("-O3", "-march=native"),
         deployment="auto",
+        # Owner, 2026-12-09: deploy uses our own compiled exp (and every
+        # other float transcendental with a signal core), on every lane --
+        # not the host's libm or the page's Math.exp. Faithful 1-limb cores,
+        # as the inexact identities license (fortran_c_shell's lowering).
+        transcendentals="signal_cores",
     ),
     "eigen": WorkContract(
         "eigen", register_reuse=True, inexact_identities=False,
