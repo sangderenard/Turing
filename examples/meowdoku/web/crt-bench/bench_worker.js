@@ -72,11 +72,10 @@ async function init(m) {
     const sc = pkg.screens[0];
     if (!sc) return;
     const stages = await loadStages(sc.manifest, bytes);
-    const scope = new Scope(stages, sc.manifest, sc.panel, m.rate);
-    scope.persist = true;
-    screen = { placement: sc.placement, scope };
+    const make = () => { const s = new Scope(stages, sc.manifest, sc.panel, m.rate); s.persist = true; return s; };
+    screen = { placement: sc.placement, scope: make(), make, on: true };
     for (const [name, v] of Object.entries(m.settings)) set(name, v);
-    m.port.onmessage = ({ data }) => { if (data.placement === sc.placement) { queue.push(data.hit); if (!drawing) drawPass(); } };
+    m.port.onmessage = ({ data }) => { if (data.placement === sc.placement && screen.on) { queue.push(data.hit); if (!drawing) drawPass(); } };
     postMessage({ type: "ready", role, grid: sc.grid });
   }
 }
@@ -84,8 +83,29 @@ async function init(m) {
 function set(name, value) {
   const [p, c] = name.split("/");
   if (typeof value !== "number") return;
-  host?.processes.get(p)?.set(c, value);
-  if (screen && p === screen.placement) screen.scope.knobs[c] = value;
+  if (c === "power") host?.power(p, value >= 0.5);
+  else host?.set(p, c, value);
+  if (screen && p === screen.placement) {
+    if (c === "power") powerScreen(value >= 0.5);
+    else screen.scope.knobs[c] = value;
+  }
+}
+
+// The tube switched off: no beam, no high voltage, the screen black.
+// Switched on: a cold screen (the phosphor holds nothing), the knobs kept.
+function powerScreen(on) {
+  if (on === screen.on) return;
+  screen.on = on;
+  queue.length = 0;
+  if (on) {
+    const knobs = screen.scope.knobs;
+    screen.scope = screen.make();
+    Object.assign(screen.scope.knobs, knobs);
+    return;
+  }
+  const G = screen.scope.G, rgba = new Uint8ClampedArray(G * G * 4);
+  for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+  postMessage({ type: "frame", rect: { x: 0, y: 0, w: G, h: G, rgba }, placement: screen.placement, ms: 0, batches: 0, dropped }, [rgba.buffer]);
 }
 
 function apply(m) {
@@ -95,6 +115,6 @@ function apply(m) {
     else if (m.type === "audio") host.playInto(m.placement, m.channel, m.port);
     else if (m.type === "audio-off") host.stopPlaying();
     else if (m.type === "set") set(m.name, m.value);
-    else if (m.type === "media") host?.processes.get(m.placement)?.load(m.name, m.medium);
+    else if (m.type === "media") host?.load(m.placement, m.name, m.medium);
   } catch (err) { fail(err); }
 }

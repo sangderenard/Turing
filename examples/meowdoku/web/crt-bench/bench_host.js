@@ -13,6 +13,13 @@
 // the audio worklet it plays into, or by the clock until it has one. Every
 // other process runs as soon as what it reads has arrived and what it writes
 // has room. With `paced: false` (a check in Node) terminals run at once.
+//
+// Power: a machine switched off has no process: its laws stop and its state
+// is gone. What it writes carries silence and what it reads is drained, so
+// the rest of the network keeps running; a screen it feeds gets landings
+// with no beam, so its phosphor fades. Switched on, it is built afresh with
+// the settings and media it was last given (the knobs keep their places;
+// what the circuit held does not).
 
 import { Process } from "./bench_core.js";
 
@@ -24,7 +31,10 @@ export class Host {
   constructor(pkg, kinds, placements, rate, { paced = true, post = () => {}, limit = Infinity, observe = null } = {}) {
     this.pkg = pkg; this.rate = rate; this.paced = paced; this.post = post; this.limit = limit; this.observe = observe;
     this.period = (pkg.frame / rate) * 1000;
+    this.kinds = kinds;
     this.processes = new Map(placements.map(p => [p, new Process(pkg, kinds, p, rate)]));
+    this.given = new Map(placements.map(p => [p, { settings: new Map(), media: new Map() }]));
+    this.wiring = new Map();         // placement -> {inputs, outputs}
     this.edges = new Map();
     this.audio = new Map();          // placement -> {channel: {port, credits}}
     this.screen = null;              // port to the draw worker
@@ -64,10 +74,44 @@ export class Host {
         if (e.to.placement === p) inputs[e.to.column] = e.id;
         if (e.from.placement === p) outputs[e.id] = e.from.column;
       }
-      proc.wire(inputs, outputs);
+      this.wiring.set(p, { inputs, outputs });
+      if (!proc.off) proc.wire(inputs, outputs);
       proc.ins = [...new Set(Object.values(inputs))].map(id => this.edges.get(id));
       proc.outs = Object.keys(outputs).map(id => this.edges.get(id));
     }
+    this.schedule();
+  }
+
+  set(p, column, value) {
+    this.given.get(p)?.settings.set(column, value);
+    const proc = this.processes.get(p);
+    if (proc && !proc.off) proc.set(column, value);
+  }
+
+  load(p, name, medium) {
+    this.given.get(p)?.media.set(name, medium);
+    const proc = this.processes.get(p);
+    if (proc && !proc.off) proc.load(name, medium);
+  }
+
+  power(p, on) {
+    const proc = this.processes.get(p);
+    if (!proc || on === !proc.off) return;
+    if (!on) {
+      const displays = {};
+      for (const k of Object.keys(this.lastDisplays || {})) if (k.startsWith(`${p}/`)) displays[k] = 0;
+      this.processes.set(p, { off: true, ins: proc.ins, outs: proc.outs, audio: [],
+        hitLength: proc.screen ? proc.screen.landing.length * proc.S : 0, displays });
+    } else {
+      const fresh = new Process(this.pkg, this.kinds, p, this.rate), given = this.given.get(p);
+      for (const [c, v] of given.settings) fresh.set(c, v);
+      for (const [n, m] of given.media) fresh.load(n, m);
+      const w = this.wiring.get(p);
+      if (w) fresh.wire(w.inputs, w.outputs);
+      fresh.ins = proc.ins; fresh.outs = proc.outs;
+      this.processes.set(p, fresh);
+    }
+    this.due.delete(p);
     this.schedule();
   }
 
@@ -108,7 +152,7 @@ export class Host {
       packets[e.id] = e.queue.shift();
       if (e.writer) e.credits += 1; else e.port.postMessage({ credit: 1 });
     }
-    const out = proc.frame(packets);
+    const out = proc.off ? this.silence(proc) : proc.frame(packets);
     for (const e of proc.outs) {
       const packet = out.packets[e.id];
       e.credits -= 1;
@@ -123,6 +167,16 @@ export class Host {
     if (this.observe) this.observe(p, out);
     this.lastDisplays = { ...this.lastDisplays, ...out.displays };
     this.frames.set(p, this.frames.get(p) + 1); this.total.set(p, this.total.get(p) + 1);
+    return out;
+  }
+
+  // what a switched-off machine writes: silence, a beam that is off, and
+  // its moving parts at rest
+  silence(proc) {
+    const packets = {};
+    for (const e of proc.outs) packets[e.id] = new Float64Array(this.pkg.frame);
+    const out = { packets, hit: proc.hitLength ? new Float64Array(proc.hitLength) : null, audio: [], displays: proc.displays };
+    proc.displays = {};
     return out;
   }
 
