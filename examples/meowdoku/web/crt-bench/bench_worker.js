@@ -4,9 +4,8 @@
 //   MessagePorts the page hands it.
 // - "draw": a screen's texel and phosphor laws (scope_core.js), chasing
 //   whatever landings arrive, as the scope page's draw worker does.
-import { loadKinds } from "./bench_core.js";
+import { canvasSteps, loadKinds } from "./bench_core.js";
 import { Host } from "./bench_host.js";
-import { loadStages, Scope } from "./scope_core.js";
 
 const PASS_MS = 40;
 let role = null, host = null, screen = null;
@@ -62,6 +61,7 @@ onmessage = ({ data: m }) => {
 async function init(m) {
   role = m.role;
   const pkg = await fetch("bench.json").then(r => r.json());
+  canvasSteps(pkg, await fetch(pkg.kpn.canvas).then(r => r.text()));
   if (role === "host") {
     const keys = [...new Set(pkg.steps.filter(s => m.placements.includes(s.placement)).map(s => s.key))];
     host = new Host(pkg, await loadKinds(pkg, bytes, keys), m.placements, m.rate, { post: msg => postMessage(msg) });
@@ -71,6 +71,8 @@ async function init(m) {
   } else {
     const sc = pkg.screens[0];
     if (!sc) return;
+    // the screen's draw, as its law declares it (bench.json screens[].draw)
+    const { loadStages, Scope } = await import(`./${sc.draw}`);
     const stages = await loadStages(sc.manifest, bytes);
     const make = () => { const s = new Scope(stages, sc.manifest, sc.panel, m.rate); s.persist = true; return s; };
     screen = { placement: sc.placement, scope: make(), make, on: true };

@@ -30,6 +30,9 @@ class ShellIOCapability(str, Enum):
     # references are deliberately a separate native-only capability.
     BUNDLE_REFERENCES = "bundle_references"
     HOST_REFERENCES = "host_references"
+    # A device-paced audio sink: the host plays frames of declared channels
+    # and the device's demand paces the producer (machine products).
+    AUDIO = "audio_output"
 
 
 class SystemPortKind(str, Enum):
@@ -803,6 +806,7 @@ WEB_JAVASCRIPT_SHELL = ShellProfile(
         ShellIOCapability.FILES,
         ShellIOCapability.DEVICES,
         ShellIOCapability.BUNDLE_REFERENCES,
+        ShellIOCapability.AUDIO,
     }),
     cost=1,
     mount_kinds=frozenset({

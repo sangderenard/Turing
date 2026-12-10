@@ -72,6 +72,90 @@ export function selections() {
   };
 }
 
+// The cables a Nodus canvas (CANVAS V4: bench_canvas.py) holds, as socket
+// identities: each EDGE's writer and reader contacts, by the package's
+// contact map (pkg.kpn.contacts). The canvas is the bench's wiring for any
+// host; a page starts from it and re-patches by socket.
+// What runs, as Nodus runs it: the canvas's modules, each a placement
+// (pkg.kpn.modules, by module index), and each module's Tool rows in order,
+// each a law (plugin id `turing.law.<stage key>`, pkg.stages[key]). Sets
+// pkg.steps from the canvas; nothing else says which laws a process runs.
+export const LAW_ROW = "turing.law.";
+export function canvasSteps(pkg, text) {
+  const steps = [];
+  for (const line of text.split(/\r?\n/)) {
+    const f = line.split(" ");
+    if (f[0] !== "ROWS") continue;
+    const placement = pkg.kpn.modules[Number(f[1])];
+    if (placement === undefined) throw new Error(`canvas module ${f[1]}: no placement`);
+    // a row: kind tool attachments origin [plugin id when origin is plugin]
+    for (let i = 3, n = 0; n < Number(f[2]); n++) {
+      const kind = Number(f[i]), origin = Number(f[i + 3]);
+      const id = origin === 1 ? f[i + 4] : null;
+      i += origin === 1 ? 5 : 4;
+      if (kind !== 1) continue;
+      if (!id || !id.startsWith(LAW_ROW)) throw new Error(`${placement}: row ${n} is not a law row (${id})`);
+      const key = id.slice(LAW_ROW.length), stage = pkg.stages[key];
+      if (!stage) throw new Error(`${placement}: no law ${key}`);
+      steps.push({ placement, key, ...stage });
+    }
+  }
+  pkg.steps = steps;
+  return steps;
+}
+
+// The canvas with exactly these cables as its edges, port to port: a cable
+// on the page is a canvas EDGE from one machine's port to another's, and
+// patching on the page adds or removes that edge. A cable between two law
+// columns is a float64 FIFO (wire type 2); one between ports no law reads
+// yet (the reference clock) an untyped edge (0). A ground lead has no port.
+// A cable is written from its output port to its input port; two inputs
+// or two outputs are refused.
+const WIRE_F64 = 2, WIRE_UNTYPED = 0;
+export function canvasWithCables(pkg, text, cables) {
+  const contact = pkg.kpn.contacts, edges = [];
+  for (const c of cables) {
+    let a = c.from, b = c.to;
+    if (!(a in contact) || !(b in contact)) continue;          // a ground post: no port
+    if (pkg.sockets[a].flow === "in") [a, b] = [b, a];
+    if (pkg.sockets[a].flow !== "out" || pkg.sockets[b].flow !== "in")
+      throw new Error(`cable ${c.from} - ${c.to} joins two ${pkg.sockets[a].flow} sockets`);
+    const type = pkg.sockets[a].column && pkg.sockets[b].column ? WIRE_F64 : WIRE_UNTYPED;
+    edges.push(`EDGE ${contact[a][0]} ${contact[a][1]} ${contact[b][0]} ${contact[b][1]} ${type} 0`);
+  }
+  const lines = text.split(/\r?\n/).filter(l => !l.startsWith("EDGE "));
+  const at = lines.findIndex(l => l.startsWith("NODE "));
+  lines.splice(at < 0 ? lines.length : at, 0, ...edges);
+  return lines.join("\n");
+}
+
+// The cables a page starts with: the canvas's edges are the wiring (what Nodus loads), so each becomes a page cable,
+// keeping the page's own record of the same cable (its identity, what it carries) when it has one; a ground lead has
+// no contact in the canvas and is kept from the page as it is. A page cable the canvas does not have is dropped.
+export function startingCables(pkg, text, pageCables) {
+  const contact = pkg.kpn.contacts, key = (a, b) => [a, b].sort().join(" ");
+  const mine = new Map(pageCables.map(c => [key(c.from, c.to), c]));
+  const out = canvasCables(pkg, text).map((c, i) => {
+    const kept = mine.get(key(c.from, c.to));
+    return kept ? { ...kept } : { identity: `canvas_${i + 1}`, from: c.from, to: c.to, carries: pkg.sockets[c.from].column };
+  });
+  for (const c of pageCables) if (!(c.from in contact) || !(c.to in contact)) out.push({ ...c });
+  return out;
+}
+
+export function canvasCables(pkg, text) {
+  const socket = new Map(Object.entries(pkg.kpn.contacts).map(([id, [m, c]]) => [`${m}:${c}`, id]));
+  const cables = [];
+  for (const line of text.split(/\r?\n/)) {
+    const f = line.split(" ");
+    if (f[0] !== "EDGE") continue;
+    const from = socket.get(`${f[1]}:${f[2]}`), to = socket.get(`${f[3]}:${f[4]}`);
+    if (!from || !to) throw new Error(`canvas edge ${line}: no such contact`);
+    cables.push({ from, to });
+  }
+  return cables;
+}
+
 // The network a set of cables makes: [{id, from: {placement, column},
 // to: {placement, column}, primed}]. A cable between two law columns, from
 // an output socket to an input socket, is an edge; the rest (ground, the
@@ -218,7 +302,8 @@ export class Process {
     if (px < 0 || ln < 0 || px >= gw || ln >= gh) return 0;
     const x = Math.min(m.width - 1, Math.floor(((px + 0.5) / gw) * m.width));
     const y = Math.min(m.height - 1, Math.floor(((ln + 0.5) / gh) * m.height));
-    return m.lum[y * m.width + x];
+    const ch = m.channels[Math.min(l.channel || 0, m.channels.length - 1)];
+    return ch[y * m.width + x];
   }
 
   // One frame. `packets` {edgeId: Float64Array} holds one packet of every

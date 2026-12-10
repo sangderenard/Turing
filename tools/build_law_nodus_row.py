@@ -14,13 +14,16 @@ row; ``nodus/tests/law_row_canvas_test.cpp`` reads it):
     input <buffer> <feed> <column> sample|state|parameter
     output <buffer> <feed> <column> sample
     state <output feed> <state input feed>
+    passthrough <output column> <input column>
     value <column> <float64, repr>
 
 Buffers are the law's public ABI in order -- its arguments, then its
 outputs -- and the feed of buffer ``i`` is ``i`` (feed = library address
 ``base + i``). Per-sample columns (the signal inputs and every output) hold
 ``steps * batch`` values in the library; state and parameter columns hold
-``batch``. ``state`` pairs carry a next-state output back into its state
+``batch``. ``passthrough`` names an output that is one of the law's
+inputs unchanged: it has no buffer, and whatever reads it is given an
+edge from that input. ``state`` pairs carry a next-state output back into its state
 input after every step. ``value`` lines give the initial state and the
 parameter constants.
 
@@ -60,6 +63,7 @@ def build(name: str, equations: Sequence[Any], state: Mapping[str, str], sample_
     """Lower ``equations`` as law ``name`` and stage its row product and manifest in ``directory``."""
 
     from src.compiler.native_package import pieces_from_equations
+    from src.transmogrifier.dtype_layout import by_llvm_type
 
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -71,6 +75,12 @@ def build(name: str, equations: Sequence[Any], state: Mapping[str, str], sample_
     arguments, outputs = tuple(piece.argument_names), tuple(piece.output_names)
     if piece.constant_outputs:
         raise RuntimeError(f"{name}: outputs {sorted(piece.constant_outputs)} reduce to constants and have no buffer")
+    # An output that is one of the law's arguments unchanged has no buffer: whatever reads it is given an edge from
+    # that argument's feed (the receipt's "passthrough").
+    argument_of = {value_id: name for name, value_id in zip(arguments, piece.argument_ids)}
+    passthrough = {output: argument_of[piece.output_ids[output]] for output in outputs
+                   if piece.output_ids[output] in argument_of}
+    outputs = tuple(output for output in outputs if output not in passthrough)
     physical_outputs = tuple(dict.fromkeys(piece.output_ids[output] for output in outputs))
     physical_names = tuple(next(output for output in outputs if piece.output_ids[output] == value_id)
                            for value_id in physical_outputs)
@@ -106,13 +116,16 @@ def build(name: str, equations: Sequence[Any], state: Mapping[str, str], sample_
     lines += [f"output {feed[c]} {feed[c]} {c} sample" for c in physical_names]
     lines += [f"state {feed[nxt]} {feed[column]}" for column, nxt in state.items()]
     lines += [f"value {c} {float(values[c])!r}" for c in arguments if role[c] != "sample"]
+    lines += [f"passthrough {output} {argument}" for output, argument in passthrough.items()]
     manifest = directory / f"{name}.law-row.txt"
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"schema": SCHEMA, "manifest": str(manifest), "dll": str(dll), "entry": artifact.name,
             "batch": int(batch), "inputs": list(arguments), "outputs": list(physical_names),
             "output_aliases": {column: physical_names[physical_outputs.index(piece.output_ids[column])]
                                for column in outputs if column not in physical_names},
-            "roles": role, "state": dict(state)}
+            "roles": role, "state": dict(state), "passthrough": passthrough,
+            "storage": {column: by_llvm_type(dtype).name   # the C lane storage class (dtype_layout)
+                        for column, dtype in zip((*arguments, *physical_names), artifact.buffer_dtypes)}}
 
 
 def _board(spec: str):

@@ -3,17 +3,28 @@
 // Every applied action is forwarded to the thread its instrument runs on; the scope's screen is
 // painted into its screen region; the speakers play once the page is
 // touched (a browser starts audio only on a gesture); the cones move.
-import { network, selections } from "./bench_core.js";
+import { canvasCables, canvasSteps, canvasWithCables, network, selections, startingCables } from "./bench_core.js";
 
 const RATE = 48000;
 
 // Each instrument is a process of a Kahn network (bench_core.js), each cable
-// an edge carrying frame packets. The processes are spread over a pool of
-// worker threads; an edge between two threads is a MessageChannel of its
-// own. Re-patching rebuilds the edges. One more worker draws the screen.
+// an edge carrying frame packets. Every instrument runs on a worker thread
+// of its own; every edge is a MessageChannel FIFO between two threads.
+// Re-patching rebuilds the edges. One more worker draws the screen.
 
 export async function attach(page) {
   const pkg = await fetch("bench.json").then(r => r.json());
+  // The bench is its Nodus canvas: each instrument a module, each cable on
+  // the page an edge port to port. Patching on the page rewrites the
+  // canvas's edges; the network runs from the canvas (page.canvas() is it,
+  // as Nodus loads it).
+  let canvasText = await fetch(pkg.kpn.canvas).then(r => r.text());
+  canvasSteps(pkg, canvasText);
+  page.canvas = () => canvasText;
+  // the canvas is the wiring the bench starts with: the page's cables are seeded from it (ground leads kept), and
+  // only a repatch writes the page's cables back into the canvas
+  page.bench.cables = startingCables(pkg, canvasText, page.bench.cables);
+  page.present();
   const worker = role => {
     const w = new Worker(new URL("bench_worker.js", import.meta.url), { type: "module" });
     w.onerror = e => page.status(`${role}: ${e.message}`);
@@ -21,24 +32,15 @@ export async function attach(page) {
   };
   const numbers = () => Object.fromEntries(Object.entries(page.bench.settings).filter(([, v]) => typeof v === "number"));
 
-  // the pool: the heaviest instruments first, each to the least loaded thread
-  const placements = Object.keys(pkg.instances);
-  const cost = p => pkg.steps.filter(s => s.placement === p && s.run !== "texel")
-    .reduce((n, s) => n + (s.run === "frame" ? 4 : 1), 0);
-  const asked = Number(new URLSearchParams(location.search).get("threads"));
-  const threads = Math.max(1, Math.min(placements.length, asked || Math.max(2, (navigator.hardwareConcurrency || 4) - 2)));
-  const shares = Array.from({ length: threads }, () => ({ placements: [], load: 0 }));
-  for (const p of [...placements].sort((a, b) => cost(b) - cost(a))) {
-    const share = shares.reduce((a, b) => (b.load < a.load ? b : a));
-    share.placements.push(p); share.load += cost(p);
-  }
-  const hosts = shares.filter(s => s.placements.length).map((s, i) => ({ ...s, worker: worker(`thread ${i + 1}`) }));
+  // every machine its own thread
+  const hosts = Object.keys(pkg.instances).map(p => ({ placements: [p], worker: worker(p) }));
   const hostOf = new Map(hosts.flatMap(h => h.placements.map(p => [p, h])));
   for (const h of hosts) h.worker.postMessage({ type: "init", role: "host", placements: h.placements, rate: RATE, settings: numbers() });
 
   // the cables: an edge within a thread is its queue; between two, a channel
-  const wire = () => {
-    const edges = network(pkg, page.bench.cables);
+  const wire = (repatched = false) => {
+    if (repatched) canvasText = canvasWithCables(pkg, canvasText, page.bench.cables);
+    const edges = network(pkg, canvasCables(pkg, canvasText));
     const plan = new Map(hosts.map(h => [h, { edges: [], ports: {}, transfer: [] }]));
     for (const e of edges) {
       const a = hostOf.get(e.from.placement), b = hostOf.get(e.to.placement);
@@ -136,18 +138,21 @@ export async function attach(page) {
   // A sound floppy takes an audio file or a video's soundtrack; a picture
   // floppy takes an image, or a video, which plays into the frame store
   // about ten frames a second for as long as it stays loaded.
-  const luminance = (source, sw, sh) => {
+  // a picture's channels R, G, B and alpha, each 0 .. 1 (an image without
+  // alpha is opaque), as the frame store's lookups read them by channel
+  const picture = (source, sw, sh) => {
     const scale = Math.min(1, 256 / Math.max(sw, sh));
     const w = Math.max(1, Math.round(sw * scale)), h = Math.max(1, Math.round(sh * scale));
     const c = new OffscreenCanvas(w, h), x = c.getContext("2d", { willReadFrequently: true });
     x.drawImage(source, 0, 0, w, h);
-    const rgba = x.getImageData(0, 0, w, h).data, lum = new Float32Array(w * h);
-    for (let i = 0; i < w * h; i++) lum[i] = (0.2126 * rgba[4 * i] + 0.7152 * rgba[4 * i + 1] + 0.0722 * rgba[4 * i + 2]) / 255;
-    return { kind: "image", width: w, height: h, lum };
+    const rgba = x.getImageData(0, 0, w, h).data;
+    const channels = [0, 1, 2, 3].map(() => new Float32Array(w * h));
+    for (let i = 0; i < w * h; i++) for (let k = 0; k < 4; k++) channels[k][i] = rgba[4 * i + k] / 255;
+    return { kind: "image", width: w, height: h, channels };
   };
   const videos = new Map();          // medium name -> the video playing into it
   const send = (spec, name, medium) =>
-    hostOf.get(spec.placement).worker.postMessage({ type: "media", placement: spec.placement, name, medium }, [medium.lum?.buffer].filter(Boolean));
+    hostOf.get(spec.placement).worker.postMessage({ type: "media", placement: spec.placement, name, medium }, medium.kind === "image" ? medium.channels.map(c => c.buffer) : []);
   // `source` is a file, or a promise of one (the initial media's fetch): the
   // selection begins at once, so a choice made while it loads wins
   const chosen = selections();
@@ -173,14 +178,14 @@ export async function attach(page) {
         if (!current()) { video.pause(); URL.revokeObjectURL(video.src); return; }
         const grab = () => {
           if (!current() || videos.get(name) !== video) return;
-          if (video.videoWidth) send(spec, name, luminance(video, video.videoWidth, video.videoHeight));
+          if (video.videoWidth) send(spec, name, picture(video, video.videoWidth, video.videoHeight));
           setTimeout(grab, 100);
         };
         grab();
       } else {
         const bitmap = await createImageBitmap(file);
         if (!current()) return;
-        send(spec, name, luminance(bitmap, bitmap.width, bitmap.height));
+        send(spec, name, picture(bitmap, bitmap.width, bitmap.height));
       }
     } catch (err) {
       if (current()) say(`${label()}: ${err?.message || err}`);   // a superseded load reports nothing
@@ -196,9 +201,18 @@ export async function attach(page) {
       hostOf.get(placement)?.worker.postMessage({ type: "set", name: action.destination, value });
       if (sc && placement === sc.placement) draw.postMessage({ type: "set", name: action.destination, value });
     } else if (action.type === "patch") {
-      wire();
+      wire(true);
     } else if (action.type === "load") {
-      loadMedium(action.destination, page.media.get(action.destination));
+      // a drive that also names a `picture` medium takes a sound, a picture, or a video (its frames into the
+      // picture, its soundtrack into the sound); any other drive loads its one medium
+      const file = page.media.get(action.destination), type = file?.type || "";
+      const drive = [...page.nodes.values()].find(n => n.interaction?.destination === action.destination);
+      const picture = drive?.picture && `${action.destination.split("/")[0]}/${drive.picture}`;
+      if (!picture) loadMedium(action.destination, file);
+      else {
+        if (!type.startsWith("image/")) loadMedium(action.destination, file);
+        if (type.startsWith("image/") || type.startsWith("video/")) loadMedium(picture, file);
+      }
     }
   });
 }
