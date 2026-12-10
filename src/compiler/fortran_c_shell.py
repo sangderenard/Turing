@@ -26738,6 +26738,60 @@ def _class_surface_ssa_program(
                     <= {"int", "uint"}
                 ):
                     physical = {**physical, "dtype": str(settled_return[1])}
+            # Program: ``float(AbstractTensor.tensor(growth).log().item())``
+            # (dt shadow ``shadow_dt_limit``).  Wrong record: once the
+            # classmethod ``tensor`` call carried its result class (landed
+            # 2026-11-29, bound classmethod signatures), ``.log()`` matched
+            # its ``-> AbstractTensor`` annotation, whose receipt is the
+            # repository's default flat span (rank 1, dynamic, dtype
+            # unknown); the value's resolved shape state is a rank-0
+            # float64, so the physical concordance refused "'scalar' versus
+            # 'span'".  Rule (as for ``-> int`` above): ``-> AbstractTensor``
+            # is a class, not extents.  A value whose shape transformation
+            # state is resolved has that state's physical view; the
+            # annotation's default span is only the fallback.
+            resolved_state_cell = None
+            if (
+                physical is not None
+                and str(physical.get("storage") or "") == "span"
+                and any(
+                    str(identity).rsplit(".", 1)[-1] == "AbstractTensor"
+                    for identity in (
+                        *declared_types, physical.get("python_type") or "",
+                    )
+                )
+            ):
+                state_cell = shape_identity_book.latest_ref(
+                    _SHAPE_STATE_PAGE,
+                    (_abi_shape_scope_of(planned_graph), int(value_id)),
+                )
+                state_fact = (
+                    None if state_cell is None else
+                    shape_identity_book.page(_SHAPE_STATE_PAGE).cell(
+                        state_cell.row, state_cell.column,
+                    )
+                )
+                if (
+                    isinstance(state_fact, tuple)
+                    and len(state_fact) >= 2
+                    and state_fact[0] == "resolved"
+                    and isinstance(state_fact[1], tuple)
+                    and len(state_fact[1]) >= 4
+                    and str(state_fact[1][3]) == "static"
+                    and state_fact[1][1] not in (None, "", "unknown")
+                ):
+                    state_shape = tuple(state_fact[1][0] or ())
+                    state_rank = int(state_fact[1][2] or 0)
+                    if state_rank == 0 and state_shape == ():
+                        physical = {
+                            "storage": "scalar",
+                            "dtype": str(state_fact[1][1]),
+                            "rank": 0,
+                            "shape": (),
+                            "mutable": physical.get("mutable"),
+                            "python_type": physical.get("python_type"),
+                        }
+                        resolved_state_cell = state_cell
             contract = value_contracts.setdefault(value_id, {})
             _admit_contract_types(contract, declared_types)
             if physical is not None:
@@ -26759,6 +26813,7 @@ def _class_surface_ssa_program(
                         id(planned_graph), {}
                     ).get(value_id, ()),
                     declaration_cell,
+                    resolved_state_cell,
                     _identity_cell(planned_graph, value_id),
                 ) if cell is not None
             ))
