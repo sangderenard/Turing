@@ -159,27 +159,31 @@ export function canvasCables(pkg, text) {
 // The network a set of cables makes: [{id, from: {placement, column},
 // to: {placement, column}, primed}]. A cable between two law columns, from
 // an output socket to an input socket, is an edge; the rest (ground, the
-// reference no law models) carry nothing. An edge that closes a loop is
-// primed with one silent packet.
+// reference no law models) carry nothing. An edge into an input that reads
+// its cable a frame late (its socket's `delay_frames`, a tape monitor's
+// return) is primed with that many silent packets: the only edges that may
+// close a loop of machines. A loop with no such edge is refused, as the
+// bench's composer refuses it.
 export function network(pkg, cables) {
   const sockets = pkg.sockets, edges = [];
   for (const c of cables) {
     const a = sockets[c.from], b = sockets[c.to];
     if (a && b && a.column && b.column && a.flow === "out" && b.flow === "in") {
       edges.push({ id: `${a.placement}.${a.column}>${b.placement}.${b.column}`,
-        from: { placement: a.placement, column: a.column }, to: { placement: b.placement, column: b.column }, primed: false });
+        from: { placement: a.placement, column: a.column }, to: { placement: b.placement, column: b.column },
+        primed: b.delay_frames || 0 });
     }
   }
-  // depth-first over the processes: an edge back to one on the current path closes a loop
+  // depth-first over the processes along the undelayed edges: one back to the current path closes a loop
   const out = new Map(Object.keys(pkg.instances).map(p => [p, []]));
-  for (const e of edges) out.get(e.from.placement).push(e);
+  for (const e of edges) if (!e.primed) out.get(e.from.placement).push(e);
   const state = new Map();
   const visit = p => {
     state.set(p, 1);
     for (const e of out.get(p)) {
       const q = e.to.placement;
-      if (state.get(q) === 1) e.primed = true;
-      else if (!state.has(q)) visit(q);
+      if (state.get(q) === 1) throw new Error(`the cables make a loop with no delayed input: ${e.id}`);
+      if (!state.has(q)) visit(q);
     }
     state.set(p, 2);
   };

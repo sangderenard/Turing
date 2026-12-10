@@ -4,7 +4,7 @@
 // ends are on this thread it is a queue here; otherwise it is a
 // MessagePort: the writer posts each packet (transferred, not copied) and
 // the reader posts back one credit for each packet it takes. A writer holds
-// `CAPACITY` credits, less one for an edge primed with a silent packet, and
+// `CAPACITY` credits, less one for each silent packet an edge is primed with, and
 // spends one per packet: with none left it waits, so no edge holds more than
 // CAPACITY packets and the network runs at the pace of its slowest reader.
 //
@@ -57,7 +57,7 @@ export class Host {
     for (const spec of edges) {
       const e = { ...spec, queue: [], credits: CAPACITY, port: ports[spec.id] || null,
         reader: this.processes.has(spec.to.placement), writer: this.processes.has(spec.from.placement) };
-      if (spec.primed) {
+      for (let k = 0; k < (spec.primed || 0); ++k) {
         if (e.reader) e.queue.push(new Float64Array(this.pkg.frame));
         if (e.writer) e.credits -= 1;
       }

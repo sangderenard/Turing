@@ -67,8 +67,12 @@ Semantics, the same on every target:
 - a process runs a frame when every edge it reads holds a packet and every
   edge it writes has room (blocking reads, bounded writes), so results do not
   depend on how processes are placed on threads;
-- each hop delays a signal by one frame; an edge that closes a loop starts
-  with one silent packet;
+- each hop delays a signal by one frame;
+- an input socket may declare `delay_frames` (a tape monitor's return, whose
+  playback trails its record): every edge into it starts with that many
+  silent packets, on the web and in Nodus. Only such an edge may close a
+  loop of machines; a loop without one is refused, by the bench's composer
+  and by the web runtime;
 - a socket with a `closure` reads its normal partner's column while nothing
   is plugged into it.
 
@@ -85,7 +89,7 @@ KindContract
   parameters  {column: default}
   state       {column: next column}         (x <- x_next after each sample)
   previous    {column: of}                  (column <- of at the previous sample)
-  sockets     {socket: {column, flow: in|out, closure?}}
+  sockets     {socket: {column, flow: in|out, closure?, delay_frames?}}
   lookups     {column: {media, kind, at, grid}}
   media       {name: {kind: image|audio, sets, start?: ProductFile}}
   audio       [column]                      (the columns it plays; where: the origin's audio)
@@ -197,9 +201,11 @@ the program's own process and no Nodus instance is started. The program:
   through the canvas;
 - reads audio channels, screen landings and displays from the bench canvas's
   output canvas ports;
-- presents the views with SDL and GL (the AbstractUI page lowered to GLSL:
-  pictures as textures, regions as hit areas, readouts, pointers and needles
-  drawn by shader), and plays `audio_output` on an SDL audio device.
+- presents the views with SDL (owner, 2026-12-10: SDL and the region maps,
+  no browser or server): the photographs, their regions the hit areas; and
+  plays `audio_output` on an SDL audio device. Readouts, needles and lamps
+  are not drawn by the host: they are laws choosing baked Phong exposures
+  (the texture contract, designed separately).
 
 **Pacing: the dt system through Nodus (owner, 2026-12-10).** A law is paired
 with a dt state, and the dt state sets the window it runs ahead. A greedy
@@ -281,10 +287,16 @@ law columns, output to input, as `bench_core.network` takes them). A host
 adds it with `add_machine_bench` (`nodus/include/machine_table.h`): every
 machine one table, every cable a lossless edge, every input no cable reaches
 a port the host feeds (silence), every screen landing and speaker column an
-output port. A cable closing a loop is refused until the host primes it, as
-the web does. Checked 2026-12-10: the whole CRT bench (8 machines, 6 kinds,
-12 cables) matches the web's bench run over 16 frames under every exec mode:
-the speakers exactly, every landing column within 7.8e-16 relative.
+output port. A cable into a delayed input starts with its silent packets
+(the machine table's `delayed` line), published while the bench is built;
+only such a cable may close a loop. Free mode subscribes every reader at the
+oldest packet before any table runs, so the seed is read first
+(`ThreadManager::run_loop`); a scheduled mode subscribes an Input row at the
+newest packet when it first runs, so a bench seeded this way runs in Free.
+Checked 2026-12-10: the racked colour A/V bench (9 machines, 7 kinds, 23
+cables, the receiver's tape monitor loop) matches the web's bench run over
+16 frames in Free: the speakers exactly, every landing column within 3e-15
+relative.
 
 Running each stage over the whole frame before the next (rows) instead of
 sample by sample (the web) gives the same values when no stage reads a later
@@ -316,7 +328,12 @@ host's exec-row declarations and `<identity>.desktop.txt`
   ports through SDL, and runs the bench only as far ahead of the sound card as
   a few frames;
 - shows the view's photograph letterboxed, its regions the click routes
-  (Tab: the other side; a dropped file goes to the drive under the pointer).
+  (Tab: the other side; a dropped file goes to the drive under the pointer);
+- headless (`--frames=N`), runs N frames as the sound card would pull them;
+  `--drop=<placement>,<file>` loads a file as a drop on that drive does and
+  `--set=<placement>/<column>=<value>` writes a setting as a control does.
+  Checked 2026-12-10: a stereo WAV dropped on the sampler, PLAY on and the
+  receiver on SOURCE, plays from the speakers at its own 2:1 channel ratio.
 
 Open:
 
@@ -340,4 +357,4 @@ Open:
 - Compiled code is keyed by law digest and compiler revision, per target.
 - A host may place processes on any threads; the network's results may not
   change with placement (checked on the web by `bench_check.mjs`: one host
-  and three hosts give identical landings and audio).
+  and a host per machine give identical landings and audio).
