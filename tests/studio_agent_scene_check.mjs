@@ -34,4 +34,12 @@ assert.equal(staged.fixtures.material_ids.length,bare.fixtures.material_ids.leng
 await assert.rejects(()=>buildStudioAgentProduct(request({source_asset:digest,width:.5,placement:'place',material_mode:'mtl'}),{assets}),/studio-catalogue/);
 await assert.rejects(()=>buildStudioAgentProduct(request({source_asset:'b'.repeat(64),width:.5,placement:'place',material_mode:'studio-catalogue'}),{assets}),/objAssets/);
 await assert.rejects(()=>buildStudioAgentProduct(request({source_asset:digest,width:.5,placement:'place',material_mode:'studio-catalogue',extra:1}),{assets}),/Unknown Studio scene field/);
+// "default" names one baked key; the explicit keys stay as given.
+const named=decode(await buildStudioAgentProduct({schema:'turing.studio-agent-request.v1',operation:'scene',
+  settings:{object:'default',lighting:'default',camera,scene:{source_asset:digest,width:.5,placement:'place',material_mode:'studio-catalogue'}},
+  objAssets:[asset]},{assets,defaults:{...settings,camera:{...camera,fov_degrees:30}}}));
+assert.deepEqual(named.fixtures,staged.fixtures,'Baked object and lighting by name build the same scene');
+assert.deepEqual(named.camera,camera,'An explicit camera is not replaced by the baked one');
+await assert.rejects(()=>buildStudioAgentProduct({schema:'turing.studio-agent-request.v1',operation:'scene',
+  settings:{object:'default',lighting:'default',camera}},{assets}),/no baked object/);
 console.log('studio agent product-stage scene: ok');

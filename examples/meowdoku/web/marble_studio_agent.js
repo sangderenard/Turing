@@ -29,8 +29,15 @@ export async function buildStudioAgentProduct(request,{assets,defaults}={}){
   fields(request,['schema','operation','settings','photo','objAssets'],'Studio agent request');
   if(request.schema!==STUDIO_AGENT_SCHEMA)throw Error('Unsupported Studio agent schema');
   if(!['scene','ray-payload'].includes(request.operation))throw Error('Choose scene or ray-payload');
+  // A whole settings record replaces the baked one. Inside an explicit record,
+  // the string "default" for object, lighting or camera names that key's baked
+  // record (a REST caller need not resend the baked subject); nothing merges.
   const settings=structuredClone(request.settings??defaults);
   fields(settings,['object','lighting','camera','scene'],'Studio settings');
+  for(const key of ['object','lighting','camera'])if(settings[key]==='default'){
+    if(!defaults?.[key])throw Error(`This host has no baked ${key} for "default"`);
+    settings[key]=structuredClone(defaults[key]);
+  }
   object(settings.object,'Studio object');object(settings.lighting,'Studio lighting');
   const camera=validatePhotoFocus(object(settings.camera,'Studio camera'));
   const materialNames=Object.keys(assets.material_index);
