@@ -33,7 +33,7 @@ def kinds():
 def origin(root):
     return write_machine_origin(
         root, identity="bench", label="Bench", frame=8, canvas="CANVAS V4\n",
-        contacts={"tone/out": [0, 0], "speaker/in": [1, 0]}, kinds=kinds(),
+        contacts={"tone/out": [0, 0], "speaker/in": [1, 0]}, modules=["tone", "speaker"], kinds=kinds(),
         laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.speaker"): SPEAKER},
         instances={"tone": "tone-generator", "speaker": "speaker"},
         settings={"tone/phase": 0.25, "dt": 1e-3},
@@ -53,7 +53,9 @@ def test_origin_round_trip(tmp_path):
     package = runtime_package(record)
     assert package["shared_values"] == {"dt": 1e-3}
     assert package["audio"] == [{"column": "speaker__drive", "channel": "left"}]
-    assert [s["key"] for s in package["steps"]] == ["tone.tone", "speaker.speaker"]
+    assert "steps" not in package          # which laws run is the canvas's
+    assert package["stages"]["tone.tone"] == {"module": "tone", "stage": "tone", "run": "sample"}
+    assert record["network"]["modules"] == ["tone", "speaker"]
 
 
 def test_a_changed_file_is_refused(tmp_path):
@@ -67,7 +69,7 @@ def test_a_changed_file_is_refused(tmp_path):
 def test_audio_must_be_a_kinds_column(tmp_path):
     with pytest.raises(ValueError, match="not an audio column"):
         write_machine_origin(
-            tmp_path, identity="b", label="b", frame=8, canvas="", contacts={}, kinds=kinds(),
+            tmp_path, identity="b", label="b", frame=8, canvas="", contacts={}, modules=["tone"], kinds=kinds(),
             laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.speaker"): SPEAKER},
             instances={"tone": "tone-generator"}, settings={}, model={}, views=[],
             audio=[{"placement": "tone", "column": "y", "channel": "left"}])
@@ -79,7 +81,7 @@ def test_texel_stage_declares_its_batch(tmp_path):
     bad["speaker"]["screen"] = {"draw": {}}
     with pytest.raises(ValueError, match="batch rows"):
         write_machine_origin(
-            tmp_path, identity="b", label="b", frame=8, canvas="", contacts={}, kinds=bad,
+            tmp_path, identity="b", label="b", frame=8, canvas="", contacts={}, modules=["speaker"], kinds=bad,
             laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.speaker"): SPEAKER},
             instances={"speaker": "speaker"}, settings={}, model={}, views=[])
 

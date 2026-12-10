@@ -72,7 +72,7 @@ def io_requests(kinds: Mapping[str, Any], instances: Mapping[str, str], views: S
 
 
 def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: int, canvas: str,
-                         contacts: Mapping[str, Sequence[int]], kinds: Mapping[str, Mapping[str, Any]],
+                         contacts: Mapping[str, Sequence[int]], modules: Sequence[str], kinds: Mapping[str, Mapping[str, Any]],
                          laws: Mapping[tuple[str, str], Sequence[Any]], instances: Mapping[str, str],
                          settings: Mapping[str, Any], model: Mapping[str, Any],
                          views: Sequence[Mapping[str, Any]],
@@ -119,8 +119,10 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
     for a in audio:
         if a["column"] not in kinds[instances[a["placement"]]].get("audio", ()):
             raise ValueError(f"{a['placement']}: {a['column']} is not an audio column of its kind")
+    if sorted(modules) != sorted(instances):
+        raise ValueError(f"canvas modules {list(modules)} are not the placements {list(instances)}")
     for socket, where in contacts.items():
-        if len(where) != 2:
+        if len(where) != 2 or not 0 <= where[0] < len(modules):
             raise ValueError(f"contact {socket}: {where}")
     out_views = []
     for view in views:
@@ -132,7 +134,8 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
     record = {
         "schema": SCHEMA, "identity": identity, "label": label, "frame": int(frame),
         "network": {"canvas": _file(root, "network/bench.canvas", canvas),
-                    "contacts": {k: list(v) for k, v in sorted(contacts.items())}},
+                    "contacts": {k: list(v) for k, v in sorted(contacts.items())},
+                    "modules": list(modules)},
         "kinds": out_kinds, "instances": dict(instances), "settings": dict(settings),
         "presentation": {"model": _file(root, "presentation/model.json", json.dumps(model, indent=1)),
                          "views": out_views},
@@ -202,6 +205,32 @@ def _sympy_names() -> dict[str, Any]:
     return names
 
 
+LAW_ROW = "turing.law."
+
+
+def canvas_processes(root: str | Path, record: Mapping[str, Any]) -> dict[str, list[str]]:
+    """{placement: [stage key, ...]}: what each process runs, in order, read
+    from the canvas's law rows (the only place that says so)."""
+    from .nodus_canvas_kpn import ROW_TOOL, parse_canvas
+
+    doc = parse_canvas((Path(root) / record["network"]["canvas"]["path"]).read_text(encoding="utf-8"))
+    out = {}
+    for index, module in enumerate(doc.modules):
+        placement = record["network"]["modules"][index]
+        keys = []
+        for row in module.rows:
+            if row.kind != ROW_TOOL:
+                continue
+            if not row.plugin_id.startswith(LAW_ROW):
+                raise ValueError(f"{placement}: tool row {row.plugin_id!r} is not a law row")
+            key = row.plugin_id[len(LAW_ROW):]
+            if key not in {s["stage"] for s in record["kinds"][record["instances"][placement]]["stages"]}:
+                raise ValueError(f"{placement}: law {key} is not one of its kind's stages")
+            keys.append(key)
+        out[placement] = keys
+    return out
+
+
 def add_machine_target(root: str | Path, name: str, target: TargetProduct) -> dict[str, Any]:
     """Record a target's realization in the origin (its files already written)."""
     root = Path(root)
@@ -214,5 +243,5 @@ def add_machine_target(root: str | Path, name: str, target: TargetProduct) -> di
     return record
 
 
-__all__ = ["ORIGIN", "SCHEMA", "add_machine_target", "io_requests", "law_equations",
+__all__ = ["LAW_ROW", "ORIGIN", "SCHEMA", "add_machine_target", "canvas_processes", "io_requests", "law_equations",
            "load_machine_origin", "write_machine_origin"]

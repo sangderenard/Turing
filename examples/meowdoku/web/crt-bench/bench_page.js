@@ -3,7 +3,7 @@
 // Every applied action is forwarded to the thread its instrument runs on; the scope's screen is
 // painted into its screen region; the speakers play once the page is
 // touched (a browser starts audio only on a gesture); the cones move.
-import { network, selections } from "./bench_core.js";
+import { canvasSteps, network, selections } from "./bench_core.js";
 
 const RATE = 48000;
 
@@ -14,6 +14,7 @@ const RATE = 48000;
 
 export async function attach(page) {
   const pkg = await fetch("bench.json").then(r => r.json());
+  canvasSteps(pkg, await fetch(pkg.kpn.canvas).then(r => r.text()));
   const worker = role => {
     const w = new Worker(new URL("bench_worker.js", import.meta.url), { type: "module" });
     w.onerror = e => page.status(`${role}: ${e.message}`);

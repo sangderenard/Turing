@@ -18,148 +18,98 @@
  "shared_values": {
   "dt": 1e-06
  },
- "steps": [
-  {
-   "placement": "scope",
+ "stages": {
+  "crt_scope_board.crt_timebase": {
    "module": "crt_scope_board",
    "stage": "crt_timebase",
-   "key": "crt_scope_board.crt_timebase",
    "run": "sample"
   },
-  {
-   "placement": "scope",
+  "crt_emitter.crt_supply": {
    "module": "crt_emitter",
    "stage": "crt_supply",
-   "key": "crt_emitter.crt_supply",
    "run": "sample"
   },
-  {
-   "placement": "scope",
+  "crt_emitter.crt_optics": {
    "module": "crt_emitter",
    "stage": "crt_optics",
-   "key": "crt_emitter.crt_optics",
    "run": "frame"
   },
-  {
-   "placement": "scope",
+  "crt_scope_board.crt_amplifiers": {
    "module": "crt_scope_board",
    "stage": "crt_amplifiers",
-   "key": "crt_scope_board.crt_amplifiers",
    "run": "sample"
   },
-  {
-   "placement": "scope",
+  "crt_plates.crt_y_plates": {
    "module": "crt_plates",
    "stage": "crt_y_plates",
-   "key": "crt_plates.crt_y_plates",
    "run": "frame"
   },
-  {
-   "placement": "scope",
+  "crt_plates.crt_x_plates": {
    "module": "crt_plates",
    "stage": "crt_x_plates",
-   "key": "crt_plates.crt_x_plates",
    "run": "frame"
   },
-  {
-   "placement": "scope",
+  "crt_envelope.crt_flight": {
    "module": "crt_envelope",
    "stage": "crt_flight",
-   "key": "crt_envelope.crt_flight",
    "run": "frame"
   },
-  {
-   "placement": "scope",
+  "crt_envelope.crt_hit": {
    "module": "crt_envelope",
    "stage": "crt_hit",
-   "key": "crt_envelope.crt_hit",
    "run": "frame"
   },
-  {
-   "placement": "scope",
+  "crt_envelope.crt_landing": {
    "module": "crt_envelope",
    "stage": "crt_landing",
-   "key": "crt_envelope.crt_landing",
    "run": "frame"
   },
-  {
-   "placement": "scope",
+  "crt_envelope.crt_aluminium": {
    "module": "crt_envelope",
    "stage": "crt_aluminium",
-   "key": "crt_envelope.crt_aluminium",
    "run": "frame"
   },
-  {
-   "placement": "scope",
+  "crt_envelope.crt_spot": {
    "module": "crt_envelope",
    "stage": "crt_spot",
-   "key": "crt_envelope.crt_spot",
    "run": "frame"
   },
-  {
-   "placement": "scope",
+  "crt_screen.crt_texel": {
    "module": "crt_screen",
    "stage": "crt_texel",
-   "key": "crt_screen.crt_texel",
    "run": "texel"
   },
-  {
-   "placement": "scope",
+  "crt_screen.crt_phosphor": {
    "module": "crt_screen",
    "stage": "crt_phosphor",
-   "key": "crt_screen.crt_phosphor",
    "run": "texel"
   },
-  {
-   "placement": "raster",
+  "crt_raster_source.raster_scan": {
    "module": "crt_raster_source",
    "stage": "raster_scan",
-   "key": "crt_raster_source.raster_scan",
    "run": "sample"
   },
-  {
-   "placement": "tone_ch1",
+  "crt_tone_source.oscillator": {
    "module": "crt_tone_source",
    "stage": "oscillator",
-   "key": "crt_tone_source.oscillator",
    "run": "sample"
   },
-  {
-   "placement": "tone_ch2",
-   "module": "crt_tone_source",
-   "stage": "oscillator",
-   "key": "crt_tone_source.oscillator",
-   "run": "sample"
-  },
-  {
-   "placement": "ab",
+  "crt_ab_switch.ab_switch": {
    "module": "crt_ab_switch",
    "stage": "ab_switch",
-   "key": "crt_ab_switch.ab_switch",
    "run": "sample"
   },
-  {
-   "placement": "sampler",
+  "crt_sampler.sampler": {
    "module": "crt_sampler",
    "stage": "sampler",
-   "key": "crt_sampler.sampler",
    "run": "sample"
   },
-  {
-   "placement": "speaker_left",
+  "crt_speaker.speaker": {
    "module": "crt_speaker",
    "stage": "speaker",
-   "key": "crt_speaker.speaker",
-   "run": "sample"
-  },
-  {
-   "placement": "speaker_right",
-   "module": "crt_speaker",
-   "stage": "speaker",
-   "key": "crt_speaker.speaker",
    "run": "sample"
   }
- ],
+ },
  "columns": {
   "scope": {
    "mode": 0.0,
@@ -3697,6 +3647,16 @@
     3,
     3
    ]
-  }
+  },
+  "modules": [
+   "scope",
+   "raster",
+   "tone_ch1",
+   "tone_ch2",
+   "ab",
+   "sampler",
+   "speaker_left",
+   "speaker_right"
+  ]
  }
 }

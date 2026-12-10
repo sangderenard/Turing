@@ -76,6 +76,34 @@ export function selections() {
 // identities: each EDGE's writer and reader contacts, by the package's
 // contact map (pkg.kpn.contacts). The canvas is the bench's wiring for any
 // host; a page starts from it and re-patches by socket.
+// What runs, as Nodus runs it: the canvas's modules, each a placement
+// (pkg.kpn.modules, by module index), and each module's Tool rows in order,
+// each a law (plugin id `turing.law.<stage key>`, pkg.stages[key]). Sets
+// pkg.steps from the canvas; nothing else says which laws a process runs.
+export const LAW_ROW = "turing.law.";
+export function canvasSteps(pkg, text) {
+  const steps = [];
+  for (const line of text.split(/\r?\n/)) {
+    const f = line.split(" ");
+    if (f[0] !== "ROWS") continue;
+    const placement = pkg.kpn.modules[Number(f[1])];
+    if (placement === undefined) throw new Error(`canvas module ${f[1]}: no placement`);
+    // a row: kind tool attachments origin [plugin id when origin is plugin]
+    for (let i = 3, n = 0; n < Number(f[2]); n++) {
+      const kind = Number(f[i]), origin = Number(f[i + 3]);
+      const id = origin === 1 ? f[i + 4] : null;
+      i += origin === 1 ? 5 : 4;
+      if (kind !== 1) continue;
+      if (!id || !id.startsWith(LAW_ROW)) throw new Error(`${placement}: row ${n} is not a law row (${id})`);
+      const key = id.slice(LAW_ROW.length), stage = pkg.stages[key];
+      if (!stage) throw new Error(`${placement}: no law ${key}`);
+      steps.push({ placement, key, ...stage });
+    }
+  }
+  pkg.steps = steps;
+  return steps;
+}
+
 export function canvasCables(pkg, text) {
   const socket = new Map(Object.entries(pkg.kpn.contacts).map(([id, [m, c]]) => [`${m}:${c}`, id]));
   const cables = [];

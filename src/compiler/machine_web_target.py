@@ -61,12 +61,12 @@ def compile_kinds(origin: Path, record: Mapping[str, Any], out: Path, revision: 
 def runtime_package(record: Mapping[str, Any]) -> dict[str, Any]:
     """The web runtime's manifest (without compiled code), from an origin."""
     kinds, instances = record["kinds"], record["instances"]
-    steps, columns, sockets, lookups, media, previous, displays, screens = [], {}, {}, [], {}, [], [], []
+    stages, columns, sockets, lookups, media, previous, displays, screens = {}, {}, {}, [], {}, [], [], []
     for p, kind in instances.items():
         k = kinds[kind]
         for s in k["stages"]:
             module, stage = s["stage"].rsplit(".", 1)
-            steps.append({"placement": p, "module": module, "stage": stage, "key": s["stage"], "run": s["run"]})
+            stages[s["stage"]] = {"module": module, "stage": stage, "run": s["run"]}
         columns[p] = dict(k["parameters"])
         for socket, s in k["sockets"].items():
             sockets[f"{p}/{socket}"] = {"placement": p, **s}
@@ -81,11 +81,17 @@ def runtime_package(record: Mapping[str, Any]) -> dict[str, Any]:
     shared = {k: v for k, v in record["settings"].items() if "/" not in k}
     return {"schema": PACKAGE_SCHEMA, "identity": record["identity"], "instances": dict(instances),
             "frame": record["frame"], "shared": sorted(shared), "shared_values": shared,
-            "steps": steps, "columns": columns, "sockets": sockets, "lookups": lookups, "media": media,
+            # which laws a process runs, and in what order, is the canvas's
+            # (each module's law rows, bench_core.canvasSteps)
+            "stages": stages, "columns": columns, "sockets": sockets, "lookups": lookups, "media": media,
             "previous": previous,
             "audio": [{"column": f"{a['placement']}__{a['column']}", "channel": a["channel"]}
                       for a in record["audio"]],
             "displays": displays, "screens": screens}
+
+
+def instances_kind(record: Mapping[str, Any], placement: str) -> str:
+    return record["instances"][placement]
 
 
 def build_web_target(origin: str | Path, out: str | Path, revision: str, cache: str | Path) -> dict[str, Any]:
@@ -102,8 +108,9 @@ def build_web_target(origin: str | Path, out: str | Path, revision: str, cache: 
     package["compiled"] = compile_kinds(origin, record, out, revision, cache)
     for screen in package["screens"]:
         p = screen["placement"]
-        screen["manifest"] = {"stages": [{**package["compiled"][s["key"]], "stage": s["stage"]}
-                                         for s in package["steps"] if s["placement"] == p]}
+        screen["manifest"] = {"stages": [{**package["compiled"][s["stage"]],
+                                          "stage": s["stage"].rsplit(".", 1)[1]}
+                                         for s in record["kinds"][instances_kind(record, p)]["stages"]]}
         screen["panel"] = {"samples": screen["samples"], "grid": screen["grid"], "span": screen["span"],
                            "params": {**package["shared_values"], **package["columns"][p]},
                            "controls": []}
@@ -121,7 +128,8 @@ def build_web_target(origin: str | Path, out: str | Path, revision: str, cache: 
                            "entry": "compile_sympy_equations -> emit_ssa_function_to_wasm",
                            "work_contract": "deploy", "trig_solver": "continuous"}
     shutil.copyfile(origin / record["network"]["canvas"]["path"], out / "bench.canvas")
-    package["kpn"] = {"canvas": "bench.canvas", "contacts": record["network"]["contacts"]}
+    package["kpn"] = {"canvas": "bench.canvas", "contacts": record["network"]["contacts"],
+                      "modules": record["network"]["modules"]}
     (out / "bench.json").write_text(json.dumps(package, indent=1))
 
     views = []

@@ -41,7 +41,16 @@ machine-product.json
 columns, float64 NODE contracts. A module's contacts are its law sockets,
 inputs then outputs, in socket-identity order. `network.contacts` maps every
 law socket to `[module, contact]`, so a host joins a cable it is given at run
-time to the same contacts.
+time to the same contacts; `network.modules` names each module's placement.
+
+The canvas is the graph description, as the dt system's piece contract has
+one (`examples/llvm_dt_system.py`, `dt_graph`'s node tree: a RoundNode's
+children in order are the causal order, its schedule the read discipline,
+an AdvanceNode a piece). A module is a round: its Tool rows, in order, are
+its stages' law rows (`turing.law.<stage key>`), read sequentially. Every
+host runs what the canvas says and nothing else: Nodus loads it; the web
+reads the same rows (`bench_core.canvasSteps`) and refuses a runtime
+manifest that lists its own steps.
 
 Semantics, the same on every target:
 
