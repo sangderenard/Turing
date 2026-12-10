@@ -356,14 +356,16 @@ let drag = null;
 root.addEventListener("pointerover", event => { const t = event.target.closest?.(".mp-node"); if (t) inspect(t.dataset.identity); });
 root.addEventListener("pointerdown", event => {
   const t = target(event); if (!t || t.dataset.interaction !== "adjust") return;
-  drag = {id: t.dataset.identity, y: event.clientY, fine: event.shiftKey}; t.setPointerCapture(event.pointerId); event.preventDefault();
+  if (drag) return;                                  // one drag at a time: its pointer alone moves or ends it
+  drag = {id: t.dataset.identity, pointer: event.pointerId, y: event.clientY}; t.setPointerCapture(event.pointerId); event.preventDefault();
 });
 root.addEventListener("pointermove", event => {
-  if (!drag) return;
+  if (!drag || event.pointerId !== drag.pointer) return;
   const steps = Math.trunc((drag.y - event.clientY) / 6);
   if (steps) { drag.y -= steps * 6; issue(drag.id, "adjust", nodes.get(drag.id).interaction.destination, {delta: steps}); }
 });
-root.addEventListener("pointerup", () => { drag = null; });
+const release = event => { if (drag && event.pointerId === drag.pointer) drag = null; };
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) root.addEventListener(type, release);
 root.addEventListener("wheel", event => {
   const t = target(event); if (!t || !["adjust", "select"].includes(t.dataset.interaction)) return;
   event.preventDefault();
