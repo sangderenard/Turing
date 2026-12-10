@@ -129,6 +129,20 @@ export function canvasWithCables(pkg, text, cables) {
   return lines.join("\n");
 }
 
+// The cables a page starts with: the canvas's edges are the wiring (what Nodus loads), so each becomes a page cable,
+// keeping the page's own record of the same cable (its identity, what it carries) when it has one; a ground lead has
+// no contact in the canvas and is kept from the page as it is. A page cable the canvas does not have is dropped.
+export function startingCables(pkg, text, pageCables) {
+  const contact = pkg.kpn.contacts, key = (a, b) => [a, b].sort().join(" ");
+  const mine = new Map(pageCables.map(c => [key(c.from, c.to), c]));
+  const out = canvasCables(pkg, text).map((c, i) => {
+    const kept = mine.get(key(c.from, c.to));
+    return kept ? { ...kept } : { identity: `canvas_${i + 1}`, from: c.from, to: c.to, carries: pkg.sockets[c.from].column };
+  });
+  for (const c of pageCables) if (!(c.from in contact) || !(c.to in contact)) out.push({ ...c });
+  return out;
+}
+
 export function canvasCables(pkg, text) {
   const socket = new Map(Object.entries(pkg.kpn.contacts).map(([id, [m, c]]) => [`${m}:${c}`, id]));
   const cables = [];
@@ -288,7 +302,8 @@ export class Process {
     if (px < 0 || ln < 0 || px >= gw || ln >= gh) return 0;
     const x = Math.min(m.width - 1, Math.floor(((px + 0.5) / gw) * m.width));
     const y = Math.min(m.height - 1, Math.floor(((ln + 0.5) / gh) * m.height));
-    return m.lum[y * m.width + x];
+    const ch = m.channels[Math.min(l.channel || 0, m.channels.length - 1)];
+    return ch[y * m.width + x];
   }
 
   // One frame. `packets` {edgeId: Float64Array} holds one packet of every

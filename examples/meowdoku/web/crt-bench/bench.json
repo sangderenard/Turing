@@ -2,6 +2,7 @@
  "schema": "engine-toy.bench-package.v1",
  "identity": "crt-whole-bench",
  "instances": {
+  "receiver": "av-receiver",
   "scope": "crt-oscilloscope",
   "raster": "raster-source",
   "tone_ch1": "tone-generator",
@@ -19,6 +20,11 @@
   "dt": 1e-06
  },
  "stages": {
+  "crt_amplifier.receiver": {
+   "module": "crt_amplifier",
+   "stage": "receiver",
+   "run": "sample"
+  },
   "crt_scope_board.crt_timebase": {
    "module": "crt_scope_board",
    "stage": "crt_timebase",
@@ -111,6 +117,31 @@
   }
  },
  "columns": {
+  "receiver": {
+   "audio_1_left": 0.0,
+   "audio_1_right": 0.0,
+   "audio_2_left": 0.0,
+   "audio_2_right": 0.0,
+   "video_1_r": 0.0,
+   "video_1_g": 0.0,
+   "video_1_b": 0.0,
+   "video_1_key": 0.0,
+   "video_2_r": 0.0,
+   "video_2_g": 0.0,
+   "video_2_b": 0.0,
+   "video_2_key": 0.0,
+   "select_audio": 0.0,
+   "select_video": 0.0,
+   "level_left": 1.0,
+   "level_right": 1.0,
+   "vu_reference": 0.5,
+   "vu_omega": 13.2,
+   "vu_damping": 0.8,
+   "needle_left": 0.0,
+   "needle_left_velocity": 0.0,
+   "needle_right": 0.0,
+   "needle_right_velocity": 0.0
+  },
   "scope": {
    "mode": 0.0,
    "phase": 0.0,
@@ -276,14 +307,23 @@
    "v_yoke_resistance": 2.0
   },
   "raster": {
-   "raster_pixel": 0.0,
-   "raster_line": 0.0,
-   "raster_video": 0.0,
-   "raster_pixels": 64.0,
-   "raster_lines": 48.0,
-   "raster_h_retrace": 8.0,
-   "raster_v_retrace": 4.0,
-   "raster_pixel_rate": 48000.0,
+   "raster_video_r": 0.0,
+   "raster_video_g": 0.0,
+   "raster_video_b": 0.0,
+   "raster_channel": 0.0,
+   "raster_z_r": 0.0,
+   "raster_z_g": 0.0,
+   "raster_z_b": 0.0,
+   "raster_sync_time": 0.0,
+   "raster_line_t": 0.0,
+   "raster_frame_t": 0.0,
+   "raster_trace_time": 0.0013333333333333333,
+   "raster_frame_trace": 0.072,
+   "raster_line_period": 0.00153,
+   "raster_frame_period": 0.07956,
+   "raster_h_flyback": 0.00016666666666666666,
+   "raster_v_flyback": 0.0045,
+   "raster_v_sync_min": 0.0005,
    "raster_scan": 1.0,
    "raster_x_input": 0.0,
    "raster_y_input": 0.0,
@@ -339,7 +379,22 @@
    "am_depth": 1.0,
    "fm_left": 0.0,
    "fm_right": 0.0,
-   "fm_depth": 0.5
+   "fm_depth": 0.5,
+   "video_r": 0.0,
+   "video_g": 0.0,
+   "video_b": 0.0,
+   "video_key": 0.0,
+   "video_pixel": 0.0,
+   "video_line": 0.0,
+   "video_picture_r": 0.0,
+   "video_picture_g": 0.0,
+   "video_picture_b": 0.0,
+   "video_picture_key": 0.0,
+   "video_pixels": 64.0,
+   "video_lines": 48.0,
+   "video_h_retrace": 8.0,
+   "video_v_retrace": 4.0,
+   "video_pixel_rate": 48000.0
   },
   "speaker_left": {
    "input": 0.0,
@@ -361,6 +416,111 @@
   }
  },
  "sockets": {
+  "receiver/av-receiver.audio_1_left": {
+   "placement": "receiver",
+   "column": "audio_1_left",
+   "flow": "in"
+  },
+  "receiver/av-receiver.audio_1_right": {
+   "placement": "receiver",
+   "column": "audio_1_right",
+   "flow": "in"
+  },
+  "receiver/av-receiver.audio_2_left": {
+   "placement": "receiver",
+   "column": "audio_2_left",
+   "flow": "in"
+  },
+  "receiver/av-receiver.audio_2_right": {
+   "placement": "receiver",
+   "column": "audio_2_right",
+   "flow": "in"
+  },
+  "receiver/av-receiver.rec_left": {
+   "placement": "receiver",
+   "column": "rec_left",
+   "flow": "out"
+  },
+  "receiver/av-receiver.rec_right": {
+   "placement": "receiver",
+   "column": "rec_right",
+   "flow": "out"
+  },
+  "receiver/av-receiver.pre_left": {
+   "placement": "receiver",
+   "column": "drive_left",
+   "flow": "out"
+  },
+  "receiver/av-receiver.pre_right": {
+   "placement": "receiver",
+   "column": "drive_right",
+   "flow": "out"
+  },
+  "receiver/av-receiver.video_1_r": {
+   "placement": "receiver",
+   "column": "video_1_r",
+   "flow": "in"
+  },
+  "receiver/av-receiver.video_1_g": {
+   "placement": "receiver",
+   "column": "video_1_g",
+   "flow": "in"
+  },
+  "receiver/av-receiver.video_1_b": {
+   "placement": "receiver",
+   "column": "video_1_b",
+   "flow": "in"
+  },
+  "receiver/av-receiver.video_1_key": {
+   "placement": "receiver",
+   "column": "video_1_key",
+   "flow": "in"
+  },
+  "receiver/av-receiver.video_2_r": {
+   "placement": "receiver",
+   "column": "video_2_r",
+   "flow": "in"
+  },
+  "receiver/av-receiver.video_2_g": {
+   "placement": "receiver",
+   "column": "video_2_g",
+   "flow": "in"
+  },
+  "receiver/av-receiver.video_2_b": {
+   "placement": "receiver",
+   "column": "video_2_b",
+   "flow": "in"
+  },
+  "receiver/av-receiver.video_2_key": {
+   "placement": "receiver",
+   "column": "video_2_key",
+   "flow": "in"
+  },
+  "receiver/av-receiver.video_output_r": {
+   "placement": "receiver",
+   "column": "video_output_r",
+   "flow": "out"
+  },
+  "receiver/av-receiver.video_output_g": {
+   "placement": "receiver",
+   "column": "video_output_g",
+   "flow": "out"
+  },
+  "receiver/av-receiver.video_output_b": {
+   "placement": "receiver",
+   "column": "video_output_b",
+   "flow": "out"
+  },
+  "receiver/av-receiver.video_output_key": {
+   "placement": "receiver",
+   "column": "video_output_key",
+   "flow": "out"
+  },
+  "receiver/av-receiver.y_output": {
+   "placement": "receiver",
+   "column": "video_y",
+   "flow": "out"
+  },
   "scope/chassis/crt-oscilloscope.z_axis_input": {
    "placement": "scope",
    "column": "z_axis",
@@ -419,6 +579,36 @@
   "raster/raster-source.sync_output": {
    "placement": "raster",
    "column": "raster_sync",
+   "flow": "out"
+  },
+  "raster/raster-source.video_r": {
+   "placement": "raster",
+   "column": "raster_video_r",
+   "flow": "in"
+  },
+  "raster/raster-source.video_g": {
+   "placement": "raster",
+   "column": "raster_video_g",
+   "flow": "in"
+  },
+  "raster/raster-source.video_b": {
+   "placement": "raster",
+   "column": "raster_video_b",
+   "flow": "in"
+  },
+  "raster/raster-source.z_r_output": {
+   "placement": "raster",
+   "column": "raster_z_r",
+   "flow": "out"
+  },
+  "raster/raster-source.z_g_output": {
+   "placement": "raster",
+   "column": "raster_z_g",
+   "flow": "out"
+  },
+  "raster/raster-source.z_b_output": {
+   "placement": "raster",
+   "column": "raster_z_b",
    "flow": "out"
   },
   "raster/raster-source.ref_input": {
@@ -531,6 +721,26 @@
    "column": "right",
    "flow": "out"
   },
+  "sampler/stereo-sampler.video_r_output": {
+   "placement": "sampler",
+   "column": "video_r",
+   "flow": "out"
+  },
+  "sampler/stereo-sampler.video_g_output": {
+   "placement": "sampler",
+   "column": "video_g",
+   "flow": "out"
+  },
+  "sampler/stereo-sampler.video_b_output": {
+   "placement": "sampler",
+   "column": "video_b",
+   "flow": "out"
+  },
+  "sampler/stereo-sampler.video_key_output": {
+   "placement": "sampler",
+   "column": "video_key",
+   "flow": "out"
+  },
   "sampler/stereo-sampler.am_left_input": {
    "placement": "sampler",
    "column": "am_left",
@@ -566,20 +776,6 @@
  },
  "lookups": [
   {
-   "placement": "raster",
-   "column": "raster_video",
-   "media": "frame_store",
-   "kind": "image",
-   "at": [
-    "raster_pixel",
-    "raster_line"
-   ],
-   "grid": [
-    "raster_pixels",
-    "raster_lines"
-   ]
-  },
-  {
    "placement": "sampler",
    "column": "left_sample",
    "media": "sample",
@@ -598,15 +794,69 @@
    "at": [
     "position_right"
    ]
+  },
+  {
+   "placement": "sampler",
+   "column": "video_picture_r",
+   "media": "frame_store",
+   "kind": "image",
+   "channel": 0,
+   "at": [
+    "video_pixel",
+    "video_line"
+   ],
+   "grid": [
+    "video_pixels",
+    "video_lines"
+   ]
+  },
+  {
+   "placement": "sampler",
+   "column": "video_picture_g",
+   "media": "frame_store",
+   "kind": "image",
+   "channel": 1,
+   "at": [
+    "video_pixel",
+    "video_line"
+   ],
+   "grid": [
+    "video_pixels",
+    "video_lines"
+   ]
+  },
+  {
+   "placement": "sampler",
+   "column": "video_picture_b",
+   "media": "frame_store",
+   "kind": "image",
+   "channel": 2,
+   "at": [
+    "video_pixel",
+    "video_line"
+   ],
+   "grid": [
+    "video_pixels",
+    "video_lines"
+   ]
+  },
+  {
+   "placement": "sampler",
+   "column": "video_picture_key",
+   "media": "frame_store",
+   "kind": "image",
+   "channel": 3,
+   "at": [
+    "video_pixel",
+    "video_line"
+   ],
+   "grid": [
+    "video_pixels",
+    "video_lines"
+   ]
   }
  ],
  "media": {
-  "raster/frame_store": {
-   "placement": "raster",
-   "setting": "frame_store",
-   "kind": "image",
-   "sets": {}
-  },
   "sampler/sample": {
    "placement": "sampler",
    "setting": "sample",
@@ -614,6 +864,12 @@
    "sets": {
     "length": "duration"
    }
+  },
+  "sampler/frame_store": {
+   "placement": "sampler",
+   "setting": "frame_store",
+   "kind": "image",
+   "sets": {}
   }
  },
  "previous": [
@@ -1991,6 +2247,168 @@
   }
  ],
  "compiled": {
+  "crt_amplifier.receiver": {
+   "stage": "receiver",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_amplifier.receiver.wasm",
+   "entry": "receiver",
+   "inputs": [
+    [
+     "audio_1_left",
+     0
+    ],
+    [
+     "audio_1_right",
+     8
+    ],
+    [
+     "audio_2_left",
+     16
+    ],
+    [
+     "audio_2_right",
+     24
+    ],
+    [
+     "dt",
+     32
+    ],
+    [
+     "level_left",
+     40
+    ],
+    [
+     "level_right",
+     48
+    ],
+    [
+     "needle_left",
+     56
+    ],
+    [
+     "needle_left_velocity",
+     64
+    ],
+    [
+     "needle_right",
+     72
+    ],
+    [
+     "needle_right_velocity",
+     80
+    ],
+    [
+     "select_audio",
+     88
+    ],
+    [
+     "select_video",
+     96
+    ],
+    [
+     "video_1_b",
+     104
+    ],
+    [
+     "video_1_g",
+     112
+    ],
+    [
+     "video_1_key",
+     120
+    ],
+    [
+     "video_1_r",
+     128
+    ],
+    [
+     "video_2_b",
+     136
+    ],
+    [
+     "video_2_g",
+     144
+    ],
+    [
+     "video_2_key",
+     152
+    ],
+    [
+     "video_2_r",
+     160
+    ],
+    [
+     "vu_damping",
+     168
+    ],
+    [
+     "vu_omega",
+     176
+    ],
+    [
+     "vu_reference",
+     184
+    ]
+   ],
+   "outputs": [
+    [
+     "rec_left",
+     192
+    ],
+    [
+     "drive_left",
+     200
+    ],
+    [
+     "needle_left_velocity_next",
+     208
+    ],
+    [
+     "needle_left_next",
+     216
+    ],
+    [
+     "rec_right",
+     224
+    ],
+    [
+     "drive_right",
+     232
+    ],
+    [
+     "needle_right_velocity_next",
+     240
+    ],
+    [
+     "needle_right_next",
+     248
+    ],
+    [
+     "video_output_r",
+     256
+    ],
+    [
+     "video_output_g",
+     264
+    ],
+    [
+     "video_output_b",
+     272
+    ],
+    [
+     "video_output_key",
+     280
+    ],
+    [
+     "video_y",
+     288
+    ]
+   ],
+   "bytes": 459189,
+   "sha256": "d71dfc1e2a6c6efb92d2aad4b74c13d5386c48c5c6d0b8cb6c3247403bc82f71",
+   "law": "laws/av-receiver/crt_amplifier.receiver.srepr"
+  },
   "crt_scope_board.crt_timebase": {
    "stage": "crt_timebase",
    "rows": "sample",
@@ -3139,102 +3557,142 @@
      0
     ],
     [
-     "raster_h_retrace",
+     "raster_channel",
      8
     ],
     [
-     "raster_line",
+     "raster_frame_period",
      16
     ],
     [
-     "raster_lines",
+     "raster_frame_t",
      24
     ],
     [
-     "raster_pixel",
+     "raster_frame_trace",
      32
     ],
     [
-     "raster_pixel_rate",
+     "raster_h_flyback",
      40
     ],
     [
-     "raster_pixels",
+     "raster_line_period",
      48
     ],
     [
-     "raster_scan",
+     "raster_line_t",
      56
     ],
     [
-     "raster_sync_level",
+     "raster_scan",
      64
     ],
     [
-     "raster_v_retrace",
+     "raster_sync_level",
      72
     ],
     [
-     "raster_video",
+     "raster_sync_time",
      80
     ],
     [
-     "raster_x_amplitude",
+     "raster_trace_time",
      88
     ],
     [
-     "raster_x_input",
+     "raster_v_flyback",
      96
     ],
     [
-     "raster_y_amplitude",
+     "raster_v_sync_min",
      104
     ],
     [
-     "raster_y_input",
+     "raster_video_b",
      112
     ],
     [
-     "raster_z_black",
+     "raster_video_g",
      120
     ],
     [
-     "raster_z_blank",
+     "raster_video_r",
      128
     ],
     [
-     "raster_z_white",
+     "raster_x_amplitude",
      136
+    ],
+    [
+     "raster_x_input",
+     144
+    ],
+    [
+     "raster_y_amplitude",
+     152
+    ],
+    [
+     "raster_y_input",
+     160
+    ],
+    [
+     "raster_z_black",
+     168
+    ],
+    [
+     "raster_z_blank",
+     176
+    ],
+    [
+     "raster_z_white",
+     184
     ]
    ],
    "outputs": [
     [
      "raster_x_next",
-     144
+     192
     ],
     [
      "raster_y_next",
-     152
+     200
     ],
     [
      "raster_z_next",
-     160
+     208
+    ],
+    [
+     "raster_z_r_next",
+     216
+    ],
+    [
+     "raster_z_g_next",
+     224
+    ],
+    [
+     "raster_z_b_next",
+     232
     ],
     [
      "raster_sync_next",
-     168
+     240
     ],
     [
-     "raster_pixel_next",
-     176
+     "raster_sync_time_next",
+     248
     ],
     [
-     "raster_line_next",
-     184
+     "raster_line_t_next",
+     256
+    ],
+    [
+     "raster_frame_t_next",
+     264
     ]
    ],
-   "bytes": 931,
-   "sha256": "933d4a9d728c36d69e32dad37cdca52eb0dd38a283fc38d4a203837eb084fb8e",
+   "bytes": 1927,
+   "sha256": "a16d797432de9caf832987edd6883830f0d1d2306c8414a625602e3936e4988f",
    "law": "laws/raster-source/crt_raster_source.raster_scan.srepr"
   },
   "crt_tone_source.oscillator": {
@@ -3411,28 +3869,96 @@
     [
      "right_sample",
      104
+    ],
+    [
+     "video_h_retrace",
+     112
+    ],
+    [
+     "video_line",
+     120
+    ],
+    [
+     "video_lines",
+     128
+    ],
+    [
+     "video_picture_b",
+     136
+    ],
+    [
+     "video_picture_g",
+     144
+    ],
+    [
+     "video_picture_key",
+     152
+    ],
+    [
+     "video_picture_r",
+     160
+    ],
+    [
+     "video_pixel",
+     168
+    ],
+    [
+     "video_pixel_rate",
+     176
+    ],
+    [
+     "video_pixels",
+     184
+    ],
+    [
+     "video_v_retrace",
+     192
     ]
    ],
    "outputs": [
     [
      "left_next",
-     112
+     200
     ],
     [
      "right_next",
-     120
+     208
     ],
     [
      "position_left_next",
-     128
+     216
     ],
     [
      "position_right_next",
-     136
+     224
+    ],
+    [
+     "video_r_next",
+     232
+    ],
+    [
+     "video_g_next",
+     240
+    ],
+    [
+     "video_b_next",
+     248
+    ],
+    [
+     "video_key_next",
+     256
+    ],
+    [
+     "video_pixel_next",
+     264
+    ],
+    [
+     "video_line_next",
+     272
     ]
    ],
-   "bytes": 635,
-   "sha256": "3cf82fa284ff14da6d349e26987231e23dd31c27a1a29cbc7560151abc886c74",
+   "bytes": 1198,
+   "sha256": "b7ac86885868efa1fec6be7f8c70809869629ff3b4fae0cd8df10b3364903250",
    "law": "laws/stereo-sampler/crt_sampler.sampler.srepr"
   },
   "crt_speaker.speaker": {
@@ -3499,7 +4025,7 @@
   }
  },
  "initial_media": {
-  "raster/frame_store": "media/test_card.png"
+  "sampler/frame_store": "media/test_card.png"
  },
  "compiler": {
   "repository": "turing",
@@ -3512,167 +4038,292 @@
   "canvas": "bench.canvas",
   "contacts": {
    "ab/ab-switch.in_a_1": [
-    4,
+    5,
     0
    ],
    "ab/ab-switch.in_a_2": [
-    4,
+    5,
     1
    ],
    "ab/ab-switch.in_b_1": [
-    4,
+    5,
     2
    ],
    "ab/ab-switch.in_b_2": [
-    4,
+    5,
     3
    ],
    "ab/ab-switch.out_1": [
-    4,
+    5,
     4
    ],
    "ab/ab-switch.out_2": [
-    4,
+    5,
     5
    ],
    "raster/raster-source.ref_input": [
-    1,
+    2,
     0
    ],
    "raster/raster-source.ref_output": [
-    1,
-    3
-   ],
-   "raster/raster-source.sync_output": [
-    1,
-    4
-   ],
-   "raster/raster-source.x_input": [
-    1,
-    1
-   ],
-   "raster/raster-source.x_output": [
-    1,
-    5
-   ],
-   "raster/raster-source.y_input": [
-    1,
-    2
-   ],
-   "raster/raster-source.y_output": [
-    1,
+    2,
     6
    ],
-   "raster/raster-source.z_output": [
-    1,
+   "raster/raster-source.sync_output": [
+    2,
     7
    ],
+   "raster/raster-source.video_b": [
+    2,
+    1
+   ],
+   "raster/raster-source.video_g": [
+    2,
+    2
+   ],
+   "raster/raster-source.video_r": [
+    2,
+    3
+   ],
+   "raster/raster-source.x_input": [
+    2,
+    4
+   ],
+   "raster/raster-source.x_output": [
+    2,
+    8
+   ],
+   "raster/raster-source.y_input": [
+    2,
+    5
+   ],
+   "raster/raster-source.y_output": [
+    2,
+    9
+   ],
+   "raster/raster-source.z_b_output": [
+    2,
+    10
+   ],
+   "raster/raster-source.z_g_output": [
+    2,
+    11
+   ],
+   "raster/raster-source.z_output": [
+    2,
+    12
+   ],
+   "raster/raster-source.z_r_output": [
+    2,
+    13
+   ],
+   "receiver/av-receiver.audio_1_left": [
+    0,
+    0
+   ],
+   "receiver/av-receiver.audio_1_right": [
+    0,
+    1
+   ],
+   "receiver/av-receiver.audio_2_left": [
+    0,
+    2
+   ],
+   "receiver/av-receiver.audio_2_right": [
+    0,
+    3
+   ],
+   "receiver/av-receiver.pre_left": [
+    0,
+    12
+   ],
+   "receiver/av-receiver.pre_right": [
+    0,
+    13
+   ],
+   "receiver/av-receiver.rec_left": [
+    0,
+    14
+   ],
+   "receiver/av-receiver.rec_right": [
+    0,
+    15
+   ],
+   "receiver/av-receiver.video_1_b": [
+    0,
+    4
+   ],
+   "receiver/av-receiver.video_1_g": [
+    0,
+    5
+   ],
+   "receiver/av-receiver.video_1_key": [
+    0,
+    6
+   ],
+   "receiver/av-receiver.video_1_r": [
+    0,
+    7
+   ],
+   "receiver/av-receiver.video_2_b": [
+    0,
+    8
+   ],
+   "receiver/av-receiver.video_2_g": [
+    0,
+    9
+   ],
+   "receiver/av-receiver.video_2_key": [
+    0,
+    10
+   ],
+   "receiver/av-receiver.video_2_r": [
+    0,
+    11
+   ],
+   "receiver/av-receiver.video_output_b": [
+    0,
+    16
+   ],
+   "receiver/av-receiver.video_output_g": [
+    0,
+    17
+   ],
+   "receiver/av-receiver.video_output_key": [
+    0,
+    18
+   ],
+   "receiver/av-receiver.video_output_r": [
+    0,
+    19
+   ],
+   "receiver/av-receiver.y_output": [
+    0,
+    20
+   ],
    "sampler/stereo-sampler.am_left_input": [
-    5,
-    0
-   ],
-   "sampler/stereo-sampler.am_right_input": [
-    5,
-    1
-   ],
-   "sampler/stereo-sampler.fm_left_input": [
-    5,
-    2
-   ],
-   "sampler/stereo-sampler.fm_right_input": [
-    5,
-    3
-   ],
-   "sampler/stereo-sampler.left_output": [
-    5,
-    4
-   ],
-   "sampler/stereo-sampler.right_output": [
-    5,
-    5
-   ],
-   "scope/chassis/crt-oscilloscope.x_preamp_output": [
-    0,
-    4
-   ],
-   "scope/chassis/crt-oscilloscope.y_preamp_output": [
-    0,
-    5
-   ],
-   "scope/chassis/crt-oscilloscope.z_axis_input": [
-    0,
-    0
-   ],
-   "scope/drive/scope_amplifier.ch1_jack": [
-    0,
-    1
-   ],
-   "scope/drive/scope_amplifier.ch2_jack": [
-    0,
-    2
-   ],
-   "scope/drive/scope_amplifier.ext_trigger_jack": [
-    0,
-    3
-   ],
-   "speaker_left/speaker-cabinet.input": [
     6,
     0
    ],
-   "speaker_right/speaker-cabinet.input": [
+   "sampler/stereo-sampler.am_right_input": [
+    6,
+    1
+   ],
+   "sampler/stereo-sampler.fm_left_input": [
+    6,
+    2
+   ],
+   "sampler/stereo-sampler.fm_right_input": [
+    6,
+    3
+   ],
+   "sampler/stereo-sampler.left_output": [
+    6,
+    4
+   ],
+   "sampler/stereo-sampler.right_output": [
+    6,
+    5
+   ],
+   "sampler/stereo-sampler.video_b_output": [
+    6,
+    6
+   ],
+   "sampler/stereo-sampler.video_g_output": [
+    6,
+    7
+   ],
+   "sampler/stereo-sampler.video_key_output": [
+    6,
+    8
+   ],
+   "sampler/stereo-sampler.video_r_output": [
+    6,
+    9
+   ],
+   "scope/chassis/crt-oscilloscope.x_preamp_output": [
+    1,
+    4
+   ],
+   "scope/chassis/crt-oscilloscope.y_preamp_output": [
+    1,
+    5
+   ],
+   "scope/chassis/crt-oscilloscope.z_axis_input": [
+    1,
+    0
+   ],
+   "scope/drive/scope_amplifier.ch1_jack": [
+    1,
+    1
+   ],
+   "scope/drive/scope_amplifier.ch2_jack": [
+    1,
+    2
+   ],
+   "scope/drive/scope_amplifier.ext_trigger_jack": [
+    1,
+    3
+   ],
+   "speaker_left/speaker-cabinet.input": [
     7,
     0
    ],
+   "speaker_right/speaker-cabinet.input": [
+    8,
+    0
+   ],
    "tone_ch1/tone-generator.am_input": [
-    2,
+    3,
     0
    ],
    "tone_ch1/tone-generator.fm_input": [
-    2,
+    3,
     1
    ],
    "tone_ch1/tone-generator.output": [
-    2,
+    3,
     3
    ],
    "tone_ch1/tone-generator.ref_input": [
-    2,
+    3,
     2
    ],
    "tone_ch1/tone-generator.ref_output": [
-    2,
+    3,
     4
    ],
    "tone_ch1/tone-generator.sync_output": [
-    2,
+    3,
     5
    ],
    "tone_ch2/tone-generator.am_input": [
-    3,
+    4,
     0
    ],
    "tone_ch2/tone-generator.fm_input": [
-    3,
+    4,
     1
    ],
    "tone_ch2/tone-generator.output": [
-    3,
+    4,
     3
    ],
    "tone_ch2/tone-generator.ref_input": [
-    3,
+    4,
     2
    ],
    "tone_ch2/tone-generator.ref_output": [
-    3,
+    4,
     4
    ],
    "tone_ch2/tone-generator.sync_output": [
-    3,
+    4,
     5
    ]
   },
   "modules": [
+   "receiver",
    "scope",
    "raster",
    "tone_ch1",
