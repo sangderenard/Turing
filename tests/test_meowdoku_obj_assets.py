@@ -24,6 +24,28 @@ def library(tmp_path):
     return obj_assets.Store(tmp_path / 'assets', accounts, SPECTRAL), alice, bob
 
 
+def test_coloured_mtl_terms_reach_private_asset_geometry(library):
+    store, alice, bob = library
+    obj = ('mtllib source.mtl\n'
+           'v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\n'
+           'usemtl coloured\nf 1 2 3\n'
+           'usemtl matte\nf 1 3 4\n')
+    mtl = ('newmtl matte\nKa 0.2 0.3 0.4\nKs 0 0 0\nNs 10\n'
+           'newmtl coloured\nKa 0.1 0.2 0.3\n'
+           'Kd 0.7 0.4 0.1\nKs 0.9 0.2 0.6\nNs 80\n')
+    digest = store.put({'name': 'Authored MTL', 'obj': obj, 'mtl': mtl}, alice)['digest']
+    geometry = store.get(digest, alice)['geometry']
+    names = geometry['material_names']
+    assert [names[index] for index in geometry['material_ids']] == ['coloured', 'matte']
+    assert geometry['material_terms'][names.index('coloured')]['ks'] == [0.9, 0.2, 0.6]
+    assert geometry['material_terms'][names.index('coloured')]['ka'] == [0.1, 0.2, 0.3]
+    assert geometry['material_terms'][names.index('matte')]['ks'] == [0.0, 0.0, 0.0]
+    assert geometry['material_terms'][names.index('matte')]['ns'] == 10.0
+    assert store.source(digest, alice, mtl=True) == mtl.encode()
+    with pytest.raises(obj_assets.AssetError):
+        store.get(digest, bob)
+
+
 def snapshot(store, owner):
     digest = store.put({'name': 'Triangle', 'obj': OBJ}, owner)['digest']
     asset = store.get(digest, owner)
@@ -210,3 +232,68 @@ def test_guest_public_source_and_photo_admission_without_asset_write(library, tm
         assets.publish(source, None, attribution='Guest replacement credit')
     assert exc.value.status == 403
     assert {p.name: p.read_bytes() for p in assets.directory.iterdir()} == before
+
+
+def test_catalogue_materials_match_javascript_and_refuse_unknown_names(library, tmp_path):
+    """studio-catalogue: each OBJ material name is a Studio catalogue material; Python and the JS builder agree."""
+    store, alice, _ = library
+    obj = ('mtllib parts.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\n'
+           'usemtl metal_aluminum\nf 1 2 3\nusemtl black_matte_paint\nf 1 3 4\n')
+    mtl = 'newmtl metal_aluminum\nKd 0.7 0.7 0.7\nnewmtl black_matte_paint\nKd 0.02 0.02 0.02\n'
+    digest = store.put({'name': 'Two parts', 'obj': obj, 'mtl': mtl}, alice)['digest']
+    asset = store.get(digest, alice)
+    index = {'metal_aluminum': 10, 'black_matte_paint': 38, 'glass': 0}
+    design = {'source_asset': digest, 'material_mode': 'studio-catalogue', 'shell': 'glass'}
+    ids = obj_assets.subject_ids(asset, design, index)
+    assert ids.tolist() == [10, 38]
+    packet = obj_assets.subject_packet(asset, ids)
+    path = tmp_path / 'asset.json'; path.write_text(json.dumps(asset))
+    script = """
+import fs from 'node:fs';
+import {registerObjAsset,importedObjectGeometry} from './examples/meowdoku/web/marble_imported_object.js';
+import {geometrySha256} from './examples/meowdoku/web/marble_object.js';
+const asset=registerObjAsset(JSON.parse(fs.readFileSync(process.argv[1],'utf8')));
+const index={metal_aluminum:10,black_matte_paint:38,glass:0};
+console.log(await geometrySha256(importedObjectGeometry({source_asset:asset.digest,material_mode:'studio-catalogue'},0,index)));
+try{importedObjectGeometry({source_asset:asset.digest,material_mode:'studio-catalogue'},0,{glass:0});console.log('accepted');}
+catch(error){console.log(error.message);}
+"""
+    result = subprocess.run(['node', '--input-type=module', '-e', script, str(path)], cwd=ROOT, check=True, capture_output=True, text=True, timeout=15)
+    digest_line, refusal = result.stdout.strip().splitlines()
+    assert digest_line == hashlib.sha256(packet.tobytes()).hexdigest()
+    assert 'not a Studio catalogue material' in refusal
+    with pytest.raises(obj_assets.AssetError, match='not Studio catalogue materials'):
+        obj_assets.subject_ids(asset, design, {'glass': 0})
+    with pytest.raises(obj_assets.AssetError):
+        obj_assets.subject_ids(asset, {**design, 'material_mode': 'mtl'}, index)
+
+
+def test_an_engine_toy_part_becomes_an_owned_obj_source(library, monkeypatch):
+    """POST /api/obj_assets {name, studio_part}: the server writes the machine with engine_toy's machine_obj."""
+    engine_toy = Path(os.environ.get('ENGINE_TOY_ROOT', ROOT.parent / 'engine_toy'))
+    if not (engine_toy / 'machine_obj.py').exists():
+        pytest.skip('engine_toy/machine_obj.py is not beside this checkout; set ENGINE_TOY_ROOT')
+    monkeypatch.setenv('ENGINE_TOY_ROOT', str(engine_toy))
+    store, alice, bob = library
+    digest = store.put({'name': 'Lab scope', 'studio_part': 'crt-oscilloscope', 'yaw_deg': 180}, alice)['digest']
+    geometry = store.get(digest, alice)['geometry']
+    assert 'metal_aluminum' in geometry['material_names'] and len(geometry['material_ids']) > 1000
+    assert store.source(digest, alice).startswith(b'mtllib crt-oscilloscope.mtl')
+    with pytest.raises(obj_assets.AssetError):
+        store.get(digest, bob)
+    with pytest.raises(obj_assets.AssetError, match='No such Studio part'):
+        store.put({'name': 'Nothing', 'studio_part': 'no-such-part'}, alice)
+    with pytest.raises(obj_assets.AssetError, match='yaw_deg'):
+        store.put({'name': 'Lab scope', 'studio_part': 'crt-oscilloscope', 'yaw_deg': float('nan')}, alice)
+    with pytest.raises(obj_assets.AssetError):
+        store.put({'name': 'Lab scope', 'studio_part': 'crt-oscilloscope', 'obj': 'v 0 0 0'}, alice)
+    # a machine page's regions: only for exactly this machine's OBJ, in that OBJ's box
+    sha = store.get(digest, alice, geometry=False)['source_sha256']
+    mapped = obj_assets.studio_part_regions({'studio_part': 'crt-oscilloscope', 'yaw_deg': 180}, sha)
+    roles = {r['role'] for r in mapped['regions']}
+    assert roles == {'control', 'label', 'jack', 'screen'}
+    lo, hi = mapped['obj_bounds_m']['min'], mapped['obj_bounds_m']['max']
+    assert all(lo[a] - 1e-6 <= p[a] <= hi[a] + 1e-6 for r in mapped['regions'] for p in r['points_m'] for a in range(3))
+    with pytest.raises(obj_assets.AssetError) as refused:
+        obj_assets.studio_part_regions({'studio_part': 'crt-oscilloscope', 'yaw_deg': 0}, sha)
+    assert refused.value.status == 409

@@ -9,6 +9,8 @@ import {defaultStudioTable, tableFloorDrop, studioTableFaces} from '../examples/
 import {studioRoomBounds} from '../examples/meowdoku/web/marble_room.js';
 import {studioPlacementWarnings} from '../examples/meowdoku/web/marble_table_lights.js';
 import {OBJECT_CENTER, photoCameraFromStudio, packMarblePhoto} from '../examples/meowdoku/web/marble_photo.js';
+import {PhotographicCameraBinding} from '../examples/meowdoku/web/marble_camera_binding.js';
+import {opticsPlacements,opticsPlacementCenter} from '../examples/meowdoku/web/marble_optics_station.js';
 import {buildMarbleObjectGeometry, geometrySha256, analyticSpheresForDesign, massFromSavedMarbleObject,
   verifySavedMarbleObject} from '../examples/meowdoku/web/marble_object.js';
 import {objectSnapshotKey} from '../examples/meowdoku/web/marble_object_snapshot.js';
@@ -37,6 +39,9 @@ const nodes={'radius-mm':{value:'10',setCustomValidity(v){this.validation=v;}},'
 let table=({...defaultStudioTable(),width:5.2,length:3,height:3.02,material:"marble_clear_glass",skirt:{enabled:false,material:"black_felt"}}),profile=state;
 const pbr=[.71,.82,.93,.04,0,1,1.52,.1,0,0,0,0,.12,.23,.34,.45];
 const context=vm.createContext({$:id=>nodes[id],OBJECT_CENTER,STUDIO_LIGHTS,ids:{marble_clear_glass:0},lightStandFacesForStudio:()=>[],
+  opticsStationState:()=>null,studioMarbleInWorld:()=>true,activeStudioObject:()=>null,activeStudioObjectId:'studio/subject',
+  opticsParts:new Map(),opticsPlacements,opticsPlacementCenter,studioBuilderLighting:()=>({}),
+  cameraEyeView:false,studioWalker:null,photographicCameraBinding:new PhotographicCameraBinding(),
   photo:{applyLensCamera:camera=>camera},
   defaultStudioScale,studioScaleTransform,studioFrameDistance,sliderFromRadius,defaultStudioTable,
   tableFloorDrop,studioTableFaces,studioRoomBounds,photoCameraFromStudio,
@@ -107,17 +112,32 @@ nodes['radius-mm'].dispatchEvent=event=>{assert.equal(event.type,'input');assert
 context.Event=class {constructor(type,options){this.type=type;Object.assign(this,options);}};
 context.radiusFromSlider=radiusFromSlider;context.canvas={clientWidth:400,clientHeight:800};
 context.liveRay={cameraChanged:()=>cameraChanges++};context.photo={applyLensCamera:camera=>camera,
-  lensFov:value=>value,lensMinimumFocus:()=>.001,focusLensAt:value=>{context.focusedAt=value;},status:message=>{context.photoStatus=message;}};
+  lensFov:value=>value,lensFocalLength:value=>.024/(2*Math.tan(value*Math.PI/360)),lensMinimumFocus:()=>.001,focusLensAt:value=>{context.focusedAt=value;},status:message=>{context.photoStatus=message;}};
 nodes['photo-camera']={value:'builtin'};
 nodes['studio-orbit-lock']={checked:false,addEventListener(){}};
 nodes['studio-camera-height']={value:'',addEventListener(){}};
-vm.runInContext(source.slice(source.indexOf('  $("marble-scale-slider").addEventListener'),source.indexOf('  for(const field of ["paint-a-color"')),context);
+vm.runInContext(source.slice(source.indexOf('  $("marble-scale-slider").addEventListener'),source.indexOf('  $("photo-focus-target")?.addEventListener')),context);
+vm.runInContext(source.slice(source.indexOf('  $("frame-marble").addEventListener'),source.indexOf('  for(const field of ["paint-a-color"')),context);
 nodes['marble-scale-slider'].value=String(sliderFromRadius(25));sliderEvents[0]();
 assert.equal(nodes['radius-mm'].value,'25');assert.equal(radiusInputs,1,'Slider emits the same actual radius edit used by autosave');
 const priorTarget=copy(context.studioOrbitTarget),priorDistance=context.distance;frameEvents[0]();
 assert.equal(cameraChanges,1);near(context.studioOrbitTarget[1],studioScaleTransform(state,25,true).subjectCenter[1]);assert(context.distance>priorDistance);
 context.studioOrbitTarget=priorTarget;context.distance=priorDistance;
 const originalScene=run('sceneForPhoto()'),originalCamera=run('studioPhotoCamera()');
+const photoOptic={vertices:Float64Array.from([-.02,0,-.01,.02,0,-.01,.02,.04,.01,-.02,.04,.01]),ports:[]};
+const photoStation={version:1,bench:false,parts:[{id:'optic-1',part:'test-optic',enabled:true,
+  support:'table',mount:null,x:.2,z:.3,yaw:0,level:1}]};
+context.opticsParts.set('test-optic',photoOptic);
+context.studioBuilderLighting=()=>({opticsStation:photoStation,table,controls:{'room-scale':3}});
+context.activeStudioObjectId='studio/optics/optic-1';
+const activeCamera=run('studioPhotoCamera()');
+const activePlaced=opticsPlacements(photoStation,context.opticsParts,
+  {bounds:studioRoomBounds(3,tableFloorDrop(table)),table,unitM:.01})[0];
+const activeCenter=opticsPlacementCenter(activePlaced).map((v,i)=>OBJECT_CENTER[i]+v*.01);
+assert.deepEqual(activeCamera.camera.target_m,activeCenter,'Linked photo aims at the active placed Machine mesh');
+near(Math.hypot(...activeCamera.camera.eye_m.map((v,i)=>v-activeCenter[i])),
+  Math.hypot(...originalCamera.camera.eye_m.map((v,i)=>v-originalCamera.camera.target_m[i])));
+context.activeStudioObjectId='studio/subject';
 const design={seed:17,'base-shape':'marble',kind:'clear',shell:'glass',eye:'glass',accent:'glass',
   'confetti-material':'glass','mark-material':'glass',coverage:0,'band-count':0,'bubble-count':2,
   width:28,length:75,curve:18,strands:3,thickness:35,twist:90,tip:135,flare:18,phase:0,

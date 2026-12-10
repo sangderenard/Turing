@@ -19,6 +19,12 @@ The exact/inexact split is a policy boundary, not an implementation detail:
   be opted into, so their numeric consequence is a measured delta rather than
   a silent default.
 
+Also inexact: a larger half-integer exponent, ``x**(k + 1/2)`` -> ``Sqrt(x)``
+times ``k`` multiplications by ``x``, through one exact ``Abs`` (so ``-0.0``
+gives pow's ``+0``/``+inf``), and ``Div(1, ...)`` when negative, up to
+``|k + 1/2| = 19/2``. At ``x = -inf`` it gives NaN where pow gives ``+inf``/``+0``,
+as ``Sqrt(-inf)`` does for ``x**0.5``: the same accepted precedent.
+
 ``x**1``, ``x**0`` and integer exponents beyond ``2`` are deliberately absent:
 ``x**1`` does not occur in any measured workload and needs use-rewriting,
 ``x**0`` differs at ``NaN``, and ``x**3`` as ``x*x*x`` rounds twice where a
@@ -40,6 +46,21 @@ _POW = ("Pow", "pow")
 _EXACT_EXPONENTS = (2.0, -1.0)
 # Exponents whose reduction changes bits; opt-in only (see module docstring).
 _INEXACT_EXPONENTS = (0.5, -0.5, -2.0)
+# Larger half-integer exponents, also opt-in: x**(k + 1/2) -> Sqrt(x) times k
+# multiplications by x, and its reciprocal for a negative exponent. Up to
+# |exponent| 19/2, the largest a measured law produces (a series in
+# s/sqrt(2(1+c)) to the ninth power, inlined, engine_toy crt_scope_law).
+_MAX_HALF_INTEGER_EXPONENT = 9.5
+# Whole-number exponents spelled as multiplication under ``whole_powers``:
+# the scalar Wasm lane's own bound (``ssa_wasm_backend._MAX_UNROLLED_POWER``).
+_MAX_UNROLLED_POWER = 8
+
+
+def _half_integer(exponent) -> bool:
+    """True for +-3/2, +-5/2, ... up to _MAX_HALF_INTEGER_EXPONENT."""
+    doubled = 2.0 * float(exponent)
+    return (doubled.is_integer() and int(doubled) % 2 == 1
+            and 1.5 <= abs(exponent) <= _MAX_HALF_INTEGER_EXPONENT)
 
 
 def _module_watermark(functions) -> int:
@@ -76,7 +97,9 @@ def _constant_value(instruction) -> float | None:
     return float(payload)
 
 
-def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict:
+def reduce_constant_exponent_pow(
+    functions, inexact: bool | None = None, *, whole_powers: bool = False,
+) -> dict:
     """Rewrite ``Pow(x, Const c)`` to cheaper exact primitives, in place.
 
     ``functions`` is a mapping of name -> repository SSA ``Function``.
@@ -85,6 +108,11 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
     ``TURING_POW_INEXACT`` variable as an override), so no flag threads
     through the compile entry points. Returns a count per rewrite kind, for
     logging and for tests.
+
+    ``whole_powers`` (with ``inexact``) also spells a whole-number exponent
+    ``3 <= |n| <= _MAX_UNROLLED_POWER`` as left-to-right multiplication (and
+    1 over it for a negative one), as the scalar Wasm lane spells it; one
+    rounding per multiply instead of the correctly rounded pow core.
     """
 
     if inexact is None:
@@ -106,7 +134,8 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
             dtype="float64", shape=(), stage=PRECISION_IDENTITIES,
         ), dtype="float64")
 
-    counts = {"pow_to_mul": 0, "pow_to_reciprocal": 0, "pow_to_sqrt": 0}
+    counts = {"pow_to_mul": 0, "pow_to_reciprocal": 0, "pow_to_sqrt": 0, "pow_half_integer": 0,
+              "pow_whole": 0}
 
     for function in functions.values():
         # Exponent constants live in the same function as their Pow; ids are
@@ -154,12 +183,78 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
                     and instruction.res is not None
                 ):
                     exponent = constants.get(int(instruction.args[1].id))
-                if exponent is None or exponent not in allowed:
+                whole = (
+                    whole_powers and inexact and exponent is not None
+                    and float(exponent).is_integer()
+                    and 3 <= abs(int(exponent)) <= _MAX_UNROLLED_POWER
+                )
+                if exponent is None or not (
+                    exponent in allowed or whole
+                    or (inexact and _half_integer(exponent))
+                ):
                     rewritten.append(instruction)
                     continue
 
                 base = instruction.args[0]
                 attributes = stripped(instruction)
+                if whole:
+                    # Program: the CRT optics law's x**4, x**6, b**3 as
+                    # AbstractTensor ops under deploy (2026-12-09). Wrong
+                    # record: each became the 2-limb pow core, inlined per
+                    # element: a 2.2 MB batch module (Math.pow's: 12 KB) that
+                    # V8 refuses ("local count too large"). Rule (owner:
+                    # option 1): a whole-number power is repeated
+                    # multiplication, left to right, as the scalar Wasm lane
+                    # spells it (``ssa_wasm_backend._MAX_UNROLLED_POWER``).
+                    value = base
+                    steps = abs(int(exponent)) - 1
+                    for step in range(steps):
+                        if step == steps - 1 and exponent > 0:
+                            rewritten.append(dataclasses.replace(
+                                instruction, op="Mul", args=[value, base],
+                                attributes=attributes))
+                            break
+                        product = fresh(function, value, base)
+                        rewritten.append(Instr("Mul", [value, base], product,
+                                               attributes=dict(attributes)))
+                        value = product
+                    if exponent < 0:
+                        rewritten.append(dataclasses.replace(
+                            instruction, op="Div", args=[unit(base), value],
+                            attributes=attributes))
+                    counts["pow_whole"] += 1
+                    continue
+                if exponent not in allowed:
+                    # x**(k + 1/2) = Sqrt(x) * x * ... * x (k times); a
+                    # negative exponent is 1 over that. One square root and
+                    # k + 1 roundings, where the signal-core pow would run
+                    # an exp and a log.
+                    #
+                    # The product is taken through one Abs. Program:
+                    # ``x**2.5`` and ``x**-2.5`` at ``x = -0.0`` (review
+                    # 31410430). Wrong value: Sqrt(-0) is -0 and every Mul
+                    # by -0 flips the zero's sign, so an even k gave -0.0
+                    # for pow's +0.0 and, negated, 1/-0 = -inf for pow's
+                    # +inf. Rule: the true value is >= 0 or NaN, Abs is
+                    # exact and keeps NaN, so Abs restores pow's sign at
+                    # zero without moving the ulp bound.
+                    whole = int(abs(exponent) - 0.5)
+                    value = fresh(function, base)
+                    rewritten.append(Instr("Sqrt", [base], value, attributes=dict(attributes)))
+                    for _step in range(whole):
+                        product = fresh(function, value, base)
+                        rewritten.append(Instr("Mul", [value, base], product, attributes=dict(attributes)))
+                        value = product
+                    if exponent > 0:
+                        rewritten.append(dataclasses.replace(
+                            instruction, op="Abs", args=[value], attributes=attributes))
+                    else:
+                        magnitude = fresh(function, value)
+                        rewritten.append(Instr("Abs", [value], magnitude, attributes=dict(attributes)))
+                        rewritten.append(dataclasses.replace(
+                            instruction, op="Div", args=[unit(base), magnitude], attributes=attributes))
+                    counts["pow_half_integer"] += 1
+                    continue
                 if exponent == 2.0:
                     rewritten.append(dataclasses.replace(
                         instruction, op="Mul", args=[base, base],
@@ -546,8 +641,9 @@ def _exp_signal_core(emitter, instruction):
 
     from .native_faults import FLOAT_MATH_RANGE
 
-    source = emitter.expanded(instruction.args[0], 2)
-    result = emitter.exp_expansion(source, 2)
+    width = emitter.core_width
+    source = emitter.expanded(instruction.args[0], width)
+    result = emitter.exp_expansion(source, width)
     return result, ((
         emitter.exp_overflow_predicate(source, result),
         FLOAT_MATH_RANGE, "math_exp_overflow",
@@ -559,8 +655,9 @@ def _log_signal_core(emitter, instruction):
 
     from .native_faults import FLOAT_MATH_DOMAIN
 
-    source = emitter.expanded(instruction.args[0], 2)
-    return emitter.log_expansion(source, 2), ((
+    width = emitter.core_width
+    source = emitter.expanded(instruction.args[0], width)
+    return emitter.log_expansion(source, width), ((
         emitter.log_domain_predicate(source),
         FLOAT_MATH_DOMAIN, "math_log_domain",
     ),)
@@ -793,9 +890,19 @@ def scalarize_elementwise_transcendentals(function, block_name, index):
         return created
 
     def mint(dtype: str) -> SSAValue:
+        # Program: the CRT texel core's ``t.exp()`` loop on the Wasm module
+        # lane (2026-12-09). Wrong record: the element ``Load`` was minted
+        # with no physical fields, and that lane spells a load only into a
+        # value whose posted physical dtype matches the pointer's element.
+        # Rule: each scalar the loop mints declares its element dtype as its
+        # physical one (``_declared_physical_dtype``), as other mints of
+        # storage-typed scalars do; an address (``ptr``) declares none.
+        from .precompile_to_ssa import _declared_physical_dtype
+
         return SSAValue(mint_ssa_value(
             function, PRECISION_IDENTITY_VALUE, (call.res,),
             dtype=dtype, shape=(), stage=PRECISION_IDENTITIES,
+            physical=None if dtype == "ptr" else _declared_physical_dtype(dtype),
         ), dtype=dtype, shape=())
 
     lowered = {"lowered_from": f"elementwise.{name}"}
@@ -888,7 +995,7 @@ def scalarize_elementwise_transcendentals(function, block_name, index):
 
 
 def lower_transcendentals_to_signal_cores(
-    functions, *, mode=None, instruction_filter=None,
+    functions, *, mode=None, instruction_filter=None, core_width: int = 2,
 ) -> dict:
     """Route scalar float64 ``math`` transcendentals through the signal cores.
 
@@ -919,6 +1026,12 @@ def lower_transcendentals_to_signal_cores(
     its instruction set cannot spell. Selected ops use this same core and
     fault lowering; unselected ops retain their original identities.
 
+    ``core_width`` is the limb count ``exp`` and ``log`` compute at. 2
+    (the default) is correctly rounded. 1 is faithful -- within about one
+    and a half ulp, measured -- for a contract that licenses inexact
+    identities (``WorkContract.inexact_identities``); the other cores
+    keep 2.
+
     ``backend_intrinsic`` (the ``compute`` mode) rewrites nothing: each
     backend spells the op with its own math library (C libm, ``llvm.*`` or
     libm calls, gfortran intrinsics), scalar or elementwise.  The receipt
@@ -933,6 +1046,11 @@ def lower_transcendentals_to_signal_cores(
     from .ssa_record_return_state import function_scope_of, identity_cells
     from ..transmogrifier.ssa import BasicBlock
 
+    if core_width not in (1, 2):
+        raise ValueError(
+            f"core_width {core_width!r}: exp and log are built at 1 limb "
+            "(faithful) or 2 (correctly rounded)"
+        )
     policy = transcendental_policy(mode)
     receipt = {
         "policy": policy, "lowered": {}, "elementwise": {}, "left_native": {},
@@ -972,6 +1090,7 @@ def lower_transcendentals_to_signal_cores(
         emitted: list = []
         emitter = WideExpansionEmitter(
             function, emitted, two_product_flavor=flavor,
+            core_width=core_width,
         )
         answer = (
             method(emitter, call) if callable(method)
@@ -1122,6 +1241,17 @@ def lower_transcendentals_to_signal_cores(
                 str(function.name), {},
             )
             counted[elementwise] = counted.get(elementwise, 0) + 1
+        if str(function.name) in receipt["elementwise"]:
+            # Program: the CRT optics law's ``b**2``, ``x**4``,
+            # ``I**Rational(3, 2)`` as AbstractTensor ops under deploy
+            # (2026-12-09). Wrong record: once scalarized here, each was
+            # sent straight to the general pow core, though the shell lowers
+            # a scalar ``Pow`` by a constant through
+            # ``reduce_constant_exponent_pow`` first. Rule: the element ops
+            # take the same reductions, in the same order, before the cores.
+            reduce_constant_exponent_pow(
+                {function.name: function}, whole_powers=True,
+            )
         while True:
             site = next(
                 (
@@ -1817,7 +1947,11 @@ def carry_precision_through_ssa(functions) -> int:
     from .concordance_declarations import (
         PRECISION_CARRY, PRECISION_CHANNEL_SHAPE,
     )
-    from .identity_concordance import Derived, Mode, current_identity_book
+    from .identity_concordance import (
+        Derived, Mode, SHAPE_STATE_PAGE,
+        concordant_shape_transformation_state, current_identity_book,
+        shape_scope_of,
+    )
     from .ssa_record_return_state import identity_cells
 
     book = current_identity_book()
@@ -1856,6 +1990,26 @@ def carry_precision_through_ssa(functions) -> int:
         if resolved in _NARROW_LIMB_ELEMENTS and value.dtype != resolved:
             value.dtype = resolved
         existing = tuple(value.shape or ())
+        shape_row = (shape_scope_of(function), int(value.id))
+        shape_state = concordant_shape_transformation_state(
+            shape_row[0], shape_row[1], book=book,
+        )
+        shape_source = None
+        if not existing and shape_state is not None:
+            extents, _dtype, rank, metadata_state, _row_shape = shape_state
+            # The source graph already settled this value as a static span,
+            # but its SSA occurrence still has provisional shape (). The
+            # channel writer must carry that settled extent: otherwise
+            # collapse books () while its two limbs are (1,) and LLVM
+            # correctly refuses the non-broadcast Add.
+            if (
+                metadata_state == "static"
+                and extents
+                and rank == len(extents)
+                and (value.accounting or {}).get("program_abi_storage") != "reference"
+            ):
+                existing = tuple(extents)
+                shape_source = book.latest_ref(SHAPE_STATE_PAGE, shape_row)
         # ``limbs_of`` above is the idempotence fact.  Extent equality is
         # not: a logical vector may naturally have length equal to its limb
         # width.  Treating `(2,)` as though it already contained the channel
@@ -1878,6 +2032,7 @@ def carry_precision_through_ssa(functions) -> int:
             PRECISION_CHANNEL_SHAPE, row, proposed, stage=PRECISION_CARRY,
             provenance=Derived(tuple(dict.fromkeys((
                 *identity_cells(function, value, *instruction.args),
+                *((shape_source,) if shape_source is not None else ()),
                 *_source_precision_fact_cells(
                     book, function, value, *instruction.args,
                 ),
@@ -2735,6 +2890,55 @@ def two_product_flavor_scope(flavor: str):
         _ACTIVE_TWO_PRODUCT_FLAVOR = held
 
 
+#: How the 1-limb exp core builds ``2**k``: ``"bits"`` -- two factors from
+#: their exponent bits (``FpToSi`` + ``BitCast``, ``power_of_two_bit_factors``)
+#: -- or ``"ladder"`` -- the compare/select ladder
+#: (``power_of_two_factors``), for a lane that holds every value as a double
+#: and spells no integer word (the scalar Wasm lane). Same exact factors
+#: either way; only the instruction count differs.
+POWER_OF_TWO_SPELLINGS = ("bits", "ladder")
+_ACTIVE_POWER_OF_TWO_SPELLING = "bits"
+
+
+def active_power_of_two_spelling() -> str:
+    return _ACTIVE_POWER_OF_TWO_SPELLING
+
+
+@_contextlib.contextmanager
+def power_of_two_spelling_scope(spelling: str):
+    """Lower every exp core built inside this scope with ``spelling``."""
+
+    global _ACTIVE_POWER_OF_TWO_SPELLING
+    if spelling not in POWER_OF_TWO_SPELLINGS:
+        raise ValueError(
+            f"unknown power-of-two spelling {spelling!r}; "
+            f"expected one of {POWER_OF_TWO_SPELLINGS}"
+        )
+    held = _ACTIVE_POWER_OF_TWO_SPELLING
+    _ACTIVE_POWER_OF_TWO_SPELLING = str(spelling)
+    try:
+        yield
+    finally:
+        _ACTIVE_POWER_OF_TWO_SPELLING = held
+
+
+@_functools.lru_cache(maxsize=None)
+def _ln2_cody_waite() -> tuple[float, float]:
+    """``(hi, lo)``: ln(2) as a 42-significant-bit head and the double
+    nearest the rest, both from ``signal_symbolic``'s exact rational, so
+    ``k * hi`` is exact for every ``|k| < 2**11`` (the 1-limb exp's ``k``
+    lies in [-1077, 1025])."""
+
+    from fractions import Fraction
+
+    from ..common.tensors.signal_symbolic import constant_rational
+
+    value = constant_rational("ln2", 40)
+    quantum = Fraction(1, 2 ** 43)      # ln2 in [1/2, 1): 42 significant bits
+    high = Fraction(round(value / quantum)) * quantum
+    return float(high), float(value - high)
+
+
 def _veltkamp_constant(element) -> float:
     """The splitting constant for a limb element.
 
@@ -2932,6 +3136,14 @@ def precision_section_contracts(
         # core is materialised into individual SSA operations below.
         PRECISION_SINGULAR_NAMES["Exp"],
         PRECISION_SINGULAR_NAMES["Log"],
+        # The other wide functions are the same proof cores and identities.
+        *(
+            PRECISION_SINGULAR_NAMES[operation]
+            for operation in (
+                "Sin", "Cos", "Tan", "Sinh", "Cosh", "Tanh", "Atan",
+                "Expm1", "Log1p",
+            )
+        ),
     } if two_product_flavor == "fma" else set()
     contracts: list[PrecisionSectionContract] = []
 
@@ -3076,7 +3288,7 @@ class WideExpansionEmitter:
     def __init__(
         self, function, emitted: list, *, two_product_flavor: str = "fma",
         limbs: dict | None = None, known_scalar_ids: set | None = None,
-        element=None,
+        element=None, core_width: int = 2,
     ) -> None:
         if two_product_flavor not in TWO_PRODUCT_FLAVORS:
             raise ValueError(
@@ -3095,6 +3307,9 @@ class WideExpansionEmitter:
         self.function = function
         self.emitted = emitted
         self.two_product_flavor = two_product_flavor
+        # The limb count the exp/log routes compute at (see
+        # ``lower_transcendentals_to_signal_cores``).
+        self.core_width = int(core_width)
         self.limbs = {} if limbs is None else limbs
         self.known_scalar_ids = (
             set() if known_scalar_ids is None else known_scalar_ids
@@ -3115,7 +3330,37 @@ class WideExpansionEmitter:
 
     # -- value and instruction minting --------------------------------------
 
-    def fresh(self, like, extent_like=None):
+    def _physical_of(self, operands, shape, dtype=None):
+        """The physical storage an elementwise result of ``operands`` has:
+        a span of the widest operand rank when any operand is a posted span
+        (a limb lane of a span is a span), a scalar when every operand is a
+        posted scalar, else no declaration."""
+
+        from .ssa_record_return_state import posted_ssa_value_fact
+
+        facts = [
+            posted_ssa_value_fact(self.function, int(value.id))
+            for value in operands
+        ]
+        spans = [
+            fact.rank for fact in facts
+            if fact is not None and fact.storage == "span"
+            and isinstance(fact.rank, int) and fact.rank > 0
+        ]
+        if spans:
+            rank = max(spans)
+            if len(tuple(shape)) != rank:
+                return None
+            return {"storage": "span", "rank": rank, "arena": False, "device": None,
+                    **({"physical_dtype": str(dtype)} if dtype else {})}
+        if facts and all(
+            fact is not None and fact.storage == "scalar" for fact in facts
+        ) and not tuple(shape):
+            return {"storage": "scalar", "rank": 0, "arena": False, "device": None,
+                    **({"physical_dtype": str(dtype)} if dtype else {})}
+        return None
+
+    def fresh(self, like, extent_like=None, operands=None):
         declared = self.element
         extent_like = like if extent_like is None else extent_like
         like_dtype = str(like.dtype or "")
@@ -3157,12 +3402,20 @@ class WideExpansionEmitter:
         ):
             logical_shape = logical_shape[:-1]
         # Minted through the book from the cells of the value it is
-        # shaped like and the one whose extent it carries.
+        # shaped like and the one whose extent it carries. A limb lane of a
+        # span IS a span of the same rank (and of a scalar, a scalar): the
+        # physical storage is the extent source's posted fact, declared at
+        # the mint so no elementwise consumer reads a span operand beside a
+        # result with no storage.
+        physical = self._physical_of(
+            tuple(operands) if operands is not None else (extent_like,),
+            logical_shape, dtype,
+        )
         value = SSAValue(
             self._mint(
                 self.function, self._limb_kind, (like, extent_like),
                 dtype=dtype, shape=logical_shape,
-                stage=self._stage,
+                stage=self._stage, physical=physical,
             ),
             dtype=dtype,
             shape=logical_shape,
@@ -3205,11 +3458,18 @@ class WideExpansionEmitter:
                 bool(shape),
             )
 
-        extent_like = max(
-            tuple(args) or (like,),
-            key=extent_strength,
+        # A Select's mask decides which arm wins; its data extents come
+        # from a span arm when one exists. Taking the first operand made
+        # wide Select results inherit a comparison's bool mask as their
+        # extent source, whose chain has no public data-span origin.
+        arm_sources = tuple(args[1:]) if op == "Select" else ()
+        extent_sources = (
+            arm_sources
+            if arm_sources and any(extent_strength(arm)[0] > 0 for arm in arm_sources)
+            else tuple(args) or (like,)
         )
-        result = self.fresh(like, extent_like)
+        extent_like = max(extent_sources, key=extent_strength)
+        result = self.fresh(like, extent_like, operands=tuple(args) or (like,))
         self.emitted.append(Instr(op, list(args), result, attributes={
             PRECISION_SECTION_ATTRIBUTE: True,
             "lowered_from": "precision",
@@ -3352,9 +3612,17 @@ class WideExpansionEmitter:
         return kept
 
     def add_expansions(self, left, right, width: int):
+        if int(width) == 1 and len(left) == 1 and len(right) == 1:
+            # renormalise([a, b], 1) is two_sum(a, b) and then s + e, which
+            # is s = fl(a + b) again: the plain add is the same double.
+            return [self.put("Add", (left[0], right[0]), left[0])]
         return self.renormalise([*left, *right], width)
 
     def multiply_expansions(self, left, right, width: int):
+        if int(width) == 1 and len(left) == 1 and len(right) == 1:
+            # two_product's residual is at most half an ulp of p = fl(a*b),
+            # so renormalising (p, e) to one limb gives p: the plain multiply.
+            return [self.put("Mul", (left[0], right[0]), left[0])]
         products = []
         for left_limb in left:
             for right_limb in right:
@@ -3540,6 +3808,76 @@ class WideExpansionEmitter:
             value = self.put("Mul", (value, factor), value)
         return value
 
+    def reinterpret(self, op: str, value, dtype: str, attributes):
+        """One scalar conversion ``op`` of ``value`` into ``dtype``."""
+
+        shape = tuple(
+            (value.accounting or {}).get("precision_logical_shape")
+            or tuple(value.shape or ())
+        )
+        result = SSAValue(
+            self._mint(
+                self.function, self._limb_kind, (value,),
+                dtype=dtype, shape=shape, stage=self._stage,
+                physical=self._physical_of((value,), shape, dtype),
+            ),
+            dtype=dtype, shape=shape, device=value.device,
+            accounting={"precision_extent_source_id": int(value.id)},
+        )
+        self.emitted.append(Instr(op, [value], result, attributes={
+            **dict(attributes),
+            PRECISION_SECTION_ATTRIBUTE: True,
+            "lowered_from": "precision.reinterpret",
+        }))
+        return result
+
+    def power_of_two_bit_factors(self, count, like):
+        """Two exact factors whose product is ``2**count``, from exponent bits.
+
+        Program: the CRT texel core's four exps a row under deploy on the
+        Wasm module lane (2026-12-09). Wrong record: ``power_of_two_factors``
+        spent 11 compare/select/subtract steps per element building
+        ``2**k``, about 11 of the 1-limb exp core's 30 ns (``Math.exp``:
+        5.6 ns). Rule: ``count`` is an integer-valued float with
+        ``|count| <= 2044``. It is split as ``h = nearest(count/2)`` (the
+        shifter) and ``count - h``, both in ``[-1022, 1022]`` and of one
+        sign, so each ``2**m`` is a normal double whose bits are exactly
+        ``(m + 1023) * 2**52``: that product is an exact float, converted
+        to int64 and reinterpreted. A value multiplied by the two in turn
+        is exact while it stays normal and rounds once when the second
+        leaves the range, as the ladder's factors do.
+        """
+
+        from ..common.tensors.signal_symbolic import INTEGER_SHIFTER
+
+        put = self.put
+        constant = self.scalar_constant
+        # A NaN count (exp of NaN) takes factors of 1: converting NaN to an
+        # integer traps in Wasm (``i64.trunc_f64_s``) and is undefined in C
+        # and LLVM. The value being scaled is NaN already and stays NaN.
+        # Measured: the CRT optics core trapped on a NaN row (2026-12-09).
+        count = self.select(
+            self.compare("Eq", count, count), count, constant(0.0, like),
+        )
+        shifter = constant(INTEGER_SHIFTER, like)
+        half = put("Sub", (put("Add", (
+            put("Mul", (count, constant(0.5, like)), count), shifter,
+        ), count), shifter), count)
+        rest = put("Sub", (count, half), count)
+        bias = constant(1023.0, like)
+        mantissa_bits = constant(2.0 ** 52, like)
+        factors = []
+        for exponent in (half, rest):
+            bits = put("Mul", (put("Add", (exponent, bias), exponent),
+                               mantissa_bits), exponent)
+            word = self.reinterpret(
+                "FpToSi", bits, "int64", {"llvm_opcode": "fptosi"},
+            )
+            factors.append(self.reinterpret(
+                "BitCast", word, str(like.dtype), {"llvm_opcode": "bitcast"},
+            ))
+        return factors
+
     def binade(self, collapsed):
         """``(e, factors)`` with ``collapsed * 2**-e`` in ``[0.75, 1.5)``.
 
@@ -3602,6 +3940,9 @@ class WideExpansionEmitter:
     def exp_expansion(self, source, width: int):
         """exp by Cody-Waite ln(2) reduction, the proof core, exact rescale.
 
+        At ``width`` 1 the result is faithful, not correctly rounded: see
+        ``_exp_one_limb``.
+
         ``k = nearest(x / ln2)`` on the collapsed value (clamped to
         ``[-746, 710]``, beyond which exp is 0 or inf), ``r = x - k*ln2``
         with ``ln2`` as ``constant_limbs`` limbs, ``exp(r)`` from the proof
@@ -3618,6 +3959,8 @@ class WideExpansionEmitter:
             INTEGER_SHIFTER, constant_limbs,
         )
 
+        if int(width) == 1:
+            return self._exp_one_limb(self.sum_expansion(source))
         put = self.put
         constant = self.scalar_constant
         collapsed = self.sum_expansion(source)
@@ -3736,6 +4079,205 @@ class WideExpansionEmitter:
             for index, limb in enumerate(result)
         ]
 
+    def _exp_one_limb(self, x):
+        """exp of one double at one limb: faithful.
+
+        ``k`` by the shifter, then the Cody-Waite reduction
+        ``r = (x - k*ln2_hi) - k*ln2_lo``: ``ln2_hi`` is ln(2) rounded to 42
+        significant bits (``_ln2_cody_waite``), so ``k*ln2_hi`` is exact for
+        ``|k| <= 1077`` and ``x - k*ln2_hi`` is exact by Sterbenz (``x`` lies
+        within ln2/2 of ``k*ln2``); only ``k*ln2_lo`` (about 2**-31 at most)
+        and the last subtraction round, the latter by the same half ulp of
+        ``r`` the 2-limb collapse rounded by. The exp proof core runs at 1
+        limb, and ``2**k`` is applied by exact power-of-two factors
+        (``power_of_two_bit_factors``, or the ladder under
+        ``power_of_two_spelling_scope("ladder")``), which round once if the
+        result is subnormal.
+
+        Program: the CRT texel core (4 exps a row) under deploy, 2026-12-09.
+        Wrong record: the reduction was carried in 2 limbs with
+        two-products (about 8 of the core's 30 ns) and ``2**k`` built by
+        the 11-step ladder (about 11 ns), against ``Math.exp``'s 5.6 ns.
+        Rule: the exact-by-construction reduction and the exponent-bit
+        factors. Measured on the Wasm module lane, 30,009 arguments over
+        [-745, 709.78] against mpmath: worst 1.083 ulp, 90.25% correctly
+        rounded, as the 2-limb reduction and ladder gave (1.083 ulp,
+        90.24%); 30 -> 9.7 ns per element (2026-12-09).
+        """
+
+        from ..common.tensors.signal_symbolic import INTEGER_SHIFTER
+
+        put = self.put
+        constant = self.scalar_constant
+        upper = constant(710.0, x)
+        lower = constant(-746.0, x)
+        overflow = self.compare("Gt", x, upper)
+        underflow = self.compare("Lt", x, lower)
+        clamped = self.select(
+            overflow, upper, self.select(underflow, lower, x),
+        )
+        shifter = constant(INTEGER_SHIFTER, x)
+        binade = put(
+            "Sub",
+            (put(
+                "Add",
+                (put("Div", (clamped, self._ln2_head(x)), clamped), shifter),
+                clamped,
+            ), shifter),
+            clamped,
+        )
+        high, low = _ln2_cody_waite()
+        exact = put("Sub", (
+            clamped, put("Mul", (binade, constant(high, x)), binade),
+        ), clamped)
+        reduced = put("Sub", (
+            exact, put("Mul", (binade, constant(low, x)), binade),
+        ), exact)
+        core = self.proof_core("exp", [reduced], 1)[0]
+        factors = (
+            self.power_of_two_bit_factors(binade, x)
+            if active_power_of_two_spelling() == "bits"
+            else self.power_of_two_factors(binade, x)
+        )
+        scaled = self.scale_by_factors(core, factors)
+        return [self.select(
+            overflow, constant(float("inf"), x),
+            self.select(underflow, constant(0.0, x), scaled),
+        )]
+
+    def _log_one_limb(self, x):
+        """log of one double at one limb: faithful, measured within 1.5 ulp.
+
+        ``x = m * 2**e`` exactly with ``m`` in ``[0.75, 1.5)``. Near 1
+        (``m <= 1.25``) the log1p core takes ``m - 1`` directly (exact by
+        Sterbenz), so ``log(1 - 2**-53)`` keeps every bit. Above, ``m``
+        is scaled by 3/4 exactly as the two-sum ``m - m/4 = hi + lo``;
+        ``hi - 1`` is exact by Sterbenz and lies in ``(-1/16, 1/8]``,
+        inside the core's radius, and
+        ``log(m) = log1p(hi - 1) + lo/hi + log(4/3)`` (``lo/hi`` is the
+        first-order term of ``log1p``; its square is below ``2**-100``).
+        The restore is carried in 2 limbs and collapsed once.
+
+        Program: the CRT aluminium law's two logs a row under deploy on
+        the Wasm module lane (2026-12-10). Wrong record: two 2-limb square
+        roots (about 70 of the core's 95 ns; ``Math.log``: 4.7) and a
+        20-step binade ladder (about 15) reduced the upper range. Rule:
+        the 3/4 scale above, and under the ``bits`` spelling the exponent
+        read from the double's bits (``_bit_binade``).
+        """
+
+        from ..common.tensors.signal_symbolic import constant_limbs
+
+        put = self.put
+        constant = self.scalar_constant
+        zero = constant(0.0, x)
+        one = constant(1.0, x)
+        infinity = constant(float("inf"), x)
+        # Positive finite arguments only reach the reduction; the others
+        # take their IEEE value below, and must not reach a conversion
+        # that traps (a NaN or negative bit pattern).
+        safe = self.select(
+            self.compare("Lt", x, infinity),
+            self.select(self.compare("Gt", x, zero), x, one),
+            one,
+        )
+        if active_power_of_two_spelling() == "bits":
+            exponent, mantissa = self._bit_binade(safe)
+        else:
+            exponent, factors = self.binade(safe)
+            mantissa = self.scale_by_factors(safe, factors)
+        near = self.compare("Le", mantissa, constant(1.25, x))
+        direct = put("Sub", (mantissa, one), mantissa)
+        quarter = put("Mul", (mantissa, constant(0.25, x)), mantissa)
+        high, low = self.two_sum(
+            mantissa, put("Neg", (quarter,), quarter),
+        )
+        offset = self.select(near, direct, put("Sub", (high, one), high))
+        tail = self.select(near, zero, put("Div", (low, high), low))
+        core = self.proof_core("log1p", [offset], 1)[0]
+        # Restore: e*ln2_hi is exact (Cody-Waite, 42-bit head), so two
+        # two-sums carry the large terms exactly and every small term
+        # (ln2's tail, ln(4/3)'s tail, lo/hi) lands in one correction.
+        ln2_high, ln2_low = _ln2_cody_waite()
+        quarter_high, quarter_low = constant_limbs("ln4_3", 2, element=self.element)
+        scaled = put("Mul", (exponent, constant(ln2_high, x)), exponent)
+        first, first_error = self.two_sum(
+            scaled, self.select(near, zero, constant(quarter_high, x)),
+        )
+        second, second_error = self.two_sum(first, core)
+        correction = put("Add", (
+            put("Add", (first_error, second_error), first_error),
+            put("Add", (
+                put("Mul", (exponent, constant(ln2_low, x)), exponent),
+                put("Add", (
+                    tail, self.select(near, zero, constant(quarter_low, x)),
+                ), tail),
+            ), tail),
+        ), first_error)
+        result = put("Add", (second, correction), second)
+        return [self.select(
+            self.compare("Eq", x, x),
+            self.select(
+                self.compare("Eq", x, infinity), infinity,
+                self.select(
+                    self.compare("Eq", x, zero), put("Neg", (infinity,), infinity),
+                    self.select(
+                        self.compare("Lt", x, zero), constant(float("nan"), x),
+                        result,
+                    ),
+                ),
+            ),
+            x,
+        )]
+
+    def _bit_binade(self, positive):
+        """``(e, m)`` with ``positive = m * 2**e`` exactly, ``m`` in ``[0.75, 1.5)``.
+
+        For a positive finite double only. Subnormals are first lifted by
+        ``2**600`` (exact). The biased exponent is read from the bits:
+        ``floor(float(bits) * 2**-52)``. The int64-to-double conversion can
+        round a mantissa field near all ones up into the next binade; then
+        ``m`` lands just below 1, which the range above still holds.
+        ``m = positive * 2**-e`` through ``power_of_two_bit_factors`` is
+        exact (``m`` is normal), and a last halving above 1.5 centres it.
+        """
+
+        put = self.put
+        constant = self.scalar_constant
+        like = positive
+        zero = constant(0.0, like)
+        tiny = self.compare("Lt", positive, constant(2.0 ** -1000, like))
+        lifted = put("Mul", (
+            positive, self.select(tiny, constant(2.0 ** 600, like), constant(1.0, like)),
+        ), positive)
+        word = self.reinterpret(
+            "BitCast", lifted, "int64", {"llvm_opcode": "bitcast"},
+        )
+        bits = self.reinterpret(
+            "SiToFp", word, str(like.dtype), {"llvm_opcode": "sitofp"},
+        )
+        biased = put("Floor", (
+            put("Mul", (bits, constant(2.0 ** -52, like)), bits),
+        ), bits)
+        exponent = put("Sub", (biased, constant(1023.0, like)), biased)
+        mantissa = self.scale_by_factors(
+            lifted,
+            self.power_of_two_bit_factors(
+                put("Neg", (exponent,), exponent), like,
+            ),
+        )
+        high = self.compare("Ge", mantissa, constant(1.5, like))
+        mantissa = put("Mul", (
+            mantissa, self.select(high, constant(0.5, like), constant(1.0, like)),
+        ), mantissa)
+        exponent = put("Add", (
+            exponent, self.select(high, constant(1.0, like), zero),
+        ), exponent)
+        exponent = put("Sub", (
+            exponent, self.select(tiny, constant(600.0, like), zero),
+        ), exponent)
+        return exponent, mantissa
+
     def exp_overflow_predicate(self, source, result):
         """True where Python's ``math.exp`` raises ``OverflowError``.
 
@@ -3787,6 +4329,8 @@ class WideExpansionEmitter:
 
         from ..common.tensors.signal_symbolic import constant_limbs
 
+        if int(width) == 1:
+            return self._log_one_limb(self.sum_expansion(source))
         put = self.put
         constant = self.scalar_constant
         collapsed = self.sum_expansion(source)
@@ -3866,8 +4410,10 @@ class WideExpansionEmitter:
             self._mint(
                 self.function, self._limb_kind, (left, right),
                 dtype="bool", shape=shape, stage=self._stage,
+                physical=self._physical_of((left, right), shape, "bool"),
             ),
             dtype="bool", shape=shape, device=left.device,
+            accounting={"precision_extent_source_id": int(left.id)},
         )
         self.emitted.append(Instr(op, [left, right], result, attributes={
             PRECISION_SECTION_ATTRIBUTE: True,
@@ -4106,6 +4652,169 @@ class WideExpansionEmitter:
         )
         return value, self.compare("Gt", magnitude, largest)
 
+    # -- wide functions of a wide argument -----------------------------------
+    #
+    # The Precision vocabulary past +-*/ sqrt exp log. Each is the eager
+    # ``Precision`` method of the same name spelled over limbs: the same
+    # registered proof core (``proof_core``) inside its interval, the same
+    # cancellation-free identity outside it, the argument SELECTED before the
+    # core so an untaken lane never shows a core an argument outside its
+    # interval. The argument is an expansion, not one double.
+
+    def wide_abs(self, source):
+        below = self.compare("Lt", source[0], self.scalar_constant(0.0, source[0]))
+        return self._select_expansion(below, self._negated(source), source)
+
+    def _wide_within(self, source, radius):
+        """(mask, argument): the lanes the core covers, the rest set to 0."""
+
+        inside = self.compare(
+            "Le", self.wide_abs(source)[0],
+            self.scalar_constant(float(radius), source[0]),
+        )
+        zeros = [self.zero(term) for term in source]
+        return inside, self._select_expansion(inside, source, zeros)
+
+    def _wide_fill(self, test, source, value: float):
+        """``source`` where ``test`` is false, the constant ``value`` where true."""
+
+        filler = self.expanded(self.scalar_constant(float(value), source[0]), len(source))
+        return self._select_expansion(test, filler, source)
+
+    def wide_circular(self, name: str, source, width: int):
+        """sin/cos/tan of an expansion: the head reduced by the existing
+        Cody-Waite/Payne-Hanek reduction, the lower limbs added to the
+        remainder, one quarter-turn correction, then both proof cores."""
+
+        from fractions import Fraction
+
+        from ..common.tensors.signal_symbolic import constant_limbs
+
+        put = self.put
+        like = source[0]
+        width = int(width)
+        negative = self.compare("Lt", like, self.scalar_constant(0.0, like))
+        magnitude = self.wide_abs(source)
+        reduced, quadrant = self.circular_reduction(magnitude[0], width)
+        if len(magnitude) > 1:
+            reduced = self.add_expansions(reduced, magnitude[1:], width)
+        half_pi = self.constant_expansion(
+            constant_limbs("pi", width + 1, scale=Fraction(1, 2), element=self.element),
+            like,
+        )
+        turns = put("Round", (put("Mul", (
+            reduced[0], self.scalar_constant(2.0 / constant_limbs("pi", 1)[0], like),
+        ), like),), like)
+        shift = self.multiply_expansions([turns], half_pi, width + 1)
+        reduced = self.add_expansions(reduced, self._negated(shift), width)
+        quadrant = self._modulo(put("Add", (quadrant, turns), quadrant), 4.0, centred=False)
+        sine = self.proof_core("sin", reduced, width)
+        cosine = self.proof_core("cos", reduced, width)
+        if name == "cos":
+            quadrant = self._modulo(put("Add", (
+                quadrant, self.scalar_constant(1.0, quadrant),
+            ), quadrant), 4.0, centred=False)
+        odd = self.compare("Eq", self._modulo(quadrant, 2.0, centred=False),
+                           self.scalar_constant(1.0, quadrant))
+        if name == "tan":
+            value = self.divide_expansions(
+                self._select_expansion(odd, cosine, sine),
+                self._select_expansion(odd, sine, cosine), width,
+            )
+            negate = odd
+        else:
+            value = self._select_expansion(odd, cosine, sine)
+            negate = self.compare("Ge", quadrant, self.scalar_constant(2.0, quadrant))
+        value = self._select_expansion(negate, self._negated(value), value)
+        if name != "cos":
+            value = self._select_expansion(negative, self._negated(value), value)
+        return value
+
+    def wide_function(self, name: str, source, width: int):
+        """The eager ``Precision.<name>`` over limbs (see the block comment)."""
+
+        from fractions import Fraction
+
+        from ..common.tensors.signal_symbolic import CORE_RADII, constant_limbs
+
+        width = int(width)
+        like = source[0]
+        one = self.expanded(self.scalar_constant(1.0, like), width)
+        if name in ("sin", "cos", "tan"):
+            return self.wide_circular(name, source, width)
+        if name == "abs":
+            return self.wide_abs(source)
+        if name == "expm1":
+            inside, argument = self._wide_within(source, CORE_RADII["expm1"])
+            outside = self.add_expansions(
+                self.exp_expansion(self._wide_fill(inside, source, 1.0), width),
+                self._negated(one), width,
+            )
+            return self._select_expansion(
+                inside, self.proof_core("expm1", argument, width), outside,
+            )
+        if name == "log1p":
+            inside, argument = self._wide_within(source, CORE_RADII["log1p"])
+            shifted = self._wide_fill(inside, self.add_expansions(source, one, width), 2.0)
+            return self._select_expansion(
+                inside, self.proof_core("log1p", argument, width),
+                self.log_expansion(shifted, width),
+            )
+        if name in ("sinh", "cosh", "tanh"):
+            radius = CORE_RADII[name]
+            inside, argument = self._wide_within(source, radius)
+            grown = self._wide_fill(inside, source, 1.0 + float(radius))
+            if name == "tanh":
+                two = self.expanded(self.scalar_constant(2.0, like), width)
+                doubled = self.add_expansions(grown, grown, width)
+                outside = self.add_expansions(one, self._negated(self.divide_expansions(
+                    two, self.add_expansions(self.exp_expansion(doubled, width), one, width),
+                    width,
+                )), width)
+            else:
+                rising = self.exp_expansion(grown, width)
+                falling = self.exp_expansion(self._negated(grown), width)
+                if name == "sinh":
+                    falling = self._negated(falling)
+                outside = self._scaled(
+                    self.add_expansions(rising, falling, width),
+                    self.scalar_constant(0.5, like),
+                )
+            return self._select_expansion(
+                inside, self.proof_core(name, argument, width), outside,
+            )
+        if name == "atan":
+            magnitude = self.wide_abs(source)
+            big = self.compare("Gt", magnitude[0], self.scalar_constant(1.0, like))
+            inverse = self.divide_expansions(
+                one, self._wide_fill(self._not(big), magnitude, 2.0), width,
+            )
+            folded = self._select_expansion(big, inverse, magnitude)
+            middle = self.compare(
+                "Gt", folded[0], self.scalar_constant(float(CORE_RADII["atan"]), like),
+            )
+            shifted = self.divide_expansions(
+                self.add_expansions(folded, self._negated(one), width),
+                self.add_expansions(folded, one, width), width,
+            )
+            core = self.proof_core(
+                "atan", self._select_expansion(middle, shifted, folded), width,
+            )
+            quarter_pi = self.constant_expansion(constant_limbs(
+                "pi", width, scale=Fraction(1, 4), element=self.element), like)
+            half_pi = self.constant_expansion(constant_limbs(
+                "pi", width, scale=Fraction(1, 2), element=self.element), like)
+            unfolded = self._select_expansion(
+                middle, self.add_expansions(core, quarter_pi, width), core,
+            )
+            result = self._select_expansion(
+                big, self.add_expansions(half_pi, self._negated(unfolded), width),
+                unfolded,
+            )
+            below = self.compare("Lt", like, self.scalar_constant(0.0, like))
+            return self._select_expansion(below, self._negated(result), result)
+        raise ValueError(f"no wide lowering for Precision.{name}")
+
     # -- exact lane machinery for the full-range compositions ----------------
     #
     # Package S2c (atan, atan2, tanh, pow).  Every range decision below is
@@ -4128,8 +4837,10 @@ class WideExpansionEmitter:
             self._mint(
                 self.function, self._limb_kind, tuple(args),
                 dtype="bool", shape=shape, stage=self._stage,
+                physical=self._physical_of(tuple(args), shape, "bool"),
             ),
             dtype="bool", shape=shape, device=like.device,
+            accounting={"precision_extent_source_id": int(like.id)},
         )
         self.emitted.append(Instr(op, list(args), result, attributes={
             PRECISION_SECTION_ATTRIBUTE: True,
@@ -5096,9 +5807,20 @@ def lower_precision_operations(
     exp_name = PRECISION_SINGULAR_NAMES["Exp"]
     log_name = PRECISION_SINGULAR_NAMES["Log"]
     neg_name = PRECISION_SINGULAR_NAMES["neg"]
+    # Every other Precision method: one wide argument, one wide result,
+    # lowered by ``WideExpansionEmitter.wide_function``.
+    from ..common.tensors.topological_reducer import PRECISION_UNARY_FUNCTIONS
+
+    wide_function_names = {
+        PRECISION_SINGULAR_NAMES[operation]: operation.lower()
+        for operation in PRECISION_UNARY_FUNCTIONS
+        if operation not in ("Sqrt", "Exp", "Log")
+    }
+    select_name = PRECISION_SINGULAR_NAMES["Select"]
     expandable = {
         add_name, sub_name, mul_name, div_name, sqrt_name, exp_name,
-        log_name, neg_name, PRECISION_PACK_NAME,
+        log_name, neg_name, PRECISION_PACK_NAME, select_name,
+        *wide_function_names,
     }
 
     counts = {name: 0 for name in expandable}
@@ -5466,12 +6188,30 @@ def lower_precision_operations(
                 continue
             row = [formal]
             for limb_index in range(1, width):
-                # Minted through the book from the declared formal's cell.
+                # Minted through the book from the declared formal's cell,
+                # with the formal's own physical storage: a limb of a span
+                # formal is a span of the same rank.
+                from .ssa_record_return_state import (
+                    posted_ssa_value_fact as _formal_fact,
+                )
+
+                formal_fact = _formal_fact(function, int(formal.id))
                 extra = SSAValue(
                     mint_ssa_value(
                         function, PRECISION_FORMAL_LIMB, (formal,),
                         dtype=formal.dtype, shape=tuple(formal.shape or ()),
                         stage=PRECISION_EXPANSION,
+                        physical=(
+                            {
+                                "physical_dtype": formal_fact.physical_dtype,
+                                "storage": formal_fact.storage,
+                                "rank": formal_fact.rank,
+                                "arena": formal_fact.arena,
+                                "device": formal_fact.device,
+                            }
+                            if formal_fact is not None
+                            and formal_fact.storage is not None else None
+                        ),
                     ),
                     dtype=formal.dtype,
                     shape=tuple(formal.shape or ()),
@@ -5600,6 +6340,11 @@ def lower_precision_operations(
                 original.accounting[
                     "precision_extent_source_id"
                 ] = int(parts_of[0].id)
+                # The value is now the sum of its limbs, so its storage is
+                # theirs: a span of their rank when they are spans. A wide
+                # result reached here with runtime extents (shape ``()``,
+                # rank in accounting only) and no posted storage, and every
+                # elementwise reader of it was refused.
                 # The limb channel the carry pass put on this value is now
                 # STALE and actively harmful. It described a value whose
                 # limbs lived on a trailing axis; lowering has just made
@@ -5648,6 +6393,46 @@ def lower_precision_operations(
                     original.shape = physical_shape[:-1]
                 else:
                     original.shape = physical_shape
+                # The channel-shape row owns the collapsed logical shape.
+                # Revise the SSA row too: later passes restamp this occurrence
+                # from the book, and an occurrence-only update loses (1,).
+                from .ssa_record_return_state import (
+                    posted_ssa_value_fact as _posted_fact,
+                    revise_ssa_value as _revise_value,
+                    ssa_value_identity_cell as _value_cell,
+                )
+
+                recorded = _posted_fact(function, int(original.id))
+                limb_storage = emitter._physical_of(
+                    parts_of, tuple(parts_of[0].shape or ()),
+                    parts_of[0].dtype,
+                )
+                if recorded is not None and (
+                    tuple(recorded.shape) != tuple(original.shape)
+                    or (recorded.storage is None and limb_storage is not None)
+                ):
+                    shape_cell = (
+                        book.latest_ref(PRECISION_CHANNEL_SHAPE, (
+                            str(function_name), int(original.id),
+                        )) if shape_fact is not None else None
+                    )
+                    _revise_value(
+                        function, int(original.id),
+                        dtype=recorded.dtype, shape=tuple(original.shape),
+                        stage=PRECISION_EXPANSION,
+                        sources=tuple(dict.fromkeys(
+                            cell for cell in (
+                                shape_cell,
+                                *(
+                                    _value_cell(function, int(limb.id))
+                                    for limb in parts_of
+                                ),
+                            ) if cell is not None
+                        )),
+                        **({"physical": limb_storage}
+                           if recorded.storage is None and limb_storage is not None
+                           else {}),
+                    )
                 if original.accounting:
                     original.accounting.pop("precision_limbs", None)
                     original.accounting.pop("precision_element", None)
@@ -5658,7 +6443,7 @@ def lower_precision_operations(
             addressed: dict[int, tuple] = {}
             # aggregate value id -> the region that returned it, and a field
             # pointer's id -> (its GetElementPtr, the field it addresses)
-            aggregates: dict[int, str] = {}
+            aggregates: dict[int, tuple[str, Instr]] = {}
             fields_of: dict[int, tuple] = {}
 
             def constant(number: int, like):
@@ -5748,23 +6533,35 @@ def lower_precision_operations(
                         ] = tuple(added_formal_ids)
                     appended = returned_limb_fields.get(callee)
                     if appended and instruction.res is not None:
-                        aggregates[int(instruction.res.id)] = callee
+                        aggregates[int(instruction.res.id)] = (callee, instruction)
                         if (
                             "output_ids" in instruction.attributes
                             and not instruction.attributes.get(
                                 "precision_result_limbs_bound"
                             )
                         ):
-                            instruction.attributes["output_ids"] = (
-                                *tuple(instruction.attributes["output_ids"]),
-                                *(
-                                    int(limb.id)
-                                    for _field, fields in sorted(
-                                        appended.items()
-                                    )
-                                    for _index, limb in fields
-                                ),
+                            original_outputs = tuple(instruction.attributes["output_ids"])
+                            additional = tuple(
+                                (int(index), int(limb.id))
+                                for _field, fields in sorted(appended.items())
+                                for index, limb in fields
                             )
+                            instruction.attributes["output_ids"] = (
+                                *original_outputs,
+                                *(callee_id for _index, callee_id in additional),
+                            )
+                            instruction.attributes["callee_output_ids"] = (
+                                *tuple(instruction.attributes.get(
+                                    "callee_output_ids", original_outputs,
+                                )),
+                                *(callee_id for _index, callee_id in additional),
+                            )
+                            for field in ("output_positions", "output_slots"):
+                                if field in instruction.attributes:
+                                    instruction.attributes[field] = (
+                                        *tuple(instruction.attributes[field]),
+                                        *(index for index, _callee_id in additional),
+                                    )
                             instruction.attributes[
                                 "precision_result_limbs_bound"
                             ] = True
@@ -5814,15 +6611,18 @@ def lower_precision_operations(
                         collapse(loaded_limbs, instruction.res)
                         continue
                     field = fields_of.get(int(instruction.args[0].id))
-                    callee = aggregates.get(int(where[0].id)) if where else None
+                    aggregate = aggregates.get(int(where[0].id)) if where else None
+                    callee = aggregate[0] if aggregate else None
                     appended = (
                         returned_limb_fields.get(callee, {}).get(field[1])
                         if callee and field else None
                     )
                     if appended:
-                        # The region returned this result's limbs in fields
-                        # of their own; read each one back under the id the
-                        # region gave it, as the head field already is.
+                        # The region returned each limb in a separate field.
+                        # Its SSA id belongs to the region's control scope;
+                        # the caller's Load needs a new identity in the
+                        # caller scope. Reusing the callee id made the final
+                        # indexing pass refuse its physical structure.
                         emitted.append(instruction)
                         pointer_instruction = field[0]
                         received = []
@@ -5843,15 +6643,16 @@ def lower_precision_operations(
                                     PRECISION_SECTION_ATTRIBUTE: True,
                                 },
                             ))
-                            value = SSAValue(
-                                int(limb.id), dtype=limb.dtype,
-                                shape=tuple(limb.shape or ()),
-                                device=limb.device,
-                                accounting={
-                                    "ssa_call_result_from": (
-                                        callee, int(limb.id),
-                                    ),
-                                },
+                            value = fresh(instruction.res)
+                            value.accounting["ssa_call_result_from"] = (
+                                callee, int(limb.id),
+                            )
+                            caller_outputs = list(
+                                aggregate[1].attributes["output_ids"]
+                            )
+                            caller_outputs[index] = int(value.id)
+                            aggregate[1].attributes["output_ids"] = tuple(
+                                caller_outputs
                             )
                             emitted.append(Instr(
                                 "Load", [pointer], value,
@@ -5985,6 +6786,42 @@ def lower_precision_operations(
                         int(value.id) for value in root
                     )
                     collapse(root, instruction.res)
+                    counts[operation] += 1
+                    continue
+
+                if operation in wide_function_names:
+                    width = max(int(
+                        instruction.attributes.get("precision_limbs") or 2
+                    ), 2)
+                    source = expanded(instruction.args[0], width)
+                    result_limbs = emitter.wide_function(
+                        wide_function_names[operation], source, width,
+                    )
+                    limbs[int(instruction.res.id)] = result_limbs
+                    lowered_limb_records[int(instruction.res.id)] = tuple(
+                        int(value.id) for value in result_limbs
+                    )
+                    collapse(result_limbs, instruction.res)
+                    counts[operation] += 1
+                    continue
+
+                if operation == select_name:
+                    # A true select of every limb: the condition is a mask
+                    # (one bool), the arms are expansions of the result width.
+                    width = max(int(
+                        instruction.attributes.get("precision_limbs") or 2
+                    ), 2)
+                    condition = instruction.args[0]
+                    result_limbs = emitter._select_expansion(
+                        condition,
+                        expanded(instruction.args[1], width),
+                        expanded(instruction.args[2], width),
+                    )
+                    limbs[int(instruction.res.id)] = result_limbs
+                    lowered_limb_records[int(instruction.res.id)] = tuple(
+                        int(value.id) for value in result_limbs
+                    )
+                    collapse(result_limbs, instruction.res)
                     counts[operation] += 1
                     continue
 

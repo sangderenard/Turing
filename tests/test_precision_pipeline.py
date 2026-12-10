@@ -18,7 +18,8 @@ from src.compiler.concordance_declarations import (
 )
 from src.compiler.identity_concordance import (
     Mode, Novel, begin_identity_book, current_identity_book,
-    end_identity_book, identity_book,
+    end_identity_book, identity_book, record_shape_transformation,
+    shape_scope_of,
 )
 from src.compiler.ssa_record_return_state import function_scope_of
 from src.transmogrifier.ssa import (
@@ -1212,3 +1213,45 @@ def test_precision_collapse_restores_logical_extent_equal_to_limb_width(book):
     assert book.page(
         "single_input_phi_descriptor_concordance"
     ).latest(("vector_add", 4)) == (3, "float64", (2,))
+
+
+def test_precision_collapse_uses_settled_batch_extent(book):
+    """A provisional SSA shape must not erase its graph's static span.
+
+    The attenuator's two collapse limbs were (1,) while the value's SSA
+    occurrence was still (). The shape-state row had already settled (1,).
+    Booking () as the channel's logical shape made LLVM refuse their Add.
+    """
+
+    left = SSAValue(1, dtype="float64", shape=(1,))
+    right = SSAValue(2, dtype="float64", shape=(1,))
+    result = SSAValue(3, dtype="float64", shape=(), accounting={
+        "program_abi_storage": "span", "program_abi_rank": 1,
+    })
+    function = Function("batched_add", [left, right], {
+        "entry": BasicBlock("entry", [
+            Instr(PRECISION_SINGULAR_NAMES["Add"], [left, right], result,
+                  attributes={"precision_limbs": 2}),
+            Instr("Ret", [result], None),
+        ]),
+    })
+    module = _authored(IRModule({"batched_add": function}))
+    scope = shape_scope_of(function)
+    record_shape_transformation(
+        scope, 3, scope, 3,
+        stage="graph_tensor_descriptor", operation="precision_add", role="root",
+        source_state=None, target_state=((1,), "float64", 1, "static", None),
+        source_cells=(book.latest_ref(SSA_VALUE, (function_scope_of(function), 3)),),
+    )
+
+    apply_precision_pipeline(module)
+
+    assert book.page("precision_channel_shape_concordance").latest(
+        ("batched_add", 3)
+    ) == ((1,), (1, 2), 2)
+    collapse = next(
+        instruction for instruction in function.blocks["entry"].instrs
+        if instruction.attributes.get("lowered_from") == "precision.collapse"
+    )
+    assert collapse.res.shape == (1,)
+    assert all(argument.shape == (1,) for argument in collapse.args)

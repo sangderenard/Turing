@@ -119,17 +119,41 @@ def test_flat_hierarchy_order_does_not_cross_a_terminal_control_boundary():
     assert scheduled.root.blocks == (before, terminal, call, after)
 
 
-def test_conflicting_effect_and_value_orders_are_a_diagnostic():
+def test_conditional_predicate_query_reads_before_its_arm_write():
+    """The predicate is evaluated before its branch runs (9ce3e1a7f).
+
+    The query producing the conditional's predicate sits after the
+    ConditionalBlock in the run, and the arm appends to the arena the query
+    reads.  The scheduler visits a statement's value producers before it,
+    so the query reads the arena before the arm writes it: no conflict.
+    """
     append = SequenceMutationBlock(ControlSequenceMutation(30, 'append', (3,), 40))
     conditional = ConditionalBlock(50, SequenceBlock((append,)), source_node_id=11)
     query = SequenceQueryBlock(50, 30, 'truth', source_call_node_id=51)
+    scheduled, _ = _schedule_loop_callsites(
+        ControlProgram(SequenceBlock((conditional, query))), PlanClosure('root', (), ()), {},
+    )
+    assert scheduled.root.blocks == (query, conditional)
+
+
+def test_conflicting_effect_and_value_orders_are_a_diagnostic():
+    """A region deleting from table 30 consumes a later query of table 30.
+
+    The query's result id (50) follows the deletion's effect id (45), so the
+    query reads after the region that carries the deletion; the region also
+    consumes that query's value.  The cycle is genuine and lowering refuses.
+    """
+    query = SequenceQueryBlock(50, 30, 'truth', source_call_node_id=51)
+    region = StatementBlock(('__scheduled_region_0__',))
     with pytest.raises(ValueError, match='control effect order conflicts') as caught:
         _schedule_loop_callsites(
-            ControlProgram(SequenceBlock((conditional, query))), PlanClosure('root', (), ()), {},
+            ControlProgram(SequenceBlock((query, region)), region_indices=(0,)),
+            PlanClosure('root', (), ()), {0: ((50,), (60,))},
+            table_region_operations={0: (('delete', (45, 7, 30)),)},
         )
     message = str(caught.value)
     assert "('value', 50)" in message
-    assert "('sequence_raw', 30)" in message
+    assert "('sequence_delete_raw', 30)" in message
 
 
 def test_synthetic_device_scalar_nodes_are_named_in_the_graphs_own_scope():

@@ -119,8 +119,10 @@ let firstState = null;
 export function pageState() {
   if (!firstState) {
     firstState = fetch("/api/palette", {credentials: "same-origin", cache: "no-store"}).then(async (response) => {
-      const data = await response.json();
-      if (!response.ok) throw Object.assign(new Error(data.error || `Request failed: ${response.status}`), {status: response.status});
+      let data;
+      try { data = await response.json(); }
+      catch { if (response.ok) throw Object.assign(new Error("The palette answer was unreadable"), {status: response.status}); data = {}; }
+      if (!response.ok) throw Object.assign(new Error(data?.error || `Request failed: ${response.status}`), {status: response.status});
       return data;
     });
   }

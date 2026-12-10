@@ -2133,6 +2133,29 @@ def evaporate_unrolled_loops(
         if group is not None and plan is not group[0]:
             continue
         selected_plans = group or (plan,)
+        # Program: ``def bump(xs: list[int], n: int) -> None: for i in
+        # range(4): xs[i % 2] += n`` called as ``bump(xs, n)`` (corpus c375).
+        # Wrong record: an in-place store into a list the loop does not
+        # rebind (a formal, or any list whose store is no carried binding's
+        # update) is neither a carried value nor a state effect, so nothing
+        # seeded the store for cloning; the ancestry pruning then deleted the
+        # whole body, ``bump`` lowered to a bare ``Ret`` and the caller's
+        # call was dropped (1011 for -4995).  Rule: a loop whose body holds
+        # an indexed store that no carried binding owns is not unrolled; the
+        # retained loop runs the store where the body states it.  Every
+        # member of a nested group is checked against its own carried
+        # bindings, since the group unrolls jointly from its first member.
+        if any(
+            int(node_id) in graph.G
+            and graph.G.nodes[int(node_id)].get("type") == "IndexedStore"
+            and int(node_id) not in {
+                int(updated)
+                for _name, _initial, updated in member.loop.carried_bindings
+            }
+            for member in selected_plans
+            for node_id in member.loop.body_nodes
+        ):
+            continue
         loop = selected_plans[0].loop
         # Guarded terminal edges still need their iterative owner. Authored
         # calls do not: ``add_clone`` gives every unrolled occurrence a fresh
@@ -6331,6 +6354,39 @@ def analyze_shader_loop_reductions(
             return f"u_control_{node_id}", (node_id,)
 
         parents = tuple(data.get("parents") or ())
+        # A counted loop can use len(points) as its bound when points is a
+        # declared tensor span.  The builtin call's result is not a root
+        # scalar: read the span's existing iterable extent in the preheader.
+        # Other len() receivers keep their incumbent control binding.
+        attributes = data.get("attributes") or {}
+        identity_program = attributes.get("python_identity_program") or {}
+        if (
+            data.get("type") == "Call"
+            and (
+                attributes.get("extraction_identity") == "builtins.len"
+                or (
+                    attributes.get("python_replacement_kind") == "program"
+                    and identity_program.get("kind") == "program"
+                    and tuple(identity_program.get("identities") or ())
+                    == ("builtins.len",))
+            )
+            and len(parents) == 2
+        ):
+            arguments = [
+                int(parent) for parent, role in parents if role == "arg:0"
+            ]
+            if len(arguments) == 1:
+                receiver_id = arguments[0]
+                receiver = graph.G.nodes[receiver_id]
+                receiver_attributes = receiver.get("attributes") or {}
+                if (
+                    receiver.get("type") == "Input"
+                    and receiver_attributes.get("binding_kind") == "parameter"
+                    and receiver_attributes.get("program_abi_storage") == "span"
+                    and int(receiver_attributes.get("program_abi_rank") or 0) > 0
+                ):
+                    source_id = int(receiver.get("value_id", receiver_id))
+                    return f"__iterable_extent_{source_id}__", ()
         binary = {
             "add": "+",
             "sub": "-",

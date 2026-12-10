@@ -59,12 +59,12 @@ contract = ExtractionContract(
         {
             "function": "solve_sys", "parameter": "matrix",
             "storage": "span", "dtype": "float64", "rank": 2,
-            "shape": list(MATRIX.shape), "python_type": "AbstractTensor",
+            "shape": list(MATRIX.shape), "python_type": "src.common.tensors.abstraction.AbstractTensor",
         },
         {
             "function": "solve_sys", "parameter": "rhs",
             "storage": "span", "dtype": "float64", "rank": 1,
-            "shape": list(RHS.shape), "python_type": "AbstractTensor",
+            "shape": list(RHS.shape), "python_type": "src.common.tensors.abstraction.AbstractTensor",
         },
     ],
 })

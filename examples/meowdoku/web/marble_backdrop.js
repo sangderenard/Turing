@@ -3,6 +3,7 @@
 import {validateStudioGrid,studioGridCells,createStudioGridControls,validateStudioArtwork,studioArtworkFaces} from './marble_studio_grid.js';
 import {TABLE_TOP_Y} from './marble_studio_table.js';
 import {fabricWallMesh,fabricTableDrapePose,fabricCycloramaPose,fabricMeshAtPositions,FABRIC_GRID_SIDE,FABRIC_GRID_MAX_SIDE} from './marble_backdrop_fabric.js';
+import {materialLabel} from "./marble_material_labels.js";
 export const MAX_BACKDROP_LAYERS = 6;
 export const MAX_BACKDROP_SIZE = 64;
 export const BACKDROP_CIRCLE_SEGMENTS = 96;
@@ -233,7 +234,7 @@ export function createBackdropLayerControls(container, materialNames, onChange =
     const select = doc.createElement("select"); select.id = `backdrop-layer-${index}-material`;
     for (const name of ["", ...names]) {
       const option = doc.createElement("option"); option.value = name;
-      option.textContent = name ? name.replaceAll("_", " ") : "Use default backdrop material";
+      option.textContent = name ? materialLabel(name) : "Use default backdrop material";
       select.append(option);
     }
     select.addEventListener("change", () => { layers[index].material = select.value; onChange(); });

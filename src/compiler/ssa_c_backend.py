@@ -3379,12 +3379,19 @@ def emit_ssa_module_to_c(
                 return "double *"
             return buffer_type(value)
 
-        def storage_expression(value, address: str) -> str:
+        def storage_expression(value, address: str, owner: str | None = None) -> str:
+            # ``owner`` names the function whose id space ``value`` lives
+            # in. A callee's output is typed in the callee: its id can name
+            # an unrelated value of the caller (issue 0312db00, corpus c795).
             if _pointer_value_depth(value) > 0:
                 return f"(({carried_type(value)})({address}))"
+            held = (
+                buffer_type(value) if owner is None
+                else solved_buffer_type(owner, value)
+            )
             if _declared_span_rank(value) > 0 or tuple(value.shape or ()):
-                return f"(({buffer_type(value)} *)({address}))"
-            return f"(*(({buffer_type(value)} *)({address})))"
+                return f"(({held} *)({address}))"
+            return f"(*(({held} *)({address})))"
 
         # Match the working LLVM module lane: every semantic input and output
         # crosses an internal call boundary as an opaque storage pointer.
@@ -3850,7 +3857,9 @@ def emit_ssa_module_to_c(
                         existing,
                         projected_address
                         if tuple(output.shape or ())
-                        else storage_expression(output, projected_address),
+                        else storage_expression(
+                            output, projected_address, record.callee
+                        ),
                     )
                 else:
                     first_result_id = int(projections[0].value.id)
@@ -7482,7 +7491,9 @@ def emit_ssa_module_to_c(
                                 projected_expression = (
                                     destination
                                     if tuple(output.shape or ())
-                                    else storage_expression(output, destination)
+                                    else storage_expression(
+                                        output, destination, callee
+                                    )
                                 )
                                 projected_address = destination
                             elif not bound_formal_position and prebound_storage is not None:
@@ -7671,7 +7682,7 @@ def emit_ssa_module_to_c(
                                     result_address
                                     if tuple(output.shape or ())
                                     else storage_expression(
-                                        output, result_address
+                                        output, result_address, callee
                                     )
                                 )
                                 output_argument = None
@@ -7682,7 +7693,9 @@ def emit_ssa_module_to_c(
                                 result_expression = (
                                     destination
                                     if tuple(output.shape or ())
-                                    else storage_expression(output, destination)
+                                    else storage_expression(
+                                        output, destination, callee
+                                    )
                                 )
                                 result_address = destination
                             elif (

@@ -119,6 +119,7 @@ function start() {
       const response = await fetch(`/api/lifecycle${viewer ? "" : `?snap=1&have=${encodeURIComponent(life.rev)}`}`, { cache: "no-store" });
       if (!response.ok) throw new TypeError(`lifecycle ${response.status}`);
       const data = await response.json();
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("lifecycle reply was not a JSON object");   // not a TypeError: a bad body is not an outage
       const wasDown = life.down, bootChanged = life.boot != null && data.boot !== life.boot;
       life.boot = data.boot;
       life.restartAt = data.seconds == null ? null : performance.now() + data.seconds * 1000;

@@ -34,7 +34,7 @@ from PIL.PngImagePlugin import PngInfo
 
 from .marble_lens_contract import FOV_MIN_DEGREES, PUPIL_RADIUS_MAX_M, FOCUS_MIN_M, FOCUS_MAX_M, FOCUS_SEMANTICS, SPECTRAL_ROOT, apply_lens_selection
 
-from .marble_camera_back import apply_camera_back
+from .marble_camera_back import apply_camera_back, lens_projection, rectilinear_field
 
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 MAX_CONFIG_WITH_FIXTURES = 8 * 1024 * 1024
@@ -59,6 +59,7 @@ _FIELD_ICOSAHEDRON = [[0, _ICO_A, _ICO_B], [0, -_ICO_A, _ICO_B], [0, _ICO_A, -_I
     [_ICO_A, _ICO_B, 0], [-_ICO_A, _ICO_B, 0], [_ICO_A, -_ICO_B, 0], [-_ICO_A, -_ICO_B, 0],
     [_ICO_B, 0, _ICO_A], [_ICO_B, 0, -_ICO_A], [-_ICO_B, 0, _ICO_A], [-_ICO_B, 0, -_ICO_A]]
 _HDR = re.compile(r"^exposure-[0-9]{6}\.npz$")
+_UV = re.compile(r"^uv-footprints(?:-slice-[0-9]{3})?\.npz$")
 # Exact float64 luminance row generated from the IEC primaries/D65 matrix in
 # Spectral marble_color_profile.SRGB_TO_XYZ. Keep percentile and pixel output
 # parity; the former red coefficient ending in 104 differed by several ULPs.
@@ -341,6 +342,22 @@ def _directional_contract(root):
 
 
 @lru_cache(maxsize=4)
+def calibration_modes(spectral_root: Path = SPECTRAL_ROOT) -> dict:
+    """The Studio's calibration modes, served from Spectral's registry
+    (camera_software/calibration_modes.py, surface "marble-studio"; calibration round-up
+    2026-12-02). The page builds its calibration controls from this, not a list of its own."""
+    import importlib
+    root = str(Path(spectral_root))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        module = importlib.import_module("camera_software.calibration_modes")
+    except ImportError as error:
+        raise PhotoError(f"Spectral calibration modes are unavailable: {error}", 503) from error
+    return {"schema": "studio-calibration-modes-v1", "modes": module.calibration_modes_manifest("marble-studio")}
+
+
+@lru_cache(maxsize=4)
 def _tile_contract(root):
     path = Path(root) / "camera_designer" / "marble_tiles.py"
     spec = importlib.util.spec_from_file_location("studio_source_tile_contract", path)
@@ -373,6 +390,142 @@ def _number(value: object, low: float, high: float, name: str) -> float:
     return result
 
 
+def _validated_optical_elements(value: object) -> list[dict]:
+    """Preserve only placed declarations from engine_toy's Studio catalogue."""
+    if not isinstance(value, list) or len(value) > 256:
+        raise PhotoError("fixtures.optical_elements must contain at most 256 declarations")
+    if not value:
+        return []
+    engine_toy = Path(os.environ.get("ENGINE_TOY_ROOT") or
+                      Path(__file__).resolve().parents[3] / "engine_toy").resolve()
+    if not (engine_toy / "studio_parts.py").is_file():
+        raise PhotoError("engine_toy light-table catalogue is unavailable", 503)
+    if str(engine_toy) not in sys.path:
+        sys.path.append(str(engine_toy))
+    from studio_parts import studio_part_catalog
+
+    catalogue = {part["key"]: part for part in _light_table_part_catalogue(studio_part_catalog)}
+    allowed = ("optic", "apertures", "context_spheres", "emitter", "screen", "sensor")
+    expected = {
+        key: {(body["identity"], kind): body[kind]
+              for body in part["bodies"] for kind in allowed if kind in body}
+        for key, part in catalogue.items()
+    }
+    seen = set()
+    per_part = {}
+    validated = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {
+                "part", "catalogue", "body", "kind", "frame", "declaration"}:
+            raise PhotoError("invalid fixtures.optical_elements record")
+        part_id, key, body, kind = (item[name] for name in
+                                    ("part", "catalogue", "body", "kind"))
+        if (not isinstance(part_id, str) or not re.fullmatch(r"[a-z0-9-]{1,40}", part_id)
+                or not isinstance(key, str) or key not in catalogue
+                or not isinstance(body, str) or kind not in allowed
+                or (body, kind) not in expected[key]
+                or item["declaration"] != expected[key][(body, kind)]):
+            raise PhotoError("optical declaration differs from the engine_toy part")
+        frame = item["frame"]
+        if not isinstance(frame, dict) or set(frame) != {"origin_m", "rotation"}:
+            raise PhotoError("invalid optical placement frame")
+        origin = _finite_vectors(frame["origin_m"], 3, "optical frame origin_m")
+        rows = frame["rotation"]
+        if not isinstance(rows, list) or len(rows) != 3:
+            raise PhotoError("invalid optical placement rotation")
+        rotation = [_finite_vectors(row, 3, "optical frame rotation") for row in rows]
+        matrix = np.asarray(rotation, np.float64)
+        if (not np.allclose(matrix @ matrix.T, np.eye(3), rtol=0, atol=1e-5)
+                or not math.isclose(float(np.linalg.det(matrix)), 1.0, abs_tol=1e-5)):
+            raise PhotoError("optical placement rotation must be a proper rigid frame")
+        identity = (part_id, body, kind)
+        if identity in seen or (part_id in per_part and
+                per_part[part_id] != (key, origin, rotation)):
+            raise PhotoError("optical part declarations must share one unique frame")
+        seen.add(identity)
+        per_part[part_id] = (key, origin, rotation)
+        validated.append({"part": part_id, "catalogue": key, "body": body,
+                          "kind": kind, "frame": {"origin_m": origin, "rotation": rotation},
+                          "declaration": expected[key][(body, kind)]})
+    for part_id, (key, _, _) in per_part.items():
+        if {(body, kind) for p, body, kind in seen if p == part_id} != set(expected[key]):
+            raise PhotoError(f"{part_id}: incomplete engine_toy optical declarations")
+    return validated
+
+
+def _validated_uv_surfaces(value: object, vertices: list[float],
+                           optical_elements: list[dict]) -> list[dict]:
+    """Verify each UV page against the placed machine's actual screen triangles."""
+    if not isinstance(value, list) or len(value) > 32:
+        raise PhotoError("fixtures.uv_surfaces must contain at most 32 screens")
+    screens = {(item["part"], item["catalogue"]): item for item in optical_elements
+               if item["kind"] == "screen"}
+    if not value:
+        return []
+    from studio_parts import studio_part_catalog
+    catalogue = {part["key"]: part for part in _light_table_part_catalogue(studio_part_catalog)}
+    actual = np.asarray(vertices, np.float64).reshape(-1, 3, 3)
+    seen_parts, seen_triangles, result = set(), set(), []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {
+                "part", "catalogue", "triangle_indices", "uv_coords"}:
+            raise PhotoError("invalid fixtures.uv_surfaces record")
+        identity = (item["part"], item["catalogue"])
+        indices, coords = item["triangle_indices"], item["uv_coords"]
+        if (identity not in screens or identity in seen_parts
+                or not isinstance(indices, list) or not 1 <= len(indices) <= 4096
+                or not isinstance(coords, list) or len(coords) != 6 * len(indices)
+                or any(type(i) is not int or i < 0 or i >= len(actual) for i in indices)
+                or indices != sorted(set(indices))
+                or any(i in seen_triangles for i in indices)
+                or any(type(v) not in (int, float) or not math.isfinite(v)
+                       or not 0 <= v <= 1 for v in coords)):
+            raise PhotoError("UV screen triangles must match a placed canonical screen")
+        record = screens[identity]
+        part = catalogue[item["catalogue"]]
+        body_index = next(i for i, body in enumerate(part["bodies"])
+                          if body["identity"] == record["body"] and "screen" in body)
+        declaration = record["declaration"]
+        normal = np.asarray(declaration["face_normal"], np.float64)
+        tangent = np.asarray(declaration["tangent"], np.float64)
+        up = np.cross(tangent, normal)
+        triangles = part["triangles"]
+        local = np.asarray(triangles["vertices_m"], np.float64).reshape(-1, 3, 3)
+        normals = np.asarray(triangles["normals"], np.float64).reshape(-1, 3, 3)
+        front = [i for i, owner in enumerate(triangles["body"])
+                 if owner == body_index and float(normals[i, 0] @ normal) > .999]
+        if len(front) != len(indices):
+            raise PhotoError("UV page must cover every canonical screen-front triangle")
+        projected = local[front] @ np.stack((tangent, up), axis=1)
+        low = projected.min(axis=(0, 1))
+        span = projected.max(axis=(0, 1)) - low
+        if np.any(span <= 0):
+            raise PhotoError("canonical screen has no UV area")
+        expected_uv = (projected - low) / span
+        frame = record["frame"]
+        rotation = np.asarray(frame["rotation"], np.float64)
+        origin = np.asarray(frame["origin_m"], np.float64)
+        expected_world = local[front] @ rotation.T + origin
+        supplied_uv = np.asarray(coords, np.float64).reshape(-1, 3, 2)
+        remaining = set(range(len(front)))
+        for index, uv in zip(indices, supplied_uv):
+            matches = [j for j in remaining if np.allclose(
+                actual[index], expected_world[j], rtol=0, atol=1e-8)]
+            if len(matches) != 1 or not np.allclose(uv, expected_uv[matches[0]], rtol=0, atol=1e-6):
+                raise PhotoError("UV page differs from the placed canonical screen mesh")
+            remaining.remove(matches[0])
+        seen_parts.add(identity)
+        seen_triangles.update(indices)
+        result.append({"part": item["part"], "catalogue": item["catalogue"],
+                       "triangle_indices": indices, "uv_coords": [float(v) for v in coords]})
+    return result
+
+
+@lru_cache(maxsize=1)
+def _light_table_part_catalogue(build):
+    return build()["parts"]
+
+
 def _film_response(value: object) -> dict:
     """Versioned boundary shared with Spectral's film_response contract.
 
@@ -396,8 +549,9 @@ def _film_response(value: object) -> dict:
 _CAMERA_POSE_FIELDS = frozenset((
     "eye_m", "target_m", "fov_degrees", "aperture_radius_m", "focus_distance_m",
     "aperture_blades", "aperture_rotation_radians", "lens_selection",
-    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode",
-    "compound_focal_length_m", "compound_zoom", "compound_glass",
+    "camera_back", "back_reference_fov_degrees", "tilt_shift", "lens_tilt", "optical_mode", "lens_extension_m",
+    "lens_projection", "compound_focal_length_m", "compound_zoom", "compound_glass",
+    "white_balance",
 ))
 
 
@@ -413,6 +567,24 @@ def _camera_movements(camera_in):
     return result
 
 
+def _camera_field(value: object, back_selected: bool, name: str) -> float:
+    """The field of view a camera record carries before its lens and back are resolved.
+
+    A bare field is the 24 mm reference framing at infinity focus and keeps the
+    Studio range. A field already resolved for a back or a focus (the record
+    carries its back or its back_reference_fov_degrees anchor) is narrower at
+    close focus and is bounded only by the rectilinear projection;
+    apply_camera_back derives it again from the gate and the focus.
+    """
+    if not back_selected:
+        return _number(value, FOV_MIN_DEGREES, 100, name)
+    result = _number(value, 0, 180, name)
+    try:
+        return rectilinear_field(result, name)
+    except ValueError as error:
+        raise PhotoError(str(error)) from None
+
+
 def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dict:
     """Use the same bounded analytical controls for a still or every pose."""
     optical_mode = camera_in.get("optical_mode", "analytical")
@@ -424,7 +596,8 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
         **_camera_movements(camera_in),
         "eye_m": _finite_vectors(camera_in.get("eye_m", [0, 0, .07]), 3, "camera.eye_m"),
         "target_m": _finite_vectors(camera_in.get("target_m", [0, 0, .18]), 3, "camera.target_m"),
-        "fov_degrees": _number(camera_in.get("fov_degrees", 36), .001 if camera_in.get("camera_back") is not None else FOV_MIN_DEGREES, 100, "camera.fov_degrees"),
+        "fov_degrees": _camera_field(camera_in.get("fov_degrees", 36), camera_in.get("camera_back") is not None
+                                     or camera_in.get("back_reference_fov_degrees") is not None, "camera.fov_degrees"),
         "aperture_radius_m": _number(camera_in.get("aperture_radius_m", .002), 1e-5, PUPIL_RADIUS_MAX_M, "camera.aperture_radius_m"),
         "focus_distance_m": _number(camera_in.get("focus_distance_m", .11), FOCUS_MIN_M, FOCUS_MAX_M, "camera.focus_distance_m"),
         "aperture_blades": int(_number(camera_in.get("aperture_blades", 0), 0, 16, "camera.aperture_blades")),
@@ -432,6 +605,23 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
     }
     if "width" in camera_in or "height" in camera_in:
         camera.update(width=camera_in["width"], height=camera_in["height"])
+    # Extension tubes or bellows between lens and film (metres); zero is the lens alone.
+    if camera_in.get("lens_extension_m", 0):
+        camera["lens_extension_m"] = _number(camera_in["lens_extension_m"], 0, math.inf, "camera.lens_extension_m")
+    # White balance (colour audit 2026-12-02, step 9): "as_shot" (absent; the worker adapts the
+    # colour profile from the scene's own emitted light) or "reference" (the fixed equal-power
+    # line white). A camera field, so poses and lanes can carry it.
+    if camera_in.get("white_balance", "as_shot") not in ("as_shot", "reference"):
+        raise PhotoError("camera.white_balance must be as_shot or reference")
+    if camera_in.get("white_balance", "as_shot") != "as_shot":
+        camera["white_balance"] = camera_in["white_balance"]
+    # The analytical lens's projection family (marble_projection.py); absent is rectilinear.
+    if camera_in.get("lens_projection", "rectilinear") != "rectilinear":
+        camera["lens_projection"] = camera_in["lens_projection"]
+    try:
+        lens_projection(camera)
+    except ValueError as error:
+        raise PhotoError(str(error)) from None
     try:
         camera = apply_lens_selection(camera, camera_in.get("lens_selection"), spectral_root)
     except (ValueError, OSError) as error:
@@ -472,7 +662,7 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
             or substeps > 216000):
         raise PhotoError("exposure_substeps must give dt <= 0.1 s and total at most 216000")
     iso = _number(value.get("exposure_iso", 100), 25, 6400, "exposure_iso")
-    clip = _number(value.get("highlight_clip_percent", 25), 0, 25, "highlight_clip_percent")
+    clip = _number(value.get("highlight_clip_percent", 0), 0, 25, "highlight_clip_percent")
     transport = str(value.get("transport", "fixed:1"))
     if transport not in ("fixed:1", "fixed:3", "fixed:4", "fixed:8"):
         raise PhotoError("transport must be fixed:1, fixed:3, fixed:4 or fixed:8")
@@ -527,6 +717,12 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     orbit_frames = value.get("orbit_frames", 1)
     if type(orbit_frames) is not int or orbit_frames not in (1, 8, 16, 32):
         raise PhotoError("orbit_frames must be 1, 8, 16, or 32")
+    # Which registered calibration mode this exposure serves (optional; recorded with the job).
+    calibration_mode = value.get("calibration_mode")
+    if calibration_mode is not None:
+        known = {mode["calibration_mode"] for mode in calibration_modes(spectral_root)["modes"]}
+        if not isinstance(calibration_mode, str) or calibration_mode not in known:
+            raise PhotoError("calibration_mode must be one of " + ", ".join(sorted(known)))
     poses_in = value.get("camera_poses")
     lanes_in = value.get("sensor_lanes")
     if "camera_poses" in value:
@@ -631,6 +827,27 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                     or len(set(emissive_ids)) != len(emissive_ids)):
                 raise PhotoError("invalid fixtures.emissive_material_ids")
             fixtures["emissive_material_ids"] = emissive_ids
+        laser_candidates = fixtures_in.get("optics_receiver_candidates")
+        if laser_candidates is not None:
+            if (not isinstance(laser_candidates, list) or len(laser_candidates) > n_mat
+                    or any(not isinstance(item, dict) or set(item) != {"material", "receiver", "frame_gain"}
+                           or item.get("frame_gain") is not True
+                           or type(item.get("material")) is not int
+                           or item["material"] not in (emissive_ids or [])
+                           or not isinstance(item.get("receiver"), str)
+                           or not re.fullmatch(r"laser:[a-z0-9-]{1,40}", item["receiver"])
+                           for item in laser_candidates)
+                    or len({item["material"] for item in laser_candidates}) != len(laser_candidates)
+                    or len({item["receiver"] for item in laser_candidates}) != len(laser_candidates)):
+                raise PhotoError("invalid Studio laser emitter identities")
+            fixtures["optics_receiver_candidates"] = laser_candidates
+        table_light_ids = fixtures_in.get("table_light_material_ids")
+        if table_light_ids is not None:
+            if (not isinstance(table_light_ids, list) or len(table_light_ids) > 2
+                    or len(set(table_light_ids)) != len(table_light_ids)
+                    or any(type(i) is not int or i not in (emissive_ids or []) for i in table_light_ids)):
+                raise PhotoError("invalid Studio table light emitter identities")
+            fixtures["table_light_material_ids"] = table_light_ids
         shop_ids = fixtures_in.get("shop_material_ids")
         trigger_emitters = fixtures_in.get("trigger_emitters")
         if shop_ids is not None or trigger_emitters is not None:
@@ -640,15 +857,27 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                     or len(set(shop_ids)) != len(shop_ids)):
                 raise PhotoError("invalid timed Shop emitter identities")
             seen_materials, seen_receivers = set(), set()
+            # The camera trigger grid's receivers (marble_studio.js getReceivers):
+            # Studio lights by index, Shop fixtures and optics-station lasers by
+            # their validated IDs. A routed receiver either carries its own gain
+            # (a Shop burst) or fires at its frame record's gain (frame_gain).
+            # Only a Shop receiver's material is cut off with the Shop lights.
             for item in trigger_emitters:
-                if (not isinstance(item, dict) or set(item) != {"material", "receiver", "gain"}
-                        or type(item["material"]) is not int or item["material"] not in shop_ids
-                        or item["material"] in seen_materials or not isinstance(item["receiver"], str)
-                        or not re.fullmatch(r"shop:[0-9]+", item["receiver"])
-                        or item["receiver"] in seen_receivers
-                        or isinstance(item["gain"], bool) or not isinstance(item["gain"], (int, float))
-                        or not math.isfinite(item["gain"]) or not 0 <= item["gain"] <= 1e6):
-                    raise PhotoError("invalid timed Shop trigger emitter")
+                frame_gain = isinstance(item, dict) and item.get("frame_gain") is True
+                receiver = item.get("receiver") if isinstance(item, dict) else None
+                if (not isinstance(item, dict)
+                        or set(item) != ({"material", "receiver", "frame_gain"} if frame_gain
+                                         else {"material", "receiver", "gain"})
+                        or type(item["material"]) is not int or not 0 <= item["material"] < n_mat
+                        or item["material"] in seen_materials or not isinstance(receiver, str)
+                        or not re.fullmatch(r"studio:[0-9]+|shop:[A-Za-z0-9-]{1,80}|laser:[a-z0-9-]{1,40}", receiver)
+                        or (receiver.startswith("shop:") and item["material"] not in shop_ids)
+                        or (not receiver.startswith("shop:") and item["material"] in shop_ids)
+                        or receiver in seen_receivers
+                        or (not frame_gain and (isinstance(item["gain"], bool)
+                                                or not isinstance(item["gain"], (int, float))
+                                                or not math.isfinite(item["gain"]) or not 0 <= item["gain"] <= 1e6))):
+                    raise PhotoError("invalid timed trigger emitter")
                 seen_materials.add(item["material"]);seen_receivers.add(item["receiver"])
             fixtures["shop_material_ids"] = shop_ids
             fixtures["trigger_emitters"] = trigger_emitters
@@ -687,16 +916,76 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                 raise PhotoError(str(error)) from None
         if trigger_emitters and not {item["material"] for item in trigger_emitters}.issubset(
                 {item["material"] for item in fixtures.get("emitter_profiles", {}).get("records", [])}):
-            raise PhotoError("triggered Shop light needs a named emitter source")
+            raise PhotoError("triggered light needs a named emitter source")
         if "material_engines" in fixtures_in:
             from .scene_material_engines import validate_scene_engines
             try:
                 fixtures["material_engines"] = validate_scene_engines(fixtures_in["material_engines"], verts, mat_ids, pbr_vals)
             except (ValueError, TypeError, KeyError) as error:
                 raise PhotoError(str(error)) from None
+        if "optical_elements" in fixtures_in:
+            fixtures["optical_elements"] = _validated_optical_elements(
+                fixtures_in["optical_elements"])
+        if "uv_surfaces" in fixtures_in:
+            fixtures["uv_surfaces"] = _validated_uv_surfaces(
+                fixtures_in["uv_surfaces"], verts,
+                fixtures.get("optical_elements", []))
     physical = saved["physical"]
     scale = _number(physical.get("radius-mm"), .1, 200, "saved physical radius-mm") / 1000
     object_center_m = _finite_vectors(value.get("object_center_m", [0, 0, .18]), 3, "object_center_m")
+    object_rotation = value.get("object_rotation", [[1,0,0],[0,1,0],[0,0,1]])
+    if not isinstance(object_rotation, list) or len(object_rotation) != 3:
+        raise PhotoError("object_rotation must be a rigid 3x3 frame")
+    object_rotation = [_finite_vectors(row, 3, "object_rotation") for row in object_rotation]
+    gimbal_pose = value.get("gimbal_pose")
+    if gimbal_pose is not None:
+        if not isinstance(gimbal_pose, dict):
+            raise PhotoError("gimbal_pose must be a Machine pose record")
+        try:
+            encoded_pose = json.dumps(gimbal_pose, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise PhotoError("gimbal_pose must contain finite JSON") from None
+        if len(encoded_pose) > 8192:
+            raise PhotoError("gimbal_pose exceeds 8 KiB")
+    source_pose = value.get("source_pose")
+    if source_pose is not None:
+        lighting_poses = source_pose.get("lighting_poses") if isinstance(source_pose, dict) else None
+        optics_station = source_pose.get("optics_station") if isinstance(source_pose, dict) else None
+        if (not isinstance(source_pose, dict)
+                or set(source_pose) != {"schema", "lighting_poses", "optics_station"}
+                or source_pose["schema"] != "studio-source-pose-v1"
+                or not isinstance(lighting_poses, dict)
+                or lighting_poses.get("version") != 1
+                or not isinstance(lighting_poses.get("poses"), list)
+                or not 2 <= len(lighting_poses["poses"]) <= 64
+                or any(not any(isinstance(pose, dict) and pose.get("id") == light
+                               for pose in lighting_poses["poses"])
+                       for light in ("table-left", "table-right"))
+                or not isinstance(optics_station, dict)
+                or optics_station.get("version") != 1
+                or not isinstance(optics_station.get("parts"), list)
+                or not 1 <= len(optics_station["parts"]) <= 32
+                or not any(isinstance(part, dict) and part.get("id") == "subject-gimbal"
+                           and part.get("part") == "gimbal-mount" and part.get("enabled") is True
+                           for part in optics_station["parts"])
+                or fixtures is None or gimbal_pose is None):
+            raise PhotoError("source_pose needs the Studio fixture and Machine pose records")
+        try:
+            encoded_source_pose = json.dumps(source_pose, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise PhotoError("source_pose must contain finite JSON") from None
+        if len(encoded_source_pose) > 16384:
+            raise PhotoError("source_pose exceeds 16 KiB")
+        held = next(part for part in optics_station["parts"]
+                    if isinstance(part, dict) and part.get("id") == "subject-gimbal"
+                    and part.get("part") == "gimbal-mount" and part.get("enabled") is True)
+        if (gimbal_pose.get("yawDegrees") != held.get("jointYaw", 0)
+                or gimbal_pose.get("pitchDegrees") != held.get("jointPitch", 0)):
+            raise PhotoError("source_pose and Machine gimbal angles disagree")
+    rotation_matrix = np.asarray(object_rotation, np.float64)
+    if (not np.allclose(rotation_matrix @ rotation_matrix.T, np.eye(3), atol=1e-5)
+            or not np.isclose(np.linalg.det(rotation_matrix), 1, atol=1e-5)):
+        raise PhotoError("object_rotation must be a proper rigid frame")
     # The real Studio room (floor + back wall), not the small generic
     # checker_target plane: same geometry marble_studio.js's checkerboard()
     # draws (floor_y=-1.02, wall_z=-3.1, half-extent=4, in Studio's own
@@ -718,6 +1007,7 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         "exposure_seconds": seconds,
         "exposure_substeps": substeps,
         "orbit_frames": orbit_frames,
+        **({"calibration_mode": calibration_mode} if calibration_mode is not None else {}),
         "transport": transport,
         **({"optical_outside_policy":"game-transparent-outside-authored-v1"} if transport=="fixed:8" else {}),
         "gamma": gamma,
@@ -732,6 +1022,9 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
         "camera_focus_semantics": FOCUS_SEMANTICS,
         "scale_m": scale,
         "object_center_m": object_center_m,
+        **({"object_rotation": object_rotation} if "object_rotation" in value else {}),
+        **({"gimbal_pose": gimbal_pose} if gimbal_pose is not None else {}),
+        **({"source_pose": source_pose} if source_pose is not None else {}),
         "camera": camera, "checker": checker, "lights": lights,
         # "room" is disabled for now: a real floor+wall corner with the
         # checker_target's calibration-target reflectance (0.92 white /
@@ -1048,10 +1341,53 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
             checked.append({"version": 1, "width": resolution, "height": resolution,
                             "regions": regions})
         config["calibration_regions"] = checked
+    if "camera_estimator" in value:
+        if (value["camera_estimator"] != "native-t5" or transport != "fixed:3"
+                or "surface_transport" not in config or fixtures is None or tiled
+                or orbit_frames != 1 or poses_in is not None or lanes_in is not None
+                or "live" in value or participation or receive_light_field
+                or bounce_mode != "manual"):
+            raise PhotoError("native T5 camera needs corrected RGB transport, manual bounce depth and one untiled camera")
+        config["camera_estimator"] = "native-t5"
+    if "participating_medium" in value:
+        medium = value["participating_medium"]
+        live_medium = ("live" in config and transport == "fixed:3" and fixtures is not None
+                       and not tiled and orbit_frames == 1 and poses_in is None
+                       and lanes_in is None and not participation and not receive_light_field)
+        if config.get("camera_estimator") != "native-t5" and not live_medium:
+            raise PhotoError("participating_medium requires a native T5 Studio photo or live RGB sensor")
+        if (not isinstance(medium, dict)
+                or set(medium) != {"schema", "sigma_t_m_inv", "bounds_m",
+                                   "single_scattering_albedo", "asymmetry_g",
+                                   "kernel_radius_m"}
+                or medium["schema"] != "studio.participating-medium.v1"):
+            raise PhotoError("invalid participating_medium schema or fields")
+        if any(type(medium[k]) is bool for k in ("sigma_t_m_inv", "single_scattering_albedo",
+                                             "asymmetry_g", "kernel_radius_m")):
+            raise PhotoError("participating_medium numeric fields cannot be booleans")
+        sigma = _number(medium["sigma_t_m_inv"], 0, 20, "atmosphere extinction")
+        albedo = _number(medium["single_scattering_albedo"], 0, 1, "atmosphere scattering fraction")
+        g = _number(medium["asymmetry_g"], -.99, .99, "atmosphere phase")
+        radius = _number(medium["kernel_radius_m"], .0001, 1, "atmosphere kernel radius")
+        bounds = medium["bounds_m"]
+        if (not isinstance(bounds, list) or len(bounds) != 2
+                or any(not isinstance(row, list) or len(row) != 3 for row in bounds)):
+            raise PhotoError("atmosphere bounds must be two world-space XYZ points")
+        if any(type(v) is bool for row in bounds for v in row):
+            raise PhotoError("atmosphere bound coordinates cannot be booleans")
+        lo = [_number(v, -1000, 1000, "atmosphere bound") for v in bounds[0]]
+        hi = [_number(v, -1000, 1000, "atmosphere bound") for v in bounds[1]]
+        if any(b <= a for a, b in zip(lo, hi)):
+            raise PhotoError("atmosphere bounds must have positive width")
+        config["participating_medium"] = {
+            "schema": medium["schema"], "sigma_t_m_inv": sigma,
+            "bounds_m": [lo, hi], "single_scattering_albedo": albedo,
+            "asymmetry_g": g, "kernel_radius_m": radius}
     return config, seconds
 
 
-def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict, float]:
+def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT, *,
+                  optical_model_root: Path | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict, float]:
     if len(raw) > MAX_UPLOAD_BYTES:
         raise PhotoError("marble photo upload exceeds byte limit", 413)
     if len(raw) < 16 or raw[:4] != b"MRP1":
@@ -1189,6 +1525,51 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
             config["light_field_grid_size"] = receipt["dimensions"][0]
     except (ValueError, KeyError, TypeError) as exc:
         raise PhotoError(str(exc)) from exc
+    if "optical_model_id" in request:
+        if snapshot is not None or optical_model_root is None or config["sphere_coverage"] != "exact":
+            raise PhotoError("A measured optical model needs its saved exact-sphere object")
+        from .studio_transform_fit import model_for_object
+        try:
+            model_id = request["optical_model_id"]
+            if not isinstance(model_id, str):
+                raise ValueError("select a saved optical model")
+            record = json.loads(model_for_object(optical_model_root, saved["digest"], model_id))
+            if spheres is None or len(spheres["spheres"]) != 1:
+                raise ValueError("measured optical model needs one exact saved sphere")
+        except FileNotFoundError as exc:
+            raise PhotoError("saved optical model unavailable", 404) from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PhotoError(str(exc)) from exc
+        config["calibrated_sphere_index"] = record
+        config["calibrated_model_id"] = model_id
+    if "point_model_id" in request:
+        if (snapshot is not None or optical_model_root is None
+                or config["sphere_coverage"] != "exact"
+                or config.get("camera_estimator") != "native-t5"):
+            raise PhotoError("A measured point model needs its saved exact sphere and native T5 camera")
+        from .studio_transform_fit import point_model_for_object, _RUN
+        try:
+            model_id = request["point_model_id"]
+            if not isinstance(model_id, str):
+                raise ValueError("select a saved point transport model")
+            record = json.loads(point_model_for_object(optical_model_root, saved["digest"], model_id))
+            runs = record.get("source_runs")
+            if (record.get("object_digest") != saved["digest"]
+                    or not isinstance(runs, list) or not 1 <= len(runs) <= 64
+                    or any(not isinstance(item, dict) or not isinstance(item.get("run"), str)
+                           or not _RUN.fullmatch(item["run"]) for item in runs)
+                    or spheres is None or len(spheres["spheres"]) != 1):
+                raise ValueError("measured point model needs one exact saved sphere and valid scan runs")
+            run_folders = [str(optical_model_root / saved["digest"] / "runs" / item["run"])
+                           for item in runs]
+        except FileNotFoundError as exc:
+            raise PhotoError("saved point transport model unavailable", 404) from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PhotoError(str(exc)) from exc
+        config["calibrated_point_boundary"] = {
+            "model_id": model_id, "record": record, "run_folders": run_folders,
+            "center_m": config["object_center_m"],
+            "object_rotation": config.get("object_rotation", [[1,0,0],[0,1,0],[0,0,1]])}
     return positions.copy().reshape(count, 3, 3), ids.astype(np.int32), pbr, config, seconds
 
 
@@ -1592,8 +1973,10 @@ class PhotoJobs:
             raise PhotoError(receipt.get("error", "Geometry validation failed"), status)
         return receipt["geometry_stats"]
 
-    def start(self, raw: bytes, saved_objects, *, owners=(), client_bridge=None, bridge_url=None, bridge_ca=None) -> dict:
-        vertices, ids, pbr, config, seconds = decode_upload(raw, saved_objects, self.spectral_root)
+    def start(self, raw: bytes, saved_objects, *, owners=(), client_bridge=None, bridge_url=None, bridge_ca=None,
+              optical_model_root: Path | None = None) -> dict:
+        vertices, ids, pbr, config, seconds = decode_upload(
+            raw, saved_objects, self.spectral_root, optical_model_root=optical_model_root)
         if config.get("client_intersections") and (not owners or client_bridge is None or not bridge_url):
             raise PhotoError("Authenticated client work bridge is unavailable",503)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -1686,16 +2069,18 @@ class PhotoJobs:
                            "--out", str(directory), "--seconds", str(seconds),
                            "--native-module-dir", str(self.spectral_root),
                            "--avi-writer-root", str(Path(__file__).resolve().parents[2])]
-                worker_env=None
+                # The service interpreter intentionally lacks torch. Optical aperture
+                # graphs use Spectral's existing AbstractTensor substrate in the worker.
+                worker_env=dict(os.environ,SPECTRAL_TENSOR_BACKEND="abstract")
                 client_join=None
                 if config.get("client_intersections"):
                     from meowdoku.client_ray_relay import RelayError
                     try:
                         secret=client_bridge.register(digest,owners[0])
                         self.client_bridge=client_bridge
-                        worker_env=dict(os.environ,MEOWDOKU_RAY_BRIDGE_URL=bridge_url,
-                                        MEOWDOKU_RAY_BRIDGE_JOB=digest,MEOWDOKU_RAY_BRIDGE_SECRET=secret,
-                                        MEOWDOKU_RAY_BRIDGE_CA=str(bridge_ca or ""))
+                        worker_env.update(MEOWDOKU_RAY_BRIDGE_URL=bridge_url,
+                                          MEOWDOKU_RAY_BRIDGE_JOB=digest,MEOWDOKU_RAY_BRIDGE_SECRET=secret,
+                                          MEOWDOKU_RAY_BRIDGE_CA=str(bridge_ca or ""))
                         client_join=client_bridge.join(digest,owners[0])
                     except RelayError as error:
                         raise PhotoError(str(error),error.status) from error
@@ -1753,8 +2138,10 @@ class PhotoJobs:
     def open_artifact(self, digest: str, name: str, *, hdr: bool = False, lane: int = 0):
         """Open a verified artifact; callers stream it after existing ownership authorization."""
         marker = not hdr and bool(_MARKER.fullmatch(name))
-        pattern = _HDR if hdr else _MARKER if marker else _IMAGE
-        if not _DIGEST.fullmatch(digest) or not pattern.fullmatch(name) or type(lane) is not int or not 0 <= lane < 32:
+        uv = hdr and bool(_UV.fullmatch(name))
+        pattern = (_UV if uv else _HDR) if hdr else _MARKER if marker else _IMAGE
+        if (not _DIGEST.fullmatch(digest) or not pattern.fullmatch(name)
+                or type(lane) is not int or not 0 <= lane < 32 or (uv and lane)):
             raise PhotoError("invalid photo artifact path", 400)
         with self.lock:
             status = self._status_locked(digest, retained_artifact=True)
@@ -1780,7 +2167,12 @@ class PhotoJobs:
                 field = "hdr" if hdr else "marker" if marker else "image"
                 if name not in {frame.get(field) for frame in status.get("frames", [])} and not (marker and status.get("marker") == name):
                     raise PhotoError("completed child artifact is unavailable", 404)
-            if hdr:
+            if uv:
+                available = {status.get('uv_footprints', {}).get('file'),
+                             *(item.get('file') for item in status.get('uv_footprint_slices', []))}
+                if status.get('state') != 'complete' or name not in available:
+                    raise PhotoError('UV footprint is unavailable', 404)
+            elif hdr:
                 available = {frame.get("hdr") for frame in status.get("frames", [])}
                 if status.get("hdr") != name and name not in available:
                     raise PhotoError("HDR exposure is unavailable", 404)

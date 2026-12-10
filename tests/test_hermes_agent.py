@@ -46,6 +46,25 @@ def test_prepare_shape_and_regeneration(tmp_path):
     assert not (home / "SOUL.md").exists()  # no accounts db: warned, continued
 
 
+def test_discord_prepare_uses_mention_gate_without_storing_token(tmp_path):
+    home, _ = _prepare(tmp_path)
+    token_file = tmp_path / "discord.token"
+    token_file.write_text("private-test-token\n", encoding="utf-8")
+    args = A.build_parser().parse_args([
+        "prepare", "--account", "fake", "--provider", "custom", "--model", "m-1",
+        "--base-url", "http://127.0.0.1:1/v1", "--hermes-root", str(tmp_path / "h"),
+        "--speaktome-hermes", str(tmp_path / "mem" / "speaktome_hermes"),
+        "--secrets-dir", str(tmp_path / "sec"), "--accounts-db", str(tmp_path / "none.db"),
+        "--mcp-python", "PY", "--mcp-api", "API", "--discord-token-file", str(token_file),
+    ])
+    assert A.prepare(args) == 0
+    config = (home / "config.yaml").read_text(encoding="utf-8")
+    env = (home / ".env").read_text(encoding="utf-8")
+    assert "  discord:\n    - memory\n    - todo\n" in config
+    assert "discord:\n  require_mention: true\n  thread_require_mention: true\n  auto_thread: false\n  allow_from: '*'\n" in config
+    assert "private-test-token" not in config + env
+
+
 @pytest.mark.skipif(not (A.DEFAULT_PROGRAM / ("Scripts" if os.name == "nt" else "bin")).is_dir(), reason="needs the installed Hermes")
 def test_hermes_itself_enables_only_memory_and_todo(tmp_path):
     """Ask the installed Hermes (not our own reading of the config) which CLI toolsets a prepared home enables."""
@@ -242,6 +261,9 @@ class _FakeServer:
     def poll(self):
         return None
 
+    def wait(self):
+        return 0
+
 
 def _serve_args(tmp_path, *extra):
     model = tmp_path / "m.gguf"
@@ -288,3 +310,57 @@ def test_serve_stops_when_the_job_cannot_be_made(tmp_path):
         pytest.skip("kill-on-close job is Windows")
     with pytest.raises(SystemExit, match="NOT tied"):
         A.serve(_serve_args(tmp_path), tie=lambda: "children are NOT tied to the supervisor", listening=lambda p: False)
+
+
+def test_serve_starts_discord_gateway_with_token_only_in_child_environment(tmp_path, monkeypatch):
+    token_file = tmp_path / "discord.token"
+    token_file.write_text("private-test-token\n", encoding="utf-8")
+    calls, killed = [], []
+    monkeypatch.setattr(A, "prepare", lambda args: 0)
+    monkeypatch.setattr(A, "cycle", lambda args, **kwargs: calls.append(("cycle", kwargs)) or 0)
+    monkeypatch.setattr(A, "kill_tree", lambda process: killed.append(process))
+
+    def popen(command, **kwargs):
+        calls.append((command, kwargs))
+        return _FakeServer()
+
+    assert A.serve(_serve_args(tmp_path, "--discord-token-file", str(token_file)),
+                   tie=lambda: "children are tied", listening=lambda port: False,
+                   healthy=lambda port: True, popen=popen, sleep=lambda _: None) == 0
+    assert calls[1][0][-3:] == ["gateway", "run", "--external-supervisor"]
+    assert calls[1][1]["env"]["DISCORD_BOT_TOKEN"] == "private-test-token"
+    assert "private-test-token" not in str(calls[1][0])
+    assert "sleep" in calls[2][1]
+    assert len(killed) == 2
+
+
+def test_discord_gateway_failure_does_not_stop_speaktome_cycle(tmp_path, monkeypatch, capsys):
+    token_file = tmp_path / "discord.token"
+    token_file.write_text("private-test-token\n", encoding="utf-8")
+    events = []
+    monkeypatch.setattr(A, "prepare", lambda args: 0)
+    monkeypatch.setattr(A, "cycle", lambda args, **kwargs: events.append("cycle") or 0)
+    monkeypatch.setattr(A, "kill_tree", lambda process: events.append("kill"))
+
+    class ExitedGateway(_FakeServer):
+        returncode = 1
+
+        def poll(self):
+            return 1
+
+    processes = iter([_FakeServer(), ExitedGateway()])
+    assert A.serve(_serve_args(tmp_path, "--discord-token-file", str(token_file)),
+                   tie=lambda: "children are tied", listening=lambda port: False,
+                   healthy=lambda port: True, popen=lambda *a, **k: next(processes), sleep=lambda _: None) == 0
+    assert events == ["cycle", "kill"]
+    assert "SpeakToMe cycle continues" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows token ACL provisioning")
+def test_token_acl_failure_preserves_previous_installation():
+    script = ROOT / "tests" / "gemma_discord_acl_failure_check.ps1"
+    installer = ROOT / "examples" / "meowdoku" / "deploy" / "Start-Gemma.ps1"
+    done = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script), str(installer)],
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr or done.stdout
+    assert "ACL failure preserved previous token" in done.stdout

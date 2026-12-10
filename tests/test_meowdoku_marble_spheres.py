@@ -1,5 +1,8 @@
 """Exact-region admission must be authored, authenticated, and fail closed."""
 import copy
+import hashlib
+import json
+import struct
 import numpy as np
 import pytest
 from examples.meowdoku.marble_spheres import saved_analytic_spheres, preflight_triangle_budget
@@ -96,3 +99,87 @@ def test_region_bubble_exact_spheres_survive_full_decode(sphere, tmp_path):
     saved['design']['region_media']['regions'][1].update(mode='injection_dye', material=0)
     with pytest.raises(ValueError, match='explicit volume region'):
         saved_analytic_spheres(saved, vertices, ids, np.asarray(saved['materials']['tables']['pbr']['data']).reshape(-1,16), {'sphere_coverage':'exact'})
+
+
+def test_saved_fit_is_resolved_for_its_exact_sphere_photo_and_live(sphere, tmp_path):
+    from examples.meowdoku import marble_objects as objects, marble_photo as photos
+    _, vertices, _, _ = sphere
+    ids = np.zeros(len(vertices), np.uint32)
+    normals = vertices / np.linalg.norm(vertices, axis=2, keepdims=True)
+    packed = np.empty(len(ids), dtype=[('positions','<f4',(9,)),
+        ('normals','<f4',(9,)),('id','<u4')])
+    packed['positions'] = vertices.reshape(-1, 9)
+    packed['normals'] = normals.reshape(-1, 9)
+    packed['id'] = ids
+    pbr = np.zeros((1, 16), np.float32)
+    pbr[0, :3] = .9
+    pbr[0, 5:7] = [1., 1.5]
+    tables = {name:{'stride':16,'data':pbr.ravel().tolist()}
+              for name in ('pbr','phong','enamel','texstack')}
+    saved = {'v':1,'name':'Calibration sphere','generator':'meowdoku-marble-object-v1',
+        'design':{'base-shape':'marble','kind':'cat_eye','seed':5,
+            'coverage':0,'band-count':0,'bubble-count':0,'shell':'glass',
+            'analytic_spheres':sphere[0]['design']['analytic_spheres']},
+        'materials':{'index':{'glass':0,'eye':0},
+            'extra':{'coated':0,'paintA':0,'paintB':0},'tables':tables},
+        'physical':{'radius-mm':25},'derived':{'massKg':.02},
+        'geometry_sha256':hashlib.sha256(packed.tobytes()).hexdigest()}
+    store = objects.Store(tmp_path / 'objects')
+    digest = store.put(saved)['digest']
+    record = {'schema':'studio-clear-sphere-index-v1', 'object_digest':digest,
+              'sphere_radius_m':.025, 'boundary_radius_m':.026,
+              'frequency_hz':[4.6e14, 6.6e14], 'n_real':[1.48, 1.52],
+              'measurements':32, 'holdout':{'measurements':8,'index_rms':0.,
+                  'exit_point_rms_m':0.,'exit_angle_rms_rad':0.},
+              'source_runs':[{'run':'native-scan','manifest_sha256':'b'*64,
+                              'gimbal_pose':{'yaw_deg':0}}]}
+    raw = json.dumps(record).encode()
+    model_id = 'clear-sphere-' + hashlib.sha256(raw).hexdigest()
+    root = tmp_path / 'optical'
+    model_path = root / digest / 'models' / (model_id + '.json')
+    model_path.parent.mkdir(parents=True)
+    model_path.write_bytes(raw)
+    def wire(**options):
+        data = {'object_digest':digest,'exposure_seconds':30,
+            'transport':'fixed:3','sphere_coverage':'exact',
+            'optical_model_id':model_id,**options}
+        if data['optical_model_id'] is None:
+            del data['optical_model_id']
+        config = json.dumps(data).encode()
+        return (b'MRP1'+struct.pack('<III',len(config),len(ids),0)+config+
+                vertices.astype('<f4').tobytes()+normals.astype('<f4').tobytes()+
+                ids.astype('<u4').tobytes())
+    for options in ({}, {'live':{'session_id':'a'*32}}):
+        config = photos.decode_upload(wire(**options), store, optical_model_root=root)[3]
+        assert config['calibrated_sphere_index'] == record
+        assert config['calibrated_model_id'] == model_id
+    with pytest.raises(photos.PhotoError, match='saved exact-sphere object'):
+        photos.decode_upload(wire(), store)
+    with pytest.raises(photos.PhotoError, match='optical'):
+        photos.decode_upload(wire(), store, optical_model_root=tmp_path / 'other-account')
+
+    run = '1796630000000-' + 'a' * 32
+    point_record = {'schema':'studio-boundary-point-kernel-v1',
+                    'object_digest':digest,
+                    'source_runs':[{'run':run,'manifest_sha256':'b'*64,
+                                    'gimbal_pose':{'yaw_deg':0}}]}
+    point_raw = json.dumps(point_record).encode()
+    point_id = 'point-kernel-' + hashlib.sha256(point_raw).hexdigest()
+    (model_path.parent / (point_id + '.json')).write_bytes(point_raw)
+    fixture = {'vertices':[0.,0.,.2,.01,0.,.2,0.,.01,.2],
+               'material_ids':[0], 'pbr':pbr.ravel().tolist()}
+    point_options = {'optical_model_id':None, 'point_model_id':point_id,
+                     'camera_estimator':'native-t5',
+                     'surface_transport':'studio-pbr-mixture-v1',
+                     'bounce_mode':'manual', 'fixtures':fixture,
+                     'object_center_m':[0.,0.,.18],
+                     'object_rotation':[[0.,0.,1.],[0.,1.,0.],[-1.,0.,0.]]}
+    calibrated = photos.decode_upload(wire(**point_options), store,
+                                      optical_model_root=root)[3]['calibrated_point_boundary']
+    assert calibrated['model_id'] == point_id
+    assert calibrated['record'] == point_record
+    assert calibrated['run_folders'] == [str(root / digest / 'runs' / run)]
+    assert calibrated['object_rotation'] == point_options['object_rotation']
+    with pytest.raises(photos.PhotoError, match='native T5 camera'):
+        photos.decode_upload(wire(**{**point_options, 'camera_estimator':None}),
+                             store, optical_model_root=root)

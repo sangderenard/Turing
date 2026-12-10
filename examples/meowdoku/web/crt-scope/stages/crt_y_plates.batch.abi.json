@@ -1,0 +1,260 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_y_plates__crt_y_plates",
+ "memory_bytes": 921608,
+ "reserved_bytes": 823304,
+ "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ],
+  [
+   "math",
+   "acos",
+   1
+  ],
+  [
+   "math",
+   "acosh",
+   1
+  ],
+  [
+   "math",
+   "asin",
+   1
+  ],
+  [
+   "math",
+   "asinh",
+   1
+  ],
+  [
+   "math",
+   "atan",
+   1
+  ],
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "atanh",
+   1
+  ],
+  [
+   "math",
+   "cos",
+   1
+  ],
+  [
+   "math",
+   "cosh",
+   1
+  ],
+  [
+   "math",
+   "exp",
+   1
+  ],
+  [
+   "math",
+   "log",
+   1
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ],
+  [
+   "math",
+   "sin",
+   1
+  ],
+  [
+   "math",
+   "sinh",
+   1
+  ],
+  [
+   "math",
+   "tan",
+   1
+  ],
+  [
+   "math",
+   "tanh",
+   1
+  ]
+ ],
+ "inputs": [
+  "neck_radius",
+  "p0",
+  "total_energy",
+  "x_plate_gap",
+  "x_plate_z",
+  "y_deflection_voltage",
+  "y_plate_gap",
+  "y_plate_length",
+  "y_plate_z"
+ ],
+ "outputs": [
+  "py_plates",
+  "y_at_x_plates",
+  "pz_after_y_plates"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "neck_radius",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 823304
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "p0",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 831496
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "total_energy",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 839688
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "x_plate_gap",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 847880
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "x_plate_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 856072
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "y_deflection_voltage",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 864264
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "y_plate_gap",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 872456
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "y_plate_length",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 880648
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "y_plate_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 888840
+  },
+  {
+   "kind": "buffer",
+   "value_id": 211,
+   "role": "output",
+   "name": "py_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 897032
+  },
+  {
+   "kind": "buffer",
+   "value_id": 226,
+   "role": "output",
+   "name": "y_at_x_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 905224
+  },
+  {
+   "kind": "buffer",
+   "value_id": 221,
+   "role": "output",
+   "name": "pz_after_y_plates",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 913416
+  }
+ ],
+ "aliased_outputs": [],
+ "constant_outputs": {},
+ "aliases": {},
+ "rows": 1024
+}

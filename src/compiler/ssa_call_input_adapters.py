@@ -1335,7 +1335,9 @@ def integer_arithmetic_policy(mode=None):
 #: backend's own math library: C libm, ``llvm.*``/libm calls, gfortran
 #: intrinsics (never the 1e-6 sine table).  A rounding contract of
 #: scientific or stricter cannot use a language intrinsic; only compute
-#: may.  Any other value refuses by name.
+#: may, and only under a work contract that does not require the cores
+#: (``WorkContract.transcendentals``; ``deploy`` requires them).  Any
+#: other value refuses by name.
 #: ``float_arithmetic``: what the native toolchain may assume about float
 #: arithmetic in code it builds for this contract.  ``fast`` (``compute``) --
 #: reassociation, contraction to FMA, reciprocal and signed-zero freedom, so
@@ -1373,6 +1375,13 @@ def transcendental_policy(mode=None):
     except KeyError:
         raise ValueError(f"unknown numeric conversion mode {mode!r}")
     policy = contract["transcendentals"]
+    # The work contract may require the cores whatever the mode: ``deploy``
+    # does (owner, 2026-12-09), so a deploy build never leaves a float
+    # transcendental on the host's math library, on any lane.
+    from .work_contract import active_contract
+
+    if active_contract().transcendentals == "signal_cores":
+        policy = "signal_cores"
     if policy not in _TRANSCENDENTAL_POLICIES:
         raise ValueError(
             f"transcendentals must be one of {_TRANSCENDENTAL_POLICIES}, "

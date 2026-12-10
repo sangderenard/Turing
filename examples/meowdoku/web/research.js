@@ -5,7 +5,7 @@ const el = (tag, value) => { const node = document.createElement(tag); if (value
 const mode = document.body.dataset.mode;
 const room = mode;
 let current = new URLSearchParams(location.search).get("case");
-let state = null, who = null, briefShown = null, loading = false;
+let state = null, who = null, briefShown = null, loading = null, reloadWanted = false;
 const status = value => { $("message").textContent = value; };
 const when = value => new Date(value * 1000).toLocaleString();
 
@@ -152,12 +152,23 @@ function render() {
   renderEvents();
   status(`${c.title} · updated ${when(c.updated_at)}`);
 }
+// A request that arrives while a load is running is queued, not dropped: the running
+// load repeats once for the newest `current`, and every caller awaits that final load.
 async function loadCase() {
-  if (!current || loading) return;
-  loading = true;
-  try { state = await request(`/api/research/cases/${current}`); render(); await Promise.all([loadChat(),loadThreads(),loadArena()]); }
-  catch (error) { status(error.message); }
-  finally { loading = false; }
+  if (!current) return;
+  if (loading) { reloadWanted = true; return loading; }
+  loading = (async () => {
+    let id;
+    do {
+      reloadWanted = false; id = current;
+      try {
+        const data = await request(`/api/research/cases/${id}`);
+        if (id !== current) continue;
+        state = data; render(); await Promise.all([loadChat(),loadThreads(),loadArena()]);
+      } catch (error) { if (id === current) status(error.message); }
+    } while (reloadWanted || id !== current);
+  })();
+  try { await loading; } finally { loading = null; }
 }
 async function loadArena() {
   const box = $("arena-attempts"); box.replaceChildren();
@@ -321,7 +332,7 @@ $("thread-form").onsubmit = async event => {
 try {
   who = await request("/api/whoami");
   if (!who.signed_in) { $("signin").hidden=false; status("Sign in to participate."); }
-  else { await loadCases(); setInterval(() => { if (current && state && !state.requires_affirmation) {
+  else { $("create-form").hidden = mode !== "research"; await loadCases(); setInterval(() => { if (current && state && !state.requires_affirmation) {
     loadChat(); loadThreads(); if (!["TEXTAREA","INPUT"].includes(document.activeElement?.tagName)) loadCase();
   } },15000); }
 } catch (error) { status(error.message); }

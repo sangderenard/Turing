@@ -82,8 +82,11 @@ async function main() {
     event.preventDefault();
     const note = $("name").value.trim(), email = $("email").value.trim();
     $("make").disabled = true;
+    // The status line answers this attempt only: a failure from an earlier try must not stay beside a new link.
+    $("sent").textContent = "Making the invitation...";
     try {
       const made = await request("/api/invitations", { note, email, days: Number($("days").value) });
+      $("sent").textContent = "Invitation made: its link and code are shown below.";
       show(made, note, email);
       $("form").reset();
       await render();

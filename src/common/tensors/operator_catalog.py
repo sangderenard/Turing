@@ -150,6 +150,7 @@ COMPOSITE_MATH_OPERATORS = frozenset(
         "imag",
         "invert",
         "isinf",
+        "lambertw",
         "isinfinite",
         "logical_and",
         "logical_or",

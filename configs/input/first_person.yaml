@@ -62,6 +62,11 @@ actions:
     edge: press
     argument: {slot: ordinal}
     routes: [game, projected-pointer]
+  interact:
+    inputs: ["keyboard:KeyE"]
+    edge: press
+    routes: [game, projected-pointer]
+    forward: true
   back:
     inputs: ["keyboard:Escape"]
     edge: press

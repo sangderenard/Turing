@@ -1,10 +1,15 @@
 <#
 .SYNOPSIS  SpeakToMe operator shortcuts. Each one calls the repository's deploy scripts as they are; nothing here
 replaces them. From your home folder, in cmd (the SSH default) or PowerShell:  .\stm <command>
+The home folder's stm.ps1 only forwards to this file in the live turing checkout, so a merge updates the shortcut too
+(a copy there fell behind on 2026-12-04: it had no stage command and no Oracle publish).
 
   status    read-only: Apache, the listeners, what would move, the agents, Llama, the condition card
   backup    snapshot the state root (Backup-State.ps1; safe while live)
-  merge     move each live checkout to what landed (Update-LiveCheckouts.ps1; pages republish if turing moved)
+  stage     build Nodus beside the live build trees and stage what changed for the next restart, which installs it
+            (Stage-NodusBuild.ps1; safe while live; STAGED_NODUS_BUILDS.md). merge and publish run it when nodus moved.
+  merge     move each live checkout to what landed (Update-LiveCheckouts.ps1; pages republish if turing moved, the
+            Nodus build is staged if nodus moved)
   publish   merge, and republish the pages even if nothing moved (Update-LiveCheckouts.ps1 -ExportWeb); then the same
             on the Oracle host (speaktome.dev) over SSH: its checkouts move to what landed, its pages re-export, the
             landed oracle-front.conf is installed if it changed, and its Apache reloads, which restarts ORACLE's
@@ -29,7 +34,7 @@ merge, publish and full take -MoveIdentical: an untracked file in a live tree th
 agent wrote it there, then committed it through review) is moved to <state>\backups\untracked-<repo>-<time>\ and the
 fast-forward goes on (Update-LiveCheckouts.ps1 -MoveIdenticalUntracked). A file that differs still blocks.
 #>
-param([Parameter(Position = 0)][ValidateSet('status', 'backup', 'merge', 'publish', 'restart', 'stop', 'start', 'full', 'llama', 'agents', 'agent', 'help')]
+param([Parameter(Position = 0)][ValidateSet('status', 'backup', 'stage', 'merge', 'publish', 'restart', 'stop', 'start', 'full', 'llama', 'agents', 'agent', 'help')]
       [string]$Command = 'help',
       [Parameter(Position = 1)][ValidateSet('list', 'install', 'key', 'run', 'withdraw')][string]$Action = 'list',
       [Parameter(Position = 2)][string]$Name = '',
@@ -191,6 +196,7 @@ state=`$(/srv/powershell/srv/service-venv/bin/python -c 'import json,sys; print(
 op=$OracleOperator
 sudo -u nodus env MEOWDOKU_OPERATOR="`$op" MEOWDOKU_STATE_DIR="`$state" bash "`$stm" publish --oracle-site
 sudo env MEOWDOKU_OPERATOR="`$op" MEOWDOKU_STATE_DIR="`$state" bash "`$stm" front
+# PowerShell appends CRLF to a piped string; keep that CR on a shell comment, not on the front argument.
 "@ -replace "`r", ''
     $global:LASTEXITCODE = 0
     $script | & ssh -i $OracleKey -o ConnectTimeout=20 -o BatchMode=yes $OracleHost 'bash -s' | Out-Host
@@ -206,8 +212,10 @@ switch ($Command) {
         Step 'Start-AgentDay.ps1' @('Status')
         Step 'Start-HostedLlm.ps1' @('Status')
         Step 'Set-SiteCondition.ps1' @('Status')
+        Step 'Stage-NodusBuild.ps1' @('Status')
     }
     'backup'  { Step 'Backup-State.ps1' }
+    'stage'   { Step 'Stage-NodusBuild.ps1' }
     'merge'   { Step 'Update-LiveCheckouts.ps1' $Move }
     'publish' { Step 'Update-LiveCheckouts.ps1' (@('ExportWeb') + $Move); Invoke-OraclePublish }
     'restart' { Invoke-Restart }

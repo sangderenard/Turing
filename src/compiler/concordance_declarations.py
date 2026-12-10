@@ -745,6 +745,9 @@ C_EXCEPTION_OPERATION = declare_page("c_exception_operation", (
 LLVM_EXCEPTION_OPERATION = declare_page("llvm_exception_operation", (
     RowField("source", K.PAGE_REF), RowField("function", K.NAME), RowField("result", K.VALUE_ID),
 ), tuple)  # (semantic operator, input ids, materialization policy)
+FORTRAN_EXCEPTION_OPERATION = declare_page("fortran_exception_operation", (
+    RowField("source", K.PAGE_REF), RowField("function", K.NAME), RowField("result", K.VALUE_ID),
+), tuple)  # (semantic operator, input ids, packet materialization policy)
 C_FAILURE_EXIT = declare_page("c_failure_exit", (
     RowField("site", K.PAGE_REF), RowField("function", K.NAME), RowField("result", K.VALUE_ID),
 ), tuple)  # (semantic operator, input ids, materialization policy)

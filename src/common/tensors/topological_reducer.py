@@ -1507,7 +1507,17 @@ def specialize_python_precision_widths(
             if isinstance(descriptor, Mapping) else None
         )
 
-    def publish_tensor(value_id: int, descriptor: Any) -> None:
+    def publish_tensor(value_id: int, descriptor: Any,
+                       from_ids: tuple[int, ...] = ()) -> None:
+        """Give ``value_id`` the descriptor copied from ``from_ids``.
+
+        The proven shape is DERIVED from the shape cells of the values the
+        descriptor was copied from.  Program: engine_toy.probe_insert.
+        GROUND_LEAD's precision section, ``t169 * t172`` (graph node 277):
+        its shape was copied from the ``precision_sin`` operand, but the post
+        named no cell, and 277 had no shape-state row of its own, so the book
+        refused ``Derived names no source cell``.  Rule: a copied shape cites
+        the operand's proven-shape and shape-state cells."""
         if not isinstance(descriptor, Mapping):
             return
         extents = tuple(descriptor.get("shape") or ())
@@ -1518,13 +1528,26 @@ def specialize_python_precision_widths(
         materialized.setdefault("rank", len(extents))
         target.nodes[int(value_id)]["tensor"] = materialized
         from ...compiler.identity_concordance import (
+            PROVEN_SHAPE_PAGE,
+            SHAPE_STATE_PAGE,
+            _shape_key,
+            current_identity_book,
             record_proven_shape,
             shape_scope_of,
         )
 
+        scope = shape_scope_of(metadata)
+        book = current_identity_book()
+        sources = tuple(
+            ref
+            for source_id in from_ids
+            for page in (PROVEN_SHAPE_PAGE, SHAPE_STATE_PAGE)
+            for ref in (book.latest_ref(page, (_shape_key(scope), int(source_id))),)
+            if ref is not None
+        )
         record_proven_shape(
-            shape_scope_of(metadata), int(value_id), extents,
-            materialized.get("dtype"), level=None,
+            scope, int(value_id), extents,
+            materialized.get("dtype"), level=None, sources=sources,
         )
 
     def call_return_identity(
@@ -1710,7 +1733,7 @@ def specialize_python_precision_widths(
             )
             source_tensor = tensor_descriptor(int(value_id))
             if source_tensor is not None:
-                publish_tensor(int(node_id), source_tensor)
+                publish_tensor(int(node_id), source_tensor, (int(value_id),))
         elif value_id is not None and is_pack and value_id in target:
             value_attributes = target.nodes[value_id].get("attributes") or {}
             leaves = tuple(map(int,
@@ -1768,7 +1791,7 @@ def specialize_python_precision_widths(
                 )
                 source_tensor = tensor_descriptor(int(leaves[0]))
                 if source_tensor is not None:
-                    publish_tensor(int(node_id), source_tensor)
+                    publish_tensor(int(node_id), source_tensor, (int(leaves[0]),))
         precision_flow_widths[int(node_id)] = int(width)
         seeded_tensor = tensor_descriptor(int(node_id))
         if seeded_tensor is not None:
@@ -1969,16 +1992,17 @@ def specialize_python_precision_widths(
                 for value_id in operand_ids
             )
             shaped_operands = tuple(
-                descriptor for descriptor in operand_tensors
+                (int(operand_id), descriptor)
+                for operand_id, descriptor in zip(operand_ids, operand_tensors)
                 if isinstance(descriptor, Mapping)
                 and tuple(descriptor.get("shape") or ())
             )
             if shaped_operands:
-                result_tensor = max(
+                source_id, result_tensor = max(
                     shaped_operands,
-                    key=lambda item: len(tuple(item.get("shape") or ())),
+                    key=lambda item: len(tuple(item[1].get("shape") or ())),
                 )
-                publish_tensor(int(node_id), result_tensor)
+                publish_tensor(int(node_id), result_tensor, (source_id,))
                 precision_flow_tensors[int(node_id)] = copy.deepcopy(
                     result_tensor
                 )
@@ -3102,6 +3126,18 @@ PRECISION_TYPE_ALIASES = {"double": "float64", "float": "float32",
 #: silently misses and falls through to the ordinary operation.
 PRECISION_CLOSED_OPERATIONS = (
     "Add", "Sub", "Mul", "Div", "Sqrt", "Exp", "Log", "neg",
+    # The rest of the eager Precision surface: each lowers from the same
+    # registered proof core and identity its eager method uses
+    # (WideExpansionEmitter.wide_function). Abs and Select are the SSA
+    # spellings an ordinary op reading a limbed operand already has.
+    "Sin", "Cos", "Tan", "Sinh", "Cosh", "Tanh", "Atan", "Expm1", "Log1p",
+    "Abs", "Select",
+)
+
+#: Precision methods whose argument and result are one wide value.
+PRECISION_UNARY_FUNCTIONS = (
+    "Sqrt", "Exp", "Log", "Sin", "Cos", "Tan", "Sinh", "Cosh", "Tanh",
+    "Atan", "Expm1", "Log1p", "Abs",
 )
 
 #: The greatest width represented in the legacy inspectable qualified-name
@@ -5646,6 +5682,18 @@ def _abstract_tensor_static_cat_class(graph, node_id, data, scope, page):
     return result
 
 
+#: AbstractTensor accessors whose result the compiled program names by a
+#: value of a known class although the eager method declares ``-> Any``.
+#: ``get_dtype`` returns the backend's dtype object eagerly; compiled, a dtype
+#: is its NAME (``_dtype_argument_name``; ``to_dtype("int64")`` is a string
+#: literal), so the result is a ``builtins.str``.  ``get_device`` is absent:
+#: placement keywords are erased at normalization
+#: (``ast_control_normalization``), never named.
+ACCESSOR_RESULT_CLASSES: dict[str, str] = {
+    "get_dtype": "builtins.str",
+}
+
+
 def _abstract_tensor_method_result_class(
     graph: Any, node_id: int, data: Mapping[str, Any], scope: Any, page: Any,
 ) -> str | None:
@@ -5703,6 +5751,33 @@ def _abstract_tensor_method_result_class(
     method = getattr(AbstractTensor, method_name, None)
     if method is None:
         return None
+    # Program: ``_axis_index(n, U.get_dtype(), ...)`` (``linalg``), whose
+    # body is ``AbstractTensor.arange(n, dtype=dtype)``.  Wrong record:
+    # ``get_dtype`` declares ``-> Any`` (the backend's dtype object), so its
+    # result had no class row, the call edge carried none to the formal, and
+    # the helper's generic body refused "input 'dtype' ... consumed as a host
+    # scalar but class resolution returned missing_source_value_class".
+    # Rule: an accessor whose result the compiled program names by a value
+    # of a declared class (``ACCESSOR_RESULT_CLASSES``) has that class,
+    # DERIVED from the node's cell, the receiver's class cell and the
+    # method's definition.
+    accessor_class = ACCESSOR_RESULT_CLASSES.get(method_name)
+    if accessor_class is not None:
+        definition = _static_symbol_definition_cell(method)
+        if definition is None:
+            return None
+        _concord_source_value_class(
+            scope, value_id, accessor_class,
+            source="AbstractTensor accessor result",
+            provenance=_Derived(tuple(dict.fromkeys(
+                cell for cell in (
+                    node_identity_cell(graph, int(node_id)), receiver_cell,
+                    definition,
+                )
+                if cell is not None
+            ))),
+        )
+        return accessor_class
     try:
         declared = inspect.signature(method).return_annotation
     except (TypeError, ValueError):
@@ -9447,6 +9522,7 @@ def _normalize_lexical_values(
     parameter_sequence_element_classes: dict[str, str] = {}
     parameter_mapping_value_classes: dict[str, str] = {}
     parameter_sequence_member_classes: dict[str, tuple[str, ...]] = {}
+    parameter_sequence_inner_element_classes: dict[str, str] = {}
     parameter_mapping_key_classes: dict[str, str] = {}
     known_class_identities = {
         record.identity for record in navigation_table.classes
@@ -9879,6 +9955,28 @@ def _normalize_lexical_values(
             elif element_identity in known_class_identities:
                 parameter_sequence_element_classes[argument.arg] = str(
                     element_identity
+                )
+            # Issue 302ced86.  Program: ``def f(rows: list[list[float]])``
+            # then ``for r in rows: for x in r: total += x``.  Wrong
+            # record: the element annotation is a Subscript, not a Name, so
+            # nothing was recorded; ``r`` and ``x`` had no class and the sum
+            # took no dtype ("region value ... has no settled dtype").
+            # Rule: an element annotated ``list[C]`` with C one primitive
+            # class declares the element class ``builtins.list`` and the
+            # inner element class C, both from the same annotation cell.
+            elif (
+                aggregate_kind == "list"
+                and isinstance(element, ast.Subscript)
+                and isinstance(element.value, ast.Name)
+                and element.value.id == "list"
+                and isinstance(element.slice, ast.Name)
+                and element.slice.id in primitive_class_identities
+            ):
+                parameter_sequence_element_classes[argument.arg] = (
+                    "builtins.list"
+                )
+                parameter_sequence_inner_element_classes[argument.arg] = (
+                    primitive_class_identities[element.slice.id]
                 )
         # Issue c2a20f27.  Program: ``def total(rows: Sequence[Row])`` then
         # ``for row in rows: result += row.value``.  ``typing.Sequence`` has
@@ -10829,6 +10927,13 @@ def _normalize_lexical_values(
                     "sequence_element_class_ref": str(element_class),
                     "sequence_element_annotation_cell": annotation_cell,
                 })
+                inner_class = parameter_sequence_inner_element_classes.get(
+                    name
+                )
+                if inner_class is not None:
+                    attributes["sequence_inner_element_class_ref"] = str(
+                        inner_class
+                    )
             member_classes = parameter_sequence_member_classes.get(name)
             if member_classes is not None and annotation_cell is not None:
                 attributes.update({
@@ -11847,6 +11952,34 @@ def _normalize_lexical_values(
                     iterator_value = mapping_id
         if (
             class_identity is None
+            and isinstance(iterator_value, int)
+            and iterator_value in graph.G
+        ):
+            # A bytes (or bytearray) iterable yields Python ints. Derive the
+            # target's class from this exact iterable's source class row,
+            # before a later process-subgraph read-scope fork snapshots it.
+            from ...compiler.concordance_declarations import SOURCE_VALUE_CLASS
+            iterable_id = int(graph.G.nodes[int(iterator_value)].get(
+                "value_id", iterator_value,
+            ))
+            iterable_book = current_identity_book()
+            iterable_class_cell = iterable_book.latest_ref(
+                SOURCE_VALUE_CLASS, (value_class_scope, iterable_id),
+            )
+            iterable_class = (
+                None if iterable_class_cell is None
+                else iterable_book.page(SOURCE_VALUE_CLASS).cell(
+                    iterable_class_cell.row, iterable_class_cell.column,
+                )
+            )
+            if (
+                isinstance(iterable_class, tuple)
+                and iterable_class[0] in {"builtins.bytes", "builtins.bytearray"}
+            ):
+                class_identity = "builtins.int"
+                annotation_cell = iterable_class_cell
+        if (
+            class_identity is None
             and iterator_attributes.get("extraction_identity")
             == "builtins.range"
         ):
@@ -11878,6 +12011,18 @@ def _normalize_lexical_values(
         if declaration is not None:
             class_identity = ".".join(declaration.row)
         target_attributes["result_class_ref"] = str(class_identity)
+        inner_class = iterator_attributes.get(
+            "sequence_inner_element_class_ref"
+        )
+        if inner_class is not None and str(class_identity) == "builtins.list":
+            # Issue 302ced86: the element of ``list[list[C]]`` is itself a
+            # list of C; the same annotation cell declares its elements, so
+            # ``for x in r`` projects C.  No aggregate_kind is stamped on
+            # ``r``: that would demand a sequence arena it does not own.
+            target_attributes["sequence_element_class_ref"] = str(inner_class)
+            target_attributes["sequence_element_annotation_cell"] = (
+                annotation_cell
+            )
         sources = tuple(dict.fromkeys(filter(None, (
             annotation_cell, declaration,
             node_identity_cell(graph, int(iterator_value)),
@@ -28866,6 +29011,9 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 not isinstance(expression, ast.Call)
                 or not isinstance(expression.func, ast.Attribute)
                 or attributes.get("python_precision_boundary")
+                # A planted Precision operation (``x.sin()`` on a wide
+                # value) is vocabulary, not a call into the eager class.
+                or attributes.get("python_precision_operator")
                 or attributes.get("method_ref") is not None
             ):
                 continue
@@ -29732,17 +29880,121 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
                 )
 
         precision_methods = {
-            "sqrt": "Sqrt",
-            "exp": "Exp",
-            "log": "Log",
+            operation.lower(): operation
+            for operation in PRECISION_UNARY_FUNCTIONS
+            if operation != "Abs"
         }
+        # ``abs(x)`` and ``AbstractTensor.where(c, a, b)`` on wide values:
+        # the builtin and the module function are Precision vocabulary too
+        # (``Precision.__abs__``; ``extended_precision.where``), never a
+        # call into the eager class.
+        def plant_call_vocabulary() -> bool:
+            planted = False
+            for node_id, data in tuple(target_graph.nodes(data=True)):
+                expression = data.get("expr_obj")
+                attributes = data.setdefault("attributes", {})
+                if (
+                    attributes.get("python_precision_operator")
+                    or not isinstance(expression, ast.Call)
+                ):
+                    continue
+                func = expression.func
+                if isinstance(func, ast.Name) and func.id == "abs":
+                    source_operation, arity = "Abs", 1
+                elif (isinstance(func, ast.Attribute) and func.attr == "where"
+                      and isinstance(func.value, ast.Name)
+                      and func.value.id == "AbstractTensor"):
+                    source_operation, arity = "Select", 3
+                else:
+                    continue
+                arguments = {
+                    str(role): int(parent)
+                    for parent, role in data.get("parents", ())
+                    if int(parent) in target_graph
+                }
+                operand_ids = tuple(
+                    arguments.get(f"arg:{index}") for index in range(arity)
+                )
+                if None in operand_ids or len(expression.args) != arity:
+                    continue
+                wide = tuple(
+                    _resolved_source_value_class(target_graph, value_id)
+                    for value_id in operand_ids[arity - 1 if arity == 1 else 1:]
+                )
+                wide = tuple(item for item in wide if is_real_precision(item[0]))
+                if not wide:
+                    continue
+                limbs = max(int(item[1]) for item in wide)
+                class_identity = str(wide[0][0])
+                operation = PRECISION_SINGULAR_NAMES[source_operation]
+                attributes.update({
+                    "python_precision_operator": True,
+                    "precision_limbs": int(limbs),
+                    "result_class_ref": class_identity,
+                    "precision_source_operation": source_operation,
+                })
+                # Ingestion read ``abs(...)`` against the tensor catalog and
+                # wrote ``tensor='abs'``.  That spelling is not this call's
+                # identity once its operand is proven Precision (the rule of
+                # ``_drop_spelled_tensor_operation``): left on the node, SSA
+                # emission dispatched it as a one-double ``unary_double`` abs
+                # and the wide value lost its tail limb.
+                for field in (
+                    "callee_ref", "method_ref", "constructor_ref",
+                    "class_ref", "tensor_candidate", "tensor",
+                ):
+                    attributes.pop(field, None)
+                accessor_id = id(func)
+                if accessor_id in target_graph:
+                    accessor_attributes = target_graph.nodes[
+                        accessor_id
+                    ].setdefault("attributes", {})
+                    for field in (
+                        "callee_ref", "method_ref", "bound_method_ref",
+                    ):
+                        accessor_attributes.pop(field, None)
+                    accessor_attributes["python_precision_operator"] = (
+                        f"{source_operation.lower()}-selector"
+                    )
+                data["type"] = operation
+                data["op"] = operation
+                _replace_inputs(
+                    target_wrapper, int(node_id),
+                    tuple((int(value_id), f"arg:{index}")
+                          for index, value_id in enumerate(operand_ids)),
+                )
+                read_ids = operand_ids if arity == 1 else operand_ids[1:]
+                _concord_source_value_class(
+                    scope, int(node_id), class_identity,
+                    precision_limbs=int(limbs),
+                    source=f"Precision {source_operation}",
+                    provenance=_Derived(_source_cells((
+                        *_node_identity_cells(
+                            target_wrapper, node_id, *operand_ids,
+                        ),
+                        *(
+                            current_identity_book().latest_ref(
+                                _SOURCE_VALUE_CLASS, (scope, int(value_id)),
+                            )
+                            for value_id in read_ids
+                        ),
+                    ))),
+                )
+                concord_operator(
+                    int(node_id), source_operation,
+                    int(operand_ids[0] if arity == 1 else operand_ids[1]),
+                    class_identity, int(limbs),
+                )
+                planted = True
+            return planted
+
         # A method can feed an operator and an operator can feed a method.
         # Settle both from the same producer-edge identities to a fixed point;
         # ordering these as two one-shot loops lost `(wide.exp() - 1)` between
         # the two and left the following collapse without a class descriptor.
         changed = True
         while changed:
-            changed = False
+            changed = plant_call_vocabulary()
             for node_id, data in tuple(target_graph.nodes(data=True)):
                 expression = data.get("expr_obj")
                 if not isinstance(expression, (ast.BinOp, ast.UnaryOp)):

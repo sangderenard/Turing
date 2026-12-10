@@ -818,6 +818,7 @@ class Supervisor:
         self.secrets_restricted = False
         self._lock_file = None
         self.hosted_tasks = []
+        self._hosted_worker = None
         self._disabled_tasks = set()    # hosted tasks last read as disabled (a valid state, logged once)
         self._task_failures = {}        # hosted task -> the start failure last logged for it
 
@@ -857,6 +858,8 @@ class Supervisor:
         flag = "/Run" if action == "start" else "/End"
         for name in self.hosted_tasks:
             if action == "start":
+                if self.stop.is_set():
+                    return
                 enabled = self._task_enabled(name)
                 if enabled is False:
                     if name not in self._disabled_tasks:
@@ -866,6 +869,8 @@ class Supervisor:
                 if enabled and name in self._disabled_tasks:
                     self._disabled_tasks.discard(name)
                     self.log(f"hosted task {name!r} is enabled again")
+                if self.stop.is_set():
+                    return
             try:
                 result = subprocess.run(["schtasks.exe", flag, "/TN", name], capture_output=True, text=True, timeout=35)
             except (subprocess.TimeoutExpired, OSError) as error:  # a slow Task Scheduler must never end the supervisor
@@ -881,6 +886,29 @@ class Supervisor:
                 self.log(f"hosted task {name!r} {action} requested (it failed before)")
             elif not quiet:
                 self.log(f"hosted task {name!r} {action} requested")
+
+    def _start_hosted_task_worker(self):
+        """Reassert hosted tasks without holding the instance control loop."""
+        if not self.hosted_tasks:
+            return
+        if self._hosted_worker is not None:
+            raise RuntimeError("hosted task worker already started")
+
+        def run_checks():
+            first = True
+            while not self.stop.is_set():
+                try:
+                    self.task_action("start", quiet=not first)
+                except Exception as error:
+                    self.log(f"hosted task check failed: {error!r}")
+                first = False
+                if self.stop.wait(HOSTED_CHECK_S):
+                    break
+
+        self._hosted_worker = threading.Thread(
+            target=run_checks, name="hosted-task-check", daemon=True,
+        )
+        self._hosted_worker.start()
 
     def log(self, text):
         line = time.strftime("%Y-%m-%d %H:%M:%S ") + f"[apache_supervisor] {text}"
@@ -1024,12 +1052,9 @@ class Supervisor:
                 except Exception as error:
                     inst.state = "failed"
                     self.log(f"{inst.name}: start failed: {error!r}")
-            self.task_action("start")
-            loans_due, hosted_due = 0.0, time.monotonic() + HOSTED_CHECK_S
+            self._start_hosted_task_worker()
+            loans_due = 0.0
             while not self.stop.wait(1.0):
-                if time.monotonic() >= hosted_due:
-                    hosted_due = time.monotonic() + HOSTED_CHECK_S
-                    self.task_action("start", quiet=True)
                 if time.monotonic() >= loans_due:           # [LOAN] before the requests, so a loan's restart finds its instance
                     loans_due = time.monotonic() + LOAN_CHECK_S
                     try:
@@ -1189,6 +1214,10 @@ class Supervisor:
             instance_control.mark_announced(db, item["id"], 2 if cancelled else 1)
 
     def shutdown(self):
+        self.stop.set()
+        if self._hosted_worker is not None:
+            self._hosted_worker.join()
+            self._hosted_worker = None
         self.task_action("stop")
         self.log("stopping instances")
         for inst in self.instances:

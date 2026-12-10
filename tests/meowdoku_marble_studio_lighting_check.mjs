@@ -127,6 +127,7 @@ assert.equal(Number(elements['room-scale'].value),6);
 assert.equal(room,1);assert.equal(backdrop,4);
 const fields=Object.fromEntries(LIGHTING_PROFILE_FIELDS.map(id=>[id,elements[id]]));
 const legacy=copy(saved);delete legacy.scale;delete legacy.controls['room-scale'];
+delete legacy.controls['atmosphere-extinction'];
 delete legacy.strengths;
 legacy.poses.poses=legacy.poses.poses.slice(0,7);
 for(const [i,id] of ['key-filter-left','key-filter-right','background-filter','kicker-left-filter',
@@ -138,6 +139,7 @@ delete legacy.table;
 delete legacy.gobos;
 assert.equal(validateStudioLighting(legacy,fields,names).controls['room-scale'],1);
 const migrated=validateStudioLighting(legacy,fields,names);
+assert.equal(migrated.controls['atmosphere-extinction'],0,'Old profiles retain clear air in native photos');
 assert.deepEqual(migrated.poses.poses.slice(0,7),legacy.poses.poses);
 assert.equal(migrated.poses.poses.length,10);
 for(const [id,value] of Object.entries(legacy.controls))assert.equal(migrated.controls[id],value);

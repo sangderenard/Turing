@@ -290,6 +290,49 @@ def test_max_of_two_constants_stays_the_scalar_builtin():
     assert ".maximum(" not in source
 
 
+@pytest.mark.parametrize("operation, expected", [
+    ("And", lambda m: m & True),
+    ("LAnd", lambda m: m & True),
+    ("Or", lambda m: m | False),
+    ("LOr", lambda m: m | False),
+    ("Xor", lambda m: m ^ True),
+])
+def test_a_constant_left_operand_of_a_tensor_bitop_is_not_the_receiver(operation, expected):
+    """``True & mask`` must not be spelled with the literal on the left.
+
+    AbstractTensor defines ``__and__``/``__or__``/``__xor__`` but no reflected
+    ``__rand__``/``__ror__``/``__rxor__``, so ``(True & m)`` raises TypeError
+    at run time. And/Or/Xor are commutative, so the tensor operand goes first,
+    as ``Max``/``Min`` already do above.
+    """
+
+    from src.common.tensors import AbstractTensor
+    import numpy as np
+
+    mask = SSAValue(0, dtype="bool")
+    constant = SSAValue(1, dtype="bool")
+    result = SSAValue(2, dtype="bool")
+    value = operation in ("And", "LAnd", "Xor")
+    function = _one_block(
+        Instr("Const", [], constant, attributes={"value": value}),
+        Instr(operation, [constant, mask], result),
+        Instr("Ret", [result], SSAValue(3)),
+        name="bitop_law",
+        args=[mask],
+    )
+
+    body, _ = materialize_function_body(
+        function, parameter_names=("m",), tensor_vocabulary=True,
+    )
+    source = to_source(ast.Module(body=body, type_ignores=[]))
+    namespace = {"AbstractTensor": AbstractTensor}
+    exec(compile("def bitop_law(m):\n" + "\n".join(f"    {line}" for line in source.splitlines()), "<t>", "exec"), namespace)
+    values = np.array([True, True, False])
+    got = namespace["bitop_law"](AbstractTensor.get_tensor(values))
+    want = expected(AbstractTensor.get_tensor(values))
+    assert np.array_equal(np.asarray(got.data), np.asarray(want.data))
+
+
 def test_pi_reads_the_one_shared_bounded_constant_home():
     """``Pi`` is a semantic operation until lowering, same as every native
     backend (``ssa_c_backend``, ``ssa_llvm_backend``, ...) reads it -- not a

@@ -187,7 +187,7 @@ export function createPhongCapture({canvas,frameSource=()=>canvas,makeCanvas=()=
     get trackingLens(){return !!video?.shotLens&&video.state!=='stopping';},
     get lockstep(){return !!video?.lockstep&&video.state!=='stopping';},
     get state(){return {ready,photoPending:!!photo,videoState:video?.state??'idle',videoSupported:!!mime||!!frameEncoder,
-      lockstep:!!video?.lockstep,fps:video?.fps??null};}};
+      lockstep:!!video?.lockstep,fps:video?.fps??null,frames:video?.frames??null};}};
 }
 
 export function mountPhongCapture({doc=document,canvas,gl,urls=URL,...options}) {

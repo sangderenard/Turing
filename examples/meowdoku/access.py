@@ -49,12 +49,14 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import posixpath
 import sys
 import threading
 import time
 import urllib.request
 from http import HTTPStatus
 from pathlib import Path
+from urllib.parse import unquote
 
 ORIGINS = ("lan", "dns", "ip")
 TIERS = ("shader", "play", "dev", "edit")
@@ -71,6 +73,11 @@ LAN_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
 SHADER_FILES = ("/shader.html", "/loading_panel.js", "/loading_anim.js", "/octet_codec.js", "/access.js",
                 "/llms.txt")              # [LLMS] directions for agents (llmstxt.org), for anyone, case 7ab138b9813e4cceb687b9fc47149329
 SHADER_PAGE = "/shader.html"
+# [PUBLIC-STATIC] Self-contained static pages on public display (owner, 2026-12-09: "we need stuff on public display to
+# play with ... the ascii page and this oscilliscope page"; "they have to be static and public"). Files only: each makes
+# no site API or socket call, and the tier's API refusal below is unchanged. A folder covers the files beneath it.
+PUBLIC_STATIC_FILES = ("/ascii-motion.html",)       # one file: its script, weights and demo frames are inline
+PUBLIC_STATIC_FOLDERS = ("/crt-scope",)             # engine_toy's CRT oscilloscope: page, workers, stage Wasm
 # Public sign-in, preview, and consented alpha registration (server.py _shader_request / _login_post).
 SHADER_LOGIN_FILES = ("/login.html", "/login.js", "/messenger-widget.js", "/site-nav.js")   # the widget renders nothing without the message capability
 SHADER_LOGIN_GETS = ("/api/account/me",)
@@ -88,6 +95,14 @@ CREDENTIAL_SOCKETS = ("/ws/contract/",)
 
 # /api/action types that act on the whole process (the shared learner, the Lichess client, the pilot weights), not on the caller's table.
 EDIT_ACTIONS = frozenset({"demo_learning", "arena_save", "arena_stop", "arena_resume", "lichess_pause", "lichess_resume", "pilot_arch"})
+
+
+def public_static(path: str) -> bool:
+    """True for a declared public static page or a file under a declared folder. The path is decoded and normalized
+    the way the static file handler resolves it, so "/crt-scope/../x" or its percent-encoded form is not inside."""
+    clean = posixpath.normpath(unquote(path))
+    return clean in PUBLIC_STATIC_FILES or any(clean == folder or clean.startswith(folder + "/")
+                                               for folder in PUBLIC_STATIC_FOLDERS)
 
 
 def parse_ip(text: str):

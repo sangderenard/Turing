@@ -16,6 +16,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import sympy
 from sympy.matrices.expressions.matexpr import MatrixElement
+from ..common.tensors.symbolic_linalg import LinearSolve, LinearSolveComponent
 from sympy.core.function import AppliedUndef
 
 from ..common.tensors.topological_reducer import _set_operands
@@ -583,7 +584,153 @@ def _exact_respelling(value):
         return 1 / sympy.cos(value.args[0])
     if isinstance(value, sympy.csc):
         return 1 / sympy.sin(value.args[0])
+    if isinstance(value, sympy.LambertW):
+        return _lambertw_definition(value)
+    if isinstance(value, sympy.erf):
+        return _erf_definition(value)
     return None
+
+
+#: Where erf is +-1 in binary64: 1 - erf(x) < 2**-54 from 379/64 on
+#: (erfc(379/64) = 5.53e-17; erfc = 2**-54 at 5.92159).
+ERF_SATURATION = sympy.Rational(379, 64)
+#: Below this |x| erf is Kummer's series; from it on, 1 - erfc by the even
+#: continued fraction. Chosen for the fewest operations: the series needs
+#: 39 terms to 5/2 (99 to the saturation radius) and the fraction 15 levels
+#: from 5/2 (measured 2026-12-09, crt texel law; see _erf_definition).
+ERF_KUMMER_RADIUS = sympy.Rational(5, 2)
+#: Levels of the even fraction: the first count whose erfc is within 2**-58
+#: absolute of mpmath at 5/2, 11/4 and 7/2 (it converges faster as x grows).
+ERF_FRACTION_LEVELS = 15
+
+
+def _erf_kummer_coefficients(radius=ERF_KUMMER_RADIUS) -> tuple:
+    """``2**n / (2n+1)!!``: the series of ``1F1(1; 3/2; u)`` in ``u = x**2``.
+
+    Exact rationals. The order is the first at which the tail, bounded
+    geometrically once the term ratio ``2u/(2n+3)`` is below 1, is under
+    ``2**-60`` of the partial sum at ``u = radius**2`` (39 terms at 5/2).
+    """
+    from fractions import Fraction
+
+    radius = Fraction(radius.p, radius.q)
+    u = radius * radius
+    coefficients, coefficient, partial, term, n = [], Fraction(1), Fraction(0), Fraction(1), 0
+    while True:
+        coefficients.append(coefficient)
+        partial += term
+        n += 1
+        coefficient = coefficient * 2 / (2 * n + 1)
+        term = term * 2 * u / (2 * n + 1)
+        ratio = 2 * u / (2 * n + 3)
+        if ratio < 1 and term / (1 - ratio) < partial / 2 ** 60:
+            break
+    return tuple(sympy.Rational(c.numerator, c.denominator) for c in coefficients)
+
+
+def _erf_definition(value):
+    """``erf(x)`` as a subgraph of exp, Abs, Piecewise and arithmetic.
+
+    Kummer's transformation, ``erf(x) = (2/sqrt(pi)) x e^(-x**2)
+    1F1(1; 3/2; x**2)``: the hypergeometric series has positive terms only,
+    so its Horner sum in ``u = x**2`` cannot cancel, where erf's own Taylor
+    series alternates with terms reaching 1e14 at x = 6. The factor ``|x|``
+    keeps small arguments relatively accurate. The series is used below
+    ``ERF_KUMMER_RADIUS``; from there erf is ``1 - erfc`` with erfc as the
+    even (J-) continued fraction ``erfc(x) = (2/sqrt(pi)) x e^(-x**2) /
+    (2x**2 + 1 - 1*2/(2x**2 + 5 - 3*4/(2x**2 + 9 - ...)))``, whose levels
+    are all positive there (no cancellation) and where erfc <= 4.1e-4, so
+    its absolute error is what erf needs. The split replaced a 99-term
+    series over the whole range (2026-12-09): about 120 operations instead
+    of about 205, 117 -> 72 ns a row in the Wasm batch lane, and the worst
+    error against mpmath over [-7, 7] fell from 1.3e-15 to 4.4e-16. Each
+    branch's argument is selected BEFORE its arithmetic, as
+    ``_lambertw_definition`` selects its seeds: the series sees 0 outside
+    its radius, the fraction sees the radius inside it, and |x| is clamped
+    to ``ERF_SATURATION``, where erf is +-1 in binary64 (``1 - erfc``
+    rounds to 1 there), so no lane evaluates a branch out of range. One
+    ``exp(-x**2)`` of the clamped |x| serves both branches: in each one's
+    own range its argument is that |x|. erf is odd: the sign is applied
+    last. Like Lambert W this is not an exact identity but the function
+    evaluated to the working precision, and no process of its own: a law's
+    erf lowers wherever exp and Piecewise do. A NaN argument answers 1
+    (every comparison is false), not NaN.
+    """
+    if len(value.args) != 1:
+        raise ValueError(f"erf takes one argument, got {value.args!r}")
+    (argument,) = value.args
+    magnitude = sympy.Abs(argument)
+    clamped = sympy.Piecewise((magnitude, sympy.StrictLessThan(magnitude, ERF_SATURATION)),
+                              (ERF_SATURATION, True))
+    gauss = sympy.exp(-clamped * clamped)
+    inside = sympy.StrictLessThan(magnitude, ERF_KUMMER_RADIUS)
+    reduced = sympy.Piecewise((magnitude, inside), (0, True))
+    square = reduced * reduced
+    series = sympy.Integer(0)
+    for coefficient in reversed(_erf_kummer_coefficients()):
+        series = coefficient + square * series
+    # 2/sqrt(pi) as a 40-digit rational, as the coefficients are rationals:
+    # left symbolic, the batch lane spelled sqrt(pi) as a tensor kernel
+    # call with a scalar result that has no arena ("lacks a booked static
+    # arena", 2026-12-09).
+    scale = sympy.Rational(str(sympy.N(2 / sympy.sqrt(sympy.pi), 40)))
+    near = scale * reduced * gauss * series
+    outer = sympy.Piecewise((ERF_KUMMER_RADIUS, inside), (clamped, True))
+    twice_square = 2 * outer * outer
+    fraction = twice_square + 4 * ERF_FRACTION_LEVELS + 1
+    for level in range(ERF_FRACTION_LEVELS, 0, -1):
+        fraction = twice_square + (4 * level - 3) - sympy.Integer((2 * level - 1) * (2 * level)) / fraction
+    far = 1 - scale * outer * gauss / fraction
+    positive = sympy.Piecewise((near, inside), (far, True))
+    return sympy.Piecewise((-positive, sympy.StrictLessThan(argument, 0)), (positive, True))
+
+
+def _lambertw_definition(value):
+    """``LambertW(x)`` as its defining equation ``w e^w = x``, solved in SymPy.
+
+    A subgraph of constructs every table already has (``exp``, ``log``,
+    ``Pow``, ``Piecewise``), so a law's Lambert W lowers wherever its
+    primitives do and is never a process of its own. The definition is
+    ``SignalMath.lambertw``'s, written over SymPy: principal real branch;
+    seeds from the equation's expansions -- the branch series in
+    ``p = sqrt(2 (e x + 1))`` below ``-1/4``, ``L - log L`` above ``e``,
+    ``log(1 + x)`` between, each argument selected BEFORE its arithmetic so
+    no lane makes a NaN for the selection to carry -- then
+    ``LAMBERTW_HALLEY_STEPS`` Halley steps on ``f(w) = w e^w - x`` divided
+    through by ``e^w`` (``r = w - x e^-w``), which converge in binary64 (worst
+    4 ulp above ``-0.36``; the branch point carries the cancellation in
+    ``e x + 1``). Not an exact identity like the entries above: the equation
+    solved to the working precision. ``AbstractTensor.lambertw`` is the same
+    equation on the signal-math surface and is what a law compiled FROM
+    AbstractTensor reaches; SymPy reaches this. Another branch (``LambertW(x,
+    k)``) has no definition here and is refused.
+    """
+    from ..common.tensors.signal_math import LAMBERTW_HALLEY_STEPS
+
+    if len(value.args) != 1:
+        raise ValueError(
+            f"{value}: only the principal branch of LambertW has a definition")
+    (x,) = value.args
+    e = sympy.Float(sympy.E, 17)
+    quarter = sympy.Rational(-1, 4)
+    branch, large = x < quarter, x > e
+    p = sympy.sqrt(2 * (e * sympy.Piecewise((x, branch), (quarter, True)) + 1))
+    near = ((p * sympy.Rational(11, 72) - sympy.Rational(1, 3)) * p + 1) * p - 1
+    logged = sympy.log(sympy.Piecewise((x, large), (e, True)))
+    far = logged - sympy.log(logged)
+    middle = sympy.log(1 + sympy.Piecewise((0, branch), (x, True)))
+    w = sympy.Piecewise((near, branch), (far, large), (middle, True))
+    # The steps are plain arithmetic. The AbstractTensor form guards two
+    # exact points with selections; here they are not needed and cost
+    # SymPy minutes per step to construct over the shared iterate. A settled
+    # lane (r = 0) already steps by 0 / denominator = 0, and the slope
+    # w + 1 vanishes only on an iterate of exactly -1, which the branch seed
+    # reaches only at x = -1/e exactly.
+    for _ in range(LAMBERTW_HALLEY_STEPS):
+        residual = w - x * sympy.exp(-w)
+        slope = w + 1
+        w = w - residual / (slope - (w + 2) * residual / (2 * slope))
+    return w
 
 
 #: Gauss-Legendre points used when an Integral survives symbolic
@@ -987,11 +1134,85 @@ def lower_integral_declaration(declaration, graph, ingest) -> int:
     return result
 
 
+def lower_tensor_declaration(declaration, graph, ingest) -> int:
+    """A declared AbstractTensor linear-algebra construct (``symbolic_linalg``).
+
+    ``solve``: the system's entries are each ingested as ordinary law values
+    (shape ``(batch,)``) and placed by their one-hot basis constants,
+    ``A = sum a_ij E_ij`` of shape ``(batch, n, n)`` and ``b = sum b_i e_i``
+    of shape ``(batch, n)`` -- constants, ``unsqueeze``, multiply and add,
+    which the native law lane lowers (``AbstractTensor.stack`` over a tuple
+    of law values left its result's dtype unsettled there) -- and handed to
+    AbstractTensor's solver: one node per distinct system, since the
+    declaration is memoized by its structure. ``solve_component``: entry ``i`` of that solution, selected by
+    a one-hot contraction over its last axis (branch-free, as
+    ``linalg.py`` selects its rows).
+    """
+
+    operation = declaration.fields.get("operation")
+    if operation == "solve":
+        matrix, rhs = declaration.fields["matrix"], declaration.fields["rhs"]
+        n = int(rhs.rows)
+        def placed(entries, basis_of, rank):
+            terms, bindings = [], {}
+            for position, entry in enumerate(entries):
+                value = ingest.add_node(entry)
+                for _ in range(rank):
+                    value = ingest.op("unsqueeze", (value, ingest.literal(-1)))
+                v, e = sympy.Dummy(f"entry{position}"), sympy.Dummy(f"basis{position}")
+                bindings.update({v: value, e: basis_of(position)})
+                terms.append(v * e)
+            return ingest.bound(sympy.Add(*terms), bindings)
+
+        # Every basis is built from FLAT one-hot vectors, the literal form
+        # ``get_tensor`` already takes (the quadrature rule's node tuple).
+        # Program: ``linear_solve`` 2x2.  Wrong record: the matrix basis
+        # ``E_ij`` was one nested literal ``((1.0, 0.0), (0.0, 0.0))``; the
+        # region freeze records a nested tuple as a tuple of row handles
+        # (``int64``, no extent) while the descriptor read it as a (2, 2)
+        # float64 payload, and the entry region refused "region value 16 has
+        # no settled dtype".  ``E_ij = e_i.unsqueeze(-1) * e_j.unsqueeze(-2)``
+        # is the same matrix from n flat vectors.
+        hot = {}
+
+        def one_hot(position):
+            if position not in hot:
+                hot[position] = ingest.op("get_tensor", (ingest.literal(
+                    tuple(1.0 if each == position else 0.0 for each in range(n))),))
+            return hot[position]
+
+        def matrix_basis(k):
+            row = ingest.op("unsqueeze", (one_hot(k // n), ingest.literal(-1)))
+            column = ingest.op("unsqueeze", (one_hot(k % n), ingest.literal(-2)))
+            r, c = sympy.Dummy(f"row{k}"), sympy.Dummy(f"column{k}")
+            return ingest.bound(r * c, {r: row, c: column})
+
+        matrix_value = placed(tuple(matrix), matrix_basis, 2)
+        rhs_value = placed(tuple(rhs), one_hot, 1)
+        result = ingest.op("solve", (matrix_value, rhs_value))
+        ingest.transform(result, "linear_solve", f"abstract_tensor_solve_{n}x{n}",
+                         declaration.sympy)
+        return result
+    if operation == "solve_component":
+        solve = declaration.fields["solve"]
+        n, index = solve.size, declaration.fields["index"]
+        solution = ingest.add_node(solve)
+        hot = ingest.op("get_tensor", (ingest.literal(
+            tuple(1.0 if each == index else 0.0 for each in range(n))),))
+        x, h = sympy.Dummy("solution"), sympy.Dummy("hot")
+        term = ingest.bound(x * h, {x: solution, h: hot})
+        return ingest.op("sum", (term, ingest.literal(-1)))
+    raise TypeError(
+        f"{type(declaration.sympy).__name__}: the Tensor construct "
+        f"{operation!r} has no lowering ({declaration!r})")
+
+
 def _plug_reductions() -> None:
     from . import bitops
 
     bitops.plug(bitops.Sum, lower_sum_declaration)
     bitops.plug(bitops.Integral, lower_integral_declaration)
+    bitops.plug(bitops.Tensor, lower_tensor_declaration)
 
 
 _plug_reductions()
@@ -1536,6 +1757,13 @@ def ingest_sympy_expression(
                 )
             memo[value] = current
             return current
+
+        if isinstance(value, (LinearSolve, LinearSolveComponent)):
+            # Declared AbstractTensor linear algebra (symbolic_linalg): never
+            # a call, never expanded; lowered by ``lower_tensor_declaration``.
+            result_id = lower_declared(value)
+            memo[value] = result_id
+            return result_id
 
         respelled = _exact_respelling(value)
         if respelled is not None:

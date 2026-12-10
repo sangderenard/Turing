@@ -18,6 +18,43 @@ from src.compiler.ssa_self_check import check_definition_dominance
 from src.transmogrifier.ssa import BasicBlock, Function, Instr, IRModule, SSAValue
 
 
+def test_published_physical_bool_storage_reaches_select_mask_occurrence():
+    """A repository where result stores a logical bool as double 0/1."""
+    from src.compiler.concordance_declarations import FRAME_LINK, SSA_VALUE
+    from src.compiler.identity_concordance import begin_identity_book, end_identity_book
+    from src.compiler.ssa_record_return_state import (
+        function_scope_of, publish_ssa_value_type,
+    )
+    from src.compiler.ssa_llvm_backend import _value_llvm_type
+    from tests.compiler_provenance_inputs import publish_authored_ssa
+
+    produced = SSAValue(1, "bool", (1,))
+    mask = SSAValue(1, "bool", (1,))
+    true_arm = SSAValue(2, "float64", (1,))
+    false_arm = SSAValue(3, "float64", (1,))
+    selected = SSAValue(4, "float64", (1,))
+    function = Function("masked", [true_arm, false_arm], {
+        "entry": BasicBlock("entry", [
+            Instr("Const", [], produced, attributes={"constant": True}),
+            Instr("Select", [mask, true_arm, false_arm], selected),
+            Instr("Ret", [selected], None),
+        ]),
+    })
+    book, token = begin_identity_book()
+    try:
+        publish_authored_ssa({"masked": function})
+        source = book.latest_ref(SSA_VALUE, (function_scope_of(function), 1))
+        publish_ssa_value_type(
+            function, produced, dtype="bool", shape=(1,),
+            sources=(source,), stage=FRAME_LINK,
+            physical={"physical_dtype": "float64", "storage": "span", "rank": 1},
+        )
+        assert mask.accounting["physical_dtype"] == "float64"
+        assert _value_llvm_type(mask) == "double"
+    finally:
+        end_identity_book(token)
+
+
 def test_conditional_phi_replaces_only_dominated_continuation_uses():
     initial = SSAValue(0, "float64")
     changed = SSAValue(1, "float64")

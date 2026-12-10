@@ -1,7 +1,7 @@
 // Studio's existing scene construction, shared by the page and non-browser callers.
 // Inputs are captured values. No page, controls, asset fetch, renderer or job.
 import {reliefFaces,writeReliefRows} from './marble_relief.js';
-import {STUDIO_RELIEF_MATERIAL_BASE} from './marble_materials.js';
+import {STUDIO_RELIEF_MATERIAL_BASE,STUDIO_SCENE_MATERIAL_BASE} from './marble_materials.js';
 import {TABLE_TOP_Y} from './marble_studio_table.js';
 import {studioLightingRackGeometry} from './marble_lighting_racks.js';
 import {wallRelativeFixtureDefaults} from './marble_light_placement.js';
@@ -10,22 +10,35 @@ import {applyFixtureSizes,defaultFixtureSizes} from './marble_fixture_sizes.js';
 import {resolveLightingPoses} from './marble_lighting.js';
 import {STUDIO_LIGHTS} from './marble_light_strengths.js';
 import {tableLightRoles,tableLightModifierFaces} from './marble_table_lights.js';
-import {studioRoomBounds,studioRoomFaces} from './marble_room.js';
+import {studioRoomBounds,studioRoomFaces,WINDOW_GLASS_THICKNESS_MM} from './marble_room.js';
 import {stageProgrammerFaces} from './marble_stage_programmer.js';
 import {defaultStudioTable,tableFloorDrop,studioTableFaces,FLOOR_FIXTURE_INDICES} from './marble_studio_table.js';
 import {studioGoboFaces} from './marble_studio_gobos.js';
+import {opticsStationGeometry,opticsBenchFaces,opticsEmitterAllocations,writeOpticsEmitterRows,opticsEmissionRecords,opticsSubjectSeat} from './marble_optics_station.js';
+import {STUDIO_OPTICS_MATERIAL_BASE} from './marble_materials.js';
 import {studioLightStandFaces} from './marble_light_stand_settings.js';
 import {backdropSupportFaces} from './marble_backdrop_supports.js';
 import {backdropFaces,defaultBackdropLayers} from './marble_backdrop.js';
 import {shopLightEmissionRecords,shopLightEmitterAllocations,writeShopLightEmitterRows,studioShopLightGeometry} from './marble_shop_lights.js';
 import {studioScaleTransform} from './marble_studio_scale.js';
 import {STUDIO_FIXED_MATERIAL_ROWS,STUDIO_RUNTIME_MATERIAL_ROWS,studioMaterialExtras,studioMaterialBase,savedMaterialRows} from './marble_materials.js';
-import {sceneMaterialEngineContract,validateSceneMaterialEdits} from './marble_scene_materials.js';
+import {sceneMaterialEngineContract,sceneMaterialEngineWarnings,validateSceneMaterialEdits} from './marble_scene_materials.js';
 import {writeStudioFixtureRows} from './marble_studio_scene.js';
 import {validateStudioLighting} from './marble_studio_lighting.js';
 import {studioLightingFields} from './studio_lighting_fields.js';
 import {RESPONSE_INFORMATION,fixtureResponseLineage} from './marble_response_lineage.js';
-const rgb = value => [1,3,5].map(k => parseInt(value.slice(k,k+2),16)/255);
+import {hexToLinearRgb} from './colour_encoding.js';
+import {solidifySheet} from './marble_sheet_thickness.js';
+
+// Two sides plus thickness: fixture housings and shrouds are sheet metal, not zero-thickness
+// sheets. The authored (inner, reflecting) surface stays where it was; the shell grows outward.
+export const FIXTURE_SHEET_THICKNESS_MM=1;
+export function fixtureSheetThickness(unitMm){
+  if(!(typeof unitMm==='number'&&Number.isFinite(unitMm)&&unitMm>0))throw RangeError('Fixture sheet thickness needs a positive Studio unit in millimetres');
+  return FIXTURE_SHEET_THICKNESS_MM/unitMm;
+}
+// Filter pickers are sRGB-encoded; light colours are linear (colour_encoding.js).
+const rgb = hexToLinearRgb;
 
 // The three room fixtures that do NOT track the camera: fixed positions in
 // Studio's own world units, shared verbatim between the live Phong preview
@@ -169,7 +182,7 @@ export function snootTube(center, dir, radius, length, materialId, groupId=0, se
 // exported for chess/wordle tiles, assets.meshes) placed at a world
 // position, for marking fixture coordinates directly in the scene instead
 // of guessing from screenshots.
-export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subjectPosition=[0,0,0],solo=null,emissionProfiles=null}) {
+export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subjectPosition=[0,0,0],solo=null,emissionProfiles=null,unitMm=null}) {
   const FIXTURE_MAT_BASE=fixtureMaterialBase,control=id=>lighting.controls[id];
   const keyMagX=Math.abs(+control("light-x")/100), keyY=+control("light-y")/100, keyZ=+control("light-z")/100;
   const keyLeft=[-keyMagX, keyY, keyZ], keyRight=[keyMagX, keyY, keyZ];
@@ -191,7 +204,9 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
     'table-right-filter','under-filter'];
   const bare=emissionProfiles?.records?.find(record=>record.key==='led_cool_white')?.preview_chromaticity;
   for(let i=0;i<roleColor.length;i++)if(control(`${filterIds[i]}-off`))roleColor[i]=bare??[1,1,1];
-  const roleStrength=STUDIO_LIGHTS.map(({id,strengthId})=>solo&&solo!==id?0:Number(control(strengthId))/10);
+  // The table stage lights (roles 7, 8) can be taken off the stage: not drawn, no stand, no light.
+  const tableLightsOff=control("table-lights-enabled")===false;
+  const roleStrength=STUDIO_LIGHTS.map(({id,strengthId},i)=>(solo&&solo!==id)||(tableLightsOff&&(i===7||i===8))?0:Number(control(strengthId))/10);
   const keyShape=control("key-shape"), keyIsHard=keyShape==="grid"||keyShape==="snoot";
   const aimAt=(p)=>{const d=p.map((v)=>-v);const n=Math.max(1e-6,Math.hypot(...d));return d.map((v)=>v/n);};
   // Kickers graze the subject's near edge (their own side) rather than
@@ -217,6 +232,8 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
   const sizes=lighting.fixtureSizes??defaultFixtureSizes();
   fixtureRoles=applyFixtureSizes(fixtureRoles,sizes);
   fixtureRoles=applyLightTools(fixtureRoles,lighting.lightTools??defaultLightTools(sizes),sizes,keyShape);
+  // Every consumer of the roles (Phong, ray photo, placement, light stands) builds the same solid shells.
+  if(unitMm!==null){const sheetThickness=fixtureSheetThickness(unitMm);fixtureRoles=fixtureRoles.map(role=>({...role,sheetThickness}));}
   if (lighting.poses) {
     const poses=resolveLightingPoses(lighting.poses,STUDIO_LIGHTS.map(light=>light.id),subjectPosition);
     for (const [i,role] of fixtureRoles.entries()) {
@@ -236,11 +253,13 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
       role.pos=role.pos.map((v,i)=>v+(i===1?floorY+0.02-low:0));
     }
   }
+  if(tableLightsOff)fixtureRoles=fixtureRoles.map(role=>role.roleIndex===7||role.roleIndex===8?{...role,hidden:true}:role);
   return {fixtureRoles, roleColor, roleStrength};
 }
 export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}) {
   const faces=[];
   for (const role of fixtureRoles) {
+    if(role.hidden)continue;
     const first=faces.length,components=[],componentGroups=[];
     const roleId=STUDIO_LIGHTS[role.roleIndex].id,bodyId=`fixture-${roleId}`;
     const describe=(id,start,count,sourceConstruction,intendedShape,arguments_)=>{
@@ -254,18 +273,26 @@ export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}
     // actual containing body, not a bigger disk floating in the same
     // emission lobe.
     const depth=role.housingDepth??size*1.4;
+    // Sheet-metal thickness (Studio units) and the cavity point the inner surface faces: a point on
+    // the axis `back` units behind the opening (negative: in front of it, inside a shroud).
+    const thick=role.sheetThickness??0,cavity=back=>role.pos.map((v,i)=>v-role.dir[i]*back/2);
     // quadFace/circleFace historically wound opposite their explicit normals.
     // Spectral derives emission direction from winding, not those normals:
     // swap emitter vertices so all ten photo sources face their authored aim.
     // Positions, materials, powers and the non-emissive housing stay unchanged.
     if (role.round) {
-      const housingStart=faces.length;
-      faces.push(...tubeHousing(role.pos, role.dir, role.radius*1.25, depth, housingMat, role.mat));
-      describe("housing/back",housingStart,12,"circleFace","triangle-fan",
-        {center:role.pos.map((v,i)=>v+role.dir[i]*(-depth)),dir:role.dir,radius:role.radius*1.25,segments:12});
-      for(let i=0;i<12;i++)describe(`housing/wall-${i}`,housingStart+12+i*2,2,"tubeHousing/rim","quad-strip");
-      if(onPart)componentGroups.push({id:"housing",firstTriangle:housingStart-first,triangleCount:36,sourceConstruction:"tubeHousing",
-        intendedShape:"open-front-polygonal-tube",constructionArguments:{center:role.pos,dir:role.dir,radius:role.radius*1.25,depth,segments:12},
+      const housingStart=faces.length,housing=tubeHousing(role.pos, role.dir, role.radius*1.25, depth, housingMat, role.mat);
+      if(thick){
+        faces.push(...solidifySheet(housing,{thickness:thick,inside:cavity(depth)}));
+        describe("housing/solid",housingStart,faces.length-housingStart,"solidifySheet(tubeHousing)","solid-open-front-polygonal-tube");
+      }else{
+        faces.push(...housing);
+        describe("housing/back",housingStart,12,"circleFace","triangle-fan",
+          {center:role.pos.map((v,i)=>v+role.dir[i]*(-depth)),dir:role.dir,radius:role.radius*1.25,segments:12});
+        for(let i=0;i<12;i++)describe(`housing/wall-${i}`,housingStart+12+i*2,2,"tubeHousing/rim","quad-strip");
+      }
+      if(onPart)componentGroups.push({id:"housing",firstTriangle:housingStart-first,triangleCount:faces.length-housingStart,sourceConstruction:thick?"solidifySheet(tubeHousing)":"tubeHousing",
+        intendedShape:thick?"solid-open-front-polygonal-tube":"open-front-polygonal-tube",constructionArguments:{center:role.pos,dir:role.dir,radius:role.radius*1.25,depth,segments:12,...(thick?{thickness:thick}:{})},
         contactAdmission:"unverified"});
       const emitter=circleFace(role.pos, role.dir, role.radius, role.mat, 12, role.mat);
       const emitterStart=faces.length;
@@ -275,24 +302,34 @@ export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}
         const shroudStart=faces.length,radius=role.shroudRadius??role.radius*1.1,length=role.shroudLength??size*2.2;
         const offset=role.shroudOffset??0,exitRadius=role.shroudExitRadius??radius;
         // An axial mount extension is a real opaque collar, not an open gap.
-        if(offset>0){
-          faces.push(...snootTube(role.pos,role.dir,radius,offset,housingMat,role.mat));
-          for(let i=0;i<12;i++)describe(`shroud/mount-wall-${i}`,shroudStart+i*2,2,"snootTube/rim","quad-strip");
+        const mount=offset>0?snootTube(role.pos,role.dir,radius,offset,housingMat,role.mat):[];
+        const center=offset>0?role.pos.map((v,i)=>v+role.dir[i]*offset):role.pos;
+        const taper=snootTube(center,role.dir,radius,length,housingMat,role.mat,12,exitRadius);
+        if(thick){
+          faces.push(...solidifySheet([...mount,...taper],{thickness:thick,inside:cavity(-(offset+length))}));
+          describe("shroud/solid",shroudStart,faces.length-shroudStart,"solidifySheet(snootTube)","solid-open-ended-polygonal-tube");
+        }else{
+          faces.push(...mount);
+          for(let i=0;i<mount.length/2;i++)describe(`shroud/mount-wall-${i}`,shroudStart+i*2,2,"snootTube/rim","quad-strip");
+          const taperStart=faces.length;faces.push(...taper);
+          for(let i=0;i<12;i++)describe(`shroud/wall-${i}`,taperStart+i*2,2,"snootTube/rim","quad-strip");
         }
-        const center=offset>0?role.pos.map((v,i)=>v+role.dir[i]*offset):role.pos,taperStart=faces.length;
-        faces.push(...snootTube(center,role.dir,radius,length,housingMat,role.mat,12,exitRadius));
-        for(let i=0;i<12;i++)describe(`shroud/wall-${i}`,taperStart+i*2,2,"snootTube/rim","quad-strip");
-        if(onPart)componentGroups.push({id:"shroud",firstTriangle:shroudStart-first,triangleCount:faces.length-shroudStart,sourceConstruction:"snootTube",
-          intendedShape:exitRadius===radius?"open-ended-polygonal-tube":"open-ended-polygonal-frustum",constructionArguments:{center:role.pos,dir:role.dir,radius,
-            length,offset,exitRadius,segments:12,toolId:role.shroudToolId},contactAdmission:"unverified"});
+        if(onPart)componentGroups.push({id:"shroud",firstTriangle:shroudStart-first,triangleCount:faces.length-shroudStart,sourceConstruction:thick?"solidifySheet(snootTube)":"snootTube",
+          intendedShape:(thick?"solid-":"")+(exitRadius===radius?"open-ended-polygonal-tube":"open-ended-polygonal-frustum"),constructionArguments:{center:role.pos,dir:role.dir,radius,
+            length,offset,exitRadius,segments:12,toolId:role.shroudToolId,...(thick?{thickness:thick}:{})},contactAdmission:"unverified"});
       }
     } else {
-      const housingStart=faces.length;
-      faces.push(...boxHousing(role.pos, role.dir, role.halfW*1.25, role.halfH*1.25, depth, housingMat, role.mat));
-      for(const [i,name]of ["back","right","left","top","bottom"].entries())
-        describe(`housing/${name}`,housingStart+i*2,2,"boxHousing/face","quad-sheet");
-      if(onPart)componentGroups.push({id:"housing",firstTriangle:housingStart-first,triangleCount:10,sourceConstruction:"boxHousing",
-        intendedShape:"open-front-box",constructionArguments:{center:role.pos,dir:role.dir,halfW:role.halfW*1.25,halfH:role.halfH*1.25,depth},
+      const housingStart=faces.length,housing=boxHousing(role.pos, role.dir, role.halfW*1.25, role.halfH*1.25, depth, housingMat, role.mat);
+      if(thick){
+        faces.push(...solidifySheet(housing,{thickness:thick,inside:cavity(depth)}));
+        describe("housing/solid",housingStart,faces.length-housingStart,"solidifySheet(boxHousing)","solid-open-front-box");
+      }else{
+        faces.push(...housing);
+        for(const [i,name]of ["back","right","left","top","bottom"].entries())
+          describe(`housing/${name}`,housingStart+i*2,2,"boxHousing/face","quad-sheet");
+      }
+      if(onPart)componentGroups.push({id:"housing",firstTriangle:housingStart-first,triangleCount:faces.length-housingStart,sourceConstruction:thick?"solidifySheet(boxHousing)":"boxHousing",
+        intendedShape:thick?"solid-open-front-box":"open-front-box",constructionArguments:{center:role.pos,dir:role.dir,halfW:role.halfW*1.25,halfH:role.halfH*1.25,depth,...(thick?{thickness:thick}:{})},
         contactAdmission:"unverified"});
       const emitter=quadFace(role.pos, role.dir, role.halfW, role.halfH, role.mat, role.mat);
       const emitterStart=faces.length;
@@ -314,8 +351,38 @@ export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}
   return faces;
 }
 
+// Studio control override (lighting racks 'blackFelt'), a scientific light table: every opaque,
+// non-glowing surface outside the stage (the room group: room shell, backdrop holders, shop-light
+// and rack housings, an imported scene) and on the light fixtures' own bodies (housings, shrouds,
+// modifiers, light stands) reads as the catalogue's black felt. Emitters, glass, the stage
+// (table, relief, programmer), backdrop layers and gobos keep their authored materials. Faces are
+// copied (one copy per face, so a part and the returned list share it), never mutated: authored
+// rows, shared meshes and an imported scene stay intact. null when the override is off.
+export function studioBlackFeltMapper(lighting,materials){
+  if(!lighting?.blackFelt)return null;
+  const {ids,pbr:{data,stride},fixtureMaterialBase:base}=materials,felt=ids.black_felt;
+  if(!Number.isSafeInteger(felt)||felt<0)throw Error('The black felt override needs the catalogue black_felt material.');
+  const housing=base+STUDIO_LIGHTS.length,verdict=new Map(),copies=new WeakMap();
+  const reflective=id=>{
+    if(id===housing)return true;
+    // Light, shop-emitter and label rows are written per frame; relief belongs to the stage.
+    if(id>=base&&id<base+STUDIO_SCENE_MATERIAL_BASE)return false;
+    const b=id*stride;if(!(b+10<data.length))return false;
+    return data[b+7]>=0.999&&!(data[b+5]>0)&&!(data[b+8]>0||data[b+9]>0||data[b+10]>0);
+  };
+  const face=f=>{
+    let v=verdict.get(f[3]);if(v===undefined)verdict.set(f[3],v=reflective(f[3]));
+    if(!v)return f;
+    let c=copies.get(f);
+    if(!c){c=f.slice();c[3]=felt;if(f.responseSource)c.responseSource=f.responseSource;copies.set(f,c);}
+    return c;
+  };
+  const faces=list=>list.map(face);
+  return {faces,part:onPart=>onPart&&(part=>onPart({...part,faces:faces(part.faces)}))};
+}
+
 // The same calls previously owned by the page, with explicit captured values.
-export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions,importedScene=null}) {
+export function createStudioSceneGeometry({lighting,materials,subject,geometrySubject=subject,fabricPositions,importedScene=null,opticsParts=null,programmerMachine=null}) {
   const {ids,fixtureMaterialBase}=materials,control=id=>lighting.controls[id];
   const table=lighting.table??defaultStudioTable();
   const bounds=studioRoomBounds(Number(control('room-scale')||3),tableFloorDrop(table));
@@ -327,8 +394,13 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
     const matB=ids[control(`${prefix}-material-b`)]??matA;
     return pattern==='checker'?((a+b)&1?matA:matB):matA;
   };
+  const felt=studioBlackFeltMapper(lighting,materials);
+  // The part callback is each builder's last declared parameter (fixtureRoles come first).
+  const offStage=build=>felt?(...args)=>{const k=build.length-1;args.length=Math.max(args.length,build.length);
+    args[k]=felt.part(args[k]);return felt.faces(build(...args));}:build;
   const roomFaces=onSurface=>studioRoomFaces({scale:Number(control('room-scale')||3),floorDrop:tableFloorDrop(table),
-    windowOn:!!control('window-glass'),glassMaterial:ids.marble_clear_glass,material:surfaceMaterial,onSurface});
+    windowOn:!!control('window-glass'),glassMaterial:ids.marble_clear_glass,material:surfaceMaterial,onSurface,
+    windowThickness:WINDOW_GLASS_THICKNESS_MM/options.unitMm});
   const backdropRollFaces=onPart=>backdropFaces({count:Number(control('backdrop-layers')),material:control('backdrop-material'),
     sweep:control('backdrop-sweep'),layers:lighting.backdrops??defaultBackdropLayers(),wallZ:bounds.backZ,floorY:bounds.floorY,table,
     fabricPositions},ids,onPart);
@@ -337,42 +409,56 @@ export function createStudioSceneGeometry({lighting,materials,subject,geometrySu
     if(!r||(r.mount==='table'&&!table.enabled))return base;
     return base.concat(reliefFaces(r,r.mount==='table'?TABLE_TOP_Y:bounds.floorY,fixtureMaterialBase+STUDIO_RELIEF_MATERIAL_BASE,onPart));
   };
-  const programmerFaces=onPart=>control('stage-programmer-enabled')?stageProgrammerFaces(bounds,table,ids,onPart):[];
+  const programmerFaces=onPart=>control('stage-programmer-enabled')?stageProgrammerFaces(bounds,table,ids,onPart,programmerMachine):[];
   const goboFaces=onPart=>studioGoboFaces(lighting.gobos,ids,onPart);
-  const lightStandFaces=(fixtureRoles,onPart)=>{
+  const lightStandFaces=offStage((fixtureRoles,onPart)=>{
     const state=lighting.lightStands;if(!state?.enabled)return [];
-    return studioLightStandFaces(state,fixtureRoles,ids,bounds.floorY,{...options,onPart,
+    return studioLightStandFaces(state,fixtureRoles.filter(role=>!role.hidden),ids,bounds.floorY,{...options,onPart,
       fixtureVertices:role=>buildStudioFixtureFaces([role],housingMat,undefined,ids).flatMap(face=>face.slice(0,3))});
-  };
-  const backdropHolderFaces=onPart=>{
+  });
+  const backdropHolderFaces=offStage(onPart=>{
     const state=lighting.lightStands;if(!state?.enabled||!state.backdropSupport)return [];
     return backdropSupportFaces(backdropRollFaces().flatMap(face=>face.slice(0,3)),bounds.floorY,ids[state.material],onPart,options);
-  };
+  });
   const shopLightGeometry=()=>{
     const state=lighting.shopLights;
     const geometry=studioShopLightGeometry(state,ids,shopLightEmitterAllocations(state,fixtureMaterialBase+STUDIO_FIXED_MATERIAL_ROWS),options);
     const rails=studioLightingRackGeometry(lighting.lightingRacks,ids,{...options,topMaterial:state?.topMaterial});
-    return {...geometry,faces:[...geometry.faces,...rails.faces],parts:[...geometry.parts,...rails.parts]};
+    const out={...geometry,faces:[...geometry.faces,...rails.faces],parts:[...geometry.parts,...rails.parts]};
+    return felt?{...out,faces:felt.faces(out.faces),parts:out.parts.map(part=>({...part,faces:felt.faces(part.faces)}))}:out;
   };
   const shopLightFaces=onPart=>{const geometry=shopLightGeometry();for(const part of geometry.parts)onPart?.(part);return geometry.faces;};
-  const importedSceneFaces=onPart=>{
+  const importedSceneFaces=offStage(onPart=>{
     if(!importedScene)return [];
     onPart?.({id:importedScene.digest,bodyId:`imported/${importedScene.digest}`,closed:false,convex:false,
       sourceAsset:importedScene.digest,faces:importedScene.faces});
     return importedScene.faces;
+  });
+  const fixtureFaces=offStage((fixtureRoles,onPart)=>buildStudioFixtureFaces(fixtureRoles,housingMat,onPart,ids));
+  // engine_toy's light-table machines on the bench, the table or each other's mounts.
+  const opticsGeometry=()=>{
+    const state=lighting.opticsStation;
+    if(!state?.bench&&!state?.parts?.length)return {faces:[],presentationFaces:[],parts:[],emitters:[],elements:[]};
+    if(!opticsParts)throw Error('The optics station needs the light-table part catalogue (assets.lightTableParts).');
+    const station=opticsStationGeometry(state,opticsParts,ids,fixtureMaterialBase+STUDIO_OPTICS_MATERIAL_BASE,
+      {bounds,table,unitM:geometrySubject.unitM});
+    if(!state.bench)return station;
+    const benchParts=[],bench=opticsBenchFaces(bounds,table,ids,part=>benchParts.push(part));
+    return {...station,faces:[...station.faces,...bench],parts:[...station.parts,...benchParts]};
   };
-  return {roomFaces,backdropRollFaces,tableFaces,programmerFaces,goboFaces,lightStandFaces,backdropHolderFaces,shopLightGeometry,shopLightFaces,importedSceneFaces};
+  const opticsFaces=onPart=>{const geometry=opticsGeometry();for(const part of geometry.parts)onPart?.(part);return geometry.faces;};
+  return {fixtureFaces,roomFaces:offStage(roomFaces),backdropRollFaces,tableFaces,programmerFaces,goboFaces,lightStandFaces,backdropHolderFaces,shopLightGeometry,shopLightFaces,importedSceneFaces,opticsGeometry,opticsFaces};
 }
 // Canonical ownership shared by photo material-engine groups and raster receivers.
 export const STUDIO_SCENE_PART_GROUP=Object.freeze({
   fixture:'stage',room:'room',backdrop:'room',backdropHolder:'room',
-  table:'stage',programmer:'stage',gobo:'room',lightStand:'stage',shopLight:'room',
+  table:'stage',programmer:'stage',gobo:'room',lightStand:'stage',shopLight:'room',optics:'stage',
 });
-export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,importedScene=null}) {
+export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySubject=subject,rayOriginM,shopEmissionProfiles,solo=null,getOpticalRecord,lightFieldInformation,timedExposure=false,includeOpticsReceiverCandidates=false,channel='exposure',importedScene=null,opticsParts=null}) {
   const {ids,pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
-  const FIXTURE_HOUSING_MAT=FIXTURE_MAT_BASE+STUDIO_LIGHTS.length;
-  const {fixtureRoles,roleColor,roleStrength}=computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition:subject.subjectCenter,solo,emissionProfiles:shopEmissionProfiles});
-  const geometry=createStudioSceneGeometry({lighting,materials,subject,geometrySubject,importedScene});
+  const {fixtureRoles,roleColor,roleStrength}=computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase:FIXTURE_MAT_BASE,subjectPosition:subject.subjectCenter,solo,emissionProfiles:shopEmissionProfiles,
+    unitMm:geometrySubject.unitM*1000});
+  const geometry=createStudioSceneGeometry({lighting,materials,subject,geometrySubject,importedScene,opticsParts});
   const parts=[];
   const collect=(group,prefix,builder,sourcePrefix)=>{
     const captured=[];const faces=builder(part=>captured.push({...part,group,label:`${prefix} ${part.id}`,
@@ -382,7 +468,7 @@ export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySub
     parts.push(...captured);return faces;
   };
   if(importedScene?.mode!=='replace'){
-    collect(STUDIO_SCENE_PART_GROUP.fixture,'Light fixture',cb=>buildStudioFixtureFaces(fixtureRoles,FIXTURE_HOUSING_MAT,cb,ids),'fixture');
+    collect(STUDIO_SCENE_PART_GROUP.fixture,'Light fixture',cb=>geometry.fixtureFaces(fixtureRoles,cb),'fixture');
     collect(STUDIO_SCENE_PART_GROUP.room,'Room',cb=>geometry.roomFaces(cb),'room');
     collect(STUDIO_SCENE_PART_GROUP.backdrop,'Backdrop',cb=>geometry.backdropRollFaces(cb),'backdrop');
     collect(STUDIO_SCENE_PART_GROUP.backdropHolder,'Backdrop holder',cb=>geometry.backdropHolderFaces(cb),'backdrop-holder');
@@ -391,31 +477,69 @@ export function buildStudioPhotoFixtures({lighting,materials,subject,geometrySub
     collect(STUDIO_SCENE_PART_GROUP.gobo,'Gobo',cb=>geometry.goboFaces(cb),'gobo');
     collect(STUDIO_SCENE_PART_GROUP.lightStand,'Light stand',cb=>geometry.lightStandFaces(fixtureRoles,cb),'stand');
     collect(STUDIO_SCENE_PART_GROUP.shopLight,'Shop light',cb=>geometry.shopLightFaces(cb),'shop');
+    collect(STUDIO_SCENE_PART_GROUP.optics,'Optics',cb=>geometry.opticsFaces(cb),'optics');
   }
   collect(STUDIO_SCENE_PART_GROUP.room,'Imported scene',cb=>geometry.importedSceneFaces(cb),'imported');
-  return packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure});
+  const optics=importedScene?.mode!=='replace'?{catalogue:opticsParts,elements:geometry.opticsGeometry().elements}:null;
+  return packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure,includeOpticsReceiverCandidates,channel,optics});
 }
 
 // Compact the actual authored parts. This is also the narrow packing seam for
 // CPU tests of individual scene owners; geometry remains owned by the builders.
-export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure=false}) {
+// Scale the emission of every material row except the lights' own rows (written by their controls).
+export function scaleMaterialGlow(data,stride,level,lightRows) {
+  if(!(typeof level==='number'&&Number.isFinite(level)&&level>=0))throw new RangeError('Glowing-material level must be finite and not negative');
+  if(level===1)return data;
+  for(let row=0;row*stride<data.length;row++){
+    if(lightRows.has(row))continue;
+    const b=row*stride;data[b+8]*=level;data[b+9]*=level;data[b+10]*=level;
+  }
+  return data;
+}
+
+export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lighting,roleColor,roleStrength,shopEmissionProfiles,getOpticalRecord,lightFieldInformation,timedExposure=false,includeOpticsReceiverCandidates=false,channel='exposure',optics=null}) {
   const {pbr:sourcePbr,fixtureMaterialBase:FIXTURE_MAT_BASE}=materials;
   // Use the canonical buffer and the same per-light emission writer as Phong.
   // The compact upload only rekeys IDs. It never invents another material row.
   const stride=sourcePbr.stride,data=new Float32Array(sourcePbr.data);
+  const opticsBase=FIXTURE_MAT_BASE+STUDIO_OPTICS_MATERIAL_BASE;
   writeReliefRows({data,stride},FIXTURE_MAT_BASE+STUDIO_RELIEF_MATERIAL_BASE,lighting.table?.relief);
   writeStudioFixtureRows(data,stride,FIXTURE_MAT_BASE,roleColor,roleStrength);
-  writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,lighting.shopLights,{channel:"exposure",profiles:shopEmissionProfiles,timedExposure});
+  writeShopLightEmitterRows(data,stride,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,lighting.shopLights,{channel,profiles:shopEmissionProfiles,timedExposure});
+  if(optics?.catalogue)writeOpticsEmitterRows(data,stride,opticsBase,lighting.opticsStation,optics.catalogue,shopEmissionProfiles,materials.ids);
+  // Every other material that glows (a calibration chart, or a table, stand or wall given a glowing
+  // material) is a light the controls own: scale it by the resolved glowing-materials level.
+  scaleMaterialGlow(data,stride,lighting.materialGlow??1,new Set([
+    ...Array.from({length:STUDIO_LIGHTS.length},(_,i)=>FIXTURE_MAT_BASE+i),
+    ...shopLightEmitterAllocations(lighting.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS).map(row=>row.materialId),
+    ...opticsEmitterAllocations(lighting.opticsStation,opticsBase).map(row=>row.materialId)]));
+  const hasProgrammedLaser=lighting.opticsStation?.parts?.some(p=>p.enabled&&
+    (p.part==='laser-module'||p.part.startsWith('laser-module/')));
+  const cableMaterialIds=hasProgrammedLaser?[materials.ids.metal_copper,materials.ids.black_gloss_paint]:[];
+  if(cableMaterialIds.some(id=>!Number.isSafeInteger(id)||id<0))
+    throw Error('Machine cable materials are missing from the Studio catalogue');
   const used=[...new Set([...Array.from({length:STUDIO_LIGHTS.length+1},(_,i)=>FIXTURE_MAT_BASE+i),
-    ...parts.flatMap(p=>p.faces.map(f=>f[3]))])];
+    ...parts.flatMap(p=>p.faces.map(f=>f[3])),...cableMaterialIds])];
   const materialIndex=new Map(used.map((id,i)=>[id,i]));
   const pbr=used.flatMap(id=>Array.from(data.slice(id*stride,id*stride+16)));
-  const scale=subject.unitM,toMeters=p=>rayOriginM.map((c,i)=>c+p[i]*scale),vertices=[],materialIds=[];
-  for(const part of parts)for(const [a,b,c,id]of part.faces) {
-    vertices.push(...toMeters(a),...toMeters(b),...toMeters(c));materialIds.push(materialIndex.get(id));
+  const scale=subject.unitM,toMeters=p=>rayOriginM.map((c,i)=>c+p[i]*scale),vertices=[],materialIds=[],uvSurfaces=[];
+  for(const part of parts){
+    const triangleIndices=[],uvCoords=[];
+    for(const [a,b,c,id,, ,faceUv]of part.faces) {
+      if(faceUv){triangleIndices.push(materialIds.length);uvCoords.push(...faceUv.flat());}
+      vertices.push(...toMeters(a),...toMeters(b),...toMeters(c));materialIds.push(materialIndex.get(id));
+    }
+    if(triangleIndices.length){
+      if(part.construction!=='engine_toy-machine'||!part.sourcePart)
+        throw new Error('Studio surface UVs need a canonical machine part');
+      uvSurfaces.push({part:part.id,catalogue:part.sourcePart,triangle_indices:triangleIndices,uv_coords:uvCoords});
+    }
   }
   const material_engines=sceneMaterialEngineContract({engines:lighting.sceneEngines,
     parts,materialIndex,pbr:{data,stride},getOpticalRecord});
+  // Materials left off the dielectric/conductor paths are reported, never silently demoted.
+  globalThis.document?.dispatchEvent(new CustomEvent('scene-engine-warnings',{detail:sceneMaterialEngineWarnings({
+    engines:lighting.sceneEngines,parts,materialIndex,pbr:{data,stride},getOpticalRecord})}));
   const emitter_profiles=shopLightEmissionRecords(lighting.shopLights,FIXTURE_MAT_BASE+STUDIO_FIXED_MATERIAL_ROWS,materialIndex,shopEmissionProfiles);
   const baseProfile=(shopEmissionProfiles?.records??[]).find(row=>row.key==='led_cool_white');
   if(!baseProfile)throw Error('The base Studio emitter material profile is unavailable');
@@ -429,6 +553,8 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
     emitter_profiles.records.push({material,profile:baseProfile.key,revision:baseProfile.revision,
       gain:roleStrength[i],filter:lighting.controls[`${filterId}-off`]?null:roleColor[i]});
   }
+  // Each placed laser launches its declared named profile (coherent bundles in the worker).
+  if(optics?.catalogue)emitter_profiles.records.push(...opticsEmissionRecords(lighting.opticsStation,optics.catalogue,opticsBase,materialIndex,shopEmissionProfiles));
   const markerProfile=(shopEmissionProfiles?.records??[]).find(row=>row.key==='studio_calibration_nir850');
   for(const [name,id]of Object.entries(materials.ids))if(name.endsWith('__nir850')){
     const material=materialIndex.get(id);
@@ -451,9 +577,27 @@ export function packStudioPhotoParts({parts,materials,subject,rayOriginM,lightin
     return fixture?.enabled&&material!==undefined?
       [{material,receiver:`shop:${fixture.id}`,gain:fixture.sourceLevel*fixture.dimmer}]:[];
   });
+  // A laser patched in the camera trigger grid fires at its own record's gain
+  // times the routed signal (the worker's frame_gain), like a Studio light.
+  const optics_receiver_candidates=(timedExposure||includeOpticsReceiverCandidates)?opticsEmitterAllocations(lighting.opticsStation,opticsBase).flatMap(row=>{
+    const material=materialIndex.get(row.materialId);
+    return material!==undefined&&emitter_profiles.records.some(r=>r.material===material)?
+      [{material,receiver:`laser:${row.partId}`,frame_gain:true}]:[];
+  }):[];
+  // Placed optic, aperture and context declarations, in metres: the frame
+  // origin is the part's placed origin; declarations stay in the part frame.
+  const optical_elements=(optics?.elements??[]).map(e=>({...e,frame:{origin_m:toMeters(e.frame.origin),rotation:e.frame.rotation}}));
   const response_lineage=lightFieldInformation===RESPONSE_INFORMATION?fixtureResponseLineage(parts):null;
+  const cable_material_indices=hasProgrammedLaser?{
+    metal_copper:materialIndex.get(materials.ids.metal_copper),
+    black_gloss_paint:materialIndex.get(materials.ids.black_gloss_paint)}:undefined;
   return {vertices,material_ids:materialIds,pbr,material_engines,emitter_profiles,
-    ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates}:{}),...(response_lineage?{response_lineage}:{})};
+    ...(includeOpticsReceiverCandidates?{table_light_material_ids:[7,8].map(i=>materialIndex.get(FIXTURE_MAT_BASE+i)).filter(i=>i!==undefined)}:{}),
+    ...(cable_material_indices?{cable_material_indices}:{}),
+    ...(timedExposure?{shop_material_ids,trigger_emitters,shop_receiver_candidates}:{}),
+    ...((timedExposure||includeOpticsReceiverCandidates)?{optics_receiver_candidates}:{}),
+    ...(optical_elements.length?{optical_elements}:{}),...(uvSurfaces.length?{uv_surfaces:uvSurfaces}:{}),
+    ...(response_lineage?{response_lineage}:{})};
 }
 export function initializeStudioFixtureRows(data,pbrStride,FIXTURE_MAT_BASE) {
     const base=(slot)=>(FIXTURE_MAT_BASE+slot)*pbrStride;
@@ -497,7 +641,7 @@ export function studioSceneMaterials(assets,objectSnapshot,lighting) {
   }
   const data=tables.pbr.data,stride=tables.pbr.table.floats_per_record;
   initializeStudioFixtureRows(data,stride,fixtureMaterialBase);
-  return {ids,pbr:{data,stride},fixtureMaterialBase};
+  return {ids,pbr:{data,stride},fixtureMaterialBase,tables};
 }
 
 /** Build the exact exposure scene around an already prepared object snapshot.
@@ -505,7 +649,7 @@ export function studioSceneMaterials(assets,objectSnapshot,lighting) {
  * camera and rayOriginM come from the existing photographic camera owner.
  * Object hashing/preparation and photo packing/submission remain caller-owned.
  */
-export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOriginM,shopEmissionProfiles,solo=null,timedExposure=false}) {
+export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOriginM,shopEmissionProfiles,solo=null,timedExposure=false,opticsParts=null,importedScene=null}) {
   if(lighting?.version!==1||!lighting.controls||!lighting.poses||!lighting.table||!lighting.scale||!lighting.shopLights)
     throw new TypeError('A complete resolved Studio lighting profile is required.');
   if(!objectSnapshot?.geometry_sha256)throw new TypeError('A prepared object snapshot is required.');
@@ -525,6 +669,18 @@ export function buildStudioScene({lighting,objectSnapshot,materials,camera,rayOr
   lighting=validateStudioLighting(lighting,studioLightingFields(names),names);
   const subject=studioScaleTransform(lighting.scale,Number(objectSnapshot.physical['radius-mm']),lighting.table.enabled,lighting.table.relief);
   const records=new Map((lighting.materialEdits?.materials??[]).filter(m=>m.optical).map(m=>[materials.ids[m.name],m.optical]));
-  const fixtures=buildStudioPhotoFixtures({lighting,materials,subject,rayOriginM,shopEmissionProfiles,solo,timedExposure,getOpticalRecord:id=>records.get(id)});
+  const fixtures=buildStudioPhotoFixtures({lighting,materials,subject,rayOriginM,shopEmissionProfiles,solo,timedExposure,opticsParts,importedScene,getOpticalRecord:id=>records.get(id)});
   return {fixtures,object_center_m:rayOriginM.map((v,i)=>v+subject.subjectCenter[i]*subject.unitM),camera:structuredClone(camera),objectSnapshot};
+}
+
+// The subject's preview pose: upright at its scale's centre, or held in the
+// optics station's subject gimbal when one is placed on the table.
+export function seatStudioSubject(transform,{station,opticsParts,roomScale,table}) {
+  transform.subjectRotation=[[1,0,0],[0,1,0],[0,0,1]];
+  if(station&&opticsParts.size){
+    const seat=opticsSubjectSeat(station,opticsParts,{bounds:studioRoomBounds(roomScale,tableFloorDrop(table)),table,unitM:transform.unitM});
+    if(seat){transform.subjectCenter=seat.center;transform.subjectRotation=seat.rotation;
+      transform.gimbalPose=seat.gimbalPose;}
+  }
+  return transform;
 }

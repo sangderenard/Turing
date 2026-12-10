@@ -4039,3 +4039,45 @@ def test_enumerate_start_offsets_the_counter():
         if instruction.attributes.get("binding") == "enumerate_start"
     ]
     assert [str(instruction.op) for instruction in offsets] == ["Add"]
+
+
+@pytest.mark.parametrize("store_in", [None, 0, 1])
+def test_nested_group_unroll_refuses_unowned_store_in_any_member(store_in):
+    # Issue b43c2c6d (corpus c375), review ab8aed28 thread: a nested group
+    # unrolls jointly from its first member, so an indexed store that no
+    # carried binding owns refuses the group whichever member holds it.
+    # No source genexp holds a store, so the store is forged into one
+    # member's body; store_in=None is the unforged group, which unrolls.
+    graph = _function_graph(
+        "def kernel(n):\n"
+        "    return sum(i * j + n for i in range(2) for j in range(3))\n",
+        "kernel",
+    )
+    plans = _glsl_composer().discover(graph)
+    assert len(plans) == 2
+    assert all(plan.strategy is LoopStrategy.UNROLL for plan in plans)
+    if store_in is not None:
+        store = max(int(node_id) for node_id in graph.G) + 1
+        graph.G.add_node(
+            store, type="IndexedStore", parents=[], children=[],
+        )
+        member = plans[store_in]
+        forged = replace(
+            member,
+            loop=replace(
+                member.loop,
+                body_nodes=(*member.loop.body_nodes, store),
+            ),
+        )
+        plans = tuple(
+            forged if index == store_in else plan
+            for index, plan in enumerate(plans)
+        )
+
+    evaporated = evaporate_unrolled_loops(graph, plans)
+
+    if store_in is None:
+        assert evaporated == plans
+    else:
+        assert evaporated == ()
+        assert all(int(plan.loop.node_id) in graph.G for plan in plans)

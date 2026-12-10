@@ -440,7 +440,10 @@ function mountRadio(wrap, host, canControl = false) {
     try {
       const response = await fetch("/api/radio/jukebox", {method: "POST", credentials: "same-origin", cache: "no-store",
         headers: {"Content-Type": "application/json", "X-Meowdoku-Radio": "1"}, body: JSON.stringify(body)});
-      const data = await response.json();
+      let data;
+      try { data = await response.json(); } catch { data = null; }
+      if (!data || typeof data !== "object") data = {error: response.ok ? "Jukebox answer was unreadable; refresh status before retrying" : `Jukebox request failed (${response.status}); refresh status before retrying`};
+      else if (!response.ok && !data.error) data.error = `Jukebox request failed (${response.status})`;
       jukeboxBusy = false;
       if (epoch === generation && !panel.hidden) showJukebox(data);
     } catch (error) {jukeboxBusy = false; if (epoch === generation && !panel.hidden) showJukebox({error: "Request failed; refresh status before retrying"});}
@@ -519,8 +522,11 @@ function mountRadio(wrap, host, canControl = false) {
       const response = await fetch("/api/radio/suno/playlists/" + encodeURIComponent(id) + "/queue", {method: "POST",
         credentials: "same-origin", cache: "no-store", headers: {"Content-Type": "application/json", "X-Meowdoku-Radio": "1"},
         body: JSON.stringify({confirm_credit: confirmCredit})});
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+      let data;
+      try { data = await response.json(); }
+      catch { if (response.ok) throw new Error("The playlist queue answer was unreadable; check the job before retrying"); data = {}; }
+      if (!response.ok) throw new Error(data?.error || "HTTP " + response.status);
+      if (!data || typeof data !== "object") throw new Error("The playlist queue answer was unreadable; check the job before retrying");
       sunoBusy = false;
       showSunoJob(data.job);
       clearTimeout(sunoTimer); pollSunoJob(generation);
@@ -568,7 +574,10 @@ function mountRadio(wrap, host, canControl = false) {
     try {
       const response = await fetch("/api/radio/playback", {method: "POST", credentials: "same-origin", cache: "no-store",
         headers: {"Content-Type": "application/json", "X-Meowdoku-Radio": "1"}, body: JSON.stringify({action})});
-      const data = await response.json();
+      let data;
+      try { data = await response.json(); } catch { data = null; }
+      if (!data || typeof data !== "object") data = {error: response.ok ? "unreadable answer; check status before retrying" : `request failed (${response.status}); check status before retrying`};
+      else if (!response.ok && !data.error) data.error = `request failed (${response.status})`;
       paBusy = false;
       showPA(data);
     } catch (error) {paBusy = false; showPA({error: "request failed; check status before retrying"});}
@@ -782,6 +791,8 @@ async function main() {
   if (!who.signed_in) {
     try { sessionStorage.removeItem("meowdoku.radio.listening"); } catch (_error) {}
     actions.append(el("a", { class: "chip", href: "/palette.html", text: "Color game" }),
+      // [REPORTS] public signed-off reports are readable by anyone; signed in, the Tickets menu links them.
+      el("a", { class: "chip quiet", href: "/reports.html", text: "Reports" }),
       el("a", { class: "chip" + (who.shader ? " quiet" : ""), href: signInHref(), text: "Sign in" }),
       el("button", { class: "chip quiet", type: "button", disabled: "", text: "Register", title: "General registration is not open" }),
       el("a", { class: "chip quiet", href: "/register.html#alpha-form", text: "Alpha user request" }));
@@ -797,11 +808,13 @@ async function main() {
   if (!new URLSearchParams(location.search).has("viewer")) {
     // Tickets is a small menu: the account's issue tickets, and (dev_ui) the change reviews an admin approves.
     const ticketsChip = el("button", { class: "chip", type: "button", "aria-haspopup": "true", "aria-expanded": "false",
-      text: "Tickets ▾", title: "Issue tickets and change reviews" });
+      text: "Tickets ▾", title: "Issue tickets, research, reports and change reviews" });
     const ticketsMenu = el("div", { class: "menu", role: "menu", hidden: "" });
     ticketsMenu.append(el("a", { href: "/issues.html", role: "menuitem", text: "Issue tickets" }));
     ticketsMenu.append(el("a", { href: "/research.html", role: "menuitem", text: "Research" }));
     ticketsMenu.append(el("a", { href: "/development.html", role: "menuitem", text: "Development" }));
+    // [REPORTS] the report reader (reports.html): public signed-off reports, the account's own and its group spaces.
+    ticketsMenu.append(el("a", { href: "/reports.html", role: "menuitem", text: "Reports" }));
     if (caps.has("dev_ui")) ticketsMenu.append(el("a", { href: "/reviews.html", role: "menuitem",
       text: who.role === "admin" ? "Change reviews (approve)" : "Change reviews" }));
     const dismissTickets = () => setTicketsOpen(false);

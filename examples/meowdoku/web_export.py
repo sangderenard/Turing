@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
@@ -38,7 +39,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "examples")]
 from meowdoku import tiles, tree  # noqa: E402
 from meowdoku.game_pages import export_game_pages  # noqa: E402
 from meowdoku.phong_tiles import PHONG_MATERIALS, LIGHTS, _spectral, glyph_mesh  # noqa: E402
-from meowdoku.material_catalog import MATERIAL_CATALOG  # noqa: E402
+from meowdoku.material_catalog import BENCH_HARDWARE, MATERIAL_CATALOG  # noqa: E402
 from meowdoku.phong_tiles import token_mesh as _token_mesh  # noqa: E402
 from meowdoku.puzzle import generate_batch  # noqa: E402
 from meowdoku.tiles import SPECTRAL_ROOT  # noqa: E402
@@ -228,6 +229,8 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     material_index = {role: db.register(f"meowdoku_{role}", PHONG_MATERIALS[role]) for role in PHONG_MATERIALS}
     material_extras = {}
     reference_names = {name for name in MATERIAL_CATALOG if name.startswith("reference_") or name.startswith("fabric_")}
+    # Light-table bench hardware appends after the fabrics, in catalogue order.
+    reference_names |= set(BENCH_HARDWARE)
     for name, material in MATERIAL_CATALOG.items():
         if name in reference_names:
             continue
@@ -255,6 +258,10 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
 
 def export_assets(out: Path) -> dict:
     _, _, MaterialDatabase = _spectral()
+    from camera_designer.glass_catalog import glass
+    if not np.isclose(MATERIAL_CATALOG["sf5_prism_glass"]["ior"], glass("SF5").n_d,
+                      rtol=0, atol=1e-8):
+        raise ValueError("Studio SF5 preview index differs from the optical glass catalogue")
     db = MaterialDatabase()
     material_index, material_extras = register_material_catalog(db)
     tensors = db.build_tensors()
@@ -421,6 +428,37 @@ def export_assets(out: Path) -> dict:
     }
     from meowdoku.material_library_export import export_named_emitter_profiles
     assets["emitterProfiles"]=export_named_emitter_profiles()
+    # The optics station's parts are engine_toy's light-table machines, exported
+    # by engine_toy/studio_parts.py; Studio holds no part definition of its own.
+    # engine_toy sits beside the repository (scroller.py's rule).
+    engine_toy = (Path(os.environ["ENGINE_TOY_ROOT"]).resolve() if os.environ.get("ENGINE_TOY_ROOT")
+                  else Path(__file__).resolve().parents[3] / "engine_toy")
+    if str(engine_toy) not in sys.path:
+        sys.path.append(str(engine_toy))
+    from studio_parts import studio_part_catalog
+    assets["lightTableParts"] = studio_part_catalog()
+    # Studio uses the Living Map's authored player input, inventory, hotbar and
+    # placement records. The browser receives these engine records verbatim.
+    from src.compiler.abstract_ui_input_contract import load_input_contract
+    from src.compiler.abstract_ui_tools import EntityInventory, Hotbar
+    from src.compiler.abstract_ui_placement import PlacementPolicy
+    from src.compiler.abstract_ui_physics import symbolic_world_physics_equations, symbolic_world_physics_wasm_plugin
+    studio_input = load_input_contract("first_person.yaml")
+    studio_inventory = EntityInventory("studio/player/inventory", "studio/player")
+    assets["studioPlayer"] = {
+        "input_contract": studio_input.to_data(),
+        "control_policy": studio_input.viewport_policy("studio/player/controls", "studio/player").to_data(),
+        "inventory": studio_inventory.to_data(),
+        "hotbar": Hotbar.from_inventory(studio_inventory).to_data(),
+        "placement": PlacementPolicy("studio/placement").to_data(),
+        "persistence": {"schema": "abstract-ui-edit-persistence-v0", "scope": "studio",
+                        "primary": "cookie", "fallback": "local-storage",
+                        "contents": "inventory-and-optics-station", "version": 1,
+                        "reset_control": "return-to-defaults",
+                        "reset_scope": "current-world-cookie-and-local-storage"},
+        "physics": {"program": symbolic_world_physics_equations().to_data(),
+                    "plugin": symbolic_world_physics_wasm_plugin().to_data()},
+    }
     (out / "assets.json").write_text(json.dumps(assets), encoding="utf-8")
     return assets
 
@@ -578,14 +616,30 @@ def main(argv: list[str] | None = None) -> int:
     export_shadow_fragment(out / "shaders" / "base_material.webgl.shadow.frag.glsl")
     for asset in ("ascii-motion.html", "ascii-motion-pass.js", "ascii-motion-kernels.zip"):
         shutil.copyfile(HERE / "web" / asset, out / asset)
+    # [CRT-SCOPE] engine_toy's CRT lab scope: the law stages of its installed modules as Wasm, built by the
+    # workspace's engine_toy/build_crt_scope_page.py (version v8-896f3a4928e16193, stages.json names the
+    # compiler revision).
+    shutil.copytree(HERE / "web" / "crt-scope", out / "crt-scope", dirs_exist_ok=True)
+    # Its Wasm shell is the reference app's, copied from that one source (review 31410430: two
+    # committed copies would drift).
+    shutil.copyfile(HERE.parent / "mobile_reference_app" / "web" / "turing-wasm-shell.js",
+                    out / "crt-scope" / "turing-wasm-shell.js")
+    # [CRT-BENCH] engine_toy's CRT studio bench: the scope, raster source, tone generators, A/B
+    # switch, sampler and speakers on one machine page, each kind's laws compiled once, built by the
+    # workspace's engine_toy/build_bench_page.py (bench.json names the compiler revision).
+    shutil.copytree(HERE / "web" / "crt-bench", out / "crt-bench", dirs_exist_ok=True)
+    shutil.copyfile(HERE.parent / "mobile_reference_app" / "web" / "turing-wasm-shell.js",
+                    out / "crt-bench" / "turing-wasm-shell.js")
     for name in ("index.html", "pages.js", "palette.html", "palette.js", "palette-theme.js", "play.html", "app.js", "marble_controls.js", "marble_mesh.js", "dice_mesh.js", "marble_mass.js", "marble_roll.js", "marble_studio.html", "marble_studio.js", "bodies.js", "pilot_timeline.js", "pilot_clock.js", "game_clock.js", "world_zoom.js", "world_curve.js", "compute.js", "compute_state.js", "recording.js", "replay_layers.js", "gravity.js", "particle_styles.js", "noise_filter.js", "share.js", "lifecycle.js", "wheel_blur.js", "tipjar.js", "qr_wall.js", "wordle_layout.js", "mobroad.js", "loading_panel.js", "loading_anim.js", "loading_record.js", "octet_codec.js", "access.js", "shader.html", "loading_params.js", "loading_view.html", "studio.html", "studio.js", "log.html", "log.js", "log_view.js", "local_log.js", "settings_reset.js", "tickets.html", "tickets.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
+    shutil.copyfile(HERE.parent / "mobile_reference_app" / "web" / "turing-wasm-shell.js", out / "turing-wasm-shell.js")
     shutil.copyfile(SPECTRAL_ROOT / "wave_arena_web_demo.html", out / "wave_arena.html")
     export_game_pages(out)
     shutil.copyfile(HERE / "web" / "pages.css", out / "pages.css")
-    for name in ("marble_jobs.js", "marble_jobs.html", "marble_photo_participation.js", "marble_live_participation.js", "client_ray_participation.js", "client_ray_settings.js", "client_ray_controls.js", "client_ray_diagnostic.js", "client_ray_kernel.js", "client_triangle_kernel.js", "studio_bvh_compute.js", "studio_traversal_compute.js", "studio_triangle_compute.js", "studio_slab_compute.js", "studio_compiled_law_batch.js", "marble_bubbles.js", "marble_object.js", "marble_scene_archive.js", "marble_imported_scene.js", "case_motion.js", "case_vibration.js", "marble_preview_motion.js", "marble_sim_preview.js", "marble_drive_input.js", "marble_chase_camera.js", "marble_studio_scene.js", "studio_scene_builder.js", "studio_lighting_fields.js", "marble_studio_agent.js", "marble_studio_transition.js", "marble_studio_phong.js", "marble_studio_dof.js", "marble_autofocus.js", "living_data_focus.js", "marble_camera_toolbox.js", "marble_camera_toolbox_mount.js", "marble_spot_sample.js", "marble_rangefinder.js", "marble_rangefinder_panel.js", "marble_camera_binding.js", "marble_photo.js", "marble_live.js", "marble_light_field.js", "marble_studio_subject_renderer.js", "marble_downloads.js", "marble_autosave.js", "marble_object_snapshot.js", "marble_geometry_policy.js", "marble_hdr_retouch.js", "npz.js", "marble_rotation.js", "emoji_tumble.js", "loading_candidate.js", "marble_calibration.js", "marble_calibration_map.js", "calibration_rgb_single_light.yaml", "marble_lighting.js", "marble_lighting_profiles.js", "marble_backdrop.js", "marble_backdrop_fabric.js", "marble_studio_grid.js", "marble_studio_lighting.js", "marble_fixture_sizes.js", "marble_light_placement.js", "marble_light_strengths.js", "marble_film_response.js", "marble_film_science.js", "marble_room.js", "marble_glass_preview.js", "marble_materials.js", "marble_studio_surfaces.js", "marble_studio_table.js", "marble_relief.js", "stanford-bunny.obj", "marble_studio_scale.js", "marble_table_lights.js", "marble_studio_gobos.js"):
+    for name in ("marble_jobs.js", "marble_jobs.html", "marble_photo_participation.js", "marble_live_participation.js", "client_ray_participation.js", "client_ray_settings.js", "client_ray_controls.js", "client_ray_diagnostic.js", "client_ray_kernel.js", "client_triangle_kernel.js", "studio_bvh_compute.js", "studio_traversal_compute.js", "studio_triangle_compute.js", "studio_slab_compute.js", "studio_compiled_law_batch.js", "marble_bubbles.js", "marble_object.js", "marble_scene_archive.js", "marble_imported_scene.js", "case_motion.js", "case_vibration.js", "marble_preview_motion.js", "marble_sim_preview.js", "marble_drive_input.js", "marble_chase_camera.js", "marble_studio_scene.js", "studio_scene_builder.js", "studio_lighting_fields.js", "marble_studio_agent.js", "marble_studio_transition.js", "marble_studio_phong.js", "studio_phong_gl.js", "studio_phong_lights.js", "studio_phong_draw.js", "marble_studio_shadow.js", "marble_studio_uv_footprints.js", "marble_studio_dof.js", "marble_autofocus.js", "living_data_focus.js", "marble_camera_toolbox.js", "marble_camera_toolbox_mount.js", "marble_spot_sample.js", "marble_rangefinder.js", "marble_rangefinder_panel.js", "marble_camera_binding.js", "marble_camera_mount.js", "marble_photo.js", "marble_live.js", "marble_light_field.js", "marble_studio_subject_renderer.js", "marble_downloads.js", "marble_autosave.js", "marble_object_snapshot.js", "marble_geometry_policy.js", "marble_hdr_retouch.js", "npz.js", "marble_rotation.js", "emoji_tumble.js", "loading_candidate.js", "marble_calibration.js", "marble_calibration_map.js", "marble_calibration_modes.js", "marble_calibration_per_light.js", "marble_calibration_line_chart.js", "calibration_rgb_single_light.yaml", "marble_lighting.js", "marble_lighting_profiles.js", "marble_three_laser_preset.js", "marble_backdrop.js", "marble_backdrop_fabric.js", "marble_studio_grid.js", "marble_optics_station.js", "marble_laser_ribbons.js", "living_map_walk_controls.js", "living_map_world_physics.js", "marble_studio_inventory.js", "marble_studio_walk.js", "marble_table_setup_view.js", "marble_studio_lighting.js", "marble_studio_electrical.js", "marble_fixture_sizes.js", "marble_light_placement.js", "marble_light_strengths.js", "marble_film_response.js", "marble_film_science.js", "marble_room.js", "marble_glass_preview.js", "marble_materials.js", "marble_studio_surfaces.js", "marble_studio_table.js", "marble_relief.js", "stanford-bunny.obj", "marble_studio_scale.js", "marble_table_lights.js", "marble_studio_gobos.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
-    for name in ("gem_cutter.js", "marble_stage_programmer.js", "marble_trigger_grid.js", "marble_phong_capture.js", "marble_frame_encoder.js", "mediabunny.js", "MEDIABUNNY_LICENSE.txt", "marble_secondary_field.js", "marble_field_categories.js", "marble_phong_id_pass.js", "marble_phong_visibility.js", "marble_optical_authoring.js", "marble_studio_optical.js", "marble_optical_diagnostic.js", "marble_lens_controls.js", "marble_camera_back.js", "marble_response_lineage.js", "marble_scene_responses.js", "marble_response_application.js"):
+    for name in ("gem_cutter.js", "marble_stage_programmer.js", "marble_trigger_grid.js", "marble_phong_capture.js", "marble_frame_encoder.js", "mediabunny.js", "MEDIABUNNY_LICENSE.txt", "marble_secondary_field.js", "marble_field_categories.js", "marble_phong_id_pass.js", "marble_phong_visibility.js", "marble_optical_authoring.js", "marble_studio_optical.js", "marble_optical_diagnostic.js", "marble_lens_controls.js", "marble_camera_back.js", "marble_projection.js", "viewer_eye.js", "marble_response_lineage.js", "marble_scene_responses.js", "marble_response_application.js", "marble_vision_probes.js", "marble_vision_probe_panel.js", "marble_line_chart_probes.js",
+                 "colour_encoding.js", "marble_material_labels.js"):  # imported by marble_studio.js and the material lists
         shutil.copyfile(HERE / "web" / name, out / name)
     for name in ("marble_studio_native.js", "marble_studio_dynamic.js", "marble_studio_physics.js", "marble_studio_checkpoint.js", "marble_camera_movements.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
@@ -608,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
     # leaves the whole ES module graph (including loading_panel.js) unstarted.
     for name in ("marble_imported_object.js", "marble_lighting_racks.js", "marble_lighting_rack_controls.js", "marble_lighting_rack_override.js",
                  "marble_backdrop_supports.js", "marble_kicker_guide.js", "marble_kicker_guide_controls.js", "marble_light_ceiling_support.js",
-                 "marble_light_stand_settings.js", "marble_light_stands.js", "marble_light_tools.js", "marble_scene_materials.js",
+                 "marble_light_stand_settings.js", "marble_light_stands.js", "marble_light_tools.js", "marble_scene_materials.js", "marble_sheet_thickness.js",
                  "marble_shop_light_controls.js", "marble_shop_lights.js", "marble_wide_light_supports.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
     assets = export_assets(out)

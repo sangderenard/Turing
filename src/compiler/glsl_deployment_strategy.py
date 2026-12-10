@@ -1158,7 +1158,8 @@ def loop_carried_initial_at_call(graph: Any, call_id: int, argument_id: int) -> 
 
 
 def _callsite_argument_is_initializer(
-    caller: Any, call_id: int, argument_id: int,
+    caller: Any, call_id: int, argument_id: int, *,
+    carried_storage: bool = False,
 ) -> bool:
     """Whether a caller argument's authored initializer is its contents at
     this call, so a callsite may specialize on its descriptor or literal.
@@ -1174,7 +1175,14 @@ def _callsite_argument_is_initializer(
     """
 
     argument_id = int(argument_id)
-    if loop_carried_initial_at_call(caller.G, call_id, argument_id):
+    # ``carried_storage``: the question is the argument's STORAGE (its
+    # descriptor), not its value.  A loop-carried binding is one storage
+    # across the loop (the carried-port rule in ``_tensor_descriptor_rule``),
+    # so its initial states the storage the call receives; only its VALUE
+    # (``i = 0`` folded into ``step``) is not the call's.
+    if not carried_storage and loop_carried_initial_at_call(
+        caller.G, call_id, argument_id,
+    ):
         return False
     if _call_returns_argument(caller, call_id, argument_id):
         return False
@@ -1250,9 +1258,23 @@ def _callsite_argument_descriptor(
     caller: Any, call_id: int, argument_id: int,
 ) -> Any:
     """The caller argument's tensor descriptor a callsite may specialize on
-    (``_callsite_argument_is_initializer``)."""
+    (``_callsite_argument_is_initializer``).
 
-    if not _callsite_argument_is_initializer(caller, call_id, argument_id):
+    Program: ``U = A.clone(); for k in range(n): pivot = _pivot_mask(U, k);
+    U, parity = _masked_pivot_rows(U, k, pivot) ...`` (linalg
+    ``_lu_decompose_inplace``).  Wrong record: the call's edge names U's
+    loop initial, which the literal rule refuses inside the loop, so
+    ``_pivot_mask``'s copy was told only ``k``; its M kept the formal's
+    shape without a dtype and ``cast_like(M)`` refused "no settled dtype".
+    Rule: a descriptor is storage, and a carried binding is one storage
+    across its loop, so the initial's descriptor is the call's.
+    """
+
+    if not _callsite_argument_is_initializer(
+        caller, call_id, argument_id, carried_storage=True,
+    ):
+        # A non-initializer actual of a contract-declared span formal keeps
+        # that formal's declared descriptor (dt-inline-compile).
         return _declared_span_formal_descriptor(caller, int(argument_id))
     descriptor = _tensor_descriptor(caller, int(argument_id))
     if descriptor is not None:
@@ -2086,6 +2108,27 @@ def _precision_indivisible_node_groups(
         # helpers, so native execution read uninitialized storage.
         if not promotes:
             continue
+        # An indivisible region contains every executable node on a path
+        # between two of its members. A wide comparison feeding a wide
+        # ``where`` has a bool result -- not a Precision value -- so the
+        # component skipped it, and the region it left behind both fed and
+        # read that comparison: a cycle the reducer cannot order.
+        def _reach(starts, step):
+            seen, stack = set(), list(starts)
+            while stack:
+                current = stack.pop()
+                for following in step(current):
+                    following = int(following)
+                    if following in executable and following not in seen:
+                        seen.add(following)
+                        stack.append(following)
+            return seen
+
+        between = (
+            _reach(component, graph.G.successors)
+            & _reach(component, graph.G.predecessors)
+        ) - set(component)
+        component = set(component) | between
         ordered = tuple(sorted(
             component.intersection(executable), key=order.__getitem__,
         ))
@@ -9082,6 +9125,29 @@ def _build_shell_hierarchy_plan(
                                 *class_answer.proof_cells,
                             ))
                         )
+            # ``for r in rows`` over ``rows: list[list[float]]``: the loop
+            # target is one row of a nested sequence.  Its graph Input has
+            # the list class and a primitive element class but no
+            # ``aggregate_kind`` (it is not a folded collection).  Its record
+            # is the element class, as for a folded collection below: the
+            # child arena ``bind_nested_row`` selects the row from is typed
+            # by this record (issue 302ced86).
+            if (
+                str(node.get("op") or node.get("type") or "").casefold()
+                == "input"
+                and attributes.get("binding_kind") == "loop"
+                and attributes.get("aggregate_kind") is None
+                and str(attributes.get("result_class_ref") or "") == "builtins.list"
+                and str(attributes.get("sequence_element_class_ref") or "")
+                .removeprefix("builtins.") in {"int", "float", "bool"}
+            ):
+                return (record[0], record[1], {
+                    "int": "int64", "float": "float64", "bool": "bool",
+                }[str(attributes["sequence_element_class_ref"])
+                  .removeprefix("builtins.")]), _dtype_producer_cells(
+                    graph, int(value_id),
+                    attributes.get("sequence_element_annotation_cell"),
+                )
             # A collection the callsite specialization folded from its
             # actual (an unannotated ``atoms`` bound to ``[a, b]``) keeps
             # the element class the call edge settled
@@ -9173,6 +9239,25 @@ def _build_shell_hierarchy_plan(
                 # A string literal argument (``to_dtype("int64")``) names a
                 # static choice, as a StaticReference does: not a value.
                 return None, ()
+            if str(
+                node.get("op") or node.get("type") or ""
+            ).casefold() == "get_dtype" and _dtype_argument_name(
+                graph, int(value_id),
+            ) not in {None, "unknown"}:
+                # ``_axis_index(n, U.get_dtype())``: the dtype of a tensor
+                # whose dtype is settled names a static choice (the callee
+                # copy is specialized on that name); it is no numeric value.
+                # Program: linalg ``_lu_decompose_inplace``, ``dtype =
+                # U.get_dtype()`` read inside the retained ``for k`` loop by
+                # ``(index > k).to_dtype(dtype)``.  Wrong record: returning
+                # no record left the loop region's capture untyped ("region
+                # value 5 has no settled dtype"), while the same handle in
+                # ``_forward_substitute`` carried ``(4, (), 'opaque_ref')``
+                # and lowered.  Rule: a settled get_dtype is a dtype handle,
+                # recorded as ``opaque_ref`` like every other handle here.
+                return (record[0], record[1], "opaque_ref"), (
+                    _dtype_producer_cells(graph, int(value_id))
+                )
             if (
                 str(node.get("op") or node.get("type") or "").casefold()
                 == "slice"
@@ -26667,6 +26752,9 @@ def _propagate_callsite_tensor_specializations(
 
     round_index = 0
     seen_round_states: dict[str, int] = {}
+    # The end state of the previous round (see the settlement rule at the
+    # round's end); None before round 1 ends.
+    previous_round_state: str | None = None
 
     # Function-table graphs this loop has written planner descriptors to.
     # Program: ``entry`` calls ``t.red(n > 1)`` and ``red`` is not one of
@@ -26737,14 +26825,40 @@ def _propagate_callsite_tensor_specializations(
         # descriptor has settled.  Those exact ledger rows are state written
         # by this loop, so the guard must read them before judging a round
         # with unchanged graph descriptors to have repeated.
+        #
+        # Program: a SymPy law calling AbstractTensor's ``linalg.solve``
+        # (2x2, batch 1).  Two wrong records made this digest unable to
+        # repeat, so a true cycle (the same call results withdrawn to None
+        # and republished every round) ran to the 583-round bound instead of
+        # failing as a repeated state:
+        #   * the pages were read by NAME, and "tensor_shape_settlement" is
+        #     not the declared page ("tensor_shape_settlement_concordance");
+        #     ``IdentityBook.page`` creates an empty page for an unknown name,
+        #     so the settlement ledger was never in the digest;
+        #   * a parametric formal's fact is ``Unresolved(FORMAL_SHAPE_CONFLICT,
+        #     read=...)`` whose ``read`` names the row's own previous cell; a
+        #     revision lands in a new column, so its repr grew every posting
+        #     while the state -- "this formal is parametric" -- did not.
+        # Rule: the digest reads the declared pages and states each fact as
+        # the loop's state, never the posting's provenance: an Unresolved
+        # fact is its reason; a decided fact is its value.
+        from .concordance_declarations import (
+            FORMAL_SHAPE as _DIGEST_FORMAL_SHAPE,
+            TENSOR_SHAPE_SETTLEMENT as _DIGEST_SETTLEMENT,
+        )
+        from .identity_concordance import Unresolved as _DigestUnresolved
+
         book = current_identity_book()
-        for page_name in ("formal_shape", "tensor_shape_settlement"):
-            page = book.page(page_name)
-            # Page rows retain posting order, the same order the guard saw.
-            facts.extend(
-                (page_name, repr(row), repr(page.latest(row)))
-                for row in page.rows()
-            )
+        for declared_page in (_DIGEST_FORMAL_SHAPE, _DIGEST_SETTLEMENT):
+            page = book.page(declared_page)
+            for row in page.rows():
+                fact = page.latest(row)
+                if isinstance(fact, _DigestUnresolved):
+                    fact = ("unresolved", getattr(
+                        fact.reason, "name", fact.reason,
+                    ))
+                # Page rows retain posting order, the same order the guard saw.
+                facts.append((declared_page.name, repr(row), repr(fact)))
         digest = hashlib.sha256(repr(tuple(facts)).encode("utf-8")).hexdigest()
         return digest[:16], tensor_fact_count
 
@@ -27373,11 +27487,27 @@ def _propagate_callsite_tensor_specializations(
                         # read the shared ('unbroadcast', 1) row and the
                         # (2, 3) reshape answered (), which spun the
                         # return-member fixed point forever.
+                        # Program: ``solve(A, b)`` (linalg), called by one
+                        # law with A (1, 2, 2) float64.  Wrong record: the
+                        # catalogue's generic ``solve`` body, which no
+                        # callsite told its formal, passed its placeholder A
+                        # (one dynamic axis, dtype unknown) to
+                        # ``_lu_decompose_inplace``; counted as a runtime
+                        # span it revised that formal to
+                        # FORMAL_SHAPE_CONFLICT, the function went
+                        # polymorphic, and every copy below lost the
+                        # matrix's dtype (``cast_like`` in ``_pivot_mask``
+                        # refused).  Rule: an exact runtime span states its
+                        # element dtype; a span whose dtype is unknown is
+                        # the absence of a callsite fact, not an
+                        # observation of one.
                         runtime_span = bool(
                             tuple(descriptor.get("shape") or ()) == ()
                             and int(descriptor.get("rank") or 0) > 0
                             and str(descriptor.get("metadata_state") or "")
                             == "dynamic"
+                            and str(descriptor.get("dtype") or "unknown")
+                            not in {"", "None", "unknown"}
                         )
                         # lookup's `_require_tensor(symbols)` carries a
                         # runtime rank-one span after another callsite proved
@@ -27640,6 +27770,21 @@ def _propagate_callsite_tensor_specializations(
         state_digest, tensor_fact_count = specialization_state()
         repeated_round = seen_round_states.get(state_digest)
         seen_round_states.setdefault(state_digest, round_index)
+        # Program: a SymPy law calling AbstractTensor's ``linalg.solve`` (2x2,
+        # batch 1).  Wrong record: each round re-derives the specialized
+        # callee copies (the reuse table is the round's own), so a copy's
+        # call results start withdrawn and republishing the SAME descriptor
+        # (``_forward_substitute`` -> ``_axis_index``: None -> (2,) int64) was
+        # counted as a change every round; the round ended in exactly the
+        # state the previous round ended in, and the loop could only end at
+        # its bound (or, with an honest digest, as a "repeated state").  Rule:
+        # a round whose end state equals the previous round's end state has
+        # settled -- that is the fixed point, by state.  A state that recurs
+        # after OTHER states (period > 1) is oscillation and the guard still
+        # refuses it.
+        if changed and state_digest == previous_round_state:
+            changed = False
+        previous_round_state = state_digest
         from .identity_concordance import current_identity_book
 
         return_page = current_identity_book().page(
@@ -28378,6 +28523,7 @@ _ELEMENTWISE_UNARY_OPERATIONS = frozenset({
     "neg", "abs", "sqrt", "exp", "log", "round", "trunc", "floor", "ceil",
     "sign", "tanh", "sin", "cos", "tan", "asin", "acos", "atan", "sinh",
     "cosh", "asinh", "acosh", "atanh", "invert", "logical_not",
+    "expm1", "log1p",
     "isfinite", "isnan", "isinf",
     # The activations: one result element per operand element, float.
     # Absent here, ``a.sigmoid()`` and ``a.log_softmax(dim=-1)`` carried no
@@ -29299,6 +29445,35 @@ def _tensor_descriptor(
                         operand_cell = None
                     if operand_cell is not None and operand_cell not in operand_cells:
                         operand_cells.append(operand_cell)
+                # Program: ``_axis_index(n, ...)`` returns
+                # ``AbstractTensor.arange(n, ...)``; ``_lu_decompose_inplace``
+                # calls it with the literal n = 2.  Wrong record: the copy's
+                # structural fold turned ``arange(n)`` from one dynamic axis
+                # into (2,), but this edge named only the operand identities,
+                # which the literal does not change, so the book refused the
+                # revision ("REVISE without a changed source"), the except
+                # below swallowed it, and the stale dynamic state made the
+                # call result refuse "selected return descriptor disagrees
+                # with its exact shape authority".  Rule: in a specialized
+                # copy the answer is also derived from what the fold
+                # evaluated -- the planner_specialization row of a
+                # planner-fed operand and its proven literal
+                # (``_fold_literal_source_cells``) -- and from the proven
+                # shape the fold posted for this value.
+                if graph.G.graph.get("planner_specializations"):
+                    from .identity_concordance import (
+                        PROVEN_SHAPE_PAGE as _FOLDED_SHAPE_PAGE,
+                    )
+
+                    fold_cells = (
+                        *_fold_literal_source_cells(graph, int(node_id)),
+                        current_identity_book().latest_ref(
+                            _FOLDED_SHAPE_PAGE, row,
+                        ),
+                    )
+                    for fold_cell in fold_cells:
+                        if fold_cell is not None and fold_cell not in operand_cells:
+                            operand_cells.append(fold_cell)
                 for _source_node, source_value, source_role in semantic_sources:
                     # compact_codewords' to_dtype result had an int64 shape
                     # state whose causes named only its operands. The region
@@ -30053,9 +30228,14 @@ def _tensor_descriptor_rule(
         precision_operation = descriptor_operation.removeprefix(
             "precision_"
         )
-        if precision_operation in (
+        # A wide operation has its ordinary operation's descriptor law:
+        # one result element per operand element. ``select`` is the
+        # three-operand ``where``.
+        if precision_operation == "select":
+            descriptor_operation = "where"
+        elif precision_operation in (
             _ELEMENTWISE_BINARY_OPERATIONS
-            | {"neg", "abs"}
+            | _ELEMENTWISE_UNARY_OPERATIONS
         ):
             descriptor_operation = precision_operation
     provisional_tensor = None
@@ -30106,6 +30286,7 @@ def _tensor_descriptor_rule(
         tensor = {}
     elif (
         (descriptor_operation in _ELEMENTWISE_BINARY_OPERATIONS
+         or descriptor_operation in _ELEMENTWISE_UNARY_OPERATIONS
          or descriptor_operation == "where")
         and not tuple(tensor.get("shape") or ())
         and any(
@@ -34329,14 +34510,21 @@ def _fold_callsite_structural_values(
             or str(formal_name) not in parameters
         ):
             return None
-        parameter_index = parameters.index(str(formal_name))
+        # Program: ``def bump(self, n): ...; return self`` called as
+        # ``same = box.bump(n)`` (issue c502c5e0).  Wrong record: the formal's
+        # index in ``function_parameters`` (``self`` = 0) was read as the
+        # positional role ``arg:0``, which at a bound-method callsite is the
+        # first explicit argument ``n``, not the receiver (role ``operand``).
+        # The call result took ``n``'s scalar descriptor and ``same.k`` had no
+        # record, so the read was refused.  Rule: bind through the callee's
+        # authored call layout, the one binder every other callsite reads.
+        receiver, call_positional, _all = _method_parameter_layout(child_graph)
         actuals = {
-            str(role): int(parent)
+            _callsite_parameter_name(str(role), receiver, call_positional):
+                int(parent)
             for parent, role in data.get("parents") or ()
         }
-        return actuals.get(
-            f"arg:{parameter_index}", actuals.get(f"kw:{formal_name}"),
-        )
+        return actuals.get(str(formal_name))
 
     def structural_call_argument(
         data: Mapping[str, Any],
@@ -37182,6 +37370,23 @@ def _fold_callsite_structural_values(
                                 int(descriptor.get("rank") or 0)
                                 for descriptor in parent_descriptors
                             )
+                            # A rank-zero tensor still follows tensor weak-
+                            # scalar promotion. Only proven Python scalar
+                            # values use the host arithmetic width rule.
+                            and all(
+                                isinstance(source_class, tuple)
+                                and source_class
+                                and str(source_class[0]) in {
+                                    "builtins.bool", "builtins.int",
+                                    "builtins.float",
+                                }
+                                for parent in numerical_parents
+                                for source_class in (
+                                    source_value_class_page.latest((
+                                        source_value_class_scope, parent,
+                                    )),
+                                )
+                            )
                             and semantic_operation
                             not in comparison_operations
                             and operation in {
@@ -37427,6 +37632,30 @@ def _fold_callsite_structural_values(
                             "arange_count": count,
                         })
                         data["attributes"] = normalized
+                        # Program: ``_axis_index(n)`` = ``arange(n)`` in the
+                        # copy ``_lu_decompose_inplace`` calls with n = 2.
+                        # Wrong record: the fold proved the extent (2,) only
+                        # on the node's dict, so the book held no cause for
+                        # the descriptor's change from one dynamic axis and
+                        # refused its revision.  Rule: the fold posts the
+                        # extent it proved as a proven shape, derived from
+                        # what it evaluated, as a folded literal posts its
+                        # ``proven_literal``.
+                        from .identity_concordance import (
+                            record_proven_shape as _record_folded_extent,
+                            shape_scope_of as _folded_extent_scope,
+                        )
+
+                        _record_folded_extent(
+                            _folded_extent_scope(graph),
+                            int(data.get("value_id", node_id)),
+                            (count,),
+                            data["tensor"]["dtype"],
+                            int(_dependency_levels(graph).get(int(node_id), 0)),
+                            sources=_fold_literal_source_cells(
+                                graph, int(node_id),
+                            ),
+                        )
             if tensor_candidate in {
                 "zeros_like", "empty_like", "ones_like", "full_like",
             }:
@@ -41583,6 +41812,54 @@ def _callsite_literal_shell_type(
                     str(original.G.graph.get("function_name")),
                     parameter,
                     specializations[parameter],
+                    str(caller.G.graph.get("function_name")),
+                    specialization_cells[parameter],
+                )
+        # Program: ``_axis_index(n, U.get_dtype(), ...)`` whose body is
+        # ``AbstractTensor.arange(n, dtype=dtype)``.  Wrong record: inside one
+        # function ``dtype=U.get_dtype()`` is named from U's descriptor
+        # (``_dtype_argument_name``), but the same value passed to a formal
+        # was a dynamic actual with no class, and the callee refused "input
+        # 'dtype' ... has no settled dtype".  Rule: a ``get_dtype`` actual
+        # whose tensor's dtype is settled is that dtype's name, a literal of
+        # this callsite, derived from the call, the argument and the
+        # tensor's shape state.
+        if (
+            not fan_only
+            and parameter not in specializations
+            and str(caller.G.nodes[int(parent)].get("op") or "") == "get_dtype"
+        ):
+            named_dtype = _dtype_argument_name(caller, int(parent))
+            if named_dtype is not None and named_dtype != "unknown":
+                from ..common.tensors.topological_reducer import node_identity_cell
+                from .identity_concordance import (
+                    SHAPE_STATE_PAGE as _DTYPE_READ_PAGE,
+                    shape_scope_of as _dtype_read_scope,
+                )
+
+                read_cells = tuple(
+                    cell
+                    for reader, _role in caller.G.nodes[int(parent)].get("parents") or ()
+                    if int(reader) in caller.G
+                    for cell in (current_identity_book().latest_ref(
+                        _DTYPE_READ_PAGE,
+                        (
+                            _dtype_read_scope(caller),
+                            int(caller.G.nodes[int(reader)].get("value_id", reader)),
+                        ),
+                    ),)
+                    if cell is not None
+                )
+                specializations[parameter] = named_dtype
+                specialization_cells[parameter] = (
+                    node_identity_cell(caller, int(node_id)),
+                    *_argument_identity_cells(caller, int(parent)),
+                    *read_cells,
+                )
+                _publish_formal_literal(
+                    str(original.G.graph.get("function_name")),
+                    parameter,
+                    named_dtype,
                     str(caller.G.graph.get("function_name")),
                     specialization_cells[parameter],
                 )

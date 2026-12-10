@@ -26,7 +26,7 @@ def test_catalogue_builds_full_phong_and_pbr_records():
 
     assert len(ids) == pbr.shape[0] == phong.shape[0]
     assert len(set(ids.values())) == len(ids)
-    assert pbr.shape[1] == 16 and phong.shape[1] == 8
+    assert pbr.shape[1] == 16 and phong.shape[1] == 16
     for name, data in MATERIAL_CATALOG.items():
         i = ids[name]
         assert set(("albedo", "roughness", "metallic", "transmission", "ior", "opacity",

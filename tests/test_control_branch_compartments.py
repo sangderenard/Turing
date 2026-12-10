@@ -12,7 +12,6 @@ from src.compiler.glsl_deployment_strategy import (
     _ordinary_conditional_control_programs,
     _optional_presence_control_expression,
     _repair_missing_phi_initial_identities,
-    _branch_compartments,
     _record_field_state_keys,
 )
 from src.compiler.control_source import (
@@ -368,57 +367,18 @@ def test_loop_snapshot_and_unique_conditional_continuation_get_distinct_carries(
     },)
 
 
-def test_locationless_ast_helpers_do_not_claim_unrelated_branch_work():
-    conditional = ast.parse("if ready:\n    value = source\n").body[0]
-    guarded_name = conditional.body[0].value
-    outside_name = ast.parse("other = source\n").body[0].value
-
-    graph = nx.DiGraph()
-    graph.add_node(10, expr_obj=conditional)
-    graph.add_node(11, expr_obj=guarded_name)
-    graph.add_node(12, expr_obj=outside_name)
-    # Context/operator helpers have no source position.  In CPython these are
-    # commonly shared singleton-shaped nodes; matching one to a branch used
-    # to pollute arbitrary scheduled regions with that branch membership.
-    graph.add_node(13, expr_obj=ast.Load())
-
-    memberships = _branch_compartments(SimpleNamespace(G=graph))
-
-    assert memberships[11] == frozenset({(10, "body")})
-    assert (10, "body") not in memberships.get(12, frozenset())
-    assert (10, "body") not in memberships.get(13, frozenset())
-
-
-def test_structurally_selected_arm_is_no_longer_a_branch_compartment():
-    conditional = ast.parse(
-        "value = source if enabled else fallback\n"
-    ).body[0].value
-    selected = conditional.body
-
-    graph = nx.DiGraph()
-    graph.add_node(10, expr_obj=conditional)
-    graph.add_node(11, expr_obj=selected)
-    graph.graph["structurally_specialized_conditional_node_ids"] = (10,)
-
-    assert 11 not in _branch_compartments(SimpleNamespace(G=graph))
-
-
-def test_copied_source_and_folded_provenance_require_structural_identity():
-    conditional = ast.parse("if ready:\n    tick()\n").body[0]
-    call = conditional.body[0].value
-    copied = copy.deepcopy(call)
-    different = copy.deepcopy(call)
-    different.func.id = 'another'
-    graph = nx.DiGraph()
-    graph.add_node(10, expr_obj=conditional)
-    graph.add_node(11, expr_obj=copied)
-    graph.add_node(12, expr_obj=different)
-    graph.add_node(13, expr_obj=None, authored_expr_obj=copy.deepcopy(call))
-    memberships = _branch_compartments(SimpleNamespace(G=graph))
-    assert memberships[11] == memberships[13] == frozenset({(10, 'body')})
-    assert 12 not in memberships
-    copied.func.id = 'changed_between_passes'
-    assert 11 not in _branch_compartments(SimpleNamespace(G=graph))
+# Retired with #1207 (cf57b8c1d): three tests of the AST/syntax branch reader
+# (locationless ast helpers, the selected IfExp arm's expr_obj, deepcopy
+# structural identity).  _branch_compartments now reads owner/arm edges only
+# from ingested control activity in the identity book, so a hand-built graph
+# of expr_obj nodes has no ingestion scope and those rules have no input left.
+# Now covered by:
+# - tests/test_source_control_activity.py::test_branch_membership_reader_uses_no_ast_metadata
+#   (membership is unchanged with expr_obj/authored_expr_obj/source_span stripped);
+# - control_activity.memberships' structurally-specialized-owner rule, driven by
+#   tests/test_source_c_exceptions.py and tests/test_loop_composer.py::
+#   test_structurally_selected_record_arm_is_not_rebuilt_as_runtime_control.
+# Ticket af9c0cfd, case 348d0197.
 
 
 def test_sequence_effect_index_preserves_nested_arm_ownership():

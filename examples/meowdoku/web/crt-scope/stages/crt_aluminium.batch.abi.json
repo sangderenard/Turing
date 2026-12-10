@@ -1,0 +1,234 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_aluminium__crt_aluminium",
+ "memory_bytes": 221192,
+ "reserved_bytes": 139272,
+ "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ],
+  [
+   "math",
+   "acos",
+   1
+  ],
+  [
+   "math",
+   "acosh",
+   1
+  ],
+  [
+   "math",
+   "asin",
+   1
+  ],
+  [
+   "math",
+   "asinh",
+   1
+  ],
+  [
+   "math",
+   "atan",
+   1
+  ],
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "atanh",
+   1
+  ],
+  [
+   "math",
+   "cos",
+   1
+  ],
+  [
+   "math",
+   "cosh",
+   1
+  ],
+  [
+   "math",
+   "exp",
+   1
+  ],
+  [
+   "math",
+   "log",
+   1
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ],
+  [
+   "math",
+   "sin",
+   1
+  ],
+  [
+   "math",
+   "sinh",
+   1
+  ],
+  [
+   "math",
+   "tan",
+   1
+  ],
+  [
+   "math",
+   "tanh",
+   1
+  ]
+ ],
+ "inputs": [
+  "aluminium_a",
+  "aluminium_density",
+  "aluminium_excitation",
+  "aluminium_thickness",
+  "aluminium_z",
+  "anode_voltage",
+  "beam_current",
+  "cos_incidence",
+  "sample_interval"
+ ],
+ "outputs": [
+  "deposited_energy"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "aluminium_a",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 139272
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "aluminium_density",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 147464
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "aluminium_excitation",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 155656
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "aluminium_thickness",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 163848
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "aluminium_z",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 172040
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "anode_voltage",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 180232
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "beam_current",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 188424
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "cos_incidence",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 196616
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "sample_interval",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 204808
+  },
+  {
+   "kind": "buffer",
+   "value_id": 69,
+   "role": "output",
+   "name": "deposited_energy",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 213000
+  }
+ ],
+ "aliased_outputs": [],
+ "constant_outputs": {},
+ "aliases": {},
+ "rows": 1024
+}

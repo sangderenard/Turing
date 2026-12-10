@@ -13,6 +13,7 @@ $credentials = Join-Path $env:USERPROFILE 'speaktome-credentials'   # Set-AgentB
 $secret = Join-Path $credentials 'gemma.secret'
 $hermesRoot = Join-Path $env:USERPROFILE 'hermes'                    # the Hermes home is $hermesRoot\gemma
 $state = Join-Path $env:USERPROFILE 'GemmaAgent'
+$discordToken = Join-Path $state 'discord.token'
 $speaktomeHermes = Join-Path $workspace 'speaktome\speaktome_hermes'
 $needed = @($secret, $python, $agent, (Join-Path $toolRoot 'llama-server.exe'), $modelFile, $speaktomeHermes,
             (Join-Path $workspace 'srv\tools\hermes-agent\0.19.0\venv\Scripts\hermes.exe'))
@@ -29,9 +30,10 @@ $log = Join-Path $state 'runner.log'
 $tools = 'whoami,where,look,enter,go,leave,examine,man,say,pending,acknowledge,contacts,' +
          'chat_rooms,chat_room,chat_post,comments_thread,comments_post,reviews_attention,reviews_diff,make,' +
          'reports_issues_list,reports_issue_get'
+$discordArgs = if (Test-Path -LiteralPath $discordToken -PathType Leaf) { @('--discord-token-file', $discordToken) } else { @() }
 & $python $agent serve --account gemma --hermes-root $hermesRoot `
     --llama-server (Join-Path $toolRoot 'llama-server.exe') --model-file $modelFile `
     --alias 'gemma-4-26B-A4B-it-Q4_K_M' --port 11436 --device CUDA0 --context 65536 `
     --state-dir $state --speaktome-hermes $speaktomeHermes --secrets-dir $credentials `
-    --mcp-python $python --tools-include $tools *>> $log
+    --mcp-python $python --tools-include $tools @discordArgs *>> $log
 exit $LASTEXITCODE

@@ -92,7 +92,7 @@ def validate_object(value: object) -> dict:
     _finite_tree(value)
     if imported:
         design = value["design"]
-        if not _DIGEST.fullmatch(str(design.get("source_asset", ""))) or design.get("material_mode") != "studio-shell":
+        if not _DIGEST.fullmatch(str(design.get("source_asset", ""))) or design.get("material_mode") not in ("studio-shell", "studio-catalogue"):
             raise ObjectError("invalid imported source or material mode")
         if design.get("shell") not in materials["index"]:
             raise ObjectError("imported shell material is unavailable")
@@ -138,15 +138,15 @@ class Store:
             return None
         if self.obj_assets is None:
             raise ObjectError("imported asset store is unavailable")
-        from .obj_assets import AssetError, subject_packet
+        from .obj_assets import AssetError, subject_ids, subject_packet
         try:
             asset = self.obj_assets.get(value["design"]["source_asset"], self.account_id)
+            ids = subject_ids(asset, value["design"], value["materials"]["index"])
         except AssetError as exc:
             error = ObjectError(str(exc))
             error.status = exc.status
             raise error from exc
-        shell = value["materials"]["index"][value["design"]["shell"]]
-        packed = subject_packet(asset, shell)
+        packed = subject_packet(asset, ids)
         if hashlib.sha256(packed.tobytes()).hexdigest() != value["geometry_sha256"]:
             raise ObjectError("imported geometry differs from its source asset")
         return packed
@@ -195,7 +195,12 @@ class Store:
             path = self.directory / f"{digest}.json"
             if path.exists():
                 return {"digest": digest, "duplicate": True}
-            if len(self.entries()) >= MAX_ENTRIES:
+            # Every listed entry comes from a digest-named JSON file. Until
+            # there are enough candidates to fill the library, the costly
+            # imported-OBJ verification in entries() cannot affect this check.
+            candidates = sum(1 for item in self.directory.glob("*.json")
+                             if _DIGEST.fullmatch(item.stem))
+            if candidates >= MAX_ENTRIES and len(self.entries()) >= MAX_ENTRIES:
                 raise ObjectError("marble object library is full")
             temp = self.directory / f".{digest}.{os.getpid()}.tmp"
             try:

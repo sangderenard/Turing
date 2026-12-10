@@ -377,6 +377,10 @@ PLAYER_COOKIE_SECONDS = 2 * 365 * 24 * 3600
 SESSION_IDLE_SECONDS = 2 * 3600
 # [LOGIN] the tier a signed-in account lifts a shader-tier request to, by its role (_classify; account_admin uses it too)
 SHADER_LIFT = {"member": "play", "dev": "dev", "service": "play", "operator": "dev", "intern": "play", "admin": "edit"}
+# [NEWSLETTER] the writes a read-only preview (trial) account may make there: submit, and with the article's key edit,
+# withdraw or verify. A preview is never an operator, so newsletter.py keeps every such article pending for review;
+# decide stays outside this pattern and is refused with the other preview writes.
+_TRIAL_NEWSLETTER_POST = re.compile(r"/api/newsletter(?:/[0-9a-f]{32}/(?:edit|withdraw|verify))?")
 ACCOUNT_COOKIE = "meowdoku_account"    # a real login session token (accounts.py) -- distinct from
 PREVIEW_RECOVERY_COOKIE = "meowdoku_look_return"
                                        # both COOKIE (game-table) and PLAYER_COOKIE (passwordless name)
@@ -440,8 +444,9 @@ class Sessions:
         self.accounts = accounts_mod.Accounts(self.state.accounts_db)   # [ACCOUNTS] real password login
         self.accounts_db = self.state.accounts_db
         public_origin = os.environ.get("SPEAKTOME_PUBLIC_ORIGIN")
+        public_aliases = [x.strip() for x in os.environ.get("SPEAKTOME_PUBLIC_ORIGIN_ALIASES", "").split(",") if x.strip()]
         self.oauth_mcp = OAuthMCP(self.accounts, self.accounts_db, public_origin, SHADER_LIFT,
-                                  lambda: self.route, self.state.tls_dir / "ca.crt") if public_origin else None
+                                  lambda: self.route, self.state.tls_dir / "ca.crt", public_aliases) if public_origin else None
         self.radio_lock = threading.Lock()
         self.radio_control = None
         self.radio_jukebox = None
@@ -874,7 +879,8 @@ def make_handler(sessions: Sessions):
                 self._set_cookie = []
                 self._json({"error": "shader tier"}, HTTPStatus.FORBIDDEN)
                 return True
-            if path not in access_mod.SHADER_FILES and path not in access_mod.SHADER_LOGIN_FILES:
+            if (path not in access_mod.SHADER_FILES and path not in access_mod.SHADER_LOGIN_FILES
+                    and not access_mod.public_static(path)):     # [PUBLIC-STATIC] declared static pages are served as they are
                 self.path = access_mod.SHADER_PAGE                # any other page address is the shader page
             super().do_GET()
             return True
@@ -2949,7 +2955,8 @@ def make_handler(sessions: Sessions):
                 except PictureError as error:
                     return self._json({"error": str(error)}, error.status)
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json" if file_match[2].endswith(".json") else "text/plain; charset=utf-8")
+                self.send_header("Content-Type", "application/json" if file_match[2].endswith(".json") else
+                             "image/png" if file_match[2].endswith(".png") else "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
@@ -4082,6 +4089,14 @@ def make_handler(sessions: Sessions):
                 keys, account = self._job_identity()
                 digests = sessions.accounts.assets_for_user(account["id"], "marble_photo") if account else ()
                 return self._json(job_library.entries(sessions.marble_photos, keys, digests))
+            if path == "/api/marble_photo/calibration_modes":
+                if not self._require("photo_read"):
+                    return
+                from meowdoku.marble_photo import PhotoError, calibration_modes
+                try:
+                    return self._json(calibration_modes(sessions.marble_photos.spectral_root))
+                except PhotoError as error:
+                    return self._json({"error": str(error)}, HTTPStatus.SERVICE_UNAVAILABLE)
             if path == "/api/marble_photo/lenses":
                 if not self._require("photo_read"):
                     return
@@ -4162,6 +4177,58 @@ def make_handler(sessions: Sessions):
                     return
                 except obj_assets_mod.AssetError as error:
                     return self._json({"error": str(error)}, error.status)
+            if path.startswith("/api/studio/optical_transform/"):
+                if not self._require("photo_submit"):
+                    return
+                from meowdoku.studio_transport_store import runs_for_object, manifest_for_run, transform_for_run
+                from meowdoku.studio_transform_fit import (models_for_object, model_for_object,
+                    point_models_for_object, point_model_for_object)
+                bits = path.split("/")
+                if len(bits) not in (5, 7) or (len(bits) == 7 and
+                        bits[5] not in ("model", "point_model") and bits[-1] not in ("manifest", "rows")):
+                    return self._json({"error": "invalid optical transform path"}, HTTPStatus.BAD_REQUEST)
+                digest = bits[4]
+                account = self._account()
+                try:
+                    sessions.marble_objects.for_account(account["id"] if account else None).get(digest)
+                    archive_root = sessions.state.content_dir / "marble_optical_transforms" / str(account["id"] if account else "guest")
+                    if len(bits) == 5:
+                        return self._json({"object_digest": digest, "runs": runs_for_object(archive_root, digest),
+                                           "models": models_for_object(archive_root, digest),
+                                           "point_models": point_models_for_object(archive_root, digest),
+                                           "coverage": "not assessed"})
+                    if bits[5] in ("model", "point_model"):
+                        raw = (model_for_object if bits[5] == "model" else point_model_for_object)(
+                            archive_root, digest, bits[6])
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    if bits[-1] == "rows":
+                        rows_path, rows_size = transform_for_run(archive_root, digest, bits[5])
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/x-ndjson")
+                        self.send_header("Content-Disposition", 'attachment; filename="optical-transform-rows.jsonl"')
+                        self.send_header("Content-Length", str(rows_size))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        with rows_path.open("rb") as stream:
+                            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                                self.wfile.write(block)
+                        return
+                    raw = manifest_for_run(archive_root, digest, bits[5])
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                except (ValueError, KeyError, FileNotFoundError) as error:
+                    return self._json({"error": str(error)}, HTTPStatus.NOT_FOUND)
             if path == "/api/marble_objects":
                 account = self._account()
                 return self._json({"entries": sessions.marble_objects.for_account(account["id"] if account else None).entries()})
@@ -4533,7 +4600,7 @@ def make_handler(sessions: Sessions):
             if self._principal().role == "trial" and path0 not in (
                     "/api/account/keep", "/api/account/recover", "/api/account/logout", "/api/account/login", "/api/account/signup",
                     "/api/guest/tests", "/api/guest/submissions", "/api/guest/inbound-request", "/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
-                    "/api/palette/round", "/api/palette/clear", "/api/scratch"):
+                    "/api/palette/round", "/api/palette/clear", "/api/scratch") and not _TRIAL_NEWSLETTER_POST.fullmatch(path0):
                 return self._json({"error": "preview accounts are read-only; keep this account to participate"}, HTTPStatus.FORBIDDEN)
             if self._kiosk_gate(path0, "POST"):
                 return
@@ -4566,6 +4633,124 @@ def make_handler(sessions: Sessions):
                 return self._route_post()
             if path0 == "/api/studio/fabric":
                 return self._fabric_route("POST")
+            if path0 in ("/api/studio/electrical", "/api/studio/pose_mixer"):
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if not self._require("studio_write"):
+                    return
+                from meowdoku.studio_electrical import (ElectricalError, MAX_REQUEST_BYTES,
+                                                        electrical_response, pose_mixer_response)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if self.headers.get("Transfer-Encoding") or not 0 < length <= MAX_REQUEST_BYTES:
+                        raise ElectricalError("Invalid bounded Studio electrical request")
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        raise ElectricalError("Incomplete Studio electrical request")
+                    result = (pose_mixer_response if path0.endswith("pose_mixer")
+                              else electrical_response)(body)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(result)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(result)
+                    return
+                except (ValueError, TypeError) as error:
+                    return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            if path0 in ("/api/studio/optical_transform/fit", "/api/studio/optical_transform/query",
+                         "/api/studio/optical_transform/build", "/api/studio/optical_transform/point_query",
+                         "/api/studio/optical_transform/point_validate",
+                         "/api/studio/optical_transform/camera_map"):
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if not self._require("photo_submit"):
+                    return
+                from meowdoku.studio_transform_fit import (fit_clear_sphere_model,
+                                                          query_clear_sphere_model,
+                                                          build_point_kernel_model,
+                                                          query_point_kernel_model,
+                                                          validate_point_kernel_model,
+                                                          map_point_kernel_camera)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if (self.headers.get("Transfer-Encoding") or
+                            not 0 < length <= (1_000_000 if path0.endswith(("/query", "/camera_map")) else 8192) or
+                            self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"):
+                        raise ValueError("invalid bounded optical fit request")
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        raise ValueError("incomplete optical fit request")
+                    request = json.loads(body)
+                    digest = request.get("object_digest") if isinstance(request, dict) else None
+                    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        raise ValueError("invalid saved object digest")
+                    account = self._account()
+                    sessions.marble_objects.for_account(account["id"] if account else None).get(digest)
+                    archive_root = (sessions.state.content_dir / "marble_optical_transforms" /
+                                    str(account["id"] if account else "guest"))
+                    if path0.endswith("/query"):
+                        if path0.endswith("/point_query"):
+                            return self._json(query_point_kernel_model(
+                                archive_root, digest, request,
+                                sessions.marble_photos.spectral_root))
+                        return self._json(query_clear_sphere_model(
+                            archive_root, digest, request,
+                            sessions.marble_photos.spectral_root))
+                    if path0.endswith("/point_validate"):
+                        return self._json(validate_point_kernel_model(
+                            archive_root, digest, request,
+                            sessions.marble_photos.spectral_root))
+                    if path0.endswith("/camera_map"):
+                        return self._json(map_point_kernel_camera(
+                            archive_root, digest, request,
+                            sessions.marble_photos.spectral_root))
+                    if path0.endswith("/build"):
+                        return self._json({"ok": True, "model": build_point_kernel_model(
+                            archive_root, digest, request,
+                            sessions.marble_photos.spectral_root)})
+                    return self._json({"ok": True, "model": fit_clear_sphere_model(
+                        archive_root, digest, request,
+                        sessions.marble_photos.spectral_root)})
+                except (ValueError, TypeError, KeyError, FileNotFoundError,
+                        marble_objects_mod.ObjectError) as error:
+                    return self._json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            if path0 in ("/api/studio/native_beams", "/api/studio/optical_transform/scan"):
+                if self._is_viewer():
+                    return self._refuse_viewer()
+                if not self._require("photo_submit"):
+                    return
+                from meowdoku.studio_native_beams import MAX_BEAM_UPLOAD_BYTES, native_beam_response
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if self.headers.get("Transfer-Encoding") or not 0 < length <= MAX_BEAM_UPLOAD_BYTES:
+                        raise marble_photo_mod.PhotoError("Invalid bounded Studio beam request", 413)
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        raise marble_photo_mod.PhotoError("Incomplete Studio beam request")
+                    account = self._account()
+                    subject_header = self.headers.get("X-Studio-Subject-Present", "true")
+                    if subject_header not in ("true", "false"):
+                        raise marble_photo_mod.PhotoError("Invalid Studio beam subject custody")
+                    result = native_beam_response(
+                        body, sessions.marble_objects.for_account(account["id"] if account else None),
+                        sessions.marble_photos.spectral_root,
+                        subject_present=subject_header == "true",
+                        optical_model_root=(sessions.state.content_dir / "marble_optical_transforms" /
+                                            str(account["id"] if account else "guest"))
+                                           if path0 == "/api/studio/native_beams" else None,
+                        archive_root=(sessions.state.content_dir / "marble_optical_transforms" /
+                                      str(account["id"] if account else "guest"))
+                                     if path0.endswith("/scan") else None)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(result)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(result)
+                    return
+                except (ValueError, TypeError, marble_photo_mod.PhotoError) as error:
+                    return self._json({"error": str(error)}, getattr(error, "status", HTTPStatus.BAD_REQUEST))
             if path0 == "/api/wave_arena":
                 return self._wave_arena_route("POST")
             # Worker-only payload mailbox: credentials are process-local and
@@ -4895,7 +5080,7 @@ def make_handler(sessions: Sessions):
             if path0 == "/api/marble_camera/housing":
                 if self._is_viewer():
                     return self._refuse_viewer()
-                if not self._require("studio_write"):
+                if not self._require("view_site"):
                     return
                 from meowdoku.marble_camera_housing import HousingError, MAX_REQUEST_BYTES, housing_response
                 try:
@@ -4995,6 +5180,8 @@ def make_handler(sessions: Sessions):
                         import ssl
                         scheme="https" if isinstance(self.connection,ssl.SSLSocket) else "http"
                         result = sessions.marble_photos.start(self.rfile.read(length), sessions.marble_objects.for_account(account["id"] if account else None), owners=keys,
+                            optical_model_root=(sessions.state.content_dir / "marble_optical_transforms" /
+                                                str(account["id"] if account else "guest")),
                             client_bridge=sessions.client_ray_bridge,
                             bridge_url=f"{scheme}://127.0.0.1:{self.server.server_port}/api/client_rays/engine",
                             bridge_ca=sessions.state.tls_dir/"ca.crt")
@@ -5742,6 +5929,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="[SHOW] a baked Studio settings record (JSON); without it every picture request must carry its settings")
     parser.add_argument("--studio-node", default=None,
                         help="[SHOW] Node executable for Studio scene requests; resolved when a request runs")
+    parser.add_argument("--studio-chrome", default=None,
+                        help="[SHOW] Chrome executable for Studio Phong pictures (headless, software WebGL2); without it phong requests are refused")
     parser.add_argument("--fabric-row-host", default=None, help="persistent native Nodus spring-row host executable")
     parser.add_argument("--fabric-row-plugin", default=None, help="native Nodus spring-row plugin DLL")
     parser.add_argument("--fabric-core-dir", default=None, help="directory containing the Nodus tensor-core DLL")
@@ -5859,14 +6048,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[fabric] native Nodus row UDP receiver on loopback:{args.fabric_udp_port}", flush=True)
     startup.step("studio")
     if args.studio_nodus_port and args.studio_assets:               # [SHOW] settings -> Nodus -> owned photo job
-        from meowdoku import studio_agent, studio_pictures
+        from meowdoku import studio_agent, studio_phong, studio_pictures
         sessions.studio_pictures = studio_pictures.StudioPictures(
             port=args.studio_nodus_port, prefix=args.studio_nodus_prefix,
             products=studio_agent.StudioAgentProducts(Path(args.studio_assets),
                                                       defaults=Path(args.studio_defaults) if args.studio_defaults else None,
-                                                      node=args.studio_node),
+                                                      node=args.studio_node,
+                                                      settings_phong_host=studio_phong.StudioPhongSettingsHost(
+                                                          chrome=Path(args.studio_chrome), assets=Path(args.studio_assets),
+                                                          defaults=Path(args.studio_defaults) if args.studio_defaults else None)
+                                                      if args.studio_chrome else None),
             store_dir=sessions.state.jobs_dir / "studio-product", photo_jobs=sessions.marble_photos,
-            saved_objects_for=sessions.marble_objects.for_account, registry=sessions.jobs,
+            saved_objects_for=sessions.marble_objects.for_account, obj_assets=sessions.obj_assets, registry=sessions.jobs,
             claim=lambda account_id, digest: sessions.accounts.claim(account_id, "marble_photo", digest))
         print(f"[studio] pictures go through Nodus port {args.studio_nodus_port} ({args.studio_nodus_prefix})", flush=True)
     startup.step("task port")

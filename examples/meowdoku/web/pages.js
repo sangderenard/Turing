@@ -3,8 +3,11 @@ const note = (value) => { $("notice").textContent = value; };
 
 async function request(path, options = {}) {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store", ...options });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
+  let data;
+  try { data = await response.json(); }
+  catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); data = {}; }
+  if (!response.ok) throw new Error(data?.error || `Request failed (${response.status})`);
   return data;
 }
 const post = (path, body) => request(path, {

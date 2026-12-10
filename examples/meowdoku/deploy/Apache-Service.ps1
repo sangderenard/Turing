@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS  Control the Apache2.4 Windows service (installed by Setup-ServiceAccount.ps1). Start/Stop/Restart need an elevated shell.
 When the service does not exist the console-mode scripts (Start-Apache.ps1 / Stop-Apache.ps1) apply.
+-Restart and -Start install the staged Nodus builds (Install-StagedNodus.ps1) while the stack is down.
 #>
 param([switch]$Start, [switch]$Stop, [switch]$Restart, [switch]$Status)
 $ErrorActionPreference = 'Stop'
@@ -34,7 +35,17 @@ function Invoke-Start([scriptblock]$Action) {
 if ($Start -or $Restart) {         # the declared inbound ports' firewall rules come up with the stack (never fatal)
     try { & (Join-Path $PSScriptRoot 'Set-ServiceFirewall.ps1') } catch { Write-Warning "firewall: $($_.Exception.Message)" }
 }
-if ($Start)   { Invoke-Start { Start-Service -Name $Svc } }
+# Staged Nodus builds (STAGED_NODUS_BUILDS.md) go in while the stack is down: a restart is a stop, the install, a start.
+# A refused install is nonfatal because it restored the old state. An incomplete restore must stop the start.
+function Install-Staged {
+    & (Join-Path $PSScriptRoot 'Install-StagedNodus.ps1') | Out-Host
+    if ($LASTEXITCODE -eq 2) {
+        Write-Warning 'staged Nodus builds: not installed (see above); the stack starts on the binaries it had'
+    } elseif ($LASTEXITCODE -ne 0) {
+        throw "staged Nodus builds: installer exited $LASTEXITCODE; the stack remains stopped"
+    }
+}
+if ($Start)   { Install-Staged; Invoke-Start { Start-Service -Name $Svc } }
 if ($Stop)    { Stop-Service -Name $Svc }
-if ($Restart) { Invoke-Start { Restart-Service -Name $Svc } }
+if ($Restart) { Invoke-Start { Stop-Service -Name $Svc }; Install-Staged; Invoke-Start { Start-Service -Name $Svc } }
 Get-Service -Name $Svc | Format-Table Status, Name, StartType -AutoSize

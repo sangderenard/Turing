@@ -232,8 +232,10 @@ async function importSunoRadio(confirmCredit) {
     const response = await fetch("/api/radio/suno/import", {method:"POST", credentials:"same-origin",
       cache:"no-store", redirect:"error", headers:{"Content-Type":"application/json", "X-Meowdoku-Radio":"1"},
       body:JSON.stringify({song_id:songId, storage, confirm_credit:confirmCredit})});
-    const data = await response.json();
-    if (!response.ok) throw Error(data.error || `Import failed (HTTP ${response.status}).`);
+    let data;
+    try { data = await response.json(); }
+    catch { if (response.ok) throw Error("The server sent an unreadable answer. Refresh and try again."); data = {}; }
+    if (!response.ok) throw Error(data?.error || `Import failed (HTTP ${response.status}).`);
     if (data.status === "requires_credit") {
       $("suno-radio-status").textContent = `Suno requires one download credit (${data.credits_remaining} remain). The song has not been imported.`;
       $("suno-radio-credit").hidden = false;

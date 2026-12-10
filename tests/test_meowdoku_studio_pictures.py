@@ -222,3 +222,124 @@ def test_compiled_scene_transport_compresses_without_losing_artifact_bytes(monke
     for bad in ({**packed,'bytes':packed['bytes']-1},{**packed,'sha256':'0'*64},
                 {**packed,'gzip_base64':packed['gzip_base64'][:-8]}):
         with pytest.raises(ValueError):studio_scene_operation.unpack_compiled_bundle(bad)
+
+
+class Library:
+    """The OBJ library seam: assets by digest, refused like obj_assets.Store."""
+    def __init__(self, assets):
+        self.assets, self.reads = assets, []
+
+    def get(self, digest, account_id=None, *, geometry=True):
+        from meowdoku.obj_assets import AssetError
+        self.reads.append((digest, account_id))
+        if digest not in self.assets:
+            raise AssetError('OBJ asset unavailable', 404)
+        return self.assets[digest]
+
+
+def test_obj_assets_come_from_the_library_never_the_request(tmp_path):
+    scene_digest, subject_digest = 'a' * 64, 'b' * 64
+    library = Library({scene_digest: {'digest': scene_digest, 'geometry': 'scene'},
+                       subject_digest: {'digest': subject_digest, 'geometry': 'subject'}})
+    made = studio_pictures.StudioPictures(port=1, prefix="studio.product", products=Products(None), store_dir=tmp_path,
+                                          photo_jobs=Recorder(), saved_objects_for=lambda account: account,
+                                          claim=lambda account, digest: None, obj_assets=library, connect=refuse,
+                                          log=lambda text: None)
+    try:
+        settings = {"object": {"design": {"base-shape": "obj", "source_asset": subject_digest}},
+                    "lighting": {}, "camera": {},
+                    "scene": {"source_asset": scene_digest, "width": 1, "placement": "place",
+                              "material_mode": "studio-catalogue"}}
+        receipt = made.submit(7, ["account:7"], lambda: True, {"request_id": "stage", "settings": settings})
+        entry = made.entries[receipt["picture_id"]]
+        assert [asset["digest"] for asset in entry.request["objAssets"]] == [subject_digest, scene_digest]
+        assert library.reads == [(subject_digest, 7), (scene_digest, 7)]
+        with pytest.raises(studio_pictures.PictureError):
+            made.submit(7, ["account:7"], lambda: True, {"request_id": "own", "settings": settings, "objAssets": []})
+        missing = {**settings, "scene": {**settings["scene"], "source_asset": "c" * 64}}
+        with pytest.raises(studio_pictures.PictureError) as refused:
+            made.submit(7, ["account:7"], lambda: True, {"request_id": "missing", "settings": missing})
+        assert refused.value.status == 404
+        plain = made.submit(7, ["account:7"], lambda: True, {"request_id": "plain", "settings": {"lighting": {}}})
+        assert "objAssets" not in made.entries[plain["picture_id"]].request
+    finally:
+        made.close()
+    bare = studio_pictures.StudioPictures(port=1, prefix="studio.product", products=Products(None), store_dir=tmp_path / "b",
+                                          photo_jobs=Recorder(), saved_objects_for=lambda account: account,
+                                          claim=lambda account, digest: None, connect=refuse, log=lambda text: None)
+    try:
+        with pytest.raises(studio_pictures.PictureError) as refused:
+            bare.submit(7, ["account:7"], lambda: True, {"request_id": "stage", "settings": settings})
+        assert refused.value.status == 503
+    finally:
+        bare.close()
+
+
+def test_a_phong_picture_is_a_png_product_and_never_a_ray_job(service):
+    service.products.defaults = None
+    with pytest.raises(studio_pictures.PictureError):
+        service.submit(7, ["account:7"], lambda: True, {"request_id": "p1", "phong": {"width": 64, "height": 48}})
+    settings = {"object": {}, "lighting": {}, "camera": {}}
+    for bad in ({"phong": {"width": 64, "height": 48}, "photo": {}}, {"phong": "64x48"}):
+        with pytest.raises(studio_pictures.PictureError):
+            service.submit(7, ["account:7"], lambda: True, {"request_id": "p2", "settings": settings, **bad})
+    receipt = service.submit(7, ["account:7"], lambda: True,
+                             {"request_id": "p3", "settings": settings, "phong": {"width": 64, "height": 48}})
+    entry = service.entries[receipt["compute_id"]]
+    assert entry.operation == "studio.phong" and entry.request["operation"] == "phong"
+    raw = b"\x89PNG\r\n\x1a\nbytes"
+    product = {"content_type": "image/png", "encoding": "base64",
+               "sha256": hashlib.sha256(raw).hexdigest(), "blob": base64.b64encode(raw).decode()}
+    entry.result = service._phong_commit(entry, product)
+    entry.end("committed")
+    assert entry.result["picture_url"] == f"/api/compute/requests/{entry.id}/files/picture.png"
+    assert service.product_file(7, entry.id, "picture.png") == raw
+    with pytest.raises(studio_pictures.PictureError):
+        service.product_file(8, entry.id, "picture.png")
+    assert service.photo_jobs.calls == []
+
+
+def test_a_machine_page_takes_its_regions_from_the_machine_never_the_caller(tmp_path, monkeypatch):
+    from meowdoku import obj_assets
+    digest = 'd' * 64
+    library = Library({digest: {'digest': digest, 'source_sha256': 'e' * 64, 'geometry': 'scene'}})
+    asked = []
+
+    def regions(machine, source_sha256):
+        asked.append((machine, source_sha256))
+        if machine["studio_part"] != "crt-oscilloscope":
+            raise obj_assets.AssetError('The scene asset is not this Studio part at this turn', 409)
+        return {"regions": [{"id": "knob", "role": "control", "points_m": [[0, 0, 0]]}],
+                "obj_bounds_m": {"min": [0, 0, 0], "max": [1, 1, 1]}}
+    monkeypatch.setattr(obj_assets, "studio_part_regions", regions)
+    made = studio_pictures.StudioPictures(port=1, prefix="studio.product", products=Products(None), store_dir=tmp_path,
+                                          photo_jobs=Recorder(), saved_objects_for=lambda account: account,
+                                          claim=lambda account, digest: None, obj_assets=library, connect=refuse,
+                                          log=lambda text: None)
+    try:
+        settings = {"lighting": {}, "camera": {}, "scene": {"source_asset": digest, "width": 1, "placement": "place",
+                                                            "material_mode": "studio-catalogue"}}
+        page = {"machine": {"studio_part": "crt-oscilloscope"}, "oblique": [0.2, 0.2]}
+        receipt = made.submit(7, ["account:7"], lambda: True, {"request_id": "page", "settings": settings,
+                                                                "phong": {"width": 64, "height": 48, "machine_page": page}})
+        entry = made.entries[receipt["compute_id"]]
+        assert entry.request["phong"]["machine_page"] == {"oblique": [0.2, 0.2], **regions(page["machine"], 'e' * 64)}
+        assert asked[0] == ({"studio_part": "crt-oscilloscope"}, 'e' * 64)
+        for bad, status in (({**page, "regions": []}, 400), ({"oblique": [0, 0]}, 400),
+                            ({"machine": {"studio_part": "other"}}, 409)):
+            with pytest.raises(studio_pictures.PictureError) as refused:
+                made.submit(7, ["account:7"], lambda: True, {"request_id": "bad", "settings": settings,
+                                                             "phong": {"width": 64, "height": 48, "machine_page": bad}})
+            assert refused.value.status == status
+        raw = b"\x89PNG\r\n\x1a\nbytes"
+        layout = {"width": 60, "height": 40, "crop": {"x": 2, "y": 4, "width": 60, "height": 40}, "camera": {},
+                  "regions": [{"id": "knob", "role": "control", "box_px": [1, 2, 3, 4]}]}
+        product = {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(raw).hexdigest(),
+                   "blob": base64.b64encode(raw).decode(), "machine_page": layout}
+        entry.result = made._phong_commit(entry, product)
+        entry.end("committed")
+        assert entry.result["machine_page_url"] == f"/api/compute/requests/{entry.id}/files/machine_page.json"
+        assert made.product_file(7, entry.id, "picture.png") == raw
+        assert json.loads(made.product_file(7, entry.id, "machine_page.json")) == layout
+    finally:
+        made.close()

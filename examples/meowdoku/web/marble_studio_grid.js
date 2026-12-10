@@ -18,11 +18,17 @@ export function validateStudioArtwork(value, materialNames) {
     if(!rect||typeof rect.id!=='string'||!rect.id||rect.id.length>96||seen.has(rect.id))throw Error('Artwork needs unique rectangle identities');
     seen.add(rect.id);
     if(!names.has(rect.material))throw Error('Unknown artwork material');
-    if(Object.keys(rect).some(k=>!['id','x','y','width','height','material'].includes(k))||
+    // Optional angle (radians, in the card plane, about the rectangle's centre): radial strokes
+    // such as the line chart's star. Omitted or 0 keeps the original axis-aligned rectangle.
+    const angle=rect.angle??0;
+    if(!Number.isFinite(angle)||Math.abs(angle)>Math.PI)throw Error('Artwork angle must be finite radians in [-pi, pi]');
+    const halfX=(Math.abs(rect.width*Math.cos(angle))+Math.abs(rect.height*Math.sin(angle)))/2,
+      halfY=(Math.abs(rect.width*Math.sin(angle))+Math.abs(rect.height*Math.cos(angle)))/2;
+    if(Object.keys(rect).some(k=>!['id','x','y','width','height','material','angle'].includes(k))||
         !['x','y','width','height'].every(k=>Number.isFinite(rect[k]))||rect.width<=0||rect.height<=0||
-        Math.abs(rect.x)+rect.width/2>0.5+1e-12||Math.abs(rect.y)+rect.height/2>0.5+1e-12)
+        Math.abs(rect.x)+halfX>0.5+1e-12||Math.abs(rect.y)+halfY>0.5+1e-12)
       throw Error('Artwork rectangles must fit the normalized panel [-0.5, 0.5]');
-    return {id:rect.id,x:rect.x,y:rect.y,width:rect.width,height:rect.height,material:rect.material};
+    return {id:rect.id,x:rect.x,y:rect.y,width:rect.width,height:rect.height,material:rect.material,...(angle?{angle}:{})};
   });
   return {version:1,rectangles};
 }
@@ -32,7 +38,9 @@ export function studioArtworkFaces(artwork,width,height,ids,point,normal,onPart)
   for(const r of artwork.rectangles) {
     const x=r.x*width,y=r.y*height,w=r.width*width/2,h=r.height*height/2,material=ids[r.material];
     if(!Number.isInteger(material)||material<0)throw Error('Unknown artwork material ID');
-    const a=point([x-w,y-h,0]),b=point([x+w,y-h,0]),c=point([x+w,y+h,0]),d=point([x-w,y+h,0]);
+    // Rotation is in the physical card plane (so a square card's spokes stay true radii).
+    const cs=Math.cos(r.angle??0),sn=Math.sin(r.angle??0),corner=(dx,dy)=>point([x+dx*cs-dy*sn,y+dx*sn+dy*cs,0]);
+    const a=corner(-w,-h),b=corner(w,-h),c=corner(w,h),d=corner(-w,h);
     const part=[[a,b,c,material,[normal,normal,normal]],[a,c,d,material,[normal,normal,normal]]];
     faces.push(...part);onPart?.({id:r.id,construction:'planar-sheet',closed:false,convex:true,faces:part});
   }
@@ -103,6 +111,106 @@ export function studioExposureTargetArtwork() {
     rings:[.11,.23,.34,.42,.49],swatches,
     qr:{payload:'STUDIO-EXPOSURE-v1',bounds:[-.5,-.5,.5,.5],modules:qr.total,
       channel:'nir850',encoding:'emissive-native-profile'}}};
+}
+
+// A tumbling-E acuity chart for the gradient-probe calibration (2026-12-02): eight rows of five
+// E's, each row 0.1 logMAR (x 10^-0.1) smaller, orientations from a fixed seed, and the card's
+// own QR (quiet zone included) so the existing QR map registers it. Each E is the standard
+// optotype: five strokes on a 5 x 5 grid (a spine and three arms), black paint on the white
+// panel. Orientation names where the arms point: right, up, left, down.
+export const EYE_CHART_ORIENTATIONS = Object.freeze(['right','up','left','down']);
+export function studioEyeChartArtwork() {
+  const rectangles=[],black='black_matte_paint';
+  const add=(id,x,y,width,height)=>rectangles.push({id,x,y,width,height,material:black});
+  const payload='STUDIO-ACUITY-v1',layout=qrWallLayout(qrMatrix(payload)),qrSize=.24,qrX=-.36,qrY=.36,pitch=qrSize/layout.total;
+  for(let row=0;row<layout.total;row++)for(let col=0;col<layout.total;) {
+    if(!layout.cells[row*layout.total+col].dark){col++;continue;}
+    const start=col;while(col<layout.total&&layout.cells[row*layout.total+col].dark)col++;
+    add(`qr-r${row}-c${start}`,qrX-qrSize/2+(start+col)*pitch/2,qrY+qrSize/2-(row+.5)*pitch,(col-start)*pitch,pitch);
+  }
+  // Stroke rectangles of an E opening to the right, in 5 x 5 grid units about its centre.
+  const strokes=[[-2,0,1,5],[.5,2,4,1],[.5,0,4,1],[.5,-2,4,1]];
+  let seed=0x2545F491;const next=()=>{seed=(Math.imul(seed,1103515245)+12345)>>>0;return seed>>>16;};
+  const optotypes=[];let top=.2;
+  for(let row=0;row<8;row++) {
+    const size=.1*10**(-.1*row),unit=size/5,cy=top-size/2;
+    for(let i=0;i<5;i++) {
+      const cx=(i-2)*1.8*size,orientation=next()%4,turns=orientation;
+      strokes.forEach(([sx,sy,w,h],k)=>{
+        // Rotate the stroke centre and extent by quarter turns (counter-clockwise).
+        let [x,y,ww,hh]=[sx,sy,w,h];
+        for(let q=0;q<turns;q++)[x,y,ww,hh]=[-y,x,hh,ww];
+        add(`e-r${row}-i${i}-s${k}`,cx+x*unit,cy+y*unit,ww*unit,hh*unit);
+      });
+      optotypes.push({row,index:i,x:cx,y:cy,size,orientation:EYE_CHART_ORIENTATIONS[orientation]});
+    }
+    top-=1.6*size;
+  }
+  return {artwork:{version:1,rectangles},reference:{role:'acuity-chart',widthMm:64,heightMm:64,
+    logMarStep:.1,optotype:'tumbling-E 5x5',optotypes,
+    qr:{payload,bounds:[qrX-qrSize/2,qrY-qrSize/2,qrX+qrSize/2,qrY+qrSize/2],modules:layout.total,quietModules:4,
+      // The symbol square without its quiet zone: what BarcodeDetector's cornerPoints outline.
+      symbolBounds:[qrX-qrSize/2+4*pitch,qrY-qrSize/2+4*pitch,qrX+qrSize/2-4*pitch,qrY+qrSize/2-4*pitch]}}};
+}
+
+// A line chart for distortion and focal-plane checks (2026-12-02, owner: "a parallel
+// perpendicular and radial line chart so we can accurately verify distortion and focal plane
+// mechanics"). On a 64 mm card:
+// - a full-field square grid every 1/8 card (8 mm): straight lines, so any bend relative to the
+//   QR's projective map is distortion or projection (horizontals split at verticals: no
+//   coplanar overlaps, the graph-paper rule);
+// - grating pairs (vertical bars beside horizontal bars, 1/80 card pitch) in seven field cells:
+//   sharpness in two directions at each field point; a tilted focal plane is a sharpness slope;
+// - a 48-spoke radial star in a clear centre: contrast against radius in every direction.
+// The QR (STUDIO-LINES-v1) registers it like the eye chart.
+export function studioLineChartArtwork() {
+  const rectangles=[],black='black_matte_paint',line=.004;
+  const add=(id,x,y,width,height,angle)=>rectangles.push({id,x,y,width,height,material:black,...(angle?{angle}:{})});
+  const payload='STUDIO-LINES-v1',layout=qrWallLayout(qrMatrix(payload)),qrSize=.24,qrX=-.36,qrY=.36,pitch=qrSize/layout.total;
+  for(let row=0;row<layout.total;row++)for(let col=0;col<layout.total;) {
+    if(!layout.cells[row*layout.total+col].dark){col++;continue;}
+    const start=col;while(col<layout.total&&layout.cells[row*layout.total+col].dark)col++;
+    add(`qr-r${row}-c${start}`,qrX-qrSize/2+(start+col)*pitch/2,qrY+qrSize/2-(row+.5)*pitch,(col-start)*pitch,pitch);
+  }
+  // Keep-out zones: the QR with its quiet zone, and the star's clear centre.
+  const qrZone=[-.5,.22,-.22,.5],starZone=[-.22,-.22,.22,.22];
+  const inside=(x,y,[l,b,r,t])=>x>l&&x<r&&y>b&&y<t;
+  const grid=[-.375,-.25,-.125,0,.125,.25,.375],lines=[];
+  // Vertical lines, cut where they cross a keep-out zone.
+  for(const gx of grid){
+    let segment=null;const step=.0025,flush=()=>{if(segment&&segment[1]-segment[0]>.01){
+      add(`grid-v-${gx}-${segment[0].toFixed(4)}`,gx,(segment[0]+segment[1])/2,line,segment[1]-segment[0]);
+      lines.push({axis:'v',at:gx,from:segment[0],to:segment[1]});}segment=null;};
+    for(let y=-.495;y<=.495;y+=step){const free=!inside(gx,y,qrZone)&&!inside(gx,y,starZone);
+      if(free)segment=segment?[segment[0],y]:[y,y];else flush();}
+    flush();
+  }
+  // Horizontal lines, split at the verticals and cut at keep-out zones.
+  const stops=[-.495,...grid.flatMap(g=>[g-line/2,g+line/2]),.495];
+  for(const gy of grid)for(let k=0;k<stops.length;k+=2){
+    const a=stops[k],b=stops[k+1],mid=(a+b)/2;
+    if(b-a<.01||inside(mid,gy,qrZone)||inside(mid,gy,starZone))continue;
+    add(`grid-h-${gy}-${k}`,mid,gy,b-a,line);lines.push({axis:'h',at:gy,from:a,to:b});
+  }
+  // Grating pairs in field cells (cell centres between grid lines), avoiding the keep-outs.
+  const gratings=[],gp=1/80,bar=gp/2;
+  for(const cx of [-.3125,0,.3125])for(const cy of [-.3125,0,.3125]){
+    if(inside(cx,cy,qrZone)||inside(cx,cy,starZone))continue;
+    for(const [orientation,ox] of [['vertical',-.03],['horizontal',.03]]){
+      const gx=cx+ox;
+      for(let i=0;i<4;i++){const o=(i-1.5)*gp;
+        if(orientation==='vertical')add(`grate-${cx}-${cy}-v${i}`,gx+o,cy,bar,.05);
+        else add(`grate-${cx}-${cy}-h${i}`,gx,cy+o,.05,bar);}
+      gratings.push({x:gx,y:cy,orientation,pitch:gp,size:.05});
+    }
+  }
+  // Radial star: spokes of constant width from r0 to r1 (separated at r0: 2 pi r0/48 > width).
+  const star={x:0,y:0,spokes:48,r0:.06,r1:.2,width:.005};
+  for(let k=0;k<star.spokes;k++){const a=Math.PI*k/star.spokes*2-Math.PI,r=(star.r0+star.r1)/2;
+    add(`star-${k}`,r*Math.cos(a),r*Math.sin(a),star.r1-star.r0,star.width,a);}
+  return {artwork:{version:1,rectangles},reference:{role:'line-chart',widthMm:64,heightMm:64,lineWidth:line,
+    lines,gratings,star,qr:{payload,bounds:[qrX-qrSize/2,qrY-qrSize/2,qrX+qrSize/2,qrY+qrSize/2],modules:layout.total,quietModules:4,
+      symbolBounds:[qrX-qrSize/2+4*pitch,qrY-qrSize/2+4*pitch,qrX+qrSize/2-4*pitch,qrY+qrSize/2-4*pitch]}}};
 }
 
 export function defaultStudioGrid() {

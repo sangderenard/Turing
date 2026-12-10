@@ -58,9 +58,13 @@ assert.match(phongCaptureFilename('video/mp4',new Date('2026-01-01Z')),/\.mp4$/)
 {
  const f=fixture(),p=f.capture.start({fps:30,lockstep:true});
  assert.equal(f.capture.lockstep,true);
+ assert.equal(f.capture.state.frames,0);
  f.capture.frame({step:6,modelSeconds:.02});
+ assert.equal(f.capture.state.frames,1);
  f.capture.frame({step:12,modelSeconds:.04});
+ assert.equal(f.capture.state.frames,2);
  f.capture.frame({step:18,modelSeconds:.06});
+ assert.equal(f.capture.state.frames,3);
  assert.equal(f.events.filter(x=>x==='frame').length,3);
  const stopped=f.capture.stop(),artifact=await stopped;await p;
  assert.equal(artifact.frames,3);
@@ -70,6 +74,22 @@ assert.match(phongCaptureFilename('video/mp4',new Date('2026-01-01Z')),/\.mp4$/)
  assert.equal(artifact.lockstep,true);
  assert.deepEqual(artifact.frameLog.map(frame=>frame.step),[6,12,18]);
  assert.equal(f.capture.lockstep,false);
+ assert.equal(f.capture.state.frames,null);
+}
+{
+ const source={width:64,height:64};let release;
+ const encoded=new Promise(resolve=>{release=resolve;});
+ const capture=createPhongCapture({canvas:source,Recorder:null,
+   makeCanvas:()=>({width:0,height:0,getContext:()=>({drawImage(){}})}),
+   frameEncoder:async()=>({add:()=>encoded,finish:async()=>({blob:new Blob(['video'],{type:'video/webm'}),captureMode:'test',encodedFrames:1}),cancel:async()=>{}})});
+ const recording=capture.start({lockstep:true});
+ const frame=capture.frame({modelSeconds:.02});
+ assert.equal(capture.state.frames,0);
+ release();await frame;
+ assert.equal(capture.state.frames,1);
+ const artifact=await capture.stop();await recording;
+ assert.equal(artifact.frames,1);
+ assert.equal(capture.state.frames,null);
 }
 {
  const source={width:64,height:64},track={stop(){}},capture=createPhongCapture({canvas:source,Recorder,

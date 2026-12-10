@@ -1,0 +1,338 @@
+{
+ "schema": "turing.wasm-core-abi.v1",
+ "entrypoint": "crt_optics__crt_optics",
+ "memory_bytes": 847880,
+ "reserved_bytes": 700424,
+ "imports": [
+  [
+   "turing",
+   "turing_validation_error",
+   1
+  ],
+  [
+   "math",
+   "acos",
+   1
+  ],
+  [
+   "math",
+   "acosh",
+   1
+  ],
+  [
+   "math",
+   "asin",
+   1
+  ],
+  [
+   "math",
+   "asinh",
+   1
+  ],
+  [
+   "math",
+   "atan",
+   1
+  ],
+  [
+   "math",
+   "atan2",
+   2
+  ],
+  [
+   "math",
+   "atanh",
+   1
+  ],
+  [
+   "math",
+   "cos",
+   1
+  ],
+  [
+   "math",
+   "cosh",
+   1
+  ],
+  [
+   "math",
+   "exp",
+   1
+  ],
+  [
+   "math",
+   "log",
+   1
+  ],
+  [
+   "math",
+   "pow",
+   2
+  ],
+  [
+   "math",
+   "sin",
+   1
+  ],
+  [
+   "math",
+   "sinh",
+   1
+  ],
+  [
+   "math",
+   "tan",
+   1
+  ],
+  [
+   "math",
+   "tanh",
+   1
+  ]
+ ],
+ "inputs": [
+  "anode_voltage",
+  "aperture_radius",
+  "astigmatism_voltage",
+  "beam_current",
+  "cathode_temperature",
+  "crossover_distance",
+  "crossover_radius",
+  "focus_voltage",
+  "gamma",
+  "lens_radius",
+  "quad_length",
+  "quad_radius"
+ ],
+ "outputs": [
+  "focus_x",
+  "focus_y",
+  "alpha_x",
+  "alpha_y",
+  "waist_x",
+  "waist_y"
+ ],
+ "controls": {},
+ "parameters": [
+  {
+   "kind": "buffer",
+   "value_id": 0,
+   "role": "input",
+   "name": "anode_voltage",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 700424
+  },
+  {
+   "kind": "buffer",
+   "value_id": 1,
+   "role": "input",
+   "name": "aperture_radius",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 708616
+  },
+  {
+   "kind": "buffer",
+   "value_id": 2,
+   "role": "input",
+   "name": "astigmatism_voltage",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 716808
+  },
+  {
+   "kind": "buffer",
+   "value_id": 3,
+   "role": "input",
+   "name": "beam_current",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 725000
+  },
+  {
+   "kind": "buffer",
+   "value_id": 4,
+   "role": "input",
+   "name": "cathode_temperature",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 733192
+  },
+  {
+   "kind": "buffer",
+   "value_id": 5,
+   "role": "input",
+   "name": "crossover_distance",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 741384
+  },
+  {
+   "kind": "buffer",
+   "value_id": 6,
+   "role": "input",
+   "name": "crossover_radius",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 749576
+  },
+  {
+   "kind": "buffer",
+   "value_id": 7,
+   "role": "input",
+   "name": "focus_voltage",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 757768
+  },
+  {
+   "kind": "buffer",
+   "value_id": 8,
+   "role": "input",
+   "name": "gamma",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 765960
+  },
+  {
+   "kind": "buffer",
+   "value_id": 9,
+   "role": "input",
+   "name": "lens_radius",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 774152
+  },
+  {
+   "kind": "buffer",
+   "value_id": 10,
+   "role": "input",
+   "name": "quad_length",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 782344
+  },
+  {
+   "kind": "buffer",
+   "value_id": 11,
+   "role": "input",
+   "name": "quad_radius",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 790536
+  },
+  {
+   "kind": "buffer",
+   "value_id": 189,
+   "role": "output",
+   "name": "focus_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 798728
+  },
+  {
+   "kind": "buffer",
+   "value_id": 190,
+   "role": "output",
+   "name": "focus_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 806920
+  },
+  {
+   "kind": "buffer",
+   "value_id": 202,
+   "role": "output",
+   "name": "alpha_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 815112
+  },
+  {
+   "kind": "buffer",
+   "value_id": 203,
+   "role": "output",
+   "name": "alpha_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 823304
+  },
+  {
+   "kind": "buffer",
+   "value_id": 217,
+   "role": "output",
+   "name": "waist_x",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 831496
+  },
+  {
+   "kind": "buffer",
+   "value_id": 219,
+   "role": "output",
+   "name": "waist_y",
+   "dtype": "float64",
+   "count": 1024,
+   "shape": [
+    1024
+   ],
+   "offset": 839688
+  }
+ ],
+ "aliased_outputs": [],
+ "constant_outputs": {},
+ "aliases": {},
+ "rows": 1024
+}

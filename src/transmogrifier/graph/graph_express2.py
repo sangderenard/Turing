@@ -4036,6 +4036,28 @@ def _expand_unresolved_ast_parents(
 
         lexical_target = _resolve_ast_parent_reference(call.func, call_bindings)
         if (
+            lexical_target is None
+            and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Call)
+        ):
+            # Program: ``A(path).load()`` with ``A`` defined in the submitted
+            # text.  Wrong record: the receiver is a construction, not a
+            # name, so the method resolved to None, was reported
+            # "unresolved ... dynamic_or_primitive" and its body (an
+            # ``open``/``pickle.load`` scope) was never pursued or given a
+            # receipt.  Rule: a construction of a submitted-text class has
+            # that class's source identity -- the same identity ``self``
+            # carries inside its methods -- so the ``.`` step goes through
+            # ``_source_class_field_reference`` exactly as ``self.load()``
+            # does.  Dispatch still belongs to the reducer's class table.
+            constructed = lexical_definition(
+                call.func.value, call_owners.get(id(call)), constructions=True,
+            )
+            if isinstance(constructed, ast.ClassDef):
+                lexical_target = _source_class_field_reference(
+                    constructed, call.func.attr, call_bindings, frozenset(),
+                )
+        if (
             include is not None
             and hasattr(include, "decide")
             and isinstance(call.func, ast.Attribute)

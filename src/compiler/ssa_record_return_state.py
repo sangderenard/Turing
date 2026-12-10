@@ -825,12 +825,23 @@ def publish_ssa_value_type(function, value, *, dtype, shape, sources, stage, boo
             f"SSA type change was not published: {function.name!r}/{value.id}"
         )
     value.dtype, value.shape = fact.dtype, fact.shape
+    # A logical bool selected by the repository's where_double occupies a
+    # double buffer. If only the defining occurrence gets that posted layout,
+    # a later Select reads its other occurrence as i1 from the first byte of
+    # 1.0 and takes the false arm. Every occurrence must read the same row.
+    from .frame_identity_book import _frame_accounting_from_posted
+
+    physical = {
+        name: getattr(fact, name)
+        for name in ("physical_dtype", "storage", "rank", "arena", "device")
+    }
+    value.accounting = _frame_accounting_from_posted(value.accounting, physical)
     # Program: ``xs = [3, 1, 4, 7]; return sum(xs) + n``.  Wrong record:
     # the folded list's Const result settled to int64 (4,) but the
     # ``sum`` operand, another occurrence of the same identity, kept the
     # provisional () and C reduced one element (7 for 19).  Rule: a
-    # published type is the identity's, so every occurrence of that
-    # identity is a view of the published row.
+    # published type and physical layout are the identity's, so every
+    # occurrence of that identity is a view of the published row.
     for block in function.blocks.values():
         for instruction in block.instrs:
             for occurrence in (*instruction.args, instruction.res):
@@ -839,9 +850,15 @@ def publish_ssa_value_type(function, value, *, dtype, shape, sources, stage, boo
                     and int(occurrence.id) == int(value.id)
                 ):
                     occurrence.dtype, occurrence.shape = fact.dtype, fact.shape
+                    occurrence.accounting = _frame_accounting_from_posted(
+                        occurrence.accounting, physical,
+                    )
     for occurrence in function.args:
         if occurrence is not value and int(occurrence.id) == int(value.id):
             occurrence.dtype, occurrence.shape = fact.dtype, fact.shape
+            occurrence.accounting = _frame_accounting_from_posted(
+                occurrence.accounting, physical,
+            )
     return cell
 
 
@@ -2615,6 +2632,155 @@ def _publish_scalar_record_return_fields(module):
                     attrs['initial_value_id'] = int(arguments[0].id)
                     changes += 1
     return changes
+
+
+def _block_dominators(function):
+    """Return ``{block: set of blocks dominating it}`` over ``successors``."""
+    block_names = tuple(function.blocks)
+    if not block_names:
+        return {}
+    entry = "entry" if "entry" in function.blocks else block_names[0]
+    predecessors = {name: set() for name in block_names}
+    for name, block in function.blocks.items():
+        for successor in block.successors:
+            if successor in predecessors:
+                predecessors[successor].add(name)
+    dominators = {
+        name: ({name} if name == entry else set(block_names))
+        for name in block_names
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name in block_names:
+            if name == entry:
+                continue
+            incoming = predecessors[name]
+            common = (
+                set.intersection(*(dominators[parent] for parent in incoming))
+                if incoming else set()
+            )
+            updated = {name} | common
+            if updated != dominators[name]:
+                dominators[name] = updated
+                changed = True
+    return dominators
+
+
+def store_constructor_storage_exit_fields(module):
+    """Run ``_store_constructor_storage_exit_fields`` over every function.
+
+    Unlike ``publish_scalar_record_return_fields`` this is not gated on a
+    full-native contract: a dropped field write is a wrong value under any
+    contract.  Returns the number of fields stored."""
+    changes = 0
+    for symbol, function in module.functions.items():
+        receipts = function.metadata.get('record_return_state_receipts', ())
+        table = module.record_tables.get(symbol)
+        if not receipts or table is None:
+            continue
+        changes += _store_constructor_storage_exit_fields(function, table, receipts)
+    return changes
+
+
+def _store_constructor_storage_exit_fields(function, table, receipts):
+    """Store a field's recorded exit version into caller-supplied storage.
+
+    A constructor call inside a callee (``b = Box(); b.k = n; return b``)
+    receives the field's storage from the caller as a ``field_written``
+    formal with a ``constructor_callsite_id``.  ``__init__`` stores into that
+    formal, but a later ``b.k = n`` in the callee is only an SSA rebinding:
+    the record table still names the formal as the field, and the exit
+    version lives only in ``record_return_state_receipts``.  Without a Store
+    the caller reads the constructor's value (90451d3a).
+
+    Conservative: every return receipt must name the same exit version for
+    the field, that version must differ from the formal, share its dtype,
+    and dominate every ``Ret``.  Anything else is left unchanged.  The Store
+    is tagged so repeated publication adds nothing.
+    """
+    from ..transmogrifier.ssa import Instr
+
+    formals = {}
+    for formal in function.args:
+        accounting = formal.accounting or {}
+        if (
+            accounting.get('program_abi_field_written')
+            and accounting.get('constructor_callsite_id') is not None
+            and accounting.get('program_abi_storage') == 'scalar'
+            and not tuple(formal.shape or ())
+        ):
+            formals[int(formal.id)] = formal
+    if not formals:
+        return 0
+    values = {int(value.id): value for value in function.args}
+    for block in function.blocks.values():
+        for operation in block.instrs:
+            values.update((int(value.id), value) for value in operation.args)
+            if operation.res is not None:
+                values[int(operation.res.id)] = operation.res
+    returns = [
+        (label, block) for label, block in function.blocks.items()
+        if block.instrs and block.instrs[-1].op == 'Ret'
+    ]
+    if not returns:
+        return 0
+    published = {
+        int(op.args[1].id)
+        for _label, block in returns for op in block.instrs
+        if op.op == 'Store' and len(op.args) == 2
+        and (op.attributes or {}).get('record_return_storage_field')
+    }
+    definitions = {}
+    for label, block in function.blocks.items():
+        for index, op in enumerate(block.instrs):
+            if op.res is not None:
+                definitions.setdefault(int(op.res.id), []).append((label, index))
+    dominators = None
+    stores = []
+    for record_id, record in table.records.items():
+        for field in record.fields:
+            if len(field.value_ids) != 1:
+                continue
+            formal_id = int(field.value_ids[0])
+            formal = formals.get(formal_id)
+            if formal is None or formal_id in published:
+                continue
+            exits = set()
+            for _span, _slots, states in receipts:
+                named = [
+                    int(value) for receiver, name, value in states
+                    if int(receiver) == int(record_id) and name == field.name
+                ]
+                if len(named) != 1:
+                    exits = None
+                    break
+                exits.add(named[0])
+            if not exits or len(exits) != 1:
+                continue
+            exit_id = exits.pop()
+            exit_value = values.get(exit_id)
+            if (exit_id == formal_id or exit_value is None
+                    or exit_value.dtype != formal.dtype
+                    or tuple(exit_value.shape or ()) != ()):
+                continue
+            if exit_id not in {int(arg.id) for arg in function.args}:
+                locations = definitions.get(exit_id, ())
+                if len(locations) != 1:
+                    continue
+                if dominators is None:
+                    dominators = _block_dominators(function)
+                owner, _index = locations[0]
+                if not all(owner in dominators.get(label, ()) for label, _ in returns):
+                    continue
+            stores.append((exit_value, formal, field.name))
+    for label, block in returns:
+        for exit_value, formal, name in stores:
+            block.instrs.insert(-1, Instr('Store', [exit_value, formal], None, attributes={
+                'record_return_storage_field': name,
+                'source_field_value_id': int(exit_value.id),
+            }))
+    return len(stores)
 
 
 def scalar_return_field_versions(function, source_graph, functions=None):

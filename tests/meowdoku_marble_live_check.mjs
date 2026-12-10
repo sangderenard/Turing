@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {createLiveRayView,liveDimensions,liveHistoryLimit,MAX_LIVE_HISTORY_BYTES,LIVE_HISTORY_WARNING_BYTES,liveEmitterSampling} from "../examples/meowdoku/web/marble_live.js";
+import {createLiveRayView,liveDimensions,liveHistoryLimit,MAX_LIVE_HISTORY_BYTES,LIVE_HISTORY_WARNING_BYTES,liveEmitterSampling,liveSessionTimedOut} from "../examples/meowdoku/web/marble_live.js";
 import {createPhotoBounceControls} from "../examples/meowdoku/web/marble_photo.js";
 const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
 const defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
@@ -48,12 +48,26 @@ function harness(options={}){
   return reply({digest:B,state:"live",live_revision:revision,image:"preview-000016.png",history_samples:16,history_filled:16,history_bytes:3538944,width:128,height:128});
  };
  const geometry={interior:[[[0,0,0],[1,0,0],[0,1,0],0,[[0,0,1],[0,0,1],[0,0,1]]]],glass:[]};
- const api=createLiveRayView({...options,doc,canvas:$("view"),getGeometry:()=>geometry,getScene:()=>({}),getPose:()=>{if(poseError)throw new Error(poseError);return structuredClone(pose);},getFilmResponse:()=>({version:1,centers_nm:[650,550,450],sigmas_oct:[.06,.06,.06]})});
+ const api=createLiveRayView({...options,doc,canvas:$("view"),getGeometry:()=>geometry,getScene:options.getScene??(()=>({})),getPose:()=>{if(poseError)throw new Error(poseError);return structuredClone(pose);},getFilmResponse:()=>({version:1,centers_nm:[650,550,450],sigmas_oct:[.06,.06,.06]})});
  return {api,$,doc,requests,paints,set hook(x){hook=x;},set pose(x){pose={...pose,...x};},set poseError(x){poseError=x;},
   photoEdit(id,value){$(id).value=value;const event=new Event("input");Object.defineProperty(event,"target",{value:$(id)});$("photo-controls").dispatchEvent(event);},
   async enable(){api.saved(A);$("live-rays").checked=true;$("live-rays").fire("change");await flush();},
   async tick(){const entry=timers.entries().next().value;assert.ok(entry);timers.delete(entry[0]);entry[1]();await flush();},
   async close(){api.dispose();await flush();Object.assign(globalThis,saved);}};
+}
+{
+ const scene=defer(),h=harness({getScene:()=>scene.promise});try{
+  const starting=h.enable();await flush();
+  assert.equal(h.requests.filter(r=>r.url==='/api/marble_photo').length,0,'live waits for the Machine-solved scene');
+  const medium={schema:'studio.participating-medium.v1',sigma_t_m_inv:.4,
+    bounds_m:[[0,0,0],[1,1,1]],single_scattering_albedo:.8,asymmetry_g:0,kernel_radius_m:.04};
+  scene.resolve({fixtures:{emissive_material_ids:[3],optics_receiver_candidates:[{material:3,receiver:'laser:test',frame_gain:true}]},participatingMedium:medium});
+  await starting;
+  const upload=h.requests.find(r=>r.url==='/api/marble_photo').options.body;
+  const config=JSON.parse(new TextDecoder().decode(new Uint8Array(upload,16,new DataView(upload).getUint32(4,true))));
+  assert.deepEqual(config.participating_medium,medium);
+  assert.deepEqual(config.fixtures.optics_receiver_candidates,[{material:3,receiver:'laser:test',frame_gain:true}]);
+ }finally{scene.resolve({});await h.close();}
 }
 {
  const observations=[],connections=[],ticket={stencil:12,gridSize:64,region:'scene'};
@@ -527,6 +541,44 @@ console.log("Live exposure/WB/color/firefly controls preserve rays and reject in
 {
  const h=harness({ensureSaved:()=>{throw new Error("Material mode unavailable");}});try {
   await h.enable();assert.equal(h.api.enabled,false);assert.match(h.$("live-status").textContent,/Material mode unavailable/);
+ }finally{await h.close();}
+}
+// Rays do not time out: transient failures retry for as long as the view is on, and a session
+// that ended by time is started again.
+assert.equal(liveSessionTimedOut({state:"canceled",reason:"live client lease expired"}),true);
+assert.equal(liveSessionTimedOut({state:"error",error:"GPU fence timed out"}),true);
+assert.equal(liveSessionTimedOut({state:"error",error:"Shader link failed"}),false);
+assert.equal(liveSessionTimedOut({state:"canceled",reason:"test epoch limit"}),false);
+assert.equal(liveSessionTimedOut({state:"live"}),false);
+{
+ const h=harness(),originalNow=Date.now;let now=50000,failures=0;try{
+  Date.now=()=>now;await h.enable();assert.equal(h.api.enabled,true);
+  // Status reads fail for well past the old ten-minute patience; the view stays on and retries.
+  h.hook=r=>r.url.startsWith("/api/marble_photo?digest")?(failures++,Promise.reject(new TypeError("network"))):null;
+  for(let i=0;i<40;i++){now+=60000;await h.tick();assert.equal(h.api.enabled,true);}
+  assert(failures>=40);assert.match(h.$("live-status").textContent,/failed \(attempt \d+\); retrying.*Live rays stay on/);
+  h.hook=null;now+=60000;await h.tick();
+  assert.equal(h.api.enabled,true);assert.match(h.$("live-status").textContent,/Live rays ·/);
+ }finally{Date.now=originalNow;await h.close();}
+}
+{
+ const h=harness(),originalNow=Date.now;let now=50000,lapsed=1;try{
+  Date.now=()=>now;await h.enable();
+  // The worker's client lease lapsed once: the session restarts from the same scene.
+  h.hook=r=>r.url.startsWith("/api/marble_photo?digest")&&lapsed-->0?reply({digest:B,state:"canceled",reason:"live client lease expired"}):null;
+  await h.tick();assert.equal(h.api.enabled,true);assert.match(h.$("live-status").textContent,/timed out.*restarting it \(restart 1\)/);
+  now+=2000;for(let i=0;i<3&&h.requests.filter(x=>x.url==="/api/marble_photo").length<2;i++)await h.tick();
+  assert.equal(h.requests.filter(x=>x.url==="/api/marble_photo").length,2,"the same scene is posted again");
+  for(let i=0;i<3&&!/Live rays ·/.test(h.$("live-status").textContent);i++){now+=4000;await h.tick();}
+  assert.equal(h.api.enabled,true);assert.match(h.$("live-status").textContent,/Live rays ·/);
+ }finally{Date.now=originalNow;await h.close();}
+}
+{
+ const h=harness();try{
+  await h.enable();
+  h.hook=r=>r.url.startsWith("/api/marble_photo?digest")?reply({digest:B,state:"error",error:"Shader link failed"}):null;
+  await h.tick();assert.equal(h.api.enabled,false,"a real worker fault still stops the view");
+  assert.match(h.$("live-status").textContent,/Shader link failed/);
  }finally{await h.close();}
 }
 {

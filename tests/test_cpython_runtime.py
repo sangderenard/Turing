@@ -157,3 +157,195 @@ def test_standalone_fortran_c_shell_calls_private_cpython_runtime(tmp_path):
     assert (tmp_path / "cpython-runtime.json").is_file()
     assert "private_cpython_runtime:" in published
     assert "Py_Initialize" in artifact.c_source_path.read_text(encoding="utf-8")
+
+
+_TEXT_THUNKS = (
+    {
+        "symbol": "len_thunk", "identity": "builtins.len",
+        "argument_dtypes": ["int64"],
+        "argument_sequences": [{"position": 0, "encoding": "unicode-codepoints"}],
+        "result_dtype": "int64",
+    },
+    {
+        "symbol": "count_thunk", "identity": "builtins.str.count",
+        "argument_dtypes": ["int64", "int64", "int64"],
+        "argument_sequences": [
+            {"position": 0, "encoding": "unicode-codepoints"},
+            {"position": 1, "encoding": "unicode-codepoints"},
+        ],
+        "result_dtype": "int64",
+    },
+)
+
+
+def test_private_cpython_adapter_takes_declared_text_as_data_and_length():
+    # Case 9b4f2402: the Fortran caller passes a declared sequence argument
+    # as (data, length); the thunk must take the same pair, not one scalar.
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    source = emit_private_cpython_adapter(_TEXT_THUNKS, runtime_dll="python311.dll")
+
+    assert (
+        "void len_thunk(const int64_t *a0_data, const int64_t *a0_length, "
+        "int64_t *result)"
+    ) in source
+    assert (
+        "void count_thunk(const int64_t *a0_data, const int64_t *a0_length, "
+        "const int64_t *a1_data, const int64_t *a1_length, int64_t *a2, "
+        "int64_t *result)"
+    ) in source
+    assert "turing_python_text(a0_data, a0_length)" in source
+    assert "turing_python_int(*a2)" in source
+
+
+def test_private_cpython_adapter_refuses_a_sequence_encoding_it_cannot_carry():
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    with pytest.raises(ValueError, match="no carrier for sequence argument 1 encoded 'tensor-region'"):
+        emit_private_cpython_adapter(({
+            "symbol": "save_thunk",
+            "identity": "src.common.tensors.compression.tensor_payload.save",
+            "argument_dtypes": ["int64", "int64"],
+            "argument_sequences": [
+                {"position": 0, "encoding": "unicode-codepoints"},
+                {"position": 1, "encoding": "tensor-region"},
+            ],
+            "result_dtype": "int64",
+        },), runtime_dll="python311.dll")
+
+
+def test_compiled_cpython_adapter_reads_codepoint_arguments(tmp_path):
+    import shutil
+    import subprocess
+
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    compiler = shutil.which("gcc")
+    if compiler is None or os.name != "nt":
+        pytest.skip("needs gcc on Windows to load the active python DLL")
+    runtime = discover_cpython_runtime(environment={"PATH": ""})
+    harness = r'''
+void len_thunk(const int64_t *a0_data, const int64_t *a0_length, int64_t *result);
+void count_thunk(const int64_t *a0_data, const int64_t *a0_length,
+                 const int64_t *a1_data, const int64_t *a1_length,
+                 int64_t *a2, int64_t *result);
+int main(void) {
+    int64_t text[] = {0x68, 0xE9, 0x6C, 0x6C, 0x6F, 0x2713, 0x1F600}, n = 7, r = -1;
+    int64_t hay[] = {0x61, 0x62, 0x61, 0x62}, hn = 4, sub[] = {0x61, 0x62}, sn = 2, start = 1;
+    int64_t bad[] = {0x110000}, bn = 1, huge = (int64_t)1 << 62;
+    len_thunk(text, &n, &r); printf("len=%lld\n", (long long)r);
+    count_thunk(hay, &hn, sub, &sn, &start, &r); printf("count=%lld\n", (long long)r);
+    r = -1; len_thunk(bad, &bn, &r); printf("bad=%lld\n", (long long)r);
+    /* A length whose uint32_t allocation overflows size_t is refused before
+       any cast, multiplication or read of data: data is a no-access page,
+       so reading it at all ends the process. */
+    int64_t *guard = (int64_t *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    if (guard == NULL) return 3;
+    r = -1; len_thunk(guard, &huge, &r); printf("huge=%lld\n", (long long)r);
+    return 0;
+}
+'''
+    source = tmp_path / "harness.c"
+    source.write_text(
+        emit_private_cpython_adapter(_TEXT_THUNKS, runtime_dll=str(runtime.dll)) + harness,
+        encoding="utf-8",
+    )
+    executable = tmp_path / "harness.exe"
+    subprocess.run([compiler, "-O0", "-o", str(executable), str(source)], check=True)
+    completed = subprocess.run(
+        [str(executable)], capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONHOME": "", "PYTHONPATH": ""},
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    # Seven codepoints, one outside the BMP; the int after two texts is not
+    # shifted; an out-of-range codepoint and a length that cannot be
+    # allocated take the failed path.
+    assert completed.stdout.split() == ["len=7", "count=1", "bad=0", "huge=0"]
+
+
+def test_private_cpython_adapter_refuses_a_tensor_region_result_without_a_carrier():
+    # Case 9b4f2402: the scalar fall-through would read the returned tensor
+    # with PyLong_AsLongLong; a tensor_region result is refused by name.
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    with pytest.raises(ValueError, match="no carrier for a tensor_region result yet"):
+        emit_private_cpython_adapter(({
+            "symbol": "load_thunk",
+            "identity": "src.common.tensors.compression.tensor_payload.load",
+            "argument_dtypes": ["int64"],
+            "argument_sequences": [{"position": 0, "encoding": "unicode-codepoints"}],
+            "result_dtype": "tensor_region",
+            "result_element_dtype": "float64",
+        },), runtime_dll="python311.dll")
+
+
+def test_compiled_tensor_region_handle_reads_load_into_handles(tmp_path):
+    # Case 9b4f2402 piece 1b-ii: the handle load_into writes
+    # (rank, *extents, *c_strides(extents)) becomes (shape, element_count)
+    # only when it matches the stated rank, the C order and the capacity.
+    import shutil
+    import subprocess
+
+    from src.common.tensors.compression.tensor_payload import c_strides, region_length
+    from src.compiler.cpython_runtime import tensor_region_handle_c
+
+    compiler = shutil.which("gcc")
+    if compiler is None:
+        pytest.skip("needs gcc")
+    big = 1 << 62
+    accepted = [(3, 4), (0, 5), (2, 1, 3), (), (7,), (1, 1, 1, 1)]
+    cases = [
+        # (label, stated rank, handle, capacity)
+        *(
+            (f"ok{index}", len(shape), [len(shape), *shape, *c_strides(shape)],
+             region_length(shape))
+            for index, shape in enumerate(accepted)
+        ),
+        ("rank", 2, [3, 3, 4, 1, 4, 4, 1], 48),
+        ("fortran", 2, [2, 3, 4, 1, 3], 12),
+        ("capacity", 2, [2, 3, 4, 4, 1], 11),
+        ("negative", 2, [2, -3, 4, 4, 1], 12),
+        ("overflow", 2, [2, big, 4, 4, 1], big),
+        ("stride0", 2, [2, 0, 5, 0, 1], 0),
+    ]
+    lines = []
+    for label, rank, handle, capacity in cases:
+        values = ", ".join(f"{int(value)}LL" for value in handle)
+        lines.append(
+            "    { int64_t h[] = {" + values + "}; int64_t s[8] = {-7,-7,-7,-7,-7,-7,-7,-7}; int64_t n = -1;\n"
+            f"      int64_t st = turing_tensor_region_handle(h, {rank}, {capacity}LL, s, &n);\n"
+            f"      printf(\"{label} %lld %lld\", (long long)st, (long long)n);\n"
+            f"      for (int i = 0; i < {max(rank, 1)}; ++i) printf(\" %lld\", (long long)s[i]);\n"
+            "      printf(\"\\n\"); }"
+        )
+    source = tmp_path / "handle.c"
+    source.write_text(
+        "#include <stdint.h>\n#include <stdio.h>\n"
+        + tensor_region_handle_c()
+        + "\nint main(void) {\n" + "\n".join(lines) + "\n    return 0;\n}\n",
+        encoding="utf-8",
+    )
+    executable = tmp_path / "handle.exe"
+    subprocess.run(
+        [compiler, "-std=c11", "-Wall", "-Werror", "-O0", "-o", str(executable), str(source)],
+        check=True,
+    )
+    completed = subprocess.run([str(executable)], capture_output=True, text=True, timeout=60)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines() == [
+        "ok0 1 12 3 4",
+        "ok1 1 0 0 5",
+        "ok2 1 6 2 1 3",
+        "ok3 1 1 -7",
+        "ok4 1 7 7",
+        "ok5 1 1 1 1 1 1",
+        # Refused: shape untouched (-7), count 0.
+        "rank 3 0 -7 -7",
+        "fortran 3 0 -7 -7",
+        "capacity 3 0 -7 -7",
+        "negative 3 0 -7 -7",
+        "overflow 3 0 -7 -7",
+        "stride0 3 0 -7 -7",
+    ]

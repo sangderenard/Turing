@@ -175,7 +175,8 @@ def main(argv=None) -> int:
 
 
 PAGE = r"""<!doctype html>
-<meta charset="utf-8"><title>Pairwise block: WebGPU compute vs host</title>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Pairwise block: WebGPU compute vs host</title>
 <body style="font:14px/1.4 monospace;padding:12px">
 <h3>Pairwise rows x cols block (great-circle min / near-count)</h3>
 <p>Shader precision: <b>f32</b> (WGSL has no f64). Reference: float64 JS loops on the host.

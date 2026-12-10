@@ -1,0 +1,1122 @@
+{
+ "schema": "crt-scope-stage-chain-v1",
+ "product": "lab_scope",
+ "modules": {
+  "tube": "electrostatic_tube",
+  "hv": "hv_supply",
+  "drive": "scope_amplifier"
+ },
+ "compiler": {
+  "repository": "turing",
+  "revision": "claude/half-integer-pow-identity 578ace4f3 + deploy pow/log fixes",
+  "entry": "compile_symbolic_program -> emit_ssa_function_to_wasm",
+  "work_contract": "deploy",
+  "trig_solver": "continuous"
+ },
+ "stages": [
+  {
+   "stage": "crt_timebase",
+   "law": "engine_toy/crt_scope_board.py",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_timebase.wasm",
+   "entry": "crt_timebase",
+   "inputs": [
+    [
+     "dt",
+     0
+    ],
+    [
+     "flyback_time",
+     8
+    ],
+    [
+     "mode",
+     16
+    ],
+    [
+     "phase",
+     24
+    ],
+    [
+     "signal",
+     32
+    ],
+    [
+     "signal_previous",
+     40
+    ],
+    [
+     "sweep_amplitude",
+     48
+    ],
+    [
+     "sweep_time",
+     56
+    ],
+    [
+     "trigger_level",
+     64
+    ],
+    [
+     "trigger_slope",
+     72
+    ],
+    [
+     "xy_mode",
+     80
+    ]
+   ],
+   "outputs": [
+    [
+     "mode_next",
+     88
+    ],
+    [
+     "phase_next",
+     96
+    ],
+    [
+     "sweep_drive",
+     104
+    ],
+    [
+     "blank",
+     112
+    ]
+   ],
+   "bytes": 741,
+   "sha256": "262b0603a54c7d7aac016f5496e1c7ab42d9c179f2fa98748f1aefe8868b57e6"
+  },
+  {
+   "stage": "crt_supply",
+   "law": "engine_toy/crt_emitter.py",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_supply.wasm",
+   "entry": "crt_supply",
+   "inputs": [
+    [
+     "amplification_factor",
+     0
+    ],
+    [
+     "anode_voltage",
+     8
+    ],
+    [
+     "blank",
+     16
+    ],
+    [
+     "blanking_voltage",
+     24
+    ],
+    [
+     "coating_area",
+     32
+    ],
+    [
+     "dt",
+     40
+    ],
+    [
+     "glass_permittivity",
+     48
+    ],
+    [
+     "glass_thickness",
+     56
+    ],
+    [
+     "grid_voltage",
+     64
+    ],
+    [
+     "gun_perveance",
+     72
+    ],
+    [
+     "supply_resistance",
+     80
+    ],
+    [
+     "supply_voltage",
+     88
+    ]
+   ],
+   "outputs": [
+    [
+     "beam_current",
+     96
+    ],
+    [
+     "anode_voltage_next",
+     104
+    ],
+    [
+     "gamma",
+     112
+    ],
+    [
+     "p0",
+     120
+    ],
+    [
+     "total_energy",
+     128
+    ]
+   ],
+   "bytes": 3033,
+   "sha256": "c9219067eed75025acc5aa9fa5bcfeafc84aeb89064702715bae4c8c9b0e2613"
+  },
+  {
+   "stage": "crt_optics",
+   "law": "engine_toy/crt_emitter.py",
+   "rows": "sample",
+   "recurrence": false,
+   "file": "stages/crt_optics.wasm",
+   "entry": "crt_optics",
+   "inputs": [
+    [
+     "anode_voltage",
+     0
+    ],
+    [
+     "aperture_radius",
+     8
+    ],
+    [
+     "astigmatism_voltage",
+     16
+    ],
+    [
+     "beam_current",
+     24
+    ],
+    [
+     "cathode_temperature",
+     32
+    ],
+    [
+     "crossover_distance",
+     40
+    ],
+    [
+     "crossover_radius",
+     48
+    ],
+    [
+     "focus_voltage",
+     56
+    ],
+    [
+     "gamma",
+     64
+    ],
+    [
+     "lens_radius",
+     72
+    ],
+    [
+     "quad_length",
+     80
+    ],
+    [
+     "quad_radius",
+     88
+    ]
+   ],
+   "outputs": [
+    [
+     "focus_x",
+     96
+    ],
+    [
+     "focus_y",
+     104
+    ],
+    [
+     "alpha_x",
+     112
+    ],
+    [
+     "alpha_y",
+     120
+    ],
+    [
+     "waist_x",
+     128
+    ],
+    [
+     "waist_y",
+     136
+    ]
+   ],
+   "bytes": 11446,
+   "sha256": "acbe8ad5fac04c0f39f5ec8b621dd3cd9046dbfc240341d947321f0dbaec3343",
+   "batch": {
+    "module": "stages/crt_optics.batch.wasm",
+    "abi": "stages/crt_optics.batch.abi.json",
+    "rows": 1024,
+    "bytes": 19598,
+    "sha256": "efc0a85bccb7509d699bf6d8cfaa262794bf3115a77c8ff9d101804c06db4b78"
+   }
+  },
+  {
+   "stage": "crt_amplifiers",
+   "law": "engine_toy/crt_scope_board.py",
+   "rows": "sample",
+   "recurrence": true,
+   "file": "stages/crt_amplifiers.wasm",
+   "entry": "crt_amplifiers",
+   "inputs": [
+    [
+     "decay_rate",
+     0
+    ],
+    [
+     "dt",
+     8
+    ],
+    [
+     "ringing_frequency",
+     16
+    ],
+    [
+     "signal",
+     24
+    ],
+    [
+     "slew_limit",
+     32
+    ],
+    [
+     "sweep_drive",
+     40
+    ],
+    [
+     "x_gain",
+     48
+    ],
+    [
+     "x_plate",
+     56
+    ],
+    [
+     "x_plate_rate",
+     64
+    ],
+    [
+     "x_position_voltage",
+     72
+    ],
+    [
+     "x_signal",
+     80
+    ],
+    [
+     "xy_mode",
+     88
+    ],
+    [
+     "y_gain",
+     96
+    ],
+    [
+     "y_plate",
+     104
+    ],
+    [
+     "y_plate_rate",
+     112
+    ],
+    [
+     "y_position_voltage",
+     120
+    ]
+   ],
+   "outputs": [
+    [
+     "x_plate_next",
+     128
+    ],
+    [
+     "x_plate_rate_next",
+     136
+    ],
+    [
+     "y_plate_next",
+     144
+    ],
+    [
+     "y_plate_rate_next",
+     152
+    ],
+    [
+     "x_deflection_voltage",
+     160
+    ],
+    [
+     "y_deflection_voltage",
+     168
+    ]
+   ],
+   "bytes": 159315,
+   "sha256": "4b8a7fc09f917e6071e24697e83ea0aa06aac4ddb10ea41bd25040bcbf261771"
+  },
+  {
+   "stage": "crt_y_plates",
+   "law": "engine_toy/crt_plates.py",
+   "rows": "sample",
+   "recurrence": false,
+   "file": "stages/crt_y_plates.wasm",
+   "entry": "crt_y_plates",
+   "inputs": [
+    [
+     "neck_radius",
+     0
+    ],
+    [
+     "p0",
+     8
+    ],
+    [
+     "total_energy",
+     16
+    ],
+    [
+     "x_plate_gap",
+     24
+    ],
+    [
+     "x_plate_z",
+     32
+    ],
+    [
+     "y_deflection_voltage",
+     40
+    ],
+    [
+     "y_plate_gap",
+     48
+    ],
+    [
+     "y_plate_length",
+     56
+    ],
+    [
+     "y_plate_z",
+     64
+    ]
+   ],
+   "outputs": [
+    [
+     "py_plates",
+     72
+    ],
+    [
+     "y_at_x_plates",
+     80
+    ],
+    [
+     "pz_after_y_plates",
+     88
+    ]
+   ],
+   "bytes": 20854,
+   "sha256": "b8ee04fcd7160ae8bb0324a75e8bb3532fdff0f7e2ce882be362190e2e0369dc",
+   "batch": {
+    "module": "stages/crt_y_plates.batch.wasm",
+    "abi": "stages/crt_y_plates.batch.abi.json",
+    "rows": 1024,
+    "bytes": 24429,
+    "sha256": "347cf5da486d0c1bcdbdcfba4e958b08a6c2226cc88f6165ec8c80eafe04322d"
+   }
+  },
+  {
+   "stage": "crt_x_plates",
+   "law": "engine_toy/crt_plates.py",
+   "rows": "sample",
+   "recurrence": false,
+   "file": "stages/crt_x_plates.wasm",
+   "entry": "crt_x_plates",
+   "inputs": [
+    [
+     "neck_radius",
+     0
+    ],
+    [
+     "p0",
+     8
+    ],
+    [
+     "py_plates",
+     16
+    ],
+    [
+     "pz_after_y_plates",
+     24
+    ],
+    [
+     "x_deflection_voltage",
+     32
+    ],
+    [
+     "x_plate_gap",
+     40
+    ],
+    [
+     "x_plate_length",
+     48
+    ],
+    [
+     "x_plate_z",
+     56
+    ],
+    [
+     "y_at_x_plates",
+     64
+    ]
+   ],
+   "outputs": [
+    [
+     "deflected_x",
+     72
+    ],
+    [
+     "deflected_y",
+     80
+    ],
+    [
+     "deflected_z",
+     88
+    ],
+    [
+     "deflected_p_x",
+     96
+    ],
+    [
+     "deflected_p_y",
+     104
+    ],
+    [
+     "deflected_p_z",
+     112
+    ]
+   ],
+   "bytes": 16376,
+   "sha256": "bfa967405e61e52262addfb6dc7683992e759f2ba3ee1f7e6472065e2c4992e4",
+   "batch": {
+    "module": "stages/crt_x_plates.batch.wasm",
+    "abi": "stages/crt_x_plates.batch.abi.json",
+    "rows": 1024,
+    "bytes": 21459,
+    "sha256": "45f97ecee17de2091228a78fc400de3b5d1d3a1fe880b29278c26ed8dc9e02e9"
+   }
+  },
+  {
+   "stage": "crt_flight",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
+   "file": "stages/crt_flight.wasm",
+   "entry": "crt_flight",
+   "inputs": [
+    [
+     "deflected_p_x",
+     0
+    ],
+    [
+     "deflected_p_y",
+     8
+    ],
+    [
+     "deflected_p_z",
+     16
+    ],
+    [
+     "deflected_x",
+     24
+    ],
+    [
+     "deflected_y",
+     32
+    ],
+    [
+     "deflected_z",
+     40
+    ],
+    [
+     "faceplate_radius",
+     48
+    ],
+    [
+     "screen_z",
+     56
+    ],
+    [
+     "total_energy",
+     64
+    ]
+   ],
+   "outputs": [
+    [
+     "velocity_x",
+     72
+    ],
+    [
+     "velocity_y",
+     80
+    ],
+    [
+     "velocity_z",
+     88
+    ],
+    [
+     "flight_time",
+     96
+    ]
+   ],
+   "bytes": 1487,
+   "sha256": "c3fe0018ece6c121cb78c5873dcc0f791aa583f7fa97019b4ffcbf6baadc38c2",
+   "batch": {
+    "module": "stages/crt_flight.batch.wasm",
+    "abi": "stages/crt_flight.batch.abi.json",
+    "rows": 1024,
+    "bytes": 9300,
+    "sha256": "3941552ef19d14eac9d78f091b67c8bea5953d3a75ab811b68b9a8f8afd4b93f"
+   }
+  },
+  {
+   "stage": "crt_hit",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
+   "file": "stages/crt_hit.wasm",
+   "entry": "crt_hit",
+   "inputs": [
+    [
+     "deflected_x",
+     0
+    ],
+    [
+     "deflected_y",
+     8
+    ],
+    [
+     "deflected_z",
+     16
+    ],
+    [
+     "earth_bx",
+     24
+    ],
+    [
+     "earth_by",
+     32
+    ],
+    [
+     "earth_bz",
+     40
+    ],
+    [
+     "faceplate_radius",
+     48
+    ],
+    [
+     "flight_time",
+     56
+    ],
+    [
+     "gamma",
+     64
+    ],
+    [
+     "rotation_current",
+     72
+    ],
+    [
+     "rotation_length",
+     80
+    ],
+    [
+     "rotation_turns",
+     88
+    ],
+    [
+     "screen_z",
+     96
+    ],
+    [
+     "shield_factor",
+     104
+    ],
+    [
+     "velocity_x",
+     112
+    ],
+    [
+     "velocity_y",
+     120
+    ],
+    [
+     "velocity_z",
+     128
+    ]
+   ],
+   "outputs": [
+    [
+     "hit_x",
+     136
+    ],
+    [
+     "hit_y",
+     144
+    ],
+    [
+     "hit_z",
+     152
+    ]
+   ],
+   "bytes": 986,
+   "sha256": "20c8ed1fe05f12dca6c20e4232aaa9f97d360aafd4879dfd2f950f26cb89c388",
+   "batch": {
+    "module": "stages/crt_hit.batch.wasm",
+    "abi": "stages/crt_hit.batch.abi.json",
+    "rows": 1024,
+    "bytes": 5176,
+    "sha256": "01085e4bc7fc44fa080dee1799877eb0535aaa20d5c25b467287460f46dfe5f4"
+   }
+  },
+  {
+   "stage": "crt_landing",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
+   "file": "stages/crt_landing.wasm",
+   "entry": "crt_landing",
+   "inputs": [
+    [
+     "deflected_p_x",
+     0
+    ],
+    [
+     "deflected_p_y",
+     8
+    ],
+    [
+     "deflected_p_z",
+     16
+    ],
+    [
+     "earth_bx",
+     24
+    ],
+    [
+     "earth_by",
+     32
+    ],
+    [
+     "earth_bz",
+     40
+    ],
+    [
+     "faceplate_radius",
+     48
+    ],
+    [
+     "faceplate_thickness",
+     56
+    ],
+    [
+     "flight_time",
+     64
+    ],
+    [
+     "glass_index",
+     72
+    ],
+    [
+     "hit_x",
+     80
+    ],
+    [
+     "hit_y",
+     88
+    ],
+    [
+     "hit_z",
+     96
+    ],
+    [
+     "lens_z",
+     104
+    ],
+    [
+     "rotation_current",
+     112
+    ],
+    [
+     "rotation_length",
+     120
+    ],
+    [
+     "rotation_turns",
+     128
+    ],
+    [
+     "screen_z",
+     136
+    ],
+    [
+     "shield_factor",
+     144
+    ],
+    [
+     "velocity_x",
+     152
+    ],
+    [
+     "velocity_y",
+     160
+    ],
+    [
+     "velocity_z",
+     168
+    ]
+   ],
+   "outputs": [
+    [
+     "normal_x",
+     176
+    ],
+    [
+     "normal_y",
+     184
+    ],
+    [
+     "normal_z",
+     192
+    ],
+    [
+     "cos_incidence",
+     200
+    ],
+    [
+     "stretch_x",
+     208
+    ],
+    [
+     "stretch_y",
+     216
+    ],
+    [
+     "screen_x",
+     224
+    ],
+    [
+     "screen_y",
+     232
+    ],
+    [
+     "beam_path",
+     240
+    ]
+   ],
+   "bytes": 1247,
+   "sha256": "2f164984b4274052ec8eebb32bc4cfc78ac731f56c45c7c6e75ca192cab5e796",
+   "batch": {
+    "module": "stages/crt_landing.batch.wasm",
+    "abi": "stages/crt_landing.batch.abi.json",
+    "rows": 1024,
+    "bytes": 9062,
+    "sha256": "06e4a40ca98ad93b6bb728f85e89baee27d65a6da466fed8bb0b577647d7cd18"
+   }
+  },
+  {
+   "stage": "crt_aluminium",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
+   "file": "stages/crt_aluminium.wasm",
+   "entry": "crt_aluminium",
+   "inputs": [
+    [
+     "aluminium_a",
+     0
+    ],
+    [
+     "aluminium_density",
+     8
+    ],
+    [
+     "aluminium_excitation",
+     16
+    ],
+    [
+     "aluminium_thickness",
+     24
+    ],
+    [
+     "aluminium_z",
+     32
+    ],
+    [
+     "anode_voltage",
+     40
+    ],
+    [
+     "beam_current",
+     48
+    ],
+    [
+     "cos_incidence",
+     56
+    ],
+    [
+     "sample_interval",
+     64
+    ]
+   ],
+   "outputs": [
+    [
+     "deposited_energy",
+     72
+    ]
+   ],
+   "bytes": 8994,
+   "sha256": "cbe18ded93c67b0092d6c9046e09e2d451b652c5b6b98f1fa71b5f1fd036e8db",
+   "batch": {
+    "module": "stages/crt_aluminium.batch.wasm",
+    "abi": "stages/crt_aluminium.batch.abi.json",
+    "rows": 1024,
+    "bytes": 10898,
+    "sha256": "5dab72d497802d1b2163df0f3b33a1a2dcf663f59dc76a205710f8213dd5ec01"
+   }
+  },
+  {
+   "stage": "crt_spot",
+   "law": "engine_toy/crt_envelope.py",
+   "rows": "sample",
+   "recurrence": false,
+   "file": "stages/crt_spot.wasm",
+   "entry": "crt_spot",
+   "inputs": [
+    [
+     "alpha_x",
+     0
+    ],
+    [
+     "alpha_y",
+     8
+    ],
+    [
+     "beam_path",
+     16
+    ],
+    [
+     "focus_x",
+     24
+    ],
+    [
+     "focus_y",
+     32
+    ],
+    [
+     "waist_x",
+     40
+    ],
+    [
+     "waist_y",
+     48
+    ]
+   ],
+   "outputs": [
+    [
+     "sigma_x",
+     56
+    ],
+    [
+     "sigma_y",
+     64
+    ]
+   ],
+   "bytes": 278,
+   "sha256": "e814c2ba77564a3bf54fb1427c9df90200190b229da008cf5b840c51b1fa7d8d",
+   "batch": {
+    "module": "stages/crt_spot.batch.wasm",
+    "abi": "stages/crt_spot.batch.abi.json",
+    "rows": 1024,
+    "bytes": 5388,
+    "sha256": "b8ec5e9a004b77d4db2806f0735062852c01fb60aae48221f1ef8ad612aead77"
+   }
+  },
+  {
+   "stage": "crt_texel",
+   "law": "engine_toy/crt_screen.py",
+   "rows": "texel",
+   "recurrence": false,
+   "file": "stages/crt_texel.wasm",
+   "entry": "crt_texel",
+   "inputs": [
+    [
+     "cos_incidence",
+     0
+    ],
+    [
+     "deposited_energy",
+     8
+    ],
+    [
+     "screen_previous_x",
+     16
+    ],
+    [
+     "screen_previous_y",
+     24
+    ],
+    [
+     "screen_x",
+     32
+    ],
+    [
+     "screen_y",
+     40
+    ],
+    [
+     "sigma_x",
+     48
+    ],
+    [
+     "sigma_y",
+     56
+    ],
+    [
+     "stretch_x",
+     64
+    ],
+    [
+     "stretch_y",
+     72
+    ],
+    [
+     "texel_area",
+     80
+    ],
+    [
+     "texel_x",
+     88
+    ],
+    [
+     "texel_y",
+     96
+    ]
+   ],
+   "outputs": [
+    [
+     "texel_energy",
+     104
+    ]
+   ],
+   "bytes": 16827,
+   "sha256": "a62751b99a2d8b82fa43f07704a455edfcb513b5abd97fa8d9fca735167971b5",
+   "batch": {
+    "module": "stages/crt_texel.batch.wasm",
+    "abi": "stages/crt_texel.batch.abi.json",
+    "rows": 1024,
+    "bytes": 36202,
+    "sha256": "f1fc7f776baf003745f59c4dcfc39bfea6f2f389e18437a084c618fda22d0cf6"
+   }
+  },
+  {
+   "stage": "crt_phosphor",
+   "law": "engine_toy/crt_screen.py",
+   "rows": "texel",
+   "recurrence": false,
+   "file": "stages/crt_phosphor.wasm",
+   "entry": "crt_phosphor",
+   "inputs": [
+    [
+     "aging_coefficient",
+     0
+    ],
+    [
+     "bimolecular_rate",
+     8
+    ],
+    [
+     "center_count",
+     16
+    ],
+    [
+     "dose",
+     24
+    ],
+    [
+     "excitation_energy",
+     32
+    ],
+    [
+     "fast_lifetime",
+     40
+    ],
+    [
+     "fast_population",
+     48
+    ],
+    [
+     "frame_interval",
+     56
+    ],
+    [
+     "hit_time",
+     64
+    ],
+    [
+     "initial_efficiency",
+     72
+    ],
+    [
+     "slow_population",
+     80
+    ],
+    [
+     "texel_energy",
+     88
+    ],
+    [
+     "trap_branching",
+     96
+    ]
+   ],
+   "outputs": [
+    [
+     "fast_population_next",
+     104
+    ],
+    [
+     "slow_population_next",
+     112
+    ],
+    [
+     "dose_next",
+     120
+    ],
+    [
+     "luminance",
+     128
+    ]
+   ],
+   "bytes": 8290,
+   "sha256": "e0cefcbfb0c6df4474e82190c04a9ea5a5e8e553c443da296ae1b1f6e32c72bb",
+   "batch": {
+    "module": "stages/crt_phosphor.batch.wasm",
+    "abi": "stages/crt_phosphor.batch.abi.json",
+    "rows": 4096,
+    "bytes": 9369,
+    "sha256": "ffa3438380a814c8002029d99d932e52a817c86ae27eed8aef61e3abb60f705c"
+   }
+  }
+ ]
+}

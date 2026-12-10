@@ -11,7 +11,7 @@ from src.compiler.ssa_heap_allocation import project_native_heap_call_contexts
 from src.compiler.work_contract import active_contract, scoped_work_contract, with_expansion_policy
 
 
-def test_divergent_header_return_uses_its_occurrence_frame(monkeypatch):
+def test_divergent_header_return_uses_its_occurrence_frame(monkeypatch, tmp_path):
     source = """def encode(data: bytes, dictionary: bytes) -> bytes:
     if len(data) == 0:
         return _header(0, 0, 0)
@@ -73,6 +73,44 @@ def root(data: bytes, dictionary: bytes) -> bytes:
         op.res.dtype != "unknown" for block in helper.blocks.values()
         for op in block.instrs if op.op == "Load"
     )
+    from src.compiler.concordance_declarations import PUBLIC_OWNED_SEQUENCE_RETURN
+    from src.compiler.identity_concordance import CorrelationTable
+    from src.compiler.source_forwarded_local_bytes import validated_public_return
+    from src.compiler.ssa_c_backend import emit_ssa_module_to_c
+    from src.compiler.ssa_storage_requirements import public_owned_sequence_returns
+    import numpy as np
+
+    assert CorrelationTable._source_eager_bytes_return_findings(module) == []
+    ports, = public_owned_sequence_returns(module, root)
+    public = module.metadata["identity_book"].latest_ref(
+        PUBLIC_OWNED_SEQUENCE_RETURN, (root, ports.data_id),
+    )
+    assert validated_public_return(module, public) is not None
+    artifact = emit_ssa_module_to_c(module, root)
+    assert artifact.complete, artifact.shortfalls
+    artifact.compile(tmp_path / "native")
+    parameters = dict(module.functions[root].metadata["parameter_names"])
+    for data, dictionary in (
+        (b"", b""), (b"", b"abc"),
+        (b"x", b"abc"), (b"xyz", bytes((0, 255))),
+    ):
+        execution = artifact.prepare_execution({
+            parameters["data"]: np.asarray(list(data), dtype=np.int64),
+            parameters["dictionary"]: np.asarray(list(dictionary), dtype=np.int64),
+        }).run()
+        actual = bytes(int(value) for value in execution.buffers[ports.data_id].reshape(-1))
+        expected_bytes = (_header(0, 0, 0) if not data else
+                          _header(len(data), 0, 0) + dictionary + data)
+        assert actual == expected_bytes, (data, dictionary, actual, expected_bytes, execution.buffers[ports.length_id])
+
+    with monkeypatch.context() as damaged:
+        damaged.setattr(copy_block, "instrs", [
+            instruction for instruction in copy_block.instrs
+            if instruction is not copy
+        ])
+        assert validated_public_return(module, public) is None
+        assert not public_owned_sequence_returns(module, root)
+
     with monkeypatch.context() as damaged:
         damaged.setattr(sliced, "args", [*sliced.args[:-3], expected[-1], *sliced.args[-2:]])
         with pytest.raises(ValueError, match="conflicts with incumbent ownership"):

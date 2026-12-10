@@ -211,8 +211,18 @@ class Service:
             row.pop('request_digest');row.pop('client_key')
             row['diagnostics']=json.loads(row['diagnostics'])
             row['assignees']=self.assignees(db,ticket_id)
-            events=db.execute('SELECT actor_id,created_at,status,note,version FROM issue_ticket_events WHERE ticket_id=? AND (? IS NULL OR version<?) ORDER BY version DESC LIMIT 21',(ticket_id,before_version,before_version)).fetchall()
+            # Name the actor: the history is read by people, and the page showed "account 5".
+            events=db.execute('SELECT e.actor_id,users.username AS actor_username,e.created_at,e.status,e.note,e.version '
+                              'FROM issue_ticket_events AS e LEFT JOIN users ON users.id=e.actor_id '
+                              'WHERE e.ticket_id=? AND (? IS NULL OR e.version<?) ORDER BY e.version DESC LIMIT 21',(ticket_id,before_version,before_version)).fetchall()
             row['events']=[dict(r) for r in reversed(events[:20])]
+            if not admin:
+                # The owner sees who they work with (themself, the assigned team), but an
+                # administrator or a former assignee who wrote here is named by role only.
+                named={row['owner_id'],actor,*(person['id'] for person in row['assignees'])}
+                for event in row['events']:
+                    if event['actor_id'] not in named:
+                        event['actor_username']='operator' if self.is_operator(db,event['actor_id']) else 'administrator'
             row['next_before_version']=events[19]['version'] if len(events)>20 else None
             return {'ticket':row,'can_review_all':admin,'can_assign':admin,'max_assignees':MAX_ASSIGNEES}
 

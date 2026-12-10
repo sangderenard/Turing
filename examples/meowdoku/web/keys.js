@@ -3,7 +3,10 @@ const $ = (id) => document.getElementById(id);
 const say = (message) => { $("status").textContent = message; };
 async function json(path, init = {}) {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store", redirect: "error", ...init });
-  const result = await response.json();
+  // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
+  let result;
+  try { result = await response.json(); }
+  catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); result = {}; }
   if (!response.ok) throw new Error(result.error || `Request failed (${response.status})`);
   return result;
 }
@@ -134,6 +137,8 @@ try {
   if (!who.signed_in) { $("identity").innerHTML = 'Please <a href="/login.html?next=' + encodeURIComponent(location.pathname + location.search + location.hash) + '">sign in</a> to manage keys.'; }
   else {
     $("identity").textContent = "Signed in as " + who.username + ".";
+    // A password manager files the recovery passphrase under this name, not over the sign-in password.
+    for (const field of document.querySelectorAll(".file-key-account")) field.value = who.username + " (file key recovery)";
     $("paper-box").hidden = false; $("general-box").hidden = false;
     const conversations = await json("/api/messages/conversations");
     for (const contact of conversations.contacts || []) {

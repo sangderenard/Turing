@@ -76,12 +76,12 @@ export async function stageStudioPhong({gl,mesh,transparentMesh,dispose,capture,
       // Read every uploaded attribute back, using the existing mesh layout.
       // This is a one-time staging check, not a per-frame GPU readback loop.
       for(const [key,resource]of Object.entries(bundle)) {
-        const faces=plan[key],position=[],normal=[],material=[],group=[];
-        for(const [a,b,c,id,ns,gid=0]of faces)for(const [i,p]of [a,b,c].entries()) {
-          position.push(...p);normal.push(...ns[i]);material.push(id);group.push(gid);
+        const faces=plan[key],position=[],normal=[],material=[],uv=[],group=[];
+        for(const [a,b,c,id,ns,gid=0,faceUv]of faces)for(const [i,p]of [a,b,c].entries()) {
+          position.push(...p);normal.push(...ns[i]);material.push(id);uv.push(...(faceUv?.[i]??[0,0]));group.push(gid);
         }
-        const expected=[new Float32Array(position),new Float32Array(normal),new Int32Array(material),new Int32Array(group)];
-        for(let i=0;i<4;i++) {
+        const expected=[new Float32Array(position),new Float32Array(normal),new Int32Array(material),new Float32Array(uv),new Int32Array(group)];
+        for(let i=0;i<5;i++) {
           gl.bindBuffer(gl.ARRAY_BUFFER,resource.buffers[i]);
           if(gl.getBufferParameter(gl.ARRAY_BUFFER,gl.BUFFER_SIZE)!==expected[i].byteLength)
             throw new Error("Phong staging buffer length differs from its exact authored faces");

@@ -1,17 +1,103 @@
 #Requires -Version 7
 # Register the isolated gemma task under its own Windows account; Apache's supervisor owns when it runs.
-param([switch]$Register, [switch]$Status, [switch]$GrantRead, [switch]$Run)
+param([switch]$Register, [switch]$Status, [switch]$GrantRead, [switch]$Run,
+      [switch]$ConfigureDiscord, [string]$DiscordTokenFile)
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'AgentAccounts.psm1') -Force
 $account = 'agents-gemma'
 $task = 'SpeakToMe gemma'
 $workspace = 'C:\dev\Powershell'
-if ($GrantRead -or $Register) {
+if ($GrantRead -or $Register -or $ConfigureDiscord) {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($id)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'GrantRead and Register require an elevated PowerShell after Set-AgentBox created agents-gemma'
+        throw 'GrantRead, Register and ConfigureDiscord require an elevated PowerShell after Set-AgentBox created agents-gemma'
     }
+}
+function Install-DiscordTokenFile([string]$Source, [string]$Target, [string]$AgentAccount) {
+    # No token bytes enter a new file until its ACL is applied and verified. An ACL failure leaves an earlier token intact.
+    $staged = Join-Path (Split-Path -Parent $Target) ("discord-token-$([guid]::NewGuid().ToString('N')).tmp")
+    [IO.File]::Open($staged, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
+    try {
+        $acl = Get-Acl -LiteralPath $staged
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($old in @($acl.Access)) { $acl.RemoveAccessRuleAll($old) }
+        foreach ($who in @($AgentAccount, 'SYSTEM', 'Administrators')) {
+            $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                $who, [System.Security.AccessControl.FileSystemRights]::Read,
+                [System.Security.AccessControl.AccessControlType]::Allow)
+            if ($who -ne $AgentAccount) {
+                $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                    $who, [System.Security.AccessControl.FileSystemRights]::FullControl,
+                    [System.Security.AccessControl.AccessControlType]::Allow)
+            }
+            $acl.AddAccessRule($rule)
+        }
+        Set-Acl -LiteralPath $staged -AclObject $acl
+        $wanted = @(
+            ([Security.Principal.NTAccount]$AgentAccount).Translate([Security.Principal.SecurityIdentifier]).Value,
+            'S-1-5-18', 'S-1-5-32-544'
+        )
+        $installed = Get-Acl -LiteralPath $staged
+        $actual = @($installed.Access)
+        if (-not $installed.AreAccessRulesProtected -or $actual.Count -ne 3) { throw 'Discord token ACL verification failed' }
+        foreach ($entry in $actual) {
+            $sid = $entry.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            $rights = if ($sid -eq $wanted[0]) { [Security.AccessControl.FileSystemRights]::Read }
+                      else { [Security.AccessControl.FileSystemRights]::FullControl }
+            if ($sid -notin $wanted -or $entry.AccessControlType -ne 'Allow' -or
+                ($entry.FileSystemRights -band $rights) -ne $rights) { throw 'Discord token ACL verification failed' }
+        }
+        [IO.File]::WriteAllBytes($staged, [IO.File]::ReadAllBytes($Source))
+        [IO.File]::Move($staged, $Target, $true)
+    } finally {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    }
+}
+if ($ConfigureDiscord) {
+    $source = if ($DiscordTokenFile) { $DiscordTokenFile } else {
+        Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'discord.txt'
+    }
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing Discord token file: $source" }
+    $registeredTask = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    $wasEnabled = $registeredTask -and $registeredTask.State -ne 'Disabled'
+    $wasRunning = $registeredTask -and $registeredTask.State -eq 'Running'
+    $disabledForSetup = $false
+    try {
+        if ($wasEnabled) {
+            Disable-ScheduledTask -TaskName $task | Out-Null
+            $disabledForSetup = $true
+            if ($wasRunning) {
+                Stop-ScheduledTask -TaskName $task
+                $deadline = [DateTime]::UtcNow.AddSeconds(90)
+                while (Get-NetTCPConnection -LocalPort 11436 -State Listen -ErrorAction SilentlyContinue) {
+                    if ([DateTime]::UtcNow -ge $deadline) { throw 'Gemma model server did not stop within 90 seconds' }
+                    Start-Sleep -Seconds 1
+                }
+            }
+        }
+        # The gateway runs as agents-gemma, which cannot update the shared Hermes venv.
+        # Provision its pinned Discord adapter with Hermes's own dependency installer
+        # while this elevated setup step owns the environment, before copying the token.
+        $hermesPython = Join-Path $workspace 'srv\tools\hermes-agent\0.19.0\venv\Scripts\python.exe'
+        if (-not (Test-Path -LiteralPath $hermesPython -PathType Leaf)) { throw "Missing Hermes Python: $hermesPython" }
+        & $hermesPython -c "from tools.lazy_deps import ensure; ensure('platform.discord', prompt=False)"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not install Hermes Discord dependencies' }
+        $profile = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\$account" } |
+                    Select-Object -First 1).LocalPath
+        if (-not $profile) { throw "No Windows profile for $account" }
+        $state = Join-Path $profile 'GemmaAgent'
+        New-Item -ItemType Directory -Force -Path $state | Out-Null
+        $target = Join-Path $state 'discord.token'
+        Install-DiscordTokenFile $source $target $account
+    } finally {
+        if ($disabledForSetup) {
+            Enable-ScheduledTask -TaskName $task | Out-Null
+            if ($wasRunning) { Start-ScheduledTask -TaskName $task }
+        }
+    }
+    Write-Host "Discord token and adapter installed for $account (contents not shown). $task restarted if it was running."
+    exit 0
 }
 if ($GrantRead) {
     foreach ($path in @("$workspace\srv\state\models\gemma-4-26b-a4b",

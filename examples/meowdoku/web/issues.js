@@ -9,7 +9,10 @@ const sourcePath = source && source.startsWith("/") && !/[?#\r\n]/.test(source) 
 async function request(path, body) {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store",
     ...(body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Issue": "1" }, body: JSON.stringify(body) }) });
-  const result = await response.json();
+  // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
+  let result;
+  try { result = await response.json(); }
+  catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); result = {}; }
   if (!response.ok) {
     if (response.status === 401) { byId("signin").hidden = false; byId("account-content").hidden = true; }
     throw new Error(result.error || `HTTP ${response.status}`);
@@ -63,7 +66,9 @@ async function show(id) {
     form.append(label, select, noteLabel, note, save, feedback);
     let updating = false;
     form.onsubmit = async event => {
-      event.preventDefault(); if (updating || !note.value.trim()) return;
+      event.preventDefault(); if (updating) return;
+      // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
+      if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
       updating = true; save.disabled = true; select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
@@ -120,20 +125,39 @@ async function show(id) {
     const history = document.createElement("div"), entries = document.createElement("div"), older = el("button", "Load older history");
     older.type = "button"; older.hidden = ticket.next_before_version === null;
     let before = ticket.next_before_version;
-    const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · account ${event.actor_id}\n${event.note}`); entry.className = "history"; return entry; };
-    history.append(el("h3", "History"), older, entries);
+    const actorName = event => event.actor_username || `account ${event.actor_id}`;
+    const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
+    // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
+    const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
+    history.append(el("h3", "History"), older, historyFeedback, entries);
     for (const event of ticket.events) entries.append(historyEntry(event));
     older.onclick = async () => {
-      older.disabled = true;
+      older.disabled = true; historyFeedback.textContent = "";
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
         for (const event of [...previous.events].reverse()) entries.prepend(historyEntry(event));
         before = previous.next_before_version; older.hidden = before === null;
-      } catch (error) { feedback.textContent = error.message; }
+      } catch (error) { historyFeedback.textContent = `${error.message}. Try Load older history again.`; }
       finally { older.disabled = false; }
     };
+    if (generation !== detailGeneration) return;
     byId("detail").replaceChildren(heading, meta, description, details, team, form, history);
+    const url = new URL(location.href);
+    if (url.searchParams.get("id") !== ticket.id) {
+      url.searchParams.set("id", ticket.id);
+      window.history.replaceState(window.history.state, "", url);
+    }
   } catch (error) { if (generation === detailGeneration) { byId("detail").replaceChildren(el("p", error.message)); status(error.message); } }
+}
+
+// ?new=1 asks the page to open the form once. Leaving the form (submit or Cancel)
+// drops it, so a reload does not reopen the form; other parameters such as id stay.
+function consumeNewFlag() {
+  const url = new URL(location.href);
+  if (url.searchParams.get("new") === "1") {
+    url.searchParams.delete("new");
+    window.history.replaceState(window.history.state, "", url);
+  }
 }
 
 byId("create-form").onsubmit = async event => {
@@ -149,12 +173,16 @@ byId("create-form").onsubmit = async event => {
     const result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
+    consumeNewFlag();
     await load(); await show(result.id); status(`Ticket ${result.id} submitted.`);
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; }
   finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
 };
+// Sign in brings the visitor back here with ?new=1, source and id intact (login.js reads ?next=),
+// so a report started from the site header is not lost behind the sign-in page.
+byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
 byId("new-ticket").onclick = openForm;
-byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; byId("new-ticket").focus(); } };
+byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
 byId("refresh").onclick = async () => { await load(); if (selected) await show(selected); };
 byId("scope").onchange = byId("filter").onchange = () => load();
 byId("more").onclick = () => load(true);

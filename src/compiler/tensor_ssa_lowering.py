@@ -3857,9 +3857,18 @@ def _reference_kernel_lacks_dtype(
     """
 
     operands = list(operands or ())
-    if all(
-        str(value.dtype or "").casefold() in _FLOAT_KERNEL_DTYPES
-        for value in (result, *operands)
+    # A float result over float and bool operands is a double kernel's op:
+    # the repository's bool is double-backed, and an operand whose producer
+    # posted one-byte bool storage is converted at the kernel boundary
+    # (ssa_call_input_adapters).  Program: ``(i < j) * live.reshape(1, b)``
+    # in the pairwise block.  Wrong record: the bool mask operand alone sent
+    # the float Mul to the kept instruction, which has no broadcast path, so
+    # its rank-2 span result was never posted and the final concordance
+    # refused (2026-12-04, issue 169256f9, case 809a4a7c).  Only a bool or
+    # integer RESULT, or an integer operand, leaves the double kernel.
+    if str(result.dtype or "").casefold() in _FLOAT_KERNEL_DTYPES and all(
+        str(value.dtype or "").casefold() in _FLOAT_KERNEL_DTYPES | {"bool", "i1"}
+        for value in operands
     ):
         return False
     return not _int64_binary_kernel(
@@ -6447,7 +6456,28 @@ def propagate_repository_ssa_call_metadata(
             target_value_cell = _frame_value_cell(
                 function, int(value.id),
             )
-            if before != (tuple(value.shape or ()), value.dtype):
+            # Program: ``linear_solve`` 2x2 law, ``_row(M, selector)``.  The
+            # planned region's ``selector.unsqueeze(-1)`` output is folded
+            # back onto formal 1 by ``legalize_aggregate_output_views`` as an
+            # occurrence declaring itself a (2, 1) view of storage 1 (the view
+            # shape is stated on the AGGREGATE_PASSTHROUGH_REBINDING row).
+            # Wrong record: the retained-view restamp above set that
+            # occurrence to (2, 1) and this revision posted (2, 1) on storage
+            # 1's own row, rank still 1; ``_refresh_scope_occurrences`` then
+            # copied it onto the formal and the final audit refused the
+            # parameter seed.  Rule: an occurrence that is a declared view of
+            # its own id's storage owns its displayed axes, not the storage's
+            # row (as for physical fields above): its view shape revises no
+            # ``ssa_value`` row.
+            own_storage_view_only = (
+                retained_view
+                and isinstance(declared_view, Mapping)
+                and declared_view.get("storage_value_id") == int(value.id)
+                and tuple(value.shape or ()) == declared_view_shape
+                and before[1] == value.dtype
+            )
+            if (before != (tuple(value.shape or ()), value.dtype)
+                    and not own_storage_view_only):
                 # The transport changed this value's dtype or shape: that
                 # is a revision of its ``ssa_value`` row, DERIVED from the
                 # row's previous cell and the source value's cell.  The
@@ -8556,9 +8586,37 @@ def lower_tensor_calls_to_repository_ssa(
                     )
                     if operation is None or str(operation) in constructor_operations:
                         continue
+                    # Program: ``AbstractTensor.maximum(dt, ctrl.dt_min)``
+                    # with ``ctrl`` a ProgramABI record (issue 5ac437a1).
+                    # The planner spells it scalar ``Max`` and keeps
+                    # ``tensor_candidate``; the field formal's ``ssa_value``
+                    # row has no storage or rank until linked ABI settlement.
+                    # Wrong record: only the leading operand deferred the
+                    # region, so with the field SECOND the candidate was
+                    # lifted into ``broadcast_double`` + ``binary_double`` on
+                    # a guess and its broadcast temporary had no storage
+                    # contract at C emission; with the field first the same
+                    # program stayed ``Max``.  Rule: both operands of a
+                    # shapeless binary candidate are its data operands.
+                    binary_candidate = bool(
+                        len(instruction.args) == 2
+                        and instruction.attributes.get("tensor_candidate")
+                        is not None
+                        and instruction.attributes.get("tensor_operation")
+                        is None
+                        and instruction.attributes.get("tensor") is None
+                        and (c_tensor_opcode(str(operation)) or (None,))[0]
+                        == "binary"
+                        and not any(
+                            tuple(value.shape or ())
+                            for value in (*instruction.args, instruction.res)
+                            if value is not None
+                        )
+                    )
                     data_positions = (
                         range(min(3, len(instruction.args)))
                         if str(operation) in {"scatter", "where"}
+                        else range(2) if binary_candidate
                         else range(min(1, len(instruction.args)))
                     )
                     unresolved_data_formals.update(
@@ -10733,6 +10791,55 @@ def lower_tensor_calls_to_repository_ssa(
                         "min": "minimum",
                         "max": "maximum",
                     }[operation]
+                # Program: linalg ``_lu_decompose_inplace`` on an unbatched
+                # (2, 2) matrix: ``pivot_value = (row * hot).sum(dim=-1)`` is
+                # a whole reduction, so by the scalar-ownership convention
+                # (hazard 2026-11-04 compressor boundaries) it is a numeric
+                # scalar, storage 'scalar', rank 0 -- never a span.  Then
+                # ``pivot_value.unsqueeze(-1)`` reached the view branch, whose
+                # runtime arm (0b26eeaf8) refuses a non-span source ("runtime
+                # unsqueeze lacks exact source rank, physical span"), and a
+                # static view alias would make the scalar a span (measured:
+                # concordance "physical transport disagreement", scalar 60 vs
+                # span (1,)).  Rule: unsqueezing an exact rank-0 scalar at
+                # axis 0/-1 IS broadcasting it to (1,), which the broadcast
+                # arm below lowers by its existing convention: "broadcasting
+                # an exact scalar is a fill", concorded as ``scalar_fill``.
+                if operation == "unsqueeze" and args and result is not None:
+                    from .ssa_record_return_state import (
+                        posted_ssa_value_fact as _unsqueeze_source_fact,
+                    )
+
+                    unsqueeze_axis = _attribute(
+                        instruction.attributes, "dim", "axis"
+                    )
+                    if unsqueeze_axis is None and len(args) == 2:
+                        unsqueeze_axis = constants.get(int(args[1].id))
+                    unsqueeze_fact = _unsqueeze_source_fact(
+                        function, int(args[0].id), book=book,
+                    )
+                    if (
+                        type(unsqueeze_axis) is int
+                        and unsqueeze_axis in {0, -1}
+                        and unsqueeze_fact is not None
+                        and unsqueeze_fact.storage == "scalar"
+                        and unsqueeze_fact.rank == 0
+                        and not tuple(unsqueeze_fact.shape or ())
+                        and not tuple(args[0].shape or ())
+                    ):
+                        operation = "broadcast_to"
+                        result.shape = (1,)
+                        args = [args[0]]
+                        instruction = Instr(
+                            instruction.op, args, result,
+                            arg_roles=["operand"],
+                            attributes={
+                                **dict(instruction.attributes),
+                                "shape": (1,),
+                                "lowered_from": "unsqueeze",
+                            },
+                            source_span=instruction.source_span,
+                        )
                 prefix: list[Instr] = []
                 emitted: list[Instr] = []
 

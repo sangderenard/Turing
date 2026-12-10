@@ -226,7 +226,12 @@ export const STUDIO_LIGHTING_FIELDS = {
     "max": "8",
     "defaultValue": 6
   },
-  "stage-programmer-enabled": {"type":"checkbox","defaultValue":true}
+  "stage-programmer-enabled": {"type":"checkbox","defaultValue":true},
+  "table-lights-enabled": {"type":"checkbox","defaultValue":true},
+  "laser-haze": {"type":"range","min":"0","max":"100","defaultValue":25},
+  "atmosphere-extinction": {"type":"range","min":"0","max":"20","defaultValue":0.5},
+  "atmosphere-albedo": {"type":"range","min":"0","max":"100","defaultValue":80},
+  "atmosphere-g": {"type":"range","min":"-90","max":"90","defaultValue":20}
 };
 export function studioLightingFields(materialNames) {
   return Object.fromEntries(Object.entries(STUDIO_LIGHTING_FIELDS).map(([id,field])=>[id,

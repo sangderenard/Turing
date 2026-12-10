@@ -12,7 +12,7 @@ export function stageProgrammerLayout(bounds,table) {
   const top=bounds.floorY+.88;
   return {x,z,top,buttonY:top+.18};
 }
-export function stageProgrammerFaces(bounds,table,ids,onPart) {
+export function stageProgrammerFaces(bounds,table,ids,onPart,programmerMachine=null) {
   const {x,z,top,buttonY}=stageProgrammerLayout(bounds,table),faces=[];
   const add=(id,low,high,material)=>{
     const part=shopLightBoxFaces(low,high,material,material,0);
@@ -30,6 +30,36 @@ export function stageProgrammerFaces(bounds,table,ids,onPart) {
   for(let i=0;i<PROGRAMMER_FADERS.length;i++){
     const cx=x-.55+i*.275;
     add(`fader-${i}`,[cx-.025,top+.15,z-.24],[cx+.025,top+.165,z-.02],accent);
+  }
+  if(programmerMachine?.identity==='stage-programmer'){
+    const caseNode=programmerMachine.graph?.nodes?.find(node=>node.identity==='light_table.programmer.console');
+    const unit=caseNode?.body_half_extent_m?.[0]/.72;
+    const triangles=programmerMachine.triangles;
+    if(!(unit>0)||!Array.isArray(triangles?.body)||
+       triangles.vertices_m.length!==triangles.body.length*9||
+       !Array.isArray(triangles.normals)||
+       triangles.normals.length!==triangles.vertices_m.length)
+      throw Error('Stage programmer Machine knob mesh is incomplete');
+    for(const [bodyIndex,body] of programmerMachine.bodies.entries()){
+      if(body.role!=='control-knob')continue;
+      const material=ids[body.studio_material],knobFaces=[];
+      if(!Number.isSafeInteger(material))throw Error(`No Studio material for ${body.identity}`);
+      for(let triangle=0;triangle<triangles.body.length;triangle++){
+        if(triangles.body[triangle]!==bodyIndex)continue;
+        const vertices=[0,1,2].map(corner=>{
+          const i=triangle*9+corner*3,v=triangles.vertices_m;
+          return [x+v[i]/unit,top+v[i+1]/unit,z+v[i+2]/unit];
+        });
+        const normals=[0,1,2].map(corner=>{
+          const i=triangle*9+corner*3;
+          return triangles.normals.slice(i,i+3);
+        });
+        knobFaces.push([...vertices,material,normals]);
+      }
+      if(knobFaces.length){faces.push(...knobFaces);
+        onPart?.({id:`knob-${body.control_role}`,bodyId:'stage-programmer',
+          construction:'machine-control-knob',closed:true,convex:true,faces:knobFaces});}
+    }
   }
   return faces;
 }

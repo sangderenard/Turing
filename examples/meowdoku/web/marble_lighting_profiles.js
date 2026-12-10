@@ -73,7 +73,7 @@ export function loadLightingProfile(storage, name, validate) {
   return profile.state;
 }
 
-export function createLightingProfiles(container, {capture, validate, apply, onChange, storage, onSelectChannel} = {}) {
+export function createLightingProfiles(container, {capture, validate, apply, onChange, storage, onSelectChannel, builtins=[]} = {}) {
   const doc = container.ownerDocument;
   const element = doc.createElement('div');
   element.className = 'lighting-profiles';
@@ -99,27 +99,44 @@ export function createLightingProfiles(container, {capture, validate, apply, onC
     if (storageError) throw new Error('Browser storage is unavailable. Profiles cannot be saved or loaded.');
     return storageOrThrow(storage);
   };
+  const builtinByValue = new Map(builtins.map(profile => {
+    const label = profileName(profile.name), value = `built-in:${label}`;
+    return [value, {name:label, state:profile.state}];
+  }));
   const render = (profiles, selected = selection.value) => {
     selection.replaceChildren();
+    if (builtinByValue.size) {
+      const group = doc.createElement('optgroup');group.label = 'Built-in scenes';
+      for (const [value, profile] of builtinByValue) {
+        const option = doc.createElement('option');option.value = value;option.textContent = profile.name;
+        group.append(option);
+      }
+      selection.append(group);
+    }
+    if (profiles.length) {
+      const group = doc.createElement('optgroup');group.label = 'Saved in this browser';
     for (const profile of profiles) {
       const option = doc.createElement('option');
       option.value = profile.name; option.textContent = profile.name;
-      selection.append(option);
+      group.append(option);
     }
-    if (profiles.some(profile => profile.name === selected)) selection.value = selected;
-    load.disabled = profiles.length === 0;
+      selection.append(group);
+    }
+    if (builtinByValue.has(selected) || profiles.some(profile => profile.name === selected)) selection.value = selected;
+    load.disabled = profiles.length === 0 && builtinByValue.size === 0;
   };
   function refresh() {
     try {
       const profiles = readLightingProfiles(getStorage(), validate);
       render(profiles);
-      status.textContent = profiles.length ? 'Profiles saved in this browser only.' : 'No saved profiles in this browser.';
+      status.textContent = profiles.length ? 'Saved profiles are in this browser only.' :
+        builtinByValue.size ? 'Built-in scenes are available; no profiles saved in this browser.' : 'No saved profiles in this browser.';
       return true;
     } catch (error) {
-      render([]); status.textContent = error.message; return false;
+      render([]); status.textContent = builtinByValue.size ? `${error.message} Built-in scenes remain available.` : error.message; return false;
     }
   }
-  selection.addEventListener('change', () => { name.value = selection.value; });
+  selection.addEventListener('change', () => { name.value = builtinByValue.get(selection.value)?.name ?? selection.value; });
   save.addEventListener('click', () => {
     try {
       const profiles = saveLightingProfile(getStorage(), name.value, capture(), validate);
@@ -130,11 +147,12 @@ export function createLightingProfiles(container, {capture, validate, apply, onC
   load.addEventListener('click', () => {
     try {
       const selected = selection.value;
-      const state = loadLightingProfile(getStorage(), selected, validate);
+      const state = builtinByValue.has(selected) ? checkedState(builtinByValue.get(selected).state, validate) :
+        loadLightingProfile(getStorage(), selected, validate);
       // The owner's apply commits the fully validated state atomically.
       apply(state);
-      name.value = selected;
-      status.textContent = `Loaded “${selected}”.`;
+      name.value = builtinByValue.get(selected)?.name ?? selected;
+      status.textContent = `Loaded “${name.value}”.`;
       if (onChange) onChange(state);
     } catch (error) { status.textContent = `Profile load failed: ${error.message}`; }
   });
@@ -209,7 +227,7 @@ export function createLightingProfiles(container, {capture, validate, apply, onC
 
 // Room is a derived Phong view of the exposure profile. Each override names a
 // real profile leaf; array items with identities use their IDs, never positions.
-const ROOM_ROOTS = ['controls','poses','backdrops','table','scale','gobos','fixtureSizes','lightTools','lightStands','shopLights'];
+const ROOM_ROOTS = ['controls','poses','backdrops','table','scale','gobos','fixtureSizes','lightTools','lightStands','shopLights','opticsStation'];
 const copyProfile = value => JSON.parse(JSON.stringify(value));
 export function roomSettingLeaves(profile) {
   const leaves=[];

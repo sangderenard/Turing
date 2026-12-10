@@ -1,5 +1,6 @@
 // Photography furniture, separate from the saved subject and particle course.
 import {validateRelief} from './marble_relief.js';
+import {materialLabel as materialFeatureLabel} from "./marble_material_labels.js";
 export const TABLE_FLOOR_DROP = 3;
 export const TABLE_TOP_Y = -1;
 export const TABLE_THICKNESS = 0.12;
@@ -110,7 +111,7 @@ export function createStudioTableControls(container, materialNames, onChange, va
   const material = doc.createElement("select"); material.id = "studio-table-material";
   for (const name of [...materialNames].sort()) {
     const option = doc.createElement("option"); option.value = name;
-    option.textContent = name === "marble_milk_glass" ? "Milk glass (default)" : name.replaceAll("_", " ");
+    option.textContent = name === "marble_milk_glass" ? `${materialFeatureLabel(name)} (default)` : materialFeatureLabel(name);
     material.append(option);
   }
   materialLabel.append(material);
@@ -119,7 +120,7 @@ export function createStudioTableControls(container, materialNames, onChange, va
   skirt.type="checkbox";skirt.id="studio-table-skirt-enabled";skirtLabel.append(skirt," Fabric skirt around all four sides");
   const skirtMaterialLabel=doc.createElement("label"),skirtMaterial=doc.createElement("select");
   skirtMaterial.id="studio-table-skirt-material";skirtMaterialLabel.append("Skirt material (both sides)",skirtMaterial);
-  for(const name of [...materialNames].sort()){const option=doc.createElement("option");option.value=name;option.textContent=name==="black_felt"?"Black felt (default)":name.replaceAll("_"," ");skirtMaterial.append(option);}
+  for(const name of [...materialNames].sort()){const option=doc.createElement("option");option.value=name;option.textContent=name==="black_felt"?`${materialFeatureLabel(name)} (default)`:materialFeatureLabel(name);skirtMaterial.append(option);}
   container.append(skirtLabel,skirtMaterialLabel);
   const dimensionInputs = {};
   const status = doc.createElement("output"); status.className = "wide";

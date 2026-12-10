@@ -433,6 +433,12 @@ def constant_rational(name: str, digits: int = 64) -> Fraction:
         return (2 * _atanh_rational(
                     Fraction(3, 7), _series_order(Fraction(3, 7), digits)
                 ) + 2 * constant_rational("ln2", digits))
+    if name == "ln4_3":
+        # ln(4/3) = 2*atanh(1/7): the restore of log's 3/4 scaling
+        # (WideExpansionEmitter._log_one_limb). 1/7 gains 1.7 digits a term.
+        return 2 * _atanh_rational(
+            Fraction(1, 7), _series_order(Fraction(1, 7), digits)
+        )
     raise KeyError(f"no derivation for constant {name!r}")
 
 
@@ -813,8 +819,12 @@ def materialise(name: str, order: int):
     if structure in ("odd", "factored"):
         body = sympy.Symbol("z") * body
 
+    # Two proven orders can be materialised in one identity book while the
+    # precision planner tries widths. They are distinct programs: exp orders
+    # 38 and 22 posted different output ids under the same exp_core row.
+    core_name = f"{name}_core_order{order}"
     compiled = compile_sympy_equations(
-        [sympy.Eq(sympy.Symbol("y"), body)], name=f"{name}_core",
+        [sympy.Eq(sympy.Symbol("y"), body)], name=core_name,
     )
     statements, needs_math = materialize_function_body(
         compiled.function, tensor_vocabulary=True,
@@ -832,7 +842,7 @@ def materialise(name: str, order: int):
     parameters = tuple(sorted(loaded - assigned))
 
     function = ast.FunctionDef(
-        name=f"{name}_core",
+        name=core_name,
         args=ast.arguments(
             posonlyargs=[], args=[ast.arg(arg=each) for each in parameters],
             kwonlyargs=[], kw_defaults=[], defaults=[],
@@ -843,8 +853,8 @@ def materialise(name: str, order: int):
         ast.Module(body=[function], type_ignores=[])
     )
     namespace: dict = {}
-    exec(compile(module, f"<{name}_core>", "exec"), namespace)
-    return (namespace[f"{name}_core"], parameters, coefficients,
+    exec(compile(module, f"<{core_name}>", "exec"), namespace)
+    return (namespace[core_name], parameters, coefficients,
             ast.unparse(module))
 
 

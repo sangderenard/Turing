@@ -70,6 +70,9 @@ class FieldSchema:
     # Absent is different from zero, so this is Optional rather than 0.
     initial: Any | None = None
     readonly: bool = False
+    # Elements of ``type_name`` the field holds: a stateful table class's field count (nodus table_object.h). A field
+    # whose type is a C lane storage class is laid out as that table class lays it out.
+    count: int = 1
 
     def with_slot(self, slot: int) -> "FieldSchema":
         return replace(self, slot=int(slot))
@@ -340,6 +343,7 @@ def class_schemas_from_process_graph(
 #   base Module
 #   field W float32 0
 #   field b float32 1 readonly
+#   field history float64 2 count 1024
 #   method forward abstract_tensor.matmul 1
 
 SCHEMA_TEXT_VERSION = "1"
@@ -362,6 +366,8 @@ def serialize_schema_text(schema: "ClassSchema") -> str:
         lines.append(f"base {base}")
     for member in laid_out.fields:
         record = f"field {member.name} {member.type_name} {int(member.slot or 0)}"
+        if int(member.count) != 1:
+            record += f" count {int(member.count)}"
         if member.readonly:
             record += " readonly"
         lines.append(record)
@@ -413,12 +419,19 @@ def parse_schema_text(text: str) -> "ClassSchema":
                 raise ValueError(f"schema line {number}: field needs a name and a type")
             slot = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else None
             flags = parts[4:] if slot is not None else parts[3:]
-            unknown = [f for f in flags if f != "readonly"]
-            if unknown:
-                raise ValueError(f"schema line {number}: unknown field flag {unknown[0]}")
+            elements, readonly, k = 1, False, 0
+            while k < len(flags):
+                if flags[k] == "readonly":
+                    readonly = True
+                elif flags[k] == "count" and k + 1 < len(flags) and flags[k + 1].isdigit() and int(flags[k + 1]) > 0:
+                    elements = int(flags[k + 1])
+                    k += 1
+                else:
+                    raise ValueError(f"schema line {number}: unknown field flag {flags[k]}")
+                k += 1
             fields.append(FieldSchema(
                 name=parts[1], type_name=parts[2], slot=slot,
-                readonly="readonly" in flags,
+                readonly=readonly, count=elements,
             ))
         elif record == "method":
             if len(parts) < 3:

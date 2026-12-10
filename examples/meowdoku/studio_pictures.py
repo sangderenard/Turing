@@ -91,7 +91,7 @@ class NodusComputeRequests:
     PhotoJobs remains the photo-specific GPU admission/lifecycle owner.
     """
 
-    def __init__(self, *, port, prefix, products, store_dir, photo_jobs, saved_objects_for, claim,
+    def __init__(self, *, port, prefix, products, store_dir, photo_jobs, saved_objects_for, claim, obj_assets=None,
                  host_id=7101, engine_id=7102, nodus_tools=adapter.DEFAULT_NODUS_TOOLS, connect=None, log=print, operations=None, registry=None):
         if not isinstance(port, int) or not 0 < port < 65536 or not isinstance(prefix, str) or not prefix:
             raise ValueError("a Studio Nodus port and prefix are required")
@@ -100,6 +100,8 @@ class NodusComputeRequests:
         declared = {
             "studio.ray-photo": ComputeOperation("photo_submit", lambda args: self._studio_request(args, "ray-payload"), products.build, self._photo_commit),
             "studio.scene": ComputeOperation("photo_submit", lambda args: self._studio_request(args, "scene"), products.build, self._product_commit),
+            # The page's own Phong draw from the same settings, as a PNG product; no ray job.
+            "studio.phong": ComputeOperation("photo_submit", lambda args: self._studio_request(args, "phong"), products.build, self._phong_commit),
             "studio.scene-physics": ComputeOperation("photo_submit", self._physics_request,
                                                       studio_scene_operation.build_scene_request, self._physics_commit),
         }
@@ -109,6 +111,7 @@ class NodusComputeRequests:
             declared[name] = operation
         self.operations = MappingProxyType(declared)
         self.photo_jobs, self.saved_objects_for, self.claim = photo_jobs, saved_objects_for, claim
+        self.obj_assets = obj_assets    # the account OBJ library (obj_assets.Store); None: OBJ subjects refused
         self.host_id, self.engine_id, self.log = int(host_id), int(engine_id), log
         self.native, payload = adapter.nodus_modules(nodus_tools)
         store_dir = Path(store_dir)
@@ -132,16 +135,67 @@ class NodusComputeRequests:
     # ---- the surface the REST handler uses ----------------------------------------------------------------------
     def submit(self, account_id, owners, authorized, body) -> dict:
         """Queue one picture for an authenticated account. ``authorized()`` is rechecked before any side effect."""
-        if not isinstance(body, dict) or set(body) - {"request_id", "settings", "photo"}:
-            raise PictureError("expected request_id and optional settings, photo")
-        request = self._studio_request({key: body[key] for key in ("settings", "photo") if key in body}, "ray-payload")
-        return self._enqueue(account_id, owners, authorized, body.get("request_id"), request, "studio.ray-photo", False)
+        if not isinstance(body, dict) or set(body) - {"request_id", "settings", "photo", "phong"}:
+            raise PictureError("expected request_id and optional settings, photo or phong")
+        # phong: the page's Phong draw of the same settings, a PNG; otherwise the ray-traced photo job.
+        operation = "phong" if "phong" in body else "ray-payload"
+        request = self._studio_request({key: body[key] for key in ("settings", "photo", "phong") if key in body}, operation)
+        request = self._with_machine_page(self._with_obj_assets(account_id, request))
+        return self._enqueue(account_id, owners, authorized, body.get("request_id"), request,
+                             "studio.phong" if operation == "phong" else "studio.ray-photo", operation == "phong")
+
+    def _with_obj_assets(self, account_id, request):
+        """An OBJ subject or an imported product-stage scene names its asset by digest; the asset itself comes from the
+        account's OBJ library here, never from the caller (the Studio agent fetches nothing). Visibility is the
+        library's own rule."""
+        settings = request.get("settings") if isinstance(request.get("settings"), dict) else {}
+        design = (settings.get("object") or {}).get("design") if isinstance(settings.get("object"), dict) else None
+        digests = []
+        if isinstance(design, dict) and design.get("base-shape") == "obj":
+            digests.append(design.get("source_asset"))
+        if isinstance(settings.get("scene"), dict):
+            digests.append(settings["scene"].get("source_asset"))
+        if not digests:
+            return request
+        if self.obj_assets is None:
+            raise PictureError("this host has no OBJ library for imported subjects or scenes", 503)
+        from meowdoku.obj_assets import AssetError
+        try:
+            assets = [self.obj_assets.get(digest, account_id) for digest in dict.fromkeys(digests)]
+        except AssetError as error:
+            raise PictureError(str(error), error.status) from error
+        return {**request, "objAssets": assets}
+
+    def _with_machine_page(self, request):
+        """phong.machine_page names the engine_toy machine its scene asset is ({studio_part, yaw_deg?}); its regions
+        come from that machine here, after checking the asset is exactly that machine's OBJ. A caller never supplies
+        regions."""
+        phong = request.get("phong")
+        if not isinstance(phong, dict) or "machine_page" not in phong:
+            return request
+        page = phong["machine_page"]
+        if not isinstance(page, dict) or "regions" in page or not isinstance(page.get("machine"), dict):
+            raise PictureError("machine_page names its machine ({studio_part, yaw_deg}); its regions come from the machine")
+        scene = (request.get("settings") or {}).get("scene") if isinstance(request.get("settings"), dict) else None
+        asset = next((a for a in request.get("objAssets", ()) if isinstance(scene, dict)
+                      and a.get("digest") == scene.get("source_asset")), None)
+        if asset is None:
+            raise PictureError("a machine page photographs a product-stage scene asset")
+        from meowdoku.obj_assets import AssetError, studio_part_regions
+        try:
+            mapped = studio_part_regions(page["machine"], asset["source_sha256"])
+        except AssetError as error:
+            raise PictureError(str(error), error.status) from error
+        rest = {key: value for key, value in page.items() if key != "machine"}
+        return {**request, "phong": {**phong, "machine_page": {**rest, **mapped}}}
 
     def _studio_request(self, arguments, operation):
-        if not isinstance(arguments, dict) or set(arguments) - {"settings", "photo"}:
-            raise PictureError("Studio arguments accept settings and photo only")
+        if not isinstance(arguments, dict) or set(arguments) - {"settings", "photo", "phong"}:
+            raise PictureError("Studio arguments accept settings, photo and phong only")
         if operation == "scene" and "photo" in arguments:
             raise PictureError("scene preparation does not accept photo options")
+        if (operation == "phong") != ("phong" in arguments) or (operation == "phong" and "photo" in arguments):
+            raise PictureError("phong options belong to a Phong picture, and photo options to a ray photo")
         if any(not isinstance(value, dict) for value in arguments.values()):
             raise PictureError("settings and photo must be objects")
         if "settings" not in arguments and self.products.defaults is None:
@@ -173,6 +227,10 @@ class NodusComputeRequests:
         operation = body["operation"]
         self.capability(operation)
         request = self.operations[operation].prepare(body["arguments"])
+        if operation in ("studio.ray-photo", "studio.scene", "studio.phong"):
+            request = self._with_obj_assets(account_id, request)
+        if operation == "studio.phong":
+            request = self._with_machine_page(request)
         return self._enqueue(account_id, owners, authorized, body["request_id"], request, operation, True)
 
     def _enqueue(self, account_id, owners, authorized, request_id, request, operation, compute):
@@ -231,6 +289,15 @@ class NodusComputeRequests:
 
     def product_file(self, account_id, compute_id, name):
         receipt = self.status(account_id, compute_id)
+        if receipt.get("operation") == "studio.phong" and name == "picture.png":
+            product = self.product(account_id, compute_id)
+            return studio_agent.product_bytes({k: v for k, v in product.items() if k != "machine_page"},
+                                              content_type="image/png")
+        if receipt.get("operation") == "studio.phong" and name == "machine_page.json":
+            page = self.product(account_id, compute_id).get("machine_page")
+            if page is None:
+                raise PictureError("this picture is not a machine page", 404)
+            return json.dumps(page, allow_nan=False).encode("utf-8")
         if receipt.get("operation") != "studio.scene-physics":
             raise PictureError("compiled Studio file not found", 404)
         product = self.product(account_id, compute_id)
@@ -254,17 +321,29 @@ class NodusComputeRequests:
                 "sha256": receipt["files"][manifest]["sha256"],
                 "content_type": "application/json"}
 
-    def _product_commit(self, entry, product):
+    def _product_commit(self, entry, product, extra=None):
         # Reuse Studio's exact bounded blob envelope; no ray job is implied.
         studio_agent.product_bytes(product)
+        stored = {**product, **(extra or {})}
         directory = self.product_directory / str(entry.account_id)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / (entry.id + ".json")
         temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(product, allow_nan=False), encoding="utf-8")
+        temporary.write_text(json.dumps(stored, allow_nan=False), encoding="utf-8")
         temporary.replace(path)
         return {"product_url": "/api/compute/requests/" + entry.id + "/product",
                 "sha256": product["sha256"], "content_type": product["content_type"]}
+
+    def _phong_commit(self, entry, product):
+        # A machine page carries its layout beside the PNG envelope; the stored product keeps both.
+        page = product.get("machine_page")
+        envelope = {k: v for k, v in product.items() if k != "machine_page"}
+        studio_agent.product_bytes(envelope, content_type="image/png")
+        result = self._product_commit(entry, envelope, extra=None if page is None else {"machine_page": page})
+        result = {**result, "picture_url": "/api/compute/requests/" + entry.id + "/files/picture.png"}
+        if page is not None:
+            result["machine_page_url"] = "/api/compute/requests/" + entry.id + "/files/machine_page.json"
+        return result
 
     def _photo_commit(self, entry, product):
         job = studio_agent.commit_studio_ray(product, authorize=entry.authorized, photo_jobs=self.photo_jobs,

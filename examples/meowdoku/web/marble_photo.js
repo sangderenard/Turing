@@ -42,8 +42,8 @@ export async function recordStudioExposureFrames({sample, initialFixture, durati
     throw new RangeError("Exposure substeps must give a tick of at most 0.1 s and total at most 216000.");
   let previousGeometry=JSON.stringify([initialFixture.vertices,initialFixture.material_ids]);
   const frames=[];
-  const capture=t=>{
-    const fixture=sample();
+  const capture=async(t,provided=null)=>{
+    const fixture=provided??await sample();
     if (!fixture) throw new Error("Studio did not provide a scene at the exposure tick.");
     const geometry=JSON.stringify([fixture.vertices,fixture.material_ids]);
     const key=JSON.stringify([geometry,fixture.pbr,fixture.emitter_profiles]);
@@ -54,24 +54,15 @@ export async function recordStudioExposureFrames({sample, initialFixture, durati
       ...(changedGeometry?{vertices:fixture.vertices,material_ids:fixture.material_ids}:{})});
     previousGeometry=geometry;
   };
-  capture(0);
-  let nextTick=0;
-  await new Promise((resolve,reject)=>{
-    const step=()=>{
-      if(canceled()){reject(new Error("Exposure capture canceled"));return;}
-      try {
-        // One completed Studio display tick advances one contracted exposure
-        // substep. A slow frame slows model time; no wall-clock catch-up drops
-        // intermediate light states or skips the sensor's frame queue.
-        if(nextTick+1<substeps)capture((nextTick+1)*duration/substeps);
-        nextTick++;
-      } catch(error){reject(error);return;}
-      const elapsed=Math.min(duration,nextTick*duration/substeps);
-      progress(elapsed,duration);
-      if(nextTick>=substeps)resolve();else nextFrame(step);
-    };
-    nextFrame(step);
-  });
+  await capture(0,initialFixture);
+  for(let tick=1;tick<=substeps;tick++){
+    // One completed Studio display tick advances one contracted exposure
+    // substep. Await the current electrical scene before recording its rays.
+    await new Promise(resolve=>nextFrame(resolve));
+    if(canceled())throw new Error("Exposure capture canceled");
+    if(tick<substeps)await capture(tick*duration/substeps);
+    progress(Math.min(duration,tick*duration/substeps),duration);
+  }
   return frames.map((frame,i)=>({t0:frame.t0,t1:i+1<frames.length?frames[i+1].t0:duration,
     pbr:frame.pbr,emitter_profiles:frame.emitter_profiles,
     ...(frame.vertices?{vertices:frame.vertices,material_ids:frame.material_ids}:{})}));
@@ -207,16 +198,28 @@ export function studioPointToWorld(viewPos, yaw, pitch, distance) {
   return OBJECT_CENTER.map((v, i) => v + scale * [xw, y1, zw][i]);
 }
 
+export function studioFixtureWithEmissiveIds(fixtures) {
+  if(!fixtures)return fixtures;
+  return {...fixtures,emissive_material_ids:[...new Set([
+    ...Array.from({length:STUDIO_LIGHTS.length},(_,i)=>i),
+    ...(fixtures.emitter_profiles?.records??[]).map(record=>record.material),
+    ...(fixtures.shop_material_ids??[])])]};
+}
+
 export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if (!options.objectSnapshot && !hexDigest.test(objectDigest)) throw new Error("save or load this design before exposing a photo");
   const policy = geometryPolicy(options);
   const faces = [...geometry.interior, ...geometry.glass];
   const config = {
     object_digest: objectDigest,
+    ...(options.opticalModelId ? {optical_model_id: options.opticalModelId} : {}),
+    ...(options.pointModelId ? {point_model_id: options.pointModelId} : {}),
     exposure_seconds: options.seconds ?? 30,
     exposure_substeps: options.exposureSubsteps ?? Math.ceil((options.seconds ?? 30)*60),
     oversampling: options.oversampling ?? 1,
     orbit_frames: options.orbitFrames ?? 1,
+    // The registered calibration mode this exposure serves (/api/marble_photo/calibration_modes).
+    ...(options.calibrationMode ? {calibration_mode: options.calibrationMode} : {}),
     transport: options.transport ?? "fixed:3",
     gamma: options.gamma ?? 1.0,
     max_bounces: options.maxBounces ?? 4,
@@ -225,6 +228,9 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
     sphere_coverage: policy.sphereCoverage,
     scale_m: 0.025,
     object_center_m: options.object_center_m ?? OBJECT_CENTER,
+    ...(options.object_rotation ? {object_rotation: options.object_rotation} : {}),
+    ...(options.gimbal_pose ? {gimbal_pose: options.gimbal_pose} : {}),
+    ...(options.sourcePose ? {source_pose: structuredClone(options.sourcePose)} : {}),
     camera: {
       resolution: options.resolution ?? 256,
       eye_m: [0, 0, 0.07], target_m: [0, 0, 0.18],
@@ -237,8 +243,10 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if(typeof config.camera_visible!=='boolean')throw new RangeError('Camera visibility must be boolean.');
   if (options.exposureIso !== undefined || options.highlightClipPercent !== undefined) {
     config.exposure_iso=options.exposureIso??100;
-    config.highlight_clip_percent=options.highlightClipPercent??25;
+    config.highlight_clip_percent=options.highlightClipPercent??0;
   }
+  if ((options.cameraEstimator==='native-t5'||options.live) && options.participatingMedium !== undefined)
+    config.participating_medium=structuredClone(options.participatingMedium);
   if (!Number.isFinite(config.exposure_seconds) || config.exposure_seconds<.1 || config.exposure_seconds>3600 ||
       !Number.isInteger(config.exposure_substeps) || config.exposure_substeps<Math.ceil(config.exposure_seconds*10-1e-9) ||
       config.exposure_substeps>216000) throw new RangeError("Exposure substeps must give dt <= 0.1 s and total at most 216000.");
@@ -386,6 +394,14 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if (options.cameraTriggerGraph !== undefined) config.camera_trigger_graph = structuredClone(options.cameraTriggerGraph);
   if (options.cameraTriggerGenerators !== undefined) config.camera_trigger_generators = structuredClone(options.cameraTriggerGenerators);
   if (options.cameraTriggerTiming !== undefined) config.camera_trigger_timing = structuredClone(options.cameraTriggerTiming);
+  if (options.cameraEstimator !== undefined) {
+    if (options.cameraEstimator !== 'native-t5' || config.transport !== 'fixed:3' ||
+        !config.surface_transport || !config.fixtures || tiled || config.orbit_frames !== 1 ||
+        options.cameraPoses || options.sensorLanes || options.live || options.clientIntersections ||
+        options.receiveLightField || config.bounce_mode !== 'manual')
+      throw new RangeError('Exact bench optics need corrected RGB transport, manual bounce depth and one untiled camera.');
+    config.camera_estimator = 'native-t5';
+  }
   const json = encoder.encode(JSON.stringify(config));
   const n = faces.length;
   const buffer = new ArrayBuffer(16 + json.length + 76 * n);
@@ -411,7 +427,9 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   return buffer;
 }
 
-export function createMarblePhoto(doc = document, currentCamera = null, prepareExposure = null, fieldView = null, exposureClock = null, cameraTriggerGraph = null, cameraTriggerGenerators = null) {
+// Transient upload answers: the server is busy, restarting or timed the request out.
+export const PHOTO_TRANSIENT_STATUS = Object.freeze([408, 429, 502, 503, 504]);
+export function createMarblePhoto(doc = document, currentCamera = null, prepareExposure = null, fieldView = null, exposureClock = null, cameraTriggerGraph = null, cameraTriggerGenerators = null, resolveElectrical = null) {
   const $ = (id) => doc.getElementById(id);
   const lensControls = createStudioLensControls(doc);
   const participation = createPhotoParticipation(doc);
@@ -434,8 +452,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
   const autoSnapshot = () => typeof prepareExposure === "function" && snapshotToggle?.checked;
   let starting = false;
   let recordingCancel = null;
-  const hdrObservers = new Set();
-  const completedHdr = () => {
+  const hdrObservers = new Map();
+  const completedHdr = ({allowMinimized = false} = {}) => {
     const finalSelected = state.selectedFrame === null || state.frames.some(frame =>
       frame.index === state.selectedFrame && frame.hdr && frame.hdr === state.previewHdr);
     const shown = state.displayedPhoto;
@@ -443,14 +461,15 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
         !state.previewHdr || !finalSelected || !state.retouchDigest || state.retouchDigest !== state.lastDigest ||
         state.retouchDebounce || state.retouchPending || state.retouchInFlight || state.retouchError ||
         !shown || shown.digest !== state.lastDigest || shown.hdr !== state.previewHdr ||
-        shown.selectedFrame !== state.selectedFrame || state.previewMode !== "open" || $("photo-panel").hidden) return null;
+        shown.selectedFrame !== state.selectedFrame ||
+        !(state.previewMode === "open" || (allowMinimized && state.previewMode === "minimized")) || $("photo-panel").hidden) return null;
     return {id:`${state.lastDigest}:${state.previewHdr}`,
       url:`/api/marble_photo/hdr?digest=${state.lastDigest}&name=${encodeURIComponent(state.previewHdr)}`,
       revision:JSON.stringify([state.generation,state.displayToken,state.selectedFrame,state.retouchRevision]),
       complete:true,profiled:true,width:$("photo-image").width,height:$("photo-image").height,params:{...state.retouchParams},
       whiteReference:state.retouchParams.normalization === "manual" ? state.retouchParams.normalization_white : state.displayWhite};
   };
-  const notifyHdr = () => {for (const observer of hdrObservers) observer(completedHdr());};
+  const notifyHdr = () => {for (const [observer,options] of hdrObservers) observer(completedHdr(options));};
   const status = (value) => { $("photo-status").textContent = value; };
   const rodWarning=createRodBundleWarning(doc,'photo-optical-warning');
   const syncRetouchProfile = (value = null) => {
@@ -642,8 +661,9 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ digest: request.digest, ...request.params }),
         });
-        const value = await response.json();
-        if (!response.ok || value.ok !== true) throw new Error(value.error || `retouch HTTP ${response.status}`);
+        let value;
+        try { value = await response.json(); } catch { if (response.ok) throw new Error("retouch answer was not JSON"); value = {}; }
+        if (!response.ok || value?.ok !== true) throw new Error(value?.error || `retouch HTTP ${response.status}`);
         if (currentRetouch(request)) await poll(request.digest, request.generation, request);
       } catch (error) {
         if (currentRetouch(request)) {
@@ -864,9 +884,12 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     const requestNumber = ++state.statusRequest;
     const revision = state.retouchRevision;
     try {
-      const response = await fetch(`/api/marble_photo?digest=${digest}`, { cache: "no-store" });
-      const value = await response.json();
-      if (!response.ok) throw new Error(value.error || `photo status HTTP ${response.status}`);
+      // A status read that hangs is abandoned and the next tick asks again.
+      const response = await fetch(`/api/marble_photo?digest=${digest}`, { cache: "no-store", signal: AbortSignal.timeout(60000) });
+      let value;
+      try { value = await response.json(); } catch { if (response.ok) throw new Error("photo status answer was not JSON"); value = {}; }
+      if (!response.ok) throw new Error(value?.error || `photo status HTTP ${response.status}`);
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("photo status answer was empty");
       if (!current() || requestNumber < state.appliedStatusRequest) return;
       state.appliedStatusRequest = requestNumber;
       void fieldView?.observe(value,digest);
@@ -977,13 +1000,18 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
               `Exposing frame ${(value.frame_index || 0) + 1}/${value.total_frames || 1} on GPU · ${Math.round(value.frame_elapsed_seconds || 0)} s · ${(value.forward_ray_jobs || 0).toLocaleString()} ray jobs`));
       if (value.stale_geometry_slices)
         status(`${$("photo-status").textContent} · ${value.stale_geometry_slices} slice(s) used the previous triangles`);
+      const measured=(value.native_t5_slices??[]).map(slice=>slice.calibrated_boundary).filter(Boolean);
+      if(measured.length){
+        const count=key=>measured.reduce((total,item)=>total+(Number(item[key])||0),0);
+        status(`${$("photo-status").textContent} · measured gimbal model: ${count('mapped_roots')}/${count('shell_hits')} shell rays, ${count('mapped_branches')} exit branches; remaining rays traced through exact glass`);
+      }
       if (value.state === "complete" || value.state === "error" || value.state === "canceled") {
         state.jobDigest = null; stopPolling(); participation.stop(); setButtons(); notifyHdr(); return;
       }
     } catch (error) {
       if (!current()) return;
       if (retouchRequest) throw error;
-      status(state.retouchError || `Photo status unavailable: ${error.message || error}`);
+      status(state.retouchError || `Photo status unavailable (${error.name === "TimeoutError" ? "timed out" : error.message || error}); retrying. The exposure continues on the server.`);
     } finally {
       // An older live read may lose to the one-shot retouch read. It still
       // owns the next polling tick while the exposure remains active.
@@ -1007,12 +1035,17 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     const subjectCenter = scene?.object_center_m ?? OBJECT_CENTER;
     const sceneOptions = $("photo-camera").value === "studio" ? scene :
       {fixtures: scene?.fixtures, lights: scene?.lights, object_center_m: subjectCenter,
+        participatingMedium: scene?.participatingMedium,
+        opticalModelId:scene?.opticalModelId,pointModelId:scene?.pointModelId,
+        sphereCoverage:scene?.sphereCoverage,object_rotation:scene?.object_rotation,
+        gimbal_pose:scene?.gimbal_pose,
         camera: {eye_m: subjectCenter.map((v,i)=>[0,0,.07][i]+(v-OBJECT_CENTER[i])), target_m: subjectCenter}};
     if (state.jobDigest) throw new Error("An exposure is already running. Wait for it to finish or use Cancel exposure.");
     const objectDigest = state.objectDigest;
     const fieldTicket = fieldView?.capture({saved:!snapshotEnabled});
     const options = {
       ...($('ray-surface-transport')?.checked?{surfaceTransport:'studio-pbr-mixture-v1'}:{}),
+      ...($('photo-camera-estimator')?.value==='native-t5'?{cameraEstimator:'native-t5'}:{}),
       receiveLightField:!!fieldTicket,
       ...(fieldTicket?.information?{lightFieldInformation:fieldTicket.information}:{}),
       ...(fieldTicket?{lightFieldStencil:fieldTicket.stencil,lightFieldGridSize:fieldTicket.gridSize}:{}),
@@ -1036,6 +1069,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       ...policy,
       ...sceneOptions,
     };
+    if(resolveElectrical&&options.fixtures)
+      options.fixtures=await resolveElectrical(options.fixtures);
     const routing=cameraTriggerGraph?.();
     if(routing?.edges?.some(edge=>Math.abs(edge.w)>1e-12)){
       options.cameraTriggerGraph=routing;
@@ -1045,8 +1080,9 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
         .filter(material=>receivers.has(`studio:${material}`)).map(material=>({material,
           receiver:`studio:${material}`,frame_gain:true}));
       const shop=options.fixtures.shop_receiver_candidates?.filter(item=>receivers.has(item.receiver))??[];
-      if(triggered.length||shop.length){
-        const byReceiver=new Map([...(options.fixtures.trigger_emitters??[]),...shop,...triggered]
+      const lasers=options.fixtures.optics_receiver_candidates?.filter(item=>receivers.has(item.receiver))??[];
+      if(triggered.length||shop.length||lasers.length){
+        const byReceiver=new Map([...(options.fixtures.trigger_emitters??[]),...shop,...lasers,...triggered]
           .map(item=>[item.receiver,item]));
         options.fixtures={...options.fixtures,trigger_emitters:[...byReceiver.values()]};
       }
@@ -1066,12 +1102,8 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       const prepared = await prepareExposure();
       geometry = prepared.geometry; options.objectSnapshot = prepared.value;
     }
-    if(options.fixtures?.shop_material_ids){
-      options.fixtures={...options.fixtures,emissive_material_ids:[...new Set([
-        ...Array.from({length:STUDIO_LIGHTS.length},(_,i)=>i),
-        ...(options.fixtures.emitter_profiles?.records??[]).map(record=>record.material),
-        ...options.fixtures.shop_material_ids])]};
-    }
+    if(options.fixtures?.shop_material_ids)
+      options.fixtures=studioFixtureWithEmissiveIds(options.fixtures);
     if (options.fixtures?.material_engines && options.fixtures.pbr?.length >= (STUDIO_LIGHTS.length+1)*16 &&
         !options.live && !options.tiled && options.oversampling === 1 &&
         options.width === undefined && options.height === undefined &&
@@ -1083,7 +1115,10 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       try {
         exposureClock?.begin(options.seconds/options.exposureSubsteps);
         options.exposureStateFrames=await recordStudioExposureFrames({
-          sample:()=>currentCamera?.(Boolean(snapshotEnabled),{timedExposure:true})?.fixtures,
+          sample:()=>{
+            const fixture=currentCamera?.(Boolean(snapshotEnabled),{timedExposure:true})?.fixtures;
+            return fixture&&resolveElectrical?resolveElectrical(fixture):fixture;
+          },
           initialFixture:options.fixtures,duration:options.seconds,canceled:()=>canceled,
           substeps:options.exposureSubsteps,
           ...(exposureClock?{nextFrame:exposureClock.nextTick}:{}),
@@ -1096,9 +1131,30 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
     clearFrames();
     showGeometryDiagnostic(doc, null);
     status(`Uploading ${geometry.triangleCount.toLocaleString()} captured triangles…`);
-    const response = await fetch("/api/marble_photo", { method: "POST",
-      headers: { "Content-Type": "application/octet-stream" }, body });
-    const value = await response.json().catch(() => ({}));
+    // The same scene always names the same job, so a repeated upload rejoins it. A failed or
+    // hung upload, or a busy or restarting server, is tried again until it is accepted or
+    // the exposure is canceled.
+    let uploadCanceled = false;
+    recordingCancel = () => { uploadCanceled = true; }; setButtons();
+    let response, value;
+    try {
+      for (let attempt = 1; ; attempt++) {
+        if (uploadCanceled) throw new Error("Exposure upload canceled.");
+        try {
+          response = await fetch("/api/marble_photo", { method: "POST",
+            headers: { "Content-Type": "application/octet-stream" }, body, signal: AbortSignal.timeout(600000) });
+          value = await response.json().catch(() => ({}));
+          if (!PHOTO_TRANSIENT_STATUS.includes(response.status)) break;
+        } catch (error) {
+          if (!(error instanceof TypeError) && error.name !== "TimeoutError" && error.name !== "AbortError") throw error;
+        }
+        if (uploadCanceled) throw new Error("Exposure upload canceled.");
+        const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt - 1, 5));
+        status(`Exposure upload ${response ? `HTTP ${response.status}${typeof value?.error === 'string' ? `: ${value.error}` : ''}` : "timed out or lost its connection"} (attempt ${attempt}); retrying in ${Math.ceil(delay / 1000)} s.`);
+        response = undefined;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    } finally { recordingCancel = null; setButtons(); }
     if (!response.ok) throw new Error(value.error || `photo HTTP ${response.status}`);
     if (!hexDigest.test(value.digest)) throw new Error("photo server returned no digest");
     state.jobDigest = state.lastDigest = value.digest; const generation = ++state.generation;
@@ -1173,7 +1229,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
   }
   return { start, stale, saved, status, sceneChanged:()=>stale(false),
     completedHdr,
-    subscribeCompletedHdr(observer) {hdrObservers.add(observer);observer(completedHdr());return ()=>hdrObservers.delete(observer);},
+    subscribeCompletedHdr(observer, options = {}) {hdrObservers.set(observer,options);observer(completedHdr(options));return ()=>hdrObservers.delete(observer);},
     applySpotAdjustment(proposal, {sourceId,sourceRevision} = {}) {
       const source = completedHdr();
       if (!source || source.id !== sourceId || source.revision !== sourceRevision)
@@ -1186,7 +1242,7 @@ export function createMarblePhoto(doc = document, currentCamera = null, prepareE
       Object.assign(state.retouchParams, proposal.params);
       syncRetouchSliders();queueRetouch(true);
     },
-    applyLensCamera: lensControls.applyCamera, lensFov: lensControls.fov,
+    applyLensCamera: lensControls.applyCamera, lensFov: lensControls.fov, lensFocalLength: lensControls.focalLength, lensProjection: lensControls.projection,
     lensMinimumFocus: lensControls.minimumFocus, focusLensAt: lensControls.focusAt,
     filmResponse: () => filmResponse?.getState() ?? normalizeFilmResponse() };
 }

@@ -1,4 +1,3 @@
-tests/test_abstract_tensor_topological_reducer.py::test_classmethod_receiver_uses_concorded_static_class_identity
 tests/test_callsite_formal_shape_concordance.py::test_constant_array_descriptor_enters_the_value_concordance
 tests/test_callsite_formal_shape_concordance.py::test_dependency_change_invalidates_and_then_reproves_concordance_shape
 tests/test_callsite_formal_shape_concordance.py::test_exact_polymorphic_shape_conflicts_at_current_concordance_depth
@@ -11,7 +10,7 @@ tests/test_callsite_formal_shape_concordance.py::test_specialized_graph_reads_au
 tests/test_control_branch_compartments.py::test_conditional_without_reducer_phi_gets_no_invented_merge
 tests/test_control_branch_compartments.py::test_exact_field_state_phi_suppresses_later_flat_setattr_history
 tests/test_control_branch_compartments.py::test_try_body_membership_is_not_invented_as_a_predicate_guard
-tests/test_loop_carried_producers.py::test_a_carried_value_round_tripped_through_a_call_lowers_and_computes[identity-round-trip-\ndef passthrough(a):\n    return a\n\ndef train(w, epochs):\n    total = passthrough(w)\n    for _ in range(epochs):\n        next_w = passthrough(w)\n        w = next_w\n        total = w\n    return total\n-<lambda>]
+tests/test_loop_carried_producers.py::test_a_carried_value_round_tripped_through_a_call_lowers_and_computes[identity-round-trip-\ndef passthrough(a):\n    return a\n\ndef train(w: float, epochs: int):\n    total = passthrough(w)\n    for _ in range(epochs):\n        next_w = passthrough(w)\n        w = next_w\n        total = w\n    return total\n-<lambda>]
 tests/test_process_graph_function_linking.py::test_alias_application_retains_value_when_resident_is_future_return_phi
 tests/test_process_graph_function_linking.py::test_bound_method_optional_field_presence_survives_default_rebind
 tests/test_process_graph_function_linking.py::test_bound_method_receiver_keeps_optional_field_presence

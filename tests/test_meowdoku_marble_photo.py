@@ -101,6 +101,77 @@ def test_mrp1_matches_saved_geometry_and_pbr(photo_payload):
         photos.decode_upload(wire[:-1], store)
 
 
+def test_native_t5_photo_choice_survives_studio_admission(photo_payload):
+    store, digest, vertices, normals, ids = photo_payload
+    pbr = [0.] * 16
+    pbr[3] = pbr[7] = 1.
+    fixture = {'vertices': [0., 0., .2, .01, 0., .2, 0., .01, .2],
+               'material_ids': [0], 'pbr': pbr}
+    options = dict(transport='fixed:3', bounce_mode='manual',
+                   surface_transport='studio-pbr-mixture-v1',
+                   fixtures=fixture, camera_estimator='native-t5')
+    admitted = photos.decode_upload(
+        _wire(digest, vertices, normals, ids, **options), store)[3]
+    assert admitted['camera_estimator'] == 'native-t5'
+    source_pose = {'schema': 'studio-source-pose-v1',
+                   'lighting_poses': {'version': 1, 'poses': [
+                       {'id': 'table-left'}, {'id': 'table-right'}]},
+                   'optics_station': {'version': 1, 'bench': False, 'parts': [
+                       {'id': 'subject-gimbal', 'part': 'gimbal-mount', 'enabled': True,
+                        'jointYaw': 20, 'jointPitch': 0}]}}
+    with_pose = photos.decode_upload(
+        _wire(digest, vertices, normals, ids, **{**options,
+              'gimbal_pose': {'yawDegrees': 20, 'pitchDegrees': 0},
+              'source_pose': source_pose}), store)[3]
+    assert with_pose['source_pose'] == source_pose
+    with pytest.raises(photos.PhotoError, match='angles disagree'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids, **{**options,
+                  'gimbal_pose': {'yawDegrees': 0, 'pitchDegrees': 0},
+                  'source_pose': source_pose}), store)
+    with pytest.raises(photos.PhotoError, match='source_pose needs'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids,
+                  **{**options, 'source_pose': source_pose}), store)
+    medium = {'schema': 'studio.participating-medium.v1',
+              'sigma_t_m_inv': .5, 'bounds_m': [[-.5, -.5, -.5], [.5, .5, .5]],
+              'single_scattering_albedo': .8, 'asymmetry_g': .2,
+              'kernel_radius_m': .04}
+    with_medium = photos.decode_upload(
+        _wire(digest, vertices, normals, ids,
+              **{**options, 'participating_medium': medium}), store)[3]
+    assert with_medium['participating_medium'] == medium
+    for bad in ({**medium, 'bounds_m': [[0, 0, 0], [0, 1, 1]]},
+                {**medium, 'single_scattering_albedo': 2},
+                {**medium, 'bounds_m': [[False, 0, 0], [True, 1, 1]]},
+                {**medium, 'sigma_t_m_inv': True}):
+        with pytest.raises(photos.PhotoError):
+            photos.decode_upload(
+                _wire(digest, vertices, normals, ids,
+                      **{**options, 'participating_medium': bad}), store)
+    with pytest.raises(photos.PhotoError, match='invalid participating_medium schema'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids,
+                  **{**options, 'participating_medium': {**medium, 'typo': 1}}), store)
+    with pytest.raises(photos.PhotoError, match='requires a native T5'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids,
+                  **{**{key: value for key, value in options.items()
+                       if key != 'camera_estimator'},
+                     'participating_medium': medium}), store)
+    for changes in ({'bounce_mode': 'auto'}, {'transport': 'fixed:1'},
+                    {'orbit_frames': 8}):
+        with pytest.raises(photos.PhotoError):
+            photos.decode_upload(
+                _wire(digest, vertices, normals, ids, **{**options, **changes}),
+                store)
+    without_surface = {key: value for key, value in options.items()
+                       if key != 'surface_transport'}
+    with pytest.raises(photos.PhotoError, match='native T5 camera'):
+        photos.decode_upload(
+            _wire(digest, vertices, normals, ids, **without_surface), store)
+
+
 def test_timed_studio_light_frames_keep_one_scene_and_contiguous_shutter(photo_payload):
     store,digest,vertices,normals,ids=photo_payload
     base=[0.0]*16;base[3]=1.0;base[7]=1.0
@@ -222,6 +293,81 @@ def test_timed_shop_trigger_metadata_keeps_named_source_identity(photo_payload):
     with pytest.raises(photos.PhotoError,match='trigger emitter'):
         photos.decode_upload(_wire(digest,vertices,normals,ids,transport='fixed:3',
             exposure_seconds=2,fixtures=bad,exposure_state_frames=frames),store)
+
+
+def test_timed_trigger_accepts_every_trigger_grid_receiver(photo_payload):
+    # The grid's receivers (marble_studio.js getReceivers): a Shop burst with its
+    # own gain, and a Studio light and an optics-station laser at frame gain.
+    store,digest,vertices,normals,ids=photo_payload
+    sys.path.insert(0,str(ROOT.parent/'spectral-analyzer'))
+    from camera_designer.studio_named_emitters import named_emitter
+    keys=('fluorescent_cool_white','led_cool_white','laser_532nm_green')
+    pbr=[0.0]*48
+    for m in range(3):pbr[16*m+3]=pbr[16*m+7]=1.0
+    records=[{'material':m,'profile':key,'revision':named_emitter(key)[0]['revision'],
+              'gain':1.0,'filter':[1,1,1] if m<2 else None} for m,key in enumerate(keys)]
+    triggers=[{'material':0,'receiver':'shop:bench-a','gain':20.0},
+              {'material':1,'receiver':'studio:3','frame_gain':True},
+              {'material':2,'receiver':'laser:p2','frame_gain':True}]
+    fixture={'vertices':[0,0,.2,.01,0,.2,0,.01,.2]*3,'material_ids':[0,1,2],
+             'pbr':pbr,'emissive_material_ids':[0,1,2],'shop_material_ids':[0],
+             'trigger_emitters':triggers,'emitter_profiles':{'version':1,'records':records}}
+    frames=[{'t0':0,'t1':2,'pbr':pbr,'emitter_profiles':fixture['emitter_profiles']}]
+    decode=lambda fixtures:photos.decode_upload(_wire(digest,vertices,normals,ids,transport='fixed:3',
+        exposure_seconds=2,fixtures=fixtures,exposure_state_frames=frames),store)[3]
+    assert decode(fixture)['fixtures']['trigger_emitters']==triggers
+    for bad in ({'material':2,'receiver':'shop:p2','gain':1.0},          # a Shop receiver on a laser row
+                {'material':0,'receiver':'laser:p2','frame_gain':True},  # a laser on the Shop cutoff row
+                {'material':2,'receiver':'laser:P2','frame_gain':True},  # not a station ID
+                {'material':2,'receiver':'laser:p2','frame_gain':False}):
+        with pytest.raises(photos.PhotoError,match='trigger emitter'):
+            decode({**fixture,'trigger_emitters':[triggers[1],bad]})
+
+
+def test_optical_elements_keep_exact_engine_toy_declarations(photo_payload):
+    store, digest, vertices, normals, ids = photo_payload
+    engine_toy = ROOT.parent / "engine_toy"
+    sys.path.append(str(engine_toy))
+    from studio_parts import studio_part_catalog
+
+    entry = next(part for part in studio_part_catalog()["parts"]
+                 if part["key"] == "optical-housing/plano-convex-f100")
+    frame = {"origin_m": [0.0, 0.0, 0.18],
+             "rotation": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}
+    laser = next(part for part in studio_part_catalog()["parts"]
+                 if part["key"] == "laser-module/laser_633nm_HeNe")
+    sensor = next(part for part in studio_part_catalog()["parts"]
+                  if part["key"] == "sensor-card")
+    declarations = [
+        {"part": part_id, "catalogue": part["key"], "body": body["identity"],
+         "kind": kind, "frame": frame, "declaration": body[kind]}
+        for part_id, part in (("p1", entry), ("p2", laser), ("p3", sensor))
+        for body in part["bodies"]
+        for kind in ("optic", "apertures", "context_spheres", "emitter", "screen", "sensor")
+        if kind in body
+    ]
+    pbr = [0.0] * 16
+    pbr[3] = pbr[7] = 1.0
+    fixture = {"vertices": [0, 0, .2, .01, 0, .2, 0, .01, .2],
+               "material_ids": [0], "pbr": pbr,
+               "optical_elements": declarations}
+    def decode(items):
+        return photos.decode_upload(_wire(
+            digest, vertices, normals, ids, fixtures={**fixture,
+                "optical_elements": items}), store)[3]["fixtures"]["optical_elements"]
+    assert decode(declarations) == declarations
+    altered = [dict(item) for item in declarations]
+    altered[0]["declaration"] = {"form": "invented"}
+    with pytest.raises(photos.PhotoError, match="differs from the engine_toy part"):
+        decode(altered)
+    with pytest.raises(photos.PhotoError, match="incomplete engine_toy"):
+        decode([item for item in declarations
+                if not (item["part"] == "p1" and item["kind"] == "optic")])
+    crooked = [dict(item, frame={**frame, "rotation":
+                [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]})
+               for item in declarations]
+    with pytest.raises(photos.PhotoError, match="proper rigid frame"):
+        decode(crooked)
 
 
 class _FakeProcess:

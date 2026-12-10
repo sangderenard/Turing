@@ -97,8 +97,10 @@ globalThis.livingDataStaticHost = Object.freeze({
     const response=await fetch('/api/living-data/dm/worlds/'+world_id+'/host',{
       method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({action:'scene',host_token,scene})});
-    const result=await response.json();
-    if(!response.ok)throw Error(result.error||'Scene admission failed');
+    let result;
+    try{result=await response.json();}
+    catch{if(response.ok)throw Error('Scene admission answer was unreadable');result={};}
+    if(!response.ok)throw Error(result?.error||'Scene admission failed ('+response.status+')');
     livingDataStaticCheckPinned();
     return result;
   },
@@ -110,8 +112,10 @@ globalThis.livingDataStaticHost = Object.freeze({
     const call=async(path,body)=>{
       const response=await fetch(path,{method:'POST',credentials:'same-origin',
         headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-      const value=await response.json();
-      if(!response.ok)throw Error(path+' '+response.status+' '+(value.error||''));
+      let value;
+      try{value=await response.json();}
+      catch{if(response.ok)throw Error(path+' answer was unreadable');value={};}
+      if(!response.ok)throw Error(path+' '+response.status+' '+(value?.error||''));
       return value;};
     const snapshot=this.snapshot(), base='/api/living-data/dm/worlds';
     const attached=await call(base,{map:snapshot.map,source_sha256:snapshot.source_sha256,

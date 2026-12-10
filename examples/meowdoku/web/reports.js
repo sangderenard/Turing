@@ -7,7 +7,10 @@
   async function call(path, body) {
     const response = await fetch(path, {credentials: 'same-origin', cache: 'no-store',
       ...(body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})});
-    const value = await response.json();
+    // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
+    let value;
+    try { value = await response.json(); }
+    catch { if (response.ok) throw new Error('The server sent an unreadable answer. Refresh and try again.'); value = {}; }
     if (!response.ok) throw new Error(value.error || `Request failed (${response.status})`);
     return value;
   }
@@ -100,6 +103,13 @@
       const identity = await call('/api/whoami');
       $('scope').querySelector('[value="all"]').hidden = identity.role !== 'admin';
     } catch (error) { status(error.message); }
+    // "My reports" and "My group spaces" read /api/reports?scope=mine|shared, which needs an account: a signed-out
+    // visitor is offered the public list only.
+    for (const value of ['mine', 'shared']) {
+      const option = $('scope').querySelector(`[value="${value}"]`);
+      option.hidden = !account; option.disabled = !account;
+    }
+    if (!account && $('scope').value !== 'public') $('scope').value = 'public';
     await listing(); if (location.hash) await detail(location.hash.slice(1));
   })();
 })();

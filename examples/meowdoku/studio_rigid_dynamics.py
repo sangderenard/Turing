@@ -2,7 +2,9 @@
 
 The caller supplies contact points on the authored hull and their scene normals.
 This law advances one pose per body.  It never advances hull vertices separately:
-each point's lever arm contributes to the same linear/angular impulse solve.
+each contact point writes a force at its lever arm through the fountain's contact
+law (``fountain3d.point_contact``); the forces and torques sum, and one integrator
+step integrates them.  No contact changes a velocity or a position on the spot.
 All arithmetic below is AbstractTensor arithmetic and can be lowered by Turing.
 """
 
@@ -11,8 +13,29 @@ from __future__ import annotations
 from src.common.tensors import AbstractTensor
 
 
+#: What the contact law needs beyond friction and restitution, as named columns of a Studio law.  EVERY scaling constant the law uses is one
+#: of them and is required: a Studio law has no built-in value for any (the fountain's are board-unit constants of its own law).
+#: ``contact_frequency`` (rad/s) is the spring, ``omega`` in ``kn = omega^2 m_eff``; ``body_radius`` the body's radius (rolling contact, the
+#: Hertz and adhesion ranges); ``contact_hertz`` and ``contact_cohesion`` the two blends (0 switches each off); the rest are
+#: ``fountain3d.ContactScales``, in the same order.
+CONTACT_SCALE_NAMES = ("contact_slip_speed", "contact_spin_reference", "contact_hertz_reference", "contact_cohesion_range",
+                       "contact_friction_share", "contact_cohesion_gravity")
+#: ``physics_scale`` is the OPTIONAL PHYSICS SCALE of a Studio subject (1 = none): the physical world is that many times the Studio's
+#: lengths, so a big world's motion can be staged in the small space the lights and camera work in.  See ``rigid_force_step``.
+CONTACT_NAMES = ("contact_frequency", "rolling_resistance", "body_radius", "contact_hertz", "contact_cohesion") + CONTACT_SCALE_NAMES + (
+    "physics_scale",)
+
+
+def contact_arguments(a):
+    """The keyword arguments of ``rigid_force_step`` that a Studio law's named columns ``a`` hold (all of ``CONTACT_NAMES``)."""
+    from meowdoku.fountain3d import ContactScales
+    return {"contact_frequency": a["contact_frequency"], "rolling_resistance": a["rolling_resistance"], "contact_radius": a["body_radius"],
+            "hertz": a["contact_hertz"], "cohesion": a["contact_cohesion"],
+            "scales": ContactScales(*(a[name] for name in CONTACT_SCALE_NAMES)), "physics_scale": a["physics_scale"]}
+
+
 class RigidContactProgram:
-    """Batched rigid solve stage using the Studio compiler's named-column ABI.
+    """Batched rigid step stage using the Studio compiler's named-column ABI.
 
     Contact columns must be refreshed by the collision stage at each physics
     step. The body pose and all material/mass columns are owned by the caller's
@@ -20,18 +43,18 @@ class RigidContactProgram:
     """
     state_names = ("x", "y", "z", "qx", "qy", "qz", "qw",
                    "vx", "vy", "vz", "wx", "wy", "wz")
-    constant_names = ("inverse_mass",) + tuple(f"inverse_inertia_{i}{j}" for i in range(3) for j in range(3)) + ("friction", "restitution")
+    constant_names = (("inverse_mass",) + tuple(f"inverse_inertia_{i}{j}" for i in range(3) for j in range(3))
+                      + ("friction", "restitution") + CONTACT_NAMES)
     uniform_names = ("grav_x", "grav_y", "grav_z")
     runtime_input_names = uniform_names
     iota_names = ()
     diagnostic_names = ()
     output_names = tuple(f"{name}_next" for name in state_names)
 
-    def __init__(self, contact_count=4, *, iterations=4):
+    def __init__(self, contact_count=4):
         if type(contact_count) is not int or not 1 <= contact_count <= 8:
-            raise ValueError("rigid solve requires 1..8 manifold slots")
+            raise ValueError("rigid step requires 1..8 manifold slots")
         self.contact_count = contact_count
-        self.iterations = iterations
         self.dynamic_input_names = tuple(f"contact_{slot}_{name}" for slot in range(contact_count)
             for name in ("x", "y", "z", "nx", "ny", "nz", "depth", "active"))
         self.input_names = self.dynamic_input_names
@@ -45,12 +68,12 @@ class RigidContactProgram:
             contacts = tuple((tuple(a[f"contact_{s}_{k}"] for k in ("x", "y", "z")),
                 tuple(a[f"contact_{s}_{k}"] for k in ("nx", "ny", "nz")),
                 a[f"contact_{s}_depth"], a[f"contact_{s}_active"]) for s in range(self.contact_count))
-            result = rigid_contact_step(tuple(a[k] for k in ("x", "y", "z")),
+            result = rigid_force_step(tuple(a[k] for k in ("x", "y", "z")),
                 tuple(a[k] for k in ("qx", "qy", "qz", "qw")),
                 tuple(a[k] for k in ("vx", "vy", "vz")), tuple(a[k] for k in ("wx", "wy", "wz")),
                 a["inverse_mass"], tuple(tuple(a[f"inverse_inertia_{i}{j}"] for j in range(3)) for i in range(3)),
                 contacts, dt=dt, gravity=tuple(a[k] for k in self.uniform_names),
-                friction=a["friction"], restitution=a["restitution"], iterations=self.iterations)
+                friction=a["friction"], restitution=a["restitution"], **contact_arguments(a))
             return tuple(component for vector in result for component in vector)
         return step
 
@@ -159,100 +182,65 @@ def hull_plane_contacts(position, orientation, vertices, normal, offset, *, marg
     return tuple(selected)
 
 
-def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
-                       inverse_body_inertia, contacts, *, dt, gravity, friction,
-                       restitution, iterations=4, contact_frequency=None,
-                       rolling_resistance=0.0, contact_radius=None, body_inertia=None,
-                       contact_points_relative=False):
-    """Sequential impulses for one rigid body against a fixed contact manifold.
+def restitution_damping_ratio(restitution):
+    """The damping ratio of the spring and dashpot that gives back ``restitution`` of a closing speed (what the contact law calls ``zeta``)."""
+    log_e = restitution.clamp(1e-6, 1.0).log()
+    return -log_e / (log_e * log_e + 9.869604401089358).sqrt()
+
+
+def rigid_force_step(position, orientation, velocity, omega, inverse_mass, inverse_body_inertia, contacts, *, dt, gravity,
+                     friction, restitution, contact_frequency, rolling_resistance, contact_radius, hertz, cohesion, scales,
+                     physics_scale, body_inertia=None, contact_points_relative=False):
+    """One step of one rigid body: its contacts write forces, then the integrator integrates them.
 
     Each contact is ``(point, normal, penetration, active)``, with scalar
     AbstractTensor coordinates and a normal pointing into the moving body.
-    Contact generation may be batched separately; this small ordered manifold
-    solves without a cross-lane reduction or one particle per hull vertex.
+    Every contact is ``fountain3d.point_contact``: the fountain's contact and
+    friction law at the point's lever arm, the same writer the fountain's hull
+    grains use.  Their forces and torques sum; no contact moves state and their
+    order does not matter.  Then, in the fountain integrator's order: the
+    velocity takes the force and gravity, the position the new velocity, the
+    spin the torque through the world inverse inertia, and the pose turns
+    (``advance_orientation``).
     ``contact_points_relative`` accepts world-oriented COM-relative points,
     avoiding cancellation when millimetre contacts sit metres from the origin.
+    ``scales`` is a ``fountain3d.ContactScales``; every field is the caller's.
+    ``contact_frequency`` is held to the explicit step's bound, the fountain's
+    ``OMEGA_MAX`` at its ``DT``, scaled to this ``dt``.
+
+    ``physics_scale`` s (1 = none) makes the physical world s times the
+    coordinates this step works in.  Write the physical lengths X = s x.  The
+    contact law per unit mass is the same in x: a point's effective mass over
+    the body's mass, the spring ``omega^2 x overlap``, the dashpot and every
+    angle carry no length scale.  Three terms do: gravity is an acceleration,
+    so g becomes g / s; the slip speed over which friction saturates is a
+    speed, so it becomes ``vref / s``; and the cohesion's gravity becomes
+    ``gravity / s``.  Nothing else changes, and s = 1 divides by one.
     """
-    if not 0 < dt <= 1.0 or not 1 <= iterations <= 32 or not 1 <= len(contacts) <= 8:
+    from meowdoku.fountain3d import DT, OMEGA_MAX, point_contact
+    if not 0 < dt <= 1.0 or not 1 <= len(contacts) <= 8:
         raise ValueError("rigid step needs a bounded timestep and contact manifold")
-    inverse_inertia = _world_inverse_inertia(orientation, inverse_body_inertia)
-    velocity = tuple(velocity[i] + gravity[i] * dt for i in range(3))
-    prepared = []
+    gravity = tuple(component / physics_scale for component in gravity)
+    scales = scales._replace(vref=scales.vref / physics_scale, gravity=scales.gravity / physics_scale)
+    turn_inverse = _world_inverse_inertia(orientation, inverse_body_inertia)
+    mass = 1.0 / inverse_mass
+    zeta = restitution_damping_ratio(restitution)
+    frequency = contact_frequency.clamp(1.0e-6, OMEGA_MAX * DT / dt)
+    zero = position[0] * 0.0
+    force = [zero, zero, zero]
+    torque = [zero, zero, zero]
     for point, normal, penetration, active in contacts:
         arm = point if contact_points_relative else tuple(point[i] - position[i] for i in range(3))
-        normal_arm = _cross(arm, normal)
-        normal_mass = (inverse_mass + _dot(normal, _cross(
-            _matvec(inverse_inertia, normal_arm), arm))).clamp(1.0e-15, 1.0e30)
-        zero = penetration * 0.0
-        bias = (penetration.clamp(0.0, 0.02) * (0.15 / dt)).clamp(0.0, 2.0)
-        compliance=zero
-        if contact_frequency is not None:
-            # Implicit spring/dashpot contact. Studio's omega is in rad/s;
-            # K is inverse effective mass at this particular lever arm.
-            log_e=restitution.clamp(1e-6,1.0).log()
-            damping=-log_e/(log_e*log_e+9.869604401089358).sqrt()
-            frequency=contact_frequency.clamp(1e-6,1e12)
-            denominator=frequency*(2.0*damping+dt*frequency)
-            compliance=normal_mass/(dt*denominator)
-            bias=(penetration.clamp(0.0,0.02)*frequency*frequency/denominator).clamp(0.0,2.0)
-        contact_velocity = tuple(velocity[i] + _cross(omega, arm)[i] for i in range(3))
-        initial_closing = _dot(contact_velocity, normal)
-        bounce = AbstractTensor.where(initial_closing < -0.2, -restitution * initial_closing, zero)
-        if contact_frequency is not None:bounce=zero
-        prepared.append((arm, normal, active, normal_mass+compliance, bias + bounce, zero,compliance))
-    normal_impulses = [row[5] for row in prepared]
-    tangent_impulses = [(row[5], row[5], row[5]) for row in prepared]
-    for _ in range(iterations):
-        for slot, (arm, normal, active, normal_mass, target, zero,compliance) in enumerate(prepared):
-            contact_velocity = tuple(velocity[i] + _cross(omega, arm)[i] for i in range(3))
-            closing = _dot(contact_velocity, normal)
-            proposed = (target - closing - compliance*normal_impulses[slot]) / normal_mass
-            new_normal = (normal_impulses[slot] + proposed * active).clamp(0.0, 1.0e30)
-            delta_normal = new_normal - normal_impulses[slot]
-            normal_impulses[slot] = new_normal
-            impulse = tuple(delta_normal * normal[i] for i in range(3))
-            velocity = tuple(velocity[i] + impulse[i] * inverse_mass for i in range(3))
-            angular = _matvec(inverse_inertia, _cross(arm, impulse))
-            omega = tuple(omega[i] + angular[i] for i in range(3))
-
-            contact_velocity = tuple(velocity[i] + _cross(omega, arm)[i] for i in range(3))
-            normal_speed = _dot(contact_velocity, normal)
-            slip = tuple(contact_velocity[i] - normal_speed * normal[i] for i in range(3))
-            speed = (_dot(slip, slip) + 1.0e-30).sqrt()
-            tangent = tuple(-slip[i] / speed for i in range(3))
-            tangent_arm = _cross(arm, tangent)
-            tangent_mass = (inverse_mass + _dot(tangent, _cross(
-                _matvec(inverse_inertia, tangent_arm), arm))).clamp(1.0e-15, 1.0e30)
-            trial = speed / tangent_mass
-            # A manifold slot is a resident tuple row in the source compiler.
-            # Its three vector columns are fixed; only the contact slot is a
-            # dynamic index. Keep those column identities explicit.
-            previous = tangent_impulses[slot]
-            candidate = (previous[0] + trial * tangent[0],
-                         previous[1] + trial * tangent[1],
-                         previous[2] + trial * tangent[2])
-            candidate_length = (_dot(candidate, candidate) + 1.0e-30).sqrt()
-            limit = friction * new_normal
-            scale = (limit / candidate_length).clamp(0.0, 1.0)
-            accepted = tuple(candidate[i] * scale * active for i in range(3))
-            tangent_impulse = (accepted[0] - previous[0],
-                               accepted[1] - previous[1],
-                               accepted[2] - previous[2])
-            tangent_impulses[slot] = accepted
-            velocity = tuple(velocity[i] + tangent_impulse[i] * inverse_mass for i in range(3))
-            angular = _matvec(inverse_inertia, _cross(arm, tangent_impulse))
-            omega = tuple(omega[i] + angular[i] for i in range(3))
-
-    if contact_radius is not None:
-        speed=(_dot(omega,omega)+1e-30).sqrt()
-        axis=tuple(component/speed for component in omega)
-        inverse_response=_dot(axis,_matvec(inverse_inertia,axis)).clamp(1e-15,1e30)
-        stop=speed/inverse_response
-        limit=rolling_resistance*contact_radius*sum(normal_impulses)
-        amount=AbstractTensor.where(limit<stop,limit,stop)
-        angular=_matvec(inverse_inertia,tuple(-amount*component for component in axis))
-        omega=tuple(omega[i]+angular[i] for i in range(3))
+        pushed, turned = point_contact(penetration, active, normal, velocity, omega, arm, mass, turn_inverse, frequency, friction, zeta,
+                                       rolling_resistance, contact_radius, hertz, cohesion, dt=dt, scales=scales)
+        for i in range(3):
+            force[i] = force[i] + pushed[i]
+            torque[i] = torque[i] + turned[i]
+    # ---- the integrator: the only place state moves
+    velocity = tuple(velocity[i] + (force[i] * inverse_mass + gravity[i]) * dt for i in range(3))
     position = tuple(position[i] + velocity[i] * dt for i in range(3))
+    spin_rate = _matvec(turn_inverse, torque)
+    omega = tuple(omega[i] + spin_rate[i] * dt for i in range(3))
     orientation, omega = advance_orientation(orientation, omega, inverse_body_inertia,
                                              dt=dt, body_inertia=body_inertia)
     return position, orientation, velocity, omega
@@ -261,11 +249,10 @@ def rigid_contact_step(position, orientation, velocity, omega, inverse_mass,
 def advance_orientation(orientation, omega, inverse_body_inertia, *, dt, body_inertia=None):
     """Turn one pose by its world angular velocity for ``dt``: (orientation, omega).
 
-    The one writer of a rigid pose's quaternion. ``rigid_contact_step`` ends
+    The one writer of a rigid pose's quaternion. ``rigid_force_step`` ends
     with it, and the fountain law's pose variant (``fountain3d.make_law(...,
     pose=True)``) calls it after its own integrator has updated ``omega`` from
-    the summed contact torques. The operations and their order are the ones
-    ``rigid_contact_step`` held inline, so a traced Studio law is unchanged.
+    the summed contact torques.
     """
     qx, qy, qz, qw = orientation
     wx, wy, wz = omega

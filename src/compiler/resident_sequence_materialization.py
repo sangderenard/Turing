@@ -1891,6 +1891,9 @@ def _identity_return_aliases(
     the callee it runs, so it is the one read here.
     """
     from ..common.tensors.topological_reducer import _indexed_store_source
+    from .call_argument_binding import (
+        _callsite_parameter_name, _method_parameter_layout,
+    )
 
     if function_table is None:
         return {}
@@ -1942,7 +1945,23 @@ def _identity_return_aliases(
             name = attrs.get("binding_name")
             if attrs.get("binding_kind") != "parameter" or name not in parameters:
                 continue
-            actual = actuals.get(f"arg:{parameters.index(name)}")
+            # Program: ``def keep(self, given, n): return given, n * 3`` and
+            # ``a, b = box.keep(big, n)`` (issue 88d697e8).  Wrong record:
+            # ``given`` was looked up as ``arg:{index in function_parameters}``
+            # = ``arg:1``, but ``self`` is that tuple's first name and the
+            # receiver travels as ``operand``, so ``a`` was folded to ``n``
+            # (silent wrong value).  Rule: bind each call edge through the
+            # callee's authored ABI layout (call_argument_binding), never an
+            # offset into ``function_parameters``.  A returned receiver is
+            # not folded here: the call may have mutated it.
+            receiver, positional, _ = _method_parameter_layout(child)
+            if receiver is not None and name == receiver:
+                continue
+            bound = tuple(
+                parent for role, parent in actuals.items()
+                if _callsite_parameter_name(role, receiver, positional) == name
+            )
+            actual = bound[0] if len(bound) == 1 else None
             if actual is None:
                 continue
             if len(sites[0]) == 1:

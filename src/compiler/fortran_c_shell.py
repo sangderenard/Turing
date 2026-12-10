@@ -3717,6 +3717,30 @@ def _is_call_bound_type_tag_formal(formal: Any) -> bool:
     )
 
 
+def _graph_node_records_constant_none(node: Any) -> bool:
+    """Whether a graph node is a Constant that explicitly records None.
+
+    Program: a ``tuple[int, int] | None`` formal specialized for a None
+    actual (issue cf3ca9ed).  Wrong record: a Constant node with no value
+    payload at all was read as None (``.get(...) is None``), so a missing
+    payload proved None.  Rule: the node is a Constant and its
+    ``attributes`` carry the key ``value`` holding None.  The top-level
+    ``constant`` slot is not proof: rewrites set it to None on Input and
+    logical nodes too.
+    """
+
+    if not isinstance(node, Mapping):
+        return False
+    if str(node.get("type")) not in {"Constant", "Const", "const"}:
+        return False
+    attributes = node.get("attributes")
+    return (
+        isinstance(attributes, Mapping)
+        and "value" in attributes
+        and attributes["value"] is None
+    )
+
+
 def _restore_linked_sequence_member(
     caller: Any, values: dict, member_id: int, callee_formal: Any,
     callee_symbol: str, callsite_id: int,
@@ -7405,10 +7429,10 @@ def _merge_conditional_value_type_abi_arm(
     )
 
 
-def _bind_call_result_span_sources(book, arm, canonical, shape_scope):
-    """Retain the caller's resolved return shape alongside the callee arm."""
+def _bind_linked_span_sources(book, arm, canonical, shape_scope):
+    """Retain the physical span's resolved local input or call result."""
     from .concordance_declarations import CANONICAL_VALUE, CALLSITE_RETURN_SPECIALIZATION_PAGE
-    from .identity_concordance import SHAPE_STATE_PAGE
+    from .identity_concordance import SHAPE_EDGE_PAGE, SHAPE_STATE_PAGE
 
     if canonical is None or canonical.page != CANONICAL_VALUE:
         return arm
@@ -7421,6 +7445,24 @@ def _bind_call_result_span_sources(book, arm, canonical, shape_scope):
         return arm
     _, descriptor, edge = state_fact
     if tuple(descriptor[:4]) != (tuple(arm.shape), arm.dtype, arm.rank, arm.metadata_state):
+        return arm
+    # _verified(octets, ...) receives its caller's int64 tensor. The linked
+    # arm cites the original factory; the input's own tensor-descriptor
+    # edge proves this very formal has the same span. Without the local
+    # evidence the payload classifier mints an unbound variant row for it.
+    if edge == (
+        shape_scope, value_id, shape_scope, ("descriptor_root", value_id),
+        "graph_tensor_descriptor", "input", "root",
+    ):
+        root = book.latest_ref(SHAPE_EDGE_PAGE, edge)
+        if (
+            root is not None
+            and root in {source for source, _ in book.edges_into(state)}
+            and canonical in {source for source, _ in book.edges_into(root)}
+        ):
+            return replace(arm, source_cells=tuple(dict.fromkeys((
+                *arm.source_cells, canonical, root, state,
+            ))))
         return arm
     if edge[:2] != state.row or edge[3:] != (
         ("return",), "callsite_return_specialization", "call_result", "return",
@@ -7744,6 +7786,28 @@ def _canonical_program_abi_type_identity(
     # resolve through the record table.
     if canonical in _BUILTIN_PRIMITIVE_TYPE_IDENTITIES:
         return canonical
+    # Program: an entry ``solve_sys(matrix, rhs)`` calling linalg ``solve(A:
+    # AbstractTensor, b: AbstractTensor)`` under a ProgramABI whose tensor
+    # ``python_type`` is ``src.common.tensors.abstraction.AbstractTensor``
+    # (the spelling of electrical_llvm, native_law_kernels and
+    # external_functions).  Wrong record: ``solve``'s own annotation receipt
+    # (authored_parameter_abi) carries the frontend identity
+    # ``AbstractTensor`` from ``tensor_annotation_identity``, the caller's
+    # actual carries the defining identity, and the arm join keyed them as two
+    # classes: a two-arm native union whose type-tag formal no caller binds
+    # ("unbound_callee_formal", ``solve`` and ``_lu_decompose_inplace`` formal
+    # A; LLVM then met an unlinked ``__plan_callsite_N__``).  Rule: the
+    # declared frontend tensor identity IS the repository AbstractTensor
+    # class, keyed by its defining identity as the reducer's source classes
+    # key it (topological_reducer ``_abstract_tensor_operator_class``).
+    from ..transmogrifier.graph.node_special_cases import (
+        FRONTEND_TENSOR_IDENTITY,
+    )
+
+    if canonical == FRONTEND_TENSOR_IDENTITY:
+        from ..common.tensors.abstraction import AbstractTensor
+
+        return f"{AbstractTensor.__module__}.{AbstractTensor.__qualname__}"
     # A retained external class with no ProgramABI record (``Precision``,
     # retained for a numeric annotation) is held by its
     # ``source_record_class`` row: the defining
@@ -9018,6 +9082,33 @@ def _reduced_initializer_list_fields(graph: Any) -> dict:
                     )))
                     proven[field_cell] = receipt, cells
                 continue
+            if attrs.get("binding_kind") == "parameter":
+                # ``self.n = n`` with an unannotated ``n`` (issue 0aa576d3):
+                # the record view gets no receipt from an annotation, so the
+                # field's scalar dtype is read from the class the reducer
+                # proved for the formal (its call actuals), with that proof's
+                # cells.  Two writes that disagree leave the field unproved.
+                from .source_evidence_resolver import ClassEvidence, require_class
+                answer = require_class(scope, int(sources[0]), book=book)
+                dtype = {"builtins.int": "int64", "builtins.float": "float64",
+                         "builtins.bool": "bool", "int": "int64",
+                         "float": "float64", "bool": "bool"}.get(
+                    getattr(answer, "class_identity", None)) if isinstance(
+                    answer, ClassEvidence) else None
+                if dtype is None:
+                    continue
+                receipt = {"storage": "scalar", "dtype": dtype, "rank": 0,
+                           "mutable": False}
+                previous = proven.get(field_cell)
+                if previous is not None and previous[0] != receipt:
+                    unproved.add(field_cell)
+                    continue
+                cells = tuple(dict.fromkeys((
+                    *((previous[1]) if previous else ()),
+                    answer.subject_cell, *answer.proof_cells,
+                )))
+                proven[field_cell] = receipt, cells
+                continue
             if attrs.get("aggregate_kind") != "list":
                 continue
             homogeneous = _homogeneous_aggregate_layout(book, attrs, scope)
@@ -9673,6 +9764,54 @@ static char *turing_file_span_string(const uint8_t *data, int64_t length) {
     return text;
 }
 
+#if defined(_WIN32)
+/* Issue 285a8791: a path span is UTF-8 (a lowered str is a utf8 sequence).
+ * The narrow CRT calls read it in the ANSI code page, so a non-ASCII name
+ * opens a mojibake file.  Convert it to UTF-16 and use the wide calls.
+ * Invalid UTF-8 and an embedded NUL fail instead of naming another file. */
+static wchar_t *turing_file_span_wide(const uint8_t *data, int64_t length) {
+    wchar_t *text;
+    int count;
+    if (data == NULL || length <= 0 || length > 0x7fffffff) return NULL;
+    if (memchr(data, 0, (size_t)length) != NULL) return NULL;
+    count = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, (int)length, NULL, 0
+    );
+    if (count <= 0) return NULL;
+    text = (wchar_t *)malloc(((size_t)count + 1) * sizeof(wchar_t));
+    if (text == NULL) return NULL;
+    if (MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, (int)length,
+            text, count) != count) {
+        free(text);
+        return NULL;
+    }
+    text[count] = L'\0';
+    return text;
+}
+#endif
+
+static FILE *turing_file_open_path(
+    const uint8_t *path_data, int64_t path_length, const char *mode
+) {
+    FILE *stream = NULL;
+#if defined(_WIN32)
+    wchar_t *path = turing_file_span_wide(path_data, path_length);
+    wchar_t *wide_mode = turing_file_span_wide(
+        (const uint8_t *)mode, (int64_t)strlen(mode)
+    );
+    if (path != NULL && wide_mode != NULL) stream = _wfopen(path, wide_mode);
+    free(wide_mode);
+#else
+    char *path = turing_file_span_string(path_data, path_length);
+    if (path != NULL && memchr(path_data, 0, (size_t)path_length) == NULL) {
+        stream = fopen(path, mode);
+    }
+#endif
+    free(path);
+    return stream;
+}
+
 static FILE *turing_file_handle(int64_t handle) {
     if (handle < 1 || handle >= TURING_FILE_HANDLE_CAPACITY) return NULL;
     return turing_file_handles[handle];
@@ -9682,14 +9821,12 @@ int64_t turing_shell_file_open(
     const uint8_t *path_data, int64_t path_length,
     const uint8_t *mode_data, int64_t mode_length
 ) {
-    char *path = turing_file_span_string(path_data, path_length);
     char *mode = turing_file_span_string(mode_data, mode_length);
     FILE *stream = NULL;
     int64_t handle;
-    if (path != NULL && mode != NULL && mode_length > 0 && mode_length < 8) {
-        stream = fopen(path, mode);
+    if (mode != NULL && mode_length > 0 && mode_length < 8) {
+        stream = turing_file_open_path(path_data, path_length, mode);
     }
-    free(path);
     free(mode);
     if (stream == NULL) return 0;
     for (handle = 1; handle < TURING_FILE_HANDLE_CAPACITY; ++handle) {
@@ -9759,12 +9896,8 @@ int32_t turing_shell_file_close(int64_t handle) {
 int64_t turing_shell_file_stat_size(
     const uint8_t *path_data, int64_t path_length
 ) {
-    char *path = turing_file_span_string(path_data, path_length);
-    FILE *stream;
+    FILE *stream = turing_file_open_path(path_data, path_length, "rb");
     int64_t size = -1;
-    if (path == NULL) return -1;
-    stream = fopen(path, "rb");
-    free(path);
     if (stream == NULL) return -1;
 #if defined(_WIN32)
     if (_fseeki64(stream, 0, SEEK_END) == 0) size = (int64_t)_ftelli64(stream);
@@ -9778,10 +9911,21 @@ int64_t turing_shell_file_stat_size(
 int32_t turing_shell_file_remove(
     const uint8_t *path_data, int64_t path_length
 ) {
+#if defined(_WIN32)
+    wchar_t *path = turing_file_span_wide(path_data, path_length);
+    int status;
+    if (path == NULL) return 0;
+    status = _wremove(path);
+#else
     char *path = turing_file_span_string(path_data, path_length);
     int status;
     if (path == NULL) return 0;
+    if (memchr(path_data, 0, (size_t)path_length) != NULL) {
+        free(path);
+        return 0;
+    }
     status = remove(path);
+#endif
     free(path);
     return status == 0;
 }
@@ -9790,17 +9934,34 @@ int32_t turing_shell_file_rename(
     const uint8_t *source_data, int64_t source_length,
     const uint8_t *destination_data, int64_t destination_length
 ) {
+#if defined(_WIN32)
+    wchar_t *source = turing_file_span_wide(source_data, source_length);
+    wchar_t *destination = turing_file_span_wide(
+        destination_data, destination_length
+    );
+#else
     char *source = turing_file_span_string(source_data, source_length);
     char *destination = turing_file_span_string(
         destination_data, destination_length
     );
+#endif
     int status;
     if (source == NULL || destination == NULL) {
         free(source);
         free(destination);
         return 0;
     }
+#if defined(_WIN32)
+    status = _wrename(source, destination);
+#else
+    if (memchr(source_data, 0, (size_t)source_length) != NULL ||
+        memchr(destination_data, 0, (size_t)destination_length) != NULL) {
+        free(source);
+        free(destination);
+        return 0;
+    }
     status = rename(source, destination);
+#endif
     free(source);
     free(destination);
     return status == 0;
@@ -9877,6 +10038,47 @@ def _native_shell_boundary_lines(
     }
     literal_index = 0
 
+    # Issue aea3cc6c: an authored ``str`` entry formal reaches the ABI as a
+    # read-only sequence table (``source_transform == "utf8"``): one int64
+    # column holding one UTF-8 byte per cell, plus its int64 length address.
+    # The shell narrows those cells into a uint8 span; it never re-encodes.
+    metadata = dict(getattr(module.api, "metadata", {}) or {})
+    tables = {
+        int(table.get("sequence_id", -1)): table
+        for table in (metadata.get("sequence_tables") or {}).get(entry.name, ())
+    }
+    parameters_by_name = {str(parameter.name): parameter for parameter in values}
+    utf8_sequences: dict[str, tuple[Any, Any] | None] = {}
+    for binding in (metadata.get("sequence_runtime_bindings") or {}).get(
+        entry.name, ()
+    ):
+        table = tables.get(int(binding.get("sequence_id", -1)))
+        if (
+            table is None
+            or table.get("source_transform") != "utf8"
+            or not table.get("source_name")
+        ):
+            continue
+        columns = tuple(binding.get("column_parameters") or ())
+        column = (
+            parameters_by_name.get(str(columns[0])) if len(columns) == 1 else None
+        )
+        length = parameters_by_name.get(str(binding.get("length_parameter") or ""))
+        source = str(table["source_name"])
+        if (
+            column is None or length is None
+            or column.role not in {"input", "inout"}
+            or str(column.c_type) != "int64_t"
+            or column.passing != "reference"
+            or str(length.c_type) != "int64_t"
+            or length.passing != "reference"
+        ):
+            continue
+        # Two tables naming one source are ambiguous: refuse below.
+        utf8_sequences[source] = (
+            None if source in utf8_sequences else (column, length)
+        )
+
     def local(name: str) -> str:
         key = str(name)
         existing = locals_by_name.get(key)
@@ -9936,6 +10138,28 @@ def _native_shell_boundary_lines(
             if str(parameter.c_type) == "uint8_t"
             and parameter.passing == "reference"
         ), None)
+        if data is None and utf8_sequences.get(source_name) is not None:
+            column, length = utf8_sequences[source_name]
+            capacity = _element_count(column, extents)
+            literal_index += 1
+            buffer = f"turing_shell_utf8_{literal_index}"
+            count = f"turing_shell_utf8_length_{literal_index}"
+            column_slot = slot_by_parameter[column.name]
+            length_slot = slot_by_parameter[length.name]
+            globals_.append(f"static uint8_t {buffer}[{max(int(capacity), 1)}];")
+            declarations.append(f"    int64_t {count} = 0;")
+            actions.extend((
+                f"        {count} = *((const int64_t *)slots[{length_slot}]);",
+                f"        if ({count} < 0 || {count} > {int(capacity)}) "
+                "return turing_shell_file_fail(17);",
+                f"        for (int64_t turing_shell_index = 0; turing_shell_index < {count}; ++turing_shell_index) {{",
+                f"            int64_t turing_shell_byte = ((const int64_t *)slots[{column_slot}])[turing_shell_index];",
+                "            if (turing_shell_byte < 0 || turing_shell_byte > 255) "
+                "return turing_shell_file_fail(17);",
+                f"            {buffer}[turing_shell_index] = (uint8_t)turing_shell_byte;",
+                "        }",
+            ))
+            return f"(const uint8_t *){buffer}", count
         if data is None:
             raise ValueError(
                 f"shell boundary name {source_name!r} has no uint8 span parameter"
@@ -10960,7 +11184,9 @@ static int turing_read_file(
 emit_fortran_c_shell_source = emit_native_c_shell_source
 
 
-def emit_fortran_packed_library_source(entry: Any) -> tuple[str, str]:
+def emit_fortran_packed_library_source(
+    entry: Any, *, validation_packets: bool = False,
+) -> tuple[str, str]:
     """Emit a bounded-arity C entry over an arbitrary Fortran frame.
 
     Every published ABI parameter owns one pointer-array slot. Reference
@@ -11061,11 +11287,18 @@ def emit_fortran_packed_library_source(entry: Any) -> tuple[str, str]:
         )
     prototype = ", ".join(prototype_arguments) or "void"
     call = ", ".join(call_arguments)
+    output_copy_lines = (
+        ("    if (turing_validation_error_pending() == 0u) {",
+         *output_lines, "    }")
+        if validation_packets and output_lines else tuple(output_lines)
+    )
     source = "\n".join((
         "#include <stddef.h>",
         "#include <stdint.h>",
         "#include <stdbool.h>",
         "#include <stdlib.h>",
+        *(("extern uint32_t turing_validation_error_pending(void);",)
+          if validation_packets else ()),
         "#if defined(_WIN32)",
         "#  define TURING_EXPORT __declspec(dllexport)",
         "#else",
@@ -11084,7 +11317,7 @@ def emit_fortran_packed_library_source(entry: Any) -> tuple[str, str]:
         *extent_lines,
         *input_lines,
         f"    {entry.symbol}({call});",
-        *output_lines,
+        *output_copy_lines,
         *(("turing_cleanup:", *cleanup_lines, "    return turing_status;")
           if ranked else ("    return 1;",)),
         "}",
@@ -11313,10 +11546,73 @@ def compile_fortran_module_c_shell(
     state_bytes = bytearray()
     opaque_input_payloads: dict[str, bytes] = {}
     if not library:
+        # Issue e3b95817: an authored ``str`` formal reaches the ABI as a
+        # utf8 sequence table whose column, length address and capacity all
+        # carry the same source name.  Resolve those parameters through the
+        # published sequence_runtime_bindings from one Python ``str``, encoded
+        # to UTF-8 once, instead of looking each one up as inputs[source].
+        api_metadata = dict(getattr(module.api, "metadata", {}) or {})
+        utf8_tables = {
+            int(table.get("sequence_id", -1)): table
+            for table in (api_metadata.get("sequence_tables") or {}).get(
+                entry.name, ()
+            )
+            if table.get("source_transform") == "utf8" and table.get("source_name")
+        }
+        input_by_name = {str(item.name): item for item in input_parameters}
+        sequence_values: dict[str, np.ndarray] = {}
+        for binding in (api_metadata.get("sequence_runtime_bindings") or {}).get(
+            entry.name, ()
+        ):
+            table = utf8_tables.get(int(binding.get("sequence_id", -1)))
+            if table is None:
+                continue
+            source_name = str(table["source_name"])
+            columns = tuple(
+                input_by_name.get(str(name))
+                for name in binding.get("column_parameters") or ()
+            )
+            length = input_by_name.get(str(binding.get("length_parameter") or ""))
+            capacity = input_by_name.get(
+                str(binding.get("capacity_parameter") or "")
+            )
+            if len(columns) != 1 or columns[0] is None or length is None:
+                raise ValueError(
+                    f"utf8 input {source_name!r} has no single input column "
+                    "and length address in its sequence runtime binding"
+                )
+            if source_name not in inputs:
+                continue
+            supplied_text = inputs[source_name]
+            if not isinstance(supplied_text, str):
+                raise ValueError(
+                    f"utf8 sequence input {source_name!r} must be a str, "
+                    f"not {type(supplied_text).__name__}"
+                )
+            encoded_text = supplied_text.encode("utf-8")
+            column_cells = _element_count(columns[0], extents)
+            if len(encoded_text) > column_cells:
+                raise ValueError(
+                    f"utf8 input {source_name!r} is {len(encoded_text)} bytes; "
+                    f"it exceeds its capacity {column_cells}"
+                )
+            column_value = np.zeros(column_cells, dtype=np.int64)
+            column_value[:len(encoded_text)] = np.frombuffer(
+                encoded_text, dtype=np.uint8
+            )
+            sequence_values[columns[0].name] = column_value
+            sequence_values[length.name] = np.full(
+                _element_count(length, extents), len(encoded_text), dtype=np.int64
+            )
+            if capacity is not None:
+                sequence_values[capacity.name] = np.full(
+                    _element_count(capacity, extents), column_cells, dtype=np.int64
+                )
         missing = {
             _source_name(parameter)
             for parameter in input_parameters
             if parameter.name not in system_parameters
+            if parameter.name not in sequence_values
             if _source_name(parameter) not in inputs
         }
         if missing:
@@ -11340,7 +11636,12 @@ def compile_fortran_module_c_shell(
             dtype = _NUMPY_DTYPES.get(str(parameter.dtype).casefold())
             if dtype is None:
                 raise ValueError(f"unsupported C-shell dtype {parameter.dtype!r}")
-            value = np.asarray(inputs[source_name], dtype=dtype)
+            value = np.asarray(
+                sequence_values[parameter.name]
+                if parameter.name in sequence_values
+                else inputs[source_name],
+                dtype=dtype,
+            )
             expected = _element_count(parameter, extents)
             if value.size != expected:
                 raise ValueError(
@@ -11363,7 +11664,10 @@ def compile_fortran_module_c_shell(
     fortran_path.write_text(primary_fortran_source, encoding="utf-8")
     packed_symbol = None
     if library:
-        c_source, packed_symbol = emit_fortran_packed_library_source(entry)
+        c_source, packed_symbol = emit_fortran_packed_library_source(
+            entry,
+            validation_packets=bool(getattr(module, "exception_packet_runtime", False)),
+        )
         if selected_cpython is not None:
             from .cpython_runtime import emit_private_cpython_adapter
 
@@ -11536,9 +11840,21 @@ def compile_fortran_module_c_shell(
     commands.append([
         gcc, *c_flags, "-std=c11", "-c", str(c_path), "-o", str(c_object),
     ])
+    validation_runtime_object = output / f"{name}.validation.o"
+    if getattr(module, "exception_packet_runtime", False):
+        validation_runtime_source = (
+            Path(__file__).resolve().parents[1]
+            / "common/tensors/accelerator_backends/c_backend/turing_validation_runtime.c"
+        )
+        commands.append([
+            gcc, *c_flags, "-std=c11", "-c", str(validation_runtime_source),
+            "-o", str(validation_runtime_object),
+        ])
     linked_objects = [
         str(c_object),
         *((str(fortran_object),) if has_primary_fortran else ()),
+        *((str(validation_runtime_object),)
+          if getattr(module, "exception_packet_runtime", False) else ()),
         *(str(section.path) for section in native_object_sections),
     ]
     runtime_shims = (
@@ -11764,6 +12080,39 @@ def _nested_mapping_value_loop_contracts(
     return contracts
 
 
+def _graph_reads_local_instance_of(graph_obj: Any, class_name: Any) -> bool:
+    """Whether a field read's object is an instance this graph constructs.
+
+    Program (corpus c552): ``k = K(a)`` in free ``root``, then ``k.scale``.
+    The read's ``value`` operand is the ``Call`` whose ``callee`` is the
+    class binding itself, so the object is a ``K`` built here and its field
+    layout is ``K``'s.  A free graph's record PARAMETER (GLSL
+    ``inner(b: vec2)`` reading ``b.x``) has no such constructor operand and
+    stays fields-only.
+    """
+
+    nodes = graph_obj.nodes
+    for _node_id, data in graph_obj.nodes(data=True):
+        if str(data.get("op") or data.get("type") or "").casefold() != "getattr":
+            continue
+        for parent, role in data.get("parents") or ():
+            if str(role) != "value" or parent not in graph_obj:
+                continue
+            call = nodes[parent]
+            if str(call.get("type") or "") != "Call":
+                continue
+            for callee, callee_role in call.get("parents") or ():
+                if str(callee_role) != "callee" or callee not in graph_obj:
+                    continue
+                binding = dict(nodes[callee].get("attributes") or {})
+                if (
+                    binding.get("binding_kind") == "external"
+                    and binding.get("binding_name") == class_name
+                ):
+                    return True
+    return False
+
+
 def _field_slot_ops(
     graph_obj: Any,
     *,
@@ -11803,7 +12152,13 @@ def _field_slot_ops(
         if owner in class_table
         else (
             next(iter(class_table.values()))
-            if len(class_table) == 1 and receiver is not None
+            if len(class_table) == 1
+            and (
+                receiver is not None
+                or _graph_reads_local_instance_of(
+                    graph_obj, next(iter(class_table))
+                )
+            )
             else None
         )
     )
@@ -12913,6 +13268,21 @@ def _field_slot_ops(
             if (
                 source_attributes.get("value_kind") == "scalar"
                 and source_attributes.get("class_ref") is None
+            ):
+                nested_class_identity = None
+            # An unannotated parameter (``def __init__(self, n)``) reaches
+            # here with the class its call actual specialized it to
+            # (``result_class_ref='builtins.int'``) but no ``value_kind``,
+            # since it has no ``scalar_parameter`` row.  A builtin scalar
+            # class is not a record either: reading it as one made the
+            # caller's construction record hold ``A.n`` as an empty RECORD
+            # field, refused at the method call ("scalar field 'A.n' of
+            # caller record 2 has input slots []").
+            if (
+                source_attributes.get("class_ref") is None
+                and str(nested_class_identity or "") in {
+                    "builtins.int", "builtins.float", "builtins.bool",
+                }
             ):
                 nested_class_identity = None
             if nested_class_identity is not None:
@@ -17085,16 +17455,75 @@ def _native_boundary_contract(data: Mapping[str, Any]) -> dict:
     )
 
 
+def _unstated_tensor_region_result(
+    parameters: Mapping[str, Any],
+    callee: str | Callable[[], str] | None = None,
+) -> str | None:
+    """Why a boundary's ``tensor_region`` result cannot be placed, or None.
+
+    Program: ``def _load(p):`` ``with open(p, 'rb') as h: return
+    pickle.load(h)`` returned from ``root`` (ticket e0682ba2, case
+    9b4f2402, W6).  Wrong record: the receipt declares ``result_dtype
+    tensor_region`` (python_special_cases.TENSOR_PAYLOAD_RESULTS) and the
+    boundary was installed, so lowering passed and emit stopped in
+    dtype_layout with KeyError "no dtype layout declared for
+    'tensor_region'", which names no callsite.  Rule: a tensor region is a
+    caller-owned region of one element dtype (tensor_payload.load_into); the
+    receipt must state that dtype as ``result_element_dtype``.  When it is
+    absent the boundary is left unplaced with this reason, which becomes the
+    named external-reference-result shortfall; the dtype is never guessed.
+    ``callee`` (``_native_boundary_callee``) names the call in the reason, so
+    the finding says which source call needs the dtype (codex, review
+    c6d2e8d4 comment 1568).  A callable is called only when the result is
+    refused, so a valid boundary never formats the callee (codex, review
+    7a6036b1 comment 1576).
+    """
+
+    if str(parameters.get("result_dtype") or "") != "tensor_region":
+        return None
+    if parameters.get("result_element_dtype"):
+        return None
+    if callable(callee):
+        callee = callee()
+    return (
+        "native boundary tensor_region result has no stated element dtype "
+        "(result_element_dtype); a caller-owned region needs one "
+        + (f"(callee {callee}; case 9b4f2402)" if callee else "(case 9b4f2402)")
+    )
+
+
+def _native_boundary_callee(data: Mapping[str, Any], contract: Mapping[str, Any]) -> str:
+    """The call a native boundary stands for, as text for a finding.
+
+    The receipt identity when there is one, else the call's own source text;
+    a tensor-payload call also names the pickle call it replaces
+    (python_special_cases._tensor_payload_call), which is what the author
+    wrote.
+    """
+
+    call = data.get("expr_obj")
+    text = str(contract.get("identity") or "")
+    if not text and isinstance(call, ast.Call):
+        text = ast.unparse(call.func)
+    replaces = (getattr(call, "_turing_tensor_payload", None) or {}).get("replaces")
+    if replaces:
+        text = f"{text} replacing {replaces}" if text else str(replaces)
+    return text or "unknown"
+
+
 def _installable_native_boundary(data: Mapping[str, Any]) -> bool:
     """Whether ``_install_external_reference_calls`` retains this node as an
     ``ExternalReferenceCallBlock``: a ``use_native`` call whose contract
-    records its result dtype.  One without it is left unplaced there."""
+    records its result dtype (and, for a ``tensor_region`` result, its
+    element dtype).  One without it is left unplaced there."""
 
     contract = _native_boundary_contract(data)
+    parameters = contract.get("parameters") or {}
     return (
         isinstance(data.get("expr_obj"), ast.Call)
         and contract.get("action") == "use_native"
-        and (contract.get("parameters") or {}).get("result_dtype") is not None
+        and parameters.get("result_dtype") is not None
+        and _unstated_tensor_region_result(parameters) is None
     )
 
 
@@ -17288,6 +17717,11 @@ def _install_external_reference_calls(control: Any, graph: Any, dispatch_subgrap
             result_dtype = process_fact[2]
         if result_dtype is None:
             unplaced.append((int(node_id), "native boundary has no recorded result_dtype"))
+            continue
+        region_refusal = None if dispatch else _unstated_tensor_region_result(
+            parameters, lambda: _native_boundary_callee(data, contract))
+        if region_refusal is not None:
+            unplaced.append((int(node_id), region_refusal))
             continue
 
         parents = (local_operands(graph, int(node_id))[0] if dispatch
@@ -17716,8 +18150,8 @@ def _schedule_sequence_query_dependencies(root: Any) -> Any:
     return root
 
 
-def _reducer_declared_output_ids(graph: Any) -> dict[str, int]:
-    """Read the reducer's ``semantic_output`` rows as ``{name: value id}``.
+def _reducer_declared_output_rows(graph: Any) -> tuple[tuple[str, int], ...]:
+    """Read the reducer's ordered ``semantic_output`` rows, retaining repeats.
 
     Structural recovery takes each output's identity from these rows; the
     finish writer later compares what recovery published against the same
@@ -17728,15 +18162,15 @@ def _reducer_declared_output_ids(graph: Any) -> dict[str, int]:
     from .identity_concordance import current_identity_book
 
     scope = graph.graph.get("lexical_read_scope")
-    declared: dict[str, int] = {}
     if scope is None:
-        return declared
+        return ()
     page = current_identity_book().page(SEMANTIC_OUTPUT)
-    for row in page.scope_rows(scope):
+    declared = []
+    for row in sorted(page.scope_rows(scope), key=lambda row: int(row[1])):
         fact = page.latest(row)
         if fact is not None:
-            declared.setdefault(str(fact[0]), int(fact[1]))
-    return declared
+            declared.append((str(fact[0]), int(fact[1])))
+    return tuple(declared)
 
 
 def _install_lexical_sequence_queries(
@@ -28346,6 +28780,27 @@ def _class_surface_ssa_program(
                     ),
                 ),
             ))
+            if (
+                identity in {
+                    "AbstractTensor",
+                    "src.common.tensors.abstraction.AbstractTensor",
+                }
+                and storage == "span"
+                and exact_shape
+                and not exact_dynamic
+                and shape == exact_shape
+                and rank != len(exact_shape)
+            ):
+                # Program: ``linalg.solve``'s ``b = b.unsqueeze(-1)`` (value
+                # 22, exact shape (1, 2, 1)).  Wrong record: the rebinding of
+                # ``b`` kept the Tensor class receipt's flat-span rank 1 while
+                # its shape was the exact (1, 2, 1); SSA posted rank 1, the
+                # view rule (rank == len(shape)) then failed, call-metadata
+                # transport copied parameter ``b``'s rank 2 onto it, and the
+                # physical view refused "rank: 2 versus 1".  Rule: as for the
+                # class's generic dtype above, the class receipt's rank is no
+                # evidence against the value's own exact static extents.
+                rank = len(exact_shape)
             if primitive_receipt is not None and rank and not shape:
                 # A primitive span has one dynamic extent.
                 shape = (-1,) * rank
@@ -29250,6 +29705,69 @@ def _class_surface_ssa_program(
                                     )
                                     incumbent_arms[identity] = incoming_arm
                                     continue
+                            def _placeholder_arm(physical):
+                                # One dynamic axis of unknown element type:
+                                # the caller was told nothing, not a storage.
+                                return (
+                                    str(physical[2] or "unknown")
+                                    in {"", "None", "unknown"}
+                                    and tuple(physical[3] or ()) == ()
+                                    and physical[6] == "dynamic"
+                                )
+                            if (
+                                incumbent_physical != incoming_physical
+                                and incumbent_physical[:2] == incoming_physical[:2]
+                                and _placeholder_arm(incumbent_physical)
+                                != _placeholder_arm(incoming_physical)
+                            ):
+                                # Program: ``_masked_pivot_rows`` (linalg)
+                                # passing ``_one_hot_axis(...)`` to ``_row``'s
+                                # ``selector`` from two graphs: one whose
+                                # call result was described (2,) float64,
+                                # one whose was not described at all.
+                                # Wrong record: the undescribed result's
+                                # placeholder arm (one dynamic axis, dtype
+                                # unknown) was joined as a second physical
+                                # alternative and the union refused.  Rule:
+                                # a placeholder arm states no storage (the
+                                # rule ``runtime_span`` applies to formal
+                                # observations); of the same class and
+                                # storage, the stated arm is the formal's.
+                                if _placeholder_arm(incumbent_physical):
+                                    incumbent_arms[identity] = replace(
+                                        incoming_arm,
+                                        source_cells=tuple(dict.fromkeys((
+                                            *incumbent_arm.source_cells,
+                                            *incoming_arm.source_cells,
+                                        ))),
+                                    )
+                                continue
+                            if (
+                                incumbent_physical != incoming_physical
+                                and incumbent_physical[:3] == incoming_physical[:3]
+                                and incumbent_physical[5:] == incoming_physical[5:]
+                            ):
+                                # Program: AbstractTensor's ``linalg.solve``
+                                # (``_lu_decompose_inplace``) reaching one
+                                # helper's tensor formal with a rank-1 value
+                                # at one callsite and a rank-2 value at
+                                # another.  The arms are the same class, the
+                                # same storage and dtype; only shape/rank
+                                # differ.  That is the shape rule below
+                                # (``key == "shape"``) seen through the class
+                                # union: ordinary polymorphism, which callsite
+                                # specialization resolves.  Rule: the formal
+                                # joins ``polymorphic_formals``, drops its
+                                # single shape and rank exactly as that rule
+                                # does, and the incumbent arm stands for the
+                                # class -- a refusal here refused every
+                                # shared helper called at two ranks.
+                                if marker not in polymorphic_formals:
+                                    polymorphic_formals.add(marker)
+                                    changed = True
+                                existing.pop("shape", None)
+                                existing.pop("rank", None)
+                                continue
                             if incumbent_physical != incoming_physical:
                                 refreshed_arm = _refresh_linked_value_type_abi_arm(
                                     incumbent_arm, incoming_arm,
@@ -29338,6 +29856,33 @@ def _class_surface_ssa_program(
                         if existing.pop("python_type", None) is not None:
                             changed = True
                     continue
+                # Program: ``linalg._masked_pivot_rows`` reads
+                # ``hot_k = _one_hot_axis(M, n, k)`` and
+                # ``selected = _row(M, mask)``, both ``-> AbstractTensor``.
+                # Wrong record: the return-annotation writer seeded each call
+                # result's contract from the Tensor class receipt
+                # (span, dtype ``'unknown'``, rank 1); this merge fills only
+                # an ABSENT key, so the stated float64 the return edge
+                # carried never landed, the caller's descriptor read dtype
+                # ``unknown`` back from ``linked_value_abi`` and
+                # ``hot_k.unsqueeze(-1) * selected.unsqueeze(-2)`` refused
+                # ("shape evidence but no dtype evidence").  Rule: the word
+                # ``unknown`` is no evidence (as at the source descriptor
+                # merge above and the descriptor's ``linked_value_abi``
+                # read): a stated dtype replaces it.
+                if key == "dtype" and key in existing:
+                    stated = str(value or "") not in {"", "None", "unknown"}
+                    incumbent_stated = str(
+                        existing.get(key) or ""
+                    ) not in {"", "None", "unknown"}
+                    if stated and not incumbent_stated:
+                        existing[key] = value
+                        changed = True
+                        settlement_witnesses.append((
+                            str(callee_graph.graph.get("function_name")),
+                            int(callee_id), str(key),
+                        ))
+                        continue
                 if key not in existing:
                     if (
                         key == "storage"
@@ -29945,7 +30490,7 @@ def _class_surface_ssa_program(
                 if (len(physical_alternatives) == 1
                         and physical_alternatives[0].storage == "span"
                         and physical_alternatives[0].metadata_state == "dynamic"):
-                    physical_alternatives = (_bind_call_result_span_sources(
+                    physical_alternatives = (_bind_linked_span_sources(
                         shape_identity_book, physical_alternatives[0],
                         _identity_cell(planned_graph, int(value_id)),
                         _abi_shape_scope_of(planned_graph),
@@ -33068,7 +33613,26 @@ def _class_surface_ssa_program(
             receivers.update(alias for alias, original in returned_parameter_aliases.items()
                              if original in receivers)
             for field_name, field in dict(record.get("fields") or {}).items():
-                if field.get("storage") not in {"scalar", "reference"} or not field.get("mutable"):
+                # Program: ``self.n = 0; if c > 0: self.n = 1; return self.n``
+                # (c422, issue a4597efc, case 2d9cac9e).  Wrong record: the
+                # class schema keeps the receiver's ``n`` read-only (the
+                # receiver view is deliberately not widened,
+                # ``_retain_authored_field_writes``), so the guarded write got
+                # no authored-site Store, and the slot injection placed both
+                # stores after their literal producers in the entry block:
+                # the method returned 1 for every ``c``.  Rule: a method
+                # writes its own receiver's fields at the authored site,
+                # whatever the schema's mutability says, when it also reads
+                # the field (the read is the Store's placeholder destination);
+                # the slot injection then claims that Store (``arm_owned``)
+                # instead of hoisting it.  Fields the method never assigns
+                # have no SetAttr below and are skipped.
+                receiver_write = (
+                    str(parameter) == str(_graph_receiver_formal(graph_obj))
+                )
+                if field.get("storage") not in {"scalar", "reference"} or not (
+                    field.get("mutable") or receiver_write
+                ):
                     continue
                 # A declared mutable reference field is written at its
                 # authored site exactly as a scalar is: the Store destination
@@ -33115,6 +33679,25 @@ def _class_surface_ssa_program(
                     continue
                 if getters:
                     field_id = min(getters)
+                elif receiver_write and not field.get("mutable"):
+                    if graph_obj.graph.get("function_name") == "__init__":
+                        # A receiver field the constructor writes but never
+                        # reads (``self.n = n``) keeps the slot injection's
+                        # own placement: minting an incoming slot for it
+                        # left the constructor's store with no physical
+                        # layout.
+                        continue
+                    # Program: ``self.n = 0; if c > 0: self.n = 1`` in a
+                    # method that never reads ``n`` (issue b6227658).  Wrong
+                    # record: with no authored-site Store the injection put
+                    # both stores after their literal producers in the entry
+                    # block, so ``n`` was 1 for every ``c``.  Rule: each
+                    # write gets an authored-site placeholder Store (below,
+                    # named by its own SetAttr node, not by a minted
+                    # incoming slot: record-ABI materialization adopts that
+                    # slot as a formal and refused it); the injection
+                    # claims and replaces it.
+                    field_id = None
                 elif written_cells:
                     # Written, never read (``item.momentum = v`` in a callee
                     # that returns nothing): the Store's destination is the
@@ -33128,6 +33711,9 @@ def _class_surface_ssa_program(
                         continue
                 else:
                     continue
+                slot_placeholder = (
+                    receiver_write and not field.get("mutable") and not getters
+                )
                 for node_id, data in graph_obj.nodes(data=True):
                     if (str(data.get("type") or data.get("op")).casefold() != "setattr"
                             or (data.get("attributes") or {}).get("attribute") != field_name):
@@ -33158,10 +33744,12 @@ def _class_surface_ssa_program(
                         # the block carries it so control SSA publishes
                         # the version at that cell.
                         scalar_writes.append(ScalarFieldWriteBlock(
-                            field_id, value, field_dtype, int(node_id),
+                            int(node_id) if slot_placeholder else field_id,
+                            value, field_dtype, int(node_id),
                             field_state_cell=(
                                 data.get("attributes") or {}
                             ).get("field_state_cell"),
+                            slot_placeholder=slot_placeholder,
                         ))
         # A record produced inside this function (for example a Metrics value
         # returned by ``advance``) has no parameter storage cell, but each
@@ -33750,6 +34338,98 @@ def _class_surface_ssa_program(
                 programme_dispatch=program_abi.get("tensor_index_dispatch") or (),
             )
 
+            # A direct loop target over a concorded finite integer tuple
+            # has the class and scalar ABI of each literal member.  Resolve
+            # the tuple through the source value's canonical identity; a
+            # coincident numeric ID in another scope is not evidence.
+            from .concorded_literals import (
+                MISSING as _LATE_LITERAL_MISSING,
+                literal_from_identity as _late_literal_from_identity,
+            )
+            for source, target, _, projection in control.projected_iterable_bindings:
+                if projection is not None or int(target) in native_value_type_abi:
+                    continue
+                source_id, target_id = int(source), int(target)
+                relation = concordant_projected_iterable_binding(graph, target_id)
+                source_cell = _identity_cell(graph_obj, source_id)
+                target_cell = _identity_cell(graph_obj, target_id)
+                if (
+                    relation is None or relation[:2] != (source_id, None)
+                    or source_cell is None or target_cell is None
+                    or late_book.latest_ref(
+                        _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, target_id),
+                    ) is not None
+                ):
+                    continue
+                members, literal_cells = _late_literal_from_identity(
+                    late_book, source_cell,
+                )
+                if (
+                    members is _LATE_LITERAL_MISSING
+                    or type(members) is not tuple or not members
+                    or not literal_cells
+                    or any(
+                        type(member) is not int
+                        or member < -(1 << 63) or member >= (1 << 63)
+                        for member in members
+                    )
+                ):
+                    continue
+                identity = "builtins.int"
+                contract = {
+                    "python_type": identity, "storage": "scalar",
+                    "dtype": "int64", "rank": 0, "shape": (),
+                    "metadata_state": "static",
+                }
+                preflight_arms = _physical_type_arms(
+                    graph_obj, target_id, contract,
+                )
+                if (
+                    len(preflight_arms) != 1
+                    or preflight_arms[0].identity != identity
+                    or preflight_arms[0].storage != "scalar"
+                    or preflight_arms[0].dtype != "int64"
+                    or preflight_arms[0].rank != 0
+                    or preflight_arms[0].metadata_state != "static"
+                ):
+                    continue
+                sources = tuple(dict.fromkeys((
+                    source_cell, target_cell, relation[2], *literal_cells,
+                )))
+                _concord_source_value_class(
+                    late_numeric_scope, target_id, identity,
+                    source="projected literal integer member class",
+                    provenance=_LateDerived(sources),
+                )
+                class_cell = late_book.latest_ref(
+                    _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, target_id),
+                )
+                linked_value_type_source_cells_by_graph.setdefault(
+                    id(graph_obj), {},
+                )[target_id] = (class_cell, *sources)
+                arms = _physical_type_arms(graph_obj, target_id, contract)
+                if (
+                    len(arms) != 1 or arms[0].identity != identity
+                    or arms[0].storage != "scalar"
+                    or arms[0].dtype != "int64" or arms[0].rank != 0
+                    or arms[0].metadata_state != "static"
+                ):
+                    raise ValueError(
+                        "projected literal integer ABI changed after preflight"
+                    )
+                fact = _LateValueTypeABIFact((identity,), (), arms)
+                late_book.post(
+                    _LATE_VALUE_TYPE_ABI,
+                    (tuple(late_type_scope), target_id), fact,
+                    stage=SHELL_HANDOFF,
+                    provenance=_LateDerived((class_cell, *sources)),
+                    mode=Mode.CONCORD,
+                )
+                native_value_type_abi[target_id] = fact
+                graph_obj.graph.setdefault("linked_value_abi", {})[
+                    target_id
+                ] = contract
+
             projected_bindings = tuple(
                 (int(source), int(target), int(ordinal))
                 for source, target, _, ordinal in control.projected_iterable_bindings
@@ -33817,6 +34497,171 @@ def _class_surface_ssa_program(
                     )
                     native_value_type_abi[target] = fact
                     graph_obj.graph.setdefault("linked_value_abi", {})[target] = contract
+
+                # A positional member becomes a typed tensor only at this
+                # handoff. Its source Indexed readers were visited by the
+                # earlier numeric class pass before that member was typed.
+                # Reuse the incumbent one-axis descriptor and the authored
+                # __getitem__ declaration for only exact reads of these
+                # newly settled member values.
+                from .concordance_declarations import (
+                    PROCESS_GRAPH_OPERANDS as _LATE_PROCESS_GRAPH_OPERANDS,
+                )
+                from .identity_concordance import (
+                    SHAPE_STATE_PAGE as _LATE_SHAPE_STATE_PAGE,
+                    shape_scope_of as _late_shape_scope_of,
+                )
+                from ..common.tensors.abstraction import AbstractTensor as _LateAbstractTensor
+                from ..common.tensors.topological_reducer import (
+                    _static_symbol_definition_cell as _late_static_definition,
+                )
+
+                indexed_owner = planned_process_graphs_by_graph.get(id(graph_obj))
+                getitem_source = _late_static_definition(_LateAbstractTensor.__getitem__)
+                settled_targets = {
+                    int(target) for _source, target, _ordinal in projected_bindings
+                    if int(target) in native_value_type_abi
+                }
+                if indexed_owner is not None and getitem_source is not None:
+                    for indexed_id, indexed_data in graph_obj.nodes(data=True):
+                        if str(indexed_data.get("type") or "") != "Indexed":
+                            continue
+                        parent_ids = tuple(indexed_data.get("parents") or ())
+                        if len(parent_ids) != 2 or {role for _, role in parent_ids} != {"base", "index"}:
+                            continue
+                        parents = {role: int(value) for value, role in parent_ids}
+                        base_id, selector_id = parents["base"], parents["index"]
+                        result_id = int(indexed_data.get("value_id", indexed_id))
+                        if base_id not in settled_targets or result_id in native_value_type_abi:
+                            continue
+                        base_cell = late_book.latest_ref(
+                            _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, base_id),
+                        )
+                        selector_cell = late_book.latest_ref(
+                            _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, selector_id),
+                        )
+                        base_abi = late_book.latest_ref(
+                            _LATE_VALUE_TYPE_ABI, (tuple(late_type_scope), base_id),
+                        )
+                        selector_abi = late_book.latest_ref(
+                            _LATE_VALUE_TYPE_ABI, (tuple(late_type_scope), selector_id),
+                        )
+                        output_cell = _identity_cell(graph_obj, result_id)
+                        selector_source = _identity_cell(graph_obj, selector_id)
+                        operand_cell = late_book.latest_ref(
+                            _LATE_PROCESS_GRAPH_OPERANDS,
+                            (tuple(late_type_scope), result_id),
+                        )
+                        if any(cell is None for cell in (
+                            base_cell, selector_cell, base_abi, selector_abi,
+                            output_cell, selector_source, operand_cell,
+                        )):
+                            continue
+                        selector_arms = tuple(
+                            late_book.page(_LATE_VALUE_TYPE_ABI).cell(
+                                selector_abi.row, selector_abi.column,
+                            ).physical_alternatives
+                        )
+                        if (
+                            len(selector_arms) != 1
+                            or selector_arms[0].identity != "src.common.tensors.abstraction.AbstractTensor"
+                            or selector_arms[0].storage != "span"
+                            or selector_arms[0].dtype != "int64"
+                            or selector_arms[0].rank != 1
+                            or selector_arms[0].metadata_state != "dynamic"
+                        ):
+                            continue
+                        if any(
+                            late_book.page(_LATE_SOURCE_VALUE_CLASS).cell(
+                                cell.row, cell.column,
+                            )[0] != "src.common.tensors.abstraction.AbstractTensor"
+                            for cell in (base_cell, selector_cell)
+                        ):
+                            continue
+                        operands = late_book.page(_LATE_PROCESS_GRAPH_OPERANDS).cell(
+                            operand_cell.row, operand_cell.column,
+                        )
+                        if set(operands) != {
+                            (_identity_cell(graph_obj, base_id), "base"),
+                            (selector_source, "index"),
+                        }:
+                            continue
+                        base_descriptor = _tensor_descriptor(indexed_owner, base_id)
+                        selector_descriptor = _tensor_descriptor(indexed_owner, selector_id)
+                        result_descriptor = _tensor_descriptor(indexed_owner, result_id)
+                        if any(descriptor is None for descriptor in (
+                            base_descriptor, selector_descriptor, result_descriptor,
+                        )):
+                            continue
+                        if any(
+                            descriptor.get("dtype") != "int64"
+                            or int(descriptor.get("rank", 0)) != 1
+                            or tuple(descriptor.get("shape") or ()) != ()
+                            or descriptor.get("metadata_state") != "dynamic"
+                            for descriptor in (
+                                base_descriptor, selector_descriptor, result_descriptor,
+                            )
+                        ):
+                            continue
+                        state_cell = late_book.latest_ref(
+                            _LATE_SHAPE_STATE_PAGE,
+                            (_late_shape_scope_of(indexed_owner), result_id),
+                        )
+                        if state_cell is None:
+                            continue
+                        identity = "src.common.tensors.abstraction.AbstractTensor"
+                        sources = tuple(dict.fromkeys((
+                            output_cell, operand_cell, base_cell, selector_cell,
+                            base_abi, selector_abi, selector_source, state_cell, getitem_source,
+                        )))
+                        contract = {
+                            "python_type": identity, "storage": "span",
+                            "dtype": "int64", "rank": 1, "shape": (),
+                            "metadata_state": "dynamic",
+                        }
+                        preflight_arms = _physical_type_arms(
+                            graph_obj, result_id, contract,
+                        )
+                        if (
+                            len(preflight_arms) != 1
+                            or preflight_arms[0].identity != identity
+                            or preflight_arms[0].storage != "span"
+                            or preflight_arms[0].rank != 1
+                            or preflight_arms[0].dtype != "int64"
+                            or preflight_arms[0].metadata_state != "dynamic"
+                        ):
+                            continue
+                        _concord_source_value_class(
+                            late_numeric_scope, result_id, identity,
+                            source="positional tensor indexed result class",
+                            provenance=_LateDerived(sources),
+                        )
+                        class_cell = late_book.latest_ref(
+                            _LATE_SOURCE_VALUE_CLASS, (late_numeric_scope, result_id),
+                        )
+                        linked_value_type_source_cells_by_graph.setdefault(
+                            id(graph_obj), {},
+                        )[result_id] = (class_cell, *sources)
+                        arms = _physical_type_arms(graph_obj, result_id, contract)
+                        if (
+                            len(arms) != 1 or arms[0].identity != identity
+                            or arms[0].storage != "span" or arms[0].rank != 1
+                            or arms[0].dtype != "int64"
+                            or arms[0].metadata_state != "dynamic"
+                        ):
+                            raise ValueError(
+                                "positional indexed ABI changed after preflight"
+                            )
+                        fact = _LateValueTypeABIFact((identity,), (), arms)
+                        late_book.post(
+                            _LATE_VALUE_TYPE_ABI,
+                            (tuple(late_type_scope), result_id), fact,
+                            stage=SHELL_HANDOFF,
+                            provenance=_LateDerived((class_cell, *sources)),
+                            mode=Mode.CONCORD,
+                        )
+                        native_value_type_abi[result_id] = fact
+                        graph_obj.graph.setdefault("linked_value_abi", {})[result_id] = contract
 
             for sequence_id, _policy, _columns, _writable in (
                 sequence_declarations
@@ -35138,8 +35983,24 @@ def _class_surface_ssa_program(
                     _abi_fact = _posted_ssa_value_fact(
                         lowered_control, int(formal.id),
                     )
+                    # Program: ``d = {"a": n, "b": n + 7}; d["b"]`` (ticket
+                    # 3dbb5625, case 56b6955a).  Wrong record: the str literal
+                    # formal's row is the interned token (int64, shape ``()``)
+                    # but the ``builtins.str`` contract arm (span, rank 1) was
+                    # posted on it; FRAME_BINDING then copied that span onto
+                    # the table helpers' key formals and the key ``Eq`` was
+                    # refused as scalar-vs-span.  Rule: a ranked arm does not
+                    # describe a row whose own shape is the scalar ``()``; the
+                    # row keeps no contract physical view from this pass.
+                    _arm_rank_conflicts = (
+                        _abi_fact is not None
+                        and _abi_fact.shape is not None
+                        and tuple(_abi_fact.shape) == ()
+                        and int(_formal_row[0].get("rank") or 0) > 0
+                    )
                     if (
                         _abi_fact is not None
+                        and not _arm_rank_conflicts
                         and _abi_fact.storage is None
                         and _abi_fact.rank is None
                     ):
@@ -39016,7 +39877,8 @@ def _class_surface_ssa_program(
         # which the control builder revises when finish fixes the returned
         # value, is the output's identity.  A named-output hint is kept only
         # when it is that value or its concordant resident.
-        declared_output_ids = _reducer_declared_output_ids(graph)
+        declared_output_rows = _reducer_declared_output_rows(graph)
+        declared_output_ids = dict(declared_output_rows)
         named_output_ids = {}
         for name, value_id in function.metadata.get("named_outputs") or ():
             name = str(name)
@@ -39032,10 +39894,13 @@ def _class_surface_ssa_program(
             named_output_ids[name] = value_id
         for name, declared_id in declared_output_ids.items():
             named_output_ids.setdefault(name, declared_id)
-        output_names = tuple(dict.fromkeys((
-            *tuple(graph.graph.get("function_outputs") or ()),
-            *tuple(named_output_ids),
-        )))
+        output_names = (
+            *(name for name, _value_id in declared_output_rows),
+            *(name for name in dict.fromkeys((
+                *tuple(graph.graph.get("function_outputs") or ()),
+                *tuple(named_output_ids),
+            )) if name not in declared_output_ids),
+        )
         semantic_output_ids = []
         semantic_output_bindings = []
         for output_name in output_names:
@@ -39062,6 +39927,10 @@ def _class_surface_ssa_program(
                 published.add(output_id)
                 continue
             if output_id in published:
+                # A repeated semantic slot is still a physical return slot.
+                # The value is shared, but callers bind outputs by position.
+                if output_id in semantic_output_ids[:-1] and output_id in values:
+                    terminator.args.append(values[output_id])
                 continue
             data = graph.nodes.get(output_id, {})
             record = (
@@ -50704,6 +51573,62 @@ def _class_surface_ssa_program(
                     _frame_value_cell(callee_function, literal_value_id),
                 ),
             )
+        def exact_collected_tuple_extent(formal_id: int):
+            """Read a packed literal's extent from its authored layout."""
+
+            from ..common.tensors.topological_reducer import _source_numeric_scope
+            from .identity_concordance import current_identity_book
+
+            if callee_function is None or caller_graph is None:
+                return None
+            sequences = all_sequence_tables.get(callee_symbol)
+            for descriptor in getattr(sequences, "sequences", {}).values():
+                if (descriptor.length_address_id is None
+                        or descriptor.capacity_value_id is None):
+                    continue
+                if int(formal_id) not in {
+                    int(descriptor.length_address_id),
+                    int(descriptor.capacity_value_id),
+                }:
+                    continue
+                actual_id = exact_bindings.get(int(descriptor.sequence_id))
+                node = (None if actual_id is None
+                        else caller_graph.nodes.get(int(actual_id)))
+                if node is None or str(node.get("type")) not in {
+                    "Constant", "Const", "const",
+                }:
+                    continue
+                attrs = node.get("attributes") or {}
+                variadic = callee_function.metadata.get(
+                    "variadic_positional_parameter"
+                )
+                if (variadic is None or dict(callee_function.metadata.get(
+                        "parameter_names", ())).get(str(variadic))
+                        != int(descriptor.sequence_id)):
+                    continue
+                value = attrs.get("value", node.get("constant"))
+                read_scope = caller_graph.graph.get("lexical_read_scope")
+                if read_scope is None:
+                    continue
+                evidence = _homogeneous_aggregate_layout(
+                    current_identity_book(), {
+                        "source_aggregate_layout_row": (
+                            tuple(read_scope), int(actual_id),
+                        ),
+                    }, _source_numeric_scope(caller_graph),
+                )
+                if (evidence is None or evidence[1].aggregate_kind != "tuple"
+                        or not isinstance(value, tuple)
+                        or len(value) != len(evidence[1].members)):
+                    continue
+                origin = _frame_graph_cell(caller_graph, int(actual_id))
+                if origin is None:
+                    continue
+                return len(evidence[1].members), _frame_cells(
+                    origin, *evidence[2],
+                )
+            return None
+
         frame_bindings = []
         unresolved_frame = []
         receiver_record = None
@@ -51906,18 +52831,28 @@ def _class_surface_ssa_program(
                             "linked_method_receiver_storage"
                         )
                         receiver_name = str(parameter_contract.name)
-                        if incumbent not in {None, receiver_name}:
-                            raise ValueError(
-                                "linked method receiver storage disagreement: "
-                                f"caller={caller_symbol!r}, "
-                                f"callsite={planned_call.callsite_id}, "
-                                f"value={caller_value_id}, "
-                                f"recorded={incumbent!r}, "
-                                f"resolved={receiver_name!r}"
-                            )
+                        # Program: ``linalg._pivot_mask(M, k)`` passes its
+                        # formal ``M`` to ``_one_hot_axis(like, ...)`` and to
+                        # ``_column(M, ...)``.  Wrong record: this key held
+                        # ONE callee formal name per caller value, so the
+                        # second callsite refused "receiver storage
+                        # disagreement: recorded='like', resolved='M'".  Both
+                        # edges state the same fact about this value -- it
+                        # is a record-alias receiver -- and each edge's own
+                        # formal is already its CALL_BINDING_INPUT row.
+                        # Rule: the value records every callee formal it is
+                        # the receiver of (its readers test presence only).
+                        incumbent_names = (
+                            () if incumbent is None
+                            else (incumbent,) if isinstance(incumbent, str)
+                            else tuple(incumbent)
+                        )
+                        joined = tuple(sorted(set(
+                            (*incumbent_names, receiver_name)
+                        )))
                         accounting[
                             "linked_method_receiver_storage"
-                        ] = receiver_name
+                        ] = joined[0] if len(joined) == 1 else joined
                         receiver_value.accounting = accounting
                     frame_bindings.append((
                         value_id, "caller_storage", caller_value_id
@@ -52044,6 +52979,10 @@ def _class_surface_ssa_program(
                 frame_bindings.append((
                     value_id, "default_literal", default_literals[value_id]
                 ))
+            elif (tuple_extent := exact_collected_tuple_extent(value_id)) is not None:
+                extent, proof = tuple_extent
+                frame_bindings.append((value_id, "caller_literal", extent))
+                literal_source_cells[value_id] = proof
             elif (linked_discovery := discovery_linked_member(value)) is not None:
                 frame_bindings.append((
                     value_id, "caller_storage", int(linked_discovery),
@@ -52057,7 +52996,38 @@ def _class_surface_ssa_program(
                 # tag formal is not frame storage; the call's tag is the
                 # subject actual's own (forwarded, remapped, or the exact
                 # constant), which native call linking binds.
-                pass
+                #
+                # Program: ``def f(n, fp: tuple[int, int] | None = None)``
+                # called as ``f(n)`` or ``f(n, None)`` (corpus c795, c796;
+                # issue cf3ca9ed).  Wrong record: the copy specialized for
+                # the None actual folded ``fp`` to a structural Constant
+                # None, so ``fp`` is no longer a formal and no actual
+                # carries its tag; the tag formal stayed unbound and the
+                # call was refused as ``unbound_callee_formal``, leaving
+                # its ``__plan_callsite_N__`` marker for C emission.  Rule:
+                # when the subject is not a formal and the callee's own
+                # graph proves it the constant None, the tag is that
+                # callee's recorded NoneType ordinal, nothing else.
+                tag_accounting = dict(value.accounting or {})
+                subject_id = int(tag_accounting["native_type_tag_for_value_id"])
+                none_ordinal = dict(
+                    tag_accounting.get("native_type_tags") or ()
+                ).get("builtins.NoneType")
+                subject_node = (
+                    None if child_graph is None
+                    else child_graph.nodes.get(subject_id)
+                )
+                if (
+                    none_ordinal is not None
+                    and _graph_node_records_constant_none(subject_node)
+                    and not any(
+                        int(formal.id) == subject_id
+                        for formal in callee_function.args
+                    )
+                ):
+                    frame_bindings.append((
+                        value_id, "default_literal", int(none_ordinal),
+                    ))
             elif "record_instance" in dict(value.accounting or {}):
                 # Storage introduced while constructing an object remains
                 # part of that function's physical ABI even when it is not a
@@ -53902,6 +54872,32 @@ def _class_surface_ssa_program(
                                 int(caller_result_id)
                                 for _callee_result_id, caller_result_id
                                 in record.result_bindings
+                            }
+                            # Program: ``box = Box(); box.bump(n); box.k``
+                            # where ``bump`` ends ``return self`` (issue
+                            # 165e1a53).  Wrong record: the linked call's
+                            # result is bound to the receiver's own caller id
+                            # (``result_aliases_frame``), so the constructor
+                            # call that reads the receiver before the marker
+                            # counted as a consumer of this call, the call was
+                            # relocated ahead of ``__init__`` and the
+                            # constructor reset the field (0 instead of 3).
+                            # Rule: a frame-aliased result that is one of the
+                            # same call's own operands is the object the
+                            # caller passed in and the call updates in place;
+                            # it is not a value this call produces.  Results
+                            # that are new values keep their consumers.
+                            produced_ids -= {
+                                int(linked.res.id)
+                                for linked in sequence
+                                if linked.op in {"Call", "call"}
+                                and linked.res is not None
+                                and linked.attributes.get("result_aliases_frame")
+                                and any(
+                                    getattr(argument, "id", None) is not None
+                                    and int(argument.id) == int(linked.res.id)
+                                    for argument in linked.args
+                                )
                             }
                             consumers = []
                             for candidate_name, candidate_block in caller.blocks.items():
@@ -57154,6 +58150,69 @@ def _class_surface_ssa_program(
                         )
                         if (
                             scalar_transform is not None
+                            and scalar_transform[1] == "sequence_length"
+                        ):
+                            # A called tensor span already has a resident
+                            # argument in this exact call frame.  Its source
+                            # len() result is the first tensor extent, not
+                            # another public scalar for the root to supply.
+                            source_name = scalar_transform[0]
+                            tensor_formal_id = dict(
+                                callee.metadata.get("parameter_names", ())
+                            ).get(source_name)
+                            tensor_position = (
+                                None if tensor_formal_id is None
+                                else callee_argument_positions.get(
+                                    int(tensor_formal_id)
+                                )
+                            )
+                            if (
+                                tensor_position is not None
+                                and tensor_position < len(call_arguments)
+                                and (callee.args[tensor_position].accounting or {}).get(
+                                    "program_abi_storage"
+                                ) == "span"
+                                and int((callee.args[tensor_position].accounting or {}).get(
+                                    "program_abi_rank", 0
+                                )) > 0
+                            ):
+                                from .concordance_declarations import (
+                                    LOAD as _DERIVED_TENSOR_LENGTH,
+                                )
+
+                                tensor_argument = call_arguments[tensor_position]
+                                derived_length = SSAValue(
+                                    mint_compiler_value_id(
+                                        caller, _DERIVED_TENSOR_LENGTH, (
+                                            _frame_value_cell(
+                                                caller, int(tensor_argument.id)
+                                            ),
+                                            _frame_value_cell(
+                                                callee, int(argument.id)
+                                            ),
+                                        ),
+                                        dtype=str(argument.dtype or "int64"),
+                                    ),
+                                    dtype=str(argument.dtype or "int64"),
+                                    accounting={
+                                        "linked_scalar_source_transform": "sequence_length",
+                                        "source_name": source_name,
+                                    },
+                                )
+                                constants.append(Instr(
+                                    "extent", [tensor_argument], derived_length,
+                                    attributes={
+                                        "tensor_operation": "extent",
+                                        "extent_kind": "dim",
+                                        "axis": 0,
+                                        "binding": "linked_scalar_source_transform",
+                                        "source_transform": "sequence_length",
+                                    },
+                                ))
+                                call_arguments.append(derived_length)
+                                continue
+                        if (
+                            scalar_transform is not None
                             and scalar_transform[1] in {
                                 "materialized_length", "sequence_length",
                             }
@@ -57712,6 +58771,23 @@ def _class_surface_ssa_program(
                             and int(call_arguments[
                                 int(aliased_return_argument_index)
                             ].id) in caller_record_table.records
+                        ):
+                            result_is_caller_formal = True
+                        # Program: ``box.pick(n, other=spare)`` returning its
+                        # formal ``other`` (issue bf7aa159).  Wrong record:
+                        # the result aliases the actual ``spare`` (an int64
+                        # record value), and the untyped formal's unresolved
+                        # type was published onto it, refusing with
+                        # "unresolved evidence cannot erase resident type".
+                        # Rule: a call whose result is the exact actual bound
+                        # to the returned formal reads that actual's row and
+                        # does not redefine its settled type.
+                        if (
+                            aliased_return_argument_index is not None
+                            and result is call_arguments[
+                                int(aliased_return_argument_index)
+                            ]
+                            and result.dtype not in (None, "", "unknown")
                         ):
                             result_is_caller_formal = True
                         if not result_is_caller_formal:
@@ -61270,9 +62346,33 @@ def _class_surface_ssa_program(
                     formal_physical = _frame_physical_fields(
                         caller, int(fed.id),
                     )
+                    # A planned region may consume an unsqueeze view while
+                    # its actual is the view's storage owner. The view's own
+                    # SSA row and source ABI declare its axes; the owner's
+                    # row supplies element/storage facts, never that rank.
+                    # The later frame-link pass makes this same distinction.
+                    formal_view = (formal.accounting or {}).get("ssa_storage_view")
+                    view_of_fed = (
+                        isinstance(formal_view, Mapping)
+                        and formal_view.get("storage_value_id") == int(fed.id)
+                    )
+                    if (
+                        isinstance(formal_physical, dict)
+                        and "rank" in formal_physical
+                        and view_of_fed
+                        and len(tuple(formal_view.get("view_shape") or ()))
+                        != int(formal_physical["rank"])
+                    ):
+                        formal_physical = {
+                            key: item for key, item in formal_physical.items()
+                            if key != "rank"
+                        }
                     formal.accounting = _frame_accounting_from_posted({
                         **dict(formal.accounting or {}), **accounting,
-                    }, formal_physical)
+                    }, {
+                        **formal_physical,
+                        **(_frame_physical_fields(callee, int(formal.id)) or {}),
+                    } if view_of_fed else formal_physical)
                     if formal.dtype in {None, "unknown"} and fed.dtype:
                         formal.dtype = fed.dtype
                     if isinstance(formal_physical, dict):
@@ -64332,7 +65432,30 @@ def _class_surface_ssa_program(
                     _formal_physical = _frame_physical_fields(
                         caller, int(fed.id),
                     )
-                    if isinstance(_formal_physical, dict):
+                    # Program: linalg._row(M, selector) =
+                    # ``(selector.unsqueeze(-1) * M).sum(dim=-2)``.  Wrong
+                    # record: the planned region's formal 5 is the declared
+                    # unsqueeze view (``ssa_storage_view`` naming storage 1,
+                    # view_shape (2, 1), rank 2 posted); the control fed it
+                    # storage 1 itself (rank 1), and this edge revised the
+                    # view's row to the storage's rank 1 -- a physical
+                    # disagreement with its own rank-2 row.  Rule (as enrich's
+                    # retained_axis_view): a view's axes are its own; the
+                    # storage it reads supplies dtype and storage, not rank.
+                    _formal_view = (formal.accounting or {}).get("ssa_storage_view")
+                    if (
+                        isinstance(_formal_physical, dict)
+                        and "rank" in _formal_physical
+                        and isinstance(_formal_view, Mapping)
+                        and _formal_view.get("storage_value_id") == int(fed.id)
+                        and len(tuple(_formal_view.get("view_shape") or ()))
+                        != int(_formal_physical["rank"])
+                    ):
+                        _formal_physical = {
+                            key: item for key, item in _formal_physical.items()
+                            if key != "rank"
+                        }
+                    if isinstance(_formal_physical, dict) and _formal_physical:
                         _revise_ssa_value(
                             callee, int(formal.id), dtype=formal.dtype,
                             shape=tuple(formal.shape or ()),
@@ -65124,8 +66247,16 @@ def _class_surface_ssa_program(
     # correctly rounded expansions here, once, so C, LLVM and Fortran
     # compile the same exact primitive ops instead of each host's libm.
     # After the dead sweeps for the same reason as the int power: the
-    # domain/range guards call the validation runtime.
-    lower_transcendentals_to_signal_cores(all_functions)
+    # domain/range guards call the validation runtime. A contract that
+    # licenses inexact identities (deploy, fast) takes the faithful 1-limb
+    # exp/log cores, as the Wasm scalar lane's ``_exp_log_signal_cores``
+    # does; every other contract the correctly rounded 2-limb cores.
+    from .work_contract import active_contract as _transcendental_contract
+
+    lower_transcendentals_to_signal_cores(
+        all_functions,
+        core_width=1 if _transcendental_contract().inexact_identities else 2,
+    )
 
     # Sequence descriptors are the canonical physical ABI.  A source value
     # may have been captured provisionally by a numerical region before its
@@ -69982,6 +71113,13 @@ def _lower_ast_source_to_ssa_impl(
         *_record_module_closure_formals(module, final_source_graphs_by_symbol),
     )))
     _record_unplanned_callable_inputs(module, final_source_graphs_by_symbol)
+    # A field written after an in-callee constructor (``b = Box(); b.k = n;
+    # return b``) is only an SSA rebinding; store its exit version into the
+    # caller-supplied storage formal on every contract, not only full-native.
+    from .ssa_record_return_state import store_constructor_storage_exit_fields
+    module.metadata["constructor_storage_exit_stores"] = (
+        store_constructor_storage_exit_fields(module)
+    )
     if extraction_policy is not None:
         compile_substage("account extraction boundaries and native materializations")
         extraction_boundaries = tuple(

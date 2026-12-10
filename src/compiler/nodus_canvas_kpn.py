@@ -87,6 +87,10 @@ def _dtype_to_wire(dtype: str | None) -> int:
     return 0 if value_type is None else value_type + 1
 
 
+#: the canvas wire type of a dtype (ValueTypeId + 1); bench canvases are written with it
+dtype_to_wire = _dtype_to_wire
+
+
 def _wire_to_dtype(wire: int) -> str | None:
     if wire <= 0:
         return None  # untyped/wildcard

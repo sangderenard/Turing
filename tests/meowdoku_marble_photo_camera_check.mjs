@@ -25,4 +25,10 @@ assert.deepEqual(current.checker.center_m, [0, 0, .06]);
 assert.equal(current.checker.normal_sign, 1);
 assert.ok(photoCameraFromStudio(0, 0, 2.3).camera.focus_distance_m < .11);
 assert.throws(() => photoCameraFromStudio(0, 0, 0), RangeError);
+const exact = config({transport:'fixed:3',bounceMode:'manual',
+  surfaceTransport:'studio-pbr-mixture-v1',cameraEstimator:'native-t5',
+  fixtures:{vertices:[],material_ids:[],pbr:[]}});
+assert.equal(exact.camera_estimator,'native-t5');
+assert.throws(()=>config({transport:'fixed:3',cameraEstimator:'native-t5',
+  surfaceTransport:'studio-pbr-mixture-v1',fixtures:{}}),RangeError);
 console.log("marble photo camera framing: ok");

@@ -45,6 +45,62 @@ def call(world, operation, user=ANN, username="ann", **body):
                                 operation=operation, body={"repository": "work", **body})
 
 
+def test_read_pages_preserve_whole_lines_and_byte_limited_continuation(world, monkeypatch):
+    call(world, "open", branch="ann/paged")
+    target = {"branch": "ann/paged", "path": "base.txt"}
+    source = "first\r\nβeta\r\nlast"
+    call(world, "write", **target, text=source)
+    monkeypatch.setattr(central_checkout, "MAX_READ_PAGE_BYTES", 8)
+
+    assert call(world, "read", **target)["text"] == source
+    first = call(world, "read", **target, start_line=1, line_count=3)
+    assert (first["text"], first["bytes"], first["lines"], first["next_line"]) == ("first\r\n", 7, 1, 2)
+    second = call(world, "read", **target, start_line=first["next_line"], line_count=1)
+    assert (second["text"], second["bytes"], second["next_line"]) == ("βeta\r\n", 7, 3)
+    last = call(world, "read", **target, start_line=second["next_line"])
+    assert (last["text"], last["next_line"]) == ("last", None)
+    eof = call(world, "read", **target, start_line=10**30)
+    assert (eof["text"], eof["lines"], eof["next_line"]) == ("", 0, None)
+
+    for invalid in ({"start_line": True}, {"start_line": None}, {"line_count": 1001}):
+        with pytest.raises(central_checkout.CheckoutError) as denied:
+            call(world, "read", **target, **invalid)
+        assert denied.value.status == 400
+
+    with pytest.raises(central_checkout.CheckoutError) as denied:
+        call(world, "read", user=BOB, username="bob", **target, line_count=1)
+    assert denied.value.status == 404
+
+    monkeypatch.setattr(central_checkout, "MAX_READ_PAGE_BYTES", 6)
+    with pytest.raises(central_checkout.CheckoutError, match="requested line") as oversized:
+        call(world, "read", **target, line_count=1)
+    assert oversized.value.status == 413
+
+
+def test_pinned_pages_read_the_commit_across_draft_changes_and_reject_stale_head(world):
+    branch = "ann/pinned-pages"
+    call(world, "open", branch=branch)
+    branch_review.set_identity(world["db"], user_id=ANN, name="Ann", email="ann@example.invalid")
+    target = {"branch": branch, "path": "base.txt"}
+    call(world, "write", **target, text=" first  \nβeta  ")
+    head = call(world, "commit", branch=branch, message="Set committed page fixture")["head"]
+    pinned = {**target, "expected_head": head}
+
+    first = call(world, "read", **pinned, line_count=1)
+    assert (first["text"], first["head"], first["next_line"]) == (" first  \n", head, 2)
+    draft = "draft first\ndraft second\n"
+    call(world, "write", **target, text=draft)
+
+    second = call(world, "read", **pinned, start_line=first["next_line"])
+    assert (second["text"], second["head"], second["next_line"]) == ("βeta  ", head, None)
+    assert call(world, "read", **pinned)["text"] == draft
+
+    call(world, "commit", branch=branch, message="Advance beyond pinned page fixture")
+    with pytest.raises(central_checkout.CheckoutError, match="moved") as stale:
+        call(world, "read", **pinned, start_line=first["next_line"])
+    assert stale.value.status == 409
+
+
 def test_two_pinned_editors_resolve_one_private_draft_and_reject_a_moved_head(world):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -149,6 +205,83 @@ def test_a_junction_inside_the_working_folder_is_not_followed(world, tmp_path):
             call(world, operation, branch="ann/junction", path="door/secret.txt" if operation != "files" else "door", **extra)
     assert not any(outside.iterdir())
     assert "door" not in [e["name"] for e in call(world, "files", branch="ann/junction")["entries"]]
+
+
+def test_partial_removal_preserves_residual_files_until_close_can_finish(world):
+    branch = "ann/partial"
+    call(world, "open", branch=branch)
+    folder = Path(world["db"].execute("SELECT path FROM checkouts").fetchone()[0])
+    run(world["work"], "worktree", "remove", str(folder))
+    folder.mkdir()
+    receipt = folder / "notes.txt"
+    receipt.write_text("keep until inspected")
+    for operation in ("open", "status", "close"):
+        with pytest.raises(central_checkout.CheckoutError, match="incomplete working folder"):
+            call(world, operation, branch=branch)
+    assert receipt.read_text() == "keep until inspected"
+    receipt.unlink()
+    folder.rmdir()
+    assert call(world, "close", branch=branch)["closed"]
+    assert world["db"].execute("SELECT COUNT(*) FROM checkouts").fetchone()[0] == 0
+
+
+def test_close_git_failure_after_deregistration_preserves_row_loan_and_residue(world, monkeypatch):
+    from meowdoku import branch_servers
+    monkeypatch.setattr(branch_servers, "SERVED", ("work",))
+    branch = "ann/interrupted"
+    opened = call(world, "open", branch=branch)
+    assert opened["server"].get("instance"), opened["server"]
+    db = world["db"]
+    folder = Path(db.execute("SELECT path FROM checkouts WHERE repository = 'work' AND branch = ?", (branch,)).fetchone()[0])
+    original_git = branch_gate.git
+    residue = folder / "unreadable-cache.txt"
+
+    def interrupted_git(path, *args, **kwargs):
+        if args[:2] == ("worktree", "remove"):
+            original_git(path, *args, **kwargs)
+            folder.mkdir()
+            residue.write_text("preserve this file", encoding="utf-8")
+            raise branch_gate.GateError("Git stopped after deregistering the worktree")
+        return original_git(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(branch_gate, "git", interrupted_git)
+        with pytest.raises(central_checkout.CheckoutError, match="Git stopped") as refused:
+            call(world, "close", branch=branch)
+    assert refused.value.status == 409
+    assert residue.read_text(encoding="utf-8") == "preserve this file"
+    assert db.execute("SELECT path FROM checkouts WHERE repository = 'work' AND branch = ?", (branch,)).fetchone()[0] == str(folder)
+    assert db.execute("SELECT COUNT(*) FROM branch_servers WHERE repository = 'work' AND branch = ?", (branch,)).fetchone()[0] == 1
+    with pytest.raises(central_checkout.CheckoutError, match="incomplete working folder") as status:
+        call(world, "status", branch=branch)
+    assert status.value.status == 409
+    assert residue.exists() and db.execute("SELECT COUNT(*) FROM checkouts WHERE branch = ?", (branch,)).fetchone()[0] == 1
+    residue.unlink()
+    folder.rmdir()
+    assert call(world, "close", branch=branch)["closed"]
+    assert db.execute("SELECT COUNT(*) FROM checkouts WHERE branch = ?", (branch,)).fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM branch_servers WHERE branch = ?", (branch,)).fetchone()[0] == 0
+
+
+def test_unreadable_cache_stops_close_before_git_can_deregister(world, monkeypatch):
+    branch = "ann/cache"
+    call(world, "open", branch=branch)
+    folder = Path(world["db"].execute("SELECT path FROM checkouts").fetchone()[0])
+    cache = folder / ".pytest_cache"
+    cache.mkdir()
+    scan = os.scandir
+
+    def checked_scan(path):
+        if Path(path) == cache:
+            raise PermissionError(13, "Permission denied", str(cache))
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", checked_scan)
+        with pytest.raises(central_checkout.CheckoutError, match="cannot inspect"):
+            call(world, "close", branch=branch)
+    assert (folder / ".git").is_file() and not call(world, "status", branch=branch)["changes"]
+    assert call(world, "close", branch=branch)["closed"]
 
 
 def test_one_account_never_reaches_anothers_checkout_or_branch(world):

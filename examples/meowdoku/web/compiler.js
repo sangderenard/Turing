@@ -19,7 +19,10 @@ async function loadProduct() {
   if (document.querySelector("main[data-compiled-products]")) {
     const response = await fetch(new URL("compiled-products.json", import.meta.url));
     if (!response.ok) throw new Error("The published file inventory could not be read.");
-    for (const file of await response.json()) {
+    let inventory;
+    try { inventory = await response.json(); } catch { throw new Error("The published file inventory was not JSON."); }
+    if (!Array.isArray(inventory)) throw new Error("The published file inventory was empty.");
+    for (const file of inventory) {
       const item = document.createElement("li");
       const name = document.createElement("a");
       name.href = file.path.split("/").map(encodeURIComponent).join("/");
@@ -31,7 +34,9 @@ async function loadProduct() {
   }
   const response = await fetch(new URL("./mathlab_wgsl_sample.json", import.meta.url));
   if (!response.ok) throw new Error("The saved shader and ABI could not be read.");
-  const product = await response.json();
+  let product;
+  try { product = await response.json(); } catch { throw new Error("The saved shader and ABI were not JSON."); }
+  if (!product || typeof product !== "object" || Array.isArray(product)) throw new Error("The saved shader and ABI were empty.");
   byId("shader").textContent = product.shader;
   byId("abi").textContent = JSON.stringify(product.abi, null, 2);
   const run = byId("run");

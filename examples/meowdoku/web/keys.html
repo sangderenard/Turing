@@ -24,11 +24,13 @@
     <p class="muted">Created in your browser for file encryption. Friends use its public half to encrypt files for you; your private half is never sent to them. The server stores a passphrase-encrypted recovery copy for a new device. Keep the recovery passphrase: losing it makes old encrypted files unreadable. The unlocked key stays in this page's memory only.</p>
     <p id="file-key-state">Checking file key…</p><p>Fingerprint: <code id="fingerprint">—</code></p>
     <form id="setup-form" hidden>
+      <input class="file-key-account" type="text" autocomplete="username" aria-hidden="true" tabindex="-1" readonly hidden>
       <p><label>New recovery passphrase (12 characters or more)<input id="setup-pass" type="password" autocomplete="new-password" minlength="12" required></label></p>
       <p><label>Repeat passphrase<input id="setup-confirm" type="password" autocomplete="new-password" minlength="12" required></label></p>
       <button type="submit">Generate file key</button>
     </form>
     <form id="unlock-form" class="row" hidden>
+      <input class="file-key-account" type="text" autocomplete="username" aria-hidden="true" tabindex="-1" readonly hidden>
       <label>Recovery passphrase<input id="unlock-pass" type="password" autocomplete="off" required></label>
       <button type="submit">Unlock for this page</button>
     </form>

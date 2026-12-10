@@ -78,6 +78,11 @@ console.log('Quick slots: empty, persistence, capture isolation, separate storag
 
 const {runCalibrationSet}=await import('../examples/meowdoku/web/marble_calibration.js');
 const events=[];const calDoc={getElementById:id=>id==='lighting-profiles'?{dispatchEvent:e=>events.push(e.type)}:null};
-await assert.rejects(runCalibrationSet(calDoc,{}, {subject:{shell:'missing'}}),/missing control/);
+await assert.rejects(runCalibrationSet(calDoc,{}, {subject:{shell:'missing'}}),/viewer-eye hold/);
+assert.deepEqual(events.splice(0),['room-calibration-start','room-calibration-end']);
+// Calibration holds the viewer's eye neutral while it reads the Phong canvas, and releases it on failure.
+let eyeHeld=0;const eyeCtx={holdViewerEye:()=>{eyeHeld++;return ()=>{eyeHeld--;};}};
+await assert.rejects(runCalibrationSet(calDoc,eyeCtx, {subject:{shell:'missing'}}),/missing control/);
+assert.equal(eyeHeld,0,'the eye hold is released');
 assert.deepEqual(events,['room-calibration-start','room-calibration-end']);
 console.log('Failed calibration restores Room channel in finally');

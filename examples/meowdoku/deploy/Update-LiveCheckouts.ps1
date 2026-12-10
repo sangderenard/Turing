@@ -11,10 +11,12 @@ The site's pages are a published copy (web_export.py), not the source tree: a re
 spectral-analyzer moved, or with -ExportWeb, the pages are exported again from the live turing checkout (web_export.py
 --skip-boards, so the board database is kept) into each web folder the servers serve: build\meowdoku\web and every --web-dir
 in instances.json. -ExportWeb republishes what the live checkout holds now, even what is not on the remote.
+Nodus's binaries are built, not read from the checkout: when nodus moved, its build is staged for the next restart
+(Stage-NodusBuild.ps1, safe while live; STAGED_NODUS_BUILDS.md), which installs it. -NoStage leaves that to `stm stage`.
 .EXAMPLE   $env:MEOWDOKU_OPERATOR='<operator>'; $env:MEOWDOKU_STATE_DIR='C:\dev\Powershell\srv\state'; .\Update-LiveCheckouts.ps1 -WhatIf
 .EXAMPLE   .\Update-LiveCheckouts.ps1 -ExportWeb      # move what landed, and publish the pages even if nothing moved
 #>
-param([switch]$WhatIf, [switch]$MoveIdenticalUntracked, [switch]$ExportWeb, [string]$User = $env:MEOWDOKU_OPERATOR, [string]$PasswordFile,
+param([switch]$WhatIf, [switch]$MoveIdenticalUntracked, [switch]$ExportWeb, [switch]$NoStage, [string]$User = $env:MEOWDOKU_OPERATOR, [string]$PasswordFile,
       [string]$AccountsDb, [string]$StateDir)
 
 # ---- Operator gate (authz.py script-auth): only accounts in script_access with deploy_scripts may run this script. Not skippable; -WhatIf is gated too.
@@ -139,4 +141,25 @@ if ($ExportWeb -or $pagesMoved.Count) {
     }
     if ($failed.Count) { throw "The pages were not published into: $($failed -join ', ')" }
     if (-not $WhatIf) { Write-Host 'Pages published; a page reload shows them (no restart needed for pages).' }
+}
+
+# Nodus. The stack loads Nodus from its build trees, so a moved nodus checkout changes nothing until it is built; building
+# in the live trees collides with the files the stack holds. Its build is staged beside them for the next restart.
+$nodusMoved = @($rows | Where-Object { $_.State -in @('moved', 'would move') -and $_.Repository -eq 'nodus' })
+if ($nodusMoved.Count) {
+    $stage = Join-Path $PSScriptRoot 'Stage-NodusBuild.ps1'
+    Write-Host ''
+    if ($NoStage) {
+        Write-Host 'nodus moved; its build is not staged (-NoStage). Run `stm stage` before the restart.'
+    } elseif ($WhatIf) {
+        Write-Host "nodus would move; its build would be staged: $stage"
+    } else {
+        Write-Host "Staging the Nodus build (nodus moved): $stage"
+        $global:LASTEXITCODE = 0
+        $staged = $true
+        try { & $stage -StateDir $StateDir } catch { $staged = $false; Write-Warning "Stage-NodusBuild.ps1 failed: $_" }
+        if (-not $staged -or $LASTEXITCODE) {
+            Write-Warning "The Nodus build was not staged (exit ${LASTEXITCODE}): the restart keeps the Nodus build it has."
+        } else { Write-Host 'Nodus staged; the next restart installs it.' }
+    }
 }

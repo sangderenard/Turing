@@ -3372,6 +3372,7 @@ from .abstraction_methods.trigonometry import (
     csch as trig_csch,
     coth as trig_coth,
     sinc as trig_sinc,
+    lambertw as trig_lambertw,
     deg2rad as trig_deg2rad,
     rad2deg as trig_rad2deg,
 )
@@ -3748,6 +3749,7 @@ _bind_and_wrap({
     "csch": trig_csch,
     "coth": trig_coth,
     "sinc": trig_sinc,
+    "lambertw": trig_lambertw,
     "deg2rad": trig_deg2rad,
     "rad2deg": trig_rad2deg,
 })

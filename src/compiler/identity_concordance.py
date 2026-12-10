@@ -1182,6 +1182,45 @@ def _physical_unset(key: str, item: Any) -> bool:
     return item is None or (key == "sequence_arena" and item is False)
 
 
+def _booked_rebinding_view(
+    book: Any, scope: Any, value_id: int, shape: tuple, storage_shape: tuple,
+) -> bool:
+    """Whether the book records ``value_id`` in ``scope`` as the replacement
+    of a folded aggregate output that is a declared ``shape`` view of it.
+
+    Program: ``linear_solve`` 2x2 law, ``_row(M, selector)``.
+    ``legalize_aggregate_output_views`` folds the planned region's
+    ``selector.unsqueeze(-1)`` output onto formal 1 as a (2, 1) occurrence
+    and books AGGREGATE_PASSTHROUGH_REBINDING ``(scope, original)`` ->
+    ``(replacement 1, callee, caller_id, view_shape (2, 1))``.  The row of
+    storage 1 is (2,), as its ABI states.  Wrong record: this audit read the
+    occurrence as a second type of id 1 ("resident occurrence carries (2, 1)")
+    because it was never taught the rebinding row.  Rule: an occurrence of the
+    row's dtype whose shape is exactly a view shape that a rebinding row in
+    this scope names for this replacement, over the same element count, is
+    that booked view (``semantic_view_output`` reads the same row)."""
+    from math import prod
+
+    from .concordance_declarations import AGGREGATE_PASSTHROUGH_REBINDING
+
+    if not shape or not storage_shape:
+        return False
+    if prod(map(int, shape)) != prod(map(int, storage_shape)):
+        return False
+    page = book.pages.get(AGGREGATE_PASSTHROUGH_REBINDING.name)
+    if page is None:
+        return False
+    for row in page.scope_rows(scope):
+        if not (isinstance(row, tuple) and len(row) == 2):
+            continue
+        fact = page.latest(row)
+        if (isinstance(fact, tuple) and len(fact) == 4
+                and int(fact[0]) == int(value_id)
+                and tuple(map(int, fact[3] or ())) == tuple(map(int, shape))):
+            return True
+    return False
+
+
 _UNSOURCED_KINDS = frozenset({"unsourced-fact", "unsourced-identity",
                               "ssa-physical-unposted"})
 
@@ -4223,6 +4262,7 @@ class CorrelationTable:
         from .concordance_declarations import (
             COMPILE_POLICY, C_OPERATOR_SAFETY, SOURCE_EXCEPTION_OPERATION,
             SOURCE_PROCESS_OPERATION, C_EXCEPTION_OPERATION, LLVM_EXCEPTION_OPERATION,
+            FORTRAN_EXCEPTION_OPERATION,
             SOURCE_EXCEPTION_INGESTION,
             SOURCE_EXCEPTION_NORMAL_BINDING, SOURCE_EXCEPTION_NODE,
             SOURCE_ACTIVITY_BINDING, SOURCE_ACTIVITY_NODE, NAME_BINDING,
@@ -4605,11 +4645,14 @@ class CorrelationTable:
                                                 instruction.failure_arms_for(book), instruction.attributes["operator_safety_policy"])):
                 found.append(Finding("c-operator-safety", str(row[1]), None,
                                      "C division arms disagree with the SSA operator definition"))
-        # The C and LLVM lanes materialize the same SSA exception operators
+        # Each native lane materializes the same SSA exception operators
         # against the same source fact; each policy row is read the same way.
         for exception_page, finding_kind, lane in (
                 (C_EXCEPTION_OPERATION, "c-exception-provenance", "C"),
-                (LLVM_EXCEPTION_OPERATION, "llvm-exception-provenance", "LLVM")):
+                (LLVM_EXCEPTION_OPERATION, "llvm-exception-provenance", "LLVM"),
+                (FORTRAN_EXCEPTION_OPERATION, "fortran-exception-provenance", "Fortran")):
+            if exception_page.name not in book.registry.pages:
+                continue
             for row in book.page(exception_page).rows():
                 source, name, _result = row
                 data = book.page(exception_page).latest(row)
@@ -16024,7 +16067,11 @@ class CorrelationTable:
                         "ssa-publication-unresolved", str(name), value_id,
                         f"resident occurrence uses {cell!r} with fact {fact!r}",
                     ))
-                elif (dtype, shape) != (fact.dtype, tuple(fact.shape or ())):
+                elif (dtype, shape) != (fact.dtype, tuple(fact.shape or ())) and not (
+                    dtype == fact.dtype
+                    and _booked_rebinding_view(book, scope, value_id, shape,
+                                               tuple(fact.shape or ()))
+                ):
                     found.append(Finding(
                         "ssa-publication-type-disagreement", str(name), value_id,
                         f"{cell!r} records {(fact.dtype, tuple(fact.shape or ()))!r}; "
@@ -17988,6 +18035,7 @@ class CorrelationTable:
             SOURCE_FUNCTION_REACHABILITY, SOURCE_VALUE_CLASS,
         )
         from .source_bytes_concat_class import _class_matches_operand
+        from .source_call_return_class import has_multiple_live_return_sites
 
         book = dict(getattr(module, "metadata", {}) or {}).get("identity_book")
         if book is None:
@@ -18047,6 +18095,7 @@ class CorrelationTable:
                         reached[0]
                     )}
                     and output.row[1] == 0
+                    and not has_multiple_live_return_sites(book, output.row[0])
                     and book.page(SOURCE_ACTIVITY_SCOPE).latest(
                         (output.row[0],)
                     ) == reached[0].row[2]
@@ -18063,6 +18112,72 @@ class CorrelationTable:
                     and _class_matches_operand(
                         book, class_cells[0], returned[0],
                     )
+                )
+            if not valid and len(outputs) == 1 and len(reached) == 1:
+                # A source output names the trailing result even when earlier
+                # authored returns feed the same SSA result arena. Every
+                # live source slot must carry its own bytes class proof.
+                from .concordance_declarations import RETURN_SITE_SLOT
+                from .source_call_return_class import live_bytes_return_sites
+
+                output = outputs[0]
+                output_fact = book.page(SEMANTIC_OUTPUT).cell(
+                    output.row, output.column,
+                )
+                sites = live_bytes_return_sites(
+                    book, output.row[0], reached[0].row[2],
+                )
+                slots = tuple(c for c in causes if c.page == RETURN_SITE_SLOT)
+                source_classes = tuple(c for c in causes
+                                       if c.page == SOURCE_VALUE_CLASS)
+                expected_returns = {site[1] for site in sites}
+                expected_classes = {site[2] for site in sites}
+                output_returns = tuple(
+                    site[1] for site in sites
+                    if isinstance(output_fact, tuple)
+                    and len(output_fact) == 2
+                    and site[1].row[1] == output_fact[1]
+                    and site[1] in {
+                        parent for parent, _ in book.edges_into(output)
+                    }
+                )
+                valid = (
+                    isinstance(result_fact, tuple)
+                    and len(result_fact) == 3
+                    and result_fact[1:] == ("builtins.bytes", 1)
+                    and len(sites) >= 2
+                    and has_multiple_live_return_sites(book, output.row[0])
+                    and len(reach_calls) == 1
+                    and len(calls) == len(sites) + 1
+                    and set(calls) == {reach_calls[0], *expected_returns}
+                    and len(addresses) in (1, 2)
+                    and any(book.page(FUNCTION_ADDRESS).cell(
+                        address.row, address.column,
+                    ) == result_fact[0] for address in addresses)
+                    and reached[0].row[:2] == row
+                    and book.page(SOURCE_FUNCTION_REACHABILITY).cell(
+                        reached[0].row, reached[0].column,
+                    ) is True
+                    and reach_calls[0].row[1] == row[1]
+                    and reach_calls[0] in {
+                        parent for parent, _ in book.edges_into(reached[0])
+                    }
+                    and output.row[1] == 0
+                    and book.page(SOURCE_ACTIVITY_SCOPE).latest(
+                        (output.row[0],)
+                    ) == reached[0].row[2]
+                    and len(output_returns) == 1
+                    and set(slots) == {site[0] for site in sites}
+                    and len(slots) == len(sites)
+                    and set(source_classes) == expected_classes
+                    and len(source_classes) == len(sites)
+                    and caller_class is not None
+                    and cell in {
+                        parent for parent, _ in book.edges_into(caller_class)
+                    }
+                    and book.page(SOURCE_VALUE_CLASS).cell(
+                        caller_class.row, caller_class.column,
+                    )[:2] == ("builtins.bytes", 1)
                 )
             if not valid:
                 found.append(Finding(
@@ -19706,6 +19821,23 @@ class CorrelationTable:
         for block_name, block in function.blocks.items():
             for index, instruction in enumerate(block.instrs):
                 if instruction.res is not None:
+                    # Program: ``box = Box(); box.bump(n)`` where ``bump``
+                    # ends ``return self`` (issue 165e1a53).  The linked
+                    # call's result is the receiver's own frame id (one of
+                    # its operands, ``result_aliases_frame``): the call
+                    # updates that object in place, it does not define it,
+                    # so the constructor call reading it earlier is not a
+                    # use before definition.
+                    if (
+                        instruction.op in {"Call", "call"}
+                        and instruction.attributes.get("result_aliases_frame")
+                        and any(
+                            getattr(argument, "id", None) is not None
+                            and int(argument.id) == int(instruction.res.id)
+                            for argument in instruction.args
+                        )
+                    ):
+                        continue
                     definition_sites[int(instruction.res.id)].append(
                         (block_name, index)
                     )

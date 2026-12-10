@@ -98,3 +98,28 @@ assert.deepEqual(Object.fromEntries(seen),{wall:4*64,floor:64,ceiling:64});
 console.log('Studio room: six closed surfaces, inward winding, scaled bounds, fixed exact window and material patterns passed');
 
 assert.deepEqual(studioRoomBounds(),studioRoomBounds(6));
+
+// Two sides plus thickness: with a window thickness the glass cells leave the rear wall and become
+// one closed pane whose room-facing side is exactly those cells, flush with the wall.
+{
+  const {proveClosedOutward} = await import('../examples/meowdoku/web/marble_sheet_thickness.js');
+  const key = f => f.slice(0, 3).map(p => p.join(',')).sort().join('|') + `#${f[3]}`;
+  for (const scale of [1, 3, 8]) for (const thickness of [.006, .05]) {
+    const parts = [], thin = studioRoomFaces({scale, material, windowOn: true, glassMaterial});
+    const thick = studioRoomFaces({scale, material, windowOn: true, glassMaterial, windowThickness: thickness, onSurface: p => parts.push(p)});
+    const b = studioRoomBounds(scale), window = parts.find(p => p.id === 'window');
+    assert.ok(window && window.closed && proveClosedOutward(window.faces), 'the pane is one closed outward solid');
+    assert.equal(parts.reduce((n, p) => n + p.faces.length, 0), thick.length, 'parts cover every face');
+    assert.ok(window.faces.every(f => f[3] === glassMaterial), 'one material: a dielectric volume candidate');
+    assert.ok(parts.filter(p => p !== window).every(p => p.faces.every(f => f[3] !== glassMaterial)), 'no glass is left in the wall');
+    const front = window.faces.filter(f => f.slice(0, 3).every(p => p[2] === b.backZ));
+    assert.deepEqual(new Set(front.map(key)), new Set(thin.filter(f => f[3] === glassMaterial).map(key)), 'the room side is the old glass cells');
+    for (const f of front) assert.ok(cross(subtract(f[1], f[0]), subtract(f[2], f[0]))[2] > 0, 'the room side faces the room');
+    assert.ok(window.faces.every(f => f.slice(0, 3).every(p => Math.abs(p[2] - b.backZ) < 1e-12 || Math.abs(p[2] - (b.backZ - thickness)) < 1e-12)),
+      'the pane grows one thickness behind the wall');
+    const others = thick.filter(f => !window.faces.includes(f));
+    assert.deepEqual(new Set(others.map(key)), new Set(thin.filter(f => f[3] !== glassMaterial).map(key)), 'the rest of the room is unchanged');
+  }
+  for (const bad of [-1, NaN, Infinity, '1']) assert.throws(() => studioRoomFaces({material, windowOn: true, glassMaterial, windowThickness: bad}), RangeError);
+  console.log('Studio room window: a closed glass pane flush with the rear wall, the rest of the room unchanged');
+}

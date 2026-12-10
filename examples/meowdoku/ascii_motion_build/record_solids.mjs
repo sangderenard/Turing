@@ -65,7 +65,7 @@ async function record(scene){
   }
   el('frame-marble').click();await sleep(500);
 
-  const {startStudioPhongRecording,captureCurrentStudioScene}=await import('./marble_studio.js');
+  const {startStudioPhongRecording,studioPhongRecordingState,captureCurrentStudioScene}=await import('./marble_studio.js');
   if(!scene.orbitSteps){
     const {STUDIO_LIGHTS}=await import('./marble_light_strengths.js');
     const lighting=captureCurrentStudioScene().state.authoring.lighting;
@@ -101,8 +101,8 @@ async function record(scene){
   }
   const result=startStudioPhongRecording({fps:24,lensForFrame});
   result.catch(()=>{});
-  for(let i=0;i<150&&!samples.size;i++){await Promise.race([sleep(100),result]);}
-  if(!samples.size)throw Error('No recording frame requested a lens.');
+  for(let i=0;i<300&&studioPhongRecordingState().frames===0;i++)await Promise.race([sleep(100),result]);
+  if(!studioPhongRecordingState().frames)throw Error('No completed recording frame.');
   const canvas=el('view'),rect=canvas.getBoundingClientRect(),x=rect.left+rect.width*.8,y=rect.top+rect.height*.22;
   function pointer(kind,dx,dy){
     canvas.dispatchEvent(new PointerEvent(kind,{pointerId:3,pointerType:'mouse',button:0,
@@ -121,9 +121,9 @@ async function record(scene){
       zoom=280*travel;
       if(k%4===0)set('table-left-arc',(-30+40*Math.sin(angle)).toFixed(1),'input');
     }
-    const prior=samples.size;
-    for(let i=0;i<100&&samples.size===prior;i++)await Promise.race([new Promise(requestAnimationFrame),result]);
-    if(samples.size===prior)throw Error('Studio stopped producing focused frames.');
+    const prior=studioPhongRecordingState().frames;
+    for(let i=0;i<300&&studioPhongRecordingState().frames===prior;i++)await Promise.race([new Promise(requestAnimationFrame),result]);
+    if(studioPhongRecordingState().frames===prior)throw Error('Studio stopped producing completed recording frames.');
   }
   pointer('pointerup',0,0);
   el('phong-capture-stop').click();

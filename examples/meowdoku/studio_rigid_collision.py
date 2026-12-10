@@ -239,7 +239,7 @@ def convex_triangle_sat(vertices, faces, edges, triangle, *, internal_edges=None
     out of the triangle. This is a narrow-phase predicate/axis, not a contact
     manifold: callers must clip features before assigning impulse lever arms.
     """
-    if len(vertices) < 4 or len(triangle) != 3 or not faces or not edges:
+    if len(vertices) < 4 or len(triangle) != 3 or len(faces) == 0 or len(edges) == 0:
         raise ValueError("convex hull topology and one scene triangle are required")
     zero = vertices[0][0] * 0.0
     triangle_normal = _cross(_sub(triangle[1],triangle[0]), _sub(triangle[2], triangle[0]))

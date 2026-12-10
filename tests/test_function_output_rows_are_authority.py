@@ -9,6 +9,7 @@ reader given only the rows (no metadata) pairs from the rows.
 from __future__ import annotations
 
 import sys
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +24,7 @@ from src.compiler.concordance_declarations import (  # noqa: E402
 from src.compiler.extraction_contract import ExtractionContract  # noqa: E402
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa  # noqa: E402
 from src.compiler.identity_concordance import (  # noqa: E402
-    ConcordanceRefusal, IdentityBook, IdentityPage, Mode, Novel, Registry,
+    ConcordanceRefusal, IdentityBook, PackedCellPage, Mode, Novel, Registry,
     REGISTRY, begin_identity_book, end_identity_book, identity_book,
 )
 from src.compiler.ssa_reachability import (  # noqa: E402
@@ -36,10 +37,10 @@ def f(a: int, b: int) -> int:
 '''
 
 
-def _lower():
+def _lower(source=SOURCE):
     contract = ExtractionContract(ROOT / "extraction_contracts" / "program_extraction.yaml")
     module, _outputs, exports = lower_ast_source_to_ssa(
-        SOURCE, "f", extraction_contract=contract,
+        source, "f", extraction_contract=contract,
         progress=lambda message: None, progress_bars=False,
     )
     return module, module.functions[exports[0]]
@@ -54,8 +55,34 @@ def test_writer_publishes_metadata_as_the_rows_in_row_order():
     )
 
 
+def test_repeated_return_value_keeps_both_semantic_slots():
+    source = '''
+def f(a: float, b: float) -> tuple:
+    low = a + b
+    high = a - b
+    slope = low * b
+    return (low, high, low, slope)
+'''
+    contract = ExtractionContract(ROOT / "extraction_contracts" / "program_extraction.yaml")
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        source, "f", extraction_contract=contract,
+        progress=lambda message: None, progress_bars=False,
+    )
+    function = module.functions[exports[0]]
+    rows = function_output_rows(function, book=identity_book(module))
+    assert len(rows) == 4
+    assert rows[0] == rows[2]
+    returned = [
+        int(value.id) for block in function.blocks.values()
+        for instruction in block.instrs if instruction.op == "Ret"
+        for value in instruction.args
+    ]
+    assert len(returned) == 4
+    assert returned[0] == returned[2]
+
+
 def test_writer_refuses_when_recovery_and_posted_row_disagree(monkeypatch):
-    real_latest = IdentityPage.latest
+    real_latest = PackedCellPage.latest
 
     def latest(self, row, default=None):
         fact = real_latest(self, row, default)
@@ -68,9 +95,9 @@ def test_writer_refuses_when_recovery_and_posted_row_disagree(monkeypatch):
             return (fact[0], int(fact[1]) + 1000)
         return fact
 
-    monkeypatch.setattr(IdentityPage, "latest", latest)
+    monkeypatch.setattr(PackedCellPage, "latest", latest)
     with pytest.raises(ConcordanceRefusal) as raised:
-        _lower()
+        _lower(SOURCE.replace(" + 1", f" + {uuid.uuid4().int % 1000000000}"))
     message = str(raised.value)
     assert "semantic_output page, row" in message
     assert "the reducer's row holds" in message

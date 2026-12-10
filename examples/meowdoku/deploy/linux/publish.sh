@@ -5,15 +5,18 @@
 # A checkout moves only when it is on its default branch with no tracked changes, and only by fast-forward: ahead and
 # diverged are reported and left. A shallow clone -- what bootstrap_linux.sh makes -- is deepened first until git can
 # prove whether one tip descends from the other. Nothing is pushed, reset or deleted. A restart loads moved code.
-#   publish.sh [--what-if] [--export-web | --oracle-site]
+#   publish.sh [--what-if] [--move-identical] [--export-web | --oracle-site]
+# --move-identical backs up only exact-byte matches of newly tracked files before the fast-forward; differences block.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 WHATIF=0
 EXPORT=0
 ORACLE_SITE=0
+MOVE_IDENTICAL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --what-if) WHATIF=1; shift ;;
+    --move-identical) MOVE_IDENTICAL=1; shift ;;
     --export-web) EXPORT=1; shift ;;
     --oracle-site) ORACLE_SITE=1; EXPORT=1; shift ;;
     *) refuse "unknown argument $1" ;;
@@ -77,6 +80,30 @@ for entry in "${ENTRIES[@]}"; do
   if git -C "$path" merge-base --is-ancestor "$there" "$here"; then row ahead "commits not on $REMOTE"; continue; fi
   if ! git -C "$path" merge-base --is-ancestor "$here" "$there"; then row diverged "both have commits of their own"; continue; fi
   if [ "$WHATIF" -eq 1 ]; then row "would move" "${here:0:8} -> ${there:0:8}"; continue; fi
+  if [ "$MOVE_IDENTICAL" -eq 1 ]; then
+    # Check the added paths before Git's fast-forward. An untracked symlink or different file stays in place.
+    collisions=(); different=()
+    while IFS= read -r -d '' rel; do
+      if [ -e "$path/$rel" ] || [ -L "$path/$rel" ]; then
+        if git -C "$path" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then continue; fi
+        collisions+=("$rel")
+        if [ ! -f "$path/$rel" ] || [ -L "$path/$rel" ] ||
+           [ "$(git -C "$path" hash-object --no-filters -- "$path/$rel")" != "$(git -C "$path" rev-parse "$REMOTE/$base:$rel")" ]; then
+          different+=("$rel")
+        fi
+      fi
+    done < <(git -C "$path" diff --no-renames --name-only -z --diff-filter=A HEAD "$REMOTE/$base" --)
+    if [ "${#different[@]}" -gt 0 ]; then row blocked "untracked files differ from landed: ${different[*]}"; continue; fi
+    if [ "${#collisions[@]}" -gt 0 ]; then
+      mkdir -p "$STATE_DIR/backups"
+      backup_dir="$(mktemp -d "$STATE_DIR/backups/untracked-$name-$(date -u +%Y%m%d-%H%M%S)-XXXXXX")"
+      for rel in "${collisions[@]}"; do
+        mkdir -p "$backup_dir/$(dirname "$rel")"
+        mv -- "$path/$rel" "$backup_dir/$rel"
+      done
+      say "backed up ${#collisions[@]} exact untracked file(s) to $backup_dir"
+    fi
+  fi
   if git -C "$path" merge --ff-only --quiet "$REMOTE/$base"; then row moved "${here:0:8} -> ${there:0:8}"; MOVED+=("$name")
   else row blocked "untracked files in the way"; fi
 done

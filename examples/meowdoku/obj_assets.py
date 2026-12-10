@@ -179,7 +179,7 @@ class Store:
             spec.loader.exec_module(module)
             self._loader = module.load_obj
         try:
-            vertices, ids, pbr, names = self._loader(obj, mtl)
+            vertices, ids, pbr, names, material_terms = self._loader(obj, mtl, with_mtl_terms=True)
         except (ValueError, IndexError, OverflowError) as exc:
             raise AssetError(str(exc)) from exc
         if not len(vertices) or not np.isfinite(vertices).all() or not np.isfinite(pbr).all():
@@ -202,6 +202,7 @@ class Store:
             return None
         return {'vertices': vertices.reshape(-1).tolist(), 'material_ids': ids.tolist(),
                 'pbr': pbr.reshape(-1).tolist(), 'material_names': list(names),
+                'material_terms': list(material_terms),
                 'omitted_degenerate_triangles': omitted}
 
     def _record(self, digest):
@@ -258,6 +259,8 @@ class Store:
     def put(self, value, account_id):
         if account_id is None:
             raise AssetError('Log in to add an OBJ asset', 401)
+        if isinstance(value, dict) and 'studio_part' in value:
+            value = studio_part_source(value)
         if not isinstance(value, dict) or set(value) not in ({'name', 'obj'}, {'name', 'obj', 'mtl'}):
             raise AssetError('Expected name, obj and optional mtl text')
         if not isinstance(value['name'], str) or not 1 <= len(value['name'].strip()) <= 80:
@@ -310,8 +313,30 @@ class Store:
         return self.get(digest, verified_owner_id, geometry=False)
 
 
+def subject_ids(asset, design, index):
+    """Per-face Studio material ids, as web/marble_imported_object.js assigns them.
+
+    studio-shell: the design's shell material on every face. studio-catalogue:
+    each OBJ material name is a Studio catalogue material and each face takes
+    its catalogue row."""
+    mode = design.get("material_mode")
+    faces = len(asset['geometry']['vertices']) // 9
+    if mode == "studio-shell":
+        return np.full(faces, index[design["shell"]], dtype='<u4')
+    if mode == "studio-catalogue":
+        names = asset['geometry']['material_names']
+        missing = [name for name in names if name not in index]
+        if missing:
+            raise AssetError(f"OBJ materials are not Studio catalogue materials: {', '.join(missing)}")
+        rows = np.asarray([index[name] for name in names], dtype='<u4')
+        return rows[np.asarray(asset['geometry']['material_ids'], dtype=np.int64)]
+    raise AssetError("Choose the Studio shell override or Studio catalogue materials")
+
+
 def subject_packet(asset, shell):
-    """Use the supplied float32 face order and geometric flat normals."""
+    """Use the supplied float32 face order and geometric flat normals.
+
+    ``shell`` is one material id for every face, or one id per face."""
     positions = np.asarray(asset['geometry']['vertices'], dtype='<f4').reshape(-1, 9)
     tri = positions.astype(np.float64).reshape(-1, 3, 3)
     cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
@@ -320,3 +345,68 @@ def subject_packet(asset, shell):
     packed = np.empty(len(positions), dtype=[('positions', '<f4', (9,)), ('normals', '<f4', (9,)), ('id', '<u4')])
     packed['positions'], packed['normals'], packed['id'] = positions, normals, shell
     return packed
+
+
+def _engine_toy():
+    """engine_toy beside this repository (web_export's rule), or ENGINE_TOY_ROOT."""
+    import sys
+    root = (Path(os.environ["ENGINE_TOY_ROOT"]).resolve() if os.environ.get("ENGINE_TOY_ROOT")
+            else Path(__file__).resolve().parents[3] / "engine_toy")
+    if str(root) not in sys.path:
+        sys.path.append(str(root))
+    return root
+
+
+def studio_part_source(value):
+    """{name, studio_part, yaw_deg?} -> {name, obj, mtl}: an engine_toy machine as an OBJ source.
+
+    The part is one of studio_parts.studio_part_catalog()'s parts or instruments (the same catalogue
+    web_export gives Studio); engine_toy/machine_obj.py writes it, one group per body, each named
+    by its Studio catalogue material. The result is stored like any uploaded OBJ."""
+    if set(value) - {'name', 'studio_part', 'yaw_deg'} or not isinstance(value.get('studio_part'), str):
+        raise AssetError('Expected name, studio_part and optional yaw_deg')
+    yaw = value.get('yaw_deg', 0.0)
+    if isinstance(yaw, bool) or not isinstance(yaw, (int, float)) or not math.isfinite(yaw) or abs(yaw) > 360:
+        raise AssetError('yaw_deg must be a finite angle within one turn')
+    _engine_toy()
+    import machine_obj
+    from studio_parts import studio_part_catalog
+    catalog = studio_part_catalog()
+    entries = {entry['key']: entry for entry in [*catalog['parts'], *catalog.get('instruments', [])]}
+    if value['studio_part'] not in entries:
+        raise AssetError('No such Studio part', 404)
+    obj, mtl = machine_obj.part_obj(entries[value['studio_part']], float(yaw))
+    return {'name': value.get('name'), 'obj': obj, 'mtl': mtl}
+
+
+def studio_part_regions(value, source_sha256):
+    """{studio_part, yaw_deg?} -> {regions, obj_bounds_m}: the machine page regions of that
+    engine_toy machine (engine_toy/machine_obj.py part_regions), in the coordinates of the OBJ
+    it writes, and that OBJ's box.
+
+    The scene asset must be that exact OBJ: its source digest is compared with the
+    OBJ machine_obj writes for the same part and turn, so regions never describe a
+    different machine than the one photographed."""
+    if (not isinstance(value, dict) or set(value) - {'studio_part', 'yaw_deg'}
+            or not isinstance(value.get('studio_part'), str)):
+        raise AssetError('Expected studio_part and optional yaw_deg')
+    yaw = value.get('yaw_deg', 0.0)
+    if isinstance(yaw, bool) or not isinstance(yaw, (int, float)) or not math.isfinite(yaw) or abs(yaw) > 360:
+        raise AssetError('yaw_deg must be a finite angle within one turn')
+    _engine_toy()
+    import machine_obj
+    from studio_parts import studio_part_catalog
+    catalog = studio_part_catalog()
+    entries = {entry['key']: entry for entry in [*catalog['parts'], *catalog.get('instruments', [])]}
+    if value['studio_part'] not in entries:
+        raise AssetError('No such Studio part', 404)
+    entry = entries[value['studio_part']]
+    obj, _mtl = machine_obj.part_obj(entry, float(yaw))
+    if hashlib.sha256(obj.encode('utf-8')).hexdigest() != source_sha256:
+        raise AssetError('The scene asset is not this Studio part at this turn', 409)
+    # The OBJ's own box: the importer recentres and rescales the mesh uniformly, so
+    # this box and the asset geometry's box fix where each region lands.
+    points = [[float(x) for x in line.split()[1:4]] for line in obj.splitlines() if line.startswith('v ')]
+    bounds = {'min': [min(p[a] for p in points) for a in range(3)],
+              'max': [max(p[a] for p in points) for a in range(3)]}
+    return {'regions': machine_obj.part_regions(entry, float(yaw)), 'obj_bounds_m': bounds}

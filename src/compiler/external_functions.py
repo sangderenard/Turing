@@ -529,7 +529,7 @@ def _respelled(compilation: Any, callees: Mapping[int, str]) -> Any:
 
 def externals_for_law(compilation: Any, law: str, batch: int,
                       supplied: Mapping[str, Any] | None = None, *,
-                      book: Any = None):
+                      book: Any = None, precision_policy: Any = None):
     """The law's declared externals, one leaf per (external, callsite shape).
 
     Returns ``(compilation, source, bindings)``: the compilation whose
@@ -559,7 +559,8 @@ def externals_for_law(compilation: Any, law: str, batch: int,
     declared = dict((str(name), int(arity))
                     for name, arity in metadata.get("external_functions") or ())
     if not declared:
-        return compilation, symbolic_abstract_tensor_source(compilation, law), {}
+        return compilation, symbolic_abstract_tensor_source(
+            compilation, law, precision_policy), {}
     supplied = dict(supplied or {})
     calls = [
         instruction
@@ -619,7 +620,8 @@ def externals_for_law(compilation: Any, law: str, batch: int,
         for shape, leaf in leaves_of.get(function, {}).items():
             leaf.derivative = leaves_of.get(derivative, {}).get(shape)
     specialized = _respelled(compilation, callees)
-    return specialized, symbolic_abstract_tensor_source(specialized, law), bindings
+    return specialized, symbolic_abstract_tensor_source(
+        specialized, law, precision_policy), bindings
 
 
 # -- the leaf and its lowered calls on the program's book ---------------------

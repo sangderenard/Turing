@@ -12,6 +12,18 @@ import threading
 import networkx as nx
 import pytest
 
+from src.compiler.source_control_ingestion import UnadmittedSourceControlTopology
+
+# Native try/except is refused at source ingestion by the declared
+# native_exception_control_gap (see docs/DREAM_INTERPRETER_LIMITS.md).  Tests
+# that state what an admitted try must produce are pinned to that refusal:
+# any other failure stays red, and strict XPASS turns red once try is admitted.
+_TRY_NOT_ADMITTED = pytest.mark.xfail(
+    raises=UnadmittedSourceControlTopology,
+    strict=True,
+    reason="native try/except is refused by native_exception_control_gap",
+)
+
 from src.common.tensors.topological_reducer import (
     _concorded_static_parameter_bindings,
     _concord_source_value_class,
@@ -48,6 +60,10 @@ class _StaticClassMethodFactory:
     def __init__(self, value):
         self.value = value
 
+    @classmethod
+    def make(cls, value):
+        return cls(value)
+
 
 class _RetainedScalarFieldOwner:
     def advance(self):
@@ -75,10 +91,6 @@ def test_retained_method_scalar_store_declares_receiver_field():
     assert graph.G.graph["class_table"][
         "_RetainedScalarFieldOwner"
     ]["fields"] == ("counter",)
-
-    @classmethod
-    def make(cls, value):
-        return cls(value)
 
 
 def test_concorded_value_class_retains_every_provenance_edge():
@@ -875,7 +887,8 @@ reduce_abstract_tensor_topology(graph)
 executable = graph.function_table.entry(
     graph.function_table.reference("kernel")
 ).graph.G
-print(json.dumps({
+# Progress lines carry the PID and timings; mark the payload line.
+print("STABLE-IDS " + json.dumps({
     "ids": list(executable.nodes),
     "tokens": executable.graph["ssa_identity_tokens"],
     "ops": [
@@ -893,7 +906,13 @@ print(json.dumps({
         text=True,
     ).stdout
 
-    assert first == second
+    def payload(stdout):
+        lines = [line for line in stdout.splitlines()
+                 if line.startswith("STABLE-IDS ")]
+        assert len(lines) == 1, stdout
+        return lines[0]
+
+    assert payload(first) == payload(second)
 
 
 def test_compiler_token_lexicon_learns_labeled_structural_contexts():
@@ -3532,6 +3551,7 @@ def discard(mapping, key, owner, temporary):
     assert del_attr["attributes"]["attribute"] == "cached"
 
 
+@_TRY_NOT_ADMITTED
 def test_try_value_survives_when_every_exception_handler_terminates():
     graph = ProcessGraph(materialize_memory=False)
     module = ast.parse(
@@ -3747,6 +3767,7 @@ def test_late_linked_python_graph_normalizes_attribute_load():
     assert data["attributes"]["attribute"] == "clamp_events"
 
 
+@_TRY_NOT_ADMITTED
 def test_try_else_consumes_the_successful_body_value_before_path_merge():
     """A try's structural else edge must not feed back through its value merge."""
 

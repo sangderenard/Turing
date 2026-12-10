@@ -20,23 +20,50 @@ def declared_exports():
             and isinstance(item.value, str)}
 
 
+def studio_module_graph():
+    pending = [WEB / "marble_studio.js"]
+    seen = set()
+    while pending:
+        path = pending.pop().resolve()
+        name = path.relative_to(WEB.resolve()).as_posix()
+        if name in seen or name in GENERATED:
+            continue
+        seen.add(name)
+        assert path.is_file(), name
+        for spec in IMPORT.findall(path.read_text(encoding="utf-8")):
+            dependency = path.parent / spec.split("?", 1)[0]
+            if dependency.suffix == ".js":
+                pending.append(dependency)
+    return seen
+
+
+def published_product_files():
+    tree = ast.parse((ROOT / "tools/publish_marble_studio_product.py").read_text(encoding="utf-8"))
+    names = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id == "MODULES":
+                names.update(node.value.func.value.value.split())
+            elif node.targets[0].id == "NOTICES":
+                names.update(item.value for item in node.value.elts)
+    return names
+
+
 class StudioWebExports(unittest.TestCase):
     def test_studio_module_graph_is_exported(self):
-        pending = [WEB / "marble_studio.js"]
-        seen = set()
-        while pending:
-            path = pending.pop().resolve()
-            name = path.relative_to(WEB.resolve()).as_posix()
-            if name in seen or name in GENERATED:
-                continue
-            seen.add(name)
-            self.assertTrue(path.is_file(), name)
-            for spec in IMPORT.findall(path.read_text(encoding="utf-8")):
-                dependency = path.parent / spec.split("?", 1)[0]
-                if dependency.suffix == ".js":
-                    pending.append(dependency)
+        seen = studio_module_graph()
         self.assertFalse(seen - declared_exports(),
                          "Unpublished Studio imports: " + str(sorted(seen - declared_exports())))
+
+    def test_studio_module_graph_is_in_the_published_product(self):
+        # tools/publish_marble_studio_product.py copies a fixed list; a module missing there 404s in the product.
+        published = published_product_files()
+        missing = studio_module_graph() - published
+        self.assertFalse(missing, "Studio imports missing from the published product: " + str(sorted(missing)))
+        self.assertIn("MEDIABUNNY_LICENSE.txt", published)
+
+    def test_light_table_modules_are_exported(self):
+        self.assertTrue({"marble_optics_station.js", "marble_table_setup_view.js"} <= declared_exports())
 
     def test_header_and_sql_issue_page_are_exported(self):
         self.assertTrue({"site-nav.js", "issues.html", "issues.js"} <= declared_exports())
@@ -45,6 +72,38 @@ class StudioWebExports(unittest.TestCase):
         self.assertNotIn('gameButton.click()', header,
                          "A frozen game may still submit its report form to legacy /api/tickets")
         self.assertIn('/api/issues', (WEB / "issues.js").read_text(encoding="utf-8"))
+
+    def test_issue_page_reports_status_of_a_non_json_error(self):
+        # A 502/504 HTML page from the proxy must not surface as a JSON SyntaxError on the page that reports problems.
+        source = (WEB / "issues.js").read_text(encoding="utf-8")
+        request = source[source.index("async function request("):source.index("function status(")]
+        self.assertNotIn("const result = await response.json();", request)
+        self.assertIn("try { result = await response.json(); }", request)
+        self.assertIn("HTTP ${response.status}", request)
+
+    def test_leaving_the_issue_form_drops_the_new_flag(self):
+        # ?new=1 opens the form once; after Submit or Cancel a reload must not reopen it,
+        # and only "new" is removed (id and other parameters stay).
+        source = (WEB / "issues.js").read_text(encoding="utf-8")
+        helper = source[source.index("function consumeNewFlag("):source.index('byId("create-form").onsubmit')]
+        self.assertIn('url.searchParams.delete("new")', helper)
+        self.assertIn("window.history.replaceState(", helper)
+        self.assertNotIn("searchParams.set(", helper)
+        submit = source[source.index('byId("create-form").onsubmit'):source.index('byId("new-ticket").onclick')]
+        self.assertIn("consumeNewFlag();", submit[:submit.index("catch (error)")])
+        cancel = source[source.index('byId("cancel").onclick'):source.index('byId("refresh").onclick')]
+        self.assertIn("consumeNewFlag();", cancel)
+
+    def test_issue_page_sign_in_returns_to_the_report(self):
+        # The header's "Report issue" lands a signed-out visitor on issues.html?new=1&source=...;
+        # the Sign in link must carry that address as ?next= so login.js brings them back to the form.
+        page = (WEB / "issues.html").read_text(encoding="utf-8")
+        self.assertIn('<a id="signin-link" href="/login.html">', page)
+        source = (WEB / "issues.js").read_text(encoding="utf-8")
+        self.assertIn('byId("signin-link").href = "/login.html?next=" + encodeURIComponent('
+                      'location.pathname + location.search + location.hash);', source)
+        self.assertIn('new URLSearchParams(location.search).get("next")',
+                      (WEB / "login.js").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

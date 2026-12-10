@@ -137,12 +137,14 @@ def _refresh_scope_occurrences(functions):
     the list's settled ``(3,)`` revised the row both functions read, while
     ``publish_ssa_value_type`` refreshed only the publishing function's own
     occurrences; the control function kept the provisional ``()`` and the
-    final concordance refused the disagreement.  Rule: a published type is
-    the identity's, so each same-scope function's occurrences take the row's
-    dtype and shape (the rule ``publish_ssa_value_type`` states)."""
+    final concordance refused the disagreement.  A bool stored by
+    ``where_double`` similarly kept a stale i1 consumer occurrence and took
+    the wrong branch. Rule: each same-scope occurrence takes the row's shape
+    and physical layout (the rule ``publish_ssa_value_type`` states)."""
     from .concordance_declarations import SSA_VALUE, SSAValueFact
     from .identity_concordance import current_identity_book
     from .ssa_record_return_state import accepted_ssa_component, function_scope_of
+    from .frame_identity_book import _frame_accounting_from_posted
 
     book = current_identity_book()
     for function in functions.values():
@@ -160,13 +162,32 @@ def _refresh_scope_occurrences(functions):
             ),
         ]
         for value in occurrences:
+            # An occurrence declaring itself a view of its own id's storage
+            # (``legalize_aggregate_output_views``) keeps its view shape; the
+            # row is the storage's (tensor_ssa_lowering ``enrich``,
+            # ``own_storage_view_only``: the same rule from the other side).
+            declared_view = (value.accounting or {}).get("ssa_storage_view")
+            if (
+                isinstance(declared_view, dict)
+                and declared_view.get("storage_value_id") == int(value.id)
+                and tuple(declared_view.get("view_shape") or ())
+                == tuple(value.shape or ())
+            ):
+                continue
             cell = book.latest_ref(SSA_VALUE, (scope, int(value.id)))
             if cell is None:
                 continue
             fact = book.page(SSA_VALUE).cell(cell.row, cell.column)
+            if not isinstance(fact, SSAValueFact):
+                continue
+            if value.dtype == fact.dtype:
+                value.accounting = _frame_accounting_from_posted(
+                    value.accounting,
+                    {name: getattr(fact, name)
+                     for name in ("physical_dtype", "storage", "rank", "arena", "device")},
+                )
             if (
-                isinstance(fact, SSAValueFact)
-                and fact.dtype not in (None, "", "unknown")
+                fact.dtype not in (None, "", "unknown")
                 and (value.dtype, tuple(value.shape or ()))
                 != (fact.dtype, tuple(fact.shape or ()))
                 and value.dtype == fact.dtype
@@ -319,10 +340,33 @@ def settle_call_result_types(functions, emit_outputs, function_values):
         (``callee_view_ids``); ``None`` means the call names none and the
         Ret carrier is the output.
         """
-        if callee_id is None:
-            return physical, None
-        caller_id = callee_id
         book = current_identity_book()
+        if callee_id is None:
+            # Program: an entry calling linalg ``solve``; the aggregate
+            # passthrough fold rebound ``solve``'s squeezed output 60 (2,) to
+            # its storage 58 (2, 1) and the Ret now names 58.  The call names
+            # no callee value, so the Ret carrier is the output -- unless the
+            # book records that the carrier REPLACED a semantic value with a
+            # declared view (AGGREGATE_PASSTHROUGH_REBINDING fact
+            # ``(replacement, callee, caller_id, view_shape)``).  Rule: exactly
+            # one such view rebinding onto this carrier names the semantic
+            # output; two or more name no single one and the carrier stands.
+            from .concordance_declarations import AGGREGATE_PASSTHROUGH_REBINDING
+
+            scope = function_scope_of(callee)
+            rebinding_page = book.page(AGGREGATE_PASSTHROUGH_REBINDING)
+            originals = tuple(
+                int(row[1]) for row in rebinding_page.rows()
+                if isinstance(row, tuple) and len(row) == 2
+                and row[0] == scope
+                and isinstance(fact := rebinding_page.latest(row), tuple)
+                and len(fact) == 4
+                and int(fact[0]) == int(physical.id)
+            )
+            if len(originals) != 1:
+                return physical, None
+            callee_id = originals[0]
+        caller_id = callee_id
         row = (function_scope_of(callee), callee.name, int(caller_id))
         reshape = book.latest_ref(TENSOR_RUNTIME_RESHAPE_VALIDITY, row)
         unsqueeze = book.latest_ref(TENSOR_RUNTIME_VIEW_GEOMETRY, row)
@@ -465,7 +509,26 @@ def settle_call_result_types(functions, emit_outputs, function_values):
                             if callee is not None:
                                 outputs = tuple(emit_outputs(callee.name, callee))
                                 if len(outputs) == 1:
-                                    yield caller, instruction.res, callee, outputs[0], None
+                                    # Program: an entry calling linalg
+                                    # ``solve``, one non-aggregate result
+                                    # whose Ret carrier (58, (2, 1)) stands
+                                    # for the squeezed semantic output (60,
+                                    # (2,)).  Wrong record: this edge was
+                                    # yielded with no view proof, so the
+                                    # result was typed from the carrier while
+                                    # an aggregate call's projections are read
+                                    # through ``semantic_view_output``.  Rule:
+                                    # one call output is one call output,
+                                    # single or aggregate -- it is read
+                                    # through the same callee-view reader.
+                                    callee_id = callee_view_ids(
+                                        caller, callee, instruction,
+                                        (int(instruction.res.id),),
+                                    )[0]
+                                    source, proof = semantic_view_output(
+                                        callee, callee_id, outputs[0],
+                                    )
+                                    yield caller, instruction.res, callee, source, proof
                         continue
                     callee = functions.get(str(instruction.attributes.get('callee', '')))
                     ids = tuple(map(int, instruction.attributes.get('output_ids', ())))
@@ -767,6 +830,92 @@ def settle_call_result_types(functions, emit_outputs, function_values):
                     'callee_output', callee.name,
                     int(source.id))
             exact_values.add(id(target))
+        # Late physical carriage, inside this fixed point.  Program:
+        # tests/native_semantics_corpus/c777_bit_xor_then_mod_tuple_return.py
+        # (``first_high, first_low = fnv_step(...)`` re-bound in a while loop).
+        # Wrong record: the loop-header Phis were minted while the unpacked
+        # call results still had no physical dtype; this loop settled the call
+        # results later, but nothing carried that settlement onward, so the
+        # Phis and the specialized callee's formals they feed kept
+        # ``missing_physical_dtype`` and C emission refused
+        # (``scalar-physical-layout-unproven``).  Rule (the ``_phi_physical``
+        # rule, applied late): a Phi, or a callee formal, with no posted
+        # physical dtype takes the physical fields that every incoming row
+        # (every call site's actual) has posted and agrees on, with the same
+        # dtype and no contradicting posted storage or rank.  A disagreement
+        # or any unposted incoming row leaves it untouched.
+        # Wrong record (review 005d7a18, comment 1605): a carry set
+        # ``changed`` without moving ``published``, so a round whose only
+        # progress was a carry handed ``settle_guard.round`` a state it had
+        # already seen and the guard refused (period 1).  Rule: each carry
+        # is recorded in ``changed_ids`` and ``published``; a target is
+        # carried at most once, so the state only grows.
+        from .concordance_declarations import FRAME_LINK
+        from .ssa_record_return_state import publish_ssa_value_type
+
+        def agreed_physical(target_function, target, pairs):
+            if not pairs or any(not hasattr(value, 'id') for _f, value in pairs):
+                return None
+            if any(str(value.dtype) != str(target.dtype) for _f, value in pairs):
+                return None
+            rows = [_row_physical(owner, value) for owner, value in pairs]
+            if not all(row.get('physical_dtype') for row in rows):
+                return None
+            layouts = {
+                (row.get('physical_dtype'), row.get('storage'), row.get('rank'))
+                for row in rows
+            }
+            if len(layouts) != 1:
+                return None
+            physical_dtype, storage, rank = next(iter(layouts))
+            own = _row_physical(target_function, target)
+            if own.get('storage') not in {None, storage}:
+                return None
+            if own.get('rank') not in {None, rank}:
+                return None
+            return {'physical_dtype': physical_dtype, 'storage': storage, 'rank': rank}
+
+        def carry_physical(target_function, target, pairs):
+            if _row_physical(target_function, target).get('physical_dtype'):
+                return False
+            physical = agreed_physical(target_function, target, pairs)
+            if physical is None:
+                return False
+            carried = (str(target_function.name), 'physical-carry', int(target.id))
+            changed_ids.append(carried)
+            published[carried] = (
+                physical['physical_dtype'], physical['storage'], physical['rank'],
+            )
+            publish_ssa_value_type(
+                target_function, target, dtype=target.dtype,
+                shape=tuple(target.shape), stage=FRAME_LINK,
+                sources=_value_cells(*pairs), physical=physical,
+            )
+            return True
+
+        call_sites = {}
+        for owner in functions.values():
+            for block in owner.blocks.values():
+                for instruction in block.instrs:
+                    if instruction.op in {'Call', 'call'}:
+                        callee = functions.get(str(instruction.attributes.get('callee') or ''))
+                        if callee is not None and not accepted_ssa_component(callee):
+                            call_sites.setdefault(callee.name, []).append((owner, instruction))
+                    if (instruction.op == 'Phi' and instruction.res is not None
+                            and not accepted_ssa_component(owner)):
+                        if carry_physical(owner, instruction.res, [
+                                (owner, value) for value in instruction.args]):
+                            changed = True
+        for callee_name, calls in call_sites.items():
+            callee = functions[callee_name]
+            # As in the settled-call-value loop: a call whose actuals were not
+            # realigned to the formals is no positional correspondence.
+            if any(len(call.args) != len(callee.args) for _owner, call in calls):
+                continue
+            for position, formal in enumerate(callee.args):
+                if carry_physical(callee, formal, [
+                        (owner, call.args[position]) for owner, call in calls]):
+                    changed = True
         changed = settle_guard.round(
             changed, changed_ids=changed_ids,
             state=tuple(sorted(published.items(), key=repr)),

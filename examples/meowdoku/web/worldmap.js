@@ -483,8 +483,10 @@ function startPage() {
           async function checkout(operation, body) {
             const response = await fetch("/api/checkouts/" + operation, {method: "POST", credentials: "same-origin",
               headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-            const value = await response.json();
-            if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+            let value;
+            try { value = await response.json(); }
+            catch { if (response.ok) throw new Error("Checkout answer was unreadable."); value = {}; }
+            if (!response.ok) throw new Error(value?.error || `HTTP ${response.status}`);
             return value;
           }
           const draft = await checkout("read", target);
@@ -534,8 +536,10 @@ function startPage() {
         };
         try {
           const response = await fetch("/api/issues", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Meowdoku-Issue": "1" }, body: JSON.stringify(payload) });
-          const result = await response.json();
-          if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+          let result;
+          try { result = await response.json(); }
+          catch { if (response.ok) throw new Error("the answer was unreadable"); result = {}; }
+          if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`);
           const link = el("a", `Ticket ${result.id.slice(0, 8)} created`);
           link.href = `/issues.html?id=${encodeURIComponent(result.id)}`;
           $("action-status").replaceChildren(link);

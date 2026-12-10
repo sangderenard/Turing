@@ -4,7 +4,12 @@
 // emitters append after those twelve slots, including when a fixture is off.
 export const STUDIO_FIXED_MATERIAL_ROWS = 12;
 export const STUDIO_RELIEF_MATERIAL_BASE = STUDIO_FIXED_MATERIAL_ROWS + 256;
-export const STUDIO_SCENE_MATERIAL_BASE = STUDIO_RELIEF_MATERIAL_BASE + 16;
+// Optics-station emitter rows, one per placed part (marble_optics_station.js
+// MAX_OPTICS_PARTS). They sit where the scene rows began before them; saved
+// layouts of that time (base + 284, base + 316) still restore below.
+export const STUDIO_OPTICS_MATERIAL_BASE = STUDIO_RELIEF_MATERIAL_BASE + 16;
+export const STUDIO_OPTICS_MATERIAL_ROWS = 32;
+export const STUDIO_SCENE_MATERIAL_BASE = STUDIO_OPTICS_MATERIAL_BASE + STUDIO_OPTICS_MATERIAL_ROWS;
 // Initial spare scene rows preserve existing saved layouts. The texture grows
 // beyond these rows when an imported MTL needs them; this is not an admission cap.
 export const STUDIO_RUNTIME_MATERIAL_ROWS = STUDIO_SCENE_MATERIAL_BASE + 32;
@@ -90,22 +95,30 @@ export function savedMaterialRows(materials, index, extra, tables) {
   let savedCount;
   for (const name of TABLE_NAMES) {
     const saved = materials.tables[name], live = tables[name], stride = live?.table?.floats_per_record;
-    if (!record(saved) || !Number.isSafeInteger(stride) || stride <= 0 || saved.stride !== stride ||
-        !Array.isArray(saved.data) || saved.data.length % stride ||
+    const savedStride=saved?.stride;
+    const legacyPhong=name==='phong'&&savedStride===8&&stride===16;
+    if (!record(saved) || !Number.isSafeInteger(stride) || stride <= 0 ||
+        (savedStride!==stride&&!legacyPhong) ||
+        !Array.isArray(saved.data) || saved.data.length % savedStride ||
         !live.data || live.data.length % stride || live.data.length < (Math.max(...currentIds, ...currentExtras)+1)*stride)
       throw new Error("saved material layout differs from this catalogue");
-    const count = saved.data.length / stride;
+    const count = saved.data.length / savedStride;
     // Old Studio allocated 32+9 rows, overlapping extras with three fixtures.
     // Accept the bytes as saved, but only restore named rows and extras 32..34.
     // Newer saved catalogues may still contain the former nine-row light rig.
-    if ((count !== savedBase + STUDIO_SCENE_MATERIAL_BASE && count !== savedBase + STUDIO_RUNTIME_MATERIAL_ROWS && count !== savedBase + STUDIO_RELIEF_MATERIAL_BASE && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS + 16 && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS + 8 && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS && count !== savedBase + 9 && !(legacy && count === 41)) ||
+    // Saves from before the optics rows ended at that era's scene base or runtime rows.
+    const beforeOptics = count === savedBase + STUDIO_OPTICS_MATERIAL_BASE || count === savedBase + STUDIO_OPTICS_MATERIAL_BASE + 32;
+    if ((count !== savedBase + STUDIO_SCENE_MATERIAL_BASE && count !== savedBase + STUDIO_RUNTIME_MATERIAL_ROWS && !beforeOptics && count !== savedBase + STUDIO_RELIEF_MATERIAL_BASE && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS + 16 && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS + 8 && count !== savedBase + STUDIO_FIXED_MATERIAL_ROWS && count !== savedBase + 9 && !(legacy && count === 41)) ||
         (savedCount !== undefined && savedCount !== count))
       throw new Error("saved material layout differs from this catalogue");
     savedCount = count;
     if (!Array.from(saved.data).every(value => typeof value === "number" && Number.isFinite(Math.fround(value))))
       throw new Error("nonfinite saved material float");
-    staged[name] = authoredIds.map(id => ({offset:id*stride,
-      data:new Float32Array(saved.data.slice(id*stride, (id+1)*stride))}));
+    staged[name] = authoredIds.map(id => {
+      const data=new Float32Array(stride);
+      data.set(saved.data.slice(id*savedStride,(id+1)*savedStride));
+      return {offset:id*stride,data};
+    });
   }
   // No live table or saved snapshot was changed, even if a later table failed.
   return staged;

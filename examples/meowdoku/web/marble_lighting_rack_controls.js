@@ -32,6 +32,9 @@ export function createLightingRackControls(container,{
   }
   slider(element,'shop-dimmer','Shop lights',{read:s=>s.shopDimmer,write:(s,v)=>{s.shopDimmer=v;}});
   slider(element,'house-dimmer','Studio lights',{read:s=>s.houseDimmer,write:(s,v)=>{s.houseDimmer=v;},fallback:1});
+  // Any surface whose material glows (a calibration chart, or a table, stand or wall given a glowing
+  // material) is a light in the ray tracer. It follows this dimmer, the Studio lights master and All out.
+  slider(element,'glow-dimmer','Glowing materials',{read:s=>s.glowDimmer,write:(s,v)=>{s.glowDimmer=v;},fallback:1});
   for(const initial of getState().buses){
     const id=initial.id,row=doc.createElement('fieldset'),legend=doc.createElement('legend');legend.textContent=labels[id]??id;row.append(legend);element.append(row);
     const bus=s=>{const found=s.buses.find(b=>b.id===id);if(!found)throw Error('Lighting bus is unavailable: '+id);return found;};
@@ -42,9 +45,13 @@ export function createLightingRackControls(container,{
   }
   for(const [key,label]of [['craneX','Crane across'],['craneZ','Crane along']])if(Object.hasOwn(getState(),key))slider(element,key,label,{read:s=>s[key],write:(s,v)=>{s[key]=v;},min:-1,max:1,fallback:0,clear:false});
   const allOut=button(element,'all-out','All out',()=>edit(s=>{s.allOut=!s.allOut;}));views.push(s=>allOut.setAttribute('aria-pressed',String(s.allOut)));
+  // Scientific light table: every opaque, non-glowing surface outside the stage and on the light
+  // fixtures' own bodies reads as black felt, so only the stage and the emitters shape the light.
+  const felt=button(element,'black-felt','Black felt room',()=>edit(s=>{s.blackFelt=!s.blackFelt;}));
+  views.push(s=>felt.setAttribute('aria-pressed',String(!!s.blackFelt)));
   const clearSolo=button(element,'clear-solo','Clear solo',()=>edit(s=>{s.solo=null;}));views.push(s=>{clearSolo.disabled=s.solo===null;});
   button(element,'clear-all','Clear all overrides',()=>edit(s=>{
-    s.shopDimmer=null;s.houseDimmer=null;s.allOut=false;s.solo=null;
+    s.shopDimmer=null;s.houseDimmer=null;s.glowDimmer=null;s.allOut=false;s.solo=null;s.blackFelt=false;
     for(const bus of s.buses){bus.dimmer=null;bus.dropFeet=null;}
   }));
   if(typeof onBuildRacks==='function')button(element,'build','Build modular rack lights',()=>{

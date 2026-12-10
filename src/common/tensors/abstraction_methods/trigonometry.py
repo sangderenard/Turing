@@ -332,6 +332,17 @@ def coth(self) -> "AbstractTensor":
 def sinc(self) -> "AbstractTensor":
     return self.sin() / self
 
+
+def lambertw(self) -> "AbstractTensor":
+    """Lambert W, principal branch: the ``w`` with ``w * exp(w) = self``.
+
+    No backend has it as a primitive, so it is always the signal-math
+    surface's definition (``SignalMath.lambertw``): the defining equation
+    solved over the surface's own ``exp`` and ``log``, never libm. A SymPy
+    ``LambertW(x)`` (one argument, the principal branch) lowers to it.
+    """
+    return _surface().lambertw(self)
+
 def deg2rad(degrees: float | "AbstractTensor") -> "AbstractTensor":
     if type(degrees) in (float, int):
         from ..abstraction import AbstractTensor
