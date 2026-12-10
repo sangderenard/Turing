@@ -262,19 +262,38 @@ inputs, 10 outputs) as one table matches the web's scope process over 16
 frames, the preamp outputs exactly, every landing column within 7.8e-16
 relative, at 12.8x to 18.8x real time on one thread.
 
-Open in this contract before the host can be generated:
+**Media and lookups** (owner, 2026-12-10: media load whole into memory). A
+medium is loaded whole into a Nodus tensor (image `[height, width]` of
+luminance, audio `[channels, samples]`, float32 as the web holds them); the
+machine's field for the medium (`uint64`) holds its handle, so any size loads
+without changing the class. A lookup is a declaration on the first sample
+stage's law row (`CpuLawLookup`, `cpu_fabric_dispatch_tool.h`): before each
+step the row reads the medium at the positions the table's fields hold, by
+the web's own rule (`bench_core.Process.lookup`), into the field the law
+reads. The laws do not change. Checked: the raster source (picture) and the
+sampler (both channels) each match the web exactly over 16 frames.
+
+**The bench** (`tools/build_machine_bench.py`, `nodus.machine-bench.v1`):
+every machine with its kind's table, its settings, the media it starts with,
+and the cables, taken from the origin's network canvas (an edge between two
+law columns, output to input, as `bench_core.network` takes them). A host
+adds it with `add_machine_bench` (`nodus/include/machine_table.h`): every
+machine one table, every cable a lossless edge, every input no cable reaches
+a port the host feeds (silence), every screen landing and speaker column an
+output port. A cable closing a loop is refused until the host primes it, as
+the web does. Checked 2026-12-10: the whole CRT bench (8 machines, 6 kinds,
+12 cables) matches the web's bench run over 16 frames under every exec mode:
+the speakers exactly, every landing column within 7.8e-16 relative.
 
 Running each stage over the whole frame before the next (rows) instead of
 sample by sample (the web) gives the same values when no stage reads a later
 stage's output of the same frame: checked for every kind of the CRT bench
 2026-12-10 (none does). A kind that did would need its state pair instead.
 
-- **lookups** (step 1b) read a medium at a position the law computed the
-  sample before. On the web the host does it between samples; in a law row
-  steps run inside the library, so the medium must enter the law as a
-  tensor input and the lookup become a gather the law performs. That
-  changes the kinds' laws (a declared gather over a media column), not the
-  host.
+Open before the host can be generated:
+
+- **decoding** a file into a medium is the host's (the web decodes in the
+  page); the bench names its starting media by file.
 - **the screen's draw** on the desktop: the texel and phosphor stages as
   compute (GLSL) or CPU law rows, and the phosphor presented as a texture in
   the view's screen region.

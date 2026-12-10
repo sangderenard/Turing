@@ -20,7 +20,10 @@ rows that read and write it need, in a frame of ``S`` samples:
 * a previous-sample column holds ``S + 1``: its ``S`` values, then the value it carries into the next frame;
 * a stage's state input holds 1 (its next-state output, per sample, is carried into it after every step);
 * a parameter holds 1, or ``S`` when a frame stage reads it (a frame stage reads every column ``S`` wide): the
-  host writes a setting into all of its values.
+  host writes a setting into all of its values;
+* a lookup's medium (``uint64``) holds 1: the handle of a Nodus tensor the host loads the whole medium into
+  (image ``[height, width]`` luminance, audio ``[channels, samples]``), 0 for none; an audio medium's sample
+  rate is the field ``<medium>_rate``. A lookup's target holds ``S``: the row writes it before each step.
 
 ``<kind>.machine-table.txt`` -- the table (``nodus.machine-table.v1``)::
 
@@ -33,7 +36,11 @@ rows that read and write it need, in a frame of ``S`` samples:
     bind <stage> <column> <field>                 a stage column read from another field
     input <socket> <field>                        one Input row each, in this order
     previous <field> <of>                         field[k] = of[k - 1], field[S] the carry
-    output <name> <field>                         sockets, then "screen.<column>" for each landing column
+    lookup <stage> image <target> <medium> <pixel> <line> <pixels> <lines>
+    lookup <stage> audio <target> <medium> <channel> <time> <rate field>
+                                                  read before each step of the stage (the first sample stage)
+    output <name> <field>                         sockets, then "screen.<column>" for each landing column, then
+                                                  "audio.<column>" for each column the speakers play
     value <field> <float64 repr>                  the initial value of every field not computed per sample
 
 The table runs the stages as the web's process does (``bench_core.Process.frame``): every sample stage over
@@ -76,8 +83,7 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
     inputs = [(name, s["column"]) for name, s in spec["sockets"].items() if s["flow"] == "in" and s["column"]]
     outputs = [(name, s["column"]) for name, s in spec["sockets"].items() if s["flow"] == "out" and s["column"]]
     previous = dict(spec.get("previous") or {})
-    if spec.get("lookups"):
-        raise RuntimeError(f"{kind}: lookups {sorted(spec['lookups'])} are not yet a row of the table")
+    lookups = dict(spec.get("lookups") or {})
     state = dict(spec["state"])
     parameters = {c: float(v) for c, v in spec["parameters"].items()}
     clock = dict((spec.get("screen") or {}).get("clock") or {})
@@ -86,7 +92,7 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
     for what, column in clock.items():
         values[column] = S * dt if what == "frame_interval" else dt
 
-    per_sample = {column for _, column in inputs} | set(previous)   # fields that change within a frame
+    per_sample = {column for _, column in inputs} | set(previous) | set(lookups)   # fields that change within a frame
     next_field: dict[str, str] = {}                                    # an earlier stage's state input -> its next field
     alias: dict[str, str] = {}                                         # a passthrough output -> its input's field
     storage: dict[str, str] = {}
@@ -141,14 +147,48 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
             next_field[column] = nxt
         for column, physical in receipt["output_aliases"].items():
             alias[column] = physical
+    # A state column no law reads still takes its next state after every sample (the web's store): read as an output,
+    # it is its next-state field.
+    for column, nxt in state.items():
+        if column not in next_field and nxt in storage:
+            next_field[column] = nxt
     for column, of in previous.items():
         need(column, S + 1, storage.get(field_of(of), "float64"))
+    # A lookup reads its medium, loaded whole into a tensor whose handle is the medium's field, at the start of every
+    # sample, before the first sample stage, at the positions the store holds then: a state input's own field.
+    lines_lookup = []
+    if lookups and not any(st["run"] == "sample" for st in stages):
+        raise RuntimeError(f"{kind}: lookups {sorted(lookups)} but no sample stage")
+    first = stages[0]["stage"].replace(".", "__") if lookups else ""
+    for target, lk in lookups.items():
+        if target not in storage:
+            raise RuntimeError(f"{kind}: no stage reads lookup {target}")
+        medium = lk["media"]
+        need(medium, 1, "uint64")
+        at = [alias.get(c, c) for c in lk["at"]]
+        if lk["kind"] == "image":
+            grid = [alias.get(c, c) for c in lk["grid"]]
+            for column in (*at, *grid):
+                need(column, 1, "float64")
+            lines_lookup.append(f"lookup {first} image {target} {medium} {' '.join(at)} {' '.join(grid)}")
+        elif lk["kind"] == "audio":
+            rate_field = f"{medium}_rate"
+            for column in (*at, rate_field):
+                need(column, 1, "float64")
+            values.setdefault(rate_field, 0.0)
+            lines_lookup.append(f"lookup {first} audio {target} {medium} {int(lk.get('channel', 0))} {at[0]} {rate_field}")
+        else:
+            raise RuntimeError(f"{kind}: lookup {target} reads a {lk['kind']} medium")
+        for column in (*at, *lk.get("grid", ())):
+            if column not in values and column not in state and column not in per_sample:
+                raise RuntimeError(f"{kind}: lookup {target} reads {column}, which nothing gives a value")
     for _, column in inputs:
         if column not in storage:
             raise RuntimeError(f"{kind}: no stage reads input {column}")
     screen = list((spec.get("screen") or {}).get("landing") or ())
     out_lines = [f"output {socket} {field_of(column)}" for socket, column in outputs]
     out_lines += [f"output screen.{column} {field_of(column)}" for column in screen]
+    out_lines += [f"output audio.{column} {field_of(column)}" for column in spec.get("audio") or ()]
     for line in out_lines:
         if line.split()[-1] not in storage:
             raise RuntimeError(f"{kind}: {line}: no stage writes it")
@@ -158,7 +198,7 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
     class_path.write_text("\n".join([CLASS_SCHEMA, f"class {kind}",
                                       *(f"field {f} {storage[f]} {count[f]}" for f in storage)]) + "\n", encoding="utf-8")
     table = [TABLE_SCHEMA, f"machine {kind}", f"frame {S}", f"rate {float(rate)!r}", f"class {class_path}",
-             *lines_stage, *lines_bind,
+             *lines_stage, *lines_bind, *lines_lookup,
              *(f"input {socket} {field_of(column)}" for socket, column in inputs),
              *(f"previous {column} {field_of(of)}" for column, of in previous.items()),
              *out_lines,
