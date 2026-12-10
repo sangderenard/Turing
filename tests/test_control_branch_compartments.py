@@ -12,7 +12,6 @@ from src.compiler.glsl_deployment_strategy import (
     _ordinary_conditional_control_programs,
     _optional_presence_control_expression,
     _repair_missing_phi_initial_identities,
-    _branch_compartments,
     _record_field_state_keys,
 )
 from src.compiler.control_source import (
