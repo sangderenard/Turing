@@ -2,8 +2,8 @@
 // stage loads, the instruments run as processes over their cables, and the
 // result does not depend on how the processes are spread over threads.
 // The network runs twice for `frames` frames: all its processes on one
-// host, then spread over three hosts joined by MessageChannels, as the page
-// spreads them over workers. What reaches the screen and the speakers must
+// host, then every machine on a host of its own, joined by MessageChannels,
+// as the page gives every machine a worker of its own. What reaches the screen and the speakers must
 // be the same, sample for sample.
 // usage: node bench_check.mjs <page folder> [frames]
 import { readFile } from "node:fs/promises";
@@ -86,15 +86,14 @@ async function run(groups, { off = [], cycle = false } = {}) {
 
 const all = Object.keys(pkg.instances);
 const one = await run([all]);
-const three = await run([[sc.placement], all.filter(p => p.startsWith("tone") || p === "ab" || p === "sampler"),
-  all.filter(p => p !== sc.placement && !(p.startsWith("tone") || p === "ab" || p === "sampler"))]);
+const each = await run(all.map(p => [p]));
 console.log(`one host: ${frames} frames in ${one.ms.toFixed(0)} ms, ${((frames * S / rate) * 1000 / one.ms * 100).toFixed(0)}% of real time on one thread`);
 
-// the same on one thread and on three
+// the same on one thread and on a thread per machine
 const same = (a, b) => a.length === b.length && a.every((x, i) => x.length === b[i].length && x.every((v, k) => Object.is(v, b[i][k])));
-if (!same(one.hits, three.hits)) fail("the screen differs between one host and three");
-for (const ch of Object.keys(one.audio)) if (!same(one.audio[ch], three.audio[ch])) fail(`speaker ${ch} differs between one host and three`);
-console.log("one host and three: identical landings and audio");
+if (!same(one.hits, each.hits)) fail("the screen differs between one host and a host per machine");
+for (const ch of Object.keys(one.audio)) if (!same(one.audio[ch], each.audio[ch])) fail(`speaker ${ch} differs between one host and a host per machine`);
+console.log(`one host and a host per machine (${all.length}): identical landings and audio`);
 
 // power: switched off and on again, every machine runs as before (built
 // afresh with what it was given); the scope switched off, the network runs

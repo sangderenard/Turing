@@ -8,9 +8,9 @@ import { canvasCables, canvasSteps, canvasWithCables, network, selections } from
 const RATE = 48000;
 
 // Each instrument is a process of a Kahn network (bench_core.js), each cable
-// an edge carrying frame packets. The processes are spread over a pool of
-// worker threads; an edge between two threads is a MessageChannel of its
-// own. Re-patching rebuilds the edges. One more worker draws the screen.
+// an edge carrying frame packets. Every instrument runs on a worker thread
+// of its own; every edge is a MessageChannel FIFO between two threads.
+// Re-patching rebuilds the edges. One more worker draws the screen.
 
 export async function attach(page) {
   const pkg = await fetch("bench.json").then(r => r.json());
@@ -28,18 +28,8 @@ export async function attach(page) {
   };
   const numbers = () => Object.fromEntries(Object.entries(page.bench.settings).filter(([, v]) => typeof v === "number"));
 
-  // the pool: the heaviest instruments first, each to the least loaded thread
-  const placements = Object.keys(pkg.instances);
-  const cost = p => pkg.steps.filter(s => s.placement === p && s.run !== "texel")
-    .reduce((n, s) => n + (s.run === "frame" ? 4 : 1), 0);
-  const asked = Number(new URLSearchParams(location.search).get("threads"));
-  const threads = Math.max(1, Math.min(placements.length, asked || Math.max(2, (navigator.hardwareConcurrency || 4) - 2)));
-  const shares = Array.from({ length: threads }, () => ({ placements: [], load: 0 }));
-  for (const p of [...placements].sort((a, b) => cost(b) - cost(a))) {
-    const share = shares.reduce((a, b) => (b.load < a.load ? b : a));
-    share.placements.push(p); share.load += cost(p);
-  }
-  const hosts = shares.filter(s => s.placements.length).map((s, i) => ({ ...s, worker: worker(`thread ${i + 1}`) }));
+  // every machine its own thread
+  const hosts = Object.keys(pkg.instances).map(p => ({ placements: [p], worker: worker(p) }));
   const hostOf = new Map(hosts.flatMap(h => h.placements.map(p => [p, h])));
   for (const h of hosts) h.worker.postMessage({ type: "init", role: "host", placements: h.placements, rate: RATE, settings: numbers() });
 
