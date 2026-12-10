@@ -8,6 +8,7 @@ deploy (inexact) reduces them; prove keeps ``Pow``.
 
 import base64
 import json
+import math
 import shutil
 import subprocess
 
@@ -51,9 +52,40 @@ def test_reduced_only_when_inexact(exponent):
             assert counts["pow_half_integer"] == 1 and "Pow" not in ops
             assert ops.count("Sqrt") == 1
             assert ops.count("Mul") == int(abs(exponent) - 0.5)
+            assert ops.count("Abs") == 1
             assert ("Div" in ops) == (exponent < 0)
         else:
             assert counts["pow_half_integer"] == 0 and "Pow" in ops
+
+
+_EVALUATE = {"Sqrt": math.sqrt, "Abs": abs, "Mul": lambda a, b: a * b, "Div": lambda a, b: a / b}
+
+
+@pytest.mark.parametrize("exponent", EXPONENTS)
+def test_rewritten_ops_keep_pow_sign_at_negative_zero(exponent):
+    # Review 31410430: Sqrt(-0) = -0 and each Mul by -0 flips the zero's
+    # sign, so without the Abs an even k gave -0.0 for +0.0 and -inf for +inf.
+    module = _module(exponent)
+    book, token = begin_identity_book()
+    try:
+        publish_authored_ssa(module.functions)
+        reduce_constant_exponent_pow(module.functions, inexact=True)
+    finally:
+        end_identity_book(token)
+    values = {0: -0.0}
+    for instruction in (i for b in module.functions["power"].blocks.values() for i in b.instrs):
+        if instruction.op == "Const":
+            values[instruction.res.id] = float(instruction.attributes["constant"])
+        elif instruction.op in _EVALUATE:
+            args = [values[a.id] for a in instruction.args]
+            try:
+                values[instruction.res.id] = _EVALUATE[instruction.op](*args)
+            except ZeroDivisionError:
+                values[instruction.res.id] = math.copysign(math.inf, args[0]) * math.copysign(1.0, args[1])
+        elif instruction.op == "Ret":
+            got = values[instruction.args[0].id]
+    want = math.inf if exponent < 0 else 0.0
+    assert got == want and math.copysign(1.0, got) == 1.0, (exponent, got)
 
 
 _NODE = r"""

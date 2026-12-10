@@ -612,6 +612,38 @@ class _BodyMaterializer:
             operation.casefold(), operation,
         )
 
+        if (
+            scalar_operation in {"And", "Or", "LAnd", "LOr"}
+            and len(instruction.args) > 2
+        ):
+            # Program: a SymPy law ``Piecewise((0, And(a < b, Eq(m, 0),
+            # Eq(s, 0), w >= c)), (2, True))`` (crt_tv_board's sync-pulled
+            # oscillator edge, 2026-12-09) ingests as ONE four-operand
+            # ``LAnd``. Wrong record: the binary branch below read args[0]
+            # and args[1] only and printed ``t3 & t5``, so the law's source
+            # -- and every lane compiled from it -- lost two conjuncts (the
+            # native piece answered 0 where the law answers 2 in 13 of 64
+            # truth assignments). Rule: a variadic logical is the left fold
+            # of all its operands, as the Wasm and integer LLVM lanes spell
+            # it. In the tensor spelling the fold starts from a non-constant
+            # operand (AbstractTensor has no reflected ``__rand__``/
+            # ``__ror__``); the operation is commutative.
+            operation = scalar_operation
+            values = list(instruction.args)
+            constant = [self._is_constant(value) for value in values]
+            tensor = self.tensor_vocabulary and operation in _BINARY_TENSOR_SPELLING \
+                and not all(constant)
+            if tensor:
+                first = constant.index(False)
+                values.insert(0, values.pop(first))
+            template = (_BINARY_TENSOR_SPELLING if tensor else _BINARY_SPELLING)[operation]
+            expression = self.operand(values[0])
+            for value in values[1:]:
+                expression = template.format(expression, self.operand(value))
+            self.assign(result, expression)
+            self._mark_constant(result, constant=all(constant))
+            return
+
         if scalar_operation in _BINARY_SPELLING:
             operation = scalar_operation
             left_value, right_value = instruction.args[0], instruction.args[1]

@@ -515,22 +515,31 @@ def emit_ssa_function_to_wasm(
             # C nearbyint), including the signal cores' binade selection.
             get(args[0]); builder.op("nearest")
             wat_operation = f"local.get $t{args[0]} f64.nearest"
-        elif (op in {"And", "Or"} and len(args) == 2
-              and str(instruction.res.dtype).casefold() in {"bool", "i1"}):
+        elif (len(args) >= 2 and op in {"LAnd", "LOr"}) or (
+                len(args) == 2 and op in {"And", "Or"}
+                and str(instruction.res.dtype).casefold() in {"bool", "i1"}):
             # Predicate locals use the same f64 0/1 representation as Cast
             # and comparisons; normalize operands before the i32 operation.
-            # Integer And/Or are bitwise and are not this boolean spelling.
+            # Integer And/Or are bitwise and are not this boolean spelling;
+            # LAnd/LOr are the logical forms, boolean whatever their dtype
+            # (a SymPy And(...) of conditions; refused here as "no direct
+            # scalar WASM spelling" before, 2026-12-09).
+            # SymPy flattens nested And/Or, so LAnd/LOr may be variadic: folded
+            # left to right, as the LLVM lane folds them.
+            conjunction = op in {"And", "LAnd"}
+            word = "and" if conjunction else "or"
             get(args[0]); builder.value_const(0.0).op("ne")
-            get(args[1]); builder.value_const(0.0).op("ne")
-            builder.raw(OP_I32_AND if op == "And" else OP_I32_OR)
+            for argument in args[1:]:
+                get(argument); builder.value_const(0.0).op("ne")
+                builder.raw(OP_I32_AND if conjunction else OP_I32_OR)
             builder.op("convert_i32_u")
             wat_operation = (
                 f"local.get $t{args[0]} f64.const 0 f64.ne "
-                f"local.get $t{args[1]} f64.const 0 f64.ne "
-                f"i32.{op.lower()} f64.convert_i32_u"
+                + "".join(f"local.get $t{a} f64.const 0 f64.ne i32.{word} " for a in args[1:])
+                + "f64.convert_i32_u"
             )
-        elif (op == "Not" and len(args) == 1
-              and str(instruction.res.dtype).casefold() in {"bool", "i1"}):
+        elif len(args) == 1 and (op == "LNot" or (
+                op == "Not" and str(instruction.res.dtype).casefold() in {"bool", "i1"})):
             get(args[0]); builder.value_const(0.0).op("eq")
             builder.op("convert_i32_u")
             wat_operation = (
@@ -2690,9 +2699,14 @@ def emit_ssa_module_to_wasm_core(
         registers: dict[int, int] = {}
         hoisted_scalars: dict[int, int] = {}
         # Scalar operands, read once before the loop: a cell or a value.
+        # A scalar the run itself produces (a count-1 run whose earlier
+        # result is a later step's scalar operand, review 31410430) is not
+        # hoisted: before the loop its arena is unwritten, or absent when
+        # the value is not stored. ``element`` takes it from its register.
+        produced = {int(item.res.id) for item, _step in run}
         for _item, step in run:
             for scalar in step[3]:
-                if int(scalar.id) in hoisted_scalars:
+                if int(scalar.id) in hoisted_scalars or int(scalar.id) in produced:
                     continue
                 local = builder.declare_local("f64")
                 if env.kinds.get(int(scalar.id)) == "f64":

@@ -67,6 +67,10 @@ def _lower():
 
 
 def test_fused_lanes_equal_the_kernel_calls(tmp_path, monkeypatch):
+    """The baseline empties the fused tables, which also turns off
+    ``emit_span_elementwise`` (it reads the same tables). This law has no
+    span-elementwise call, so the baseline is the kernel calls; for a law
+    that has one, it would compare fusion against a refusal."""
     module, entry = _lower()
     fused = emit_ssa_module_to_wasm_core(module, entry, entry_name=entry)
     monkeypatch.setattr(ssa_wasm_backend, "_WASM_FUSED_BINARY", {})

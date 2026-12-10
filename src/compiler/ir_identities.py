@@ -20,8 +20,10 @@ The exact/inexact split is a policy boundary, not an implementation detail:
   a silent default.
 
 Also inexact: a larger half-integer exponent, ``x**(k + 1/2)`` -> ``Sqrt(x)``
-times ``k`` multiplications by ``x`` (and ``Div(1, ...)`` when negative), up to
-``|k + 1/2| = 19/2``.
+times ``k`` multiplications by ``x``, through one exact ``Abs`` (so ``-0.0``
+gives pow's ``+0``/``+inf``), and ``Div(1, ...)`` when negative, up to
+``|k + 1/2| = 19/2``. At ``x = -inf`` it gives NaN where pow gives ``+inf``/``+0``,
+as ``Sqrt(-inf)`` does for ``x**0.5``: the same accepted precedent.
 
 ``x**1``, ``x**0`` and integer exponents beyond ``2`` are deliberately absent:
 ``x**1`` does not occur in any measured workload and needs use-rewriting,
@@ -181,20 +183,30 @@ def reduce_constant_exponent_pow(functions, inexact: bool | None = None) -> dict
                     # negative exponent is 1 over that. One square root and
                     # k + 1 roundings, where the signal-core pow would run
                     # an exp and a log.
+                    #
+                    # The product is taken through one Abs. Program:
+                    # ``x**2.5`` and ``x**-2.5`` at ``x = -0.0`` (review
+                    # 31410430). Wrong value: Sqrt(-0) is -0 and every Mul
+                    # by -0 flips the zero's sign, so an even k gave -0.0
+                    # for pow's +0.0 and, negated, 1/-0 = -inf for pow's
+                    # +inf. Rule: the true value is >= 0 or NaN, Abs is
+                    # exact and keeps NaN, so Abs restores pow's sign at
+                    # zero without moving the ulp bound.
                     whole = int(abs(exponent) - 0.5)
                     value = fresh(function, base)
                     rewritten.append(Instr("Sqrt", [base], value, attributes=dict(attributes)))
-                    for step in range(whole):
-                        if step == whole - 1 and exponent > 0:
-                            rewritten.append(dataclasses.replace(
-                                instruction, op="Mul", args=[value, base], attributes=attributes))
-                            break
+                    for _step in range(whole):
                         product = fresh(function, value, base)
                         rewritten.append(Instr("Mul", [value, base], product, attributes=dict(attributes)))
                         value = product
-                    else:
+                    if exponent > 0:
                         rewritten.append(dataclasses.replace(
-                            instruction, op="Div", args=[unit(base), value], attributes=attributes))
+                            instruction, op="Abs", args=[value], attributes=attributes))
+                    else:
+                        magnitude = fresh(function, value)
+                        rewritten.append(Instr("Abs", [value], magnitude, attributes=dict(attributes)))
+                        rewritten.append(dataclasses.replace(
+                            instruction, op="Div", args=[unit(base), magnitude], attributes=attributes))
                     counts["pow_half_integer"] += 1
                     continue
                 if exponent == 2.0:
