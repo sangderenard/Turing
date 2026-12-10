@@ -246,8 +246,8 @@ try {
  const get=p=>fetch(p).then(r=>{if(!r.ok)throw Error(p+' '+r.status);return p.endsWith('.json')?r.json():r.text();});
  const [request,assets,defaults,vertex,fragment]=await Promise.all(['request.json','assets.json','defaults.json',
    'shaders/base_material.webgl.studio.vert.glsl','shaders/base_material.webgl.shadow.frag.glsl'].map(get));
- const {width,height,exposure_stops:exposureStops=0}=request.phong;
- const canvas=document.querySelector('canvas');canvas.width=width;canvas.height=height;
+  const {width,height,exposure_stops:exposureStops=0,sensor_window:sensorWindow=null}=request.phong;
+  const canvas=document.querySelector('canvas');canvas.width=width;canvas.height=height;
  const gl=canvas.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});
  if(!gl)throw Error('WebGL2 is unavailable');
  if(!gl.getExtension('EXT_color_buffer_float'))throw Error('EXT_color_buffer_float is unavailable');
@@ -256,17 +256,17 @@ try {
  const page=request.phong.machine_page?validateMachinePage(request.phong.machine_page):null;
  const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
    prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops,
-   machinePage:page&&{page,camera:resolved.settings.camera}});
+    machinePage:page&&{page,camera:resolved.settings.camera}});
  const error=gl.getError();if(error)throw Error('WebGL error '+error);
  let picture=canvas;
- if(frame.machinePage){
+  if(sensorWindow||frame.machinePage){
   // the machine page's crop: the machine's projected box, from the drawn frame
-  const {x,y,width:w,height:h}=frame.machinePage.crop;
+  const {x,y,width:w,height:h}=sensorWindow??frame.machinePage.crop;
   picture=document.createElement('canvas');picture.width=w;picture.height=h;
   picture.getContext('2d').drawImage(canvas,x,y,w,h,0,0,w,h);
  }
  await fetch('receipt',{method:'POST',body:JSON.stringify({ok:true,frame:{...frame,width:picture.width,height:picture.height,
-   data_url:picture.toDataURL('image/png')}})});
+    sensor_window:sensorWindow,data_url:picture.toDataURL('image/png')}})});
 } catch(error) {
  await fetch('receipt',{method:'POST',body:JSON.stringify({ok:false,error:String(error?.stack||error).slice(0,2048)})});
 }
@@ -278,7 +278,8 @@ class StudioPhongSettingsHost:
 
     Trusted startup names Chrome, the material catalogue and the baked
     defaults. A request is the Studio agent request (settings, objAssets) plus
-    phong={width,height[,exposure_stops]}; it supplies no path, URL or GLSL.
+    phong={width,height[,exposure_stops][,sensor_window]}; it supplies no path,
+    URL or GLSL. Sensor windows use full-raster top-left pixel coordinates.
     """
     def __init__(self, *, chrome: Path, assets: Path, defaults: Path | None = None, timeout=120, modules: Path | None = None):
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:
@@ -306,12 +307,23 @@ class StudioPhongSettingsHost:
         if not isinstance(request, dict) or request.get("operation") != "phong":
             raise StudioAgentError("A phong request is required")
         phong = request.get("phong")
-        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page"} or
+        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page", "sensor_window"} or
                 not isinstance(phong.get("machine_page", {}), dict) or
                 any(type(phong.get(k)) is not int or not 16 <= phong[k] <= 2048 for k in ("width", "height")) or
                 not isinstance(phong.get("exposure_stops", 0), (int, float)) or
                 not -16 <= phong.get("exposure_stops", 0) <= 16):
             raise StudioAgentError("phong needs integer width and height 16..2048 and exposure_stops -16..16")
+        window = phong.get("sensor_window")
+        if window is not None:
+            if (not isinstance(window, dict) or
+                    set(window) != {"x", "y", "width", "height"} or
+                    any(type(window[k]) is not int for k in window) or
+                    window["x"] < 0 or window["y"] < 0 or
+                    not 1 <= window["width"] <= phong["width"] or
+                    not 1 <= window["height"] <= phong["height"] or
+                    window["x"] + window["width"] > phong["width"] or
+                    window["y"] + window["height"] > phong["height"]):
+                raise StudioAgentError("sensor_window must fit the full raster")
         if set(request) - {"schema", "operation", "settings", "objAssets", "phong"}:
             raise StudioAgentError("Unknown Studio phong request field")
         raw = json.dumps(request, allow_nan=False, separators=(",", ":")).encode()
@@ -339,8 +351,9 @@ class StudioPhongSettingsHost:
         png = base64.b64decode(data_url.split(",", 1)[1], validate=True)
         # A machine page is cropped to the machine; otherwise the PNG is the frame asked for.
         page = frame.get("machinePage") if "machine_page" in phong else None
-        size = ((page["crop"]["width"], page["crop"]["height"]) if isinstance(page, dict) and isinstance(page.get("crop"), dict)
-                else (phong["width"], phong["height"]))
+        size = ((window["width"], window["height"]) if window else
+                ((page["crop"]["width"], page["crop"]["height"]) if isinstance(page, dict) and isinstance(page.get("crop"), dict)
+                 else (phong["width"], phong["height"])))
         if (len(png) > MAX_BYTES or png[:8] != b"\x89PNG\r\n\x1a\n" or len(png) < 24 or
                 ("machine_page" in phong and not isinstance(page, dict)) or
                 not all(type(v) is int and 0 < v <= limit for v, limit in zip(size, (phong["width"], phong["height"]))) or
@@ -349,6 +362,9 @@ class StudioPhongSettingsHost:
             raise StudioAgentError("Studio Phong PNG dimensions or size differ")
         product = {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(png).hexdigest(),
                    "blob": base64.b64encode(png).decode()}
+        if window is not None:
+            if frame.get("sensor_window") != window:
+                raise StudioAgentError("Studio Phong sensor window receipt differs")
         if page is not None:
             product["machine_page"] = {"width": size[0], "height": size[1], "crop": page["crop"],
                                        "camera": page["camera"], "regions": page["regions"]}

@@ -4,7 +4,7 @@
 // studioPhongScenePass draw. What the page reads from its controls is read
 // here from the settings record (object, lighting, camera, scene).
 import {createStudioPhongGl,initializeStudioPhongRuntimeRows,studioSceneGlassFaces} from './studio_phong_gl.js';
-import {studioPhongLights} from './studio_phong_lights.js';
+import {studioPhongLights,studioPhongEmissiveMeshLights} from './studio_phong_lights.js';
 import {studioPhongScenePass} from './studio_phong_draw.js';
 import {createStudioShadowPass} from './marble_studio_shadow.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,createStudioSceneGeometry,seatStudioSubject} from './studio_scene_builder.js';
@@ -24,6 +24,9 @@ import {isOpaquePreviewMaterial} from './marble_glass_preview.js';
 import {withSceneCategory} from './marble_field_categories.js';
 import {chaseViewMatrix} from './marble_chase_camera.js';
 import {shiftedProjection} from './marble_camera_movements.js';
+import {createStudioDof,filmIrradianceRatio} from './marble_studio_dof.js';
+import {createViewerEye} from './viewer_eye.js';
+import {applyLightingRackOverrides} from './marble_lighting_rack_override.js';
 import {OBJECT_CENTER} from './marble_photo.js';
 import {machinePageCamera,machinePageLayout} from './studio_machine_page.js';
 
@@ -38,7 +41,6 @@ function perspective(aspect,fovDegrees,far,near){
   const f=1/Math.tan(fovDegrees*Math.PI/360);
   return new Float32Array([f/aspect,0,0,0,0,f,0,0,0,0,(far+near)/(near-far),-1,0,0,2*far*near/(near-far),0]);
 }
-
 // gl: a WebGL2 context sized width x height. shaders: the page's vertex and
 // fragment sources. prepared: prepareObjectSnapshot's result for settings.object.
 // importedScene: the agent's resolved product-stage scene, or null.
@@ -46,6 +48,10 @@ function perspective(aspect,fovDegrees,far,near){
 // lens and back)} to photograph the imported machine for a web interface
 // (studio_machine_page.js): the camera is solved, and the crop and regions returned.
 export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,camera,importedScene=null,width,height,exposureStops=0,machinePage=null}){
+  // The page passes studioLighting.renderState(), which has already resolved
+  // the Shop lights and Studio lights master dimmers. A settings record still
+  // carries their authored rack values, so resolve them through that owner.
+  lighting=applyLightingRackOverrides(lighting,lighting.lightingRacks);
   const G=createStudioPhongGl(gl),opticsParts=opticsCatalogue(assets.lightTableParts);
   const source=shaders.fragment.replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
   const P=G.program(shaders.vertex,source);
@@ -118,8 +124,10 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
   }
   const sceneGlass=G.transparentMesh(studioSceneGlassFaces({model:object,subjectFaces:subjectTransparent,
     worldFaces:[...tableSet.transparent,...standSet.transparent,...shopSet.transparent],importedFaces:importedSet.transparent}));
-  const registeredFixtures=studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:replacing?[]:shopGeometry.emitters,
-    opticsEmitters:replacing?[]:opticsGeometry.emitters,pbr,emissionProfiles:assets.emitterProfiles});
+  const registeredFixtures=[...studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:replacing?[]:shopGeometry.emitters,
+    opticsEmitters:replacing?[]:opticsGeometry.emitters,pbr,emissionProfiles:assets.emitterProfiles}),
+    ...studioPhongEmissiveMeshLights(importedScene?.faces??[],pbr)];
+  if(registeredFixtures.length>100)throw new Error('Studio Phong has more than 100 emissive surfaces');
 
   // The photographic camera: metres about OBJECT_CENTER, in Studio units.
   const studio=m=>m.map((v,i)=>(v-OBJECT_CENTER[i])/subject.unitM);
@@ -133,12 +141,17 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
   const eye=studio(camera.eye_m),target=studio(camera.target_m);
   const view=chaseViewMatrix({eye,target});
   const clip=studioCameraClip(subject,Math.hypot(...eye.map((v,i)=>v-target[i])),room,target);
-  const cameraProjection=shiftedProjection(perspective(width/height,camera.fov_degrees,clip.far,clip.near),camera);
+  const fullProjection=shiftedProjection(perspective(width/height,camera.fov_degrees,clip.far,clip.near),camera);
+  // The lens samples the complete sensor. A requested animation window is
+  // cropped only after this same in-view lens pass has finished.
+  const cameraProjection=fullProjection;
   const mv=multiply(view,object);
+  const studioDof=createStudioDof(gl);
+  studioDof.begin(width,height);
   gl.viewport(0,0,width,height);gl.clearColor(0.035,0.075,0.12,1);
   gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
   const pass=studioPhongScenePass({gl,P,view,mv,simOn:false,replacingScene:replacing,subject,lightField:null,tableView:null,
-    sim:null,dofActive:false,secondaryActive:false,linearRecording:false,preview:identity(),object,caseM:identity(),
+    sim:null,dofActive:true,secondaryActive:false,linearRecording:false,preview:identity(),object,caseM:identity(),
     particleObjects:[],haveParticle:true,interior:G.mesh(subjectInterior.opaque),glassOpaque:G.mesh(subjectGlass.opaque),
     glass:G.transparentMesh(subjectTransparent),tableOpaque:G.mesh(tableSet.opaque),cableOpaque:cableFaces.length?G.mesh(cableFaces):null,
     standOpaque:G.mesh(standSet.opaque),shopOpaque:G.mesh(shopSet.opaque),
@@ -151,16 +164,20 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
     checker:!!lighting.controls.checker,marbleInWorld:true,roomBounds:room,exposureStops,tableGridMesh:null,
     sceneGlass:sceneGlass.count>0,liveRays:false,atmosphere:{sigma:0,albedo:0,g:0,previewGain:0},ribbonEye:eye,nativeBeamSegments:[]});
   pass.drawScene();
+  const film=filmIrradianceRatio(camera);
+  const lens=studioDof.finish(camera,{unitM:subject.unitM,near:clip.near,far:clip.far,
+    blur:true,gain:film*createViewerEye().gain(film),exposure:2**exposureStops,output:[width,height]});
+  studioDof.dispose();
   gl.finish();
   let page=null;
   if(machinePage){
-    const PV=multiply(cameraProjection,view);
+    const PV=multiply(fullProjection,view);
     const project=p=>{const v=[0,0,0,0];for(let r=0;r<4;r++)v[r]=PV[r]*p[0]+PV[4+r]*p[1]+PV[8+r]*p[2]+PV[12+r];
       return [(v[0]/v[3]+1)/2*width,(1-v[1]/v[3])/2*height];};
     page={...machinePageLayout({project,scene:importedScene,page:machinePage.page,width,height}),
-      camera:{eye_m:camera.eye_m,distance_m:solved.distance_m,shift:solved.shift,fov_degrees:camera.fov_degrees,
+      camera:{resolved:camera,eye_m:camera.eye_m,distance_m:solved.distance_m,shift:solved.shift,fov_degrees:camera.fov_degrees,
         focal_length_m:camera.focal_length_m,camera_back:camera.camera_back??null}};
   }
-  return {machinePage:page,lights:registeredFixtures.length,triangles:[tableSet,standSet,shopSet,importedSet,subjectInterior,subjectGlass]
+  return {machinePage:page,lens,lights:registeredFixtures.length,triangles:[tableSet,standSet,shopSet,importedSet,subjectInterior,subjectGlass]
     .reduce((n,set)=>n+set.opaque.length+set.transparent.length,0)};
 }
