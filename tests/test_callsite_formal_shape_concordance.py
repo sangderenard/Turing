@@ -1433,9 +1433,14 @@ def test_exact_record_view_is_bound_to_forwarded_method_receiver_formal():
                     stage=READ_SCOPE_FORK,
                     provenance=Novel(INGEST_SOURCE, ()), mode=Mode.CONCORD,
                 )
-        # Settle the generic field descriptor first.  Publishing the exact
-        # receiver record must withdraw this stale state and recompute it.
-        assert _tensor_descriptor(callee, 1) is None
+        # Settle the generic field descriptor first: the class-wide span
+        # declaration is a complete dynamic boundary with an unknown dtype
+        # (dc1096f8f).  Publishing the exact receiver record must withdraw
+        # this stale state and recompute it.
+        assert _tensor_descriptor(callee, 1) == {
+            "shape": (), "dtype": "unknown", "rank": 1,
+            "metadata_state": "dynamic",
+        }
         caller_view = _post_source_value_record_view(
             caller, 7, exact, sources=(node_identity_cell(caller, 7),),
         )
