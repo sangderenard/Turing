@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const dir = process.argv[2], frames = Number(process.argv[3] || 24);
-const { loadKinds, network, canvasCables, canvasSteps, canvasWithCables, selections } = await import(pathToFileURL(join(dir, "bench_core.js")).href);
+const { loadKinds, network, canvasCables, canvasSteps, canvasWithCables, selections, startingCables } = await import(pathToFileURL(join(dir, "bench_core.js")).href);
 const { Host } = await import(pathToFileURL(join(dir, "bench_host.js")).href);
 const bytes = f => readFile(join(dir, f)).then(b => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
 const pkg = JSON.parse(await readFile(join(dir, "bench.json"), "utf8"));
@@ -34,6 +34,24 @@ const unplugged = canvasWithCables(pkg, canvasText, canvasCables(pkg, canvasText
 if (edgesOf(unplugged).split("\n").length !== edgesOf(canvasText).split("\n").length - 1)
   throw new Error("unplugging a cable does not remove its edge");
 console.log(`canvas: ${canvasCables(pkg, canvasText).length} cables are its edges, port to port`);
+// The canvas is the wiring a page starts with, whatever the page's own defaults say: a page that disagrees (one cable
+// missing, one extra, a ground lead) starts with the canvas's edges and its ground lead, and its first wiring is the
+// canvas's; a repatch then writes the page's cables back.
+{
+  const ground = model.cables.find(c => !(c.from in pkg.kpn.contacts) || !(c.to in pkg.kpn.contacts));
+  const fromCanvas = canvasCables(pkg, canvasText);
+  const extra = { identity: "extra", from: fromCanvas[0].from, to: fromCanvas[1].to, carries: "x" };
+  const disagreeing = [...model.cables.filter(c => !(c.from === fromCanvas[0].from && c.to === fromCanvas[0].to)), extra];
+  const start = startingCables(pkg, canvasText, disagreeing);
+  const keyed = cs => cs.filter(c => c.from in pkg.kpn.contacts && c.to in pkg.kpn.contacts).map(c => `${c.from}>${c.to}`).sort().join(" ");
+  if (keyed(start) !== keyed(fromCanvas)) fail("a page starts with its own cables, not the canvas's");
+  if (ground && !start.some(c => c.identity === ground.identity)) fail("a page's ground lead is lost at start");
+  if (edgesOf(canvasWithCables(pkg, canvasText, start)) !== edgesOf(canvasText)) fail("the first wiring is not the canvas's");
+  const repatched = start.filter(c => c !== start[0]);
+  if (edgesOf(canvasWithCables(pkg, canvasText, repatched)).split("\n").length !== edgesOf(canvasText).split("\n").length - 1)
+    fail("a repatch does not write the page's cables");
+  console.log(`start: the canvas's ${fromCanvas.length} cables over a page that disagrees${ground ? ", its ground lead kept" : ""}; a repatch writes back`);
+}
 const ids = es => es.map(e => `${e.id}${e.primed ? "*" : ""}`).sort().join(" ");
 if (ids(fromCanvas) !== ids(edges)) fail(`the canvas's network differs from the page's:\n${ids(fromCanvas)}\n${ids(edges)}`);
 console.log(`canvas: ${fromCanvas.length} FIFOs between ${Object.keys(pkg.instances).length} modules, as the page wires them`);

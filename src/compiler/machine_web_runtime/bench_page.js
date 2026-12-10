@@ -3,7 +3,7 @@
 // Every applied action is forwarded to the thread its instrument runs on; the scope's screen is
 // painted into its screen region; the speakers play once the page is
 // touched (a browser starts audio only on a gesture); the cones move.
-import { canvasCables, canvasSteps, canvasWithCables, network, selections } from "./bench_core.js";
+import { canvasCables, canvasSteps, canvasWithCables, network, selections, startingCables } from "./bench_core.js";
 
 const RATE = 48000;
 
@@ -21,6 +21,10 @@ export async function attach(page) {
   let canvasText = await fetch(pkg.kpn.canvas).then(r => r.text());
   canvasSteps(pkg, canvasText);
   page.canvas = () => canvasText;
+  // the canvas is the wiring the bench starts with: the page's cables are seeded from it (ground leads kept), and
+  // only a repatch writes the page's cables back into the canvas
+  page.bench.cables = startingCables(pkg, canvasText, page.bench.cables);
+  page.present();
   const worker = role => {
     const w = new Worker(new URL("bench_worker.js", import.meta.url), { type: "module" });
     w.onerror = e => page.status(`${role}: ${e.message}`);
@@ -34,8 +38,8 @@ export async function attach(page) {
   for (const h of hosts) h.worker.postMessage({ type: "init", role: "host", placements: h.placements, rate: RATE, settings: numbers() });
 
   // the cables: an edge within a thread is its queue; between two, a channel
-  const wire = () => {
-    canvasText = canvasWithCables(pkg, canvasText, page.bench.cables);
+  const wire = (repatched = false) => {
+    if (repatched) canvasText = canvasWithCables(pkg, canvasText, page.bench.cables);
     const edges = network(pkg, canvasCables(pkg, canvasText));
     const plan = new Map(hosts.map(h => [h, { edges: [], ports: {}, transfer: [] }]));
     for (const e of edges) {
@@ -194,7 +198,7 @@ export async function attach(page) {
       hostOf.get(placement)?.worker.postMessage({ type: "set", name: action.destination, value });
       if (sc && placement === sc.placement) draw.postMessage({ type: "set", name: action.destination, value });
     } else if (action.type === "patch") {
-      wire();
+      wire(true);
     } else if (action.type === "load") {
       loadMedium(action.destination, page.media.get(action.destination));
     }
