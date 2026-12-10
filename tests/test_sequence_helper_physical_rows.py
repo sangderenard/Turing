@@ -103,3 +103,42 @@ def test_nested_list_parameter_lowers_with_posted_iterable_dtype():
         progress=lambda _message: None, progress_bars=False,
     )[0]
     assert _unposted_or_unsourced(module) == []
+
+
+def test_nested_list_row_index_reads_the_row_element():
+    """``total + r[0]`` over ``rows: list[list[float]]`` (issue 302ced86).
+
+    ``r`` is a row of the nested parameter, selected through the handle
+    column of ``rows``.  Its record is its element class (the child arena is
+    typed by it), the handle loads as the column's int64, and ``r`` is not
+    named as the outer iterable's target, because it is never a value of
+    ``f`` itself.
+    """
+    module = lower_ast_source_to_ssa(
+        "def f(rows: list[list[float]]) -> float:\n"
+        " total = 0.0\n"
+        " for r in rows:\n"
+        "  total = total + r[0]\n"
+        " return total\n",
+        "f",
+        extraction_contract=ExtractionContract(CONTRACT),
+        progress=lambda _message: None, progress_bars=False,
+    )[0]
+    assert _unposted_or_unsourced(module) == []
+    loads = [
+        (name, instruction)
+        for name, function in module.functions.items()
+        for block in function.blocks.values()
+        for instruction in block.instrs
+        if instruction.op in {"Load", "load"}
+    ]
+    handles = [
+        str(instruction.res.dtype) for _name, instruction in loads
+        if instruction.attributes.get("binding") == "nested_row_handle"
+    ]
+    assert handles == ["int64"]
+    element_reads = {
+        str(instruction.res.dtype) for name, instruction in loads
+        if name != "f__f"
+    }
+    assert element_reads == {"float64"}

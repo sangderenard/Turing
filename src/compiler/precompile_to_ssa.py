@@ -3349,6 +3349,20 @@ class _ControlSSABuilder(TiledObject):
                 if int(row_target_id) == int(iterable_id)
             ):
                 continue
+            # ... and so is a row of a list of lists that ``bind_nested_row``
+            # selects through the outer column's row handles: ``for r in
+            # rows: total += r[0]`` (issue 302ced86).  The target is never an
+            # SSA value of this function, so naming it as the iterable's
+            # ``iterable_target_value_id`` leaked a foreign id, and the outer
+            # column holds handles, not the target's class.  Same test as
+            # the loop binding below.
+            outer_descriptor = self.sequence_descriptors.get(int(iterable_id))
+            if int(target_id) in self.nested_row_target_ids and not (
+                outer_descriptor is not None
+                and outer_descriptor.child_table_pool is not None
+                and len(outer_descriptor.column_value_ids) == 1
+            ):
+                continue
             iterable = self.external_value(int(iterable_id))
             iterable.dtype = target.dtype
             iterable.accounting = {
@@ -8058,8 +8072,30 @@ class _ControlSSABuilder(TiledObject):
             handle_address = self.fresh_value(
                 dtype="ptr", transform=ADDRESS, operands=(source, induction),
             )
+            # ``for r in rows: total += r[0]`` over ``list[list[float]]``:
+            # the outer column holds the row handles and its sequence
+            # descriptor declares their element (``opaque_ref``, an int64
+            # handle).  A generic ``int`` load from that column disagreed
+            # with the descriptor and the final concordance refused it
+            # (issue 302ced86).  Rule: the handle is the column's declared
+            # element.
+            from ..transmogrifier.dtype_layout import resolve as _layout
+            column_dtypes = {
+                getattr(_layout(str(dtype)), "name", None)
+                for descriptor in self.sequence_descriptors.values()
+                for column, dtype in zip(
+                    descriptor.column_value_ids, descriptor.column_dtypes,
+                )
+                if int(column) == int(source.id)
+            }
+            handle_dtype = (
+                next(iter(column_dtypes))
+                if len(column_dtypes) == 1
+                and next(iter(column_dtypes)) in {"int32", "int64"}
+                else "int"
+            )
             handle = self.fresh_value(
-                dtype="int", transform=LOAD, operands=(handle_address,),
+                dtype=handle_dtype, transform=LOAD, operands=(handle_address,),
             )
             handle_attributes = {
                 **attributes, "binding": "nested_row_handle"
