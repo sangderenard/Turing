@@ -9729,8 +9729,15 @@ class CorrelationTable:
                         module, function, instructions[0], fact, book=book,
                     ) if len(instructions) == 1 else None
                 )
+                # A runtime *_like keeps its one source's geometry (a
+                # one-source receipt); its execution is the fill_double the
+                # execution reader proves.
+                like_receipt = len(fact) == 5 and operation in {
+                    "ones_like", "zeros_like", "empty_like", "full_like",
+                }
                 valid = (
-                    signature is not None and signature[0] == ("binary" if len(fact) == 6 else "unary")
+                    (like_receipt or signature is not None
+                     and signature[0] == ("binary" if len(fact) == 6 else "unary"))
                     and len(instructions) == 1
                     and execution is not None
                     and source is not None and result is not None

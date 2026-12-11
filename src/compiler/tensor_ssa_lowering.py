@@ -4280,6 +4280,33 @@ def _elementwise_extent_execution(module, function, instruction, fact, *, book):
     from .ssa_record_return_state import posted_ssa_value_fact, ssa_value_identity_cell
 
     operation, source_id, _shape, _rank, count_id = fact
+    if operation in {"ones_like", "zeros_like", "empty_like", "full_like"}:
+        # A runtime *_like: fill_double writes the result's own storage over
+        # the source's count (tensor_ssa_lowering's constructor branch).
+        if instruction.res is None or instruction.op != "Call":
+            return None
+        source = posted_ssa_value_fact(function, source_id, book=book)
+        result = posted_ssa_value_fact(function, int(instruction.res.id), book=book)
+        selected = module.functions.get("fill_double")
+        table = module.tensor_tables.get(function.name)
+        descriptor = None if table is None else table.by_id(int(instruction.res.id))
+        args = instruction.args
+        if (source is None or result is None or source.storage != "span"
+                or result.storage != "span" or source.rank != result.rank
+                or result.physical_dtype != "float64"
+                or instruction.attributes.get("callee") != "fill_double"
+                or instruction.attributes.get("ssa_output_argument") != 0
+                or len(args) != 3 or int(args[2].id) != count_id
+                or descriptor is None
+                or int(args[0].id) not in {int(instruction.res.id),
+                                           descriptor.data_value_id}
+                or selected is None or len(selected.args) != 3):
+            return None
+        cells = tuple(ssa_value_identity_cell(owner, int(value.id), book=book)
+                      for owner, values in ((function, (*args, instruction.res)),
+                                            (selected, tuple(selected.args)))
+                      for value in values)
+        return tuple(dict.fromkeys(cells)) if all(cell is not None for cell in cells) else None
     signature = c_tensor_opcode(operation)
     if signature is None or signature[0] != "unary" or instruction.res is None:
         return None
@@ -15421,9 +15448,25 @@ def lower_tensor_calls_to_repository_ssa(
                         fill_value = (
                             None if explicit is None else float(explicit)
                         )
+                    # Program: exchange_time_bound's
+                    # ones_like(spans.pub_exchange_time) at a runtime
+                    # participant count.  Wrong record: the count was read
+                    # from the RESULT's own extents, minted as extent ops on
+                    # the value being written (region 1 read the extents of
+                    # 6 to fill 6).  Rule: a *_like constructor has its
+                    # source's extents, as every shape-preserving kernel
+                    # takes its count from its source.
+                    like_source = (
+                        source if like_operation and source is not None
+                        and tuple(result.shape or ()) == tuple(source.shape or ())
+                        else None
+                    )
                     count = (
                         constructor_count
                         if constructor_count is not None
+                        else need_count(
+                            like_source, booked_element_count(like_source),
+                        ) if like_source is not None
                         else need_count(result, booked_element_count(result))
                     )
                     fill_operand = None
@@ -15437,7 +15480,98 @@ def lower_tensor_calls_to_repository_ssa(
                     # fill emitted nothing (2026-11-18, case 6393486c).
                     elif operation in {"fill", "full", "full_like"} and len(args) > 1:
                         fill_operand = args[1]
-                    if fill_operand is not None and count is not None:
+                    like_geometry = (
+                        _dynamic_tensor_geometry_evidence(
+                            module, function, int(like_source.id), pending=prefix,
+                        )
+                        if like_source is not None and constructor_count is None
+                        and tensor_table.by_id(int(like_source.id)) is not None
+                        and tensor_table.by_id(int(like_source.id)).metadata_state
+                        == "dynamic"
+                        else None
+                    )
+                    if (like_geometry is not None and fill_operand is not None
+                            and count is not None):
+                        # The runtime *_like result keeps its source's one
+                        # geometry, as a unary kernel's does: a private
+                        # result owns caller storage over that count, its row
+                        # is the float64 span fill_double writes, and the
+                        # elementwise extent receipt (operation, source,
+                        # shape, rank, count) names the fill as its live
+                        # execution (_elementwise_extent_execution).
+                        from .ssa_record_return_state import (
+                            posted_ssa_value_fact as _like_fact,
+                            revise_ssa_value as _revise_like,
+                            ssa_value_identity_cell as _like_cell,
+                        )
+                        from .concordance_declarations import (
+                            TENSOR_SSA_LOWERING as _LIKE_STAGE,
+                        )
+                        source_like_fact = _like_fact(
+                            function, int(like_source.id), book=book,
+                        )
+                        if (source_like_fact is None
+                                or source_like_fact.storage != "span"
+                                or type(source_like_fact.rank) is not int):
+                            raise ValueError(
+                                "runtime *_like source lacks its span row"
+                            )
+                        count = like_geometry[0][2]
+                        result.dtype = "float64"
+                        _revise_like(
+                            function, int(result.id), dtype="float64",
+                            shape=tuple(result.shape or ()), stage=_LIKE_STAGE,
+                            sources=(_like_cell(
+                                function, int(like_source.id), book=book,
+                            ),),
+                            book=book,
+                            physical={
+                                "physical_dtype": "float64", "storage": "span",
+                                "rank": int(source_like_fact.rank),
+                            },
+                        )
+                        like_metadata = tuple(like_geometry[0])
+                        result.accounting = {
+                            **dict(result.accounting or {}),
+                            "tensor_metadata_state": "dynamic",
+                            **dict(zip((
+                                "tensor_shape_value_id",
+                                "tensor_rank_value_id",
+                                "tensor_element_count_value_id",
+                            ), (int(value.id) for value in like_metadata),
+                                strict=True)),
+                        }
+                        register_tensor(
+                            result, storage="temporary",
+                            metadata_state="dynamic",
+                            extent_values=like_metadata,
+                        )
+                        dynamic_extents[int(result.id)] = dict(zip(
+                            ("shape", "rank", "element_count"),
+                            like_metadata, strict=True,
+                        ))
+                        like_output = (
+                            own_dynamic_tensor(result, count, "float64", prefix)
+                            if private_dynamic_result(result) else result
+                        )
+                        emitted.append(call(
+                            "fill_double", [like_output, fill_operand, count],
+                            result, instruction, output_argument=0,
+                        ))
+                        selected_fill = reference.module.functions["fill_double"]
+                        link_repository_function("fill_double", selected_fill)
+                        from .ssa_call_input_adapters import _infer_pointer_storage
+                        _infer_pointer_storage({selected_fill.name: selected_fill})
+                        post_unary_geometry(
+                            operation, like_source, result, like_geometry,
+                            tuple(_like_cell(owner, int(value.id), book=book)
+                                  for owner, values in (
+                                      (function, tuple(emitted[-1].args)),
+                                      (selected_fill, tuple(selected_fill.args)),
+                                  )
+                                  for value in values),
+                        )
+                    elif fill_operand is not None and count is not None:
                         emitted.append(call(
                             "fill_double", [result, fill_operand, count], result,
                             instruction, output_argument=0,
@@ -19863,11 +19997,20 @@ def complete_tensor_call_closure(
         # physical dtype is still absent, while Add3's own SSA_VALUE already
         # proves a float64 span. Keep this exact raw operation in the affected
         # Call closure so the later input descriptor revision revisits it.
+        # Program: ones_like(v) * x; the Mul's region receives the fill
+        # result as a span formal whose physical dtype and extents arrive
+        # only when the producer region publishes its metadata.  Wrong
+        # record: with no physical dtype on any span the raw Mul was left
+        # out of the closure, never revisited, and its consumer's min
+        # refused.  Rule: a span FORMAL of the region also keeps the raw
+        # binary in the closure (its descriptor revision is the change that
+        # revisits it).
+        formal_ids = {int(formal.id) for formal in function.args}
         return any(
             (fact := posted_ssa_value_fact(
                 function, int(value.id), book=identity_book(module),
             )) is not None
-            and fact.physical_dtype is not None
+            and (fact.physical_dtype is not None or int(value.id) in formal_ids)
             and fact.storage == "span"
             and fact.rank is not None and fact.rank > 0
             for value in (*instruction.args,
