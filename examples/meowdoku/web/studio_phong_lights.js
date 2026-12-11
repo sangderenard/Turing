@@ -33,12 +33,14 @@ export function studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitt
       }))];
 }
 
-// An imported mesh's emissive material is a light source in the Phong preview.
-// OBJ files supply only triangles and catalogue material names here: no OBJ
-// light declaration is consumed. Sum the exact emitting triangle areas and
-// use their area-weighted centroid, as the existing optics fallback does.
+// An imported emissive mesh is a Phong light. Keep disconnected bodies of
+// the same material separate: otherwise two LCDs collapse to one light midway
+// between them. OBJ light declarations are not consumed. Each connected mesh
+// contributes its exact triangle area and area-weighted centroid.
 export function studioPhongEmissiveMeshLights(faces,pbr){
-  const {data,stride}=pbr, groups=new Map();
+  const {data,stride}=pbr, emitters=[], firstAtVertex=new Map(), parent=[];
+  const root=i=>{while(parent[i]!==i){parent[i]=parent[parent[i]];i=parent[i];}return i;};
+  const unite=(a,b)=>{a=root(a);b=root(b);if(a!==b)parent[b]=a;};
   for(const face of faces){
     const id=face[3],color=Array.from(data.slice(id*stride+8,id*stride+11));
     if(!color.some(v=>v>0))continue;
@@ -46,10 +48,22 @@ export function studioPhongEmissiveMeshLights(faces,pbr){
     const cross=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
     const area=Math.hypot(...cross)/2;
     if(!(area>0))continue;
-    const record=groups.get(id)??{area:0,weighted:[0,0,0],color};
-    record.area+=area;
-    for(let i=0;i<3;i++)record.weighted[i]+=area*(a[i]+b[i]+c[i])/3;
-    groups.set(id,record);
+    const index=emitters.length;
+    parent.push(index);
+    emitters.push({id,color,area,center:a.map((q,i)=>(q+b[i]+c[i])/3)});
+    for(const point of [a,b,c]){
+      const key=id+':'+point.join(',');
+      if(firstAtVertex.has(key))unite(index,firstAtVertex.get(key));
+      else firstAtVertex.set(key,index);
+    }
+  }
+  const groups=new Map();
+  for(let i=0;i<emitters.length;i++){
+    const face=emitters[i],key=root(i);
+    const record=groups.get(key)??{area:0,weighted:[0,0,0],color:face.color};
+    record.area+=face.area;
+    for(let axis=0;axis<3;axis++)record.weighted[axis]+=face.area*face.center[axis];
+    groups.set(key,record);
   }
   return [...groups.values()].map(record=>({pos:record.weighted.map(v=>v/record.area),
     area:record.area,mat:-1,shape:'bare',strength:1,color:record.color}));

@@ -197,3 +197,14 @@ MATERIAL_CATALOG["vu_pointer_orange_glass"] = _surface(
     (0.96, 0.36, 0.04), roughness=0.045, transmission=1.0,
     opacity=0.0, ior=1.54, spec_strength=0.96, shininess=260,
     inner_color=(0.82, 0.19, 0.015))
+
+# Rack display emitters. Their output is set per photographic slice by
+# materialEdits; these catalogue rows establish stable, separate material IDs.
+MATERIAL_CATALOG["rack_lcd_backlight_green"] = _surface(
+    (0.25, 0.43, 0.30), roughness=0.85, emission=(0.15, 0.42, 0.20),
+    spec_strength=0.06, shininess=4)
+MATERIAL_CATALOG["rack_lcd_segment_ink"] = _surface(
+    (0.014, 0.035, 0.018), roughness=0.95, spec_strength=0.03, shininess=2)
+MATERIAL_CATALOG["rack_disk_read_led_green"] = _surface(
+    (0.025, 0.45, 0.055), roughness=0.22, emission=(0.04, 18.0, 0.20),
+    spec_strength=0.65, shininess=95)
