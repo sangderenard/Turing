@@ -242,3 +242,18 @@ MATERIAL_CATALOG["rack_door_smoked_glass"] = _surface(
     (0.16, 0.16, 0.17), roughness=0.03, transmission=1.0,
     opacity=0.0, ior=1.52, spec_strength=0.95, shininess=260,
     inner_color=(0.10, 0.10, 0.11))
+
+# A patch cable's colour band (engine_toy bench_cables): a glossy PVC sleeve
+# on each plug's boot, the same colour at both ends; the ten colours of the
+# resistor colour code (EIA-RS-279), the marking palette cables are dealt from.
+for _band, _rgb in (("black", (0.020, 0.020, 0.020)), ("brown", (0.20, 0.090, 0.035)),
+                    ("red", (0.62, 0.035, 0.030)), ("orange", (0.85, 0.30, 0.025)),
+                    ("yellow", (0.85, 0.70, 0.030)), ("green", (0.040, 0.42, 0.090)),
+                    ("blue", (0.030, 0.12, 0.58)), ("violet", (0.34, 0.080, 0.52)),
+                    ("grey", (0.36, 0.36, 0.36)), ("white", (0.86, 0.86, 0.84))):
+    MATERIAL_CATALOG["cable_band_" + _band] = _surface(
+        _rgb, roughness=0.18, spec_strength=0.7, shininess=120, grain=0.0)
+# A patch cable's cord label: a flag of cream crepe masking tape folded on
+# itself round the jacket near each plug (engine_toy bench_cables).
+MATERIAL_CATALOG["masking_tape"] = _surface(
+    (0.80, 0.74, 0.58), roughness=0.90, spec_strength=0.05, shininess=6, grain=0.06)
