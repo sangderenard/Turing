@@ -18905,7 +18905,8 @@ def lower_tensor_calls_to_repository_ssa(
                                             and operand_physical.storage == "span"
                                             and operand_physical.rank is not None
                                             and operand_physical.rank > 0
-                                            and operand_physical.physical_dtype == "int64"
+                                            and operand_physical.physical_dtype
+                                            in {"int64", "bool"}
                                             and operand_descriptor is not None
                                             and operand_descriptor.metadata_state
                                             == "dynamic"
@@ -19037,9 +19038,104 @@ def lower_tensor_calls_to_repository_ssa(
                                                 broadcast_source, source_count,
                                                 "float64", prefix,
                                             )
+                                            # Program: exchange_time_bound's
+                                            # (spans.pub_contract == BIND) *
+                                            # spans.pub_exchange_time_present at a
+                                            # runtime participant count.  Wrong
+                                            # record: the checked equality's
+                                            # one-byte bool span had no counted
+                                            # promotion (only int64 had), so the
+                                            # double kernel received unproved
+                                            # bool storage.  Rule (composite, not
+                                            # a new operator): bool -> int64 by
+                                            # the selected counted
+                                            # cast_bool_to_int64_values, then the
+                                            # same counted int64 -> float64 cast.
+                                            cast_input = operand
+                                            if operand_physical.physical_dtype == "bool":
+                                                bool_cast = reference.module.functions.get(
+                                                    "cast_bool_to_int64_values"
+                                                )
+                                                if (bool_cast is None
+                                                        or bool_cast.metadata.get(
+                                                            "ssa_output_argument") != 1
+                                                        or len(bool_cast.args) != 3):
+                                                    raise ValueError(
+                                                        "bool span promotion lacks "
+                                                        "selected counted cast output"
+                                                    )
+                                                link_repository_function(
+                                                    bool_cast.name, bool_cast,
+                                                )
+                                                _infer_pointer_storage({
+                                                    bool_cast.name: bool_cast,
+                                                })
+                                                bool_formal_cell = _span_cell(
+                                                    bool_cast,
+                                                    int(bool_cast.args[1].id),
+                                                    book=book,
+                                                )
+                                                bool_formal_fact = posted_ssa_value_fact(
+                                                    bool_cast,
+                                                    int(bool_cast.args[1].id),
+                                                    book=book,
+                                                )
+                                                if (bool_formal_cell is None
+                                                        or bool_formal_fact is None
+                                                        or bool_formal_fact.physical_dtype
+                                                        != "int64"):
+                                                    raise ValueError(
+                                                        "bool span promotion lacks "
+                                                        "typed selected output formal"
+                                                    )
+                                                cast_input = fresh(
+                                                    shape=operand.shape,
+                                                    dtype="int64",
+                                                )
+                                                _revise_span_conversion(
+                                                    function, int(cast_input.id),
+                                                    dtype="int64",
+                                                    shape=tuple(operand.shape),
+                                                    stage=_SPAN_CAST_STAGE,
+                                                    sources=(bool_formal_cell,
+                                                             _span_cell(
+                                                                 function,
+                                                                 int(operand.id),
+                                                                 book=book,
+                                                             )),
+                                                    book=book,
+                                                    physical={
+                                                        "physical_dtype": "int64",
+                                                        "storage": "span",
+                                                        "rank": int(
+                                                            operand_physical.rank
+                                                        ),
+                                                    },
+                                                )
+                                                cast_input.accounting = {
+                                                    **dict(broadcast_source.accounting),
+                                                    "physical_dtype": "int64",
+                                                }
+                                                register_tensor(
+                                                    cast_input,
+                                                    storage="temporary",
+                                                    metadata_state="dynamic",
+                                                    extent_ids_from=source_descriptor,
+                                                )
+                                                integer_storage = own_dynamic_tensor(
+                                                    cast_input, source_count,
+                                                    "int64", prefix,
+                                                )
+                                                prefix.append(call(
+                                                    bool_cast.name,
+                                                    [operand, integer_storage,
+                                                     source_count],
+                                                    cast_input, instruction,
+                                                    output_argument=1,
+                                                ))
                                             prefix.append(call(
                                                 selected_cast.name,
-                                                [operand, span_storage,
+                                                [cast_input, span_storage,
                                                  source_count],
                                                 broadcast_source, instruction,
                                                 output_argument=1,

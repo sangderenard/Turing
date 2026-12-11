@@ -8878,9 +8878,49 @@ class CorrelationTable:
                                 for cause in kernel_causes
                             ) for value_id in (source_id, actual_id))
                         )
+                        # A one-byte bool span reaches float64 through the
+                        # selected counted bool -> int64 cast, then the same
+                        # counted int64 -> float64 cast (tensor_ssa_lowering's
+                        # composite promotion); the intermediate is an int64
+                        # span over the source's own runtime count.
+                        counted_input_id = (
+                            None if counted_call is None
+                            or len(counted_call.args) != 3
+                            else int(counted_call.args[0].id)
+                        )
+                        if (
+                            source_fact is not None
+                            and source_fact.physical_dtype == "bool"
+                            and counted_input_id is not None
+                        ):
+                            bool_call = definition(counted_input_id, "Call")
+                            middle_fact = posted_ssa_value_fact(
+                                function, counted_input_id, book=book,
+                            )
+                            middle_desc = table.by_id(counted_input_id)
+                            counted_input_ok = (
+                                bool_call is not None
+                                and bool_call.attributes.get("callee")
+                                == "cast_bool_to_int64_values"
+                                and bool_call.attributes.get(
+                                    "ssa_output_argument") == 1
+                                and len(bool_call.args) == 3
+                                and int(bool_call.args[0].id) == source_id
+                                and int(bool_call.args[2].id)
+                                == int(counted_call.args[2].id)
+                                and middle_fact is not None
+                                and middle_fact.physical_dtype == "int64"
+                                and middle_fact.storage == "span"
+                                and middle_fact.rank == source_fact.rank
+                                and middle_desc is not None
+                                and middle_desc.data_value_id
+                                == int(bool_call.args[1].id)
+                            )
+                        else:
+                            counted_input_ok = counted_input_id == source_id
                         if (
                             common
-                            and source_fact.physical_dtype == "int64"
+                            and source_fact.physical_dtype in {"int64", "bool"}
                             and source_fact.storage == "span"
                             and source_fact.rank is not None
                             and source_fact.rank > 0
@@ -8893,7 +8933,7 @@ class CorrelationTable:
                             and counted_call.attributes.get(
                                 "ssa_output_argument") == 1
                             and len(counted_call.args) == 3
-                            and int(counted_call.args[0].id) == source_id
+                            and counted_input_ok
                             and source_desc is not None
                             and source_desc.metadata_state == "dynamic"
                             and source_desc.element_count_value_id
