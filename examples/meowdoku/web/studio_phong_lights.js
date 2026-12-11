@@ -35,22 +35,30 @@ export function studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitt
 
 // An imported mesh's emissive material is a light source in the Phong preview.
 // OBJ files supply only triangles and catalogue material names here: no OBJ
-// light declaration is consumed. Sum the exact emitting triangle areas and
-// use their area-weighted centroid, as the existing optics fallback does.
+// light declaration is consumed. Each connected piece of an emissive material
+// (triangles that share a vertex) is one light: two bulbs of one material are
+// two lights, each at its own exact emitting area's area-weighted centroid, as
+// the existing optics fallback does.
 export function studioPhongEmissiveMeshLights(faces,pbr){
-  const {data,stride}=pbr, groups=new Map();
+  const {data,stride}=pbr, emitting=[];
   for(const face of faces){
     const id=face[3],color=Array.from(data.slice(id*stride+8,id*stride+11));
     if(!color.some(v=>v>0))continue;
     const [a,b,c]=face,u=b.map((v,i)=>v-a[i]),v=c.map((q,i)=>q-a[i]);
     const cross=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
     const area=Math.hypot(...cross)/2;
-    if(!(area>0))continue;
-    const record=groups.get(id)??{area:0,weighted:[0,0,0],color};
-    record.area+=area;
-    for(let i=0;i<3;i++)record.weighted[i]+=area*(a[i]+b[i]+c[i])/3;
-    groups.set(id,record);
+    if(area>0)emitting.push({id,color,area,corners:[a,b,c]});
   }
+  // the pieces: triangles of one material joined through shared vertices
+  const parent=emitting.map((_,i)=>i),root=i=>parent[i]===i?i:(parent[i]=root(parent[i]));
+  const seen=new Map();
+  emitting.forEach((t,i)=>{for(const p of t.corners){const key=`${t.id}:${p.join(',')}`;
+    if(seen.has(key))parent[root(i)]=root(seen.get(key));else seen.set(key,i);}});
+  const groups=new Map();
+  emitting.forEach((t,i)=>{const r=root(i),record=groups.get(r)??{area:0,weighted:[0,0,0],color:t.color};
+    record.area+=t.area;
+    for(let k=0;k<3;k++)record.weighted[k]+=t.area*(t.corners[0][k]+t.corners[1][k]+t.corners[2][k])/3;
+    groups.set(r,record);});
   return [...groups.values()].map(record=>({pos:record.weighted.map(v=>v/record.area),
     area:record.area,mat:-1,shape:'bare',strength:1,color:record.color}));
 }
