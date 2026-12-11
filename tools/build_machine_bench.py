@@ -35,10 +35,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 BENCH_SCHEMA = "nodus.machine-bench.v1"
 
 
-def cables(origin: Path, record: dict[str, Any]) -> list[tuple[str, str, str, str]]:
+def cables(origin: Path, record: dict[str, Any], canvas: str = "bench") -> list[tuple[str, str, str, str]]:
     """The origin canvas's edges between two law columns, output to input: (placement, socket) pairs."""
-    at = {tuple(v): k for k, v in record["network"]["contacts"].items()}
-    text = (origin / record["network"]["canvas"]["path"]).read_text(encoding="utf-8")
+    from src.compiler.machine_product import network
+
+    net = network(record, canvas)
+    at = {tuple(v): k for k, v in net["contacts"].items()}
+    text = (origin / net["canvas"]["path"]).read_text(encoding="utf-8")
     out = []
     for line in text.splitlines():
         if not line.startswith("EDGE "):
@@ -82,23 +85,28 @@ def loops(placements: list[str], edges: list[tuple[str, str, str, str]]) -> list
     return closing
 
 
-def build(origin: str | Path, directory: str | Path, *, rate: float = 48000.0) -> dict[str, Any]:
-    from src.compiler.machine_product import load_machine_origin
+def build(origin: str | Path, directory: str | Path, *, rate: float = 48000.0,
+          canvas: str = "bench") -> dict[str, Any]:
+    """The bench file of one canvas of the origin: "bench" (the signals, a frame of samples a tick) or another
+    network (the rack's power: its own canvas, run on its own at its own speed, one sample a tick)."""
+    from src.compiler.machine_product import load_machine_origin, network
     from tools.build_machine_table import build as build_table
 
     origin, directory = Path(origin), Path(directory).resolve()
     record = load_machine_origin(origin)
-    instances: dict[str, str] = dict(record["instances"])
+    instances: dict[str, str] = {p: record["instances"][p] for p in network(record, canvas)["modules"]}
+    where = directory if canvas == "bench" else directory / canvas
     tables = {}
     for kind in dict.fromkeys(instances.values()):
-        tables[kind] = build_table(origin, kind, directory / kind, rate=rate)["table"]
-    edges = cables(origin, record)
+        tables[kind] = build_table(origin, kind, where / kind, rate=rate, canvas=canvas)["table"]
+    edges = cables(origin, record, canvas)
     delayed = {(p, sb) for p, kind in instances.items()
                for sb, spec in record["kinds"][kind]["sockets"].items() if spec.get("delay_frames")}
     closing = loops(list(instances), [e for e in edges if (e[2], e[3]) not in delayed])
     if closing:
         raise RuntimeError(f"cables {closing} close a loop with no delayed input")
-    lines = [BENCH_SCHEMA, f"bench {record['identity']}", f"frame {int(record['frame'])}", f"rate {float(rate)!r}"]
+    frame = int(record["frame"]) if canvas == "bench" else 1
+    lines = [BENCH_SCHEMA, f"bench {record['identity']}", f"frame {frame}", f"rate {float(rate)!r}"]
     lines += [f"machine {p} {k} {tables[k]}" for p, k in instances.items()]
     for name, value in record["settings"].items():
         if "/" not in name or not isinstance(value, (int, float)):
@@ -106,13 +114,14 @@ def build(origin: str | Path, directory: str | Path, *, rate: float = 48000.0) -
         placement, column = name.split("/", 1)
         if column != "power" and placement in instances:
             lines.append(f"value {placement} {column} {float(value)!r}")
-    for placement, kind in instances.items():
+    for placement, kind in (instances.items() if canvas == "bench" else ()):
         for medium, spec in (record["kinds"][kind].get("media") or {}).items():
             start = (spec.get("start") or {}).get("path")
             if start:
                 lines.append(f"medium {placement} {medium} {spec['kind']} {(origin / start).resolve()}")
     lines += [f"cable {a} {sa} {b} {sb}" for a, sa, b, sb in edges]
-    path = directory / f"{record['identity']}.machine-bench.txt"
+    path = directory / (f"{record['identity']}.machine-bench.txt" if canvas == "bench"
+                        else f"{record['identity']}.{canvas}.machine-bench.txt")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"bench": str(path), "machines": len(instances), "cables": len(edges), "kinds": sorted(tables)}
 

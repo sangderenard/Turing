@@ -3,7 +3,7 @@
 // Every applied action is forwarded to the thread its instrument runs on; the scope's screen is
 // painted into its screen region; the speakers play once the page is
 // touched (a browser starts audio only on a gesture); the cones move.
-import { canvasCables, canvasSteps, canvasWithCables, network, selections, startingCables } from "./bench_core.js";
+import { canvasCables, canvasPackage, canvasSteps, canvasWithCables, network, selections, startingCables } from "./bench_core.js";
 
 const RATE = 48000;
 
@@ -56,6 +56,42 @@ export async function attach(page) {
   };
   wire();
 
+  // Every other canvas (the rack's power): its machines each on a thread of their own, running that canvas's laws at
+  // its own frame (one sample a tick), its cables its own edges. What one canvas hands another (pkg.crossings) is
+  // carried by the page: the latest value a host reports, set into the machine on the other canvas.
+  const others = Object.keys(pkg.kpns || {}).map(name => {
+    const cpkg = canvasPackage(pkg, name);
+    const placements = cpkg.kpn.modules;
+    const chosts = placements.map(p => ({ placements: [p], worker: worker(`${name}: ${p}`), canvas: name }));
+    const of = new Map(chosts.map(h => [h.placements[0], h]));
+    for (const h of chosts) h.worker.postMessage({ type: "init", role: "host", canvas: name, placements: h.placements, rate: RATE, settings: numbers() });
+    return { name, cpkg, hosts: chosts, of };
+  });
+  const canvasHosts = name => name === "bench" ? hostOf : others.find(o => o.name === name)?.of;
+  for (const o of others) {
+    const text = await fetch(o.cpkg.kpn.canvas).then(r => r.text());
+    const edges = network(o.cpkg, canvasCables(o.cpkg, text));
+    const plan = new Map(o.hosts.map(h => [h, { edges: [], ports: {}, transfer: [] }]));
+    for (const e of edges) {
+      const a = o.of.get(e.from.placement), b = o.of.get(e.to.placement);
+      plan.get(a).edges.push(e);
+      if (a === b) continue;
+      plan.get(b).edges.push(e);
+      const ch = new MessageChannel();
+      plan.get(a).ports[e.id] = ch.port1; plan.get(a).transfer.push(ch.port1);
+      plan.get(b).ports[e.id] = ch.port2; plan.get(b).transfer.push(ch.port2);
+    }
+    for (const [h, w] of plan) h.worker.postMessage({ type: "wire", edges: w.edges, ports: w.ports }, w.transfer);
+  }
+  const carry = (from, values) => {
+    for (const c of pkg.crossings || []) {
+      if (c.from !== from) continue;
+      const name = `${c.placement}/${c.column}`;
+      if (!(name in values)) continue;
+      canvasHosts(c.to)?.get(c.placement)?.worker.postMessage({ type: "set", name, value: values[name] });
+    }
+  };
+
   // the screen: landings straight from the scope's thread to the draw worker
   const sc = pkg.screens[0], draw = worker("draw");
   if (sc) {
@@ -80,7 +116,7 @@ export async function attach(page) {
     const problem = performance.now() < noticeUntil ? notice : "";
     // the status line carries only what a user needs (starting the sound, a problem); the figures are diagnostics
     page.status([context ? "" : "sound: touch the page", problem].filter(Boolean).join(" · "));
-    page.diagnose(`${hosts.length} threads · laws ${(100 * worst).toFixed(0)}% of real time · busiest thread ${(100 * busy).toFixed(0)}% · ${drawn} · ${sound}`);
+    page.diagnose(`${hosts.length + others.reduce((n, o) => n + o.hosts.length, 0)} threads · laws ${(100 * worst).toFixed(0)}% of real time · busiest thread ${(100 * busy).toFixed(0)}% · ${drawn} · ${sound}`);
   };
   draw.onmessage = ({ data: m }) => {
     if (m.type === "ready" && canvas) { canvas.width = canvas.height = m.grid; g.fillStyle = "#000"; g.fillRect(0, 0, m.grid, m.grid); }
@@ -89,8 +125,13 @@ export async function attach(page) {
       drawn = `draw ${m.ms.toFixed(0)} ms · dropped ${m.dropped}`;
     } else if (m.type === "error") say(`draw: ${m.message.split("\n")[0]}`, m.message);
   };
+  for (const o of others) for (const h of o.hosts) h.worker.onmessage = ({ data: m }) => {
+    if (m.type === "crossing") carry(o.name, m.values);
+    else if (m.type === "error") say(`${o.name} ${h.placements[0]}: ${m.message.split("\n")[0]}`, m.message);
+  };
   for (const h of hosts) h.worker.onmessage = ({ data: m }) => {
-    if (m.type === "displays") { Object.assign(page.bench.settings, m.values); page.present(); }
+    if (m.type === "crossing") carry("bench", m.values);
+    else if (m.type === "displays") { Object.assign(page.bench.settings, m.values); page.present(); }
     else if (m.type === "stats") {
       const slowest = Math.min(...Object.values(m.frames)) * m.frame / RATE / m.seconds;
       speed.set(h, { realtime: slowest, busy: m.busy }); report();
@@ -202,6 +243,8 @@ export async function attach(page) {
     if (action.type === "adjust" || action.type === "select") {
       const value = page.bench.settings[action.destination], placement = action.destination.split("/")[0];
       hostOf.get(placement)?.worker.postMessage({ type: "set", name: action.destination, value });
+      // a machine's power switch reaches it on every canvas (switched off, its inlet draws nothing)
+      for (const o of others) o.of.get(placement)?.worker.postMessage({ type: "set", name: action.destination, value });
       if (sc && placement === sc.placement) draw.postMessage({ type: "set", name: action.destination, value });
     } else if (action.type === "patch") {
       wire(true);

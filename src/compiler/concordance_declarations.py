@@ -5133,6 +5133,29 @@ TENSOR_ELEMENTWISE_EXTENT_BINDING = declare_page(
         RowField("result", K.VALUE_ID),
     ), tuple,
 )
+#: How an elementwise kernel's operand at ``position`` meets the result's
+#: shape (the mixed binary's conformance, ``tensor_ssa_lowering``). Fact:
+#: (form, source id, conformed id, source shape, result shape, callee).
+#: ``materialized``: a ``broadcast_*`` call copies the operand into a fresh
+#: temporary of the result's shape (conformed id is that temporary).
+#: ``storage_view``: the operand already holds the result's elements in the
+#: result's order (its shape is the result's with leading unit axes removed),
+#: so the kernel reads the operand's own storage under the result's shape
+#: (conformed id is the source id; no copy, no new storage).
+#: ``strided``: the kernel reads the operand by element strides, 0 on its
+#: broadcast axes (``broadcast_binary_double``); conformed id is the source.
+#: ``accumulate``: the kernel writes the result into this operand's own
+#: storage -- it has the result's exact shape, is a temporary of this
+#: function (or an earlier accumulator), and this instruction is its one use
+#: -- and the result is a view of that storage (conformed id is the operand).
+#: DERIVED from the operand's and the result's ``ssa_value`` cells (and the
+#: temporary's, when one is minted).
+TENSOR_OPERAND_CONFORMANCE = declare_page(
+    "tensor_operand_conformance", (
+        RowField("scope", K.SCOPE), RowField("function", K.NAME),
+        RowField("result", K.VALUE_ID), RowField("position", K.INDEX),
+    ), tuple,
+)
 #: A runtime prefix scan preserves its source's exact shape, rank and count,
 #: then writes a distinct owned output carrier.  This is a scan relation,
 #: not an elementwise opcode or a reduction domain.  Fact:

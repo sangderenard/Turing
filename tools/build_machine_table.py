@@ -70,14 +70,22 @@ CLASS_SCHEMA = "nodus.table-class.v1"
 TABLE_SCHEMA = "nodus.machine-table.v1"
 
 
-def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float = 48000.0) -> dict[str, Any]:
+def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float = 48000.0,
+          canvas: str = "bench") -> dict[str, Any]:
+    """`kind`'s table on `canvas`: its stages and sockets there. The bench canvas (the signals) runs a frame of the
+    origin's samples a tick; any other (the rack's power) runs on its own at its own speed, one sample a tick."""
     from src.compiler.machine_product import law_equations, load_machine_origin
     from tools.build_law_nodus_row import build as build_row
 
     origin, directory = Path(origin), Path(directory).resolve()
     record = load_machine_origin(origin)
-    spec = record["kinds"][kind]
-    S = int(record["frame"])
+    spec = dict(record["kinds"][kind])
+    on = lambda item: item.get("canvas", "bench") == canvas
+    spec["stages"] = [s for s in spec["stages"] if on(s)]
+    spec["sockets"] = {n: s for n, s in spec["sockets"].items() if on(s)}
+    if canvas != "bench":
+        spec.update(screen=None, audio=[], lookups={}, previous={})
+    S = int(record["frame"]) if canvas == "bench" else 1
     dt = 1.0 / float(rate)
     stages = [s for s in spec["stages"] if s["run"] == "sample"] + [s for s in spec["stages"] if s["run"] == "frame"]
     others = sorted({s["run"] for s in spec["stages"]} - {"sample", "frame", "texel"})
@@ -199,9 +207,12 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
 
     directory.mkdir(parents=True, exist_ok=True)
     class_path = directory / f"{kind}.table-class.txt"
-    class_path.write_text("\n".join([CLASS_SCHEMA, f"class {kind}",
+    # A kind's table on another canvas (the rack's power) is a different table -- other columns, other rows -- so it
+    # has an identity of its own: Nodus names its rows and its class by it, and both canvases unite into one graph.
+    identity = kind if canvas == "bench" else f"{kind}.{canvas}"
+    class_path.write_text("\n".join([CLASS_SCHEMA, f"class {identity}",
                                       *(f"field {f} {storage[f]} {count[f]}" for f in storage)]) + "\n", encoding="utf-8")
-    table = [TABLE_SCHEMA, f"machine {kind}", f"frame {S}", f"rate {float(rate)!r}", f"class {class_path}",
+    table = [TABLE_SCHEMA, f"machine {identity}", f"frame {S}", f"rate {float(rate)!r}", f"class {class_path}",
              *lines_stage, *lines_bind, *lines_lookup,
              *(f"input {socket} {field_of(column)}" for socket, column in inputs),
              *(f"delayed {socket} {int(s['delay_frames'])}" for socket, s in spec["sockets"].items()

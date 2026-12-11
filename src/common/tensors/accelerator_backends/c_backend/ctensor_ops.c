@@ -525,6 +525,27 @@
         free(output_stride);
     }
 
+    // out = a op b over shape (rank dims, count elements), each operand
+    // addressed by element strides with 0 on its broadcast axes, so no
+    // broadcast copy of either operand is made.  Same symbol, signature and
+    // semantics as the eigen lane's broadcast_binary_double.
+    void broadcast_binary_double(
+        const double* a, const double* b, double* out, const int* shape,
+        const int* a_strides, const int* b_strides, int rank, int count, int op) {
+        for (int flat = 0; flat < count; ++flat) {
+            int remaining = flat;
+            int a_flat = 0;
+            int b_flat = 0;
+            for (int axis = rank - 1; axis >= 0; --axis) {
+                int coordinate = remaining % shape[axis];
+                remaining /= shape[axis];
+                a_flat += coordinate * a_strides[axis];
+                b_flat += coordinate * b_strides[axis];
+            }
+            out[flat] = binary_value(a[a_flat], b[b_flat], op);
+        }
+    }
+
     void broadcast_int64(
         const int64_t* input, int64_t* output, const int* input_shape,
         int input_ndim, const int* output_shape, int output_ndim) {
