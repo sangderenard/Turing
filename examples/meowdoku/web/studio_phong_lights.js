@@ -33,10 +33,11 @@ export function studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitt
       }))];
 }
 
-// An imported emissive mesh is a Phong light. Keep disconnected bodies of
-// the same material separate: otherwise two LCDs collapse to one light midway
-// between them. OBJ light declarations are not consumed. Each connected mesh
-// contributes its exact triangle area and area-weighted centroid.
+// An imported mesh's emissive material is a light source in the Phong preview.
+// OBJ files supply only triangles and material names here: no OBJ light
+// declaration is consumed. Each connected piece of an emissive material
+// (triangles that share a vertex) is one light at its emitting area's
+// area-weighted centroid. Keep disconnected bulbs and LCDs separate.
 export function studioPhongEmissiveMeshLights(faces,pbr){
   const {data,stride}=pbr, emitters=[], firstAtVertex=new Map(), parent=[];
   const root=i=>{while(parent[i]!==i){parent[i]=parent[parent[i]];i=parent[i];}return i;};
