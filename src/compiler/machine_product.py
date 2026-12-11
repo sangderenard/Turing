@@ -132,8 +132,10 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
             if len(where) != 2 or not 0 <= where[0] < len(net["modules"]):
                 raise ValueError(f"{name} contact {socket}: {where}")
         placed |= set(net["modules"])
-    if placed != set(instances):
-        raise ValueError(f"placements {sorted(set(instances) - placed)} are on no canvas")
+    # a machine with no law (a cabinet: its door is a setting, nothing runs) is a module of no canvas
+    running = {p for p, k in instances.items() if kinds[k].get("stages")}
+    if not running <= placed:
+        raise ValueError(f"placements {sorted(running - placed)} are on no canvas")
     for c in crossings:
         if c["from"] not in every or c["to"] not in every or c["placement"] not in instances:
             raise ValueError(f"crossing {c}: no such canvas or placement")
