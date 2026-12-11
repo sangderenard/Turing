@@ -257,3 +257,10 @@ for _band, _rgb in (("black", (0.020, 0.020, 0.020)), ("brown", (0.20, 0.090, 0.
 # itself round the jacket near each plug (engine_toy bench_cables).
 MATERIAL_CATALOG["masking_tape"] = _surface(
     (0.80, 0.74, 0.58), roughness=0.90, spec_strength=0.05, shininess=6, grain=0.06)
+# Fibre plug and adapter housings (engine_toy connector_bin): their colour
+# says what fibre they carry (TIA-598): beige multimode, aqua laser-optimised
+# OM3/OM4; single-mode blue and APC green use the cable bands.
+MATERIAL_CATALOG["fibre_beige"] = _surface(
+    (0.72, 0.64, 0.50), roughness=0.35, spec_strength=0.4, shininess=60, grain=0.0)
+MATERIAL_CATALOG["fibre_aqua"] = _surface(
+    (0.12, 0.62, 0.66), roughness=0.30, spec_strength=0.45, shininess=70, grain=0.0)
