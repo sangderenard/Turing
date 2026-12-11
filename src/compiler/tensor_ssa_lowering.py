@@ -9039,6 +9039,22 @@ def lower_tensor_calls_to_repository_ssa(
                                 shape_transformation_state(state[1]))
                             for state in states
                         )
+                    # Program: ``dt_net_medium_edge`` with ``rollback`` a
+                    # runtime field, ``float(total.item())`` in
+                    # ``run_superstep`` (planned region 7), and
+                    # ``state.pub_dt_courant[i] = dt / m if m > 0.0 else 0.0``
+                    # (``advance_pieces``).  Wrong record: the formal is a
+                    # computed scalar (``.item()``, a conditional merge) whose
+                    # exact SSA_VALUE is scalar/rank0 but which has no
+                    # VALUE_TYPE_ABI ancestor and no shape-state parent, so
+                    # the formal stayed unresolved and the store refused
+                    # "index assignment value extent is unknown".  Rule: a
+                    # rank-zero scalar slot has no extent to prove; its own
+                    # posted SSA_VALUE is the full static geometry.  (This
+                    # branch's rule; the 12-01 merge of main replaced it with
+                    # the narrower shape-state rule above, which is kept.)
+                    if not full_shape_proved and not declared_abis and scalar_slot:
+                        full_shape_proved = True
                 if not full_shape_proved:
                     shape_book = identity_book(module)
                     full_shape_proved = any(
