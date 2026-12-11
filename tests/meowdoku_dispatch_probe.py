@@ -26,7 +26,7 @@ EXAMPLES = pathlib.Path(__file__).resolve().parents[1] / "examples"
 if str(EXAMPLES) not in sys.path:
     sys.path.insert(0, str(EXAMPLES))
 
-from meowdoku import server  # noqa: E402
+from meowdoku import lifecycle, server, service_jobs  # noqa: E402
 
 MEOWDOKU = str(pathlib.Path(server.__file__).resolve().parent)
 ROOTS = (MEOWDOKU,)
@@ -74,7 +74,9 @@ class DispatchProbe:
         web = pathlib.Path(self._tmp.name) / "web"
         web.mkdir()
         (web / "boards.json").write_text('{"boards":[],"levels":{}}')
-        self.sessions = server.Sessions(web, None)
+        # main() wires these after Sessions(...); without them /api/profile, /api/lifecycle and /api/radio/jukebox crash
+        self.sessions = server.Sessions(web, server.Profiles(pathlib.Path(self._tmp.name) / "profiles.json"))
+        self.sessions.jobs = service_jobs.Registry(self.sessions.accounts_db, self.sessions.instance)
         accounts = self.sessions.accounts
         self.user_id = accounts.signup(self.username, "probe-password-" + self.username)["id"]
         if self.role != "member":
@@ -102,6 +104,10 @@ class DispatchProbe:
         threading.setprofile(self._profile)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
+        port = self.httpd.server_port
+        self.sessions.lifecycle = lifecycle.Lifecycle(self.sessions, self.sessions.state, port,
+                                                      lambda: server.Table(web, self.sessions.profiles))
+        self.sessions.lifecycle.server = self.httpd
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self._thread.start()
         return self

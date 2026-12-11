@@ -37,3 +37,18 @@ def test_probe_restores_the_thread_profile():
         probe.request("GET", "/api/whoami")
     after = threading.getprofile() if hasattr(threading, "getprofile") else None
     assert after is before
+
+
+def test_probe_wires_what_main_wires():
+    """main() gives Sessions its profiles, job registry and lifecycle; without them these handlers dropped the connection."""
+    with DispatchProbe() as probe:
+        lifecycle = probe.request("GET", "/api/lifecycle")
+        assert lifecycle.status == 200 and "boot" in lifecycle.json(), lifecycle.body
+        assert lifecycle.called("Handler._lifecycle_get"), lifecycle.calls
+
+        profile = probe.request("GET", "/api/profile")
+        assert profile.status == 200 and "player" in profile.json(), profile.body
+
+        jukebox = probe.request("GET", "/api/radio/jukebox")
+        assert jukebox.status == 200, jukebox.body
+        assert jukebox.called("Handler._radio_jukebox"), jukebox.calls
