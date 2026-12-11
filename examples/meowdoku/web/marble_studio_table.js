@@ -23,7 +23,7 @@ export function defaultStudioTable() {
 export function validateStudioTable(value, materialNames) {
   // Earlier profiles were floor-level sets. Loading one must not insert new
   // furniture or move its authored fixtures, camera target, or saved object.
-  if (value === undefined) return {...defaultStudioTable(), ...LEGACY_TABLE_DIMENSIONS, enabled: false, material: "marble_clear_glass", skirt:{enabled:false,material:"black_felt"}};
+  if (value === undefined) return {...defaultStudioTable(), ...LEGACY_TABLE_DIMENSIONS, enabled: false, material: "marble_clear_glass", skirt:{enabled:false,material:"black_felt"}, floorLevel: true};
   if (!value || value.version !== 1 || typeof value.enabled !== "boolean" ||
       typeof value.material !== "string" || !new Set(materialNames).has(value.material))
     throw new Error("Invalid photography table settings");
@@ -38,11 +38,18 @@ export function validateStudioTable(value, materialNames) {
   if(!skirt || typeof skirt.enabled!=="boolean" || typeof skirt.material!=="string" ||
       (skirt.enabled && !new Set(materialNames).has(skirt.material)))throw new Error("Invalid table skirt settings");
   return {version: 1, enabled: value.enabled, material: value.material, ...dimensions, skirt:{enabled:skirt.enabled,material:skirt.material},
+    ...(value.floorLevel===true?{floorLevel:true}:{}),
     ...(value.relief?{relief:validateRelief(value.relief)}:{})};
 }
 // The original room floor is Y=-1.02 and the contact plane is Y=-1.
 // Height edits change the floor/supports, never the marble or tabletop.
-export const tableFloorDrop = state => state.enabled ? (state.height ?? LEGACY_TABLE_DIMENSIONS.height) - .02 : 0;
+// Turning the table off removes the table, not the floor: an explicit table
+// record keeps its floor (and so every floor-mounted light's height above it)
+// whether the table is on or off. Only a set with no table record -- a legacy
+// floor-level profile (``floorLevel``) or the ``{enabled:false}`` placeholder --
+// keeps the original floor while its table is off.
+export const tableFloorDrop = state => state.enabled || (state.height !== undefined && !state.floorLevel)
+  ? (state.height ?? LEGACY_TABLE_DIMENSIONS.height) - .02 : 0;
 
 // Closed outward-wound cuboids. The slab and each support are independent
 // closed solids meeting at their boundaries, never overlapping volumes.

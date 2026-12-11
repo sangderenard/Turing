@@ -206,7 +206,10 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
   for(let i=0;i<roleColor.length;i++)if(control(`${filterIds[i]}-off`))roleColor[i]=bare??[1,1,1];
   // The table stage lights (roles 7, 8) can be taken off the stage: not drawn, no stand, no light.
   const tableLightsOff=control("table-lights-enabled")===false;
-  const roleStrength=STUDIO_LIGHTS.map(({id,strengthId},i)=>(solo&&solo!==id)||(tableLightsOff&&(i===7||i===8))?0:Number(control(strengthId))/10);
+  // The gridded underlight is table hardware: it lights the tabletop from
+  // below, so with the table off it is gone, not left under the floor.
+  const tableOff=!(lighting.table??defaultStudioTable()).enabled;
+  const roleStrength=STUDIO_LIGHTS.map(({id,strengthId},i)=>(solo&&solo!==id)||(tableLightsOff&&(i===7||i===8))||(tableOff&&i===9)?0:Number(control(strengthId))/10);
   const keyShape=control("key-shape"), keyIsHard=keyShape==="grid"||keyShape==="snoot";
   const aimAt=(p)=>{const d=p.map((v)=>-v);const n=Math.max(1e-6,Math.hypot(...d));return d.map((v)=>v/n);};
   // Kickers graze the subject's near edge (their own side) rather than
@@ -254,6 +257,7 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
     }
   }
   if(tableLightsOff)fixtureRoles=fixtureRoles.map(role=>role.roleIndex===7||role.roleIndex===8?{...role,hidden:true}:role);
+  if(tableOff)fixtureRoles=fixtureRoles.map(role=>role.roleIndex===9?{...role,hidden:true}:role);
   return {fixtureRoles, roleColor, roleStrength};
 }
 export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}) {
