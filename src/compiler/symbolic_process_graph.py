@@ -1138,9 +1138,11 @@ def lower_tensor_declaration(declaration, graph, ingest) -> int:
     """A declared AbstractTensor linear-algebra construct (``symbolic_linalg``).
 
     ``solve``: the system's entries are each ingested as ordinary law values
-    (shape ``(batch,)``) and placed by their one-hot basis constants,
-    ``A = sum a_ij E_ij`` of shape ``(batch, n, n)`` and ``b = sum b_i e_i``
-    of shape ``(batch, n)`` -- constants, ``unsqueeze``, multiply and add,
+    (shape ``(batch,)``) and placed by their one-hot basis constants: each
+    row as ``r_i = sum_j a_ij e_j`` of shape ``(batch, n)``, the matrix as
+    ``A = sum_i e_i (x) r_i`` of shape ``(batch, n, n)``, and
+    ``b = sum b_i e_i`` of shape ``(batch, n)`` -- constants, ``unsqueeze``,
+    multiply and add,
     which the native law lane lowers (``AbstractTensor.stack`` over a tuple
     of law values left its result's dtype unsettled there) -- and handed to
     AbstractTensor's solver: one node per distinct system, since the
@@ -1184,13 +1186,26 @@ def lower_tensor_declaration(declaration, graph, ingest) -> int:
                     tuple(1.0 if each == position else 0.0 for each in range(n))),))
             return hot[position]
 
-        def matrix_basis(k):
-            row = ingest.op("unsqueeze", (one_hot(k // n), ingest.literal(-1)))
-            column = ingest.op("unsqueeze", (one_hot(k % n), ingest.literal(-2)))
-            r, c = sympy.Dummy(f"row{k}"), sympy.Dummy(f"column{k}")
-            return ingest.bound(r * c, {r: row, c: column})
-
-        matrix_value = placed(tuple(matrix), matrix_basis, 2)
+        # Program: the rack's 22-node power strip.  Wrong record: the matrix
+        # was placed entry by entry, ``A = sum a_ij E_ij`` with
+        # ``E_ij = e_i.unsqueeze(-1) * e_j.unsqueeze(-2)``: every nonzero
+        # entry made two full (batch, n, n) values (its E_ij and its term) and
+        # the chain one more per add -- 491 frame slots of 22x22 doubles, a
+        # 1.87 MB frame, and the law row overflowed a 1 MB thread stack.
+        # Rule: a row is an (batch, n) vector placed by the flat one-hots, and
+        # the matrix places each nonempty row by its row one-hot,
+        # ``e_i.unsqueeze(-1) * r_i.unsqueeze(-2)``.  The same matrix: every
+        # position still receives its one entry plus exact zeros.
+        rows = [tuple(matrix[i * n:(i + 1) * n]) for i in range(n)]
+        occupied = [i for i in range(n) if any(entry != 0 for entry in rows[i])] or [n - 1]
+        row_terms, row_bindings = [], {}
+        for i in occupied:
+            row_value = ingest.op("unsqueeze", (placed(rows[i], one_hot, 1), ingest.literal(-2)))
+            row_place = ingest.op("unsqueeze", (one_hot(i), ingest.literal(-1)))
+            r, h = sympy.Dummy(f"row{i}"), sympy.Dummy(f"place{i}")
+            row_bindings.update({r: row_value, h: row_place})
+            row_terms.append(h * r)
+        matrix_value = ingest.bound(sympy.Add(*row_terms), row_bindings)
         rhs_value = placed(tuple(rhs), one_hot, 1)
         result = ingest.op("solve", (matrix_value, rhs_value))
         ingest.transform(result, "linear_solve", f"abstract_tensor_solve_{n}x{n}",

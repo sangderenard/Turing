@@ -54,8 +54,9 @@ def _bench():
         {"id": "dev/d.knob_trim", "role": "control", "label": "TRIM", "law_column": "trim", "control_step": 0.1,
          "box_px": [140, 85, 160, 105]},
         # a cabinet door over LEVEL and TRIM (and DEV's ground post), its pull beside it
-        {"id": "cab/c.door_glass", "role": "door", "box_px": [105, 75, 165, 110]},
-        {"id": "cab/c.door_pull", "role": "door-handle", "of": "cab/c.door_glass", "box_px": [168, 75, 174, 110]},
+        {"id": "cab/c.door_glass", "role": "door", "setting": "door_closed", "box_px": [105, 75, 165, 110]},
+        {"id": "cab/c.door_pull", "role": "door-handle", "of": "cab/c.door_glass", "setting": "door_closed",
+         "box_px": [168, 75, 174, 110]},
     ]
     back = [
         {"id": "gen/g.power", "role": "connector", "connector": "IEC", "carries": None, "flow": None,
@@ -67,7 +68,7 @@ def _bench():
     ]
     bench = {"identity": "test-bench", "label": "Test bench", "instances": {"gen": "g", "dev": "d", "cab": "c"},
              "settings": {"gen/frequency": 440.0, "gen/gain": 1.0, "gen/waveform": 0.0, "gen/sample": None,
-                          "dev/level": 1.0, "dev/trim": 0.0},
+                          "dev/level": 1.0, "dev/trim": 0.0, "cab/door_closed": 1.0},
              "cables": [{"identity": "c1", "from": "gen/g.output", "to": "dev/d.input", "carries": "out"},
                         {"identity": "c2", "from": "dev/d.output", "to": "dev/d.jack", "carries": "dev_out"}]}
     views = [{"name": "front", "image": "front.png", "width": 200, "height": 120, "regions": front},
@@ -129,7 +130,7 @@ const model = JSON.parse(fs.readFileSync(modelPath, "utf8"));
 const nodes = new Map();
 for (const v of model.views) for (const n of v.nodes) if (n.role !== "pointer") nodes.set(n.id, n);
 const state = {settings: {...model.settings}, cables: model.cables.map(c => ({...c})), view: model.views[0].identity,
-               pending: null, doors: Object.fromEntries([...nodes.values()].filter(n => n.role === "door").map(n => [n.id, true])),
+               pending: null, doors: Object.fromEntries([...nodes.values()].filter(n => n.role === "door").map(n => [n.id, n.interaction.destination])),
                ...machineQuantumAndLimits([...nodes.values()])};
 for (const line of fs.readFileSync(scriptPath, "utf8").split(/\r?\n/)) {
   if (!line.trim() || line.startsWith("#")) continue;
@@ -169,7 +170,7 @@ def test_the_document_arranges_the_page_nodes_as_owners():
     assert not any(s.get("role") == "pointer" for o in doc["owners"] for s in o["shaders"])
     assert owners["global"]["shaders"] == [{"kind": "cables"}]
     assert {c["id"] for c in owners["cab"]["controls"]} == {"cab/c.door_glass", "cab/c.door_pull"}
-    assert {(a["type"], a["destination"]) for a in owners["cab"]["actions"]} == {("door", "cab/c.door_glass")}
+    assert {(a["type"], a["destination"]) for a in owners["cab"]["actions"]} == {("door", "cab/door_closed")}
     # a scrolled view (a rack's interior) says so to both hosts
     assert [v["scroll"] for v in doc["views"]] == [False, True]
     assert {(a["type"], a["destination"]) for a in owners["global"]["actions"]} == {
@@ -213,4 +214,4 @@ def test_the_shell_applies_an_action_script_as_the_web_page_does(tmp_path):
     assert web["settings"]["dev/trim"] == 0.3
     assert web["media"]["gen/sample"] == "tone330.wav" and web["view"].endswith("/back")
     # the door: TRIM moved only while it was open; it ends closed, the ground cable left alone
-    assert web["doors"] == {"cab/c.door_glass": True}
+    assert web["doors"] == {"cab/c.door_glass": "cab/door_closed"} and web["settings"]["cab/door_closed"] == 1

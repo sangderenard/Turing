@@ -157,7 +157,7 @@ def write_document_text(document: Mapping[str, Any], path: str | Path, *, images
                 _num(c.get("control_step") if c.get("control_step") is not None else 1),
                 "1" if c.get("control_multiplicative") else "0",
                 _num(c.get("control_sweep_deg") or 0), positions, _q(c.get("label")),
-                _q(",".join(c.get("accepts") or ())))))
+                _q(",".join(c.get("accepts") or ())), c["role"])))
         for axis in ("inputs", "outputs"):
             for s in o[axis]:
                 x0, y0, x1, y1 = s["box"]
@@ -194,7 +194,7 @@ def write_document_text(document: Mapping[str, Any], path: str | Path, *, images
 
 #: The action rules, once: the web page's bench state applies an action with
 #: these, and the shell's apply_action is the same rules in C++. `state` =
-#: {settings, cables, view, pending, serial, quantum, limits, doors (a door's id -> closed)}; `nodeOf(id)` gives a
+#: {settings, cables, view, pending, serial, quantum, limits, doors (a door's id -> its setting, closed when not 0)}; `nodeOf(id)` gives a
 #: node; `say(text)` reports a refused patch.
 MACHINE_DOCUMENT_RULES_JS = r"""
 function canPatch(a, b) {
@@ -224,8 +224,8 @@ function machineQuantumAndLimits(nodes) {
 function machineSealedBy(state, nodeOf, id) {
   const n = nodeOf(id); if (!n || !n.box) return null;
   const cx = (n.box[0] + n.box[2]) / 2, cy = (n.box[1] + n.box[3]) / 2;
-  for (const [door, closed] of Object.entries(state.doors || {})) {
-    const d = nodeOf(door);
+  for (const [door, setting] of Object.entries(state.doors || {})) {
+    const d = nodeOf(door), closed = Number(state.settings[setting]) !== 0;
     if (closed && d && door !== id && d.view === n.view && cx >= d.box[0] && cx <= d.box[2] && cy >= d.box[1] && cy <= d.box[3]) return d;
   }
   return null;
@@ -233,7 +233,7 @@ function machineSealedBy(state, nodeOf, id) {
 function applyMachineAction(state, nodeOf, action, say) {
   const p = action.parameters || {};
   if (action.type === "door") {
-    state.doors[action.destination] = !(state.doors[action.destination] ?? true);
+    state.settings[action.destination] = Number(state.settings[action.destination]) !== 0 ? 0 : 1;
     state.pending = null;
     return;
   }

@@ -77,7 +77,9 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
                          settings: Mapping[str, Any], model: Mapping[str, Any],
                          views: Sequence[Mapping[str, Any]],
                          audio: Sequence[Mapping[str, Any]] = (),
-                         media_start: Mapping[tuple[str, str], tuple[str, bytes]] = {}) -> dict[str, Any]:
+                         media_start: Mapping[tuple[str, str], tuple[str, bytes]] = {},
+                         networks: Mapping[str, Mapping[str, Any]] = {},
+                         crossings: Sequence[Mapping[str, str]] = ()) -> dict[str, Any]:
     """Write a machine's origin under `root` and return its record.
 
     `kinds` are KindContracts without their law files; `laws` gives each
@@ -119,11 +121,22 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
     for a in audio:
         if a["column"] not in kinds[instances[a["placement"]]].get("audio", ()):
             raise ValueError(f"{a['placement']}: {a['column']} is not an audio column of its kind")
-    if sorted(modules) != sorted(instances):
-        raise ValueError(f"canvas modules {list(modules)} are not the placements {list(instances)}")
-    for socket, where in contacts.items():
-        if len(where) != 2 or not 0 <= where[0] < len(modules):
-            raise ValueError(f"contact {socket}: {where}")
+    # The bench canvas (the signals) and every other network (the rack's power): each a canvas of its own,
+    # run on its own at its own speed; every placement is a module of at least one of them.
+    every = {"bench": {"canvas": canvas, "contacts": contacts, "modules": modules}, **dict(networks)}
+    placed = set()
+    for name, net in every.items():
+        if not set(net["modules"]) <= set(instances):
+            raise ValueError(f"{name} canvas modules {list(net['modules'])} are not placements")
+        for socket, where in net["contacts"].items():
+            if len(where) != 2 or not 0 <= where[0] < len(net["modules"]):
+                raise ValueError(f"{name} contact {socket}: {where}")
+        placed |= set(net["modules"])
+    if placed != set(instances):
+        raise ValueError(f"placements {sorted(set(instances) - placed)} are on no canvas")
+    for c in crossings:
+        if c["from"] not in every or c["to"] not in every or c["placement"] not in instances:
+            raise ValueError(f"crossing {c}: no such canvas or placement")
     out_views = []
     for view in views:
         suffix = ".jpg" if view["image"][:2] == b"\xff\xd8" else ".png"
@@ -137,6 +150,11 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
         "network": {"canvas": _file(root, "network/bench.canvas", canvas),
                     "contacts": {k: list(v) for k, v in sorted(contacts.items())},
                     "modules": list(modules)},
+        "networks": {name: {"canvas": _file(root, f"network/{_safe(name)}.canvas", net["canvas"]),
+                            "contacts": {k: list(v) for k, v in sorted(net["contacts"].items())},
+                            "modules": list(net["modules"])}
+                     for name, net in networks.items()},
+        "crossings": [dict(c) for c in crossings],
         "kinds": out_kinds, "instances": dict(instances), "settings": dict(settings),
         "presentation": {"model": _file(root, "presentation/model.json", json.dumps(model, indent=1)),
                          "views": out_views},
@@ -156,6 +174,8 @@ def _verify(root: Path, entry: Mapping[str, str]) -> None:
 
 def _files(record: Mapping[str, Any]):
     yield record["network"]["canvas"]
+    for net in (record.get("networks") or {}).values():
+        yield net["canvas"]
     yield record["presentation"]["model"]
     for view in record["presentation"]["views"]:
         yield view["image"]
@@ -194,6 +214,10 @@ def law_equations(root: str | Path, record: Mapping[str, Any], kind: str, stage:
 def _sympy_names() -> dict[str, Any]:
     import sympy as sp
 
+    # the law vocabulary beyond SymPy's own: the declared AbstractTensor linear
+    # algebra a law may hold (a power strip's nodal solve), read back by name
+    from ..common.tensors import symbolic_linalg  # noqa: F401
+
     names = {name: getattr(sp, name) for name in dir(sp)}
     seen, stack = set(), [sp.Basic]
     while stack:
@@ -209,15 +233,21 @@ def _sympy_names() -> dict[str, Any]:
 LAW_ROW = "turing.law."
 
 
-def canvas_processes(root: str | Path, record: Mapping[str, Any]) -> dict[str, list[str]]:
-    """{placement: [stage key, ...]}: what each process runs, in order, read
-    from the canvas's law rows (the only place that says so)."""
+def network(record: Mapping[str, Any], name: str = "bench") -> Mapping[str, Any]:
+    """A network of the origin: "bench" (the signals) or another canvas (the rack's power)."""
+    return record["network"] if name == "bench" else record["networks"][name]
+
+
+def canvas_processes(root: str | Path, record: Mapping[str, Any], name: str = "bench") -> dict[str, list[str]]:
+    """{placement: [stage key, ...]}: what each process of canvas `name` runs,
+    in order, read from the canvas's law rows (the only place that says so)."""
     from .nodus_canvas_kpn import ROW_TOOL, parse_canvas
 
-    doc = parse_canvas((Path(root) / record["network"]["canvas"]["path"]).read_text(encoding="utf-8"))
+    net = network(record, name)
+    doc = parse_canvas((Path(root) / net["canvas"]["path"]).read_text(encoding="utf-8"))
     out = {}
     for index, module in enumerate(doc.modules):
-        placement = record["network"]["modules"][index]
+        placement = net["modules"][index]
         keys = []
         for row in module.rows:
             if row.kind != ROW_TOOL:
@@ -245,4 +275,4 @@ def add_machine_target(root: str | Path, name: str, target: TargetProduct) -> di
 
 
 __all__ = ["LAW_ROW", "ORIGIN", "SCHEMA", "add_machine_target", "canvas_processes", "io_requests", "law_equations",
-           "load_machine_origin", "write_machine_origin"]
+           "load_machine_origin", "network", "write_machine_origin"]

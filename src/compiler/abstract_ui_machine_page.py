@@ -73,14 +73,12 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
             kind = "select" if region.get("control_positions") else "adjust"
         elif role == "media":
             destination, kind = _setting_name(placement, region["setting"]), "load"
-        elif role == "door":
-            # a cabinet door: closed, it covers its region (darkened, the cables
-            # behind it sealed) and nothing under it takes an action; it opens
-            # by a click on it
-            destination, kind = region["id"], "door"
-        elif role == "door-handle":
-            # the open door's pull, which closes it
-            destination, kind = region["of"], "door"
+        elif role in ("door", "door-handle"):
+            # a cabinet door, its cabinet's setting (closed 1, open 0): closed, it
+            # covers its region (darkened, the cables behind it sealed) and nothing
+            # under it takes an action; a click on it opens it, and the open
+            # door's pull closes it
+            destination, kind = _setting_name(placement, region["setting"]), "door"
         elif role in _INTERACTIONS:
             destination, kind = region["id"], _INTERACTIONS[role]
         else:
@@ -95,7 +93,7 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
                                      "column": _setting_name(placement, region["audio"]["column"])}
             nodes.append(node)
             continue
-        if kind not in ("patch", "door") and destination not in settings:
+        if kind != "patch" and destination not in settings:
             raise KeyError(f"{region['id']!r} sets {destination!r}, which the bench does not have")
         node["interaction"] = {"type": kind, "destination": destination}
         nodes.append(node)
@@ -119,6 +117,10 @@ def machine_page_model(bench: Mapping[str, Any], views: Sequence[Mapping[str, An
                           "nodes": machine_page_nodes(view, settings)})
     sockets = {n["id"] for v in view_data for n in v["nodes"] if n["role"] in ("connector", "jack")}
     for cable in bench.get("cables", ()):
+        if cable.get("rides"):
+            # a law wire an electrical cord carries between two parts' law ports (a power cord's supply and
+            # admittance): in the wiring, not drawn; the cord it rides is the thing in the picture
+            continue
         for end in (cable["from"], cable["to"]):
             if end not in sockets:
                 raise KeyError(f"cable {cable['identity']!r} ends on {end!r}, no socket in any view")
@@ -260,7 +262,7 @@ const bench = {
   cables: model.cables.map(c => ({...c})),
   view: model.views[0]?.identity,
   pending: null,
-  doors: Object.fromEntries(model.views.flatMap(v => v.nodes).filter(n => n.role === "door").map(n => [n.id, true])),
+  doors: Object.fromEntries(model.views.flatMap(v => v.nodes).filter(n => n.role === "door").map(n => [n.id, n.interaction.destination])),
   quantum: {},          // the finest step among the controls sharing a setting: carry is plain arithmetic on it
   limits: {},
   apply(action) { applyMachineAction(this, id => nodes.get(id), action, status); }
@@ -399,9 +401,9 @@ function present() {
       const control = live && elements.get(of.id);
       if (control && value != null && typeof value !== "object") control.title = `${of.label}: ${fmt(value)}`;
     } else if (node.role === "door") {
-      e.classList.toggle("open", !bench.doors[node.id]);
+      e.classList.toggle("open", Number(bench.settings[node.interaction.destination]) === 0);
     } else if (node.role === "door-handle") {
-      e.hidden = Boolean(bench.doors[node.interaction.destination]);
+      e.hidden = Number(bench.settings[node.interaction.destination]) !== 0;
     } else if (node.role === "connector" || node.role === "jack") {
       e.classList.toggle("plugged", bench.cables.some(c => c.from === id || c.to === id));
       e.classList.toggle("patch-pending", bench.pending === id);

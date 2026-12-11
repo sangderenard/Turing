@@ -60,6 +60,9 @@ def build_desktop_target(origin: str | Path, out: str | Path, *, ffmpeg: str = D
     record = load_machine_origin(origin)
     out.mkdir(parents=True, exist_ok=True)
     bench = build_bench(origin, out / "bench", rate=rate)
+    # every other network (the rack's power) is a canvas of its own the shell runs on its own, at its own speed
+    canvases = {name: build_bench(origin, out / "bench", rate=rate, canvas=name)
+                for name in (record.get("networks") or {})}
     work = out / "work"
     work.mkdir(exist_ok=True)
     # The decoder ships with the product: the vendored FFmpeg build is copied in, and the rows run that copy.
@@ -69,6 +72,9 @@ def build_desktop_target(origin: str | Path, out: str | Path, *, ffmpeg: str = D
     shutil.copyfile(ffmpeg, decoder)
     (out / "exec-rows.txt").write_text(exec_rows(decoder.as_posix(), work, rate), encoding="utf-8")
     lines = [SCHEMA, f"bench {bench['bench']}", f"rate {float(rate)!r}", f"exec {(out / 'exec-rows.txt').as_posix()}"]
+    lines += [f"canvas {name} {Path(c['bench']).as_posix()}" for name, c in canvases.items()]
+    # a column one canvas writes and another reads: the shell carries its latest value across, as it sets a setting
+    lines += [f"crossing {c['placement']} {c['column']} {c['from']} {c['to']}" for c in record.get("crossings") or ()]
     # The product's own files are its core: a decoder row never works inside them, only in `work`.
     protected = (out / "bench", out / "views", vendor, *(Path(c) for c in core))
     lines += [f"core {Path(c).resolve().as_posix()}" for c in protected]
@@ -103,7 +109,7 @@ def build_desktop_target(origin: str | Path, out: str | Path, *, ffmpeg: str = D
                 lines.append(f"sets {placement} {field} {what}")
     desktop = out / f"{record['identity']}.desktop.txt"
     desktop.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {"desktop": str(desktop), "bench": bench, "drives": sorted(drives)}
+    return {"desktop": str(desktop), "bench": bench, "canvases": canvases, "drives": sorted(drives)}
 
 
 def main() -> None:

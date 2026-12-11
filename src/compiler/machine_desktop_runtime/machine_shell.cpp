@@ -43,6 +43,7 @@
 #include <SDL3/SDL_opengl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -63,8 +64,13 @@
 namespace {
 
 struct Drive { std::string placement, sound, picture; std::uint64_t lines = 0, pixels = 0; };
+// A column one canvas writes and another reads (the receiver's lamp: its winding's load into the power canvas, the
+// winding's volts back): the shell carries its latest value across, as it sets a setting.
+struct Crossing { std::string placement, column, from, to; };
 struct Desktop {
     std::string bench, exec;
+    std::map<std::string, std::string> canvases;   // every other canvas (the rack's power) -> its bench file
+    std::vector<Crossing> crossings;
     std::vector<std::string> core;
     double rate = 48000.0;
     std::string document;
@@ -90,6 +96,8 @@ bool read_desktop(const std::string& path, Desktop& d, std::string& why) {
         std::string key;
         if (!(s >> key)) continue;
         if (key == "bench") std::getline(s >> std::ws, d.bench);
+        else if (key == "canvas") { std::string name, path; s >> name; std::getline(s >> std::ws, path); d.canvases[name] = path; }
+        else if (key == "crossing") { Crossing c; s >> c.placement >> c.column >> c.from >> c.to; d.crossings.push_back(c); }
         else if (key == "rate") s >> d.rate;
         else if (key == "exec") std::getline(s >> std::ws, d.exec);
         else if (key == "core") { std::string c; std::getline(s >> std::ws, c); d.core.push_back(c); }
@@ -126,6 +134,11 @@ struct Bench {
     std::deque<std::uint64_t> retired;          // medium tensors replaced, kept until the bench has moved on
     std::map<std::string, std::deque<std::vector<double>>> heard;   // each speaker port's frames not yet played
     std::uint64_t frame = 0;
+    // Every other canvas (the rack's power), united into this graph: its tables run beside the bench's, at its own
+    // rate (its frame a tick), its inputs fed and its outputs drained each step.
+    struct United { std::string name; std::uint64_t frame = 1; nodus::machine::BenchGraph made; };
+    std::vector<United> united;
+    std::vector<Crossing> crossings;
 };
 
 NodusHeadlessFifoConfig tensor_fifo(int32_t slots) {
@@ -241,27 +254,100 @@ bool take_speakers(Bench& b, std::vector<double>& left, std::vector<double>& rig
     return true;
 }
 
-// A setting: every element of the machine's field (a parameter a frame stage reads holds one per sample).
-bool write_setting(Bench& b, const std::string& placement, const std::string& column, double value) {
-    const auto it = b.made.module.find(placement);
-    if (it == b.made.module.end()) return false;
-    unsigned long long count = 0;
+// A machine's float64 field on a graph: every element (a parameter a frame stage reads holds one per sample).
+double* field_of(NodusHeadlessGraph* graph, const nodus::machine::BenchGraph& made, const std::string& placement,
+                 const std::string& column, unsigned long long& count) {
+    const auto it = made.module.find(placement);
+    if (it == made.module.end()) return nullptr;
     const char* storage = nullptr;
-    auto* field = nodus_headless_module_object_field(b.graph, it->second, column.c_str(), &count, &storage);
-    if (!field || !storage || std::string(storage) != "float64") return false;
-    std::fill_n(static_cast<double*>(field), count, value);
+    auto* field = nodus_headless_module_object_field(graph, it->second, column.c_str(), &count, &storage);
+    if (!field || !storage || std::string(storage) != "float64" || count == 0) return nullptr;
+    return static_cast<double*>(field);
+}
+
+// A setting: every element of the machine's field.
+bool write_setting(Bench& b, const std::string& placement, const std::string& column, double value) {
+    unsigned long long count = 0;
+    double* field = field_of(b.graph, b.made, placement, column, count);
+    if (!field) return false;
+    std::fill_n(field, count, value);
     return true;
 }
 
 bool read_setting(Bench& b, const std::string& placement, const std::string& column, double& value) {
-    const auto it = b.made.module.find(placement);
-    if (it == b.made.module.end()) return false;
     unsigned long long count = 0;
-    const char* storage = nullptr;
-    auto* field = nodus_headless_module_object_field(b.graph, it->second, column.c_str(), &count, &storage);
-    if (!field || !storage || std::string(storage) != "float64" || count == 0) return false;
-    value = *static_cast<double*>(field);
+    const double* field = field_of(b.graph, b.made, placement, column, count);
+    if (!field) return false;
+    value = *field;
     return true;
+}
+
+// ---- another canvas (the rack's power): built alone, saved as a Nodus canvas file, united into the bench's graph
+bool unite_canvas(Bench& b, const std::string& name, const std::string& path, std::string& why) {
+    nodus::machine::MachineBench other;
+    if (!nodus::machine::read_machine_bench(path, other, &why)) return false;
+    auto* alone = nodus_headless_create();
+    Bench::United u;
+    u.name = name;
+    u.frame = other.frame;
+    if (!alone || !nodus::machine::add_machine_bench(alone, other, 3 /* Free */, 9, u.made, &why)) return false;
+    const std::string file = path + ".united.canvas";
+    const bool saved = nodus_headless_save_file(alone, file.c_str()) != 0;
+    nodus_headless_destroy(alone);
+    if (!saved) { why = "save " + file; return false; }
+    const int32_t base = nodus_headless_get_module_count(b.graph);
+    if (!nodus_headless_union_file(b.graph, file.c_str())) { why = "unite " + file; return false; }
+    for (auto& [placement, module] : u.made.module) module += base;
+    // the run's start, which the canvas file does not carry: the values, and each delayed cable's silence
+    for (const auto h : u.made.primed) nodus_tensor_destroy(h);
+    u.made.primed.clear();
+    if (!nodus::machine::start_machine_bench(b.graph, other, u.made, &why)) return false;
+    b.united.push_back(std::move(u));
+    return true;
+}
+
+// The crossings between the bench and every other canvas: each column's latest value, from the canvas that writes
+// it into the one that reads it (both in this one graph).
+void carry_crossings(Bench& b) {
+    auto made = [&](const std::string& name) -> const nodus::machine::BenchGraph* {
+        if (name == "bench") return &b.made;
+        for (const auto& u : b.united)
+            if (u.name == name) return &u.made;
+        return nullptr;
+    };
+    for (const auto& x : b.crossings) {
+        const auto* mf = made(x.from);
+        const auto* mt = made(x.to);
+        if (!mf || !mt) continue;
+        unsigned long long nf = 0, nt = 0;
+        const double* from = field_of(b.graph, *mf, x.placement, x.column, nf);
+        double* to = field_of(b.graph, *mt, x.placement, x.column, nt);
+        if (from && to) std::fill_n(to, nt, from[nf - 1]);
+    }
+}
+
+// One step of the whole graph: every united canvas's inputs fed a packet of silence (where there is room), the
+// crossings carried, a step, and every united output drained.
+void step_bench(Bench& b) {
+    for (const auto& u : b.united)
+        for (const auto& name : u.made.inputs) {
+            const std::uint64_t shape[1] = {u.frame};
+            const auto h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+            nodus_tensor_zero(h, 0, 0);
+            NodusHeadlessPublishResult res{};
+            if (!nodus_headless_push_token_ex(b.graph, name.c_str(), &h, sizeof(h), &res) || !res.accepted)
+                nodus_tensor_destroy(h);
+        }
+    carry_crossings(b);
+    nodus_headless_step(b.graph, 1.0 / 60.0);
+    for (const auto& u : b.united)
+        for (const auto& port : u.made.outputs)
+            for (;;) {
+                std::uint64_t h = 0;
+                std::size_t n = 0;
+                if (!nodus_headless_pull_token(b.graph, port.c_str(), &h, sizeof(h), &n) || n != 8) break;
+                nodus_tensor_destroy(h);
+            }
 }
 
 // A medium: its tensor's handle into the machine's field; the tensor it replaces is kept until the bench has run on.
@@ -325,7 +411,7 @@ std::vector<std::uint8_t> decode(Bench& b, const std::string& kind, const std::v
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (std::chrono::steady_clock::now() < deadline) {
-        nodus_headless_step(b.graph, 1.0 / 60.0);
+        step_bench(b);
         auto v = pull_decoded(b, kind);
         if (!v.empty()) return v;
         SDL_Delay(2);
@@ -539,8 +625,8 @@ bool read_document(const std::string& path, Document& doc, std::string& why) {
                 n.accepts.push_back(all.substr(0, comma));
                 all = comma == std::string::npos ? std::string() : all.substr(comma + 1);
             }
-            // a door covers its own region (its destination is itself); its handle names it
-            n.role = type == "load" ? "media" : type == "door" ? (n.destination == n.id ? "door" : "door-handle") : "control";
+            // the node's role: a control, a medium, a cabinet's door or its pull
+            s >> n.role;
             doc.index[n.id] = doc.nodes.size();
             doc.nodes.push_back(n);
         } else if (key == "socket") {
@@ -590,7 +676,13 @@ struct PageState {
     std::vector<Cable> cables;
     std::string view, pending;
     int serial = 0;
-    std::map<std::string, bool> doors;                  // a door's id -> closed
+    std::map<std::string, std::string> doors;           // a door's id -> its cabinet's setting (closed when not 0)
+    bool closed(const std::string& door) const {
+        const auto d = doors.find(door);
+        if (d == doors.end()) return false;
+        const auto v = settings.find(d->second);
+        return v != settings.end() && v->second != 0.0;
+    }
 };
 
 struct Action { std::string source, type, destination; int delta = 0; bool cycle = false; std::string name; };
@@ -629,17 +721,17 @@ std::string can_patch(const DocNode& a, const DocNode& b) {
 const DocNode* sealed_by(const PageState& st, const Document& doc, const std::string& id) {
     const DocNode* n = node_of(doc, id);
     if (!n) return nullptr;
-    for (const auto& [door, closed] : st.doors) {
+    for (const auto& [door, setting] : st.doors) {
         const DocNode* d = node_of(doc, door);
-        if (closed && d && door != id && d->view == n->view && d->holds(n->cx(), n->cy())) return d;
+        if (st.closed(door) && d && door != id && d->view == n->view && d->holds(n->cx(), n->cy())) return d;
     }
     return nullptr;
 }
 
 void apply_action(PageState& st, const Document& doc, const Action& a, std::string& said) {
     if (a.type == "door") {
-        const auto it = st.doors.find(a.destination);
-        st.doors[a.destination] = !(it == st.doors.end() || it->second);
+        double& v = st.settings[a.destination];
+        v = v != 0.0 ? 0.0 : 1.0;
         st.pending.clear();
         return;
     }
@@ -699,7 +791,7 @@ PageState starting_state(const Document& doc) {
     st.cables = doc.cables;
     st.view = doc.views.front().identity;
     for (const auto& n : doc.nodes)
-        if (n.role == "door") st.doors[n.id] = true;     // a cabinet starts closed
+        if (n.role == "door") st.doors[n.id] = n.destination;   // its cabinet's setting: the bench's value
     return st;
 }
 
@@ -730,8 +822,8 @@ std::string state_json(const PageState& st) {
     }
     o << "],\"view\":\"" << json_escape(st.view) << "\",\"pending\":\"" << json_escape(st.pending) << "\",\"doors\":{";
     first = true;
-    for (const auto& [door, closed] : st.doors) {
-        o << (first ? "" : ",") << "\"" << json_escape(door) << "\":" << (closed ? "true" : "false");
+    for (const auto& [door, setting] : st.doors) {
+        o << (first ? "" : ",") << "\"" << json_escape(door) << "\":\"" << json_escape(setting) << "\"";
         first = false;
     }
     o << "}}";
@@ -1019,14 +1111,15 @@ const DocNode* route_at(const Ui& ui, const DocView& v, float x, float y) {
     const DocNode* best = nullptr;
     for (const auto& n : ui.doc.nodes) {
         if (n.view != v.name || !n.holds(x, y)) continue;
-        const auto door = ui.st.doors.find(n.role == "door" ? n.id : n.destination);
-        if (n.role == "door" && !door->second) continue;                    // an open door covers nothing
-        if (n.role == "door-handle" && door != ui.st.doors.end() && door->second) continue;   // closed: no pull out
+        const bool shut = (n.role == "door" || n.role == "door-handle") && ui.st.settings.count(n.destination) &&
+                          ui.st.settings.at(n.destination) != 0.0;
+        if (n.role == "door" && !shut) continue;                            // an open door covers nothing
+        if (n.role == "door-handle" && shut) continue;                     // closed: no pull out
         if (!best || n.order >= best->order) best = &n;
     }
     // a closed door takes every point it covers
     for (const auto& n : ui.doc.nodes)
-        if (n.view == v.name && n.role == "door" && ui.st.doors.at(n.id) && n.holds(x, y)) return &n;
+        if (n.view == v.name && n.role == "door" && ui.st.closed(n.id) && n.holds(x, y)) return &n;
     return best;
 }
 
@@ -1165,7 +1258,7 @@ void draw_view(Ui& ui, const DocView& v, const Fit& f, const std::vector<PadButt
     }
     // closed doors: darkness over what they cover, the cables behind them included
     for (const auto& n : ui.doc.nodes) {
-        if (n.view != v.name || n.role != "door" || !st.doors.at(n.id)) continue;
+        if (n.view != v.name || n.role != "door" || !st.closed(n.id)) continue;
         fill_rect(X(n.x0), Y(n.y0), X(n.x1), Y(n.y1), DOOR_SHADE);
     }
     // what the pointer or the keyboard is on, and the dial being turned
@@ -1448,6 +1541,12 @@ int main(int argc, char** argv) {
 
     Bench b;
     if (!open_bench(b, d, why)) return fail(why);
+    // every other canvas (the rack's power): united into the bench's graph, running beside it at its own rate
+    b.crossings = d.crossings;
+    for (const auto& [name, path] : d.canvases) {
+        if (!unite_canvas(b, name, path, why)) return fail("canvas " + name + ": " + why);
+        std::printf("canvas %s: united, %zu machines\n", name.c_str(), b.united.back().made.module.size());
+    }
     if (!load_start_media(b, d, why)) return fail(why);
     std::printf("%s: %zu machines, %zu cables, %zu silent inputs, speakers %zu, decoders %zu\n", b.bench.identity.c_str(),
                 b.bench.machines.size(), b.bench.cables.size(), b.made.inputs.size(), b.speakers.size(), b.decoder.size());
@@ -1481,7 +1580,7 @@ int main(int argc, char** argv) {
             }
             if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(120))
                 return fail("the bench's speakers stopped after " + std::to_string(got) + " frames");
-            nodus_headless_step(b.graph, 1.0 / 60.0);
+            step_bench(b);
             collect_outputs(b);
             std::vector<double> left, right;
             while (take_speakers(b, left, right)) {
@@ -1495,6 +1594,8 @@ int main(int argc, char** argv) {
                     got * double(S) / b.bench.rate / s, peak[0], peak[1]);
         nodus_headless_destroy(b.graph);
         for (const auto h : b.made.primed) nodus_tensor_destroy(h);
+        for (const auto& u : b.united)
+            for (const auto h : u.made.primed) nodus_tensor_destroy(h);
         return 0;
     }
 
@@ -1645,7 +1746,7 @@ int main(int argc, char** argv) {
         const int queued = w.audio ? SDL_GetAudioStreamQueued(w.audio) / int(2 * sizeof(float) * S) : 0;
         while (b.frame < played + ahead && (w.audio ? queued + (b.frame - played) < std::uint64_t(ahead) + 1 : true))
             if (!feed_silence(b)) break;
-        nodus_headless_step(b.graph, 1.0 / 60.0);
+        step_bench(b);
         collect_outputs(b);
         std::vector<double> left, right;
         while (take_speakers(b, left, right)) {
@@ -1696,5 +1797,7 @@ int main(int argc, char** argv) {
     SDL_Quit();
     nodus_headless_destroy(b.graph);
     for (const auto h : b.made.primed) nodus_tensor_destroy(h);
+    for (const auto& u : b.united)
+        for (const auto h : u.made.primed) nodus_tensor_destroy(h);
     return 0;
 }

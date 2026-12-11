@@ -1425,7 +1425,7 @@ def emit_ssa_module_to_wasm_core(
         if held != kind and conversion is None:
             shortfalls.append(WasmEmissionShortfall(
                 operation,
-                f"%t{value.id} is {held}; no exact conversion to {kind}",
+                f"{env.function.name}: %t{value.id} is {held}; no exact conversion to {kind}",
             ))
             return False
         if held != kind:
@@ -1485,14 +1485,23 @@ def emit_ssa_module_to_wasm_core(
         element_class = str(
             physical.physical_dtype if physical is not None and physical.physical_dtype
             else descriptor.dtype if descriptor is not None else "").casefold()
+        # The output is the storage class's own shape or one of its views
+        # (a value in an in-place class, such as one cell of an LU matrix
+        # factored in place, is a view of the class's whole storage): the
+        # arena is the class's, its element count, with the view at its start.
+        output_shape = tuple(output.shape or ())
         if (requirement is None or requirement.dynamic
                 or requirement.element_count is None
-                or tuple(output.shape or ()) != tuple(requirement.shape)
+                or (output_shape != tuple(requirement.shape)
+                    and output_shape not in tuple(tuple(v) for v in requirement.views))
                 or (descriptor is not None and (
                     descriptor.storage not in {"temporary", "output"}
-                    or descriptor.metadata_state != "static"
+                    # the requirement is the storage record: a descriptor
+                    # whose metadata the region left unresolved is booked from
+                    # it, as the LLVM lane books it; only a dynamic one is not
+                    or descriptor.metadata_state not in {"static", "unresolved"}
                     or int(descriptor.data_value_id) != value_id
-                    or tuple(descriptor.shape) != tuple(requirement.shape)
+                    or tuple(descriptor.shape) != output_shape
                     or element_class != str(requirement.dtype).casefold()))):
             shortfalls.append(WasmEmissionShortfall(
                 "Call", f"{env.function.name}: output %t{value_id} shaped "
@@ -1513,9 +1522,11 @@ def emit_ssa_module_to_wasm_core(
             else "i32" if spelling in _I32_DTYPES else None
         )
         width = {"i32": 4, "i64": 8, "f64": 8}.get(element_kind)
+        from math import prod as _view_count
         if width is None or (
-                descriptor is not None
-                and int(descriptor.byte_size or -1) != requirement.element_count * width):
+                descriptor is not None and descriptor.byte_size is not None
+                and int(descriptor.byte_size) not in {
+                    requirement.element_count * width, _view_count(output_shape) * width}):
             shortfalls.append(WasmEmissionShortfall(
                 "Call", f"output %t{value_id} lacks exact element storage width",
             ))
@@ -1908,10 +1919,16 @@ def emit_ssa_module_to_wasm_core(
                 ))
                 return
             base_id = int(instruction.args[0].id)
+            # a repository kernel's address declares the element it steps
+            # over (its C/LLVM signature: ``double* b``), when the pointer it
+            # starts from carries no proved layout of its own
+            declared = str(instruction.attributes.get("llvm_gep_element_type") or "").casefold()
             element_kind = (
                 env.aggregate_element_kind.get(base_id)
                 or env.pointer_element_kind.get(base_id)
                 or physical_kind(env, instruction.args[0])
+                or ("f64" if declared in _F64_DTYPES else "f32" if declared in _F32_DTYPES
+                    else "i64" if declared in _I64_DTYPES else "i32" if declared in _I32_DTYPES else None)
             )
             if element_kind not in {"i32", "i64", "f32", "f64"}:
                 shortfalls.append(WasmEmissionShortfall(
@@ -2066,7 +2083,7 @@ def emit_ssa_module_to_wasm_core(
             builder.local_get(row).i32_const(1).raw(OP_I32_ADD).local_set(row)
             builder.local_get(row).i32_const(rows).raw(OP_I32_GE_S).raw(0x45).br_if(0).end()
             return
-        if operation in {"Cast", "CastLike"} and instruction.args:
+        if operation in {"Cast", "CastLike", "cast_like"} and instruction.args:
             result_shape = tuple(getattr(instruction.res, "shape", ()) or ())
             if result_shape:
                 # A SHAPED cast is the elementwise cast of a span into a
@@ -2317,6 +2334,22 @@ def emit_ssa_module_to_wasm_core(
                 builder.raw(bitops[kind][operation])
                 builder.local_set(slot_for(env, instruction.res, kind))
             return
+        result_shape = tuple(int(n) for n in (getattr(instruction.res, "shape", None) or ()))
+        # a shaped operand held at an address (a buffer formal, a stored span)
+        # is its elements, never the address read as a number -- one element
+        # (``(1,)``, a reduced row) included
+        held_at_address = any(
+            getattr(arg, "shape", None) and env.kinds.get(int(arg.id)) == "i32"
+            and str(getattr(arg, "dtype", "")).casefold() not in _I32_DTYPES
+            for arg in instruction.args
+        )
+        if (operation in _F64_OPS and len(instruction.args) == 2 and result_shape
+                and (_prod(result_shape) > 1 or held_at_address)
+                and emit_span_elementwise(env, instruction)):
+            # an arithmetic operation whose result is a span (``1 - column``,
+            # ``x*0 + 1`` over a matrix) is the whole-array loop, never a
+            # scalar held in a local
+            return
         if operation in _F64_OPS and len(instruction.args) == 2:
             kinds = [env.kinds.get(int(a.id)) for a in instruction.args]
             kind = value_kind(instruction.res) or (
@@ -2413,6 +2446,46 @@ def emit_ssa_module_to_wasm_core(
             return
         if operation in {"clone", "copy", "detach"} and emit_span_copy(env, instruction):
             return
+        if operation == "extent" and instruction.args:
+            # a static tensor's extents, as the LLVM lane writes them: its
+            # shape as an i32 array, or its rank, element count or one axis
+            # as an i32 value (the operand's static shape is the record)
+            try:
+                source_shape = tuple(int(n) for n in (getattr(instruction.args[0], "shape", ()) or ()))
+            except (TypeError, ValueError):
+                shortfalls.append(WasmEmissionShortfall(
+                    operation, f"{env.function.name}: extent of a dynamic shape has no static record"))
+                return
+            extent_kind = str(instruction.attributes.get("extent_kind") or "")
+            if extent_kind == "shape":
+                start = (aggregate_end + 3) // 4 * 4
+                aggregate_end = start + max(1, len(source_shape)) * 4
+                for axis, extent in enumerate(source_shape):
+                    builder.i32_const(start + 4 * axis).i32_const(extent).i32_store_width(32)
+                builder.i32_const(start).local_set(slot_for(env, instruction.res, "i32"))
+                env.pointer_element_kind[int(instruction.res.id)] = "i32"
+                return
+            from math import prod as _extent_count
+            if extent_kind in {"element_count", "numel"}:
+                value = int(_extent_count(source_shape))
+            elif extent_kind == "rank":
+                value = len(source_shape)
+            elif extent_kind == "dim":
+                value = source_shape[int(instruction.attributes.get("axis", instruction.attributes.get("dim", 0)))]
+            else:
+                shortfalls.append(WasmEmissionShortfall(
+                    operation, f"{env.function.name}: unknown extent kind {extent_kind!r}"))
+                return
+            kind = value_kind(instruction.res) or "i32"
+            (builder.i64_const(value) if kind == "i64" else builder.i32_const(value)).local_set(
+                slot_for(env, instruction.res, kind))
+            return
+        if operation == "ExceptionNone" and instruction.res is not None:
+            # no exception: the null reference, as the LLVM lane stores it (0)
+            kind = value_kind(instruction.res) or "i64"
+            (builder.i64_const(0) if kind == "i64" else builder.i32_const(0)).local_set(
+                slot_for(env, instruction.res, kind))
+            return
         shortfalls.append(WasmEmissionShortfall(
             operation, f"{env.function.name}: no module-lane WASM spelling"
         ))
@@ -2462,11 +2535,14 @@ def emit_ssa_module_to_wasm_core(
     def emit_span_elementwise(env, instruction) -> bool:
         """A bare elementwise tensor operation whose result is a span, as one
         loop: the LLVM lane's array-operation rule (an elementwise result of
-        rank > 0 is a whole-array assignment, never its first cell).  Span
-        operands share the result's static shape; rank-0 operands are read
-        once.  Each element is spelled as the fused lanes spell it; a
-        predicate the SSA declares boolean is stored as an i32 0/1, the
-        element the span Cast reads.  False leaves the named refusal."""
+        rank > 0 is a whole-array assignment, never its first cell).  A span
+        operand has the result's static shape or broadcasts to it (aligned
+        from the right, each of its extents the result's or 1: it is read at
+        its broadcast offset); rank-0 operands are read once.  An integer
+        operand (an index, a span of indices) is read as its exact f64.
+        Each element is spelled as the fused lanes spell it; a predicate
+        the SSA declares boolean is stored as an i32 0/1, the element the
+        span Cast reads.  False leaves the named refusal."""
 
         nonlocal aggregate_end
         result = instruction.res
@@ -2485,14 +2561,34 @@ def emit_ssa_module_to_wasm_core(
         if result_kind not in ("f64", "i32") or (
                 result_kind == "i32" and scalar_name not in PREDICATE_OPERATIONS):
             return False
+        def element_kind(argument):
+            return env.pointer_element_kind.get(int(argument.id)) or value_kind(argument)
+
+        # per span operand: its element kind and, when it broadcasts, the
+        # (result stride, result extent, operand stride) of each dimension
+        # it varies along
+        broadcast: dict[int, tuple[tuple[int, int, int], ...] | None] = {}
         for argument in instruction.args:
-            if value_kind(argument) != "f64":
-                return False
             argument_shape = tuple(int(n) for n in (getattr(argument, "shape", None) or ()))
-            if argument_shape and argument_shape != shape:
+            kind = element_kind(argument) if argument_shape else value_kind(argument)
+            if kind not in ("f64", "i64", "i32"):
                 return False
             if int(argument.id) not in env.slots:
                 return False
+            if not argument_shape or argument_shape == shape:
+                continue
+            if len(argument_shape) > len(shape):
+                return False
+            padded = (1,) * (len(shape) - len(argument_shape)) + argument_shape
+            if any(a not in (1, r) for a, r in zip(padded, shape)):
+                return False
+            steps, result_stride, operand_stride = [], 1, 1
+            for a, r in reversed(tuple(zip(padded, shape))):
+                if a != 1:
+                    steps.append((result_stride, r, operand_stride))
+                operand_stride *= a
+                result_stride *= r
+            broadcast[int(argument.id)] = tuple(steps)
         from math import prod
         count = prod(shape)
         width = 8 if result_kind == "f64" else 4
@@ -2508,9 +2604,14 @@ def emit_ssa_module_to_wasm_core(
             if getattr(argument, "shape", None) or int(argument.id) in scalars:
                 continue
             local = builder.declare_local("f64")
-            push(env, argument)
-            if env.kinds.get(int(argument.id)) == "i32":
-                builder.load()      # a rank-0 cell
+            if value_kind(argument) in ("i64", "i32"):
+                # a rank-0 index: its exact f64
+                if not push_as(env, argument, "f64", str(instruction.op)):
+                    return False
+            else:
+                push(env, argument)
+                if env.kinds.get(int(argument.id)) == "i32":
+                    builder.load()      # a rank-0 cell
             builder.local_set(local)
             scalars[int(argument.id)] = local
         index = builder.declare_local("i32")
@@ -2523,9 +2624,27 @@ def emit_ssa_module_to_wasm_core(
                 operands.append(scalars[int(argument.id)])
                 continue
             local = builder.declare_local("f64")
+            kind = element_kind(argument)
             push(env, argument)
-            builder.local_get(index).i32_const(3).raw(_OP_I32_SHL).raw(OP_I32_ADD)
-            builder.load().local_set(local)
+            steps = broadcast.get(int(argument.id))
+            if steps is None:
+                builder.local_get(index)
+            else:
+                # the operand's offset: each varying dimension's result
+                # coordinate times the operand's stride along it
+                builder.i32_const(0)
+                for result_stride, extent, operand_stride in steps:
+                    builder.local_get(index).i32_const(result_stride).raw(0x6D)    # i32.div_s
+                    builder.i32_const(extent).raw(0x6F)                             # i32.rem_s
+                    builder.i32_const(operand_stride).raw(0x6C).raw(OP_I32_ADD)     # i32.mul, add
+            builder.i32_const(2 if kind == "i32" else 3).raw(_OP_I32_SHL).raw(OP_I32_ADD)
+            if kind == "i64":
+                builder.i64_load().raw(0xB9)          # f64.convert_i64_s (an index: exact)
+            elif kind == "i32":
+                builder.i32_load().raw(0xB7)          # f64.convert_i32_s
+            else:
+                builder.load()
+            builder.local_set(local)
             operands.append(local)
         value = builder.declare_local("f64")
         spelling[1](builder, operands, import_index)
@@ -2559,12 +2678,117 @@ def emit_ssa_module_to_wasm_core(
         builder.store()
         return address
 
+    strided_constants: dict[str, tuple[dict, dict]] = {}
+
+    def function_constants(function):
+        """The function's integer Consts: scalars by value id, and vectors (``values``) by value id."""
+
+        held = strided_constants.get(function.name)
+        if held is None:
+            scalars, vectors = {}, {}
+            for block in function.blocks.values():
+                for item in block.instrs:
+                    if str(item.op) != "Const" or item.res is None:
+                        continue
+                    if "values" in item.attributes:
+                        values = item.attributes["values"]
+                        if all(type(v) is int for v in values):
+                            vectors[int(item.res.id)] = tuple(values)
+                        continue
+                    value = item.attributes.get("constant", item.attributes.get("value"))
+                    if type(value) in (int, float) and value == int(value):
+                        scalars[int(item.res.id)] = int(value)
+            held = strided_constants[function.name] = (scalars, vectors)
+        return held
+
+    def emit_strided_binary(env, instruction) -> bool:
+        """``broadcast_binary_double`` spelled out: one loop per axis, each operand's offset stepped by its
+        constant stride, the operation inline.
+
+        Program: the rack's power strip, its nodal solve on the web (2026-12-11). Wrong record: the strided
+        kernel (operands read by element strides, 0 on a broadcast axis: tensor_operand_conformance's
+        ``strided`` row) reached this lane as a call of the repository kernel, which decomposes every flat
+        index axis by axis and calls ``binary_value``'s opcode dispatch per element; with no optimizer behind
+        Wasm that is 2/3 of a solve (CPU profile of the 3x3 nodal solve: 35% the kernel, 32% the dispatch).
+        Rule: as the fused elementwise runs, a call whose shape, strides, rank, count and opcode are
+        constants of its function is spelled here; any other call keeps the kernel.
+        """
+
+        from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import C_TENSOR_OPCODE_ORDER
+
+        arguments = instruction.args
+        result = instruction.res
+        if len(arguments) != 9 or result is None or instruction.attributes.get("ssa_output_argument") != 2:
+            return False
+        scalars, vectors = function_constants(env.function)
+        shape, a_strides, b_strides = (vectors.get(int(arguments[k].id)) for k in (3, 4, 5))
+        rank, count, code = (scalars.get(int(arguments[k].id)) for k in (6, 7, 8))
+        if None in (shape, a_strides, b_strides, rank, count, code):
+            return False
+        if not (len(shape) == len(a_strides) == len(b_strides) == rank) or _prod(shape) != count:
+            return False
+        try:
+            spelling = _WASM_FUSED_BINARY.get(str(C_TENSOR_OPCODE_ORDER[code]))
+        except IndexError:
+            return False
+        if spelling is None or (len(spelling) > 2 and spelling[2] not in import_index):
+            return False
+
+        def base_of(value) -> int | None:
+            local = builder.declare_local("i32")
+            if (_prod(tuple(int(n) for n in (value.shape or ()))) == 1
+                    and env.kinds.get(int(value.id)) == "f64"):
+                builder.i32_const(scalar_cell(env, value))   # a one-element value this frame keeps in a local
+            elif not push_as(env, value, "i32", "Call", _INDEX_CONVERSIONS):
+                return None
+            builder.local_set(local)
+            return local
+
+        ensure_call_output_arena(env, instruction)
+        a_base, b_base, out_base = base_of(arguments[0]), base_of(arguments[1]), base_of(arguments[2])
+        if None in (a_base, b_base, out_base):
+            return True   # the shortfall is recorded
+        a_at = [a_base] + [builder.declare_local("i32") for _ in range(rank)]
+        b_at = [b_base] + [builder.declare_local("i32") for _ in range(rank)]
+        out_at = builder.declare_local("i32")
+        builder.local_get(out_base).local_set(out_at)
+        left, right, value = (builder.declare_local("f64") for _ in range(3))
+
+        def axis(k: int) -> None:
+            if k == rank:
+                builder.local_get(a_at[k]).load().local_set(left)
+                builder.local_get(b_at[k]).load().local_set(right)
+                spelling[1](builder, [left, right], import_index)
+                builder.local_set(value)
+                builder.local_get(out_at).local_get(value).store()
+                builder.local_get(out_at).i32_const(8).raw(OP_I32_ADD).local_set(out_at)
+                return
+            counter = builder.declare_local("i32")
+            builder.i32_const(0).local_set(counter)
+            builder.block().loop()
+            builder.local_get(counter).i32_const(int(shape[k])).raw(OP_I32_GE_S).br_if(1)
+            builder.local_get(a_at[k]).local_set(a_at[k + 1])
+            builder.local_get(b_at[k]).local_set(b_at[k + 1])
+            axis(k + 1)
+            for at, stride in ((a_at[k], a_strides[k]), (b_at[k], b_strides[k])):
+                if stride:
+                    builder.local_get(at).i32_const(8 * int(stride)).raw(OP_I32_ADD).local_set(at)
+            builder.local_get(counter).i32_const(1).raw(OP_I32_ADD).local_set(counter)
+            builder.br(0).end().end()
+
+        axis(0)
+        if int(arguments[2].id) != int(result.id) and instruction.attributes.get("ssa_output_in_place") is True:
+            builder.local_get(out_base).local_set(slot_for(env, result, "i32"))   # an operand written in place
+        return True
+
     def emit_call(env, instruction) -> None:
         """``call`` a module function with the LLVM-style internal ABI."""
 
         if emit_extern_call(env, instruction):
             return
         callee_name = str(instruction.attributes.get("callee") or "")
+        if callee_name == "broadcast_binary_double" and emit_strided_binary(env, instruction):
+            return
         callee = module.functions[callee_name]
         if len(instruction.args) != len(callee.args):
             shortfalls.append(WasmEmissionShortfall(
@@ -2576,7 +2800,7 @@ def emit_ssa_module_to_wasm_core(
         output_position = instruction.attributes.get("ssa_output_argument")
         for position, (actual, kind) in enumerate(zip(instruction.args, param_kinds)):
             if (kind == "i32" and position != output_position
-                    and not tuple(actual.shape or ())
+                    and _prod(tuple(int(n) for n in (actual.shape or ()))) == 1
                     and env.kinds.get(int(actual.id)) == "f64"):
                 # Program: a batched law whose planned region 0 computes
                 # a rank-0 constant (``sqrt(2)`` scaled; crt_texel's swept
@@ -2588,6 +2812,10 @@ def emit_ssa_module_to_wasm_core(
                 # conversion to i32". Rule: a rank-0 value read where an
                 # address is formal is passed as a one-element cell of this
                 # frame holding it -- the LLVM lane's one-element alloca.
+                # The same holds for any one-element value the frame keeps
+                # in a local: a batch of one row's column, shaped (1,),
+                # passed to a region whose formal is that column's span
+                # (a power strip's nodal solve, 2026-12-11).
                 builder.i32_const(scalar_cell(env, actual))
                 continue
             if not push_as(env, actual, kind, "Call", _INDEX_CONVERSIONS):
@@ -2651,6 +2879,8 @@ def emit_ssa_module_to_wasm_core(
                     ))
                     return
                 builder.local_set(held)
+                if held_kind == "i32" and position < len(returned):
+                    own_returned_span(callee, returned[position], held, _element)
             env.aggregate_members[int(result.id)] = members
             env.aggregate_order[int(result.id)] = declared
             return
@@ -2661,6 +2891,23 @@ def emit_ssa_module_to_wasm_core(
             # The result IS the output argument the caller already owns.
             for _ in result_kinds:
                 builder.raw(_OP_DROP)
+            return
+        if (type(output_position) is int
+                and 0 <= output_position < len(instruction.args)
+                and instruction.attributes.get("ssa_output_in_place") is True):
+            # Program: the rack's power strip, Sigma a_ij E_ij assembled by an
+            # add chain (2026-12-11). Wrong record: an add whose left operand
+            # is a temporary used only by it writes the sum into that operand
+            # (tensor_operand_conformance's ``accumulate`` row, the LLVM lane
+            # passing the operand's pointer), and this lane refused "callee
+            # returns 0 values into one result". Rule: a kernel's output
+            # argument that is an operand written in place is the result's
+            # storage: the result holds that operand's address.
+            for _ in result_kinds:
+                builder.raw(_OP_DROP)
+            if not push_as(env, instruction.args[output_position], "i32", "Call", _INDEX_CONVERSIONS):
+                return
+            builder.local_set(slot_for(env, result, "i32"))
             return
         if len(result_kinds) != 1:
             shortfalls.append(WasmEmissionShortfall(
@@ -2674,6 +2921,33 @@ def emit_ssa_module_to_wasm_core(
             element = _callee_element_kind(callee, returned[0])
             if element is not None:
                 env.pointer_element_kind[int(result.id)] = element
+                own_returned_span(callee, returned[0], env.slots[int(result.id)], element)
+
+    def own_returned_span(callee, returned_value, held, element) -> None:
+        """Copy a span a callee returned out of the callee's frame.
+
+        A function's spans live in its one static frame, so every call of it
+        returns the same addresses. Each call site therefore owns its own
+        copy, as the LLVM lane's caller owns the result storage it passes:
+        otherwise the next call of the same function overwrites a result the
+        caller still reads. Program: a power strip's LU solve calls
+        ``_masked_pivot_rows`` for ``U`` and then for the permutation in the
+        same step; held as aliases, ``U`` read the permutation's rows.
+        """
+
+        nonlocal aggregate_end
+        shape = tuple(getattr(returned_value, "shape", None) or ())
+        width = {"f64": 8, "i64": 8, "f32": 4, "i32": 4}.get(element or "")
+        if not shape or width is None or not all(isinstance(n, int) for n in shape):
+            return
+        if not is_pointer(callee, returned_value):
+            return
+        size = _prod(shape) * width
+        start = (aggregate_end + 7) // 8 * 8
+        aggregate_end = start + size
+        builder.i32_const(start).local_get(held).i32_const(size)
+        builder.raw(0xFC, 0x0A, 0x00, 0x00)  # memory.copy 0 0
+        builder.i32_const(start).local_set(held)
 
     def _callee_element_kind(callee, value):
         fact = posted_ssa_value_fact(callee, int(value.id), book=book)
@@ -3167,12 +3441,14 @@ def emit_ssa_module_to_wasm_core(
                 ))
                 return
             for value, kind in zip(instruction.args, result_kinds):
-                if (kind == "i32" and not tuple(value.shape or ())
+                if (kind == "i32" and _prod(tuple(int(n) for n in (value.shape or ()))) == 1
                         and env.kinds.get(int(value.id)) == "f64"):
                     # The caller reads this result through an address (it
                     # GEPs and Loads it), as from the LLVM lane's alloca: a
                     # rank-0 result held in a local is returned as its
-                    # one-element cell (``scalar_cell``; crt_texel region 0).
+                    # one-element cell (``scalar_cell``; crt_texel region 0),
+                    # and so is any one-element span the frame keeps in a
+                    # local (a (1,) pivot of a power strip's LU solve).
                     builder.i32_const(scalar_cell(env, value))
                     continue
                 if not push_as(env, value, kind, "Ret", _INDEX_CONVERSIONS):
