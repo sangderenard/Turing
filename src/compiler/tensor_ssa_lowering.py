@@ -4420,6 +4420,67 @@ def _selected_local_geometry_for_call(module, caller, block, call, callee, contr
     return int(formal.id), formal_extents, causes
 
 
+def _resolve_record_parameter_field_binding(book, function, value_id, prior):
+    """Resolve an incoming record-parameter span field to its field incumbent.
+
+    Program: ``participants.exchange_time_bound(spans)`` reduces
+    ``spans.pub_exchange_time`` (a field of the record parameter ``spans``)
+    at its runtime length.  Wrong record: the control builder bound the
+    GetAttr as a stand-in (Unresolved NO_PRODUCER_AT_USE); the record ABI
+    makes it a public formal only after tensor lowering, so neither the
+    runtime reduction nor the geometry reader found the field binding that
+    a public span's own extents are read through.  Rule: as the receiver
+    record's field inputs are resolved at CONTROL_SSA_FINISH, this pending
+    binding is REVISED to FIELD_INCUMBENT when the value's authored type ABI
+    is exactly one span arm that names its record parameter
+    (``program_abi_parameter``) and cites the record's class field
+    declaration.  DERIVED from the prior binding, the value's own row and
+    the ABI and declaration cells.  Returns the new binding cell, else None
+    (anything else stays as it is: a region result still waits for its
+    producer's metadata)."""
+    from .concordance_declarations import (
+        BindingKind, CLASS_FIELD_DECLARATION, CONTROL_VALUE_BINDING,
+        ControlBinding, NO_PRODUCER_AT_USE, VALUE_TYPE_ABI,
+    )
+    from .identity_concordance import Derived, Mode, Unresolved
+    from .ssa_record_return_state import function_scope_of, ssa_value_identity_cell
+
+    if prior is None:
+        return None
+    pending = book.page(CONTROL_VALUE_BINDING).cell(prior.row, prior.column)
+    if (not isinstance(pending, Unresolved)
+            or pending.reason != NO_PRODUCER_AT_USE or not pending.read):
+        return None
+    abi_ref = book.latest_ref(VALUE_TYPE_ABI, pending.read[0].row)
+    abi = None if abi_ref is None else book.page(VALUE_TYPE_ABI).cell(
+        abi_ref.row, abi_ref.column,
+    )
+    arms = tuple(getattr(abi, "physical_alternatives", ()))
+    if len(arms) != 1:
+        return None
+    arm = arms[0]
+    declarations = tuple(
+        cell for cell in getattr(arm, "source_cells", ())
+        if cell.page == CLASS_FIELD_DECLARATION
+    )
+    if (arm.storage != "span" or type(arm.rank) is not int or arm.rank <= 0
+            or not any(key == "program_abi_parameter"
+                       for key, _ in getattr(arm, "storage_identity", ()))
+            or len(declarations) != 1):
+        return None
+    value_cell = ssa_value_identity_cell(function, value_id, book=book)
+    if value_cell is None:
+        return None
+    stage = book.registry.declare_stage("record_parameter_field_binding")
+    return book.post(
+        CONTROL_VALUE_BINDING, (function_scope_of(function), int(value_id)),
+        ControlBinding(value_cell, BindingKind.FIELD_INCUMBENT),
+        stage=stage,
+        provenance=Derived((prior, value_cell, abi_ref, *declarations)),
+        mode=Mode.REVISE,
+    )
+
+
 def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(), _ancestors=()):
     """Read exact local extents or the existing transported metadata binding.
 
@@ -8628,6 +8689,18 @@ def lower_tensor_calls_to_repository_ssa(
             if unresolved_data_formals:
                 continue
         function_argument_ids = {int(value.id) for value in function.args}
+        # Every reader below that lets a formal define its own extents asks
+        # for a PARAMETER_SEED or FIELD_INCUMBENT binding; a record
+        # parameter's span field is resolved to its incumbent here, once,
+        # from its authored type ABI (``_resolve_record_parameter_field_
+        # binding``), so all of them read the same book record.
+        from .concordance_declarations import CONTROL_VALUE_BINDING as _CVB
+        from .ssa_record_return_state import function_scope_of as _scope_of
+        for _formal_id in sorted(function_argument_ids):
+            _resolve_record_parameter_field_binding(
+                book, function, _formal_id,
+                book.latest_ref(_CVB, (_scope_of(function), _formal_id)),
+            )
         unresolved_argument_ids = {
             int(value.id)
             for value in function.args
@@ -16132,6 +16205,17 @@ def lower_tensor_calls_to_repository_ssa(
                             )
                         )
                         source_descriptor = tensor_table.by_id(int(source.id))
+                        admission_cells: tuple = ()
+                        if int(source.id) in function_argument_ids:
+                            resolved = _resolve_record_parameter_field_binding(
+                                book, function, int(source.id), source_binding_ref,
+                            )
+                            if resolved is not None:
+                                source_binding_ref = resolved
+                                source_binding = book.page(
+                                    CONTROL_VALUE_BINDING,
+                                ).cell(resolved.row, resolved.column)
+                                admission_cells = (resolved,)
                         if (
                             source_descriptor is not None
                             and source_descriptor.metadata_state == "unresolved"
@@ -16245,7 +16329,10 @@ def lower_tensor_calls_to_repository_ssa(
                                 if str(result.dtype or "unknown") in {"", "unknown"}:
                                     result.dtype = "float64"
                                 _reduction_sources = tuple(
-                                    cell for cell in (*geometry_cells, *typed_cells)
+                                    cell for cell in (
+                                        *geometry_cells, *typed_cells,
+                                        *admission_cells,
+                                    )
                                     if cell is not None
                                 )
                                 _reduction_book = identity_book(module)
