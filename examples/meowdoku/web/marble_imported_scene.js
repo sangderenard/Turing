@@ -53,6 +53,11 @@ export function importedSceneFaces(asset,{width,supportY,materialBase=null,mater
         !materialRows.every(row=>Number.isInteger(row)&&row>=0)))
     throw new Error('Invalid imported scene geometry or material layout');
   const row=materialRows===null?id=>materialBase+id:id=>materialRows[id];
+  // declared light groups (obj_assets: `g light:<name>`), one per triangle or absent
+  const lightGroups=geometry.light_groups;
+  if(lightGroups!==undefined&&(!Array.isArray(lightGroups)||lightGroups.length!==materials.length||
+      !lightGroups.every(g=>Number.isInteger(g)&&g>=-1)))
+    throw new Error('Imported scene light groups do not match its triangles');
   if(!vertices.every(Number.isFinite)||!pbr.every(Number.isFinite)||
       !materials.every(id=>Number.isInteger(id)&&id>=0&&id<pbr.length/16))
     throw new Error('Imported scene contains invalid coordinates or materials');
@@ -83,7 +88,11 @@ export function importedSceneFaces(asset,{width,supportY,materialBase=null,mater
     const length=Math.hypot(...cross);
     if(!(length>0))throw new Error('Imported scene contains a degenerate triangle');
     const normal=cross.map(x=>x/length);
-    faces.push([a,b,c,row(materials[i]),[normal,normal,normal]]);
+    const face=[a,b,c,row(materials[i]),[normal,normal,normal]];
+    // the triangle's declared light group (studioPhongEmissiveMeshLights), a
+    // named property: a face's slots stay the 5 or 6 every consumer expects
+    if(lightGroups&&lightGroups[i]>=0)face.lightGroup=lightGroups[i];
+    faces.push(face);
   }
   const height=(maxY-minY)*scale,depth=(maxZ-minZ)*scale;
   // place: a point in the asset geometry's coordinates, carried by the same placement;

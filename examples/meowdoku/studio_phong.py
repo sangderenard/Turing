@@ -246,7 +246,7 @@ try {
  const get=p=>fetch(p).then(r=>{if(!r.ok)throw Error(p+' '+r.status);return p.endsWith('.json')?r.json():r.text();});
  const [request,assets,defaults,vertex,fragment]=await Promise.all(['request.json','assets.json','defaults.json',
    'shaders/base_material.webgl.studio.vert.glsl','shaders/base_material.webgl.shadow.frag.glsl'].map(get));
-  const {width,height,exposure_stops:exposureStops=0,sensor_window:sensorWindow=null}=request.phong;
+  const {width,height,exposure_stops:exposureStops=0,sensor_window:sensorWindow=null,reference_lights:referenceLights=false}=request.phong;
   const canvas=document.querySelector('canvas');canvas.width=width;canvas.height=height;
  const gl=canvas.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});
  if(!gl)throw Error('WebGL2 is unavailable');
@@ -256,7 +256,7 @@ try {
  const page=request.phong.machine_page?validateMachinePage(request.phong.machine_page):null;
  const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
    prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops,
-    machinePage:page&&{page,camera:resolved.settings.camera}});
+    machinePage:page&&{page,camera:resolved.settings.camera},referenceLights});
  const error=gl.getError();if(error)throw Error('WebGL error '+error);
  let picture=canvas;
   if(sensorWindow||frame.machinePage){
@@ -278,7 +278,7 @@ class StudioPhongSettingsHost:
 
     Trusted startup names Chrome, the material catalogue and the baked
     defaults. A request is the Studio agent request (settings, objAssets) plus
-    phong={width,height[,exposure_stops][,sensor_window]}; it supplies no path,
+    phong={width,height[,exposure_stops][,sensor_window][,reference_lights]}; it supplies no path,
     URL or GLSL. Sensor windows use full-raster top-left pixel coordinates.
     """
     def __init__(self, *, chrome: Path, assets: Path, defaults: Path | None = None, timeout=120, modules: Path | None = None):
@@ -307,12 +307,16 @@ class StudioPhongSettingsHost:
         if not isinstance(request, dict) or request.get("operation") != "phong":
             raise StudioAgentError("A phong request is required")
         phong = request.get("phong")
-        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page", "sensor_window"} or
+        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page", "sensor_window", "reference_lights"} or
                 not isinstance(phong.get("machine_page", {}), dict) or
                 any(type(phong.get(k)) is not int or not 16 <= phong[k] <= 2048 for k in ("width", "height")) or
                 not isinstance(phong.get("exposure_stops", 0), (int, float)) or
                 not -16 <= phong.get("exposure_stops", 0) <= 16):
             raise StudioAgentError("phong needs integer width and height 16..2048 and exposure_stops -16..16")
+        # reference_lights: no light ceiling but the GPU's (a second compile of
+        # the shader, sized to its uniform room: studio_phong_lights.js)
+        if type(phong.get("reference_lights", False)) is not bool:
+            raise StudioAgentError("phong reference_lights must be true or false")
         window = phong.get("sensor_window")
         if window is not None:
             if (not isinstance(window, dict) or

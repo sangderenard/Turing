@@ -4,7 +4,7 @@
 // studioPhongScenePass draw. What the page reads from its controls is read
 // here from the settings record (object, lighting, camera, scene).
 import {createStudioPhongGl,initializeStudioPhongRuntimeRows,studioSceneGlassFaces} from './studio_phong_gl.js';
-import {studioPhongLights,studioPhongEmissiveMeshLights} from './studio_phong_lights.js';
+import {studioPhongLights,studioPhongEmissiveMeshLights,studioPhongReferenceProgram,STUDIO_PHONG_MAX_LIGHTS} from './studio_phong_lights.js';
 import {studioPhongScenePass} from './studio_phong_draw.js';
 import {createStudioShadowPass} from './marble_studio_shadow.js';
 import {STUDIO_SCENE_PART_GROUP,computeStudioFixtureRoles,createStudioSceneGeometry,seatStudioSubject} from './studio_scene_builder.js';
@@ -47,14 +47,17 @@ function perspective(aspect,fovDegrees,far,near){
 // machinePage: {page, camera (the settings record's, with its photographic
 // lens and back)} to photograph the imported machine for a web interface
 // (studio_machine_page.js): the camera is solved, and the crop and regions returned.
-export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,camera,importedScene=null,width,height,exposureStops=0,machinePage=null}){
+export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,camera,importedScene=null,width,height,exposureStops=0,machinePage=null,referenceLights=false}){
   // The page passes studioLighting.renderState(), which has already resolved
   // the Shop lights and Studio lights master dimmers. A settings record still
   // carries their authored rack values, so resolve them through that owner.
   lighting=applyLightingRackOverrides(lighting,lighting.lightingRacks);
   const G=createStudioPhongGl(gl),opticsParts=opticsCatalogue(assets.lightTableParts);
-  const source=shaders.fragment.replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
-  const P=G.program(shaders.vertex,source);
+  // referenceLights: no light ceiling but the GPU's, a second compile of the
+  // same source (studioPhongReferenceProgram); ordinary frames keep 100
+  const prepare=fragment=>fragment.replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
+  const {program:P,maxLights}=referenceLights?studioPhongReferenceProgram(gl,G.program,shaders.vertex,shaders.fragment,prepare):
+    {program:G.program(shaders.vertex,prepare(shaders.fragment)),maxLights:STUDIO_PHONG_MAX_LIGHTS};
   gl.useProgram(P);
   // Material tables: catalogue rows, the subject's saved rows and the lighting's
   // material edits (studioSceneMaterials), then the page's runtime-row setup.
@@ -124,10 +127,12 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
   }
   const sceneGlass=G.transparentMesh(studioSceneGlassFaces({model:object,subjectFaces:subjectTransparent,
     worldFaces:[...tableSet.transparent,...standSet.transparent,...shopSet.transparent],importedFaces:importedSet.transparent}));
-  const registeredFixtures=[...studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:replacing?[]:shopGeometry.emitters,
-    opticsEmitters:replacing?[]:opticsGeometry.emitters,pbr,emissionProfiles:assets.emitterProfiles}),
-    ...studioPhongEmissiveMeshLights(importedScene?.faces??[],pbr)];
-  if(registeredFixtures.length>100)throw new Error('Studio Phong has more than 100 emissive surfaces');
+  const studioLights=studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:replacing?[]:shopGeometry.emitters,
+    opticsEmitters:replacing?[]:opticsGeometry.emitters,pbr,emissionProfiles:assets.emitterProfiles});
+  const registeredFixtures=[...studioLights,...studioPhongEmissiveMeshLights(importedScene?.faces??[],pbr,
+    {budget:maxLights-studioLights.length})];
+  if(registeredFixtures.length>maxLights)throw new Error(`Studio Phong has ${registeredFixtures.length} emissive surfaces, `+
+    `more than its ${maxLights} lights${referenceLights?' (all this GPU holds)':' (a reference render takes the ceiling out)'}`);
 
   // The photographic camera: metres about OBJECT_CENTER, in Studio units.
   const studio=m=>m.map((v,i)=>(v-OBJECT_CENTER[i])/subject.unitM);
