@@ -232,7 +232,7 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     # Light-table bench hardware appends after the fabrics, in catalogue order.
     reference_names |= set(BENCH_HARDWARE) | {"vu_dial_gloss_white", "vu_pointer_orange_glass",
                                          "rack_lcd_backlight_green", "rack_lcd_segment_ink",
-                                         "rack_disk_read_led_green"}
+                                         "rack_disk_read_led_green", "rack_door_smoked_glass"}
     for name, material in MATERIAL_CATALOG.items():
         if name in reference_names:
             continue

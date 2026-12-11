@@ -208,3 +208,11 @@ MATERIAL_CATALOG["rack_lcd_segment_ink"] = _surface(
 MATERIAL_CATALOG["rack_disk_read_led_green"] = _surface(
     (0.025, 0.45, 0.055), roughness=0.22, emission=(0.04, 18.0, 0.20),
     spec_strength=0.65, shininess=95)
+
+# A rack cabinet's door pane: grey-tinted (smoked) float glass, n_d of
+# soda-lime glass; its body absorbs most of what it passes, so the racked
+# instruments read dimly through it.
+MATERIAL_CATALOG["rack_door_smoked_glass"] = _surface(
+    (0.16, 0.16, 0.17), roughness=0.03, transmission=1.0,
+    opacity=0.0, ior=1.52, spec_strength=0.95, shininess=260,
+    inner_color=(0.10, 0.10, 0.11))
