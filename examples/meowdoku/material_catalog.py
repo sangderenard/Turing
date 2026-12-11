@@ -264,3 +264,10 @@ MATERIAL_CATALOG["fibre_beige"] = _surface(
     (0.72, 0.64, 0.50), roughness=0.35, spec_strength=0.4, shininess=60, grain=0.0)
 MATERIAL_CATALOG["fibre_aqua"] = _surface(
     (0.12, 0.62, 0.66), roughness=0.30, spec_strength=0.45, shininess=70, grain=0.0)
+# A mains cord's jacket: light grey PVC, as lab and studio gear's cords
+# commonly are (engine_toy rack_power); an earth strap's insulation: the
+# green of a protective-earth conductor (engine_toy rack_ground).
+MATERIAL_CATALOG["mains_cord_grey"] = _surface(
+    (0.64, 0.64, 0.62), roughness=0.45, spec_strength=0.35, shininess=40, grain=0.0)
+MATERIAL_CATALOG["earth_wire_green"] = _surface(
+    (0.05, 0.42, 0.12), roughness=0.30, spec_strength=0.5, shininess=70, grain=0.0)
