@@ -208,6 +208,21 @@ MATERIAL_CATALOG["rack_lcd_segment_ink"] = _surface(
 MATERIAL_CATALOG["rack_disk_read_led_green"] = _surface(
     (0.025, 0.45, 0.055), roughness=0.22, emission=(0.04, 18.0, 0.20),
     spec_strength=0.65, shininess=95)
+# Panel LEDs and a lamp button's cap, one emitter per colour (engine_toy
+# led_parts): diffused epoxy lenses, tinted when dark; the nominal emission
+# is a lit LED's (dominant wavelengths 570, 590 and 630 nm), scaled per slice.
+MATERIAL_CATALOG["rack_led_green"] = _surface(
+    (0.05, 0.32, 0.06), roughness=0.30, emission=(0.35, 9.0, 0.25),
+    spec_strength=0.6, shininess=90)
+MATERIAL_CATALOG["rack_led_amber"] = _surface(
+    (0.40, 0.18, 0.02), roughness=0.30, emission=(9.0, 3.6, 0.15),
+    spec_strength=0.6, shininess=90)
+MATERIAL_CATALOG["rack_led_red"] = _surface(
+    (0.38, 0.03, 0.03), roughness=0.30, emission=(10.0, 0.35, 0.25),
+    spec_strength=0.6, shininess=90)
+MATERIAL_CATALOG["rack_lamp_white"] = _surface(
+    (0.80, 0.78, 0.72), roughness=0.55, transmission=0.3, emission=(6.0, 5.4, 4.2),
+    spec_strength=0.3, shininess=30)
 
 # A rack cabinet's door pane: grey-tinted (smoked) float glass, n_d of
 # soda-lime glass; its body absorbs most of what it passes, so the racked
