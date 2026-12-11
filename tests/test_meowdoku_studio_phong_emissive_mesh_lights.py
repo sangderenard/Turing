@@ -32,7 +32,9 @@ console.log(JSON.stringify(studioPhongEmissiveMeshLights([...quad(0),...quad(10)
 def test_long_connected_emitter_chain_does_not_recurse():
     script = """
 import {studioPhongEmissiveMeshLights} from './examples/meowdoku/web/studio_phong_lights.js';
-const faces=Array.from({length:20000},(_,i)=>[[i,0,0],[i+1,0,0],[i,1,0],0]);
+const isolated=Array.from({length:20000},(_,i)=>[[2*i,0,0],[2*i,1,0],[2*i,0,1],0]);
+const bridges=Array.from({length:19999},(_,i)=>[[2*i,0,0],[2*i+2,0,0],[2*i+1,-1,0],0]);
+const faces=[...isolated,...bridges];
 const data=Array(16).fill(0);data[8]=1;
 const lights=studioPhongEmissiveMeshLights(faces,{data,stride:16});
 console.log(JSON.stringify({count:lights.length,area:lights[0]?.area}));
@@ -41,4 +43,4 @@ console.log(JSON.stringify({count:lights.length,area:lights[0]?.area}));
     result = subprocess.run(["node", "--input-type=module", "-e", script],
                             cwd=root, capture_output=True, text=True, check=True, timeout=10)
     lights = json.loads(result.stdout)
-    assert lights == {"count": 1, "area": 10000}
+    assert lights == {"count": 1, "area": 29999}
