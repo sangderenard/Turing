@@ -36,7 +36,7 @@ def test_export_material_ids_and_private_slots_are_stable():
     assert index["black_matte_paint"] == 38
     assert index["polished_silver"] == 39
     assert index["polished_gold"] == 40
-    assert len(index) == 66
+    assert len(index) == 70
     assert {name: index[name] for name in ("reference_gray18_matte", "reference_red_matte",
         "reference_green_matte", "reference_blue_matte", "reference_yellow_matte")} == dict(zip(
         ("reference_gray18_matte", "reference_red_matte", "reference_green_matte",
@@ -50,12 +50,15 @@ def test_export_material_ids_and_private_slots_are_stable():
     assert [index[name] for name in ("black_anodize", "aluminum_mirror", "blackened_steel",
                                     "sf5_prism_glass", "vu_dial_gloss_white",
                                     "vu_pointer_orange_glass")] == [63, 64, 65, 66, 67, 68]
+    assert [index[name] for name in ("rack_lcd_backlight_green",
+        "rack_lcd_segment_ink", "rack_disk_read_led_green")] == [69, 70, 71]
+    assert index["rack_door_smoked_glass"] == 72
     assert not set(index.values()) & set(extra.values())
     assert not any(name.startswith("meowdoku_studio_") for name in index)
     tables = db.build_tensors()
     for name in ("pbr", "phong_compat", "enamel", "texture_stack"):
         table = np.asarray(tables[name])
-        assert table.shape[0] == 69
+        assert table.shape[0] == 73
         assert np.isfinite(table).all()
         np.testing.assert_array_equal(table[32], table[index["marble_clear_glass"]])
         np.testing.assert_array_equal(table[33], table[index["ceramic_porcelain"]])

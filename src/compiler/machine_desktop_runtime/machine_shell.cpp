@@ -383,7 +383,10 @@ std::string load_sound(Bench& b, const Desktop& d, const std::string& placement,
 }
 
 // A file onto a drive: a sound into its sound field, a picture (or a video's first frame) into its picture field.
-std::string load_file(Bench& b, const Desktop& d, const std::string& placement, const std::string& path) {
+// `loaded`, when given, says whether the file landed (as a picture, a sound or both); the text says what happened.
+std::string load_file(Bench& b, const Desktop& d, const std::string& placement, const std::string& path,
+                      bool* loaded = nullptr) {
+    if (loaded) *loaded = false;
     const auto it = d.drives.find(placement);
     if (it == d.drives.end()) return "no drive on " + placement;
     const Drive& drive = it->second;
@@ -403,6 +406,7 @@ std::string load_file(Bench& b, const Desktop& d, const std::string& placement, 
         else why = w;
     }
     const std::string name = std::filesystem::path(path).filename().string();
+    if (loaded) *loaded = !said.empty();
     return name + ":" + (said.empty() ? " " + (why.empty() ? std::string("nothing for this drive") : why) : said);
 }
 
@@ -595,6 +599,16 @@ double to_precision_12(double x) {
     return std::strtod(t, nullptr);
 }
 double js_round(double x) { return std::floor(x + 0.5); }
+
+// A whole finite number, nothing after it: "on", "", "1x" and "nan" are not settings.
+bool parse_setting_value(const std::string& t, double& out) {
+    if (t.empty()) return false;
+    char* end = nullptr;
+    const double v = std::strtod(t.c_str(), &end);
+    if (end == t.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
 
 std::string can_patch(const DocNode& a, const DocNode& b) {
     const bool ga = a.carries == "ground", gb = b.carries == "ground";
@@ -1424,14 +1438,20 @@ int main(int argc, char** argv) {
     std::printf("%s: %zu machines, %zu cables, %zu silent inputs, speakers %zu, decoders %zu\n", b.bench.identity.c_str(),
                 b.bench.machines.size(), b.bench.cables.size(), b.made.inputs.size(), b.speakers.size(), b.decoder.size());
     const std::uint64_t S = b.bench.frame;
-    for (const auto& [placement, path] : drops)
-        std::printf("drop on %s: %s\n", placement.c_str(), load_file(b, d, placement, path).c_str());
+    for (const auto& [placement, path] : drops) {
+        bool loaded = false;
+        const std::string said = load_file(b, d, placement, path, &loaded);
+        std::printf("drop on %s: %s\n", placement.c_str(), said.c_str());
+        if (!loaded) return fail("--drop on " + placement + " loaded nothing: " + said);
+    }
     for (const auto& [name, value] : sets) {
         const auto slash = name.find('/');
         if (slash == std::string::npos) return fail("--set wants <placement>/<column>: " + name);
-        if (!write_setting(b, name.substr(0, slash), name.substr(slash + 1), std::strtod(value.c_str(), nullptr)))
+        double number = 0;
+        if (!parse_setting_value(value, number)) return fail("--set " + name + " wants a number, not \"" + value + "\"");
+        if (!write_setting(b, name.substr(0, slash), name.substr(slash + 1), number))
             return fail("no setting " + name);
-        ui.st.settings[name] = std::strtod(value.c_str(), nullptr);
+        ui.st.settings[name] = number;
     }
 
     if (headless_frames > 0) {
