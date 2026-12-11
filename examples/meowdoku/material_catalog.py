@@ -223,6 +223,17 @@ MATERIAL_CATALOG["rack_led_red"] = _surface(
 MATERIAL_CATALOG["rack_lamp_white"] = _surface(
     (0.80, 0.78, 0.72), roughness=0.55, transmission=0.3, emission=(6.0, 5.4, 4.2),
     spec_strength=0.3, shininess=30)
+# The same lenses dark: no emission, the tinted epoxy's own colour well down
+# (a dark lens reads as coloured glass, deep and glossy, never as lit), so an
+# off segment, LED or button is told from a lit one at a glance.
+MATERIAL_CATALOG["rack_led_green_off"] = _surface(
+    (0.010, 0.050, 0.014), roughness=0.18, spec_strength=0.75, shininess=140)
+MATERIAL_CATALOG["rack_led_amber_off"] = _surface(
+    (0.060, 0.028, 0.006), roughness=0.18, spec_strength=0.75, shininess=140)
+MATERIAL_CATALOG["rack_led_red_off"] = _surface(
+    (0.055, 0.008, 0.008), roughness=0.18, spec_strength=0.75, shininess=140)
+MATERIAL_CATALOG["rack_lamp_white_off"] = _surface(
+    (0.30, 0.29, 0.27), roughness=0.55, transmission=0.3, spec_strength=0.3, shininess=30)
 
 # A rack cabinet's door pane: grey-tinted (smoked) float glass, n_d of
 # soda-lime glass; its body absorbs most of what it passes, so the racked
