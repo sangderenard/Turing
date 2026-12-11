@@ -1510,10 +1510,16 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
     base = policy.program_abi.receipt()
     records = {name: base["records"][name] for name in ("Targets", "STController", "Metrics")}
     bindings = [b for b in base["bindings"] if b["record"] in records]
+    # ``batch`` / ``participants`` of None leave that extent parametric: the
+    # policy's own spelling of a runtime extent is a span with its rank and no
+    # ``shape`` (program_extraction.yaml's ``height``, ``roots``), so one
+    # artifact serves every batch and participant count.  Channel and
+    # telemetry counts are the program's declared layout and stay fixed.
     span = lambda length: {  # noqa: E731
-        "storage": "span", "dtype": "float64", "rank": 1,
-        "shape": [int(length)], "mutable": True,
+        "storage": "span", "dtype": "float64", "rank": 1, "mutable": True,
+        **({} if length is None else {"shape": [int(length)]}),
     }
+    count = lambda per: None if participants is None else participants * per  # noqa: E731
     scalar = lambda dtype: {  # noqa: E731
         "storage": "scalar", "dtype": dtype, "rank": 0, "mutable": False,
     }
@@ -1538,7 +1544,7 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
             "allow_increase_mid_round": scalar("bool"),
             "rollback_threshold_multiplier": scalar("float64"),
             **{name: span(participants) for name in (*PUBLICATION_FIELDS, *COURANT_FIELDS)},
-            **{name: span(participants * len(channel_names)) for name in
+            **{name: span(count(len(channel_names))) for name in
                ("pub_values", "pub_present", "pub_limits", "pub_limits_present")},
         },
     }
@@ -1546,7 +1552,7 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
         "identity": "src.common.dt_system.participants.StepSpans",
         "fields": {
             **{name: span(participants) for name in PUBLICATION_FIELDS},
-            **{name: span(participants * len(channel_names)) for name in
+            **{name: span(count(len(channel_names))) for name in
                ("pub_values", "pub_present", "pub_limits", "pub_limits_present")},
         },
     }
@@ -1565,10 +1571,11 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
                 **records[record]["fields"][field_name], "shape": [len(channel_names)],
             }
     for field_name, span_field in records["StepSpans"]["fields"].items():
-        metrics_fields[field_name] = {
-            **metrics_fields[field_name],
-            **span_field,
-        }
+        refined = {**metrics_fields[field_name], **span_field}
+        if "shape" not in span_field:
+            # A parametric extent replaces the policy's placeholder [0].
+            refined.pop("shape", None)
+        metrics_fields[field_name] = refined
     bindings.append({"function": "*", "parameter": "spans", "record": "StepSpans"})
     bindings.append({"function": "*", "parameter": "state", "record": "PieceState"})
     # The policy's declared scalar ABI for the dt controller's own functions
