@@ -1225,7 +1225,11 @@ def emit_ssa_module_to_wasm_core(
             return "f64"
         if dtype in _F32_DTYPES:
             return "f32"
-        return None
+        # Every other spelling: the Wasm type its shared layout declares
+        # (``opaque_ref`` and the SSA tokens are int64 aliases there).
+        from ..transmogrifier.dtype_layout import resolve
+        layout = resolve(dtype)
+        return layout.wasm_type if layout is not None else None
 
     def is_pointer(function, value) -> bool:
         return (

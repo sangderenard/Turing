@@ -1156,6 +1156,9 @@ def lower_tensor_declaration(declaration, graph, ingest) -> int:
         def placed(entries, basis_of, rank):
             terms, bindings = [], {}
             for position, entry in enumerate(entries):
+                if entry == 0 and (terms or position < len(entries) - 1):
+                    continue      # a zero entry places nothing (a sparse nodal matrix is mostly zeros);
+                                  # an all-zero operand keeps its last entry, so it is still a tensor
                 value = ingest.add_node(entry)
                 for _ in range(rank):
                     value = ingest.op("unsqueeze", (value, ingest.literal(-1)))
@@ -1883,14 +1886,18 @@ def ingest_sympy_expression(
         # repository SSA and every scalar backend give Add/Mul/Min/Max an
         # exact binary arity.  Preserve the authored expression as a stable
         # left-associated ProcessGraph chain instead of asking each backend to
-        # invent its own n-ary convention.
+        # invent its own n-ary convention.  Each link's expression is the
+        # flat partial result of its prefix (``f(a0, ..., ak)``), not the
+        # previous link nested inside it: a nested record is as deep as the
+        # chain is long, and SymPy's own recursion (``str``, ``is_number``)
+        # overflows Python's stack on a long one (Program: a 22-node nodal
+        # ``linear_solve`` whose matrix is placed as one 484-term Add).
         if rule.operation in {"Add", "Mul", "minimum", "maximum"} and len(arguments) > 2:
             left = add_node(arguments[0])
-            accumulated = arguments[0]
             for index, argument in enumerate(arguments[1:], start=1):
                 right = add_node(argument)
                 accumulated = value if index == len(arguments) - 1 else value.func(
-                    accumulated, argument, evaluate=False,
+                    *arguments[:index + 1], evaluate=False,
                 )
                 left = make_node(
                     accumulated,

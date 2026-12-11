@@ -37,6 +37,19 @@ const translate3=(x,y,z)=>new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1]);
 const scale3=s=>new Float32Array([s,0,0,0,0,s,0,0,0,0,s,0,0,0,0,1]);
 const rotation3=rows=>new Float32Array([rows[0][0],rows[1][0],rows[2][0],0,
   rows[0][1],rows[1][1],rows[2][1],0,rows[0][2],rows[1][2],rows[2][2],0,0,0,0,1]);
+// The camera that sees exactly the `tile` (top-left pixels) of camera's width x height sensor:
+// the same eye and lens, a field of view narrowed to the tile's height and a lens shift that
+// moves its centre there (NDC: x_tile = sx x_full + tx, the same sub-frustum). Its pixel scale
+// (dofParameters: height / 2 tan(fov/2)) is the full sensor's, so blur matches across tiles.
+export function tileCamera(camera,width,height,tile){
+  const {x,y,width:w,height:h}=tile;
+  if(![x,y,w,h].every(Number.isInteger)||x<0||y<0||w<1||h<1||x+w>width||y+h>height)
+    throw new Error('A tile must lie inside the sensor');
+  const sx=width/w,sy=height/h,tx=(width-2*x-w)/w,ty=(2*y+h-height)/h;
+  const half=Math.tan(camera.fov_degrees*Math.PI/360)*h/height;
+  const shift=camera.tilt_shift??[0,0];
+  return {...camera,fov_degrees:Math.atan(half)*360/Math.PI,tilt_shift:[sx*shift[0]-tx,sy*shift[1]-ty]};
+}
 function perspective(aspect,fovDegrees,far,near){
   const f=1/Math.tan(fovDegrees*Math.PI/360);
   return new Float32Array([f/aspect,0,0,0,0,f,0,0,0,0,(far+near)/(near-far),-1,0,0,2*far*near/(near-far),0]);
@@ -47,7 +60,10 @@ function perspective(aspect,fovDegrees,far,near){
 // machinePage: {page, camera (the settings record's, with its photographic
 // lens and back)} to photograph the imported machine for a web interface
 // (studio_machine_page.js): the camera is solved, and the crop and regions returned.
-export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,camera,importedScene=null,width,height,exposureStops=0,machinePage=null}){
+// tile: {x,y,width,height} of the width x height sensor (top-left pixels): gl is sized to the
+// tile, and the tile is drawn at native resolution as the full camera sees it (tileCamera), so a
+// sensor larger than one canvas is rendered as tiles that join exactly.
+export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,camera,importedScene=null,width,height,exposureStops=0,machinePage=null,tile=null}){
   // The page passes studioLighting.renderState(), which has already resolved
   // the Shop lights and Studio lights master dimmers. A settings record still
   // carries their authored rack values, so resolve them through that owner.
@@ -142,13 +158,17 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
   const view=chaseViewMatrix({eye,target});
   const clip=studioCameraClip(subject,Math.hypot(...eye.map((v,i)=>v-target[i])),room,target);
   const fullProjection=shiftedProjection(perspective(width/height,camera.fov_degrees,clip.far,clip.near),camera);
-  // The lens samples the complete sensor. A requested animation window is
-  // cropped only after this same in-view lens pass has finished.
-  const cameraProjection=fullProjection;
+  // The lens samples the complete sensor (or, for a tile, the full camera's own
+  // sub-frustum). A requested animation window is cropped only after this same
+  // in-view lens pass has finished.
+  const lensCamera=tile?tileCamera(camera,width,height,tile):camera;
+  const [drawW,drawH]=tile?[tile.width,tile.height]:[width,height];
+  const cameraProjection=tile?shiftedProjection(perspective(drawW/drawH,lensCamera.fov_degrees,clip.far,clip.near),lensCamera)
+    :fullProjection;
   const mv=multiply(view,object);
   const studioDof=createStudioDof(gl);
-  studioDof.begin(width,height);
-  gl.viewport(0,0,width,height);gl.clearColor(0.035,0.075,0.12,1);
+  studioDof.begin(drawW,drawH);
+  gl.viewport(0,0,drawW,drawH);gl.clearColor(0.035,0.075,0.12,1);
   gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
   const pass=studioPhongScenePass({gl,P,view,mv,simOn:false,replacingScene:replacing,subject,lightField:null,tableView:null,
     sim:null,dofActive:true,secondaryActive:false,linearRecording:false,preview:identity(),object,caseM:identity(),
@@ -165,8 +185,8 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
     sceneGlass:sceneGlass.count>0,liveRays:false,atmosphere:{sigma:0,albedo:0,g:0,previewGain:0},ribbonEye:eye,nativeBeamSegments:[]});
   pass.drawScene();
   const film=filmIrradianceRatio(camera);
-  const lens=studioDof.finish(camera,{unitM:subject.unitM,near:clip.near,far:clip.far,
-    blur:true,gain:film*createViewerEye().gain(film),exposure:2**exposureStops,output:[width,height]});
+  const lens=studioDof.finish(lensCamera,{unitM:subject.unitM,near:clip.near,far:clip.far,
+    blur:true,gain:film*createViewerEye().gain(film),exposure:2**exposureStops,output:[drawW,drawH]});
   studioDof.dispose();
   gl.finish();
   let page=null;
