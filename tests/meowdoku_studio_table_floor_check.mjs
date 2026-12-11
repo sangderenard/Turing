@@ -5,7 +5,7 @@
 // floor is Y=-1.02 and their underlight is kept as authored.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {defaultStudioTable,validateStudioTable,tableFloorDrop,FLOOR_FIXTURE_INDICES} from '../examples/meowdoku/web/marble_studio_table.js';
+import {defaultStudioTable,validateStudioTable,tableFloorDrop,FLOOR_FIXTURE_INDICES,createStudioTableControls} from '../examples/meowdoku/web/marble_studio_table.js';
 import {studioRoomBounds} from '../examples/meowdoku/web/marble_room.js';
 import {studioSceneMaterials,computeStudioFixtureRoles} from '../examples/meowdoku/web/studio_scene_builder.js';
 import {prepareObjectSnapshot} from '../examples/meowdoku/web/marble_object_snapshot.js';
@@ -43,6 +43,36 @@ for(const enabled of [false,true,false]){
 assert.deepEqual(poses.map(p=>p.pos[1]),start,'toggling a v2 table moves no floor light');
 near(studioRoomBounds(6,tableFloorDrop(state)).floorY,studioRoomBounds(6,tableFloorDrop(on)).floorY,'the floor stays put');
 
+// The page's own table control (createStudioTableControls), with the page's
+// floor-light handler (marble_studio_lighting.js: poses move by the floor's
+// change). Load a saved v1 table-off profile, turn the table on, then off,
+// then save and reload: the first toggle lowers the floor lights once, the
+// second leaves them, and the reloaded v2-off table keeps them.
+const element=()=>{const e={children:[],listeners:{},attributes:{},style:{},
+  append(...c){e.children.push(...c);},addEventListener(type,f){(e.listeners[type]??=[]).push(f);},
+  setAttribute(k,v){e.attributes[k]=v;},fire(type){(e.listeners[type]??[]).forEach(f=>f({target:e}));}};
+  e.ownerDocument={createElement:()=>element()};return e;};
+const container=element(),inputs=[];
+container.ownerDocument={createElement:()=>{const e=element();inputs.push(e);return e;}};
+const savedPoses=[0,1,2,3,4,5].map(i=>({pos:[0,-1-i*.1,0]}));
+const control=createStudioTableControls(container,names,(next,before)=>{
+  const delta=tableFloorDrop(before)-tableFloorDrop(next);
+  for(const index of FLOOR_FIXTURE_INDICES)savedPoses[index].pos[1]+=delta;
+});
+control.setState(savedOff);
+const checkbox=inputs.find(e=>e.id==='studio-table-enabled');
+const before=savedPoses.map(p=>p.pos[1]);
+checkbox.checked=true;checkbox.fire('change');
+assert.equal(control.getState().version,2,'turning a v1 table on makes it v2');
+FLOOR_FIXTURE_INDICES.forEach(i=>near(savedPoses[i].pos[1],before[i]-3.98,`floor light ${i} lowered once`));
+const lowered=savedPoses.map(p=>p.pos[1]);
+checkbox.checked=false;checkbox.fire('change');
+assert.equal(control.getState().version,2,'turning it off again keeps v2');
+assert.deepEqual(savedPoses.map(p=>p.pos[1]),lowered,'the second toggle moves no floor light');
+const reloaded=validateStudioTable(JSON.parse(JSON.stringify(control.getState())),names);
+assert.deepEqual(reloaded,control.getState(),'save and reload keeps the v2-off table');
+near(tableFloorDrop(reloaded),3.98,'the reloaded v2-off table keeps its floor');
+
 // The underlight (role 9) goes with a v2 table and stays with a floor-level set.
 const fixture=JSON.parse(fs.readFileSync(new URL('./fixtures/studio_scene_builder_authoring.json',import.meta.url),'utf8'));
 const prepared=await prepareObjectSnapshot(fixture.authoring.object);
@@ -59,4 +89,5 @@ const authoredStrength=Number(fixture.authoring.lighting.controls['light-under-s
 assert.deepEqual(underlight(on),{hidden:false,strength:authoredStrength},'table on: underlight as authored');
 assert.deepEqual(underlight(off),{hidden:true,strength:0},'v2 table off: the underlight goes with the table');
 assert.deepEqual(underlight(validateStudioTable(savedOff,names)),{hidden:false,strength:authoredStrength},'floor-level v1 set keeps its underlight');
+assert.deepEqual(underlight(reloaded),{hidden:true,strength:0},'the reloaded v2-off profile hides the underlight');
 console.log('PASS studio table floor: v2 keeps its floor on and off, floor lights do not move, underlight goes with the table; v1 floor-level sets unchanged');
