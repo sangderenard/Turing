@@ -45,9 +45,12 @@ export function validateMachinePage(page){
 
 // The machine in Studio units (the imported scene's placement): its box, and
 // every vertex it is drawn with, which fix the fit and the crop to its outline.
+// A scene placed in a shot's frame fits and crops to that frame's corners
+// instead, so every state of the shot comes out in one camera and one crop.
 function sceneBox(scene){
   const {width,height,depth}=scene.bounds,y0=scene.frame.center[1]-height/2;
   const lo=[-width/2,y0,-depth/2],hi=[width/2,y0+height,depth/2];
+  if(scene.framePoints)return {lo,hi,points:scene.framePoints};
   const seen=new Set(),points=[];
   for(const face of scene.faces)for(let k=0;k<3;k++){const p=face[k],key=p.join(',');if(!seen.has(key)){seen.add(key);points.push(p);}}
   return {lo,hi,points};

@@ -23,9 +23,25 @@ export function catalogueMaterialRows(asset,index){
   });
 }
 
+// A shot's frame: the states of one machine photographed to compose together
+// (a cabinet door closed and open) share one placement and one picture frame.
+// frame.obj_bounds_m is this OBJ's own box and frame.bounds_m the shot's box
+// (every state's box together), both in OBJ metres. The geometry is a uniform
+// rescale of the OBJ, so the two boxes carry the shot's box into geometry
+// coordinates exactly; placement then centres, rests and scales by it.
+export function validateSceneFrame(frame){
+  if(frame===undefined)return null;
+  const box=b=>b&&[b.min,b.max].every(v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite))&&b.min.every((v,i)=>b.max[i]>v);
+  if(!frame||typeof frame!=='object'||!box(frame.obj_bounds_m)||!box(frame.bounds_m))
+    throw new Error('Scene frame is {obj_bounds_m, bounds_m}, two OBJ-metre boxes {min, max}');
+  if(!frame.obj_bounds_m.min.every((v,i)=>v>=frame.bounds_m.min[i]-1e-9&&frame.obj_bounds_m.max[i]<=frame.bounds_m.max[i]+1e-9))
+    throw new Error('A scene frame contains this OBJ\'s own box');
+  return {obj_bounds_m:frame.obj_bounds_m,bounds_m:frame.bounds_m};
+}
+
 // materialBase: the asset's own MTL rows start there (the page writes them).
 // materialRows: one existing Studio row per asset material, used as given.
-export function importedSceneFaces(asset,{width,supportY,materialBase=null,materialRows=null}){
+export function importedSceneFaces(asset,{width,supportY,materialBase=null,materialRows=null,frame=null}){
   const geometry=asset?.geometry,vertices=geometry?.vertices,materials=geometry?.material_ids;
   const pbr=geometry?.pbr;
   if(!Array.isArray(vertices)||!vertices.length||vertices.length%9||
@@ -47,6 +63,16 @@ export function importedSceneFaces(asset,{width,supportY,materialBase=null,mater
     minZ=Math.min(minZ,vertices[i+2]);maxZ=Math.max(maxZ,vertices[i+2]);
   }
   if(!(maxX>minX))throw new Error('Imported scene has no horizontal extent');
+  const geometryBounds={min:[minX,minY,minZ],max:[maxX,maxY,maxZ]};
+  // The box placement works from: this geometry's own, or the shot's frame
+  // carried into geometry coordinates by the two OBJ boxes.
+  let box=geometryBounds;
+  if(frame){
+    const o=frame.obj_bounds_m,k=(maxX-minX)/(o.max[0]-o.min[0]);
+    const toGeometry=p=>p.map((v,i)=>geometryBounds.min[i]+(v-o.min[i])*k);
+    box={min:toGeometry(frame.bounds_m.min),max:toGeometry(frame.bounds_m.max)};
+  }
+  [minX,minY,minZ]=box.min;[maxX,maxY,maxZ]=box.max;
   const scale=width/(maxX-minX),cx=(minX+maxX)/2,cz=(minZ+maxZ)/2;
   const point=i=>[(vertices[i]-cx)*scale,supportY+(vertices[i+1]-minY)*scale,(vertices[i+2]-cz)*scale];
   const faces=[];
@@ -63,6 +89,9 @@ export function importedSceneFaces(asset,{width,supportY,materialBase=null,mater
   // place: a point in the asset geometry's coordinates, carried by the same placement;
   // geometryBounds: that geometry's box, before placement.
   const place=p=>[(p[0]-cx)*scale,supportY+(p[1]-minY)*scale,(p[2]-cz)*scale];
-  return {faces,rows:pbr.length/16,pbr,scale,place,geometryBounds:{min:[minX,minY,minZ],max:[maxX,maxY,maxZ]},bounds:{width,height,depth},
+  // framePoints: with a shot frame, the frame box's corners in Studio units,
+  // which the machine page fits and crops to (the same for every state).
+  const framePoints=frame?[0,1,2,3,4,5,6,7].map(n=>place([n&1?maxX:minX,n&2?maxY:minY,n&4?maxZ:minZ])):null;
+  return {faces,rows:pbr.length/16,pbr,scale,place,geometryBounds,bounds:{width,height,depth},framePoints,
     frame:{center:[0,supportY+height/2,0],radius:Math.hypot(width,height,depth)/2}};
 }
