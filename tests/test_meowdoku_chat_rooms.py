@@ -261,6 +261,11 @@ def test_owned_rooms_over_rest_with_a_connection_service(db, people, tmp_path):
     status, made = ask("/api/chat/rooms", "POST", user=3, username="devi", body={"room": "jam", "title": "Jam"})
     assert status == 200 and made["settings"]["owner_name"] == "devi"
     assert ask("/api/chat/rooms", "POST", user=5, username="mem", capabilities=(), body={"room": "x-y-z", "title": "t"})[0] == 403
+    # a body without its required fields is a 400 with a reason, never an unanswered request
+    for missing in ({}, {"room": "no-title"}, {"title": "No room"}):
+        status, refused = ask("/api/chat/rooms", "POST", user=3, username="devi", body=missing)
+        assert status == 400 and refused["error"], (missing, status, refused)
+    assert ask("/api/chat/rooms/no-title/settings", user=3, username="devi")[0] == 404, "nothing was made"
     assert ask("/api/chat/rooms/jam/access", "POST", user=3, username="devi", body={
         "visibility": "public", "group_id": None, "expected_revision": 0, "sign_off": True})[1]["sharing"]["visibility"] == "public"
     assert ask("/api/chat/rooms/jam/settings", "POST", user=3, username="devi", body={"stage": "release", "bridges": ["photo_status"]})[0] == 200
