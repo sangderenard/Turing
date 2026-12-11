@@ -210,8 +210,11 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
   // below, so with a version-2 table turned off it is gone. A floor-level v1
   // set (table off) keeps the underlight it was authored with.
   const tableState=lighting.table??defaultStudioTable();
+  // a v2 table turned off takes with it the lights a set without one has no
+  // place for (TABLE_OFF_ROLES: the background light, which would stand in
+  // frame on the floor behind the subject, and the gridded underlight)
   const tableOff=tableState.version===2&&!tableState.enabled;
-  const roleStrength=STUDIO_LIGHTS.map(({id,strengthId},i)=>(solo&&solo!==id)||(tableLightsOff&&(i===7||i===8))||(tableOff&&i===9)?0:Number(control(strengthId))/10);
+  const roleStrength=STUDIO_LIGHTS.map(({id,strengthId},i)=>(solo&&solo!==id)||(tableLightsOff&&(i===7||i===8))||(tableOff&&TABLE_OFF_ROLES.includes(i))?0:Number(control(strengthId))/10);
   const keyShape=control("key-shape"), keyIsHard=keyShape==="grid"||keyShape==="snoot";
   const aimAt=(p)=>{const d=p.map((v)=>-v);const n=Math.max(1e-6,Math.hypot(...d));return d.map((v)=>v/n);};
   // Kickers graze the subject's near edge (their own side) rather than
@@ -259,9 +262,11 @@ export function computeStudioFixtureRoles({lighting,ids,fixtureMaterialBase,subj
     }
   }
   if(tableLightsOff)fixtureRoles=fixtureRoles.map(role=>role.roleIndex===7||role.roleIndex===8?{...role,hidden:true}:role);
-  if(tableOff)fixtureRoles=fixtureRoles.map(role=>role.roleIndex===9?{...role,hidden:true}:role);
+  if(tableOff)fixtureRoles=fixtureRoles.map(role=>TABLE_OFF_ROLES.includes(role.roleIndex)?{...role,hidden:true}:role);
   return {fixtureRoles, roleColor, roleStrength};
 }
+// the lights a v2 table turned off removes: the background light and the gridded underlight
+export const TABLE_OFF_ROLES=[2,9];
 export function buildStudioFixtureFaces(fixtureRoles, housingMat, onPart, ids={}) {
   const faces=[];
   for (const role of fixtureRoles) {

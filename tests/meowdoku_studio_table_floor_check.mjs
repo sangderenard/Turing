@@ -73,21 +73,27 @@ const reloaded=validateStudioTable(JSON.parse(JSON.stringify(control.getState())
 assert.deepEqual(reloaded,control.getState(),'save and reload keeps the v2-off table');
 near(tableFloorDrop(reloaded),3.98,'the reloaded v2-off table keeps its floor');
 
-// The underlight (role 9) goes with a v2 table and stays with a floor-level set.
+// The underlight (role 9) and the background light (role 2) go with a v2 table
+// and stay with a floor-level set.
 const fixture=JSON.parse(fs.readFileSync(new URL('./fixtures/studio_scene_builder_authoring.json',import.meta.url),'utf8'));
 const prepared=await prepareObjectSnapshot(fixture.authoring.object);
-const underlight=table=>{
+const tableRole=(table,index)=>{
   const lighting={...structuredClone(fixture.authoring.lighting),table};
   const materials=studioSceneMaterials(fixture.assets,prepared.value,lighting);
   const subject=studioScaleTransform(lighting.scale,prepared.value.physical['radius-mm'],table.enabled);
   const {fixtureRoles,roleStrength}=computeStudioFixtureRoles({lighting,ids:materials.ids,
     fixtureMaterialBase:materials.fixtureMaterialBase,subjectPosition:subject.subjectCenter});
-  const role=fixtureRoles.find(r=>r.roleIndex===9);
-  return {hidden:!!role.hidden,strength:roleStrength[9]};
+  const role=fixtureRoles.find(r=>r.roleIndex===index);
+  return {hidden:!!role.hidden,strength:roleStrength[index]};
 };
+const underlight=table=>tableRole(table,9);
 const authoredStrength=Number(fixture.authoring.lighting.controls['light-under-strength'])/10;
 assert.deepEqual(underlight(on),{hidden:false,strength:authoredStrength},'table on: underlight as authored');
 assert.deepEqual(underlight(off),{hidden:true,strength:0},'v2 table off: the underlight goes with the table');
 assert.deepEqual(underlight(validateStudioTable(savedOff,names)),{hidden:false,strength:authoredStrength},'floor-level v1 set keeps its underlight');
 assert.deepEqual(underlight(reloaded),{hidden:true,strength:0},'the reloaded v2-off profile hides the underlight');
-console.log('PASS studio table floor: v2 keeps its floor on and off, floor lights do not move, underlight goes with the table; v1 floor-level sets unchanged');
+const bgStrength=Number(fixture.authoring.lighting.controls['light-bg-strength'])/10;
+assert.deepEqual(tableRole(on,2),{hidden:false,strength:bgStrength},'table on: background light as authored');
+assert.deepEqual(tableRole(off,2),{hidden:true,strength:0},'v2 table off: the background light goes with the table');
+assert.deepEqual(tableRole(validateStudioTable(savedOff,names),2),{hidden:false,strength:bgStrength},'floor-level v1 set keeps its background light');
+console.log('PASS studio table floor: v2 keeps its floor on and off, floor lights do not move, underlight and background light go with the table; v1 floor-level sets unchanged');
