@@ -56,6 +56,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -388,11 +389,13 @@ bool push_file(Bench& b, const std::string& kind, const std::vector<std::uint8_t
     return true;
 }
 
-std::vector<std::uint8_t> pull_decoded(Bench& b, const std::string& kind) {
+// One answer from the decoder, or nothing when none has come yet. An answer may be empty: the exec row answers a
+// file its program failed on with an empty span, in its place (nodus exec_row.cpp), and the reason is in the log.
+std::optional<std::vector<std::uint8_t>> pull_decoded(Bench& b, const std::string& kind) {
     std::uint64_t h = 0;
     std::size_t n = 0;
     const std::string port = "decode." + kind + ".out";
-    if (!nodus_headless_pull_token(b.graph, port.c_str(), &h, sizeof(h), &n) || n != 8) return {};
+    if (!nodus_headless_pull_token(b.graph, port.c_str(), &h, sizeof(h), &n) || n != 8) return std::nullopt;
     NodusTensorDesc desc{};
     std::vector<std::uint8_t> v;
     if (nodus_tensor_describe(h, &desc) == NODUS_OK) {
@@ -403,7 +406,8 @@ std::vector<std::uint8_t> pull_decoded(Bench& b, const std::string& kind) {
     return v;
 }
 
-// Run the canvas until a decode comes back (the exec row runs its child off the tick), or give up.
+// Run the canvas until the decoder answers (the exec row runs its child off the tick), or give up after 30 s. An
+// empty answer is the decoder's failure: stop there and do not wait out the deadline.
 std::vector<std::uint8_t> decode(Bench& b, const std::string& kind, const std::vector<std::uint8_t>& bytes) {
     if (!push_file(b, kind, bytes)) {
         std::fprintf(stderr, "machine_shell: the %s decoder refused the file's bytes\n", kind.c_str());
@@ -413,7 +417,12 @@ std::vector<std::uint8_t> decode(Bench& b, const std::string& kind, const std::v
     while (std::chrono::steady_clock::now() < deadline) {
         step_bench(b);
         auto v = pull_decoded(b, kind);
-        if (!v.empty()) return v;
+        if (v) {
+            if (v->empty())
+                std::fprintf(stderr, "machine_shell: the %s decoder could not read the file (its answer is empty)\n",
+                             kind.c_str());
+            return std::move(*v);
+        }
         SDL_Delay(2);
     }
     std::fprintf(stderr, "machine_shell: the %s decoder returned nothing in 30 s\n", kind.c_str());

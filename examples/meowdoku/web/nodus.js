@@ -365,10 +365,16 @@ function drawMap() {
   }
 }
 
+// /browse is dev_ui only: without it the "Back to browse" link opens a bare 403, so point it home.
+function leaveBrowse() {
+  const back = document.getElementById("back");
+  if (back) { back.href = "/"; back.textContent = "Back to home"; }
+}
+
 function explain(res, what) {
   if (res.status === 501) return what + ": not supported by this host";
   if (res.status === 503) return (res.body && res.body.error) || "the console is unreachable";
-  if (res.status === 403) return "this page needs the dev_ui capability";
+  if (res.status === 403) { leaveBrowse(); return "this page needs the dev_ui capability"; }
   return what + ": " + ((res.body && res.body.error) || "failed (" + res.status + ")");
 }
 

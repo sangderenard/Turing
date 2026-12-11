@@ -9,7 +9,7 @@ import {validateStudioLighting} from './marble_studio_lighting.js';
 import {studioLightingFields} from './studio_lighting_fields.js';
 import {STUDIO_LIGHTS} from './marble_light_strengths.js';
 import {opticsCatalogue} from './marble_optics_station.js';
-import {importedSceneFaces,importedSceneSupportY,catalogueMaterialRows} from './marble_imported_scene.js';
+import {importedSceneFaces,importedSceneSupportY,catalogueMaterialRows,validateSceneFrame} from './marble_imported_scene.js';
 import {cameraWithLens} from './marble_lens_controls.js';
 import {cameraMovements} from './marble_camera_movements.js';
 import {cameraBack} from './marble_camera_back.js';
@@ -74,14 +74,14 @@ export async function resolveStudioAgentSettings(request,{assets,defaults,aspect
   let importedScene=null;
   if(settings.scene!==undefined){
     const scene=settings.scene;
-    fields(scene,['source_asset','width','placement','material_mode'],'Studio scene');
+    fields(scene,['source_asset','width','placement','material_mode','frame'],'Studio scene');
     if(scene.material_mode!=='studio-catalogue')throw Error('Scene materials must be studio-catalogue over this contract');
     if(!Number.isFinite(scene.width)||scene.width<.05||scene.width>8)throw Error('Scene width must be 0.05–8 Studio units');
     const asset=(request.objAssets??[]).find(item=>item.digest===scene.source_asset);
     if(!asset)throw Error('Supply the referenced existing OBJ asset in objAssets');
     const supportY=importedSceneSupportY({placement:scene.placement,table:settings.lighting.table,
       roomScale:Number(settings.lighting.controls['room-scale']||3)});
-    importedScene={...importedSceneFaces(asset,{width:scene.width,supportY,
+    importedScene={...importedSceneFaces(asset,{width:scene.width,supportY,frame:validateSceneFrame(scene.frame),
       materialRows:catalogueMaterialRows(asset,assets.material_index)}),digest:asset.digest,mode:scene.placement};
   }
   const prepared=await prepareObjectSnapshot(settings.object);
