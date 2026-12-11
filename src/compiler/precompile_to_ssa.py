@@ -21280,6 +21280,56 @@ class _ControlSSABuilder(TiledObject):
         receiver_fact = book.page(SSA_VALUE).cell(
             receiver_ssa_cell.row, receiver_ssa_cell.column
         )
+        # Program: ``ok, metrics = advance(state, dt); metrics =
+        # coerce_metrics(metrics); int(metrics.pub_exchange_time.shape[0])``
+        # (dt_controller.step_with_dt_control_used) with the participant
+        # count a runtime extent.  Wrong record: the receiver is a field of a
+        # call's record result, which call-result settlement binds later; at
+        # this first demand it is the stand-in minted from absence, with no
+        # storage or rank, although its own canonical identity carries the
+        # record contract's singleton VALUE_TYPE_ABI (span float64 rank 1,
+        # dynamic).  The read refused "lacks physical receiver/result proof".
+        # Rule, as the parameter seed does for a widthless formal: the
+        # stand-in's ssa_value row is revised from that exact singleton ABI
+        # (``_contract_physical``), DERIVED from its canonical cell and the
+        # ABI cell; anything but one span view posts nothing and still refuses.
+        if (
+            isinstance(receiver_fact, SSAValueFact)
+            and receiver_fact.storage is None
+            and self._is_stand_in(receiver_id)
+        ):
+            receiver_canonical = self._canonical_cell(receiver_id)
+            receiver_abi_cell = (
+                None if receiver_canonical is None
+                else book.current_ref(VALUE_TYPE_ABI, receiver_canonical.row)
+            )
+            receiver_arms = tuple(getattr(
+                None if receiver_abi_cell is None else book.page(
+                    VALUE_TYPE_ABI
+                ).cell(receiver_abi_cell.row, receiver_abi_cell.column),
+                "physical_alternatives", (),
+            ))
+            if (
+                len(receiver_arms) == 1
+                and receiver_arms[0].storage == "span"
+                and str(receiver_arms[0].dtype) not in {"", "None", "unknown"}
+                and str(receiver.dtype or "unknown") in {
+                    "", "None", "unknown", str(receiver_arms[0].dtype),
+                }
+            ):
+                receiver.dtype = str(receiver_arms[0].dtype)
+                receiver_physical = _contract_physical(
+                    book, receiver, receiver_canonical,
+                )
+                if receiver_physical is not None:
+                    receiver_ssa_cell = self._revise_value(
+                        receiver, receiver_canonical, receiver_physical[1],
+                        *tuple(receiver_arms[0].source_cells),
+                        physical=receiver_physical[0],
+                    )
+                    receiver_fact = book.page(SSA_VALUE).cell(
+                        receiver_ssa_cell.row, receiver_ssa_cell.column
+                    )
         result_abi_cell = book.latest_ref(VALUE_TYPE_ABI, row)
         result_abi = (
             book.page(VALUE_TYPE_ABI).cell(result_abi_cell.row, result_abi_cell.column)

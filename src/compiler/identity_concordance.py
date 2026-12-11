@@ -22110,6 +22110,40 @@ class IdentityBook:
             cells = tuple(dict.fromkeys(cell for cell in reads.values() if cell is not None))
             if not cells:
                 raise ConcordanceRefusal(f"live derivation has no authoritative inputs: {key!r}")
+            if previous is not None:
+                # Program: the parametric no-law dt system's generated
+                # ``advance_pieces`` (planned region 2, an int64 (1,) span).
+                # Wrong record: a VALUE_TYPE_ABI cell was concorded onto that
+                # value's existing ssa_value cell as a new cause, without a
+                # revision.  The recipe reads that cell's parents
+                # (``read.sources``), so the snapshot changed and the view was
+                # recomputed; but its Derived cells are only the read cells,
+                # which were unchanged, so the revision named the previous
+                # revision's cells and the book refused it ("REVISE without a
+                # changed source").  Rule: an input the recipe read through an
+                # edge is an input; a revision cites the parents and
+                # dependents that are new since the previous snapshot.
+                old_parents = {
+                    parent
+                    for _source, parents in getattr(previous, "edge_reads", ())
+                    for parent in parents
+                }
+                old_children = {
+                    child
+                    for _source, _authority, children in getattr(
+                        previous, "dependent_reads", ()
+                    )
+                    for child in children
+                }
+                target_ref = self.latest_ref(page, row)
+                cells = tuple(dict.fromkeys((
+                    *cells,
+                    *(parent for parents in edge_reads.values()
+                      for parent in parents if parent not in old_parents),
+                    *(child for children in dependent_reads.values()
+                      for child in children
+                      if child not in old_children and child != target_ref),
+                )))
             incumbent = self.latest_ref(page, row)
             # Even an equal answer must name its new generation when inputs
             # changed. Downstream views then observe the revision causally.
