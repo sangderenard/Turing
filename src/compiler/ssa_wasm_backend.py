@@ -812,6 +812,29 @@ _I64_DTYPES = frozenset({"int", "int64", "i64", "long"})
 _I32_DTYPES = frozenset({"int32", "i32", "bool", "i1"})
 _F64_DTYPES = frozenset({"float", "float64", "f64", "double"})
 _F32_DTYPES = frozenset({"float32", "f32", "single"})
+
+
+def _declared_wasm_spellings():
+    """Every other spelling the shared dtype layout declares, by the Wasm
+    type its layout names (``opaque_ref`` and the SSA tokens are int64
+    aliases there). The spellings above keep their own kinds: ``int`` is
+    Python's int64 here, though the layout's ``int`` is the C int."""
+    from ..transmogrifier.dtype_layout import ALIASES, resolve
+    listed = _I64_DTYPES | _I32_DTYPES | _F64_DTYPES | _F32_DTYPES
+    found: dict[str, set[str]] = {"i64": set(), "i32": set(), "f64": set(), "f32": set()}
+    for alias in ALIASES:
+        spelling = str(alias).casefold()
+        layout = resolve(alias)
+        if spelling not in listed and layout is not None and layout.wasm_type in found:
+            found[layout.wasm_type].add(spelling)
+    return found
+
+
+_DECLARED_WASM = _declared_wasm_spellings()
+_I64_DTYPES = _I64_DTYPES | _DECLARED_WASM["i64"]
+_I32_DTYPES = _I32_DTYPES | _DECLARED_WASM["i32"]
+_F64_DTYPES = _F64_DTYPES | _DECLARED_WASM["f64"]
+_F32_DTYPES = _F32_DTYPES | _DECLARED_WASM["f32"]
 # The C lane's implicit conversions: (double) of an integer and bool widened
 # unsigned.  Narrowings are never implicit: a Cast truncates a double the
 # way C does (i64.trunc_f64_s traps where C's is undefined), and only an
@@ -1225,11 +1248,7 @@ def emit_ssa_module_to_wasm_core(
             return "f64"
         if dtype in _F32_DTYPES:
             return "f32"
-        # Every other spelling: the Wasm type its shared layout declares
-        # (``opaque_ref`` and the SSA tokens are int64 aliases there).
-        from ..transmogrifier.dtype_layout import resolve
-        layout = resolve(dtype)
-        return layout.wasm_type if layout is not None else None
+        return None
 
     def is_pointer(function, value) -> bool:
         return (
@@ -1761,6 +1780,70 @@ def emit_ssa_module_to_wasm_core(
                 held = instruction.attributes.get(
                     "constant", instruction.attributes.get("value")
                 )
+            if isinstance(held, (tuple, list)) and instruction.res is not None:
+                # A tuple payload is an aggregate constant: the LLVM lane's
+                # rule (ssa_llvm_backend, "A tuple payload is an aggregate
+                # constant"). A one-limb tuple whose result is a numeric
+                # scalar is that scalar; otherwise one element per payload
+                # item in booked static storage, of the payload's own kind
+                # when every use is an element address, else the result's.
+                from .ssa_c_backend import _flatten_numeric_aggregate
+
+                try:
+                    flattened = tuple(_flatten_numeric_aggregate(held))
+                except TypeError as error:
+                    shortfalls.append(WasmEmissionShortfall(operation, str(error)))
+                    return
+                result_id = int(instruction.res.id)
+                if (len(flattened) == 1 and not tuple(instruction.res.shape or ())
+                        and value_kind(instruction.res) in {"i32", "i64", "f64"}):
+                    held = flattened[0]
+                else:
+                    items = flattened or (0,)
+                    element_uses = all(
+                        consumer.op in {"GetElementPtr", "getelementptr"} and position == 0
+                        for block in env.function.blocks.values()
+                        for consumer in block.instrs
+                        for position, argument in enumerate(consumer.args)
+                        if int(argument.id) == result_id
+                    )
+                    payload_kind = (
+                        "i32" if all(isinstance(item, bool) for item in items)
+                        else "i64" if all(isinstance(item, int) for item in items)
+                        else "f64"
+                    )
+                    kind = payload_kind if element_uses else (value_kind(instruction.res) or payload_kind)
+                    if kind not in {"i32", "i64", "f64"}:
+                        shortfalls.append(WasmEmissionShortfall(
+                            operation, f"aggregate constant has no {kind!r} element layout",
+                        ))
+                        return
+                    width = 4 if kind == "i32" else 8
+                    key = (env.function.name, result_id)
+                    stored = aggregate_slots.get(key)
+                    if stored is None:
+                        start = (aggregate_end + width - 1) // width * width
+                        stored = (start, kind, len(items))
+                        aggregate_slots[key] = stored
+                        aggregate_end = start + width * len(items)
+                    elif stored[1:] != (kind, len(items)):
+                        shortfalls.append(WasmEmissionShortfall(
+                            operation, "aggregate Const changed its booked storage layout",
+                        ))
+                        return
+                    start = stored[0]
+                    for index, item in enumerate(items):
+                        builder.i32_const(start + index * width)
+                        if kind == "i32":
+                            builder.i32_const(int(item)).i32_store_width(32)
+                        elif kind == "i64":
+                            builder.i64_const(int(item)).i64_store()
+                        else:
+                            builder.value_const(float(item)).store()
+                    builder.i32_const(start)
+                    builder.local_set(slot_for(env, instruction.res, "i32"))
+                    env.aggregate_element_kind[result_id] = kind
+                    return
             if not isinstance(held, (int, float)):
                 shortfalls.append(WasmEmissionShortfall(
                     operation,
@@ -2689,7 +2772,11 @@ def emit_ssa_module_to_wasm_core(
                 if kind == "i32" and element is not None:
                     env.pointer_element_kind[result_id] = element
 
-    def phi_kind(instruction) -> str:
+    def phi_kind(instruction, function=None) -> str:
+        # A shaped (or pointer) result is an address in this lane, as every
+        # other value is (is_pointer): a loop-carried tensor is its i32 base.
+        if function is not None and instruction.res is not None and is_pointer(function, instruction.res):
+            return "i32"
         return value_kind(instruction.res) or next((
             value_kind(argument) for argument in instruction.args
             if argument is not None and value_kind(argument) is not None
@@ -2914,10 +3001,10 @@ def emit_ssa_module_to_wasm_core(
     def emit_cfg(function, env, on_return) -> None:
         fused_heads, fused_handled = fused_plan(function)
         def prepare_phi(instruction):
-            return slot_for(env, instruction.res, phi_kind(instruction))
+            return slot_for(env, instruction.res, phi_kind(instruction, function))
 
         def push_phi(instruction, value):
-            push_as(env, value, phi_kind(instruction), "Phi")
+            push_as(env, value, phi_kind(instruction, function), "Phi")
 
         def assign_edge(source_block, target_block):
             # The shared edge copy reads all incoming values before writing

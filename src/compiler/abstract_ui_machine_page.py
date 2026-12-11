@@ -40,7 +40,8 @@ MACHINE_PAGE_SCHEMA = "abstract-ui-machine-page-v0"
 
 #: region roles a page draws, and the interaction each interactive one declares
 _INTERACTIONS = {"media": "load", "connector": "patch", "jack": "patch"}
-_ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media", "driver"}
+_ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media", "driver",
+          "door", "door-handle"}
 
 
 def _placement(identity: str) -> str:
@@ -70,6 +71,14 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
             kind = "select" if region.get("control_positions") else "adjust"
         elif role == "media":
             destination, kind = _setting_name(placement, region["setting"]), "load"
+        elif role == "door":
+            # a cabinet door: closed, it covers its region (darkened, the cables
+            # behind it sealed) and nothing under it takes an action; it opens
+            # by a click on it
+            destination, kind = region["id"], "door"
+        elif role == "door-handle":
+            # the open door's pull, which closes it
+            destination, kind = region["of"], "door"
         elif role in _INTERACTIONS:
             destination, kind = region["id"], _INTERACTIONS[role]
         else:
@@ -84,7 +93,7 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
                                      "column": _setting_name(placement, region["audio"]["column"])}
             nodes.append(node)
             continue
-        if kind != "patch" and destination not in settings:
+        if kind not in ("patch", "door") and destination not in settings:
             raise KeyError(f"{region['id']!r} sets {destination!r}, which the bench does not have")
         node["interaction"] = {"type": kind, "destination": destination}
         nodes.append(node)
@@ -209,6 +218,10 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-role=driver]{border-radius:50%;pointer-events:none;box-shadow:0 0 0 1px rgba(255,210,79,.0);transition:transform 40ms linear}
 .mp-node[data-role=driver] .mp-audio{position:absolute;right:-4%;top:-4%;font:700 max(10px,9cqh)/1 system-ui,sans-serif;color:#141414;
   background:var(--mp-out);border-radius:999px;padding:.25em .5em}
+.mp-node[data-role=door]{z-index:3;border-radius:2px;background:rgba(8,10,12,.62);
+  -webkit-backdrop-filter:brightness(.55) saturate(.6);backdrop-filter:brightness(.55) saturate(.6);transition:opacity .35s}
+.mp-node[data-role=door].open{opacity:0;pointer-events:none}.mp-node[data-role=door-handle]{z-index:4}
+.mp-node[data-role=door-handle][hidden]{display:none}
 .mp-switch{position:absolute;left:50%;top:50%;width:3px;height:42%;background:var(--mp-accent);transform-origin:50% 100%;border-radius:2px;pointer-events:none}
 .mp-bar h1{cursor:pointer}
 .mp-zoom{position:fixed;bottom:12px;right:12px;width:min(24vw,280px);aspect-ratio:4/3;overflow:hidden;z-index:15;pointer-events:none;
@@ -243,6 +256,7 @@ const bench = {
   cables: model.cables.map(c => ({...c})),
   view: model.views[0]?.identity,
   pending: null,
+  doors: Object.fromEntries(model.views.flatMap(v => v.nodes).filter(n => n.role === "door").map(n => [n.id, true])),
   quantum: {},          // the finest step among the controls sharing a setting: carry is plain arithmetic on it
   limits: {},
   apply(action) { applyMachineAction(this, id => nodes.get(id), action, status); }
@@ -305,6 +319,7 @@ function project(view, into, live) {
   layer.firstChild.setAttribute("viewBox", `0 0 ${view.width} ${view.height}`);
   frame.append(img, layer);
   into.append(frame);
+  const doors = [];   // drawn over everything else: the cables and the nodes behind a closed door
   for (const node of view.nodes) {
     if (node.role === "pointer") continue;            // the photograph's own pointer; a switch's position is drawn on its knob
     if (live) nodes.set(node.id, {...node, view: view.identity});
@@ -332,8 +347,10 @@ function project(view, into, live) {
     if (node.role === "media") e.append(el("span", "mp-medium"));
     if (node.role === "screen" && live) e.append(el("canvas"));   // the zoom shows the photograph's screen
     if (node.role === "driver" && node.audio) e.append(el("span", "mp-audio", `♪ ${node.audio.channel === "left" ? "L" : "R"}`));
-    layer.append(e); (live ? elements : zoomElements).set(node.id, e);
+    if (node.role === "door") doors.push(e); else layer.append(e);
+    (live ? elements : zoomElements).set(node.id, e);
   }
+  layer.append(...doors);
   return frame;
 }
 for (const view of model.views) {
@@ -375,6 +392,10 @@ function present() {
       e.replaceChildren(el("span", null, text));
       const control = live && elements.get(of.id);
       if (control && value != null && typeof value !== "object") control.title = `${of.label}: ${fmt(value)}`;
+    } else if (node.role === "door") {
+      e.classList.toggle("open", !bench.doors[node.id]);
+    } else if (node.role === "door-handle") {
+      e.hidden = Boolean(bench.doors[node.interaction.destination]);
     } else if (node.role === "connector" || node.role === "jack") {
       e.classList.toggle("plugged", bench.cables.some(c => c.from === id || c.to === id));
       e.classList.toggle("patch-pending", bench.pending === id);
@@ -568,7 +589,7 @@ root.addEventListener("click", event => {
   if (type === "adjust" || type === "select") showPad(t);
   if (type === "show") hidePad();
   if (type === "select") issue(id, type, destination, {cycle: true});
-  else if (type === "patch" || type === "show") issue(id, type, destination, {});
+  else if (type === "patch" || type === "show" || type === "door") issue(id, type, destination, {});
   else if (type === "load") pickMedium(id, destination);
 });
 root.addEventListener("keydown", event => {

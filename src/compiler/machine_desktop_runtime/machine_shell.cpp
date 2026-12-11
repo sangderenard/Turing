@@ -531,7 +531,8 @@ bool read_document(const std::string& path, Document& doc, std::string& why) {
                 n.accepts.push_back(all.substr(0, comma));
                 all = comma == std::string::npos ? std::string() : all.substr(comma + 1);
             }
-            n.role = type == "load" ? "media" : "control";
+            // a door covers its own region (its destination is itself); its handle names it
+            n.role = type == "load" ? "media" : type == "door" ? (n.destination == n.id ? "door" : "door-handle") : "control";
             doc.index[n.id] = doc.nodes.size();
             doc.nodes.push_back(n);
         } else if (key == "socket") {
@@ -581,6 +582,7 @@ struct PageState {
     std::vector<Cable> cables;
     std::string view, pending;
     int serial = 0;
+    std::map<std::string, bool> doors;                  // a door's id -> closed
 };
 
 struct Action { std::string source, type, destination; int delta = 0; bool cycle = false; std::string name; };
@@ -605,7 +607,25 @@ std::string can_patch(const DocNode& a, const DocNode& b) {
     return {};
 }
 
+// the closed door a node lies behind (its centre inside the door's region, in its view), if any
+const DocNode* sealed_by(const PageState& st, const Document& doc, const std::string& id) {
+    const DocNode* n = node_of(doc, id);
+    if (!n) return nullptr;
+    for (const auto& [door, closed] : st.doors) {
+        const DocNode* d = node_of(doc, door);
+        if (closed && d && door != id && d->view == n->view && d->holds(n->cx(), n->cy())) return d;
+    }
+    return nullptr;
+}
+
 void apply_action(PageState& st, const Document& doc, const Action& a, std::string& said) {
+    if (a.type == "door") {
+        const auto it = st.doors.find(a.destination);
+        st.doors[a.destination] = !(it == st.doors.end() || it->second);
+        st.pending.clear();
+        return;
+    }
+    if (a.type != "show" && sealed_by(st, doc, a.source)) { said = "the cabinet door is closed"; return; }
     if (a.type == "adjust") {
         const DocNode* n = node_of(doc, a.source);
         const double v = st.settings[a.destination];
@@ -660,6 +680,8 @@ PageState starting_state(const Document& doc) {
     st.media = doc.media;
     st.cables = doc.cables;
     st.view = doc.views.front().identity;
+    for (const auto& n : doc.nodes)
+        if (n.role == "door") st.doors[n.id] = true;     // a cabinet starts closed
     return st;
 }
 
@@ -688,7 +710,13 @@ std::string state_json(const PageState& st) {
         o << (first ? "" : ",") << "[\"" << json_escape(c.from) << "\",\"" << json_escape(c.to) << "\"]";
         first = false;
     }
-    o << "],\"view\":\"" << json_escape(st.view) << "\",\"pending\":\"" << json_escape(st.pending) << "\"}";
+    o << "],\"view\":\"" << json_escape(st.view) << "\",\"pending\":\"" << json_escape(st.pending) << "\",\"doors\":{";
+    first = true;
+    for (const auto& [door, closed] : st.doors) {
+        o << (first ? "" : ",") << "\"" << json_escape(door) << "\":" << (closed ? "true" : "false");
+        first = false;
+    }
+    o << "}}";
     return o.str();
 }
 
@@ -823,7 +851,8 @@ const float ACCENT[4] = {1.0f, 0.702f, 0.251f, 1}, FLOW_IN[4] = {0.310f, 0.765f,
             TAB[4] = {0.208f, 0.188f, 0.157f, 1}, TAB_EDGE[4] = {0.290f, 0.267f, 0.227f, 1},
             PAGE_INK[4] = {0.114f, 0.106f, 0.094f, 1}, LCD_TOP[4] = {0.663f, 0.706f, 0.604f, 1},
             LCD_BOTTOM[4] = {0.592f, 0.639f, 0.529f, 1}, LCD_INK[4] = {0.118f, 0.141f, 0.102f, 1},
-            MEDIUM_INK[4] = {0.165f, 0.149f, 0.125f, 1}, RECENT[4] = {1.0f, 0.702f, 0.251f, 0.25f};
+            MEDIUM_INK[4] = {0.165f, 0.149f, 0.125f, 1}, RECENT[4] = {1.0f, 0.702f, 0.251f, 0.25f},
+            DOOR_SHADE[4] = {0.031f, 0.039f, 0.047f, 0.62f};      // a closed cabinet door's smoked glass
 constexpr float PI_F = 3.14159265358979f;
 
 void fill_rect(float x0, float y0, float x1, float y1, const float c[4]) {
@@ -960,8 +989,16 @@ const DocView& shown_view(const Ui& ui) {
 // The route at a point (view coordinates): the last interactive node of the view, in its node order, that holds it.
 const DocNode* route_at(const Ui& ui, const DocView& v, float x, float y) {
     const DocNode* best = nullptr;
+    for (const auto& n : ui.doc.nodes) {
+        if (n.view != v.name || !n.holds(x, y)) continue;
+        const auto door = ui.st.doors.find(n.role == "door" ? n.id : n.destination);
+        if (n.role == "door" && !door->second) continue;                    // an open door covers nothing
+        if (n.role == "door-handle" && door != ui.st.doors.end() && door->second) continue;   // closed: no pull out
+        if (!best || n.order >= best->order) best = &n;
+    }
+    // a closed door takes every point it covers
     for (const auto& n : ui.doc.nodes)
-        if (n.view == v.name && n.holds(x, y) && (!best || n.order >= best->order)) best = &n;
+        if (n.view == v.name && n.role == "door" && ui.st.doors.at(n.id) && n.holds(x, y)) return &n;
     return best;
 }
 
@@ -1097,6 +1134,11 @@ void draw_view(Ui& ui, const DocView& v, const Fit& f, const std::vector<PadButt
         const float p[8] = {X(x0), Y(y0), X(x0), Y(my), X(x1), Y(my), X(x1), Y(y1)};
         stroke_cubic(p, 5 * f.scale, DARK);
         stroke_cubic(p, 1.5f * f.scale, core);
+    }
+    // closed doors: darkness over what they cover, the cables behind them included
+    for (const auto& n : ui.doc.nodes) {
+        if (n.view != v.name || n.role != "door" || !st.doors.at(n.id)) continue;
+        fill_rect(X(n.x0), Y(n.y0), X(n.x1), Y(n.y1), DOOR_SHADE);
     }
     // what the pointer or the keyboard is on, and the dial being turned
     for (const std::string* id : {&ui.hover, &ui.focus, &ui.pad}) {
@@ -1299,7 +1341,7 @@ void click(Ui& ui, Shell& sh, const DocNode* n, double now) {
     ui.focus = n->id;
     if (n->type == "adjust" || n->type == "select") ui.pad = n->id;
     if (n->type == "select") issue_on(ui, sh, *n, 0, true, now);
-    else if (n->type == "patch") issue_on(ui, sh, *n, 0, false, now);
+    else if (n->type == "patch" || n->type == "door") issue_on(ui, sh, *n, 0, false, now);
     else if (n->type == "load") pick_medium(sh, *n);
 }
 

@@ -92,7 +92,7 @@ def machine_document(model: Mapping[str, Any]) -> dict[str, Any]:
                 continue
             entry = {**node, "view": view["name"], "order": order}
             o = owner(node["id"])
-            if role in ("control", "media"):
+            if role in ("control", "media", "door", "door-handle"):
                 o["controls"].append(entry)
                 if node.get("control_positions"):
                     o["shaders"].append({"kind": "switch", "of": node["id"], "view": view["name"],
@@ -194,7 +194,7 @@ def write_document_text(document: Mapping[str, Any], path: str | Path, *, images
 
 #: The action rules, once: the web page's bench state applies an action with
 #: these, and the shell's apply_action is the same rules in C++. `state` =
-#: {settings, cables, view, pending, serial, quantum, limits}; `nodeOf(id)` gives a
+#: {settings, cables, view, pending, serial, quantum, limits, doors (a door's id -> closed)}; `nodeOf(id)` gives a
 #: node; `say(text)` reports a refused patch.
 MACHINE_DOCUMENT_RULES_JS = r"""
 function canPatch(a, b) {
@@ -220,8 +220,27 @@ function machineQuantumAndLimits(nodes) {
   }
   return {quantum, limits};
 }
+// the closed door a node lies behind (its centre inside the door's region, in its view), if any
+function machineSealedBy(state, nodeOf, id) {
+  const n = nodeOf(id); if (!n || !n.box) return null;
+  const cx = (n.box[0] + n.box[2]) / 2, cy = (n.box[1] + n.box[3]) / 2;
+  for (const [door, closed] of Object.entries(state.doors || {})) {
+    const d = nodeOf(door);
+    if (closed && d && door !== id && d.view === n.view && cx >= d.box[0] && cx <= d.box[2] && cy >= d.box[1] && cy <= d.box[3]) return d;
+  }
+  return null;
+}
 function applyMachineAction(state, nodeOf, action, say) {
   const p = action.parameters || {};
+  if (action.type === "door") {
+    state.doors[action.destination] = !(state.doors[action.destination] ?? true);
+    state.pending = null;
+    return;
+  }
+  if (action.type !== "show" && machineSealedBy(state, nodeOf, action.source)) {
+    say("the cabinet door is closed");
+    return;
+  }
   if (action.type === "adjust") {
     const node = nodeOf(action.source), step = node.control_step ?? 1, v = Number(state.settings[action.destination]);
     let next = node.control_multiplicative ? v * Math.pow(step, p.delta) : v + step * p.delta;
