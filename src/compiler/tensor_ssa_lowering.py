@@ -16100,7 +16100,18 @@ def lower_tensor_calls_to_repository_ssa(
                                 source_span=instruction.source_span,
                             ))
                     elif (
-                        axis is None and operation in {"all", "any"}
+                        # Program: ``pinned.min()`` in
+                        # participants.exchange_time_bound with the dt
+                        # system's participant count parametric.  Wrong
+                        # record: an all-axis min/max over a runtime-length
+                        # span had no branch (the static one below needs a
+                        # booked count), so it refused "tensor extent/shape
+                        # or structural operands are not available".  Rule:
+                        # it is the same runtime flat reduction as any/all
+                        # (reduce_dim_double with its operation code over the
+                        # source's runtime count); only the Boolean result
+                        # stamp is any/all's.
+                        axis is None and operation in {"all", "any", "min", "max"}
                         and shape_unknown(source)
                     ):
                         # A public span formal can define its own runtime
@@ -16217,9 +16228,59 @@ def lower_tensor_calls_to_repository_ssa(
                                     "runtime Boolean reduction lacks typed kernel formals"
                                 )
                             result.shape = ()
-                            _post_double_backed_boolean(
-                                lowering_at[0], result, module, typed_cells,
-                            )
+                            if operation in {"all", "any"}:
+                                _post_double_backed_boolean(
+                                    lowering_at[0], result, module, typed_cells,
+                                )
+                            elif lowering_at[0] is not None:
+                                # min/max keep the source's float64: the
+                                # full reduction's scalar result is a REVISE
+                                # of its row, as the static branch posts it.
+                                from .concordance_declarations import (
+                                    TENSOR_SSA_LOWERING as _RUNTIME_REDUCTION_STAGE,
+                                )
+                                from .ssa_record_return_state import (
+                                    revise_ssa_value as _revise_runtime_reduction,
+                                )
+                                if str(result.dtype or "unknown") in {"", "unknown"}:
+                                    result.dtype = "float64"
+                                _reduction_sources = tuple(
+                                    cell for cell in (*geometry_cells, *typed_cells)
+                                    if cell is not None
+                                )
+                                _reduction_book = identity_book(module)
+                                _before = ssa_value_identity_cell(
+                                    lowering_at[0], int(result.id),
+                                    book=_reduction_book,
+                                )
+                                _after = _revise_runtime_reduction(
+                                    lowering_at[0], int(result.id),
+                                    dtype=result.dtype, shape=(),
+                                    stage=_RUNTIME_REDUCTION_STAGE,
+                                    sources=_reduction_sources,
+                                    book=_reduction_book,
+                                    physical={"physical_dtype": "float64"},
+                                )
+                                if _after is not None and _after == _before:
+                                    # The row already states the float64
+                                    # scalar: the kernel's typed formals are
+                                    # concorded onto that same fact as its
+                                    # causes (the domain check reads them).
+                                    from .identity_concordance import (
+                                        Derived as _Derived, Mode as _Mode,
+                                    )
+                                    from .concordance_declarations import (
+                                        SSA_VALUE as _SSA_VALUE_PAGE,
+                                    )
+                                    _reduction_book.post(
+                                        _SSA_VALUE_PAGE, _after.row,
+                                        _reduction_book.page(_SSA_VALUE_PAGE).cell(
+                                            _after.row, _after.column,
+                                        ),
+                                        stage=_RUNTIME_REDUCTION_STAGE,
+                                        provenance=_Derived(_reduction_sources),
+                                        mode=_Mode.CONCORD,
+                                    )
                             domain_fact = (
                                 "all-axis-runtime", int(source.id), operation,
                                 *(int(value.id) for value in source_metadata),

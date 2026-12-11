@@ -30437,11 +30437,36 @@ def _class_surface_ssa_program(
                     def _arm_field_receipt(field: Any) -> tuple:
                         field = dict(field or {})
                         shape = field.get("shape")
+                        rank = int(field.get("rank", 0) or 0)
+                        # Program: the same dt system with its participant
+                        # count parametric (``dt_system_contract(..., None)``).
+                        # Wrong record: the contract declares a runtime span
+                        # extent the policy's way, a span with its rank and no
+                        # ``shape``; the record view spells the same field
+                        # ``shape=()`` with ``metadata_state='dynamic'``.  The
+                        # receipts compared None with (), so Metrics no longer
+                        # covered StepSpans and ``exchange_time_bound(spans)``
+                        # refused the two-record union.  Rule: a span of rank
+                        # r >= 1 whose extents are not stated (no shape, or a
+                        # dynamic view with () / all -1) is one receipt, the
+                        # dynamic extent; stated extents still compare exactly.
+                        dynamic_extent = (
+                            str(field.get("storage") or "") == "span"
+                            and rank >= 1
+                            and (
+                                shape is None
+                                or (
+                                    field.get("metadata_state") == "dynamic"
+                                    and tuple(shape) in {(), (-1,) * rank}
+                                )
+                            )
+                        )
                         return (
                             str(field.get("storage") or ""),
                             str(field.get("dtype") or ""),
-                            None if shape is None else tuple(map(int, shape)),
-                            int(field.get("rank", 0) or 0),
+                            "dynamic" if dynamic_extent
+                            else None if shape is None else tuple(map(int, shape)),
+                            rank,
                         )
 
                     view_owner = planned_process_graphs_by_graph.get(

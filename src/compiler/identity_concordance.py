@@ -12591,8 +12591,15 @@ class CorrelationTable:
         function = module.functions.get(str(row[0]))
         valid = (
             function is not None and isinstance(fact, tuple) and len(fact) == 10
-            and fact[0] == "all-axis-runtime" and fact[2] in {"all", "any"}
+            and fact[0] == "all-axis-runtime"
+            and fact[2] in {"all", "any", "min", "max"}
             and all(type(value) is int for value in (fact[1], *fact[3:]))
+        )
+        # The same counted flat view serves a runtime min/max (tensor_ssa_
+        # lowering's all-axis runtime branch); its scalar result keeps the
+        # float64 source dtype where any/all's is a double-backed bool.
+        result_dtype = (
+            "bool" if valid and fact[2] in {"all", "any"} else "float64"
         )
         if valid:
             (_, source_id, operation, shape_id, rank_id, count_id,
@@ -12607,7 +12614,8 @@ class CorrelationTable:
                 source is not None and source.physical_dtype == "float64"
                 and source.storage == "span" and type(source.rank) is int
                 and source.rank > 0 and result is not None
-                and result.dtype == "bool" and result.physical_dtype == "float64"
+                and result.dtype == result_dtype
+                and result.physical_dtype == "float64"
                 and result.storage == "scalar" and result.rank == 0
                 and geometry is not None
                 and tuple(int(value.id) for value in geometry[0])
