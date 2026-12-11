@@ -446,7 +446,9 @@ std::vector<std::string> split_commas(const std::string& t) {
     return out;
 }
 
-struct DocView { std::string name, identity, image; int width = 0, height = 0; GLuint texture = 0; };
+// a view: a photograph and its nodes; a scrolled one (a rack's interior) is fitted to the window's width and
+// scrolled through its height
+struct DocView { std::string name, identity, image; int width = 0, height = 0; bool scroll = false; GLuint texture = 0; };
 
 // A node of the document: a control (knob, switch, drive), a socket, or a shader (what is drawn over the photograph).
 struct DocNode {
@@ -500,6 +502,8 @@ bool read_document(const std::string& path, Document& doc, std::string& why) {
             v.name = f(s); v.identity = f(s);
             s >> v.width >> v.height;
             v.image = f(s);
+            std::string mode;
+            v.scroll = (s >> mode) && mode == "scroll";
             doc.views.push_back(v);
         } else if (key == "setting") {
             const std::string name = f(s);
@@ -941,10 +945,19 @@ void stroke_cubic(const float p[8], float width, const float c[4]) {
 
 // Where the view lands: under the bar, letterboxed with the page's 16 px margin.
 struct Fit { float scale = 1, x = 0, y = 0, unit = 1; };   // unit: pixels per window point (a CSS pixel's analogue)
-Fit fit(const DocView& v, int ww, int wh, float unit, float bar) {
+// The view in the window: whole, or (scrolled) at the window's width from `offset` (clamped to its height)
+Fit fit(const DocView& v, int ww, int wh, float unit, float bar, float* offset = nullptr) {
     Fit f;
     f.unit = unit;
     const float pad = 16 * unit, top = bar + pad;
+    if (v.scroll && offset) {
+        f.scale = std::max((ww - 2 * pad) / v.width, 0.01f);
+        const float room = (wh - top - pad) / f.scale;
+        *offset = std::clamp(*offset, 0.0f, std::max(0.0f, v.height - room));
+        f.x = 0.5f * (ww - f.scale * v.width);
+        f.y = top - f.scale * *offset;
+        return f;
+    }
     f.scale = std::max(std::min((ww - 2 * pad) / v.width, (wh - top - pad) / v.height), 0.01f);
     f.x = 0.5f * (ww - f.scale * v.width);
     f.y = top + 0.5f * (wh - top - pad - f.scale * v.height);
@@ -993,6 +1006,7 @@ struct Ui {
     std::map<std::string, double> live;      // values the bench shows (a speaker cone's travel), read each frame
     std::string zoomed;                      // the control the zoom shows, until zoom_until once nothing is in use
     double zoom_until = 0;
+    std::map<std::string, float> scrolled;   // a scrolled view's offset, in its pixels from its top
 };
 
 const DocView& shown_view(const Ui& ui) {
@@ -1516,7 +1530,7 @@ int main(int argc, char** argv) {
         SDL_GetWindowSizeInPixels(w.window, &ww, &wh);
         const float unit = SDL_GetWindowPixelDensity(w.window);   // pixels per window point
         const DocView& view = shown_view(ui);
-        const Fit f = fit(view, ww, wh, unit, 44 * unit);
+        const Fit f = fit(view, ww, wh, unit, 44 * unit, &ui.scrolled[view.identity]);
         const DocNode* padded = node_of(ui.doc, ui.pad);
         const auto pad = padded && padded->view == view.name ? pad_buttons(*padded, view) : std::vector<PadButton>{};
         // pointer positions arrive in window points; the view and the bar are laid out in pixels
@@ -1576,6 +1590,8 @@ int main(int argc, char** argv) {
                 if (n && (n->type == "adjust" || n->type == "select")) {
                     const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
                     issue_on(ui, sh, *n, (e.wheel.y > 0 ? 1 : -1) * (shift ? 10 : 1), false, now);
+                } else if (view.scroll) {
+                    ui.scrolled[view.identity] -= 60.0f * unit * e.wheel.y / f.scale;   // clamped by fit
                 }
             } else if (e.type == SDL_EVENT_KEY_DOWN) {
                 const bool shift = (e.key.mod & SDL_KMOD_SHIFT) != 0;

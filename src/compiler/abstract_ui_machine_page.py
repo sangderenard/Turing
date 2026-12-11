@@ -41,7 +41,9 @@ MACHINE_PAGE_SCHEMA = "abstract-ui-machine-page-v0"
 #: region roles a page draws, and the interaction each interactive one declares
 _INTERACTIONS = {"media": "load", "connector": "patch", "jack": "patch"}
 _ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media", "driver",
-          "door", "door-handle"}
+          "door", "door-handle",
+          # drawn by baked textures (state as baked texture laws): a page places them, no action
+          "meter", "indicator", "digit-slot", "annunciator"}
 
 
 def _placement(identity: str) -> str:
@@ -113,7 +115,7 @@ def machine_page_model(bench: Mapping[str, Any], views: Sequence[Mapping[str, An
         name = str(view["name"])
         view_data.append({"identity": f"{root}/view/{name}", "name": name,
                           "image": str(view["image"]), "width": int(view["width"]),
-                          "height": int(view["height"]),
+                          "height": int(view["height"]), "scroll": bool(view.get("scroll")),
                           "nodes": machine_page_nodes(view, settings)})
     sockets = {n["id"] for v in view_data for n in v["nodes"] if n["role"] in ("connector", "jack")}
     for cable in bench.get("cables", ()):
@@ -188,7 +190,9 @@ MACHINE_PAGE_CSS = """
 .mp-tabs button[aria-pressed=true]{background:var(--mp-accent);color:#1d1b18;border-color:var(--mp-accent)}
 .mp-body{display:flex;gap:16px;padding:16px;align-items:flex-start}
 .mp-stage{flex:1 1 auto;min-width:0}.mp-view{position:relative;max-width:100%;margin:0 auto}
-.mp-view[hidden]{display:none}.mp-view img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
+.mp-view[hidden]{display:none}
+.mp-scroller{max-height:calc(100vh - 96px);overflow-y:auto;overscroll-behavior:contain}
+.mp-scroller:has(> .mp-view[hidden]){display:none}.mp-scroller > .mp-view{max-width:none!important}.mp-view img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
 .mp-layer{position:absolute;inset:0}.mp-layer svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
 .mp-node{position:absolute;border-radius:4px;outline:none;container-type:size}
 .mp-node[data-interaction]{cursor:pointer}.mp-node[data-interaction]:hover,.mp-node[data-interaction]:focus-visible{box-shadow:0 0 0 2px var(--mp-accent)}
@@ -318,7 +322,9 @@ function project(view, into, live) {
   layer.append(document.createElementNS("http://www.w3.org/2000/svg", "svg"));
   layer.firstChild.setAttribute("viewBox", `0 0 ${view.width} ${view.height}`);
   frame.append(img, layer);
-  into.append(frame);
+  if (view.scroll && live) {          // a rack's interior: at the stage's width, scrolled through its height
+    const scroller = el("div", "mp-scroller"); scroller.append(frame); into.append(scroller);
+  } else into.append(frame);
   const doors = [];   // drawn over everything else: the cables and the nodes behind a closed door
   for (const node of view.nodes) {
     if (node.role === "pointer") continue;            // the photograph's own pointer; a switch's position is drawn on its knob

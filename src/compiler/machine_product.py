@@ -128,6 +128,7 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
     for view in views:
         suffix = ".jpg" if view["image"][:2] == b"\xff\xd8" else ".png"
         out_views.append({"name": view["name"], "width": view["width"], "height": view["height"],
+                          **({"scroll": True} if view.get("scroll") else {}),
                           "image": _file(root, f"views/{_safe(view['name'])}{suffix}", view["image"]),
                           "regions": _file(root, f"views/{_safe(view['name'])}.regions.json",
                                            json.dumps(view["regions"], indent=1))})

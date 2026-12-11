@@ -82,7 +82,7 @@ def machine_document(model: Mapping[str, Any]) -> dict[str, Any]:
     views = []
     for view in model["views"]:
         views.append({"name": view["name"], "identity": view["identity"], "image": view["image"],
-                      "width": view["width"], "height": view["height"]})
+                      "width": view["width"], "height": view["height"], "scroll": bool(view.get("scroll"))})
         owners["global"]["controls"].append({"id": view["identity"], "role": "tab", "label": view["name"]})
         owners["global"]["actions"].append({"source": view["identity"], "type": "show",
                                             "destination": view["identity"]})
@@ -131,7 +131,7 @@ def write_document_text(document: Mapping[str, Any], path: str | Path, *, images
     lines = [MACHINE_DOCUMENT_SCHEMA, f"label {_q(document['label'])}"]
     for v in document["views"]:
         lines.append(f"view {_q(v['name'])} {_q(v['identity'])} {int(v['width'])} {int(v['height'])} "
-                     f"{_q(images[v['name']])}")
+                     f"{_q(images[v['name']])}" + (" scroll" if v.get("scroll") else ""))
     for name, value in document["settings"].items():
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             lines.append(f"setting {_q(name)} {_num(value)}")

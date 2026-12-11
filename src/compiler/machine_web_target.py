@@ -137,7 +137,7 @@ def build_web_target(origin: str | Path, out: str | Path, revision: str, cache: 
         image = Path(view["image"]["path"]).name
         shutil.copyfile(origin / view["image"]["path"], out / "views" / image)
         views.append({"name": view["name"], "width": view["width"], "height": view["height"],
-                      "image": f"views/{image}",
+                      "scroll": bool(view.get("scroll")), "image": f"views/{image}",
                       "regions": json.loads((origin / view["regions"]["path"]).read_text(encoding="utf-8"))})
     model = json.loads((origin / record["presentation"]["model"]["path"]).read_text(encoding="utf-8"))
     project_machine_page(model, views, runtime="bench_page.js").write(out / "index.html")

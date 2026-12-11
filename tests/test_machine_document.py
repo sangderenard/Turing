@@ -71,7 +71,7 @@ def _bench():
              "cables": [{"identity": "c1", "from": "gen/g.output", "to": "dev/d.input", "carries": "out"},
                         {"identity": "c2", "from": "dev/d.output", "to": "dev/d.jack", "carries": "dev_out"}]}
     views = [{"name": "front", "image": "front.png", "width": 200, "height": 120, "regions": front},
-             {"name": "back", "image": "back.png", "width": 200, "height": 120, "regions": back}]
+             {"name": "back", "image": "back.png", "width": 200, "height": 120, "regions": back, "scroll": True}]
     return machine_page_model(bench, views)
 
 
@@ -170,6 +170,8 @@ def test_the_document_arranges_the_page_nodes_as_owners():
     assert owners["global"]["shaders"] == [{"kind": "cables"}]
     assert {c["id"] for c in owners["cab"]["controls"]} == {"cab/c.door_glass", "cab/c.door_pull"}
     assert {(a["type"], a["destination"]) for a in owners["cab"]["actions"]} == {("door", "cab/c.door_glass")}
+    # a scrolled view (a rack's interior) says so to both hosts
+    assert [v["scroll"] for v in doc["views"]] == [False, True]
     assert {(a["type"], a["destination"]) for a in owners["global"]["actions"]} == {
         ("show", "machine-page:test-bench/view/front"), ("show", "machine-page:test-bench/view/back")}
 
@@ -194,6 +196,8 @@ def test_the_shell_applies_an_action_script_as_the_web_page_does(tmp_path):
     web = _node(tmp_path, MACHINE_DOCUMENT_RULES_JS, model, SCRIPT)
     document = write_document_text(machine_document(model), tmp_path / "bench.document.txt",
                                    images={"front": "front.png", "back": "back.png"})
+    assert [line.endswith(" scroll") for line in document.read_text(encoding="utf-8").splitlines()
+            if line.startswith("view ")] == [False, True]
     desktop = tmp_path / "bench.desktop.txt"
     desktop.write_text(f"nodus.machine-desktop.v1\nbench unused\ndocument {document.as_posix()}\n", encoding="utf-8")
     out = subprocess.run([shell, str(desktop), f"--actions={tmp_path / 'script.txt'}"], capture_output=True,

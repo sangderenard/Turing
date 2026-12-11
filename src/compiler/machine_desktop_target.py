@@ -81,7 +81,7 @@ def build_desktop_target(origin: str | Path, out: str | Path, *, ffmpeg: str = D
         images[view["name"]] = image.as_posix()
         regions = json.loads((origin / view["regions"]["path"]).read_text(encoding="utf-8"))
         views.append({"name": view["name"], "width": view["width"], "height": view["height"],
-                      "image": image.as_posix(), "regions": regions})
+                      "scroll": bool(view.get("scroll")), "image": image.as_posix(), "regions": regions})
         for region in regions:
             if region["role"] == "media":
                 placement = region["id"].split("/", 1)[0]
