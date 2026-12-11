@@ -26,3 +26,19 @@ console.log(JSON.stringify(studioPhongEmissiveMeshLights([...quad(0),...quad(10)
     assert [round(light["pos"][1], 4) for light in lights] == [0.5, 10.5]
     assert [round(light["area"], 4) for light in lights] == [1.0, 1.0]
     assert all(light["color"] == [0.1, 0.4, 0.2] for light in lights)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node runs Studio's light registration")
+def test_long_connected_emitter_chain_does_not_recurse():
+    script = """
+import {studioPhongEmissiveMeshLights} from './examples/meowdoku/web/studio_phong_lights.js';
+const faces=Array.from({length:20000},(_,i)=>[[i,0,0],[i+1,0,0],[i,1,0],0]);
+const data=Array(16).fill(0);data[8]=1;
+const lights=studioPhongEmissiveMeshLights(faces,{data,stride:16});
+console.log(JSON.stringify({count:lights.length,area:lights[0]?.area}));
+"""
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(["node", "--input-type=module", "-e", script],
+                            cwd=root, capture_output=True, text=True, check=True, timeout=10)
+    lights = json.loads(result.stdout)
+    assert lights == {"count": 1, "area": 10000}
