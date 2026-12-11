@@ -266,6 +266,11 @@ function startPage() {
 
   async function loadIndex() {
     const { status, body } = await getJson("/api/worldmap/index");
+    if (status === 403) {
+      // /browse is dev_ui only: without it the "Back to browse" link opens a bare 403, so point it home.
+      const back = $("back");
+      if (back) { back.href = "/"; back.textContent = "Back to home"; }
+    }
     if (status !== 200 || !body) return setStatus(status === 403 ? "Developer access is required." : "Could not load the index (" + status + ").", true);
     const repos = body.repos || [];
     const sel = $("repo");
