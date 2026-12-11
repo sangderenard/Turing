@@ -7585,8 +7585,19 @@ class CorrelationTable:
                                 or layout.kind not in {"int", "uint", "float", "bool"}):
                             valid = False
                             break
+                        # The repository's bool is double-backed: a Boolean
+                        # fold's scalar descriptor (bool) and its row viewed
+                        # as the float64 its 0.0/1.0 storage is (the exact
+                        # region feed dtype) state one storage.
+                        double_backed_bool = (
+                            descriptor is not None
+                            and str(descriptor.dtype) == "bool"
+                            and scalar.physical_dtype == "float64"
+                            and str(scalar.dtype) in {"bool", "float64"}
+                        )
                         if (descriptor is not None
-                                and str(descriptor.dtype) != str(scalar.dtype)):
+                                and str(descriptor.dtype) != str(scalar.dtype)
+                                and not double_backed_bool):
                             valid = False
                             break
                         layouts.append((int(output.id), int(output.id), None))
@@ -12650,11 +12661,30 @@ class CorrelationTable:
             source = posted_ssa_value_fact(function, source_id, book=book)
             result = posted_ssa_value_fact(function, row[1], book=book)
             geometry = _dynamic_tensor_geometry_evidence(module, function, source_id)
+            # A Boolean fold's double-backed bool can later be VIEWED as the
+            # float64 its 0.0/1.0 storage already is (physical call input
+            # adaptation installs the consumer region's exact feed dtype).
+            # The fold's own stamp is then read from the row's history: some
+            # revision states dtype bool over physical float64.
+            result_row = (scope, int(row[1]))
+            result_last = book.latest_ref(SSA_VALUE, result_row)
+            stamped_bool = result_last is not None and any(
+                getattr(book.page(SSA_VALUE).cell(result_row, column),
+                        "dtype", None) == "bool"
+                and getattr(book.page(SSA_VALUE).cell(result_row, column),
+                            "physical_dtype", None) == "float64"
+                for column in range(result_last.column + 1)
+            )
+            result_dtype_ok = result is not None and (
+                result.dtype == result_dtype
+                or (result_dtype == "bool" and result.dtype == "float64"
+                    and stamped_bool)
+            )
             valid = (
                 source is not None and source.physical_dtype == "float64"
                 and source.storage == "span" and type(source.rank) is int
                 and source.rank > 0 and result is not None
-                and result.dtype == result_dtype
+                and result_dtype_ok
                 and result.physical_dtype == "float64"
                 and result.storage == "scalar" and result.rank == 0
                 and geometry is not None
@@ -12663,9 +12693,16 @@ class CorrelationTable:
                 and set(geometry[1]) <= causes
             )
             required = tuple(ssa_value_identity_cell(function, value_id, book=book)
-                             for value_id in (source_id, row[1], *fact[3:]))
-            valid = valid and all(cell is not None and cell in causes
-                                  for cell in required)
+                             for value_id in (source_id, *fact[3:]))
+            # The result is a cause through the revision the fold posted;
+            # a later view of the same row (above) does not re-cite it.
+            result_cited = result_last is not None and any(
+                cell.page == SSA_VALUE and cell.row == result_row
+                for cell in causes
+            )
+            valid = valid and result_cited and all(
+                cell is not None and cell in causes for cell in required
+            )
         if valid:
             locations = [(block.name, index, instruction)
                          for block in function.blocks.values()
@@ -12744,8 +12781,17 @@ class CorrelationTable:
             )
         if valid:
             origins = (kernel.metadata.get("llvm_repository_kernel") or (None, {}))[1]
-            result_cell = ssa_value_identity_cell(function, row[1], book=book)
-            result_causes = {cause for cause, _ in book.edges_into(result_cell)}
+            # The kernel's typed output formal is a cause of the revision
+            # the fold posted on its result row; a later view of the row
+            # derives from that revision (the causes of every revision are
+            # read).
+            result_causes = {
+                cause
+                for column in range(result_last.column + 1)
+                for cause, _ in book.edges_into(
+                    type(result_last)(result_last.page, result_row, column),
+                )
+            }
             for position, formal in enumerate(kernel.args[:2]):
                 cell = ssa_value_identity_cell(kernel, formal.id, book=book)
                 formal_fact = posted_ssa_value_fact(kernel, formal.id, book=book)

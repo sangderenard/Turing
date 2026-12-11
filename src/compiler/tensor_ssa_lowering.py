@@ -16313,6 +16313,12 @@ def lower_tensor_calls_to_repository_ssa(
                                 )
                             result.shape = ()
                             if operation in {"all", "any"}:
+                                # any/all ARE Boolean: the result's logical
+                                # dtype is bool whatever a generic tensor
+                                # return type first said (float64), stored
+                                # double-backed -- the fact the runtime
+                                # domain check reads.
+                                result.dtype = "bool"
                                 _post_double_backed_boolean(
                                     lowering_at[0], result, module, typed_cells,
                                 )
