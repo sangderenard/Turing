@@ -332,8 +332,10 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
             raise RuntimeError(f"{kind}: {line}: no stage writes it")
 
     directory.mkdir(parents=True, exist_ok=True)
+    compiled = None
     if compile_table:
-        lines_stage, lines_bind = compile_rows(kind, stages, joined, storage, count, lookups, directory, nodus_root)
+        lines_stage, lines_bind, compiled = compile_rows(kind, stages, joined, storage, count, lookups, directory,
+                                                         nodus_root)
     class_path = directory / f"{kind}.table-class.txt"
     # A kind's table on another canvas (the rack's power) is a different table -- other columns, other rows -- so it
     # has an identity of its own: Nodus names its rows and its class by it, and both canvases unite into one graph.
@@ -354,16 +356,17 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
              *(f"value {f} {float(values[f])!r}" for f in storage if f in values)]
     table_path = directory / f"{kind}.machine-table.txt"
     table_path.write_text("\n".join(table) + "\n", encoding="utf-8")
+    # stages: each row's own receipt; compiled: the one row the table runs instead, under compile_table.
     return {"class": str(class_path), "table": str(table_path), "fields": len(storage),
-            "stages": [r["manifest"] for r in receipts]}
+            "stages": [r["manifest"] for r in receipts], "compiled": compiled}
 
 
 # A class field's storage -> the compiled table's dtype (compile_row_table.py).
 _TABLE_DTYPE = {"float64": "f64", "float32": "f32", "int64": "i64", "int32": "i32", "uint8": "u8"}
 
 
-def compile_rows(kind: str, stages, joined, storage, count, lookups, directory: Path, nodus_root) -> tuple[list, list]:
-    """The table's row tools compiled into one row on its fields -> (its one stage line, no binds)."""
+def compile_rows(kind: str, stages, joined, storage, count, lookups, directory: Path, nodus_root) -> tuple[list, list, str]:
+    """The table's row tools compiled into one row on its fields -> (its one stage line, no binds, its receipt)."""
     import subprocess
 
     tools = [s for s in stages if s.get("row") is not None and s.get("host", "tool") == "tool"]
@@ -388,8 +391,11 @@ def compile_rows(kind: str, stages, joined, storage, count, lookups, directory: 
                           capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"{kind}: compile_row_table failed: {(done.stderr or done.stdout)[-2000:]}")
-    receipt = json.loads(done.stdout.strip().splitlines()[-1])["receipt"]
-    return [f"tool {entry} {receipt}"], []
+    try:
+        receipt = json.loads(done.stdout.strip().splitlines()[-1])["receipt"]
+    except (IndexError, ValueError, KeyError, TypeError):
+        raise RuntimeError(f"{kind}: compile_row_table named no receipt: {(done.stdout + done.stderr)[-2000:]}") from None
+    return [f"tool {entry} {receipt}"], [], receipt
 
 
 def main() -> None:

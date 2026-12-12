@@ -8,6 +8,7 @@ this optional execution lane off PhotoJobs' single native GPU.
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +16,9 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import secrets
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -241,38 +244,219 @@ def run_headless_page(chrome, prefix, files, timeout, done, receipts, *, label="
 # registration and draw (studio_phong_frame.js). Modules and the exported
 # shaders load on demand from the exported web folder that holds the trusted
 # assets.json, the folder the page itself is served from; nothing else on disk.
-SETTINGS_SCRIPT = b'''import {resolveStudioAgentSettings} from './marble_studio_agent.js';
+# The page stays open: it loads the modules, catalogue and
+# shaders once, then takes one job at a time from the host (a long poll on
+# 'job'), draws it on a fresh canvas, posts the receipt with the job's id and
+# releases the canvas's context. Chrome keeps its compiled shader programs
+# across jobs, so only the first render pays to compile them.
+SESSION_SCRIPT = b'''import {resolveStudioAgentSettings} from './marble_studio_agent.js';
 import {renderStudioPhongFrame} from './studio_phong_frame.js';
 import {validateMachinePage} from './studio_machine_page.js';
+const get=p=>fetch(p).then(r=>{if(!r.ok)throw Error(p+' '+r.status);return p.endsWith('.json')?r.json():r.text();});
+const post=value=>fetch('receipt',{method:'POST',body:JSON.stringify(value)});
+let loaded;
 try {
- const get=p=>fetch(p).then(r=>{if(!r.ok)throw Error(p+' '+r.status);return p.endsWith('.json')?r.json():r.text();});
- const [request,assets,defaults,vertex,fragment]=await Promise.all(['request.json','assets.json','defaults.json',
-   'shaders/base_material.webgl.studio.vert.glsl','shaders/base_material.webgl.shadow.frag.glsl'].map(get));
+ loaded=await Promise.all(['assets.json','defaults.json','shaders/base_material.webgl.studio.vert.glsl',
+   'shaders/base_material.webgl.shadow.frag.glsl'].map(get));
+} catch(error) {loaded=error;}
+for(;;){
+ const reply=await fetch('job');
+ if(reply.status===204)continue;
+ if(!reply.ok)break;
+ const {id,request}=await reply.json();
+ let gl=null;
+ try {
+  if(loaded instanceof Error)throw loaded;
+  const [assets,defaults,vertex,fragment]=loaded;
   const {width,height,exposure_stops:exposureStops=0,sensor_window:sensorWindow=null,tile=null}=request.phong;
-  const canvas=document.querySelector('canvas');canvas.width=tile?tile.width:width;canvas.height=tile?tile.height:height;
- const gl=canvas.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});
- if(!gl)throw Error('WebGL2 is unavailable');
- if(!gl.getExtension('EXT_color_buffer_float'))throw Error('EXT_color_buffer_float is unavailable');
- const {phong,...studio}=request;
- const resolved=await resolveStudioAgentSettings({...studio,operation:'ray-payload'},{assets,defaults:defaults??undefined,aspect:width/height});
- const page=request.phong.machine_page?validateMachinePage(request.phong.machine_page):null;
- const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
-   prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops,
+  const canvas=document.createElement('canvas');canvas.width=tile?tile.width:width;canvas.height=tile?tile.height:height;
+  gl=canvas.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});
+  if(!gl)throw Error('WebGL2 is unavailable');
+  if(!gl.getExtension('EXT_color_buffer_float'))throw Error('EXT_color_buffer_float is unavailable');
+  const debug=gl.getExtension('WEBGL_debug_renderer_info');
+  const renderer=String(gl.getParameter(debug?debug.UNMASKED_RENDERER_WEBGL:gl.RENDERER));
+  const {phong,...studio}=request;
+  const resolved=await resolveStudioAgentSettings({...studio,operation:'ray-payload'},{assets,defaults:defaults??undefined,aspect:width/height});
+  const page=request.phong.machine_page?validateMachinePage(request.phong.machine_page):null;
+  const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
+    prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops,
     machinePage:page&&{page,camera:resolved.settings.camera},tile});
- const error=gl.getError();if(error)throw Error('WebGL error '+error);
- let picture=canvas;
+  const error=gl.getError();if(error)throw Error('WebGL error '+error);
+  let picture=canvas;
   if(!tile&&(sensorWindow||frame.machinePage)){
-  // the machine page's crop: the machine's projected box, from the drawn frame
-  const {x,y,width:w,height:h}=sensorWindow??frame.machinePage.crop;
-  picture=document.createElement('canvas');picture.width=w;picture.height=h;
-  picture.getContext('2d').drawImage(canvas,x,y,w,h,0,0,w,h);
+   const {x,y,width:w,height:h}=sensorWindow??frame.machinePage.crop;
+   picture=document.createElement('canvas');picture.width=w;picture.height=h;
+   picture.getContext('2d').drawImage(canvas,x,y,w,h,0,0,w,h);
+  }
+  await post({id,ok:true,frame:{...frame,width:picture.width,height:picture.height,sensor_window:sensorWindow,tile,
+    renderer,data_url:picture.toDataURL('image/png')}});
+ } catch(error) {
+  await post({id,ok:false,error:String(error?.stack||error).slice(0,2048)});
+ } finally {
+  gl?.getExtension('WEBGL_lose_context')?.loseContext();
  }
- await fetch('receipt',{method:'POST',body:JSON.stringify({ok:true,frame:{...frame,width:picture.width,height:picture.height,
-    sensor_window:sensorWindow,tile,data_url:picture.toDataURL('image/png')}})});
-} catch(error) {
- await fetch('receipt',{method:'POST',body:JSON.stringify({ok:false,error:String(error?.stack||error).slice(0,2048)})});
 }
 '''
+
+#: Chrome's ANGLE backend for each renderer: the machine's GPU, or SwiftShader on the CPU.
+RENDERER_FLAGS = {"gpu": ("--use-angle=default", "--ignore-gpu-blocklist"),
+                  "software": ("--use-angle=swiftshader", "--enable-unsafe-swiftshader")}
+
+
+class HeadlessSession:
+    """One headless Chrome kept open on a loopback origin, rendering jobs one at
+    a time. `files` maps a name to bytes (or a function returning bytes or None);
+    index.html loads the page's script, which long-polls 'job' and posts each
+    job's receipt. The profile is a disposable folder unless `profile` names one
+    to keep (its shader cache then survives the session). A job that times out
+    closes the session; the next job starts a new one."""
+    POLL = 20
+
+    def __init__(self, chrome, files, *, renderer="gpu", profile=None):
+        if renderer not in RENDERER_FLAGS:
+            raise StudioAgentError(f"renderer must be one of {sorted(RENDERER_FLAGS)}")
+        self.chrome, self.files, self.renderer = chrome, files, renderer
+        self.profile = Path(profile) if profile else None
+        self.jobs, self.receipts = queue.Queue(maxsize=1), {}
+        self.received = threading.Condition()
+        self.process = self.httpd = self.thread = self.folder = None
+        self.counter = 0
+
+    def lookup(self, name):
+        return self.files(name) if callable(self.files) else self.files.get(name)
+
+    def alive(self):
+        return self.process is not None and self.process.poll() is None
+
+    def start(self):
+        session, prefix = self, "/" + secrets.token_hex(32) + "/"
+
+        class Handler(BaseHTTPRequestHandler):
+            def setup(self):
+                super().setup()
+                self.connection.settimeout(session.POLL + 10)
+
+            def log_message(self, *args):
+                pass
+
+            def allowed(self):
+                return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+
+            def do_GET(self):
+                name = self.path[len(prefix):] if self.path.startswith(prefix) else ""
+                if not self.allowed():
+                    self.send_error(404)
+                    return
+                if name == "job":
+                    try:
+                        job = session.jobs.get(timeout=session.POLL)
+                    except queue.Empty:
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                    raw, kind = json.dumps(job, separators=(",", ":")).encode(), "application/json"
+                else:
+                    raw = session.lookup(name)
+                    if raw is None:
+                        self.send_error(404)
+                        return
+                    kind = ("text/javascript" if name.endswith(".js") else "application/json" if name.endswith(".json") else
+                            "text/plain" if name.endswith(".glsl") else "text/html")
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                origin = f"http://127.0.0.1:{self.server.server_port}"
+                if not self.allowed() or self.path != prefix + "receipt" or self.headers.get("Origin") != origin:
+                    self.send_error(404)
+                    return
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= MAX_BYTES:
+                        raise ValueError("receipt size")
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        raise ValueError("incomplete receipt")
+                    value = json.loads(raw)
+                    if not isinstance(value, dict) or type(value.get("id")) is not int:
+                        raise ValueError("receipt object")
+                except (ValueError, OSError):
+                    self.send_error(400)
+                    return
+                with session.received:
+                    session.receipts[value["id"]] = value
+                    session.received.notify_all()
+                self.send_response(204)
+                self.end_headers()
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        profile = self.profile or Path(tempfile.mkdtemp(prefix="studio-phong-"))
+        self.folder = None if self.profile else profile
+        command = [str(self.chrome), "--headless=new", "--no-first-run", "--disable-extensions",
+                   "--disable-background-networking", "--disable-sync", "--no-default-browser-check",
+                   "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
+                   *RENDERER_FLAGS[self.renderer], f"--user-data-dir={profile}",
+                   f"http://127.0.0.1:{self.httpd.server_port}{prefix}index.html"]
+        self.process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                        start_new_session=os.name != "nt")
+
+    def run(self, request, timeout, label):
+        """Hand the page one job and return its receipt."""
+        if not self.alive():
+            self.close()
+            self.start()
+        self.counter += 1
+        job = self.counter
+        self.jobs.put({"id": job, "request": request})
+        with self.received:
+            if not self.received.wait_for(lambda: job in self.receipts, timeout):
+                self.close()
+                raise StudioAgentError(label + " timed out")
+            return self.receipts.pop(job)
+
+    def close(self):
+        process, self.process = self.process, None
+        if process is not None:
+            # Headless Chrome has child processes. Terminate only this
+            # session's invocation, never a user's browser/profile.
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                if os.name == "nt":
+                    process.kill()
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.thread.join(timeout=2)
+            self.httpd = self.thread = None
+        while not self.jobs.empty():
+            self.jobs.get_nowait()
+        self.receipts.clear()
+        if self.folder is not None:
+            shutil.rmtree(self.folder, ignore_errors=True)
+            self.folder = None
 
 
 class StudioPhongSettingsHost:
@@ -286,8 +470,16 @@ class StudioPhongSettingsHost:
     at native resolution, the full camera's own sub-frustum, from a sensor of up
     to MAX_SENSOR a side (render_tiled joins them); a machine page then returns
     its full-sensor regions and crop, uncropped.
+
+    One Chrome stays open between renders (HeadlessSession), so the page's
+    modules load and its shaders compile once. `renderer` picks the machine's
+    GPU (the default) or SwiftShader on the CPU ("software"); each product names
+    the renderer Chrome reported. `profile` keeps Chrome's profile, and with it
+    the compiled shader cache, in a folder of the caller's. close() ends the
+    session; so does the interpreter's exit.
     """
-    def __init__(self, *, chrome: Path, assets: Path, defaults: Path | None = None, timeout=120, modules: Path | None = None):
+    def __init__(self, *, chrome: Path, assets: Path, defaults: Path | None = None, timeout=120, modules: Path | None = None,
+                 renderer="gpu", profile: Path | None = None):
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:
             raise StudioAgentError("Phong timeout must be 0..300 seconds")
         self.chrome = Path(chrome).resolve(strict=True)
@@ -299,6 +491,15 @@ class StudioPhongSettingsHost:
         self.modules = Path(modules).resolve(strict=True) if modules else assets.parent
         self.defaults = Path(defaults).resolve(strict=True).read_bytes() if defaults else b"null"
         self.lock = threading.Lock()
+        fixed = {"index.html": b'<!doctype html><meta charset="utf-8"><script type="module" src="run.js"></script>',
+                 "run.js": SESSION_SCRIPT, "assets.json": self.assets, "defaults.json": self.defaults}
+        self.session = HeadlessSession(self.chrome, lambda name: fixed.get(name) or self.web_file(name),
+                                       renderer=renderer, profile=profile)
+        atexit.register(self.close)
+
+    def close(self):
+        with self.lock:
+            self.session.close()
 
     def web_file(self, name):
         # Only the web folder's own modules and shaders, by plain relative name.
@@ -346,16 +547,9 @@ class StudioPhongSettingsHost:
         if not self.lock.acquire(blocking=False):
             raise StudioAgentError("Studio Phong host is busy")
         try:
-            token = secrets.token_hex(32)
-            prefix = "/" + token + "/"
-            done, receipts = threading.Event(), []
-            fixed = {"index.html": b'<!doctype html><meta charset="utf-8"><canvas></canvas><script type="module" src="run.js"></script>',
-                     "run.js": SETTINGS_SCRIPT, "request.json": raw, "assets.json": self.assets, "defaults.json": self.defaults}
-            run_headless_page(self.chrome, prefix, lambda name: fixed.get(name) or self.web_file(name),
-                              self.timeout, done, receipts, label="Studio Phong render")
+            result = self.session.run(json.loads(raw), self.timeout, "Studio Phong render")
         finally:
             self.lock.release()
-        result = receipts[0]
         if result.get("ok") is not True:
             raise StudioAgentError(str(result.get("error", "Studio Phong render failed"))[:2048])
         frame = result.get("frame", {})
@@ -375,7 +569,7 @@ class StudioPhongSettingsHost:
                 int.from_bytes(png[20:24], "big") != size[1]):
             raise StudioAgentError("Studio Phong PNG dimensions or size differ")
         product = {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(png).hexdigest(),
-                   "blob": base64.b64encode(png).decode()}
+                   "blob": base64.b64encode(png).decode(), "renderer": str(frame.get("renderer", ""))[:256]}
         if window is not None:
             if frame.get("tile" if tile is not None else "sensor_window") != window:
                 raise StudioAgentError("Studio Phong sensor window receipt differs")
