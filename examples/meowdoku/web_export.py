@@ -247,13 +247,16 @@ def assets_json_text(assets: dict, budget: int = ASSETS_JSON_BUDGET_BYTES) -> st
     ``assets.json`` stays in place.
     """
     text = json.dumps(assets)
-    size = len(text.encode("utf-8"))
-    if size > budget:
-        largest = sorted(((len(json.dumps(value)), key) for key, value in assets.items()), reverse=True)[:4]
-        named = ", ".join(f"{key} {length:,}" for length, key in largest)
-        raise ValueError(f"assets.json would be {size:,} bytes, over its budget of {budget:,} "
-                         f"(ASSETS_JSON_BUDGET_BYTES); the largest keys: {named}")
-    return text
+    # json.dumps escapes every non-ASCII character (ensure_ascii), so the text's
+    # length is its UTF-8 byte count; no second full-size copy is made to count it.
+    size = len(text)
+    if size <= budget:
+        return text
+    del text  # release the oversized text before measuring the keys one by one
+    largest = sorted(((len(json.dumps(value)), key) for key, value in assets.items()), reverse=True)[:4]
+    named = ", ".join(f"{key} {length:,}" for length, key in largest)
+    raise ValueError(f"assets.json would be {size:,} bytes, over its budget of {budget:,} "
+                     f"(ASSETS_JSON_BUDGET_BYTES); the largest keys: {named}")
 
 
 def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:

@@ -68,6 +68,17 @@ def test_assets_exactly_at_the_budget_pass():
     assert assets_json_text(assets, budget=size) == json.dumps(assets)
 
 
+def test_non_ascii_assets_are_counted_in_escaped_utf8_bytes_at_the_boundary():
+    assets = {"meshes": "é猫" * 10}
+    text = json.dumps(assets)
+    size = len(text.encode("utf-8"))
+    assert size == len(text)  # escaped: every character is one byte
+    assert assets_json_text(assets, budget=size) == text
+    with pytest.raises(ValueError) as caught:
+        assets_json_text(assets, budget=size - 1)
+    assert f"{size:,} bytes" in str(caught.value)
+
+
 def test_assets_over_the_budget_fail_and_name_the_largest_key():
     assets = {"meshes": "x" * 10, "lightTableParts": {"instruments": "y" * 500}}
     size = len(json.dumps(assets))
