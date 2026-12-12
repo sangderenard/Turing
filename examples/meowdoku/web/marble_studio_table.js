@@ -17,14 +17,14 @@ export const TABLE_DIMENSIONS = {
 export const FLOOR_FIXTURE_INDICES = [2, 3, 4, 5];
 
 export function defaultStudioTable() {
-  return {version: 1, enabled: true, material: "marble_milk_glass", skirt: {enabled:true,material:"black_felt"},
+  return {version: 2, enabled: true, material: "marble_milk_glass", skirt: {enabled:true,material:"black_felt"},
     ...Object.fromEntries(Object.entries(TABLE_DIMENSIONS).map(([key, spec]) => [key, spec.initial]))};
 }
 export function validateStudioTable(value, materialNames) {
   // Earlier profiles were floor-level sets. Loading one must not insert new
   // furniture or move its authored fixtures, camera target, or saved object.
-  if (value === undefined) return {...defaultStudioTable(), ...LEGACY_TABLE_DIMENSIONS, enabled: false, material: "marble_clear_glass", skirt:{enabled:false,material:"black_felt"}};
-  if (!value || value.version !== 1 || typeof value.enabled !== "boolean" ||
+  if (value === undefined) return {...defaultStudioTable(), ...LEGACY_TABLE_DIMENSIONS, version: 1, enabled: false, material: "marble_clear_glass", skirt:{enabled:false,material:"black_felt"}};
+  if (!value || (value.version !== 1 && value.version !== 2) || typeof value.enabled !== "boolean" ||
       typeof value.material !== "string" || !new Set(materialNames).has(value.material))
     throw new Error("Invalid photography table settings");
   const dimensions = Object.fromEntries(Object.entries(TABLE_DIMENSIONS).map(([key, spec]) => {
@@ -37,12 +37,21 @@ export function validateStudioTable(value, materialNames) {
   const skirt=value.skirt??{enabled:false,material:"black_felt"};
   if(!skirt || typeof skirt.enabled!=="boolean" || typeof skirt.material!=="string" ||
       (skirt.enabled && !new Set(materialNames).has(skirt.material)))throw new Error("Invalid table skirt settings");
-  return {version: 1, enabled: value.enabled, material: value.material, ...dimensions, skirt:{enabled:skirt.enabled,material:skirt.material},
+  // Version 2 keeps the floor when the table is off (tableFloorDrop). A v1
+  // record with its table on means the same in both versions and is read as
+  // v2; a v1 record with its table off is a floor-level set (the page had
+  // already raised its floor lights) and stays v1 until its table is on.
+  return {version: value.version === 2 || value.enabled ? 2 : 1, enabled: value.enabled, material: value.material, ...dimensions, skirt:{enabled:skirt.enabled,material:skirt.material},
     ...(value.relief?{relief:validateRelief(value.relief)}:{})};
 }
 // The original room floor is Y=-1.02 and the contact plane is Y=-1.
 // Height edits change the floor/supports, never the marble or tabletop.
-export const tableFloorDrop = state => state.enabled ? (state.height ?? LEGACY_TABLE_DIMENSIONS.height) - .02 : 0;
+// Turning a version-2 table off removes the table, not the floor: the floor,
+// and every floor-mounted light's height above it, stay where they are. A v1
+// record (or the {enabled:false} fallback, which has no version) with its
+// table off is a floor-level set: its floor is the original Y=-1.02.
+export const tableFloorDrop = state => state.enabled || state.version === 2
+  ? (state.height ?? LEGACY_TABLE_DIMENSIONS.height) - .02 : 0;
 
 // Closed outward-wound cuboids. The slab and each support are independent
 // closed solids meeting at their boundaries, never overlapping volumes.

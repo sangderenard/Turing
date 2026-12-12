@@ -45,7 +45,8 @@ def test_a_complete_program_assembles_to_a_binary():
 
 def test_the_binary_declares_the_sections_the_spec_requires_in_order():
     """type(1), function(3), memory(5), export(7), code(10) -- ascending, as
-    the binary format requires."""
+    the binary format requires; then the custom "name" section (id 0, which
+    the format allows anywhere) naming the functions for a profiler."""
 
     binary = emit_wasm_module(_simple(), name="t").binary
     cursor, seen = 8, []
@@ -61,8 +62,10 @@ def test_the_binary_declares_the_sections_the_spec_requires_in_order():
                 break
             shift += 7
         seen.append(section_id)
+        if section_id == 0:
+            assert binary[cursor:cursor + 5] == b"\x04name"
         cursor += length
-    assert seen == [1, 3, 5, 7, 10]
+    assert seen == [1, 3, 5, 7, 10, 0]
     assert cursor == len(binary), "sections must exactly cover the module"
 
 
@@ -443,7 +446,7 @@ def test_an_import_bearing_module_declares_the_import_section_in_order():
 
     binary = _main_module()
     assert binary[:4] == b"\x00asm"
-    assert _section_ids(binary) == [1, 2, 3, 7, 10]
+    assert [i for i in _section_ids(binary) if i != 0] == [1, 2, 3, 7, 10]
 
 
 def test_a_module_with_only_a_function_import_still_owns_its_memory():
@@ -454,7 +457,7 @@ def test_a_module_with_only_a_function_import_still_owns_its_memory():
         function_name="run", parameter_types=["i32"], body=body,
         imports=imports,
     )
-    assert _section_ids(binary) == [1, 2, 3, 5, 7, 10]
+    assert [i for i in _section_ids(binary) if i != 0] == [1, 2, 3, 5, 7, 10]
 
 
 def test_the_import_section_names_module_and_field_correctly():

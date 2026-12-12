@@ -62,35 +62,44 @@ def compile_law_wasm(equations: Sequence[Any], stem: str, *, rows: str, recurren
     )
     from ..common.tensors.extended_precision import Precision
 
+    from ..common.tensors.symbolic_linalg import LinearSolve, LinearSolveComponent
+
     out = Path(out)
     (out / "stages").mkdir(parents=True, exist_ok=True)
     name = name or stem
     started = time.time()
+    # A law that declares AbstractTensor linear algebra (a power strip's
+    # nodal solve) has no one-row scalar module: the scalar emitter holds
+    # numbers, not matrices. It is run only as its batch core, so it must be
+    # a batched stage.
+    tensor_algebra = any(e.rhs.atoms(LinearSolve, LinearSolveComponent) for e in equations)
+    if tensor_algebra and (recurrence or not batch_rows):
+        raise ValueError(f"{stem}: a law with a declared linear solve runs only as a batch core; "
+                         "it cannot be a sample-by-sample stage")
     # The law's identity pass (reduce_constant_exponent_pow) reads the active
     # contract: compile under the deploy contract the Wasm is emitted with,
     # or square roots and half-integer powers stay pow cores.
     with scoped_work_contract(PRESETS["deploy"]):
         compiled = compile_sympy_equations(tuple(equations), name=name, dtype="float64")
-    artifact = emit_ssa_function_to_wasm(
-        compiled.module, compiled.function.name, work_contract="deploy", trig_solver="continuous",
-    )
-    if not artifact.complete:
-        raise RuntimeError(f"{stem}: {[s.reason for s in artifact.shortfalls]}")
-    (out / "stages" / f"{stem}.wasm").write_bytes(artifact.binary)
-    entry = {
-        "stage": name,
-        # what one row is (a beam sample, a texel), and whether the rows must
-        # run one after another (the stage keeps state)
-        "rows": rows,
-        "recurrence": recurrence,
-        "file": f"stages/{stem}.wasm",
-        "entry": artifact.name,
-        "inputs": [[n, o] for n, o in zip(artifact.input_names, artifact.input_offsets)],
-        "outputs": [[n, o] for n, o in zip(artifact.output_names, artifact.output_offsets)],
-        "bytes": len(artifact.binary),
-        "sha256": hashlib.sha256(artifact.binary).hexdigest(),
-    }
-    print(f"{stem}: {len(artifact.binary)} B in {time.time() - started:.1f}s", flush=True)
+    # what one row is (a beam sample, a texel), and whether the rows must
+    # run one after another (the stage keeps state)
+    entry = {"stage": name, "rows": rows, "recurrence": recurrence}
+    if not tensor_algebra:
+        artifact = emit_ssa_function_to_wasm(
+            compiled.module, compiled.function.name, work_contract="deploy", trig_solver="continuous",
+        )
+        if not artifact.complete:
+            raise RuntimeError(f"{stem}: {[s.reason for s in artifact.shortfalls]}")
+        (out / "stages" / f"{stem}.wasm").write_bytes(artifact.binary)
+        entry.update({
+            "file": f"stages/{stem}.wasm",
+            "entry": artifact.name,
+            "inputs": [[n, o] for n, o in zip(artifact.input_names, artifact.input_offsets)],
+            "outputs": [[n, o] for n, o in zip(artifact.output_names, artifact.output_offsets)],
+            "bytes": len(artifact.binary),
+            "sha256": hashlib.sha256(artifact.binary).hexdigest(),
+        })
+        print(f"{stem}: {len(artifact.binary)} B in {time.time() - started:.1f}s", flush=True)
     if batch_rows:
         started = time.time()
         fname = compiled.function.name

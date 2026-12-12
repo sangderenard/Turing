@@ -598,6 +598,11 @@ def build_module(
             + data
         )
         data_section = _section(11, _vector([segment]))
+    # The name section (custom, "name", subsection 1: function names): a profiler or a stack trace names each
+    # function by the name it has here (an import by module.field) instead of its index. No engine reads it to run.
+    names = [entry.module + "." + entry.field for entry in func_imports] + [function_name] + [extra.name for extra in functions]
+    function_names = _vector(uleb(index) + _name(name) for index, name in enumerate(names))
+    name_section = _section(0, _name("name") + bytes([1]) + uleb(len(function_names)) + function_names)
     return (
         b"\x00asm"
         + struct.pack("<I", 1)
@@ -608,6 +613,7 @@ def build_module(
         + export_section
         + code_section
         + data_section
+        + name_section
     )
 
 

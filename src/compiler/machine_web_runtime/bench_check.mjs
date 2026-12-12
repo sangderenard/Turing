@@ -5,13 +5,16 @@
 // host, then every machine on a host of its own, joined by MessageChannels,
 // as the page gives every machine a worker of its own. What reaches the screen and the speakers must
 // be the same, sample for sample.
-// usage: node bench_check.mjs <page folder> [frames]
+// Every other canvas (the rack's power) runs too, on hosts of its own at its own frame (one sample a tick): each
+// machine's fields after its ticks are checked against a reference (lines "<canvas>:<placement> <column> <value>",
+// the same file Nodus's machine_bench_test --expect reads) when one is given.
+// usage: node bench_check.mjs <page folder> [frames] [expect file]
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const dir = process.argv[2], frames = Number(process.argv[3] || 24);
-const { loadKinds, network, canvasCables, canvasSteps, canvasWithCables, selections, startingCables } = await import(pathToFileURL(join(dir, "bench_core.js")).href);
+const { loadKinds, network, canvasCables, canvasPackage, canvasSteps, canvasWithCables, selections, startingCables } = await import(pathToFileURL(join(dir, "bench_core.js")).href);
 const { Host } = await import(pathToFileURL(join(dir, "bench_host.js")).href);
 const bytes = f => readFile(join(dir, f)).then(b => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
 const pkg = JSON.parse(await readFile(join(dir, "bench.json"), "utf8"));
@@ -174,5 +177,60 @@ if (!(Object.values(peak).length === 2 && Object.values(peak).every(v => v > 0))
   await Promise.all(runs);
   if (loaded.join() !== "raster:B,sampler:S") fail(`selections published ${loaded.join()}, not raster:B,sampler:S`);
   console.log("drive selections: a late earlier decode is dropped");
+}
+// every other canvas: its processes, one host and a host per machine, the same fields
+const expectFile = process.argv[4];
+for (const name of Object.keys(pkg.kpns || {})) {
+  const cpkg = canvasPackage(pkg, name);
+  canvasSteps(cpkg, await readFile(join(dir, cpkg.kpn.canvas), "utf8"));
+  const ckinds = await loadKinds(cpkg, bytes, [...new Set(cpkg.steps.map(s => s.key))]);
+  const cedges = network(cpkg, canvasCables(cpkg, await readFile(join(dir, cpkg.kpn.canvas), "utf8")));
+  // the canvas settles over its ticks (each inlet reads the strip a tick late, and its load follows its volts): it
+  // runs until the fields it is checked on are its settled ones
+  const ticks = 64;
+  const runCanvas = async groups => {
+    const hosts = groups.map(ps => new Host(cpkg, ckinds, ps, rate, { paced: false, limit: ticks }));
+    const of = new Map(hosts.flatMap(h => [...h.processes.keys()].map(p => [p, h])));
+    const plan = new Map(hosts.map(h => [h, { edges: [], ports: {} }]));
+    for (const e of cedges) {
+      const a = of.get(e.from.placement), b = of.get(e.to.placement);
+      plan.get(a).edges.push(e);
+      if (a === b) continue;
+      plan.get(b).edges.push(e);
+      const ch = new MessageChannel();
+      plan.get(a).ports[e.id] = ch.port1; plan.get(b).ports[e.id] = ch.port2;
+    }
+    const t0 = performance.now();
+    for (const [h, w] of plan) h.wire(w.edges, w.ports);
+    await new Promise(done => {
+      const look = () => hosts.every(h => [...h.total.values()].every(n => n >= ticks)) ? done() : setTimeout(look, 5);
+      look();
+    });
+    const ms = performance.now() - t0;
+    // a column as the process reads it: an input lives in its edge's slot
+    const field = (p, c) => { const proc = of.get(p).processes.get(p); return proc.store[proc.col(proc.resolve(c))]; };
+    for (const h of hosts) for (const e of h.edges.values()) e.port?.close();
+    for (const h of hosts) h.close();
+    return { field, ms };
+  };
+  const ps = cpkg.kpn.modules;
+  const oneC = await runCanvas([ps]), eachC = await runCanvas(ps.map(p => [p]));
+  console.log(`${name}: ${ps.length} processes, ${cedges.length} edges; ${ticks} ticks on one host in ${oneC.ms.toFixed(0)} ms`);
+  if (expectFile) {
+    let checked = 0, worst = 0;
+    for (const line of (await readFile(expectFile, "utf8")).split(/\r?\n/)) {
+      const [who, column, want] = line.trim().split(/\s+/);
+      if (!want || !who.startsWith(`${name}:`)) continue;
+      const p = who.slice(name.length + 1), got = oneC.field(p, column), got2 = eachC.field(p, column);
+      if (got !== got2) fail(`${name} ${p}/${column}: one host ${got}, a host per machine ${got2}`);
+      const r = Math.abs(got - Number(want)) / Math.max(1, Math.abs(Number(want)));
+      worst = Math.max(worst, r);
+      console.log(`  ${p}/${column}: ${got} (reference ${want})`);
+      if (!(r <= 1e-9)) fail(`${name} ${p}/${column}: ${got}, the reference ${want}`);
+      checked++;
+    }
+    if (!checked) fail(`${expectFile}: no line for canvas ${name}`);
+    console.log(`${name}: ${checked} fields checked, worst relative difference ${worst.toExponential(3)}`);
+  }
 }
 console.log("bench check: ok");

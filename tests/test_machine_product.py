@@ -95,3 +95,66 @@ def test_a_target_is_recorded(tmp_path):
     record = json.loads((tmp_path / "machine-product.json").read_text(encoding="utf-8"))
     assert record["targets"]["web"]["execution"]["kind"] == "machine-web-runtime"
     load_machine_origin(tmp_path)
+
+
+ROW = "def gain_row(x, g, acc):\n    y = x * g\n    return y, acc + y\n"
+
+
+def row_kinds(**stage):
+    k = kinds()
+    k["speaker"]["stages"] = [{"stage": "speaker.gain", "run": "frame", "host": "tool",
+                               "row": {"entry": "gain_row", "inputs": ["x", "g", "acc"], "outputs": ["drive", "acc_next"],
+                                       "lanes": 8, "state": {"acc": "acc_next"}}, **stage}]
+    return k
+
+
+def row_origin(root, kinds_):
+    return write_machine_origin(
+        root, identity="bench", label="Bench", frame=8, canvas="CANVAS V4\n",
+        contacts={"tone/out": [0, 0], "speaker/in": [1, 0]}, modules=["tone", "speaker"], kinds=kinds_,
+        laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.gain"): ROW},
+        instances={"tone": "tone-generator", "speaker": "speaker"}, settings={"dt": 1e-3},
+        model={"identity": "bench", "settings": {}, "cables": []},
+        views=[{"name": "front", "width": 4, "height": 2, "image": PNG, "regions": []}])
+
+
+def test_a_row_stage_is_kept_as_its_source(tmp_path):
+    from src.compiler.machine_product import row_source
+    row_origin(tmp_path, row_kinds())
+    record = load_machine_origin(tmp_path)          # the row's source file verified by hash with the rest
+    stage = record["kinds"]["speaker"]["stages"][0]
+    assert "law" not in stage and stage["row"]["entry"] == "gain_row"
+    assert row_source(tmp_path, record, "speaker", "speaker.gain") == ROW
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"run": "sample"}, "runs once a tick"),
+    ({"host": "gpu"}, "is not one of"),
+    ({"row": {"entry": "gain_row", "inputs": ["x"], "outputs": ["drive"], "lanes": 8, "state": {"acc": "acc_next"}}},
+     "state pairs"),
+])
+def test_a_row_stage_is_refused_when_malformed(tmp_path, change, why):
+    with pytest.raises(ValueError, match=why):
+        row_origin(tmp_path, row_kinds(**change))
+
+
+def test_a_kind_schedule_is_checked(tmp_path):
+    k = kinds()
+    k["speaker"]["schedule"] = {"class": "background", "period_s": 0.01, "deadline_s": float("inf")}
+    origin_kinds = k
+    write_machine_origin(
+        tmp_path, identity="bench", label="Bench", frame=8, canvas="CANVAS V4\n",
+        contacts={"tone/out": [0, 0], "speaker/in": [1, 0]}, modules=["tone", "speaker"], kinds=origin_kinds,
+        laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.speaker"): SPEAKER},
+        instances={"tone": "tone-generator", "speaker": "speaker"}, settings={"dt": 1e-3},
+        model={"identity": "bench", "settings": {}, "cables": []},
+        views=[{"name": "front", "width": 4, "height": 2, "image": PNG, "regions": []}])
+    k["speaker"]["schedule"] = {"class": "urgent", "period_s": 0.01, "deadline_s": 0.01}
+    with pytest.raises(ValueError, match="schedule class"):
+        write_machine_origin(
+            tmp_path, identity="bench", label="Bench", frame=8, canvas="CANVAS V4\n",
+            contacts={"tone/out": [0, 0], "speaker/in": [1, 0]}, modules=["tone", "speaker"], kinds=k,
+            laws={("tone-generator", "tone.tone"): TONE, ("speaker", "speaker.speaker"): SPEAKER},
+            instances={"tone": "tone-generator", "speaker": "speaker"}, settings={"dt": 1e-3},
+            model={"identity": "bench", "settings": {}, "cables": []},
+            views=[{"name": "front", "width": 4, "height": 2, "image": PNG, "regions": []}])

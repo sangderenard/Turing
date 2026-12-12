@@ -28,8 +28,11 @@ export const AUDIO_CAPACITY = 4;
 const BUDGET_MS = 12;
 
 export class Host {
-  constructor(pkg, kinds, placements, rate, { paced = true, post = () => {}, limit = Infinity, observe = null } = {}) {
+  constructor(pkg, kinds, placements, rate, { paced = true, post = () => {}, limit = Infinity, observe = null,
+    crossings = [] } = {}) {
     this.pkg = pkg; this.rate = rate; this.paced = paced; this.post = post; this.limit = limit; this.observe = observe;
+    // the columns this host's processes hand to another canvas: [{placement, column}]
+    this.crossings = crossings.filter(c => placements.includes(c.placement)); this.crossedAt = 0;
     this.period = (pkg.frame / rate) * 1000;
     this.kinds = kinds;
     this.processes = new Map(placements.map(p => [p, new Process(pkg, kinds, p, rate)]));
@@ -170,6 +173,16 @@ export class Host {
     return out;
   }
 
+  // each crossing column's latest value: {"placement/column": value} (a switched-off machine hands nothing)
+  crossed() {
+    const values = {};
+    for (const c of this.crossings) {
+      const proc = this.processes.get(c.placement);
+      if (proc && !proc.off) values[`${c.placement}/${c.column}`] = proc.store[proc.col(proc.resolve(c.column))];
+    }
+    return values;
+  }
+
   // what a switched-off machine writes: silence, a beam that is off, and
   // its moving parts at rest
   silence(proc) {
@@ -192,6 +205,7 @@ export class Host {
     }
     this.busyMs += performance.now() - t0;
     if (t0 - this.displayAt > 50 && this.lastDisplays) { this.post({ type: "displays", values: this.lastDisplays }); this.displayAt = t0; }
+    if (this.crossings.length && t0 - this.crossedAt > 20) { this.post({ type: "crossing", values: this.crossed() }); this.crossedAt = t0; }
     if (ran) this.schedule();
     else if (this.paced && this.due.size) {
       const next = Math.min(...this.due.values()) - performance.now();

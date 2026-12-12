@@ -4,7 +4,7 @@
 //   MessagePorts the page hands it.
 // - "draw": a screen's texel and phosphor laws (scope_core.js), chasing
 //   whatever landings arrive, as the scope page's draw worker does.
-import { canvasSteps, loadKinds } from "./bench_core.js";
+import { canvasPackage, canvasSteps, crossingsFrom, loadKinds } from "./bench_core.js";
 import { Host } from "./bench_host.js";
 
 const PASS_MS = 40;
@@ -60,11 +60,13 @@ onmessage = ({ data: m }) => {
 
 async function init(m) {
   role = m.role;
-  const pkg = await fetch("bench.json").then(r => r.json());
+  // a host runs its machines on one canvas: the bench's, or another (the rack's power, m.canvas)
+  const pkg = canvasPackage(await fetch("bench.json").then(r => r.json()), m.canvas || "bench");
   canvasSteps(pkg, await fetch(pkg.kpn.canvas).then(r => r.text()));
   if (role === "host") {
     const keys = [...new Set(pkg.steps.filter(s => m.placements.includes(s.placement)).map(s => s.key))];
-    host = new Host(pkg, await loadKinds(pkg, bytes, keys), m.placements, m.rate, { post: msg => postMessage(msg) });
+    host = new Host(pkg, await loadKinds(pkg, bytes, keys), m.placements, m.rate,
+      { post: msg => postMessage(msg), crossings: crossingsFrom(pkg, m.canvas || "bench") });
     for (const [name, v] of Object.entries(m.settings)) set(name, v);
     postMessage({ type: "ready", role, placements: m.placements });
     report();

@@ -365,10 +365,21 @@ function drawMap() {
   }
 }
 
+// /browse is dev_ui only: the page ships "Back to home" (no script, no capability, no 403) and offers browse to dev_ui holders.
+function leaveBrowse() {
+  const back = document.getElementById("back");
+  if (back) { back.href = "/"; back.textContent = "Back to home"; }
+}
+
+function offerBrowse() {
+  const back = document.getElementById("back");
+  if (back) { back.href = "/browse"; back.textContent = "Back to browse"; }
+}
+
 function explain(res, what) {
   if (res.status === 501) return what + ": not supported by this host";
   if (res.status === 503) return (res.body && res.body.error) || "the console is unreachable";
-  if (res.status === 403) return "this page needs the dev_ui capability";
+  if (res.status === 403) { leaveBrowse(); return "this page needs the dev_ui capability"; }
   return what + ": " + ((res.body && res.body.error) || "failed (" + res.status + ")");
 }
 
@@ -539,6 +550,7 @@ async function setupWalk() {
   const who = res.status === 200 && res.body ? res.body : null;
   state.canEdit = !!(who && (who.capabilities || []).includes("nodus_edit"));
   if (!who || !(who.capabilities || []).includes("dev_ui")) return;
+  offerBrowse();
   $("walk").hidden = false;
   if (!who.signed_in) { $("walknote").hidden = false; return; }
   $("walkbar").hidden = false;

@@ -34,12 +34,16 @@ from typing import Any, Mapping, Sequence
 
 from .abstract_ui import AbstractUI, AbstractUIPacket, javascript_with_system_root
 from .abstract_ui_actions import system_action_mezzanine_model
+from .machine_document import MACHINE_DOCUMENT_RULES_JS
 
 MACHINE_PAGE_SCHEMA = "abstract-ui-machine-page-v0"
 
 #: region roles a page draws, and the interaction each interactive one declares
 _INTERACTIONS = {"media": "load", "connector": "patch", "jack": "patch"}
-_ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media", "driver"}
+_ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media", "driver",
+          "door", "door-handle",
+          # drawn by baked textures (state as baked texture laws): a page places them, no action
+          "meter", "indicator", "digit-slot", "annunciator"}
 
 
 def _placement(identity: str) -> str:
@@ -69,6 +73,12 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
             kind = "select" if region.get("control_positions") else "adjust"
         elif role == "media":
             destination, kind = _setting_name(placement, region["setting"]), "load"
+        elif role in ("door", "door-handle"):
+            # a cabinet door, its cabinet's setting (closed 1, open 0): closed, it
+            # covers its region (darkened, the cables behind it sealed) and nothing
+            # under it takes an action; a click on it opens it, and the open
+            # door's pull closes it
+            destination, kind = _setting_name(placement, region["setting"]), "door"
         elif role in _INTERACTIONS:
             destination, kind = region["id"], _INTERACTIONS[role]
         else:
@@ -90,6 +100,43 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
     return nodes
 
 
+def machine_page_model(bench: Mapping[str, Any], views: Sequence[Mapping[str, Any]], *,
+                       runtime: str | None = None) -> dict[str, Any]:
+    """The page model of a bench: what the web page embeds and the machine
+    document (machine_document.py) is arranged from, so both backends read
+    the same nodes."""
+    identity = str(bench["identity"])
+    root = f"machine-page:{identity}"
+    settings = dict(bench["settings"])
+    view_data = []
+    for view in views:
+        name = str(view["name"])
+        view_data.append({"identity": f"{root}/view/{name}", "name": name,
+                          "image": str(view["image"]), "width": int(view["width"]),
+                          "height": int(view["height"]), "scroll": bool(view.get("scroll")),
+                          "nodes": machine_page_nodes(view, settings)})
+    sockets = {n["id"] for v in view_data for n in v["nodes"] if n["role"] in ("connector", "jack")}
+    for cable in bench.get("cables", ()):
+        if cable.get("rides"):
+            # a law wire an electrical cord carries between two parts' law ports (a power cord's supply and
+            # admittance): in the wiring, not drawn; the cord it rides is the thing in the picture
+            continue
+        for end in (cable["from"], cable["to"]):
+            if end not in sockets:
+                raise KeyError(f"cable {cable['identity']!r} ends on {end!r}, no socket in any view")
+    return {
+        "schema": MACHINE_PAGE_SCHEMA,
+        "identity": root,
+        "label": str(bench.get("label", identity)),
+        "instances": dict(bench.get("instances", {})),
+        "settings": settings,
+        "cables": [dict(c) for c in bench.get("cables", ())],
+        "views": view_data,
+        "action_mezzanine": system_action_mezzanine_model(root),
+        **({"runtime": str(runtime)} if runtime else {}),
+    }
+
+
 def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, Any]], *,
                          title: str | None = None, runtime: str | None = None) -> AbstractUI:
     """The AbstractUI object for a bench: `bench` = {identity, label,
@@ -102,32 +149,8 @@ def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, 
     each function in `listeners` after the bench state takes it; a loaded
     medium's file is `media.get(destination)`; the runtime may write live
     values into `bench.settings` and call `present()`."""
-    identity = str(bench["identity"])
-    root = f"machine-page:{identity}"
-    settings = dict(bench["settings"])
-    view_data = []
-    for view in views:
-        name = str(view["name"])
-        view_data.append({"identity": f"{root}/view/{name}", "name": name,
-                          "image": str(view["image"]), "width": int(view["width"]),
-                          "height": int(view["height"]),
-                          "nodes": machine_page_nodes(view, settings)})
-    sockets = {n["id"] for v in view_data for n in v["nodes"] if n["role"] in ("connector", "jack")}
-    for cable in bench.get("cables", ()):
-        for end in (cable["from"], cable["to"]):
-            if end not in sockets:
-                raise KeyError(f"cable {cable['identity']!r} ends on {end!r}, no socket in any view")
-    model = {
-        "schema": MACHINE_PAGE_SCHEMA,
-        "identity": root,
-        "label": str(bench.get("label", identity)),
-        "instances": dict(bench.get("instances", {})),
-        "settings": settings,
-        "cables": [dict(c) for c in bench.get("cables", ())],
-        "views": view_data,
-        "action_mezzanine": system_action_mezzanine_model(root),
-        **({"runtime": str(runtime)} if runtime else {}),
-    }
+    model = machine_page_model(bench, views, runtime=runtime)
+    root = model["identity"]
     model_json = json.dumps(model, separators=(",", ":")).replace("</", "<\\/")
     prefix = f"{root}:machine-page"
     packets = (
@@ -136,7 +159,7 @@ def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, 
                          (f"{prefix}:html",)),
         AbstractUIPacket(f"{prefix}:model", "json", model_json, "application/json", "model"),
         AbstractUIPacket(f"{prefix}:script", "javascript",
-                         javascript_with_system_root(MACHINE_PAGE_JAVASCRIPT,
+                         javascript_with_system_root(MACHINE_DOCUMENT_RULES_JS + MACHINE_PAGE_JAVASCRIPT,
                                                      timer_identity=f"{root}/timer"),
                          "text/javascript", "behavior", (f"{prefix}:html", f"{prefix}:model")),
     )
@@ -144,11 +167,14 @@ def project_machine_page(bench: Mapping[str, Any], views: Sequence[Mapping[str, 
 
 
 MACHINE_PAGE_HTML = """<main class="machine-page" data-machine-page>
-  <header class="mp-bar"><h1 data-mp-title></h1><nav class="mp-tabs" data-mp-tabs></nav>
+  <header class="mp-bar"><h1 data-mp-title title="diagnostics (`)"></h1><nav class="mp-tabs" data-mp-tabs></nav>
     <span class="mp-status" data-mp-status></span></header>
   <div class="mp-body">
     <section class="mp-stage" data-mp-stage></section>
-    <aside class="mp-side">
+    <div class="mp-zoom" data-mp-zoom hidden aria-hidden="true"></div>
+    <aside class="mp-side" data-mp-diagnostics hidden>
+      <section class="mp-figures" data-mp-figures></section>
+      <details class="mp-errors" data-mp-errors-box hidden open><summary>Errors <span data-mp-error-count></span></summary><ol data-mp-errors></ol></details>
       <section class="mp-inspect" data-mp-inspect><p>Point at a control, socket or drive.</p></section>
       <details class="mp-cables" open><summary>Cables</summary><ol data-mp-cables></ol></details>
       <details class="mp-actions"><summary>Registered actions</summary><div data-mp-actions></div></details>
@@ -166,7 +192,9 @@ MACHINE_PAGE_CSS = """
 .mp-tabs button[aria-pressed=true]{background:var(--mp-accent);color:#1d1b18;border-color:var(--mp-accent)}
 .mp-body{display:flex;gap:16px;padding:16px;align-items:flex-start}
 .mp-stage{flex:1 1 auto;min-width:0}.mp-view{position:relative;max-width:100%;margin:0 auto}
-.mp-view[hidden]{display:none}.mp-view img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
+.mp-view[hidden]{display:none}
+.mp-scroller{max-height:calc(100vh - 96px);overflow-y:auto;overscroll-behavior:contain}
+.mp-scroller:has(> .mp-view[hidden]){display:none}.mp-scroller > .mp-view{max-width:none!important}.mp-view img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
 .mp-layer{position:absolute;inset:0}.mp-layer svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
 .mp-node{position:absolute;border-radius:4px;outline:none;container-type:size}
 .mp-node[data-interaction]{cursor:pointer}.mp-node[data-interaction]:hover,.mp-node[data-interaction]:focus-visible{box-shadow:0 0 0 2px var(--mp-accent)}
@@ -196,8 +224,20 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-role=driver]{border-radius:50%;pointer-events:none;box-shadow:0 0 0 1px rgba(255,210,79,.0);transition:transform 40ms linear}
 .mp-node[data-role=driver] .mp-audio{position:absolute;right:-4%;top:-4%;font:700 max(10px,9cqh)/1 system-ui,sans-serif;color:#141414;
   background:var(--mp-out);border-radius:999px;padding:.25em .5em}
+.mp-node[data-role=door]{z-index:3;border-radius:2px;background:rgba(8,10,12,.62);
+  -webkit-backdrop-filter:brightness(.55) saturate(.6);backdrop-filter:brightness(.55) saturate(.6);transition:opacity .35s}
+.mp-node[data-role=door].open{opacity:0;pointer-events:none}.mp-node[data-role=door-handle]{z-index:4}
+.mp-node[data-role=door-handle][hidden]{display:none}
 .mp-switch{position:absolute;left:50%;top:50%;width:3px;height:42%;background:var(--mp-accent);transform-origin:50% 100%;border-radius:2px;pointer-events:none}
-.mp-side{flex:0 0 300px;display:flex;flex-direction:column;gap:12px;position:sticky;top:12px}
+.mp-bar h1{cursor:pointer}
+.mp-zoom{position:fixed;bottom:12px;right:12px;width:min(24vw,280px);aspect-ratio:4/3;overflow:hidden;z-index:15;pointer-events:none;
+  border-radius:10px;border:2px solid var(--mp-accent);background:#141414;box-shadow:0 6px 18px rgba(0,0,0,.6)}
+.mp-zoom.left{right:auto;left:12px}.mp-zoom[hidden]{display:none}
+.mp-zoom .mp-view{position:absolute;margin:0}
+.mp-side{position:fixed;right:12px;top:56px;bottom:12px;width:300px;overflow:auto;z-index:20;display:flex;flex-direction:column;gap:12px;
+  background:rgba(38,35,31,.94);border-radius:8px;padding:8px}
+.mp-side[hidden]{display:none}.mp-figures{font-size:12px;color:#b9b0a2}
+.mp-errors{font:11px/1.35 ui-monospace,monospace;color:#ff9b8a}.mp-errors[hidden]{display:none}.mp-errors li{white-space:pre-wrap;word-break:break-word;margin:0 0 6px}
 .mp-side section,.mp-side details{background:#26231f;border:1px solid #3a352e;border-radius:8px;padding:10px 12px}
 .mp-inspect h2{font-size:14px;margin:0 0 6px}.mp-inspect dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:0;font-size:12px}
 .mp-inspect dt{color:#a39a8b}.mp-inspect dd{margin:0;word-break:break-all}
@@ -207,7 +247,7 @@ MACHINE_PAGE_CSS = """
 .action-edge-row.recent{background:rgba(255,179,64,.25)}.edge-count{color:#a39a8b}
 .mp-cable-tag{font:600 13px system-ui,sans-serif;fill:#ffd24f;paint-order:stroke;stroke:#141414;stroke-width:3px}
 .mp-cable{fill:none;stroke-linecap:round;stroke-width:5;stroke:#141414}.mp-cable-core{fill:none;stroke-width:1.5;stroke-linecap:round;opacity:.9}
-@media (max-width:900px){.mp-body{flex-direction:column}.mp-side{flex-basis:auto;position:static;width:100%}}
+@media (max-width:900px){.mp-side{left:12px;width:auto}}
 """
 
 MACHINE_PAGE_JAVASCRIPT = r"""
@@ -222,54 +262,11 @@ const bench = {
   cables: model.cables.map(c => ({...c})),
   view: model.views[0]?.identity,
   pending: null,
+  doors: Object.fromEntries(model.views.flatMap(v => v.nodes).filter(n => n.role === "door").map(n => [n.id, n.interaction.destination])),
   quantum: {},          // the finest step among the controls sharing a setting: carry is plain arithmetic on it
   limits: {},
-  apply(action) {
-    const p = action.parameters || {};
-    if (action.type === "adjust") {
-      const node = nodes.get(action.source), step = node.control_step ?? 1, v = Number(this.settings[action.destination]);
-      let next = node.control_multiplicative ? v * Math.pow(step, p.delta) : v + step * p.delta;
-      const q = this.quantum[action.destination];
-      if (!node.control_multiplicative && q) next = Math.round(next / q) * q;
-      const [lo, hi] = this.limits[action.destination] || [-Infinity, Infinity];
-      this.settings[action.destination] = Math.min(hi, Math.max(lo, Number(next.toPrecision(12))));
-    } else if (action.type === "select") {
-      const node = nodes.get(action.source), n = node.control_positions.length;
-      const at = Math.round(Number(this.settings[action.destination]) || 0);
-      this.settings[action.destination] = p.cycle ? (at + 1) % n : Math.min(n - 1, Math.max(0, at + p.delta));
-    } else if (action.type === "load") {
-      this.settings[action.destination] = {...p};
-    } else if (action.type === "show") {
-      this.view = action.destination;
-    } else if (action.type === "patch") {
-      const socket = action.destination, cable = this.cables.find(c => c.from === socket || c.to === socket);
-      if (!this.pending) {
-        if (cable) { this.cables.splice(this.cables.indexOf(cable), 1); }   // unplug
-        else this.pending = socket;
-      } else if (this.pending === socket) {
-        this.pending = null;
-      } else if (cable) {
-        status(`${nodes.get(socket).label || socket} already has a cable`);
-        this.pending = null;
-      } else {
-        const a = nodes.get(this.pending), b = nodes.get(socket), ok = canPatch(a, b);
-        if (ok === true) {
-          const [from, to] = a.flow === "in" ? [b, a] : [a, b];
-          this.cables.push({identity: `patch_${this.cables.length + 1}_${Date.now() % 100000}`, from: from.id, to: to.id, carries: from.carries});
-        } else status(ok);
-        this.pending = null;
-      }
-    }
-  }
+  apply(action) { applyMachineAction(this, id => nodes.get(id), action, status); }
 };
-function canPatch(a, b) {
-  const ground = n => n.carries === "ground";
-  if (ground(a) || ground(b)) return ground(a) && ground(b) ? true : "ground posts join only ground posts";
-  if (a.connector !== b.connector) return `${a.connector} does not mate with ${b.connector}`;
-  const flow = n => n.role === "jack" ? "in" : n.flow;
-  if (flow(a) === flow(b)) return `both are ${flow(a) || "unmarked"}: a cable runs from an output to an input`;
-  return true;
-}
 
 // ---- action-edge table, clocked by the system timer
 const actionEdges = {
@@ -314,26 +311,27 @@ function issue(source, type, destination, parameters) {
 }
 
 // ---- projection: one layer of nodes over each photograph
-const nodes = new Map(), elements = new Map();
+const nodes = new Map(), elements = new Map(), zoomElements = new Map();
 $("[data-mp-title]").textContent = model.label;
-for (const view of model.views) {
-  const tab = el("button", null, view.name); tab.dataset.identity = view.identity;
-  tab.dataset.interaction = "show"; tab.dataset.destination = view.identity;
-  actionEdges.register(view.identity, "show", view.identity);
-  $("[data-mp-tabs]").append(tab);
+const pct = (v, total) => `${(100 * v / total).toFixed(4)}%`;
+// One view's photograph and its layer of nodes. The stage's copy is the interactive one; the zoom panel's copy
+// (live: present() paints both) is a picture only, so it carries no identity, interaction or focus.
+function project(view, into, live) {
   const frame = el("div", "mp-view"); frame.dataset.view = view.identity;
-  frame.style.aspectRatio = `${view.width} / ${view.height}`; frame.style.maxWidth = `${view.width}px`;
-  const img = el("img"); img.src = view.image; img.alt = `${model.label}, ${view.name}`;
+  frame.style.aspectRatio = `${view.width} / ${view.height}`; frame.style.maxWidth = live ? `${view.width}px` : "none";
+  const img = el("img"); img.src = view.image; img.alt = live ? `${model.label}, ${view.name}` : "";
   const layer = el("div", "mp-layer");
   layer.append(document.createElementNS("http://www.w3.org/2000/svg", "svg"));
   layer.firstChild.setAttribute("viewBox", `0 0 ${view.width} ${view.height}`);
   frame.append(img, layer);
-  $("[data-mp-stage]").append(frame);
-  const pct = (v, total) => `${(100 * v / total).toFixed(4)}%`;
+  if (view.scroll && live) {          // a rack's interior: at the stage's width, scrolled through its height
+    const scroller = el("div", "mp-scroller"); scroller.append(frame); into.append(scroller);
+  } else into.append(frame);
+  const doors = [];   // drawn over everything else: the cables and the nodes behind a closed door
   for (const node of view.nodes) {
     if (node.role === "pointer") continue;            // the photograph's own pointer; a switch's position is drawn on its knob
-    nodes.set(node.id, {...node, view: view.identity});
-    const e = el("div", "mp-node"); e.dataset.identity = node.id; e.dataset.role = node.role;
+    if (live) nodes.set(node.id, {...node, view: view.identity});
+    const e = el("div", "mp-node"); e.dataset.role = node.role;
     const [x0, y0, x1, y1] = node.box;
     Object.assign(e.style, {left: pct(x0, view.width), top: pct(y0, view.height), width: pct(x1 - x0, view.width), height: pct(y1 - y0, view.height)});
     if (node.flow) e.dataset.flow = node.flow; if (node.carries) e.dataset.carries = node.carries;
@@ -345,27 +343,33 @@ for (const view of model.views) {
       const cells = node.integer_digits + node.decimal_digits + 1 + 2, aspect = (x1 - x0) / (y1 - y0);
       e.style.setProperty("--mp-fit", String(Math.min(0.62, 0.84 * aspect / (cells * 0.62))));
     }
-    if (node.interaction) {
-      e.dataset.interaction = node.interaction.type; e.dataset.destination = node.interaction.destination;
-      e.tabIndex = 0; e.setAttribute("aria-label", node.label || node.id);
-      actionEdges.register(node.id, node.interaction.type, node.interaction.destination);
+    if (live) {
+      e.dataset.identity = node.id;
+      if (node.interaction) {
+        e.dataset.interaction = node.interaction.type; e.dataset.destination = node.interaction.destination;
+        e.tabIndex = 0; e.setAttribute("aria-label", node.label || node.id);
+        actionEdges.register(node.id, node.interaction.type, node.interaction.destination);
+      }
     }
     if (node.role === "control" && node.control_positions) e.append(el("i", "mp-switch"));
     if (node.role === "media") e.append(el("span", "mp-medium"));
-    if (node.role === "screen") e.append(el("canvas"));
+    if (node.role === "screen" && live) e.append(el("canvas"));   // the zoom shows the photograph's screen
     if (node.role === "driver" && node.audio) e.append(el("span", "mp-audio", `♪ ${node.audio.channel === "left" ? "L" : "R"}`));
-    layer.append(e); elements.set(node.id, e);
+    if (node.role === "door") doors.push(e); else layer.append(e);
+    (live ? elements : zoomElements).set(node.id, e);
   }
+  layer.append(...doors);
+  return frame;
 }
-for (const node of nodes.values()) {
-  const d = node.interaction?.destination;
-  if (node.interaction?.type === "adjust" && !node.control_multiplicative)
-    bench.quantum[d] = Math.min(bench.quantum[d] ?? Infinity, node.control_step ?? 1);
-  if (node.role === "readout") {
-    const top = Math.pow(10, node.integer_digits) - Math.pow(10, -node.decimal_digits);
-    bench.limits[node.destination] = [0, top];
-  }
+for (const view of model.views) {
+  const tab = el("button", null, view.name); tab.dataset.identity = view.identity;
+  tab.dataset.interaction = "show"; tab.dataset.destination = view.identity;
+  actionEdges.register(view.identity, "show", view.identity);
+  $("[data-mp-tabs]").append(tab);
+  project(view, $("[data-mp-stage]"), true);
+  project(view, $("[data-mp-zoom]"), false);
 }
+Object.assign(bench, machineQuantumAndLimits([...nodes.values()]));
 actionEdges.bind($("[data-mp-actions]"));
 
 // ---- presentation, from bench state
@@ -373,8 +377,9 @@ const fmt = v => typeof v === "number" ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1
 function present() {
   document.querySelectorAll(".mp-view").forEach(v => v.hidden = v.dataset.view !== bench.view);
   document.querySelectorAll("[data-mp-tabs] button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.destination === bench.view)));
-  for (const [id, node] of nodes) {
-    const e = elements.get(id), d = node.interaction?.destination;
+  for (const [id, node] of nodes) for (const [e, live] of [[elements.get(id), true], [zoomElements.get(id), false]]) {
+    if (!e) continue;
+    const d = node.interaction?.destination;
     if (node.role === "readout") {
       const v = Number(bench.settings[node.destination]);
       e.replaceChildren(el("span", null, v.toFixed(node.decimal_digits).padStart(node.integer_digits + node.decimal_digits + 1, " ")), el("small", null, node.unit));
@@ -393,8 +398,12 @@ function present() {
       const value = of.interaction && of.interaction.type !== "patch" ? bench.settings[of.interaction.destination] : null;
       const text = of.control_positions ? `${of.label} · ${of.control_positions[Math.round(Number(value) || 0)]}` : (of.label || "");
       e.replaceChildren(el("span", null, text));
-      const control = elements.get(of.id);
+      const control = live && elements.get(of.id);
       if (control && value != null && typeof value !== "object") control.title = `${of.label}: ${fmt(value)}`;
+    } else if (node.role === "door") {
+      e.classList.toggle("open", Number(bench.settings[node.interaction.destination]) === 0);
+    } else if (node.role === "door-handle") {
+      e.hidden = Number(bench.settings[node.interaction.destination]) !== 0;
     } else if (node.role === "connector" || node.role === "jack") {
       e.classList.toggle("plugged", bench.cables.some(c => c.from === id || c.to === id));
       e.classList.toggle("patch-pending", bench.pending === id);
@@ -411,8 +420,7 @@ function present() {
 }
 const centre = node => [(node.box[0] + node.box[2]) / 2, (node.box[1] + node.box[3]) / 2];
 function drawCables() {
-  for (const view of model.views) {
-    const svg = document.querySelector(`.mp-view[data-view="${CSS.escape(view.identity)}"] svg`);
+  for (const view of model.views) for (const svg of document.querySelectorAll(`.mp-view[data-view="${CSS.escape(view.identity)}"] svg`)) {
     svg.replaceChildren();
     for (const c of bench.cables) {
       const a = nodes.get(c.from), b = nodes.get(c.to);
@@ -470,6 +478,21 @@ function inspect(id) {
   box.replaceChildren(el("h2", null, node.label || node.id.split("/").pop()), dl);
 }
 function status(text) { $("[data-mp-status]").textContent = text; }
+// the diagnostic overlay: off until ` (or a click on the bench's title) turns it on; the desktop shell's is the same
+function diagnose(text) { $("[data-mp-figures]").textContent = text; }
+// every error the page or its workers raise, newest first, kept in the diagnostics (any browser, no developer tools)
+const errors = [];
+function problem(source, error) {
+  const text = String(error?.stack || error?.message || error).split("\n").slice(0, 4).join("\n");
+  errors.unshift(`${new Date().toLocaleTimeString()} ${source}: ${text}`); errors.length = Math.min(errors.length, 30);
+  const list = $("[data-mp-errors]"); list.replaceChildren(...errors.map(e => Object.assign(document.createElement("li"), {textContent: e})));
+  $("[data-mp-errors-box]").hidden = false; $("[data-mp-error-count]").textContent = `(${errors.length})`;
+}
+addEventListener("error", e => problem("page", e.error || `${e.message} (${e.filename}:${e.lineno})`));
+addEventListener("unhandledrejection", e => problem("page", e.reason));
+const toggleDiagnostics = () => { const d = $("[data-mp-diagnostics]"); d.hidden = !d.hidden; };
+$("[data-mp-title]").addEventListener("click", toggleDiagnostics);
+document.addEventListener("keydown", event => { if (event.key === "`") toggleDiagnostics(); });
 
 // ---- the one event host: input mechanics resolve to (interaction, destination)
 const root = $("[data-machine-page]");
@@ -486,13 +509,47 @@ root.addEventListener("pointermove", event => {
   const steps = Math.trunc((drag.y - event.clientY) / 6);
   if (steps) { drag.y -= steps * 6; issue(drag.id, "adjust", nodes.get(drag.id).interaction.destination, {delta: steps}); }
 });
-const release = event => { if (drag && event.pointerId === drag.pointer) drag = null; };
+const release = event => { if (drag && event.pointerId === drag.pointer) { drag = null; zoomOff(); } };
 for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) root.addEventListener(type, release);
 root.addEventListener("wheel", event => {
   const t = target(event); if (!t || !["adjust", "select"].includes(t.dataset.interaction)) return;
   event.preventDefault();
   issue(t.dataset.identity, t.dataset.interaction, t.dataset.destination, {delta: (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 10 : 1)});
 }, {passive: false});
+// ---- the zoom: while a control is in use (hovered, focused, turned or its pad open), a large live copy of its view
+// framed on the control and its label, in the corner away from it. Its picture is the view's photograph (a copy
+// blit); the zoom panel's layer is the same projection, painted by present().
+const zoom = $("[data-mp-zoom]");
+let zoomedId = null, zoomHide = null;
+function zoomTo(id) {
+  const node = nodes.get(id); if (!node || !node.interaction || node.interaction.type === "show") return;
+  clearTimeout(zoomHide); zoomHide = null;
+  const view = model.views.find(v => v.identity === node.view);
+  // the control and whatever names or shows its state (its label, its switch pointer)
+  let [x0, y0, x1, y1] = node.box;
+  for (const other of nodes.values()) if (other.of === id && other.view === node.view) {
+    x0 = Math.min(x0, other.box[0]); y0 = Math.min(y0, other.box[1]); x1 = Math.max(x1, other.box[2]); y1 = Math.max(y1, other.box[3]);
+  }
+  zoom.hidden = false;
+  zoom.classList.toggle("left", (x0 + x1) / 2 > view.width / 2);
+  const W = zoom.clientWidth, H = zoom.clientHeight;
+  const rw = Math.max(x1 - x0, 1) * 1.8, rh = Math.max(y1 - y0, 1) * 1.8;   // a margin of the panel around them
+  const k = Math.min(W / rw, H / rh), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  for (const frame of zoom.querySelectorAll(".mp-view")) {
+    frame.hidden = frame.dataset.view !== view.identity;
+    if (frame.hidden) continue;
+    Object.assign(frame.style, {width: `${view.width * k}px`, left: `${W / 2 - cx * k}px`, top: `${H / 2 - cy * k}px`});
+  }
+  zoomedId = id;
+}
+function zoomOff(wait = 1200) {
+  clearTimeout(zoomHide);
+  zoomHide = setTimeout(() => { if (!drag && !padFor) { zoom.hidden = true; zoomedId = null; } }, wait);
+}
+root.addEventListener("pointerover", event => { const t = target(event); if (t) zoomTo(t.dataset.identity); });
+root.addEventListener("pointerout", event => { if (target(event)) zoomOff(); });   // the next control's pointerover keeps it
+root.addEventListener("focusin", event => { const t = target(event); if (t) zoomTo(t.dataset.identity); });
+root.addEventListener("focusout", () => zoomOff());
 // ---- the turn pad: a tapped dial gets four buttons over it (fast left,
 // left, right, fast right; held, each repeats), where dragging a small dial
 // with a finger is unreliable
@@ -515,6 +572,7 @@ pad.addEventListener("pointerdown", event => {
 for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) pad.addEventListener(type, stopRepeat);
 pad.addEventListener("click", event => event.stopPropagation());
 function showPad(t) {
+  zoomTo(t.dataset.identity);
   padFor?.classList.remove("turning");
   padFor = t; t.classList.add("turning"); t.parentElement.append(pad); pad.hidden = false;
   inspect(t.dataset.identity);
@@ -529,7 +587,7 @@ function showPad(t) {
   const r = pad.getBoundingClientRect();
   pad.style.marginLeft = `${Math.max(frame.left - r.left, 0) + Math.min(frame.right - r.right, 0)}px`;
 }
-function hidePad() { padFor?.classList.remove("turning"); padFor = null; pad.hidden = true; stopRepeat(); }
+function hidePad() { padFor?.classList.remove("turning"); padFor = null; pad.hidden = true; stopRepeat(); zoomOff(); }
 document.addEventListener("keydown", event => { if (event.key === "Escape") hidePad(); });
 root.addEventListener("click", event => {
   const t = target(event);
@@ -539,7 +597,7 @@ root.addEventListener("click", event => {
   if (type === "adjust" || type === "select") showPad(t);
   if (type === "show") hidePad();
   if (type === "select") issue(id, type, destination, {cycle: true});
-  else if (type === "patch" || type === "show") issue(id, type, destination, {});
+  else if (type === "patch" || type === "show" || type === "door") issue(id, type, destination, {});
   else if (type === "load") pickMedium(id, destination);
 });
 root.addEventListener("keydown", event => {
@@ -559,10 +617,10 @@ function pickMedium(id, destination) {
   input.click();
 }
 // ---- the page as a runtime sees it (model.runtime: an ES module's attach(page))
-const page = {model, bench, nodes, present, status, media: new Map(), listeners: []};
+const page = {model, bench, nodes, present, status, diagnose, problem, media: new Map(), listeners: []};
 present();
-if (model.runtime) import(new URL(model.runtime, document.baseURI).href).then(m => m.attach(page)).catch(err => status(`runtime: ${err.message}`));
-status(`${nodes.size} regions · ${Object.keys(bench.settings).length} settings · ${bench.cables.length} cables`);
+if (model.runtime) import(new URL(model.runtime, document.baseURI).href).then(m => m.attach(page)).catch(err => { problem("runtime", err); status(`runtime: ${err.message}`); });
+diagnose(`${nodes.size} regions · ${Object.keys(bench.settings).length} settings · ${bench.cables.length} cables`);
 """
 
 __all__ = ["MACHINE_PAGE_SCHEMA", "machine_page_nodes", "project_machine_page"]

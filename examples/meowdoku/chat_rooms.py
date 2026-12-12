@@ -787,8 +787,11 @@ def http_route(self, path, method, *, accounts_db, connections=None, notify=None
                 return self._json({"error": "an admin removes a message"}, 403)
             return self._json({"message": remove(db, body.get("id"), admin=principal.username)})
         if path == "/api/chat/rooms":
-            fields = {k: body[k] for k in ("room", "title", "about", "stage", "write") if k in body}
-            return self._json({"settings": create(db, **me, username=principal.username, **fields)})
+            # room and title are required: pass them always, so a body without them is create()'s 400, not a TypeError
+            # that drops the connection with no answer (ticket 6984667b sweep).
+            fields = {k: body[k] for k in ("about", "stage", "write") if k in body}
+            return self._json({"settings": create(db, **me, username=principal.username, room=body.get("room"),
+                                                  title=body.get("title"), **fields)})
         if room and not rest:
             from meowdoku import mentions
             if body.get("sticker") is not None and photo_owned is None:

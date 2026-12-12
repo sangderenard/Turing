@@ -82,8 +82,13 @@ def generate_variants(
     max_width: int,
     max_height: int,
     level: int,
+    baseline: bool = False,
 ) -> List[np.ndarray]:
-    """Generate bitmap variants for each character at a complexity level."""
+    """Generate bitmap variants for each character at a complexity level.
+
+    Each glyph is centred in its cell, which suits the classifier; ``baseline=True`` instead draws every glyph from
+    the same origin at the cell's top, so a row of cells reads as text on one baseline (the font's ascent below the
+    cell's top), still centred across."""
     char_bitmasks: List[np.ndarray] = []
     bg_colors = [0]
     text_colors = [255]
@@ -100,7 +105,7 @@ def generate_variants(
         for font in fonts:
             (width, height), (off_x, off_y) = font.font.getsize(char)
             x_pos = (max_width - width) // 2
-            y_pos = (max_height - (height + off_y)) // 2
+            y_pos = 0 if baseline else (max_height - (height + off_y)) // 2
             for bg, fg in zip(bg_colors, text_colors):
                 img = Image.new("L", (max_width, max_height), color=bg)
                 ImageDraw.Draw(img).text((x_pos, y_pos), char, font=font, fill=fg)
@@ -148,8 +153,9 @@ def obtain_charset(
     font_size: int,
     complexity_level: int = 0,
     preset_charset: str | None = None,
+    baseline: bool = False,
 ) -> Tuple[List[ImageFont.FreeTypeFont], str, List[np.ndarray], int, int]:
-    """Build charset and variants using provided fonts."""
+    """Build charset and variants using provided fonts (``baseline``: see ``generate_variants``)."""
     charset = preset_charset or list_printable_characters(font_files[0], font_size)
     max_w = 0
     max_h = 0
@@ -161,7 +167,7 @@ def obtain_charset(
             max_w = max(max_w, w)
             max_h = max(max_h, h + abs(off_y))
         fonts.append(font)
-    bitmasks = generate_variants(charset, fonts, max_w, max_h, complexity_level)
+    bitmasks = generate_variants(charset, fonts, max_w, max_h, complexity_level, baseline)
     return fonts, charset, bitmasks, max_w, max_h
 
 

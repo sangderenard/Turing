@@ -150,6 +150,22 @@ meter, screen and drive in the picture's pixels, with the way each faces).
 A view is target-neutral: the web lowers it to HTML over the picture; a GL
 host draws the picture as a texture and the regions as hit areas and overlays.
 
+**The zoom.** While a control is in use (dragged, its turn pad open, hovered
+or focused) both hosts show a small live copy of its view tucked into the
+bottom corner away from it (a quarter of the width, at most 280 points), framed on the control and the shaders that name or show
+its state (its label, its switch pointer), with a margin of 0.8 of that box.
+The copy is the same projection at the zoom's scale: the web page projects
+each view twice and `present()` paints both; the shell calls `draw_view` with
+the zoom's fit, clipped to the panel. It stays 1.2 s after the control is
+let go. Its picture is the view's photograph (a copy blit), so it is no
+sharper than that photograph. A sharper picture is a Studio crop of the same
+camera at a higher sensor scale: the headless Phong render's `sensor_window`
+at an integer upscale, stored as patches in the
+`turing.studio-phong-animation-regions.v1` form the incandescent meter's
+keys use (`examples/meowdoku/studio_phong_bake.py`), one patch per control
+group, so a zoom tier composites exactly as the meter's keyed patches do.
+That tier is not baked yet.
+
 ### 1.4 IO (what a host must supply)
 
 Requests in `shell_io` vocabulary (`ShellIOCapability`), each with the

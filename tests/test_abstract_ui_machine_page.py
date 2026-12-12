@@ -43,6 +43,10 @@ def test_a_cable_must_end_on_a_socket_in_some_view():
     bad = {**BENCH, "cables": [{"identity": "c", "from": "gen/tone.output", "to": "nowhere", "carries": "x"}]}
     with pytest.raises(KeyError):
         project_machine_page(bad, [VIEW])
+    # a law wire a cord carries (its ends are law ports, not sockets) is wiring, not drawn
+    ridden = {**BENCH, "cables": [{"identity": "cord#supply", "from": "strip.outlet_0#supply",
+                                   "to": "gen/tone.power_inlet#supply", "carries": "v", "rides": "cord"}]}
+    project_machine_page(ridden, [VIEW])
 
 
 def test_document_carries_the_model_and_system_root():
