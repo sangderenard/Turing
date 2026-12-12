@@ -614,6 +614,89 @@ def _post_reserved_storage_claim(
     return claim_cell
 
 
+def _post_unread_span_field_type_abi(
+    function: Any, value_id: Any, record: Any, parameter_name: Any,
+    field_name: Any, field: Any, demand_cell: Any, *, stage: Any,
+) -> Any:
+    """Give a minted, unread span field of a declared record its type entry.
+
+    Program: ``root(v, m, x)`` passing the contract record ``m`` (``Metrics``)
+    whole to ``elimit(metrics, fraction)``.  Wrong record: ``root`` reads no
+    field itself, so ``materialize_parameter_record_abi`` minted the
+    ``pub_exchange_time`` slot NOVEL from the record's contract demand; the
+    linked ABI settlement only types graph-node field reads, so the minted
+    slot's ``ssa_value`` row cited no VALUE_TYPE_ABI cell and the call's
+    input check refused ``missing_unique_span_abi``.  Rule: the slot's type
+    entry is the declared field itself -- one span arm with the field's
+    dtype, rank and declared extent (``(-1,)``-per-axis when the field is
+    dynamic), storage identity the record parameter, DERIVED from the
+    record's contract demand and the field's class declaration; the slot's
+    ``ssa_value`` row cites it.  A row with an ABI cause already posts
+    nothing.
+    """
+
+    from .concordance_declarations import (
+        SSA_VALUE, VALUE_TYPE_ABI, SSAValueFact, ValueTypeABIAlternative,
+        ValueTypeABIFact,
+    )
+    from .identity_concordance import Derived, Mode, current_identity_book
+
+    field = dict(field or {})
+    if function is None or value_id is None or str(field.get("storage") or "") != "span":
+        return None
+    dtype = field.get("dtype")
+    rank = field.get("rank")
+    if dtype is None or rank is None or int(rank) < 1:
+        return None
+    declaration = _record_field_declaration_cell(record, field_name)
+    cells = _frame_cells(demand_cell, declaration)
+    if demand_cell is None or declaration is None:
+        return None
+    book = current_identity_book()
+    scope = _frame_book_scope(function)
+    subject = book.latest_ref(SSA_VALUE, (scope, int(value_id)))
+    if subject is None:
+        return None
+    fact = book.page(SSA_VALUE).cell(subject.row, subject.column)
+    if not isinstance(fact, SSAValueFact):
+        return None
+    for parent, _stage in book.edges_into(subject):
+        if parent.page == VALUE_TYPE_ABI:
+            return None
+    row = (subject.row[0], int(value_id))
+    if book.latest_ref(VALUE_TYPE_ABI, row) is not None:
+        return None
+    declared_shape = field.get("shape")
+    dynamic = declared_shape is None or str(field.get("metadata_state") or "") == "dynamic"
+    shape = tuple(fact.shape) if dynamic else tuple(map(int, declared_shape))
+    claim = ValueTypeABIFact(
+        alternatives=(str(field.get("python_type")
+                          or "src.common.tensors.abstraction.AbstractTensor"),),
+        tags=(),
+        physical_alternatives=(ValueTypeABIAlternative(
+            identity=str(field.get("python_type")
+                         or "src.common.tensors.abstraction.AbstractTensor"),
+            storage="span",
+            dtype=str(dtype),
+            shape=shape,
+            rank=int(rank),
+            storage_identity=(("program_abi_parameter", repr(str(parameter_name))),),
+            source_cells=cells,
+            metadata_state="dynamic" if dynamic else "static",
+        ),),
+    )
+    # The entry stands on the slot's own minted identity and the declaration.
+    abi_cell = book.post(
+        VALUE_TYPE_ABI, row, claim, stage=stage,
+        provenance=Derived((subject, *cells)), mode=Mode.CONCORD,
+    )
+    book.post(
+        SSA_VALUE, subject.row, fact, stage=stage,
+        provenance=Derived((abi_cell,)), mode=Mode.CONCORD,
+    )
+    return abi_cell
+
+
 def _argument_binding_ref(
     book: Any, callee_symbol: Any, formal_id: Any, callsite_id: Any,
     *, caller_symbol: Any = None,

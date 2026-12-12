@@ -148,6 +148,7 @@ from .frame_identity_book import (
     _monotonic_ssa_ids as _monotonic_ssa_ids,
     _post_result_storage_lease as _post_result_storage_lease,
     _post_reserved_storage_claim as _post_reserved_storage_claim,
+    _post_unread_span_field_type_abi as _post_unread_span_field_type_abi,
     _rebind_linked_storage_alias as _rebind_linked_storage_alias,
     _record_field_declaration_cell as _record_field_declaration_cell,
     _result_storage_lease_cell as _result_storage_lease_cell,
@@ -39475,8 +39476,17 @@ def _class_surface_ssa_program(
                         )
                     return operand
                 from .concordance_declarations import ADDRESS, CONTROL_CONST
+                from ..transmogrifier.dtype_layout import python_int_literal_dtype
 
-                index = recovery_value("int", CONTROL_CONST, value_id, operand)
+                # The element index is the literal 0 at its exact native width,
+                # as control lowering's ``item`` mints it (``constant_value``:
+                # ``python_int_literal_dtype``).  Program: ``float(present
+                # .item())`` in ``_energy_time_limit`` recovered here with a
+                # bare ``int`` index; the constant audit's literal domain is
+                # int64 and refused the materialization.
+                index = recovery_value(
+                    python_int_literal_dtype(0), CONTROL_CONST, value_id, operand,
+                )
                 address = recovery_value(
                     "ptr", ADDRESS, value_id, operand, index,
                 )
@@ -44882,6 +44892,13 @@ def _class_surface_ssa_program(
                                 else GLOBAL_MONOTONIC_IDS.mint(),
                             )
                         )
+                        if incoming_slot is None and scalar_slot:
+                            _post_unread_span_field_type_abi(
+                                function, candidate_ids[0], record,
+                                parameter_name, field_name, field,
+                                GLOBAL_MONOTONIC_IDS.declaration,
+                                stage=RECORD_ABI_MATERIALIZATION,
+                            )
                 # ``array(typecode)`` declares one mutable contiguous arena
                 # at construction.  A constructor normally only writes that
                 # field, so waiting for a later indexed read to mark it a

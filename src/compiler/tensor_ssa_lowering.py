@@ -4957,11 +4957,19 @@ def _resolve_record_parameter_field_binding(book, function, value_id, prior):
     if value_cell is None:
         return None
     stage = book.registry.declare_stage("record_parameter_field_binding")
+    # The pending read names the authored value this binding is for; the
+    # revision keeps standing on it, as the control-finish writer cites its
+    # graph cell.  Program: ``int(metrics.pub_exchange_time.shape[0])`` in a
+    # called ``elimit``: the revision cited only its ABI and declaration, so
+    # the live extent call's receiver had no canonical cause and the
+    # shape-dimension audit refused it.
     return book.post(
         CONTROL_VALUE_BINDING, (function_scope_of(function), int(value_id)),
         ControlBinding(value_cell, BindingKind.FIELD_INCUMBENT),
         stage=stage,
-        provenance=Derived((prior, value_cell, abi_ref, *declarations)),
+        provenance=Derived(tuple(dict.fromkeys((
+            prior, value_cell, abi_ref, *declarations, *pending.read,
+        )))),
         mode=Mode.REVISE,
     )
 
