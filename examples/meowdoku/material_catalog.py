@@ -39,6 +39,10 @@ MATERIAL_CATALOG = {
     "metal_steel": _surface((0.59, 0.64, 0.68), roughness=0.27, metallic=1.0,
                             spec_strength=0.84, shininess=86, grain=0.020,
                             inner_color=(0.39, 0.44, 0.48)),
+    # hot-dip galvanized steel (EMT conduit, boxes, straps): the zinc's pale, slightly spangled grey
+    "metal_galvanized": _surface((0.70, 0.72, 0.74), roughness=0.42, metallic=1.0,
+                                 spec_strength=0.62, shininess=40, grain=0.045,
+                                 inner_color=(0.50, 0.52, 0.54)),
     "metal_chrome": _surface((0.82, 0.86, 0.89), roughness=0.055, metallic=1.0,
                              spec_strength=1.0, shininess=340, grain=0.002),
     "metal_aluminum": _surface((0.72, 0.75, 0.77), roughness=0.24, metallic=1.0,
