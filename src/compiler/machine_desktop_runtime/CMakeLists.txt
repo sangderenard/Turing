@@ -4,7 +4,8 @@ find_package(OpenGL REQUIRED)
 add_executable(machine_shell machine_shell.cpp
                ${CMAKE_SOURCE_DIR}/src/headless/nodus_headless_abi.cpp
                ${CMAKE_SOURCE_DIR}/src/headless/machine_table.cpp)
-target_compile_definitions(machine_shell PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_compile_definitions(machine_shell PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX
+  NODUS_REPO_ROOT="${CMAKE_SOURCE_DIR}")  # a machine's `tool` stage is adopted at load: its wrapper built against the Nodus tree
 target_link_libraries(machine_shell PRIVATE canvas_tables_static nodus_runtime SDL3::SDL3 OpenGL::GL)
 target_compile_features(machine_shell PRIVATE cxx_std_20)
 if(WIN32)

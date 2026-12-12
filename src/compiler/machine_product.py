@@ -23,6 +23,8 @@ from .shell_io import ShellIOCapability
 SCHEMA = "turing.machine-product.v1"
 ORIGIN = "machine-product.json"
 RUNS = ("sample", "frame", "texel")
+ROW_HOSTS = ("tool", "law")
+SCHEDULE_CLASSES = ("realtime", "normal", "background")
 
 
 def _file(root: Path, relative: str, data: bytes | str) -> dict[str, str]:
@@ -45,6 +47,30 @@ def _check_kind(kind: str, contract: Mapping[str, Any]) -> None:
     for stage in contract["stages"]:
         if stage["run"] == "texel" and not stage.get("batch"):
             raise ValueError(f"{kind}/{stage['stage']}: a texel stage declares its batch rows")
+    for stage in contract["stages"]:
+        row = stage.get("row")
+        if row is None:
+            continue
+        # A row stage: an AbstractTensor row function, compiled to a Nodus row tool (ROW_ROW), run once a tick on
+        # its lanes. Hosted as an adopted tool of the machine's own table, or in a CPU law row (a batched state
+        # library that matching rows of other machines may join).
+        if stage["run"] != "frame":
+            raise ValueError(f"{kind}/{stage['stage']}: a row stage runs once a tick (run 'frame')")
+        if stage.get("host", "tool") not in ROW_HOSTS:
+            raise ValueError(f"{kind}/{stage['stage']}: host {stage.get('host')!r} is not one of {ROW_HOSTS}")
+        missing = [k for k in ("entry", "inputs", "outputs", "lanes") if not row.get(k)]
+        if missing:
+            raise ValueError(f"{kind}/{stage['stage']}: a row stage declares {missing}")
+        bad = {c: n for c, n in (row.get("state") or {}).items() if c not in row["inputs"] or n not in row["outputs"]}
+        if bad:
+            raise ValueError(f"{kind}/{stage['stage']}: state pairs {bad} are not an input and an output of the row")
+    schedule = contract.get("schedule")
+    if schedule is not None:
+        # The table's scheduling contract (engine_toy pcb.plan: class, period, deadline), carried to its table.
+        if schedule.get("class") not in SCHEDULE_CLASSES:
+            raise ValueError(f"{kind}: schedule class {schedule.get('class')!r} is not one of {SCHEDULE_CLASSES}")
+        if not float(schedule.get("period_s", -1)) >= 0 or not float(schedule.get("deadline_s", -1)) >= 0:
+            raise ValueError(f"{kind}: a schedule declares period_s and deadline_s, both >= 0 (inf for none)")
     for socket, s in contract["sockets"].items():
         if s["flow"] not in ("in", "out"):
             raise ValueError(f"{kind}: socket {socket} flow {s['flow']!r}")
@@ -83,7 +109,9 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
     """Write a machine's origin under `root` and return its record.
 
     `kinds` are KindContracts without their law files; `laws` gives each
-    (kind, stage)'s equations; `views` are {name, width, height, image: bytes
+    (kind, stage)'s equations, or, for a row stage (its "row" names the
+    entry, inputs, outputs, lanes and state pairs), the row function's
+    source text; `views` are {name, width, height, image: bytes
     (JPEG or PNG), regions: list}; `audio` [{placement, column, channel}]
     routes a placement's audio column to a channel of the host's device
     (a kind declares which columns it plays; where they play is the
@@ -101,9 +129,13 @@ def write_machine_origin(root: str | Path, *, identity: str, label: str, frame: 
         _check_kind(kind, contract)
         stages = []
         for stage in contract["stages"]:
-            eqs = laws[(kind, stage["stage"])]
+            body = laws[(kind, stage["stage"])]
+            if stage.get("row") is not None:
+                stages.append({**stage, "row": {**stage["row"], "source": _file(
+                    root, f"rows/{_safe(kind)}/{_safe(stage['stage'])}.py", str(body))}})
+                continue
             stages.append({**stage, "law": _file(root, f"laws/{_safe(kind)}/{_safe(stage['stage'])}.srepr",
-                                                 sp.srepr(list(eqs)))})
+                                                 sp.srepr(list(body)))})
         media = {}
         for name, medium in contract.get("media", {}).items():
             start = media_start.get((kind, name))
@@ -184,7 +216,7 @@ def _files(record: Mapping[str, Any]):
         yield view["regions"]
     for contract in record["kinds"].values():
         for stage in contract["stages"]:
-            yield stage["law"]
+            yield stage["row"]["source"] if stage.get("row") is not None else stage["law"]
         for medium in contract.get("media", {}).values():
             if "start" in medium:
                 yield medium["start"]
@@ -233,6 +265,13 @@ def _sympy_names() -> dict[str, Any]:
 
 
 LAW_ROW = "turing.law."
+ROW_ROW = "turing.row."   # a row stage's row in the origin's canvas: an AbstractTensor row compiled to a row tool
+
+
+def row_source(root: str | Path, record: Mapping[str, Any], kind: str, stage: str) -> str:
+    """A row stage's row function source, as the origin holds it."""
+    entry = next(s for s in record["kinds"][kind]["stages"] if s["stage"] == stage)
+    return (Path(root) / entry["row"]["source"]["path"]).read_text(encoding="utf-8")
 
 
 def network(record: Mapping[str, Any], name: str = "bench") -> Mapping[str, Any]:
@@ -254,11 +293,13 @@ def canvas_processes(root: str | Path, record: Mapping[str, Any], name: str = "b
         for row in module.rows:
             if row.kind != ROW_TOOL:
                 continue
-            if not row.plugin_id.startswith(LAW_ROW):
-                raise ValueError(f"{placement}: tool row {row.plugin_id!r} is not a law row")
-            key = row.plugin_id[len(LAW_ROW):]
-            if key not in {s["stage"] for s in record["kinds"][record["instances"][placement]]["stages"]}:
-                raise ValueError(f"{placement}: law {key} is not one of its kind's stages")
+            stages = {s["stage"]: s for s in record["kinds"][record["instances"][placement]]["stages"]}
+            prefix = next((p for p in (LAW_ROW, ROW_ROW) if row.plugin_id.startswith(p)), None)
+            if prefix is None:
+                raise ValueError(f"{placement}: tool row {row.plugin_id!r} is neither a law row nor a row stage's")
+            key = row.plugin_id[len(prefix):]
+            if key not in stages or (stages[key].get("row") is not None) != (prefix == ROW_ROW):
+                raise ValueError(f"{placement}: {row.plugin_id} is not one of its kind's stages")
             keys.append(key)
         out[placement] = keys
     return out
@@ -276,5 +317,5 @@ def add_machine_target(root: str | Path, name: str, target: TargetProduct) -> di
     return record
 
 
-__all__ = ["LAW_ROW", "ORIGIN", "SCHEMA", "add_machine_target", "canvas_processes", "io_requests", "law_equations",
+__all__ = ["LAW_ROW", "ROW_HOSTS", "SCHEDULE_CLASSES", "ROW_ROW", "row_source", "ORIGIN", "SCHEMA", "add_machine_target", "canvas_processes", "io_requests", "law_equations",
            "load_machine_origin", "network", "write_machine_origin"]

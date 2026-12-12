@@ -53,15 +53,16 @@ def exec_rows(ffmpeg: str, work: Path, rate: float) -> str:
 
 
 def build_desktop_target(origin: str | Path, out: str | Path, *, ffmpeg: str = DEFAULT_FFMPEG,
-                         core: tuple[str, ...] = (), rate: float = 48000.0) -> dict[str, Any]:
+                         core: tuple[str, ...] = (), rate: float = 48000.0,
+                         nodus_root: str | Path | None = None) -> dict[str, Any]:
     from tools.build_machine_bench import build as build_bench
 
     origin, out = Path(origin), Path(out).resolve()
     record = load_machine_origin(origin)
     out.mkdir(parents=True, exist_ok=True)
-    bench = build_bench(origin, out / "bench", rate=rate)
+    bench = build_bench(origin, out / "bench", rate=rate, nodus_root=nodus_root)
     # every other network (the rack's power) is a canvas of its own the shell runs on its own, at its own speed
-    canvases = {name: build_bench(origin, out / "bench", rate=rate, canvas=name)
+    canvases = {name: build_bench(origin, out / "bench", rate=rate, canvas=name, nodus_root=nodus_root)
                 for name in (record.get("networks") or {})}
     work = out / "work"
     work.mkdir(exist_ok=True)

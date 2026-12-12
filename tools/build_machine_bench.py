@@ -11,10 +11,13 @@ between them (``nodus.machine-bench.v1``)::
     machine <placement> <kind> <machine table>    in the origin's order
     value <placement> <field> <float64 repr>      the instance's settings (a field no stage reads is skipped)
     medium <placement> <field> <kind> <file>      a medium the bench starts with (image or audio), loaded whole
-    cable <placement> <socket> <placement> <socket>   output socket to input socket, an edge between the tables
+    cable <placement> <socket> <placement> <socket> [slots <n> keep <k>]
+                                                  output socket to input socket, an edge between the tables; its
+                                                  contract when the origin canvas declares one (EDGE_FIFO): slots,
+                                                  and keep (the edge's top_k: 0 lossless, k the newest k)
 
 A host (``nodus/include/machine_table.h``, ``add_machine_bench``) adds every machine as one table on its own,
-connects the cables as lossless edges, and gives every input no cable reaches a port of its own (silence until
+connects the cables as edges (lossless unless a cable keeps only its newest packets), and gives every input no cable reaches a port of its own (silence until
 the host feeds it). The cables are the origin's network canvas edges between two law columns, output to input,
 as the web's ``bench_core.network`` takes them. A cable into a delayed input (its socket's ``delay_frames``, a
 tape monitor's return) starts with that many silent packets, which the host primes from the machine table's
@@ -65,6 +68,34 @@ def cables(origin: Path, record: dict[str, Any], canvas: str = "bench") -> list[
     return out
 
 
+def cable_fifos(origin: Path, record: dict[str, Any], canvas: str = "bench") -> dict[tuple[str, str, str, str], tuple[int, int]]:
+    """Each cable's edge contract the origin canvas declares (its EDGE_FIFO record, as Nodus saves one: token bytes,
+    slots, top_k, ...): (slots, keep), keep being the edge's top_k (0 lossless with backpressure, k > 0 the newest k).
+    A cable with no record takes the host's defaults."""
+    from src.compiler.machine_product import network
+
+    net = network(record, canvas)
+    at = {tuple(v): k for k, v in net["contacts"].items()}
+    text = (origin / net["canvas"]["path"]).read_text(encoding="utf-8")
+    declared = {}
+    for line in text.splitlines():
+        if not line.startswith("EDGE_FIFO "):
+            continue
+        f = line.split()
+        a_mod, a_contact, b_mod, b_contact, slots, top_k = (int(x) for x in (f[1], f[2], f[3], f[4], f[6], f[7]))
+        if not 0 <= top_k <= slots or slots < 1:
+            raise RuntimeError(f"{line}: top_k must be 0 .. slots, slots at least 1")
+        declared[(a_mod, a_contact, b_mod, b_contact)] = (slots, top_k)
+        declared[(b_mod, b_contact, a_mod, a_contact)] = (slots, top_k)
+    out = {}
+    for cable in cables(origin, record, canvas):
+        pa, sa, pb, sb = cable
+        key = (*net["contacts"][f"{pa}/{sa}"], *net["contacts"][f"{pb}/{sb}"])
+        if key in declared:
+            out[cable] = declared[key]
+    return out
+
+
 def loops(placements: list[str], edges: list[tuple[str, str, str, str]]) -> list[tuple[str, str, str, str]]:
     after = {p: [e for e in edges if e[0] == p] for p in placements}
     state: dict[str, int] = {}
@@ -86,7 +117,7 @@ def loops(placements: list[str], edges: list[tuple[str, str, str, str]]) -> list
 
 
 def build(origin: str | Path, directory: str | Path, *, rate: float = 48000.0,
-          canvas: str = "bench") -> dict[str, Any]:
+          canvas: str = "bench", nodus_root: str | Path | None = None) -> dict[str, Any]:
     """The bench file of one canvas of the origin: "bench" (the signals, a frame of samples a tick) or another
     network (the rack's power: its own canvas, run on its own at its own speed, one sample a tick)."""
     from src.compiler.machine_product import load_machine_origin, network
@@ -98,7 +129,8 @@ def build(origin: str | Path, directory: str | Path, *, rate: float = 48000.0,
     where = directory if canvas == "bench" else directory / canvas
     tables = {}
     for kind in dict.fromkeys(instances.values()):
-        tables[kind] = build_table(origin, kind, where / kind, rate=rate, canvas=canvas)["table"]
+        tables[kind] = build_table(origin, kind, where / kind, rate=rate, canvas=canvas,
+                                   nodus_root=nodus_root)["table"]
     edges = cables(origin, record, canvas)
     delayed = {(p, sb) for p, kind in instances.items()
                for sb, spec in record["kinds"][kind]["sockets"].items() if spec.get("delay_frames")}
@@ -119,7 +151,10 @@ def build(origin: str | Path, directory: str | Path, *, rate: float = 48000.0,
             start = (spec.get("start") or {}).get("path")
             if start:
                 lines.append(f"medium {placement} {medium} {spec['kind']} {(origin / start).resolve()}")
-    lines += [f"cable {a} {sa} {b} {sb}" for a, sa, b, sb in edges]
+    fifos = cable_fifos(origin, record, canvas)
+    lines += [f"cable {a} {sa} {b} {sb}" + (" slots {} keep {}".format(*fifos[(a, sa, b, sb)])
+                                            if (a, sa, b, sb) in fifos else "")
+              for a, sa, b, sb in edges]
     path = directory / (f"{record['identity']}.machine-bench.txt" if canvas == "bench"
                         else f"{record['identity']}.{canvas}.machine-bench.txt")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -131,8 +166,9 @@ def main() -> None:
     parser.add_argument("origin")
     parser.add_argument("output")
     parser.add_argument("--rate", type=float, default=48000.0)
+    parser.add_argument("--nodus", help="the Nodus tree, whose row-tool compiler builds a kind's row stages")
     args = parser.parse_args()
-    print(build(args.origin, args.output, rate=args.rate))
+    print(build(args.origin, args.output, rate=args.rate, nodus_root=args.nodus))
 
 
 if __name__ == "__main__":

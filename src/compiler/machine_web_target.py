@@ -41,6 +41,10 @@ def compile_kinds(origin: Path, record: Mapping[str, Any], out: Path, revision: 
     compiled = {}
     for kind, contract in record["kinds"].items():
         for stage in contract["stages"]:
+            if stage.get("row") is not None:
+                # A row stage is a Nodus row tool; its WebAssembly lowering is not written yet, so the page cannot
+                # run it. Refused by name rather than run without it.
+                raise NotImplementedError(f"{kind}/{stage['stage']}: a row stage has no web lowering yet")
             key, batch = stage["stage"], _batch(stage, record["frame"])
             if key in compiled:
                 continue
