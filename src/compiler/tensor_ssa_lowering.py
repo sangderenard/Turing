@@ -3489,11 +3489,33 @@ def publish_computed_region_result_metadata(
             control_cells = tuple(
                 next(iter(booked_edges[edge])) for edge in sorted(live_edges)
             )
+        # Program: exchange_time_bound's mask ``binding``, made in the entry
+        # block, read by ``binding.any()`` there and by the ``where`` inside
+        # ``if``.  Wrong record: only uses in the producer block counted as
+        # ordered, though the release sits before the one Ret, which the
+        # producer dominates (checked above with its booked control edges).
+        # Rule: a use is ordered before the release when it follows the
+        # producer in its block, or sits in a block the producer dominates
+        # (before the Ret when that block is the Ret's own).
+        _use_dominators = (
+            CorrelationTable._dominators(caller)
+            if producer_block is not block else {}
+        )
+
+        def _ordered_use(other_block, position):
+            if other_block is producer_block:
+                return position > producer_position
+            return (
+                producer_block is not block
+                and producer_block.name
+                in _use_dominators.get(other_block.name, ())
+                and (other_block is not block or position < return_position)
+            )
+
         if (
             (producer_block is block and producer_position >= return_position)
-            or any(other_block is not producer_block
-                   or position <= producer_position
-                   for other_block, position in uses)
+            or not all(_ordered_use(other_block, position)
+                       for other_block, position in uses)
         ):
             raise ValueError(
                 "private owned tensor has no ordered final consumer"
@@ -4857,6 +4879,127 @@ def _declared_local_span(module, function, value_id):
     return (isinstance(binding, ControlBinding)
             and binding.kind in {BindingKind.PARAMETER_SEED, BindingKind.FIELD_INCUMBENT}
             and binding.ssa_value.row == row)
+
+
+def _region_formal_call_origins(module: Any, function: Function) -> dict[int, tuple]:
+    """Each formal of ``function`` mapped to the caller value it is bound to.
+
+    Read from the one ``tensor_metadata_call_binding`` row whose callee is
+    ``function``: its fact pairs the caller's actual ids with this function's
+    formal ids.  A function called from more than one site, or from none,
+    has no single origin, and every formal stays its own identity.
+    """
+
+    from .concordance_declarations import TENSOR_METADATA_CALL_BINDING
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    page = book.pages.get(TENSOR_METADATA_CALL_BINDING.name)
+    if page is None:
+        return {}
+    rows = tuple(
+        row for row in page.rows()
+        if isinstance(row, tuple) and len(row) == 5
+        and str(row[4]) == function.name
+        and page.latest(row) is not None
+    )
+    if len({row[:4] for row in rows}) != 1:
+        return {}
+    fact = page.latest(rows[0])
+    if not (isinstance(fact, tuple) and len(fact) == 2):
+        return {}
+    actuals, formals = fact
+    formal_ids = {int(arg.id) for arg in function.args}
+    return {
+        int(formal): ("caller", str(rows[0][0]), str(rows[0][1]), int(actual))
+        for actual, formal in zip(actuals, formals)
+        if int(formal) in formal_ids
+    }
+
+
+def _geometry_origin(module: Any, function: Function, value_id: int,
+                     _depth: int = 0) -> tuple:
+    """The identity a geometry value is read from, followed through the book.
+
+    Program: ``where(judged(m), m.pub_values, m.pub_values * 2.0)``.  Region
+    3 read ``pub_values``' extents itself, while the product's geometry came
+    back from region 2, which had read the same pointer's extents on its own.
+    Wrong record: three different SSA triples, so the selection saw three
+    geometries for two.  Rule: an ``extent`` read is identified by its kind
+    and the value it reads; a region formal by the caller value its one
+    booked metadata call binding pairs it with; a caller Load of a region's
+    returned metadata by the callee value its booked
+    ``tensor_metadata_result_binding`` names.  Anything else is itself.
+    """
+
+    from .concordance_declarations import TENSOR_METADATA_RESULT_BINDING
+    from .identity_concordance import current_identity_book
+    from .ssa_record_return_state import function_scope_of
+
+    own = ("local", function.name, int(value_id))
+    if _depth > 16:
+        return own
+    for block in function.blocks.values():
+        for instruction in block.instrs:
+            if instruction.res is None or int(instruction.res.id) != int(value_id):
+                continue
+            if (str(instruction.attributes.get("tensor_operation") or instruction.op)
+                    == "extent" and len(instruction.args) == 1):
+                return ("extent", str(instruction.attributes.get("extent_kind")),
+                        _geometry_origin(module, function,
+                                         int(instruction.args[0].id), _depth + 1))
+            break
+    origins = dict(_region_formal_call_origins(module, function))
+    if int(value_id) not in origins and any(
+            int(formal.id) == int(value_id) for formal in function.args):
+        # A data formal has no metadata-binding row; its one live call
+        # declares the positional binding (``callee_input_ids``).
+        sites = tuple(
+            (caller, instruction)
+            for caller in module.functions.values()
+            for block in caller.blocks.values()
+            for instruction in block.instrs
+            if instruction.op == "Call"
+            and instruction.attributes.get("callee") == function.name
+        )
+        if len(sites) == 1:
+            caller, call = sites[0]
+            declared = call.attributes.get("callee_input_ids")
+            if (declared is not None and len(tuple(declared)) == len(call.args)
+                    and tuple(map(int, declared))
+                    == tuple(int(formal.id) for formal in function.args)):
+                for actual, formal in zip(call.args, function.args):
+                    if int(formal.id) == int(value_id):
+                        origins[int(value_id)] = (
+                            "caller", function_scope_of(caller), caller.name,
+                            int(actual.id),
+                        )
+    if int(value_id) in origins:
+        _kind, _scope, caller_name, actual = origins[int(value_id)]
+        caller = module.functions.get(caller_name)
+        if caller is not None:
+            return _geometry_origin(module, caller, int(actual), _depth + 1)
+        return origins[int(value_id)]
+    book = current_identity_book()
+    page = book.pages.get(TENSOR_METADATA_RESULT_BINDING.name)
+    if page is not None:
+        scope = function_scope_of(function)
+        for row in page.rows():
+            if not (isinstance(row, tuple) and len(row) == 4 and row[0] == scope):
+                continue
+            fact = page.latest(row)
+            if not (isinstance(fact, tuple) and len(fact) == 3):
+                continue
+            callee_ids, caller_ids = tuple(fact[1]), tuple(fact[2])
+            if int(value_id) not in tuple(map(int, caller_ids)):
+                continue
+            callee = module.functions.get(str(row[2]))
+            if callee is None or len(callee_ids) != len(caller_ids):
+                continue
+            position = tuple(map(int, caller_ids)).index(int(value_id))
+            return _geometry_origin(module, callee, int(callee_ids[position]),
+                                    _depth + 1)
+    return own
 
 
 def _unbound_pointer_formal(module, function, value_id):
@@ -15663,11 +15806,34 @@ def lower_tensor_calls_to_repository_ssa(
                             )) for value in _select_spans
                         )
                         if all(evidence is not None for _value, evidence in _select_evidence):
+                            # Program: exchange_time_bound's
+                            # ``where(binding, pet * f, ones_like(pet) * dt)``.
+                            # Wrong record: the caller passed the SAME extents
+                            # of ``pet`` for both arms, but each argument slot
+                            # of the planned region is its own formal, so the
+                            # selection saw three geometries.  Rule: a region
+                            # formal is identified by the caller value its one
+                            # booked metadata call binding pairs it with.
+                            # The SSA triples decide first, as before; the
+                            # booked origin is consulted only when they name
+                            # three geometries.  Origin grouping can find one
+                            # geometry where two triples exist (``where(v > 1,
+                            # v * 2, v)``), which the checked pair below, not
+                            # this rule, already lowers.
                             _select_groups = {}
                             for value, evidence in _select_evidence:
                                 _select_groups.setdefault(
                                     tuple(int(item.id) for item in evidence[0]), [],
                                 ).append((value, evidence))
+                            if len(_select_groups) > 2:
+                                _origin_groups = {}
+                                for value, evidence in _select_evidence:
+                                    _origin_groups.setdefault(
+                                        tuple(_geometry_origin(module, function, int(item.id))
+                                              for item in evidence[0]), [],
+                                    ).append((value, evidence))
+                                if len(_origin_groups) == 2:
+                                    _select_groups = _origin_groups
                             if len(_select_groups) == 2:
                                 broadcast_pair = tuple(
                                     members[0][0] for members in _select_groups.values()
