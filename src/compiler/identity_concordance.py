@@ -6641,7 +6641,35 @@ class CorrelationTable:
                         parent for parent in causes
                         if parent.page == TENSOR_METADATA_RESULT_BINDING
                     )
-                    valid = (
+                    # A later tensor of the same Call adds its pairs (or, of
+                    # the same origin, reuses them and adds only its result
+                    # proof): every earlier pair stays, the revision cites its predecessor
+                    # and a producer result row.  The whole binding is then
+                    # checked below like a first posting, with the earlier
+                    # columns' SSA causes read through the predecessor chain.
+                    grown = (
+                        previous in causes
+                        and isinstance(previous_fact, tuple)
+                        and len(previous_fact) == 2
+                        and len(previous_fact[0]) <= len(fact[0])
+                        and set(zip(*previous_fact, strict=True))
+                            <= set(zip(*fact, strict=True))
+                        and bool(result_refs)
+                    )
+                    if grown:
+                        pending_bindings, seen_bindings = [previous], set()
+                        while pending_bindings:
+                            ancestor = pending_bindings.pop()
+                            if ancestor in seen_bindings:
+                                continue
+                            seen_bindings.add(ancestor)
+                            for source, _stage in book.edges_into(ancestor):
+                                if source.page == SSA_VALUE:
+                                    cited_rows.add(source.row)
+                                elif (source.page == TENSOR_METADATA_CALL_BINDING
+                                      and source.row == row):
+                                    pending_bindings.append(source)
+                    valid = grown or (
                         previous in causes
                         and isinstance(previous_fact, tuple)
                         and len(previous_fact) == 2
@@ -6653,7 +6681,7 @@ class CorrelationTable:
                         and 1 <= len(rebindings) <= len(previous_fact[0])
                         and bool(result_refs)
                     )
-                    if valid:
+                    if valid and not grown:
                         rebind_page = book.page(
                             AGGREGATE_PASSTHROUGH_REBINDING
                         )

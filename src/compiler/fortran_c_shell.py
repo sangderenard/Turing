@@ -914,6 +914,85 @@ def _apply_concorded_function_aliases(
     return tuple(receipts)
 
 
+def _merge_same_field_reads(graph_obj: Any, planning_page: Any, control_name: str,
+                            *, root_scope: Any = None) -> dict[int, int]:
+    """One value per field of a record parameter the function never rebinds.
+
+    Program: ``exchange_time_bound`` reads ``spans.pub_exchange_time`` twice
+    (``spans.pub_exchange_time * f`` and ``ones_like(spans.pub_exchange_time)``).
+    Wrong record: each Attribute load was its own external value, so the
+    function took the field as two inputs, each planned region read its own
+    copy's length, and a ``where`` over both saw two unrelated runtime
+    geometries of one buffer.  Rule: a read whose VALUE_TYPE_ABI arm is
+    declared field ``f`` of record parameter ``p`` (``program_abi_parameter``
+    plus the class's field declaration cell) is the same pointer as every
+    other such read of ``(p, f)`` when the function has no ``SetAttr`` of
+    ``f`` (a rebinding would start a new value; element stores keep the
+    pointer).  Every later read is a planning alias of the first (lowest
+    canonical id), DERIVED from both reads' type ABI rows, their canonical
+    cells and the field declaration.  Returns the aliases bound.
+    """
+
+    from .concordance_declarations import (
+        CANONICAL_VALUE, CLASS_FIELD_DECLARATION, INGESTION_VALUE, VALUE_TYPE_ABI,
+    )
+    from .identity_concordance import current_identity_book
+    from .precompile_to_ssa import _bind_planning_alias
+
+    scope = graph_obj.graph.get("lexical_read_scope")
+    if scope is None or planning_page is None:
+        return {}
+    scope = tuple(scope)
+    book = current_identity_book()
+    rebound = {
+        str((data.get("attributes") or {}).get("attribute"))
+        for _node, data in graph_obj.nodes(data=True)
+        if data.get("type") == "SetAttr"
+    }
+    groups: dict[tuple, list[tuple[int, tuple]]] = {}
+    for node, data in graph_obj.nodes(data=True):
+        if data.get("op") != "GetAttr" or type(node) is not int:
+            continue
+        abi = book.latest_ref(VALUE_TYPE_ABI, (scope, int(node)))
+        if abi is None:
+            continue
+        arms = tuple(getattr(book.page(abi.page).cell(abi.row, abi.column),
+                             "physical_alternatives", ()))
+        if len(arms) != 1:
+            continue
+        parameters = tuple(value for key, value in getattr(arms[0], "storage_identity", ())
+                           if key == "program_abi_parameter")
+        declarations = tuple(cell for cell in getattr(arms[0], "source_cells", ())
+                             if cell.page == CLASS_FIELD_DECLARATION)
+        if len(parameters) != 1 or len(declarations) != 1:
+            continue
+        field = str(declarations[0].row[-1])
+        if field in rebound:
+            continue
+        canonical = (book.latest_ref(CANONICAL_VALUE, (scope, int(node)))
+                     or book.latest_ref(INGESTION_VALUE, (scope, int(node))))
+        groups.setdefault((parameters[0], declarations[0].row), []).append(
+            (int(node), (abi, declarations[0], *((canonical,) if canonical else ()))),
+        )
+    bound: dict[int, int] = {}
+    for reads in groups.values():
+        if len(reads) < 2:
+            continue
+        reads.sort()
+        resident, resident_cells = reads[0]
+        for alias, alias_cells in reads[1:]:
+            if planning_page.resolve_alias(control_name, alias) != alias:
+                continue
+            _bind_planning_alias(
+                planning_page, control_name, alias,
+                planning_page.resolve_alias(control_name, resident),
+                tuple(dict.fromkeys((*alias_cells, *resident_cells))),
+                root_scope=root_scope,
+            )
+            bound[alias] = resident
+    return bound
+
+
 def _publish_concordant_function_aliases(
     function: Any, bindings: Mapping[int, int], *, provenance: str,
     sources: Mapping[int, tuple] | None = None,
@@ -4801,6 +4880,48 @@ def _prune_unused_callee_formals_once(
                 *((instruction.res,) if instruction.res is not None else ()),
             )
         }
+        # A span's length crosses with its pointer.  A formal that a live
+        # value's accounting names as its shape/rank/count describes that
+        # value, and the tensor a kept length formal describes
+        # (``tensor_extent_for``) is the pointer it was read from: both are
+        # referenced even when no instruction reads them.
+        metadata_keys = (
+            "tensor_shape_value_id", "tensor_rank_value_id",
+            "tensor_element_count_value_id",
+        )
+        formal_by_id = {int(formal.id): formal for formal in callee.args}
+        live_values = [
+            value
+            for block in callee.blocks.values()
+            for instruction in block.instrs
+            for value in (
+                *instruction.args,
+                *((instruction.res,) if instruction.res is not None else ()),
+            )
+        ]
+        frontier = [
+            *(int(identity)
+              for value in live_values
+              for key in metadata_keys
+              if type(identity := (value.accounting or {}).get(key)) is int),
+            *(identity for identity in formal_by_id if identity in referenced),
+        ]
+        followed: set[int] = set()
+        while frontier:
+            identity = frontier.pop()
+            formal = formal_by_id.get(identity)
+            if formal is None or identity in followed:
+                continue
+            followed.add(identity)
+            referenced.add(identity)
+            accounting = dict(formal.accounting or {})
+            described = accounting.get("tensor_extent_for")
+            if type(described) is int:
+                frontier.append(int(described))
+            frontier.extend(
+                int(value_id) for key in metadata_keys
+                if type(value_id := accounting.get(key)) is int
+            )
         local_definition_counts = Counter(
             int(instruction.res.id)
             for block in callee.blocks.values()
@@ -35585,6 +35706,10 @@ def _class_surface_ssa_program(
                 if kind is not None:
                     parameter_entry_kinds[int(value_id)] = kind
 
+        _merge_same_field_reads(
+            graph_obj, planning_concordance, symbol,
+            root_scope=graph_obj.graph.get("tensor_shape_concordance_scope"),
+        )
         module_ir, shortfalls, shell_section_outputs = (
             lower_control_sections_to_ssa(
                 control,

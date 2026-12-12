@@ -5143,6 +5143,18 @@ TENSOR_ELEMENTWISE_EXTENT_BINDING = declare_page(
         RowField("result", K.VALUE_ID),
     ), tuple,
 )
+#: A declared span input's length, read once.  The function that owns the
+#: input (its PARAMETER_SEED / FIELD_INCUMBENT formal, shared by every planned
+#: region of that control scope) reads ``extent`` of the pointer at entry;
+#: each region that needs the length receives those same values as formals
+#: (actual id == formal id, as the pointer itself crosses).  Row ``(scope,
+#: value)`` -> ``(owner function, shape, rank, count)``; DERIVED from the
+#: input's binding and SSA cells and the three extent values' cells.
+TENSOR_DECLARED_INPUT_EXTENT = declare_page(
+    "tensor_declared_input_extent", (
+        RowField("scope", K.SCOPE), RowField("value", K.VALUE_ID),
+    ), tuple,
+)
 #: A templated record field's runtime geometry is its sibling's: both are
 #: field formals of one record parameter whose PROGRAM_ABI_RECORD_TEMPLATE
 #: sizes them from the same ``(parameter, multiplier)``, so the field reads
