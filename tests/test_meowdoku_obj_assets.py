@@ -297,3 +297,16 @@ def test_an_engine_toy_part_becomes_an_owned_obj_source(library, monkeypatch):
     with pytest.raises(obj_assets.AssetError) as refused:
         obj_assets.studio_part_regions({'studio_part': 'crt-oscilloscope', 'yaw_deg': 0}, sha)
     assert refused.value.status == 409
+
+
+def test_light_groups_follow_the_loaders_triangle_order():
+    obj = "\n".join([
+        "v 0 0 0", "v 1 0 0", "v 1 1 0", "v 0 1 0",
+        "o plain", "f 1 2 3",
+        "o seg_a", "g light:bar_green", "f 1 2 3 4",       # a quad: two triangles
+        "o seg_b", "g light:bar_green", "f 1 3 4",
+        "o lamp", "g light:lamp", "f 1 2 3",
+        "o after", "f 1 2 4"])
+    groups, names = obj_assets.Store._light_groups(obj)
+    assert names == ["bar_green", "lamp"]
+    assert groups == [-1, 0, 0, 0, 1, -1]

@@ -171,6 +171,34 @@ class Store:
                 upload['state'] = 'aborted'
             return {'status': upload['state']}
 
+    @staticmethod
+    def _light_groups(obj):
+        """Each triangle's declared light group, in the loader's order (its
+        fan triangulation, file order): a `g light:<name>` line names the
+        group of the faces after it, until the next `o` or `g` line. A part
+        that wants its separate emissive pieces counted as one light when a
+        photograph's light budget is short declares one (engine_toy writes
+        them for an LED bar meter's colour zones and a lamp button's cap and
+        window). Returns (per-triangle group index or -1, group names)."""
+        names, index, current, out = [], {}, -1, []
+        for raw in obj.splitlines():
+            line = raw.strip()
+            if not line or line[0] not in 'fgoFGO':
+                continue
+            parts = line.split()
+            key = parts[0].lower()
+            if key == 'f' and len(parts) >= 4:
+                out.extend([current] * (len(parts) - 3))
+            elif key in ('o', 'g'):
+                name = ' '.join(parts[1:])
+                if key == 'g' and name.startswith('light:') and len(name) > 6:
+                    current = index.setdefault(name[6:], len(names))
+                    if current == len(names):
+                        names.append(name[6:])
+                else:
+                    current = -1
+        return out, names
+
     def _parse(self, obj, mtl, *, geometry=True):
         # Text inputs only: mtllib is never resolved against a server path.
         if self._loader is None:
@@ -193,9 +221,14 @@ class Store:
             cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
             keep[start:start + len(tri)] = np.linalg.norm(cross, axis=1) != 0
         omitted = int(len(keep) - np.count_nonzero(keep))
+        groups, group_names = self._light_groups(obj)
+        if len(groups) != len(keep):
+            groups, group_names = [-1] * len(keep), []
+        groups = np.asarray(groups, dtype=np.int64)
         if omitted:
             vertices = vertices[keep]
             ids = ids[keep]
+            groups = groups[keep]
         if not len(vertices):
             raise AssetError('OBJ has no nondegenerate triangles')
         if not geometry:
@@ -203,7 +236,8 @@ class Store:
         return {'vertices': vertices.reshape(-1).tolist(), 'material_ids': ids.tolist(),
                 'pbr': pbr.reshape(-1).tolist(), 'material_names': list(names),
                 'material_terms': list(material_terms),
-                'omitted_degenerate_triangles': omitted}
+                'omitted_degenerate_triangles': omitted,
+                **({'light_groups': groups.tolist(), 'light_group_names': group_names} if group_names else {})}
 
     def _record(self, digest):
         if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -153,29 +154,50 @@ class StudioPhongSettingsTests(unittest.TestCase):
                 self.assertIsNone(host.web_file(name), name)
 
     def test_page_runs_and_reports_through_the_loopback_page(self):
+        # One browser serves every render: the page takes each job from the
+        # long poll and posts its receipt under the job's id.
         with tempfile.TemporaryDirectory() as folder:
-            host = self.host(folder)
-            def browser(command, **kwargs):
-                base = command[-1].rsplit("/", 1)[0]
-                origin = "/".join(command[-1].split("/")[:3])
-                for name in ("run.js", "a.js", "shaders/s.glsl", "request.json", "defaults.json"):
+            host = self.host(folder, renderer="software")
+            launched = []
+
+            def page(base, origin):
+                for name in ("run.js", "a.js", "shaders/s.glsl", "assets.json", "defaults.json"):
                     with urlopen(base + "/" + name, timeout=2) as response:
                         self.assertEqual(response.status, 200)
-                with urlopen(base + "/request.json", timeout=2) as response:
-                    self.assertEqual(json.loads(response.read())["phong"], PHONG["phong"])
                 with self.assertRaises(HTTPError):
                     urlopen(base + "/../secret.py", timeout=2)
-                with urlopen(Request(base + "/receipt", data=b'{"ok":false,"error":"no WebGL2"}',
-                                     headers={"Origin": origin}), timeout=2):
-                    pass
+                for _ in range(2):
+                    with urlopen(base + "/job", timeout=30) as response:
+                        job = json.loads(response.read())
+                    self.assertEqual(job["request"]["phong"], PHONG["phong"])
+                    receipt = json.dumps({"id": job["id"], "ok": False, "error": "no WebGL2"}).encode()
+                    with urlopen(Request(base + "/receipt", data=receipt, headers={"Origin": origin}), timeout=2):
+                        pass
+
+            def browser(command, **kwargs):
+                launched.append(command)
+                self.assertIn("--use-angle=swiftshader", command)
+                threading.Thread(target=page, args=(command[-1].rsplit("/", 1)[0], "/".join(command[-1].split("/")[:3])),
+                                 daemon=True).start()
                 process = Mock()
                 process.pid = 123456789
+                process.poll.return_value = None
                 return process
             with patch("meowdoku.studio_phong.subprocess.Popen", side_effect=browser), \
                     patch("meowdoku.studio_phong.subprocess.run"), patch("meowdoku.studio_phong.os.killpg", create=True):
-                with self.assertRaisesRegex(StudioAgentError, "no WebGL2"):
-                    host.render(PHONG)
+                for _ in range(2):
+                    with self.assertRaisesRegex(StudioAgentError, "no WebGL2"):
+                        host.render(PHONG)
+                self.assertEqual(len(launched), 1)
+                host.close()
             self.assertFalse(host.lock.locked())
+
+    def test_renderer_is_gpu_or_software(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(self.host(folder).session.renderer, "gpu")
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(StudioAgentError, "renderer"):
+                self.host(folder, renderer="vulkan")
 
     def test_agent_routes_phong_to_the_settings_host_only(self):
         raw = b"png"
