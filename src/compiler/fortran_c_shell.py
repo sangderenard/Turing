@@ -36285,6 +36285,36 @@ def _class_surface_ssa_program(
                 ) if str(contract.get("storage") or "") not in {
                     "keyed", "table",
                 } else None
+                # Program: ``state.telemetry[6] = metrics.dt_limit if
+                # metrics.dt_limit is not None else 0.0`` (publish_window,
+                # ``Metrics.dt_limit`` optional).  Wrong record: the payload
+                # formal's contract row is the union ``NoneType | float``, so
+                # ``_contract_physical`` rightly read nothing and the fallback
+                # below posted storage/rank with no physical dtype; the
+                # region storing it refused "index assignment value extent is
+                # unknown".  Rule: the presence lowering marks every read of
+                # an optional field with its presence identity
+                # (``program_abi_optional_presence_value_id``); for a formal so
+                # marked the payload is the material arm, read by the same
+                # ``_optional_payload_contract_physical`` the control builder
+                # applies to its payload values.
+                if (
+                    _formal_row is None
+                    and str(contract.get("storage") or "") not in {
+                        "keyed", "table",
+                    }
+                    and int(formal.id) in graph_obj
+                    and (graph_obj.nodes[int(formal.id)].get("attributes") or {}).get(
+                        "program_abi_optional_presence_value_id"
+                    ) is not None
+                ):
+                    from .precompile_to_ssa import (
+                        _optional_payload_contract_physical as _formal_payload_physical,
+                    )
+                    _formal_row = _formal_payload_physical(
+                        _formal_current_book(), formal,
+                        _frame_graph_cell(graph_obj, int(formal.id)),
+                    )
                 if _formal_row is not None:
                     # Program: ``raise ValueError(f"serial {serial} ...")``
                     # (id_space.compose; IdentityBook._admit_raw_write; seven

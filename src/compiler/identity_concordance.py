@@ -11643,6 +11643,24 @@ class CorrelationTable:
                 physical = (fact.storage, fact.physical_dtype,
                             tuple(fact.shape), fact.rank)
                 exact = len(views) == 1 and next(iter(views)) == physical
+                # Program: publish_window's ``metrics.dt_limit`` and
+                # pi_update's ``dt_min`` (optional scalar fields).  Wrong
+                # record: the payload, posted as its one material arm
+                # (``_optional_payload_contract_physical``), was refused here
+                # because its ABI row is ``NoneType | float``.  Rule: a None
+                # arm has no payload; an optional's payload is exactly the
+                # one material arm of a two-arm row whose other arm is None,
+                # and its presence is the separate Boolean value.
+                if not exact and len(arms) == 2:
+                    _material = tuple(arm for arm in arms
+                                      if str(arm.storage) != 'none')
+                    exact = (
+                        len(_material) == 1
+                        and (_material[0].storage, _material[0].dtype,
+                             tuple(_material[0].shape), _material[0].rank)
+                        == physical
+                        and _material[0].storage not in {'sequence', 'record'}
+                    )
                 if not exact and len(arms) > 1:
                     # A None arm has no payload.  A tagged union may share
                     # one material slot only when the live function's union

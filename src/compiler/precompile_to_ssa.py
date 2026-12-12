@@ -1970,6 +1970,7 @@ def _runtime_rank_physical(
 def _post_planned_region_identities(
     book: Any, scope: str, function: Function, signature_cell: Any,
     graph_cell: Any, shape_scope: Any = None,
+    optional_payload_ids: frozenset[int] = frozenset(),
 ) -> None:
     """The identity cells of one planned region function (plan 100, 4.1
     item 2 and 2.6), posted where ``lower_control_sections_to_ssa``
@@ -2010,6 +2011,20 @@ def _post_planned_region_identities(
             _declared = _contract_physical(
                 book, value, graph_cell(int(value.id)),
             )
+            # Program: publish_window's ``metrics.dt_limit if
+            # metrics.dt_limit is not None else 0.0`` stored by planned
+            # region 6.  Wrong record: the payload formal's contract row is
+            # ``NoneType | float``; ``_contract_physical`` rightly read
+            # nothing, so the region formal had no storage and the store
+            # refused "index assignment value extent is unknown".  Rule: a
+            # formal the presence lowering declared an optional payload
+            # (``optional_presence_value_id``) is the material arm, read by
+            # ``_optional_payload_contract_physical`` exactly as the control
+            # builder reads its payload values.
+            if not _declared and int(value.id) in optional_payload_ids:
+                _declared = _optional_payload_contract_physical(
+                    book, value, graph_cell(int(value.id)),
+                )
             sources = tuple(dict.fromkeys(cell for cell in (
                 signature_cell, graph_cell(int(value.id)),
                 book.latest_ref(CONTROL_VALUE_BINDING, row),
@@ -34719,6 +34734,14 @@ def lower_control_sections_to_ssa(
             _post_planned_region_identities(
                 _book(), str(tensor_shape_concordance_scope), region_function,
                 signature_cell, _graph_cell, shape_scope=shape_scope,
+                optional_payload_ids=frozenset(
+                    int(value_id)
+                    for value_id, description in (
+                        source_value_descriptions or {}
+                    ).items()
+                    if description.get("optional_presence_value_id")
+                    is not None
+                ),
             )
             _concord_region_feed_consumers(
                 lexical_read_scope, tensor_shape_concordance_scope,
