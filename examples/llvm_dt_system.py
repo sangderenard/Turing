@@ -260,21 +260,16 @@ def state_source(columns, participants=1, *, channel_names=DT_CHANNEL_NAMES):
     channel_names = declared_channel_layout(channel_names)
     fields = (*columns, "dt")
     lines = ["class PieceState:"]
-    # ``participants`` is a constructor parameter, not a literal: every
-    # publication span is sized from it, so a contract that declares
-    # ``template: __init__`` gets one shared participant extent from the
-    # constructor's reduction.  Its default is this state's count.
-    lines.append(f"    def __init__(self, {', '.join(fields)}, telemetry, "
-                 f"participants={int(participants)}):")
+    lines.append(f"    def __init__(self, {', '.join(fields)}, telemetry):")
     for name in fields:
         lines.append(f"        self.{name} = {name}")
     lines.append("        self.telemetry = telemetry")
     lines.append(f"        self.channel_names = {channel_names!r}")
     lines.append("        self.allow_increase_mid_round = True")
     for field in (*PUBLICATION_FIELDS, *COURANT_FIELDS):
-        lines.append(f"        self.{field} = AbstractTensor.zeros((participants,))")
+        lines.append(f"        self.{field} = AbstractTensor.zeros(({participants},))")
     for field in ("pub_values", "pub_present", "pub_limits", "pub_limits_present"):
-        lines.append(f"        self.{field} = AbstractTensor.zeros((participants * {len(channel_names)},))")
+        lines.append(f"        self.{field} = AbstractTensor.zeros(({participants * len(channel_names)},))")
     lines.append("")
     lines.append("    def copy_shallow(self):")
     lines.append("        return (")
@@ -1536,11 +1531,6 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
             "control a law cannot read is not a control")
     records["PieceState"] = {
         "identity": "llvm_dt_system.PieceState",
-        # A parametric participant count is the constructor's: the compiler
-        # reduces ``PieceState.__init__`` and every publication span takes its
-        # extent from the one ``participants`` parameter (recorded in the
-        # book as the record's template), so they share one runtime length.
-        **({"template": "__init__"} if participants is None else {}),
         "fields": {
             **{name: ({**span(batch), "control": str(controls[name])} if name in controls
                       else span(batch))

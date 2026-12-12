@@ -9257,9 +9257,60 @@ class CorrelationTable:
                             if selection else source.args[:2]
                         )
                     )
-                    valid = len(broadcast_calls) == 2 and all(
-                        call is not None for call in broadcast_calls
-                    )
+                    valid = (len(broadcast_calls) in ({2, 3} if selection else {2})
+                             and all(call is not None for call in broadcast_calls))
+                    # (call, source operand, its input geometry) per conformed
+                    # arm. A binary's two calls are its (left, right) in
+                    # authored order. A selection conforms every span arm:
+                    # the broadcast's two operands and, over three spans, the
+                    # one arm sharing a representative's exact runtime
+                    # geometry (its own evidence names that triple).
+                    arms = ()
+                    if valid and not selection:
+                        arms = tuple(
+                            (call, operand_id,
+                             (wide_shape, wide_rank) if operand_id == wide
+                             else (narrow_shape, narrow_rank))
+                            for call, operand_id in zip(
+                                broadcast_calls, (left, right), strict=True,
+                            )
+                        )
+                    elif valid:
+                        groups = {
+                            (wide_shape, wide_rank, wide_count): (wide_shape, wide_rank),
+                            (narrow_shape, narrow_rank, narrow_count): (narrow_shape, narrow_rank),
+                        }
+                        selected = []
+                        for call in broadcast_calls:
+                            operand_id = int(call.args[0].id) if call.args else None
+                            geometry = None
+                            if operand_id == wide:
+                                geometry = (wide_shape, wide_rank)
+                            elif operand_id == narrow:
+                                geometry = (narrow_shape, narrow_rank)
+                            elif operand_id is not None and operand_id not in {left, right}:
+                                # The member's geometry is read now, by the
+                                # writer's own authority; the row cites the
+                                # member's scoped SSA value. (Its producer's
+                                # later receipts, such as an owned heap, may
+                                # join that evidence after the row was posted.)
+                                member = _dynamic_tensor_geometry_evidence(
+                                    module, function, operand_id,
+                                )
+                                if member is not None and book.latest_ref(
+                                    SSA_VALUE, (row[0], operand_id),
+                                ) in {cause for cause, _ in book.edges_into(ref)}:
+                                    geometry = groups.get(
+                                        tuple(int(value.id) for value in member[0])
+                                    )
+                            if geometry is None:
+                                valid = False
+                                break
+                            selected.append((call, operand_id, geometry))
+                        arms = tuple(selected)
+                        valid = valid and {left, right} <= {
+                            operand_id for _call, operand_id, _geometry in arms
+                        } and len({operand_id for _call, operand_id, _geometry in arms}) == len(arms)
                     if valid and selection:
                         # Each arm's kernel is its own element's.
                         arm_kernels = {
@@ -9273,21 +9324,13 @@ class CorrelationTable:
                                     function, operand_id, book=book,
                                 ), "physical_dtype", None))
                             )
-                            for call, operand_id in zip(
-                                broadcast_calls, (left, right), strict=True,
-                            )
+                            for call, operand_id, _geometry in arms
                         )
                     if valid:
                         broadcast_callee = (
                             None if selection
                             else "broadcast_double" if float_call or float_equal
                             else "broadcast_int64"
-                        )
-                        input_geometry = tuple(
-                            (wide_shape, wide_rank)
-                            if operand_id == wide else
-                            (narrow_shape, narrow_rank)
-                            for operand_id in (left, right)
                         )
                         valid = all(
                             (selection
@@ -9304,10 +9347,7 @@ class CorrelationTable:
                             and int(call.args[5].id) == output_rank
                             for operand_position, (
                                 call, operand_id, (shape_id, rank_id),
-                            ) in enumerate(zip(
-                                broadcast_calls, (left, right), input_geometry,
-                                strict=True,
-                            ))
+                            ) in enumerate(arms)
                         )
                 if valid and float_equal:
                     checked_block = function.blocks[pass_name]
@@ -10113,7 +10153,7 @@ class CorrelationTable:
         """Computed metadata must traverse one exact aggregate call output."""
 
         from .concordance_declarations import (
-            AGGREGATE_PASSTHROUGH_REBINDING, SSA_VALUE,
+            AGGREGATE_PASSTHROUGH_REBINDING, PASSTHROUGH_OUTPUT_RETIREMENT, SSA_VALUE,
             TENSOR_METADATA_RESULT_BINDING,
             TENSOR_METADATA_CALL_BINDING,
             TENSOR_OWNED_HEAP_BINDING,
@@ -10433,6 +10473,32 @@ class CorrelationTable:
                     and folded == set(mapping)
                     and len(passthroughs) >= len(folded)
                 )
+                def returned_or_retired(position, callee_id, rebind_ref):
+                    # The callee returns its own formal at the folded
+                    # position, or that Ret slot was retired because every
+                    # call rebound it to its actual
+                    # (retire_passthrough_aggregate_outputs): its
+                    # PASSTHROUGH_OUTPUT_RETIREMENT row names this formal at
+                    # this old position and cites this call's rebinding.
+                    if (position < len(returns[0].args)
+                            and int(returns[0].args[position].id) == callee_id):
+                        return True
+                    # (Retiring an earlier slot shifts the later ones, so a
+                    # retired old position may still be inside the Ret.)
+                    label = next((name for name, block in callee.blocks.items()
+                                  if returns[0] in block.instrs), None)
+                    retirement_row = ((function_scope_of(callee), str(callee.name)),
+                                      str(label), int(position))
+                    retirement = book.latest_ref(PASSTHROUGH_OUTPUT_RETIREMENT,
+                                                 retirement_row)
+                    return (
+                        label is not None and retirement is not None
+                        and book.page(PASSTHROUGH_OUTPUT_RETIREMENT).cell(
+                            retirement.row, retirement.column) == callee_id
+                        and any(cause.page == rebind_ref.page and cause.row == rebind_ref.row
+                                for cause, _stage in book.edges_into(retirement))
+                    )
+
                 if valid:
                     for old_id, new_id, callee_id in zip(
                         previous_fact[2], fact[2], fact[1], strict=True,
@@ -10450,10 +10516,9 @@ class CorrelationTable:
                                 )
                                 or int(matching[0][2]) != int(callee_id)
                                 or int(matching[0][3]) != int(new_id)
-                                or int(matching[0][0]) >= len(returns[0].args)
-                                or int(returns[0].args[
-                                    int(matching[0][0])
-                                ].id) != int(callee_id)
+                                or not returned_or_retired(
+                                    int(matching[0][0]), int(callee_id), rebind[0],
+                                )
                                 or sum(int(actual.id) == int(new_id)
                                        and int(formal.id) == int(callee_id)
                                        for actual, formal in zip(

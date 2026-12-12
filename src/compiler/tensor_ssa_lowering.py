@@ -2862,11 +2862,39 @@ def publish_computed_region_result_metadata(
             # Tensors sharing one geometry name the same (actual, formal)
             # pair; that is one binding.  An actual bound to two formals, or
             # a formal fed by two actuals, is a conflict.
-            requested_pairs = tuple(dict.fromkeys(
-                (int(actual.id), int(formal.id))
-                for entry in same_call
-                for actual, formal in zip(entry[4], entry[5], strict=True)
-            ))
+            # Program: where(v > 1, v * 2, ones_like(v) * x). One pass
+            # bound the mask's and product's shared metadata into the
+            # selection's region; a later pass bound the third arm's. The
+            # row is the Call's one receipt: its prior pairs that are still
+            # live stay in it, and the revision keeps citing the producer
+            # bindings that proved them. Reposting only the later triple
+            # dropped the first arms' geometry from the book.
+            prior_binding = book.latest_ref(TENSOR_METADATA_CALL_BINDING, binding_row)
+            prior_pairs = ()
+            prior_sources = ()
+            if prior_binding is not None:
+                prior_fact = book.page(prior_binding.page).cell(
+                    prior_binding.row, prior_binding.column,
+                )
+                current_pairs = {
+                    (int(actual.id), int(formal.id))
+                    for actual, formal in zip(downstream.args, target.args)
+                } if len(downstream.args) == len(target.args) else set()
+                prior_pairs = tuple(
+                    pair for pair in zip(*prior_fact, strict=True)
+                    if pair in current_pairs
+                )
+                prior_sources = (prior_binding, *(
+                    book.latest_ref(cause.page, cause.row) or cause
+                    for cause, _stage in book.edges_into(prior_binding)
+                    if cause.page == TENSOR_METADATA_RESULT_BINDING
+                )) if prior_pairs else ()
+            requested_pairs = tuple(dict.fromkeys((
+                *prior_pairs,
+                *((int(actual.id), int(formal.id))
+                  for entry in same_call
+                  for actual, formal in zip(entry[4], entry[5], strict=True)),
+            )))
             if (len({actual for actual, _formal in requested_pairs})
                     != len(requested_pairs)
                     or len({formal for _actual, formal in requested_pairs})
@@ -2889,6 +2917,7 @@ def publish_computed_region_result_metadata(
                 raise ValueError("computed tensor metadata lost a producer binding")
             binding_sources = tuple(dict.fromkeys(
                 item for item in (
+                    *prior_sources,
                     *result_refs,
                     *(entry[8] for entry in same_call if entry[8] is not None),
                     ssa_value_identity_cell(
@@ -4363,6 +4392,35 @@ def _folded_view_occurrence(value: Any) -> bool:
 
     view = (getattr(value, "accounting", None) or {}).get("ssa_storage_view")
     return isinstance(view, Mapping) and view.get("folded_view_id") is not None
+
+
+def _declared_local_span(module, function, value_id):
+    """Whether ``value_id`` is a declared span input that reads its own length.
+
+    A span crosses a boundary as a pointer carrying its length. The declared
+    input or field (its CONTROL_VALUE_BINDING a PARAMETER_SEED or
+    FIELD_INCUMBENT naming this very formal) owns local ``extent`` queries;
+    a REGION_RESULT or CALL_RESULT formal awaits its producer's transported
+    metadata instead.
+    """
+    from .concordance_declarations import (
+        BindingKind, CONTROL_VALUE_BINDING, ControlBinding,
+    )
+    from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
+
+    book = identity_book(module)
+    if not any(int(formal.id) == int(value_id) for formal in function.args):
+        return False
+    fact = posted_ssa_value_fact(function, int(value_id), book=book)
+    if (fact is None or fact.storage != "span"
+            or type(fact.rank) is not int or fact.rank <= 0):
+        return False
+    row = (function_scope_of(function), int(value_id))
+    ref = book.latest_ref(CONTROL_VALUE_BINDING, row)
+    binding = None if ref is None else book.page(ref.page).cell(ref.row, ref.column)
+    return (isinstance(binding, ControlBinding)
+            and binding.kind in {BindingKind.PARAMETER_SEED, BindingKind.FIELD_INCUMBENT}
+            and binding.ssa_value.row == row)
 
 
 def _shared_select_geometry(module, function, operands, *, pending=()):
@@ -13530,6 +13588,9 @@ def lower_tensor_calls_to_repository_ssa(
                             _dynamic_tensor_geometry_evidence(
                                 module, function, int(operand.id),
                             ) is None
+                            and not _declared_local_span(
+                                module, function, int(operand.id),
+                            )
                             for operand in unsettled_span_operands
                         )):
                     # (A runtime span whose exact geometry evidence is
@@ -14777,6 +14838,22 @@ def lower_tensor_calls_to_repository_ssa(
                     )
                 from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
                 scalar_geometry = None
+                if operation == "where" and len(data_args) == 3 and instruction.res is not None:
+                    # Program: where(v > 1, v * 2, v) over a declared span v,
+                    # planned so the selection's region receives v itself as
+                    # a feed beside the two computed spans. The declared input
+                    # reads its own length here exactly as a binary's operand
+                    # does below; region and call results keep awaiting their
+                    # producer's transported metadata.
+                    for operand in data_args:
+                        descriptor = tensor_table.by_id(int(operand.id))
+                        if (descriptor is not None
+                                and descriptor.metadata_state == "unresolved"
+                                and int(operand.id) in function_argument_ids
+                                and _declared_local_span(
+                                    module, function, int(operand.id),
+                                )):
+                            ensure_dynamic(prefix, operand)
                 if (opcode_contract is not None
                         and (opcode_contract[0] == "binary" and len(data_args) == 2
                              or opcode_contract[0] == "unary" and len(data_args) == 1)):
@@ -14967,6 +15044,7 @@ def lower_tensor_calls_to_repository_ssa(
                 # none), and each span is then conformed to the result's
                 # runtime geometry before the selection runs over it.
                 broadcast_pair = tuple(data_args)
+                select_group_members = {}
                 checked_float_equal = False
                 if (operation == "where" and len(data_args) == 3
                         and select_geometry is None
@@ -14988,6 +15066,44 @@ def lower_tensor_calls_to_repository_ssa(
                         if fact is not None and fact.storage == "scalar"
                         and fact.rank == 0
                     )
+                    if len(_select_spans) == 3:
+                        # Program: where(v > 1, v * 2, v), its region fed the
+                        # mask and the product with their transported
+                        # geometry and v with the extents v reads itself.
+                        # Each span carries its own length; spans whose exact
+                        # evidence names one (shape, rank, count) triple are
+                        # one geometry. Two geometries are the wide/narrow
+                        # pair of the runtime broadcast below, and every span
+                        # of a group is conformed to the checked output.
+                        _select_evidence = tuple(
+                            (value, _dynamic_tensor_geometry_evidence(
+                                module, function, int(value.id), pending=prefix,
+                            )) for value in _select_spans
+                        )
+                        if all(evidence is not None for _value, evidence in _select_evidence):
+                            _select_groups = {}
+                            for value, evidence in _select_evidence:
+                                _select_groups.setdefault(
+                                    tuple(int(item.id) for item in evidence[0]), [],
+                                ).append((value, evidence))
+                            if len(_select_groups) == 2:
+                                broadcast_pair = tuple(
+                                    members[0][0] for members in _select_groups.values()
+                                )
+                                for members in _select_groups.values():
+                                    for value, evidence in members[1:]:
+                                        select_group_members[int(value.id)] = (
+                                            members[0][0], evidence,
+                                        )
+                            else:
+                                shortfalls.append(TensorSSALoweringShortfall(
+                                    function_name, block_name, operation,
+                                    "selection over three spans of three distinct "
+                                    "runtime geometries has no checked broadcast",
+                                ))
+                                rewritten.extend(prefix)
+                                rewritten.append(instruction)
+                                continue
                     if len(_select_spans) == 2 and len(_select_scalars) == 1:
                         broadcast_pair = _select_spans
                         # The runtime broadcast's result takes the output
@@ -15052,10 +15168,19 @@ def lower_tensor_calls_to_repository_ssa(
                         )
                         wide_metadata = () if wide_evidence is None else wide_evidence[0]
                         narrow_metadata = () if narrow_evidence is None else narrow_evidence[0]
-                        geometry_cells = tuple(dict.fromkeys(
-                            cell for evidence in (wide_evidence, narrow_evidence)
-                            if evidence is not None for cell in evidence[1]
-                        ))
+                        geometry_cells = tuple(dict.fromkeys((
+                            *(cell for evidence in (
+                                wide_evidence, narrow_evidence,
+                                *(member_evidence for _representative, member_evidence
+                                  in select_group_members.values()),
+                            ) if evidence is not None for cell in evidence[1]),
+                            # A selection's grouped arm is cited by its own
+                            # scoped SSA value beside its geometry evidence.
+                            *(cell for member_id in select_group_members
+                              if (cell := ssa_value_identity_cell(
+                                  function, member_id, book=book,
+                              )) is not None),
+                        )))
                         static_operands = tuple(
                             (value, descriptor, fact)
                             for value, descriptor, fact in (
@@ -15348,7 +15473,14 @@ def lower_tensor_calls_to_repository_ssa(
                         }
                         mixed_runtime_geometry[int(result.id)] = count
                         pending_runtime_broadcast_guards.append((
-                            block, guard, instruction, tuple(data_args),
+                            # The receipt's (left, right) are the broadcast's
+                            # own two operands: a selection's two geometry
+                            # representatives in authored order, never its
+                            # rank-0 arm or a member of a representative's
+                            # group.
+                            block, guard, instruction,
+                            (tuple(broadcast_pair) if operation == "where"
+                             else tuple(data_args)),
                             wide, narrow, wide_metadata, narrow_metadata,
                             aligned, output_shape, rank, count, status,
                             invalid, helper, imported_cells,
@@ -15381,6 +15513,17 @@ def lower_tensor_calls_to_repository_ssa(
                                 function_scope_of as _conform_scope,
                             )
                             pair_ids = {int(value.id) for value in broadcast_pair}
+                            for member_id, (_representative, member_evidence) in (
+                                    select_group_members.items()):
+                                # A span sharing its group's exact geometry is
+                                # conformed from its own extents, which are
+                                # that geometry's values (its evidence cells
+                                # are already among the broadcast's causes).
+                                pair_ids.add(member_id)
+                                dynamic_extents.setdefault(member_id, dict(zip(
+                                    ("shape", "rank", "element_count"),
+                                    member_evidence[0], strict=True,
+                                )))
                             conformed_operands = []
                             for operand in data_args:
                                 if int(operand.id) not in pair_ids:
