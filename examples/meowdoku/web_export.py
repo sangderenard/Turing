@@ -228,13 +228,16 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     """
     material_index = {role: db.register(f"meowdoku_{role}", PHONG_MATERIALS[role]) for role in PHONG_MATERIALS}
     material_extras = {}
-    reference_names = {name for name in MATERIAL_CATALOG if name.startswith("reference_") or name.startswith("fabric_")}
-    # Light-table bench hardware appends after the fabrics, in catalogue order.
-    reference_names |= set(BENCH_HARDWARE) | {"vu_dial_gloss_white", "vu_pointer_orange_glass",
-                                         "rack_lcd_backlight_green", "rack_lcd_segment_ink",
-                                         "rack_disk_read_led_green", "rack_door_smoked_glass"}
+    deferred_names = {name for name in MATERIAL_CATALOG if name.startswith(("reference_", "fabric_"))}
+    # This group registers after the ribbons, in catalogue order. Append new rows
+    # at the end of MATERIAL_CATALOG to keep every published ID fixed.
+    deferred_names |= set(BENCH_HARDWARE) | {
+        "vu_dial_gloss_white", "vu_pointer_orange_glass", "rack_lcd_backlight_green",
+        "rack_lcd_segment_ink", "rack_disk_read_led_green", "rack_door_smoked_glass",
+        "metal_galvanized",
+    }
     for name, material in MATERIAL_CATALOG.items():
-        if name in reference_names:
+        if name in deferred_names:
             continue
         material_index[name] = db.register(name, material)
         if name == "calibration_gray20":
@@ -253,7 +256,7 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
         name = f"ribbon_{ribbon + 1}"
         material_index[name] = db.register(name, MATERIAL_CATALOG[source])
     for name in MATERIAL_CATALOG:
-        if name in reference_names:
+        if name in deferred_names:
             material_index[name] = db.register(name, MATERIAL_CATALOG[name])
     return material_index, material_extras
 
