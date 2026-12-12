@@ -266,10 +266,11 @@ function startPage() {
 
   async function loadIndex() {
     const { status, body } = await getJson("/api/worldmap/index");
-    if (status === 403) {
-      // /browse is dev_ui only: without it the "Back to browse" link opens a bare 403, so point it home.
+    // /browse is dev_ui only: the page ships "Back to home" (no script, no capability, no 403). This index is dev_ui
+    // gated too (server.py _worldmap_get), so a 200 here proves the visitor may open /browse.
+    if (status === 200) {
       const back = $("back");
-      if (back) { back.href = "/"; back.textContent = "Back to home"; }
+      if (back) { back.href = "/browse"; back.textContent = "Back to browse"; }
     }
     if (status !== 200 || !body) return setStatus(status === 403 ? "Developer access is required." : "Could not load the index (" + status + ").", true);
     const repos = body.repos || [];

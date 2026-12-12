@@ -365,10 +365,15 @@ function drawMap() {
   }
 }
 
-// /browse is dev_ui only: without it the "Back to browse" link opens a bare 403, so point it home.
+// /browse is dev_ui only: the page ships "Back to home" (no script, no capability, no 403) and offers browse to dev_ui holders.
 function leaveBrowse() {
   const back = document.getElementById("back");
   if (back) { back.href = "/"; back.textContent = "Back to home"; }
+}
+
+function offerBrowse() {
+  const back = document.getElementById("back");
+  if (back) { back.href = "/browse"; back.textContent = "Back to browse"; }
 }
 
 function explain(res, what) {
@@ -545,6 +550,7 @@ async function setupWalk() {
   const who = res.status === 200 && res.body ? res.body : null;
   state.canEdit = !!(who && (who.capabilities || []).includes("nodus_edit"));
   if (!who || !(who.capabilities || []).includes("dev_ui")) return;
+  offerBrowse();
   $("walk").hidden = false;
   if (!who.signed_in) { $("walknote").hidden = false; return; }
   $("walkbar").hidden = false;
