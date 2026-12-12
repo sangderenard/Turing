@@ -8749,7 +8749,8 @@ class CorrelationTable:
             posted_ssa_value_fact, ssa_block_identity_cell,
         )
         from .tensor_ssa_lowering import (
-            _SHAPED_SSA_OPERATIONS, _dynamic_tensor_geometry_evidence,
+            _RUNTIME_COMPARISON_OPERATIONS, _SHAPED_SSA_OPERATIONS,
+            _dynamic_tensor_geometry_evidence,
         )
 
         book = identity_book(module)
@@ -9144,9 +9145,9 @@ class CorrelationTable:
                 # Raw equality keeps its Boolean result while the checked
                 # operands use the float64 broadcast kernel.
                 float_equal = (
-                    operation == "equal"
+                    operation in _RUNTIME_COMPARISON_OPERATIONS
                     and source is not None
-                    and _SHAPED_SSA_OPERATIONS.get(source.op) == "equal"
+                    and _SHAPED_SSA_OPERATIONS.get(source.op) == operation
                     and len(source.args) == 2
                     and wide_fact.dtype == wide_fact.physical_dtype == "float64"
                     and narrow_fact.dtype == narrow_fact.physical_dtype == "float64"

@@ -3212,7 +3212,35 @@ def publish_computed_region_result_metadata(
     # established span/rank2; no fresh binding is pending on the later pass.
     # Read the live Call and its existing receipt to register that input
     # descriptor as soon as the physical declaration is complete.
-    from .ssa_record_return_state import posted_ssa_value_fact
+    from .ssa_record_return_state import (
+        metadata_result_caller_value, posted_ssa_value_fact,
+    )
+
+    def _result_cause_feeds(caller, cause, tensor_id):
+        # Program: ``where(judged(metrics), ...)``: the region's condition
+        # formal 9 is ``judged``'s returned span.  Wrong record: the proof
+        # required a RESULT_BINDING cause whose callee output id IS the
+        # formal's id, which holds for a planned region (it keeps numeric
+        # ids) but not for an ordinary source Call, whose RESULT row names
+        # the callee's own Ret value (3).  Rule: the cause feeds the formal
+        # when its row is the formal's id, or when that row's exact Call
+        # projects it onto the formal (``metadata_result_caller_value``,
+        # the existing CALL_RECORD result binding).
+        if cause.page != TENSOR_METADATA_RESULT_BINDING:
+            return False
+        if cause.row[3] == tensor_id:
+            return True
+        call = next((
+            instruction for block in caller.blocks.values()
+            for instruction in block.instrs
+            if instruction.op == "Call" and instruction.res is not None
+            and int(instruction.res.id) == int(cause.row[1])
+        ), None)
+        projected = None if call is None else metadata_result_caller_value(
+            module, caller, call, cause, book=book,
+        )
+        return projected is not None and int(projected[0]) == tensor_id
+
     for binding_row in tuple(book.page(TENSOR_METADATA_CALL_BINDING).rows()):
         target = module.functions.get(str(binding_row[4]))
         caller = module.functions.get(str(binding_row[1]))
@@ -3270,8 +3298,7 @@ def publish_computed_region_result_metadata(
                                metadata_ids, metadata_formals, strict=True,
                            ))
                     or not any(
-                        cause.page == TENSOR_METADATA_RESULT_BINDING
-                        and cause.row[3] == tensor_id
+                        _result_cause_feeds(caller, cause, tensor_id)
                         for cause, _stage in book.edges_into(bound)
                     )):
                 raise ValueError(
@@ -3988,6 +4015,15 @@ _SHAPED_SSA_OPERATIONS = {
     "broadcast_to": "broadcast_to", "expand": "expand",
     "unfold2d": "unfold2d", "fold2d": "fold2d",
 }
+
+# The six catalogued comparisons.  Over two runtime-sized float64 spans each
+# is the same checked lane: both operands conformed to the checked output
+# geometry by ``broadcast_double``, the raw comparison kept over them with its
+# own Boolean result (``equal`` was the first; ``pub_values > pub_limits`` in
+# the dt controller is the same shape with another predicate).
+_RUNTIME_COMPARISON_OPERATIONS = frozenset({
+    "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
+})
 
 
 #: The tensor-contract accounting keys a call edge transports
@@ -4823,6 +4859,40 @@ def _declared_local_span(module, function, value_id):
             and binding.ssa_value.row == row)
 
 
+def _unbound_pointer_formal(module, function, value_id):
+    """Whether ``value_id`` is a planned region's span formal with no producer.
+
+    Program: ``metrics.pub_present.any()`` and
+    ``(metrics.pub_present * metrics.pub_limits_present).any()`` where
+    ``metrics`` is the record ``coerce_metrics`` returned.  The field reaches
+    the region as a formal whose CONTROL_VALUE_BINDING is ``Unresolved``
+    ``no_producer_at_use``: the caller's placeholder is bound to the record's
+    Load only at frame linking, after tensor lowering.  Wrong record: only a
+    PARAMETER_SEED / FIELD_INCUMBENT formal read its own extents, so nothing
+    read this pointer's length and every reduction and broadcast over it
+    refused (``sum`` alone read it).  Rule: a span is a pointer carrying its
+    length; inside a planned region such a formal reads its own extents.
+    The caller does not: there the value is still the placeholder, and an
+    ``extent`` at its entry would precede the Load frame linking inserts.
+    """
+    from .concordance_declarations import CONTROL_VALUE_BINDING, NO_PRODUCER_AT_USE
+    from .identity_concordance import Unresolved
+    from .ssa_record_return_state import function_scope_of, posted_ssa_value_fact
+
+    if not (function.metadata or {}).get("source_region_integral"):
+        return False
+    if not any(int(formal.id) == int(value_id) for formal in function.args):
+        return False
+    book = identity_book(module)
+    fact = posted_ssa_value_fact(function, int(value_id), book=book)
+    if (fact is None or fact.storage != "span"
+            or type(fact.rank) is not int or fact.rank <= 0):
+        return False
+    ref = book.latest_ref(CONTROL_VALUE_BINDING, (function_scope_of(function), int(value_id)))
+    binding = None if ref is None else book.page(ref.page).cell(ref.row, ref.column)
+    return isinstance(binding, Unresolved) and binding.reason == NO_PRODUCER_AT_USE
+
+
 def _shared_select_geometry(module, function, operands, *, pending=()):
     """The one runtime geometry a ``where`` selects over, or ``None``.
 
@@ -5165,7 +5235,19 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
                   and instruction.attributes.get("ssa_output_argument") == 2
                   and len(instruction.args) == 5 and int(instruction.args[3].id) == ids[2]
                   and int(instruction.args[2].id) == descriptor.data_value_id)
-        if signature is None or signature[0] != "binary" or not (raw or native):
+        # Program: ``pub_present * pub_limits_present * (pub_values >
+        # pub_limits)`` over the returned record's runtime spans.  Wrong
+        # record: the checked comparison's Boolean result (the raw comparison
+        # kept over its conformed operands) was neither the raw int64 nor the
+        # binary_double lane, so its geometry read as absent and the Mul
+        # consuming it refused.  Rule: a kept comparison of the catalogued six,
+        # two operands, Boolean physical result, is the same checked binary.
+        compare = (instruction.op != "Call" and physical.physical_dtype == "bool"
+                   and _SHAPED_SSA_OPERATIONS.get(instruction.op, instruction.op)
+                   in _RUNTIME_COMPARISON_OPERATIONS
+                   and fact[0] in _RUNTIME_COMPARISON_OPERATIONS
+                   and len(instruction.args) == 2)
+        if signature is None or signature[0] != "binary" or not (raw or native or compare):
             return None
         return metadata, (*cells, broadcast)
     inherited = book.latest_ref(TENSOR_ELEMENTWISE_EXTENT_BINDING, (
@@ -5293,6 +5375,12 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         if (isinstance(fact, ControlBinding)
                 and fact.kind in {BindingKind.PARAMETER_SEED, BindingKind.FIELD_INCUMBENT}
                 and fact.ssa_value.row == (function_scope_of(function), value_id)):
+            return metadata, (*cells, binding)
+        # A formal with no producer at its use (a field of a record a call
+        # returned, its caller's placeholder bound to the Load only at frame
+        # linking) is a pointer carrying its length: its own extent reads,
+        # local to it, are its geometry, cited with its binding cell.
+        if _unbound_pointer_formal(module, function, value_id):
             return metadata, (*cells, binding)
         return None
     if not all(any(int(formal.id) == identity for formal in function.args) for identity in ids):
@@ -14079,6 +14167,9 @@ def lower_tensor_calls_to_repository_ssa(
                             and not _declared_local_span(
                                 module, function, int(operand.id),
                             )
+                            and not _unbound_pointer_formal(
+                                module, function, int(operand.id),
+                            )
                             for operand in unsettled_span_operands
                         )):
                     # (A runtime span whose exact geometry evidence is
@@ -15338,9 +15429,11 @@ def lower_tensor_calls_to_repository_ssa(
                         if (descriptor is not None
                                 and descriptor.metadata_state == "unresolved"
                                 and int(operand.id) in function_argument_ids
-                                and _declared_local_span(
+                                and (_declared_local_span(
                                     module, function, int(operand.id),
-                                )):
+                                ) or _unbound_pointer_formal(
+                                    module, function, int(operand.id),
+                                ))):
                             ensure_dynamic(prefix, operand)
                 if (opcode_contract is not None
                         and (opcode_contract[0] == "binary" and len(data_args) == 2
@@ -15363,9 +15456,10 @@ def lower_tensor_calls_to_repository_ssa(
                                 and fact is not None and fact.storage == "span"
                                 and type(fact.rank) is int and fact.rank > 0
                                 and int(operand.id) in function_argument_ids
-                                and isinstance(binding, ControlBinding)
-                                and binding.kind in {BindingKind.PARAMETER_SEED, BindingKind.FIELD_INCUMBENT}
-                                and binding.ssa_value.row == (function_scope_of(function), int(operand.id))):
+                                and (isinstance(binding, ControlBinding)
+                                     and binding.kind in {BindingKind.PARAMETER_SEED, BindingKind.FIELD_INCUMBENT}
+                                     and binding.ssa_value.row == (function_scope_of(function), int(operand.id))
+                                     or _unbound_pointer_formal(module, function, int(operand.id)))):
                             ensure_dynamic(prefix, operand)
                     span_positions = [index for index, fact in enumerate(facts)
                                       if fact is not None and fact.storage == "span"
@@ -15978,7 +16072,7 @@ def lower_tensor_calls_to_repository_ssa(
                         ))
                         result_fact = posted_ssa_value_fact(function, int(result.id), book=book)
                         checked_float_equal = (
-                            operation == "equal"
+                            operation in _RUNTIME_COMPARISON_OPERATIONS
                             and result_fact is not None
                             and result_fact.dtype == result_fact.physical_dtype == "bool"
                             and result_fact.storage == "span" and result_fact.rank == broadcast_rank
@@ -17148,18 +17242,27 @@ def lower_tensor_calls_to_repository_ssa(
                                     CONTROL_VALUE_BINDING,
                                 ).cell(resolved.row, resolved.column)
                                 admission_cells = (resolved,)
+                        # A region's unbound pointer formal reads its own
+                        # length (_unbound_pointer_formal), as ``sum`` does;
+                        # a REGION_RESULT/CALL_RESULT formal still waits for
+                        # its producer's transported metadata.
+                        unbound_pointer = _unbound_pointer_formal(
+                            module, function, int(source.id),
+                        )
                         if (
                             source_descriptor is not None
                             and source_descriptor.metadata_state == "unresolved"
                             and int(source.id) in function_argument_ids
-                            and isinstance(source_binding, ControlBinding)
-                            and source_binding.kind in {
-                                BindingKind.PARAMETER_SEED,
-                                BindingKind.FIELD_INCUMBENT,
-                            }
-                            and source_binding.ssa_value.row == (
-                                function_scope_of(function), int(source.id),
-                            )
+                            and (unbound_pointer or (
+                                isinstance(source_binding, ControlBinding)
+                                and source_binding.kind in {
+                                    BindingKind.PARAMETER_SEED,
+                                    BindingKind.FIELD_INCUMBENT,
+                                }
+                                and source_binding.ssa_value.row == (
+                                    function_scope_of(function), int(source.id),
+                                )
+                            ))
                         ):
                             ensure_dynamic(prefix, source)
                         geometry = _dynamic_tensor_geometry_evidence(
