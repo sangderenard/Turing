@@ -110,19 +110,42 @@ function renderCrumbs(doc) {
   if (here) { nav.append(el("span", { class: "sep", text: "/" }), el("strong", { text: here })); }
 }
 
+// The listing lives under /browse/<root>/<path...>; opened as /browse.html (or anywhere else) list the top instead of
+// asking the static page for ?format=json, which answers HTML (ticket 3dcf7c6d, case 15f87fde).
+function listingPath() {
+  const p = location.pathname;
+  return p === "/browse" || p.startsWith("/browse/") ? p : "/browse/";
+}
+
 function agentPrompt() {
-  const url = new URL(location.pathname + "?format=text", location.origin).href;
+  const url = new URL(listingPath() + "?format=text", location.origin).href;
   return `${url}\nRead this plain-text listing (tab-separated: kind, bytes, sha256 prefix, name, description) and follow the "next:" URLs to walk subdirectories.`;
 }
 
+// Fetch and check the listing.  Every failure becomes a sentence about the listing; a raw parser or type error never
+// reaches #status.  A JSON error body ({"error": "..."}) on a failed answer is shown as the server wrote it.
+async function fetchListing(url) {
+  let r;
+  try { r = await fetch(url, { headers: { Accept: "application/json" }, credentials: "same-origin" }); }
+  catch (err) { throw new Error(`${url} could not be fetched (${err.message || err})`); }
+  const type = r.headers.get("Content-Type") || "";
+  let doc = null, decoded = false;
+  if (type.includes("json")) { try { doc = await r.json(); decoded = true; } catch { /* reported below */ } }
+  if (!r.ok) {
+    if (doc && typeof doc.error === "string" && doc.error) throw new Error(doc.error);
+    throw new Error(`${url} answered ${r.status} ${r.statusText}`.trim());
+  }
+  const what = !type.includes("json") ? (type || "without a content type") : !decoded ? "with JSON that does not parse" : "with JSON that has no entries array";
+  if (!doc || typeof doc !== "object" || !Array.isArray(doc.entries)) throw new Error(`${url} answered ${r.status} ${what}, not a listing`);
+  if (!Array.isArray(doc.parents)) doc.parents = [];
+  return doc;
+}
+
 async function load() {
-  const url = location.pathname + "?format=json";
+  const url = listingPath() + "?format=json";
   let doc;
-  try {
-    const r = await fetch(url, { headers: { Accept: "application/json" }, credentials: "same-origin" });
-    doc = await r.json();
-    if (!r.ok) throw new Error(doc.error || r.statusText);
-  } catch (err) { $("status").textContent = String(err.message || err); $("status").className = "bad"; return; }
+  try { doc = await fetchListing(url); }
+  catch (err) { $("status").textContent = String(err.message || err); $("status").className = "bad"; return; }
   state.doc = doc;
   $("status").textContent = `${doc.entries.length} entries` + (doc.truncated ? " (truncated)" : "") + (doc.hash_deferred ? ", some hashes deferred" : "");
   document.title = "Browse " + ([doc.root, doc.path].filter(Boolean).join("/") || "/");
