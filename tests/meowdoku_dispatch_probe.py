@@ -16,9 +16,11 @@ from __future__ import annotations
 import http.client
 import json
 import pathlib
+import shutil
 import sys
 import tempfile
 import threading
+import warnings
 from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 
@@ -59,6 +61,7 @@ class DispatchProbe:
         self._calls: list[str] = []
         self._done = threading.Event()
         self._recording = threading.local()
+        self.left_behind: list[str] = []                 # paths __exit__ could not remove (a locked DLL on Windows)
 
     # ---- the profile hook: only frames of request threads, only code under the roots
     def _profile(self, frame, event, arg):
@@ -118,8 +121,25 @@ class DispatchProbe:
         self.httpd.server_close()
         self._thread.join(timeout=5)
         self.sessions.accounts._conn.close()            # Windows: an open sqlite file cannot be removed
-        self._tmp.cleanup()
+        self._cleanup()
         return False
+
+    def _cleanup(self):
+        """Remove the temp dir; what Windows keeps locked is left behind and named, not raised (ticket 6edc3d12).
+
+        A palette_rank request makes the server load a palette scorer DLL from inside the temp dir, and Windows will not
+        unlink a loaded DLL.  On Python 3.11 ``ignore_cleanup_errors=True`` does not cover every route: TemporaryDirectory's
+        onerror calls ``_resetperms`` (chmod) outside its own PermissionError guard, so the error can escape and fail the
+        module teardown of a run whose tests all passed (seen once in a 378-test catalog dispatch run).
+        """
+        try:
+            self._tmp.cleanup()
+        except OSError as error:
+            shutil.rmtree(self._tmp.name, ignore_errors=True)
+            root = pathlib.Path(self._tmp.name)
+            self.left_behind = sorted(str(p) for p in root.rglob("*")) or ([str(root)] if root.exists() else [])
+            warnings.warn("dispatch probe left %d path(s) in %s: %s" % (len(self.left_behind), root, error),
+                          RuntimeWarning, stacklevel=3)
 
     def request(self, method: str, path: str, body: bytes | str | dict | None = None, headers: dict | None = None,
                 signed_in: bool = True, https: bool = False) -> Result:

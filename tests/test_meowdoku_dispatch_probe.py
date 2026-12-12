@@ -39,6 +39,38 @@ def test_probe_restores_the_thread_profile():
     assert after is before
 
 
+def test_probe_exit_survives_a_locked_temp_file():
+    """Ticket 6edc3d12: a file Windows keeps locked in the temp dir must not fail __exit__ (it is named instead)."""
+    import os
+    import pytest
+    probe = DispatchProbe()
+    with pytest.warns(RuntimeWarning, match="dispatch probe left"):
+        with probe:
+            probe.request("GET", "/api/whoami")
+            root = pathlib.Path(probe._tmp.name)
+            real_cleanup = probe._tmp.cleanup
+
+            def locked_cleanup():                    # what Python 3.11 raises for a loaded DLL on Windows
+                raise PermissionError(13, "Access is denied", str(root / "palette_scorer.dll.tmp"))
+            probe._tmp.cleanup = locked_cleanup
+            held = open(root / "held.bin", "wb")     # on Windows this file really cannot be unlinked while open
+    try:
+        if os.name == "nt":
+            assert str(root / "held.bin") in probe.left_behind, probe.left_behind
+        assert not (root / "web").exists()           # everything that could go, went
+    finally:
+        held.close()
+        real_cleanup()
+    assert not root.exists()
+
+
+def test_probe_exit_leaves_nothing_when_nothing_is_locked():
+    probe = DispatchProbe()
+    with probe:
+        root = pathlib.Path(probe._tmp.name)
+    assert probe.left_behind == [] and not root.exists()
+
+
 def test_probe_wires_what_main_wires():
     """main() gives Sessions its profiles, job registry and lifecycle; without them these handlers dropped the connection."""
     with DispatchProbe() as probe:
