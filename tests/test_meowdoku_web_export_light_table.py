@@ -12,7 +12,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "examples")]
 
-from meowdoku.web_export import browser_light_table_parts  # noqa: E402
+import json  # noqa: E402
+
+import pytest  # noqa: E402
+
+from meowdoku.web_export import (  # noqa: E402
+    ASSETS_JSON_BUDGET_BYTES, assets_json_text, browser_light_table_parts)
 
 
 def _catalog() -> dict:
@@ -50,3 +55,34 @@ def test_export_assets_uses_the_browser_catalogue():
     source = (ROOT / "examples" / "meowdoku" / "web_export.py").read_text(encoding="utf-8")
     assert 'assets["lightTableParts"] = browser_light_table_parts(studio_part_catalog())' in source
     assert 'assets["lightTableParts"] = studio_part_catalog()' not in source
+
+
+def test_assets_within_budget_are_the_plain_json_text():
+    assets = {"meshes": {"a": [1.0, 2.0]}, "lightTableParts": browser_light_table_parts(_catalog())}
+    assert assets_json_text(assets) == json.dumps(assets)
+
+
+def test_assets_exactly_at_the_budget_pass():
+    assets = {"meshes": "x" * 10}
+    size = len(json.dumps(assets))
+    assert assets_json_text(assets, budget=size) == json.dumps(assets)
+
+
+def test_assets_over_the_budget_fail_and_name_the_largest_key():
+    assets = {"meshes": "x" * 10, "lightTableParts": {"instruments": "y" * 500}}
+    size = len(json.dumps(assets))
+    with pytest.raises(ValueError) as caught:
+        assets_json_text(assets, budget=size - 1)
+    message = str(caught.value)
+    assert f"{size:,} bytes" in message
+    assert message.index("lightTableParts") < message.index("meshes")
+
+
+def test_the_budget_holds_the_present_assets_with_room_and_refuses_the_live_regression():
+    assert 35_000_000 * 1.5 < ASSETS_JSON_BUDGET_BYTES < 669_000_000 // 4
+
+
+def test_export_assets_writes_through_the_budget():
+    source = (ROOT / "examples" / "meowdoku" / "web_export.py").read_text(encoding="utf-8")
+    assert '(out / "assets.json").write_text(assets_json_text(assets), encoding="utf-8")' in source
+    assert '(out / "assets.json").write_text(json.dumps(assets)' not in source

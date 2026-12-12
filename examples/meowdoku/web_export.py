@@ -232,6 +232,30 @@ def browser_light_table_parts(catalog: dict) -> dict:
     return {key: value for key, value in catalog.items() if key != "instruments"}
 
 
+#: The most bytes ``assets.json`` may have. Marble Studio fetches the whole file
+#: at boot. Without instruments it is about 35 MB (meshes 25, terrain 5, light-table
+#: parts 4.4); with them it reached 669 MB and then 1.4 GB (ticket 5b3be593,
+#: case cac38ba0). The budget leaves about twice the present size.
+ASSETS_JSON_BUDGET_BYTES = 64 * 1024 * 1024
+
+
+def assets_json_text(assets: dict, budget: int = ASSETS_JSON_BUDGET_BYTES) -> str:
+    """``assets.json``'s text, or ``ValueError`` when it is over ``budget`` bytes.
+
+    The error names the largest top-level keys, so the export stops before a
+    file that every Studio visitor must download is written, and the existing
+    ``assets.json`` stays in place.
+    """
+    text = json.dumps(assets)
+    size = len(text.encode("utf-8"))
+    if size > budget:
+        largest = sorted(((len(json.dumps(value)), key) for key, value in assets.items()), reverse=True)[:4]
+        named = ", ".join(f"{key} {length:,}" for length, key in largest)
+        raise ValueError(f"assets.json would be {size:,} bytes, over its budget of {budget:,} "
+                         f"(ASSETS_JSON_BUDGET_BYTES); the largest keys: {named}")
+    return text
+
+
 def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     """Keep saved object material IDs stable as the public catalogue grows.
 
@@ -477,7 +501,7 @@ def export_assets(out: Path) -> dict:
         "physics": {"program": symbolic_world_physics_equations().to_data(),
                     "plugin": symbolic_world_physics_wasm_plugin().to_data()},
     }
-    (out / "assets.json").write_text(json.dumps(assets), encoding="utf-8")
+    (out / "assets.json").write_text(assets_json_text(assets), encoding="utf-8")
     return assets
 
 
