@@ -219,6 +219,19 @@ def terrain_depth_rgba(height: np.ndarray) -> np.ndarray:
     return (rgba * 255.0).round().astype(np.uint8)
 
 
+def browser_light_table_parts(catalog: dict) -> dict:
+    """The light-table catalogue as the browser gets it in ``assets.json``.
+
+    engine_toy's ``studio_part_catalog()`` also returns ``instruments``: every
+    instrument with its full triangles and graph, about 634 MB of the 669 MB
+    assets.json (ticket 5b3be593, case cac38ba0). No browser module reads it
+    (``opticsCatalogue`` reads schema, unit and parts; Studio reads programmer),
+    and Python callers take the catalogue from ``studio_part_catalog()`` itself.
+    Every other key passes through unchanged; ``catalog`` is not modified.
+    """
+    return {key: value for key, value in catalog.items() if key != "instruments"}
+
+
 def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     """Keep saved object material IDs stable as the public catalogue grows.
 
@@ -441,7 +454,7 @@ def export_assets(out: Path) -> dict:
     if str(engine_toy) not in sys.path:
         sys.path.append(str(engine_toy))
     from studio_parts import studio_part_catalog
-    assets["lightTableParts"] = studio_part_catalog()
+    assets["lightTableParts"] = browser_light_table_parts(studio_part_catalog())
     # Studio uses the Living Map's authored player input, inventory, hotbar and
     # placement records. The browser receives these engine records verbatim.
     from src.compiler.abstract_ui_input_contract import load_input_contract
