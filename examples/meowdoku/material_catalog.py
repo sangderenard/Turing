@@ -271,3 +271,9 @@ MATERIAL_CATALOG["mains_cord_grey"] = _surface(
     (0.64, 0.64, 0.62), roughness=0.45, spec_strength=0.35, shininess=40, grain=0.0)
 MATERIAL_CATALOG["earth_wire_green"] = _surface(
     (0.05, 0.42, 0.12), roughness=0.30, spec_strength=0.5, shininess=70, grain=0.0)
+# A wiring device's ivory moulding (a NEMA receptacle's face) and a MIL
+# connector's olive drab anodised aluminium shell (engine_toy connector_bin).
+MATERIAL_CATALOG["ivory_nylon"] = _surface(
+    (0.86, 0.82, 0.70), roughness=0.35, spec_strength=0.45, shininess=55, grain=0.0)
+MATERIAL_CATALOG["olive_drab_anodise"] = _surface(
+    (0.26, 0.27, 0.17), roughness=0.55, spec_strength=0.30, shininess=30, grain=0.0)
