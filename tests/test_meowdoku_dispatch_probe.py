@@ -48,6 +48,7 @@ def test_probe_wires_what_main_wires():
 
         profile = probe.request("GET", "/api/profile")
         assert profile.status == 200 and "player" in profile.json(), profile.body
+        assert profile.called("server:Table.profile"), profile.calls   # the table answered, not a look-alike dict
 
         jukebox = probe.request("GET", "/api/radio/jukebox")
         assert jukebox.status == 200, jukebox.body
