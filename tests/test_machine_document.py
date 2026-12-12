@@ -53,6 +53,10 @@ def _bench():
          "box_px": [130, 80, 150, 100]},
         {"id": "dev/d.knob_trim", "role": "control", "label": "TRIM", "law_column": "trim", "control_step": 0.1,
          "box_px": [140, 85, 160, 105]},
+        # a cabinet door over LEVEL and TRIM (and DEV's ground post), its pull beside it
+        {"id": "cab/c.door_glass", "role": "door", "setting": "door_closed", "box_px": [105, 75, 165, 110]},
+        {"id": "cab/c.door_pull", "role": "door-handle", "of": "cab/c.door_glass", "setting": "door_closed",
+         "box_px": [168, 75, 174, 110]},
     ]
     back = [
         {"id": "gen/g.power", "role": "connector", "connector": "IEC", "carries": None, "flow": None,
@@ -62,17 +66,20 @@ def _bench():
         {"id": "dev/d.output", "role": "connector", "connector": "BNC", "carries": "dev_out", "flow": "out",
          "label": "DEV OUT", "box_px": [70, 10, 80, 20]},
     ]
-    bench = {"identity": "test-bench", "label": "Test bench", "instances": {"gen": "g", "dev": "d"},
+    bench = {"identity": "test-bench", "label": "Test bench", "instances": {"gen": "g", "dev": "d", "cab": "c"},
              "settings": {"gen/frequency": 440.0, "gen/gain": 1.0, "gen/waveform": 0.0, "gen/sample": None,
-                          "dev/level": 1.0, "dev/trim": 0.0},
+                          "dev/level": 1.0, "dev/trim": 0.0, "cab/door_closed": 1.0},
              "cables": [{"identity": "c1", "from": "gen/g.output", "to": "dev/d.input", "carries": "out"},
                         {"identity": "c2", "from": "dev/d.output", "to": "dev/d.jack", "carries": "dev_out"}]}
     views = [{"name": "front", "image": "front.png", "width": 200, "height": 120, "regions": front},
-             {"name": "back", "image": "back.png", "width": 200, "height": 120, "regions": back}]
+             {"name": "back", "image": "back.png", "width": 200, "height": 120, "regions": back, "scroll": True}]
     return machine_page_model(bench, views)
 
 
 SCRIPT = """
+# the cabinet starts closed: what it covers takes no action until it opens
+adjust dev/d.knob_trim 5
+door cab/c.door_glass
 # carry and borrow on a shared setting, then its readout's limit
 adjust gen/g.knob_fine 7
 adjust gen/g.knob_fine 95
@@ -106,6 +113,10 @@ patch dev/d.jack
 patch dev/d.jack
 patch dev/d.output
 load gen/g.disk tone330.wav
+# closed again by its pull: TRIM and the ground post refuse
+door cab/c.door_pull
+adjust dev/d.knob_trim 4
+patch dev/d.ground
 show machine-page:test-bench/view/back
 """
 
@@ -119,7 +130,8 @@ const model = JSON.parse(fs.readFileSync(modelPath, "utf8"));
 const nodes = new Map();
 for (const v of model.views) for (const n of v.nodes) if (n.role !== "pointer") nodes.set(n.id, n);
 const state = {settings: {...model.settings}, cables: model.cables.map(c => ({...c})), view: model.views[0].identity,
-               pending: null, ...machineQuantumAndLimits([...nodes.values()])};
+               pending: null, doors: Object.fromEntries([...nodes.values()].filter(n => n.role === "door").map(n => [n.id, n.interaction.destination])),
+               ...machineQuantumAndLimits([...nodes.values()])};
 for (const line of fs.readFileSync(scriptPath, "utf8").split(/\r?\n/)) {
   if (!line.trim() || line.startsWith("#")) continue;
   const [type, source, arg] = line.trim().split(/\s+/);
@@ -132,7 +144,7 @@ for (const [k, v] of Object.entries(state.settings)) {
   if (typeof v === "number") settings[k] = v; else media[k] = (v && v.name) || "";
 }
 console.log(JSON.stringify({settings, media, cables: state.cables.map(c => [c.from, c.to]), view: state.view,
-                            pending: state.pending || "", quantum: state.quantum, limits: state.limits}));
+                            pending: state.pending || "", doors: state.doors, quantum: state.quantum, limits: state.limits}));
 """
     (tmp / "rules.js").write_text(rules, encoding="utf-8")
     (tmp / "model.json").write_text(json.dumps(model), encoding="utf-8")
@@ -146,7 +158,7 @@ console.log(JSON.stringify({settings, media, cables: state.cables.map(c => [c.fr
 def test_the_document_arranges_the_page_nodes_as_owners():
     doc = machine_document(_bench())
     owners = {o["id"]: o for o in doc["owners"]}
-    assert set(owners) == {"global", "gen", "dev"}
+    assert set(owners) == {"global", "gen", "dev", "cab"}
     assert {c["id"] for c in owners["gen"]["controls"]} == {
         "gen/g.knob_coarse", "gen/g.knob_fine", "gen/g.knob_gain", "gen/g.knob_wave", "gen/g.disk"}
     assert [s["id"] for s in owners["gen"]["outputs"]] == ["gen/g.output"]
@@ -157,6 +169,10 @@ def test_the_document_arranges_the_page_nodes_as_owners():
     assert ("readout", "gen/g.readout") in kinds and ("label", "gen/g.knob_wave") in kinds
     assert not any(s.get("role") == "pointer" for o in doc["owners"] for s in o["shaders"])
     assert owners["global"]["shaders"] == [{"kind": "cables"}]
+    assert {c["id"] for c in owners["cab"]["controls"]} == {"cab/c.door_glass", "cab/c.door_pull"}
+    assert {(a["type"], a["destination"]) for a in owners["cab"]["actions"]} == {("door", "cab/door_closed")}
+    # a scrolled view (a rack's interior) says so to both hosts
+    assert [v["scroll"] for v in doc["views"]] == [False, True]
     assert {(a["type"], a["destination"]) for a in owners["global"]["actions"]} == {
         ("show", "machine-page:test-bench/view/front"), ("show", "machine-page:test-bench/view/back")}
 
@@ -181,12 +197,14 @@ def test_the_shell_applies_an_action_script_as_the_web_page_does(tmp_path):
     web = _node(tmp_path, MACHINE_DOCUMENT_RULES_JS, model, SCRIPT)
     document = write_document_text(machine_document(model), tmp_path / "bench.document.txt",
                                    images={"front": "front.png", "back": "back.png"})
+    assert [line.endswith(" scroll") for line in document.read_text(encoding="utf-8").splitlines()
+            if line.startswith("view ")] == [False, True]
     desktop = tmp_path / "bench.desktop.txt"
     desktop.write_text(f"nodus.machine-desktop.v1\nbench unused\ndocument {document.as_posix()}\n", encoding="utf-8")
     out = subprocess.run([shell, str(desktop), f"--actions={tmp_path / 'script.txt'}"], capture_output=True,
                          text=True, check=True)
     native = json.loads(out.stdout.strip().splitlines()[-1])
-    for key in ("settings", "media", "cables", "view", "pending"):
+    for key in ("settings", "media", "cables", "view", "pending", "doors"):
         assert native[key] == web[key], key
     # the script did what it says: the patches made and refused
     assert ["dev/d.output", "dev/d.jack"] in web["cables"]       # the jack's end clicked first
@@ -195,3 +213,5 @@ def test_the_shell_applies_an_action_script_as_the_web_page_does(tmp_path):
     assert web["settings"]["gen/frequency"] == 0.0 and web["settings"]["gen/waveform"] == 1
     assert web["settings"]["dev/trim"] == 0.3
     assert web["media"]["gen/sample"] == "tone330.wav" and web["view"].endswith("/back")
+    # the door: TRIM moved only while it was open; it ends closed, the ground cable left alone
+    assert web["doors"] == {"cab/c.door_glass": "cab/door_closed"} and web["settings"]["cab/door_closed"] == 1

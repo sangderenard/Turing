@@ -68,6 +68,7 @@ C_SSA_OUTPUT_ARGUMENTS = {
     "batched_matmul_indexed_double": 2,
     "where_double": 3,
     "broadcast_double": 1,
+    "broadcast_binary_double": 2,
     "broadcast_int64": 1,
     "broadcast_bool": 1,
     "reduce_dim_double": 1,
@@ -133,6 +134,7 @@ C_SSA_I32_POINTER_ARGUMENTS = {
     "mean_dim": (2,),
     "transpose_double": (2, 3),
     "broadcast_double": (2, 4),
+    "broadcast_binary_double": (3, 4, 5),
     "broadcast_int64": (2, 4),
     "broadcast_bool": (2, 4),
     "stack_double": (2,),
@@ -275,6 +277,7 @@ _C_FUNCTION_ROLES = {
     "transpose_double": "tensor_kernel",
     "where_double": "tensor_kernel",
     "broadcast_double": "tensor_kernel",
+    "broadcast_binary_double": "tensor_kernel",
     "broadcast_int64": "tensor_kernel",
     "broadcast_bool": "tensor_kernel",
     "cumsum_dim_double": "tensor_kernel",
@@ -1083,6 +1086,64 @@ store:
   br label %flat.latch
 
 flat.latch:
+  %flat.next = add nsw i32 %flat, 1
+  br label %flat.header
+
+exit:
+  ret void
+}
+
+define internal void @broadcast_binary_double(
+    ptr %a, ptr %b, ptr %out, ptr %shape, ptr %a_strides, ptr %b_strides,
+    i32 %rank, i32 %count, i32 %op) {
+entry:
+  br label %flat.header
+
+flat.header:
+  %flat = phi i32 [ 0, %entry ], [ %flat.next, %store ]
+  %flat.continue = icmp slt i32 %flat, %count
+  br i1 %flat.continue, label %axis.entry, label %exit
+
+axis.entry:
+  %axis.start = sub nsw i32 %rank, 1
+  br label %axis.header
+
+axis.header:
+  %axis = phi i32 [ %axis.start, %axis.entry ], [ %axis.next, %axis.body ]
+  %remaining = phi i32 [ %flat, %axis.entry ], [ %remaining.next, %axis.body ]
+  %a.flat = phi i32 [ 0, %axis.entry ], [ %a.flat.next, %axis.body ]
+  %b.flat = phi i32 [ 0, %axis.entry ], [ %b.flat.next, %axis.body ]
+  %axis.continue = icmp sge i32 %axis, 0
+  br i1 %axis.continue, label %axis.body, label %store
+
+axis.body:
+  %axis64 = sext i32 %axis to i64
+  %extent.ptr = getelementptr inbounds i32, ptr %shape, i64 %axis64
+  %extent = load i32, ptr %extent.ptr, align 4
+  %coordinate = srem i32 %remaining, %extent
+  %remaining.next = sdiv i32 %remaining, %extent
+  %a.stride.ptr = getelementptr inbounds i32, ptr %a_strides, i64 %axis64
+  %a.stride = load i32, ptr %a.stride.ptr, align 4
+  %b.stride.ptr = getelementptr inbounds i32, ptr %b_strides, i64 %axis64
+  %b.stride = load i32, ptr %b.stride.ptr, align 4
+  %a.contribution = mul nsw i32 %coordinate, %a.stride
+  %b.contribution = mul nsw i32 %coordinate, %b.stride
+  %a.flat.next = add nsw i32 %a.flat, %a.contribution
+  %b.flat.next = add nsw i32 %b.flat, %b.contribution
+  %axis.next = sub nsw i32 %axis, 1
+  br label %axis.header
+
+store:
+  %a.flat64 = sext i32 %a.flat to i64
+  %b.flat64 = sext i32 %b.flat to i64
+  %flat64 = sext i32 %flat to i64
+  %a.ptr = getelementptr inbounds double, ptr %a, i64 %a.flat64
+  %b.ptr = getelementptr inbounds double, ptr %b, i64 %b.flat64
+  %out.ptr = getelementptr inbounds double, ptr %out, i64 %flat64
+  %a.value = load double, ptr %a.ptr, align 8
+  %b.value = load double, ptr %b.ptr, align 8
+  %result = call double @binary_value(double %a.value, double %b.value, i32 %op)
+  store double %result, ptr %out.ptr, align 8
   %flat.next = add nsw i32 %flat, 1
   br label %flat.header
 
@@ -3970,6 +4031,12 @@ TRANSLATIONS = (
         "broadcast_double",
         ("broadcast_to", "expand"),
         "row-major singleton-axis broadcast materialization",
+    ),
+    CBackendLLVMSSA(
+        "broadcast_binary_double",
+        "broadcast_binary_double",
+        ("add", "sub", "mul", "truediv", "maximum", "minimum"),
+        "elementwise binary over operands read by element strides, 0 on a broadcast axis",
     ),
     CBackendLLVMSSA(
         "broadcast_int64",

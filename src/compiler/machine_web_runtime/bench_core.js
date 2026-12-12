@@ -29,7 +29,8 @@ export async function loadKinds(pkg, bytesOf, keys = Object.keys(pkg.compiled)) 
   const kinds = {};
   for (const key of keys) {
     const entry = pkg.compiled[key];
-    const kind = { entry, module: await WebAssembly.compile(await bytesOf(entry.file)) };
+    // a stage run only as its batch core (a law with a declared linear solve) has no one-row module
+    const kind = { entry, module: entry.file ? await WebAssembly.compile(await bytesOf(entry.file)) : null };
     if (entry.batch) {
       const abi = JSON.parse(new TextDecoder().decode(await bytesOf(entry.batch.abi)));
       kind.batch = new BatchCore(await TuringWasmProgram.fromBytes(await bytesOf(entry.batch.module), abi), abi);
@@ -81,6 +82,22 @@ export function selections() {
 // each a law (plugin id `turing.law.<stage key>`, pkg.stages[key]). Sets
 // pkg.steps from the canvas; nothing else says which laws a process runs.
 export const LAW_ROW = "turing.law.";
+
+// Another canvas of the bench (the rack's power): the package as that canvas's processes see it -- its own canvas,
+// contacts and modules, its own frame (one sample a tick), and none of the signal bench's screen, speakers, lookups,
+// media or displays. "bench" is the package itself.
+export function canvasPackage(pkg, name = "bench") {
+  if (name === "bench") return pkg;
+  const net = pkg.kpns && pkg.kpns[name];
+  if (!net) throw new Error(`the bench has no canvas ${name}`);
+  return { ...pkg, kpn: net, frame: net.frame, screens: [], audio: [], lookups: [], media: {}, displays: [],
+    previous: [], steps: undefined };
+}
+
+// The columns a canvas's processes hand to another canvas (pkg.crossings): [{placement, column, from, to}].
+export function crossingsFrom(pkg, name) {
+  return (pkg.crossings || []).filter(c => c.from === name);
+}
 export function canvasSteps(pkg, text) {
   const steps = [];
   for (const line of text.split(/\r?\n/)) {
@@ -166,7 +183,11 @@ export function canvasCables(pkg, text) {
 // bench's composer refuses it.
 export function network(pkg, cables) {
   const sockets = pkg.sockets, edges = [];
+  // a canvas's edges are the cables between two of its own contacts: a cord's power edges are the power canvas's,
+  // not the bench's, though the page draws one cable for both
+  const contacts = pkg.kpn && pkg.kpn.contacts;
   for (const c of cables) {
+    if (contacts && !(c.from in contacts && c.to in contacts)) continue;
     const a = sockets[c.from], b = sockets[c.to];
     if (a && b && a.column && b.column && a.flow === "out" && b.flow === "in") {
       edges.push({ id: `${a.placement}.${a.column}>${b.placement}.${b.column}`,
@@ -333,12 +354,9 @@ export class Process {
       for (let j = 0; j < keep.length; j++) cols[j][k] = store[keep[j]];
       for (const p of previous) store[p.slot] = store[p.of];
     }
-    const sent = {};
-    for (const [e, c] of Object.entries(this.outputs)) sent[e] = Float64Array.from(kept.get(this.col(c)));
-
     let hit = null;
+    const out = new Map();
     if (this.frameSteps.length) {
-      const out = new Map();
       for (const s of this.frameSteps) {
         const core = s.core;
         if (core.rows !== S) throw new Error(`${s.key}: batch core of ${core.rows} rows, frame of ${S}`);
@@ -351,12 +369,18 @@ export class Process {
         core.run();
         for (const n of core.outputs) out.set(n, Float64Array.from(core.output(n)));
       }
+      // a frame stage's columns hold its latest row, as a table's fields hold them (Nodus reads the same)
+      for (const [n, c] of out) store[this.col(n)] = c[S - 1];
       if (this.screen) {
         const L = this.screen.landing;
         hit = new Float64Array(L.length * S);
         L.forEach((n, w) => { const c = out.get(n); for (let k = 0; k < S; k++) hit[w * S + k] = c ? finite(c[k]) : 0; });
       }
     }
+    // what each edge carries: a frame stage's column when one writes it (the rack's power strip: its outlets'
+    // volts), as Nodus's output rows read the table after its law rows; else the column kept per sample
+    const sent = {};
+    for (const [e, c] of Object.entries(this.outputs)) sent[e] = Float64Array.from(out.get(c) || kept.get(this.col(c)));
     const audio = this.audio.map(a => ({ channel: a.channel, samples: Float32Array.from(kept.get(this.col(a.column))) }));
     const displays = {};
     for (const d of this.displays) displays[d.setting] = store[this.col(d.column)];

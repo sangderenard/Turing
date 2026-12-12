@@ -24,6 +24,8 @@ import threading
 from .studio_agent import ROOT, MAX_BYTES, StudioAgentError
 
 WEB = ROOT / "examples/meowdoku/web"
+#: the largest raster one render draws, and the largest sensor a tiled render covers
+MAX_RASTER, MAX_SENSOR = 2048, 16384
 # Exact transitive module set of standalone_studio.js, no repository server.
 MODULES = ("standalone_studio.js", "marble_studio_scene_asset.js",
            "marble_studio_subject_renderer.js", "marble_glass_preview.js",
@@ -246,8 +248,8 @@ try {
  const get=p=>fetch(p).then(r=>{if(!r.ok)throw Error(p+' '+r.status);return p.endsWith('.json')?r.json():r.text();});
  const [request,assets,defaults,vertex,fragment]=await Promise.all(['request.json','assets.json','defaults.json',
    'shaders/base_material.webgl.studio.vert.glsl','shaders/base_material.webgl.shadow.frag.glsl'].map(get));
-  const {width,height,exposure_stops:exposureStops=0,sensor_window:sensorWindow=null,reference_lights:referenceLights=false}=request.phong;
-  const canvas=document.querySelector('canvas');canvas.width=width;canvas.height=height;
+  const {width,height,exposure_stops:exposureStops=0,sensor_window:sensorWindow=null,tile=null,reference_lights:referenceLights=false}=request.phong;
+  const canvas=document.querySelector('canvas');canvas.width=tile?tile.width:width;canvas.height=tile?tile.height:height;
  const gl=canvas.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});
  if(!gl)throw Error('WebGL2 is unavailable');
  if(!gl.getExtension('EXT_color_buffer_float'))throw Error('EXT_color_buffer_float is unavailable');
@@ -256,17 +258,17 @@ try {
  const page=request.phong.machine_page?validateMachinePage(request.phong.machine_page):null;
  const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
    prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops,
-    machinePage:page&&{page,camera:resolved.settings.camera},referenceLights});
+    machinePage:page&&{page,camera:resolved.settings.camera},tile,referenceLights});
  const error=gl.getError();if(error)throw Error('WebGL error '+error);
  let picture=canvas;
-  if(sensorWindow||frame.machinePage){
+  if(!tile&&(sensorWindow||frame.machinePage)){
   // the machine page's crop: the machine's projected box, from the drawn frame
   const {x,y,width:w,height:h}=sensorWindow??frame.machinePage.crop;
   picture=document.createElement('canvas');picture.width=w;picture.height=h;
   picture.getContext('2d').drawImage(canvas,x,y,w,h,0,0,w,h);
  }
  await fetch('receipt',{method:'POST',body:JSON.stringify({ok:true,frame:{...frame,width:picture.width,height:picture.height,
-    sensor_window:sensorWindow,data_url:picture.toDataURL('image/png')}})});
+    sensor_window:sensorWindow,tile,data_url:picture.toDataURL('image/png')}})});
 } catch(error) {
  await fetch('receipt',{method:'POST',body:JSON.stringify({ok:false,error:String(error?.stack||error).slice(0,2048)})});
 }
@@ -278,8 +280,12 @@ class StudioPhongSettingsHost:
 
     Trusted startup names Chrome, the material catalogue and the baked
     defaults. A request is the Studio agent request (settings, objAssets) plus
-    phong={width,height[,exposure_stops][,sensor_window][,reference_lights]}; it supplies no path,
-    URL or GLSL. Sensor windows use full-raster top-left pixel coordinates.
+    phong={width,height[,exposure_stops][,sensor_window|tile][,reference_lights]}; it supplies no
+    path, URL or GLSL. Sensor windows use full-raster top-left pixel
+    coordinates and crop a raster of at most MAX_RASTER a side. A tile is drawn
+    at native resolution, the full camera's own sub-frustum, from a sensor of up
+    to MAX_SENSOR a side (render_tiled joins them); a machine page then returns
+    its full-sensor regions and crop, uncropped.
     """
     def __init__(self, *, chrome: Path, assets: Path, defaults: Path | None = None, timeout=120, modules: Path | None = None):
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:
@@ -307,17 +313,25 @@ class StudioPhongSettingsHost:
         if not isinstance(request, dict) or request.get("operation") != "phong":
             raise StudioAgentError("A phong request is required")
         phong = request.get("phong")
-        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page", "sensor_window", "reference_lights"} or
+        tile = phong.get("tile") if isinstance(phong, dict) else None
+        limit = MAX_SENSOR if tile is not None else MAX_RASTER
+        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page", "sensor_window", "tile", "reference_lights"} or
                 not isinstance(phong.get("machine_page", {}), dict) or
-                any(type(phong.get(k)) is not int or not 16 <= phong[k] <= 2048 for k in ("width", "height")) or
+                any(type(phong.get(k)) is not int or not 16 <= phong[k] <= limit for k in ("width", "height")) or
                 not isinstance(phong.get("exposure_stops", 0), (int, float)) or
                 not -16 <= phong.get("exposure_stops", 0) <= 16):
-            raise StudioAgentError("phong needs integer width and height 16..2048 and exposure_stops -16..16")
+            raise StudioAgentError(f"phong needs integer width and height 16..{limit} and exposure_stops -16..16")
+        if tile is not None and "sensor_window" in phong:
+            raise StudioAgentError("A phong request is a sensor window or a tile, not both")
         # reference_lights: no light ceiling but the GPU's (a second compile of
         # the shader, sized to its uniform room: studio_phong_lights.js)
         if type(phong.get("reference_lights", False)) is not bool:
             raise StudioAgentError("phong reference_lights must be true or false")
-        window = phong.get("sensor_window")
+        window = phong.get("sensor_window", tile)
+        if tile is not None and (not isinstance(tile, dict) or
+                                 any(type(tile.get(k)) is not int or not 1 <= tile[k] <= MAX_RASTER
+                                     for k in ("width", "height"))):
+            raise StudioAgentError(f"A tile is at most {MAX_RASTER} a side")
         if window is not None:
             if (not isinstance(window, dict) or
                     set(window) != {"x", "y", "width", "height"} or
@@ -327,7 +341,7 @@ class StudioPhongSettingsHost:
                     not 1 <= window["height"] <= phong["height"] or
                     window["x"] + window["width"] > phong["width"] or
                     window["y"] + window["height"] > phong["height"]):
-                raise StudioAgentError("sensor_window must fit the full raster")
+                raise StudioAgentError("sensor_window or tile must fit the full raster")
         if set(request) - {"schema", "operation", "settings", "objAssets", "phong"}:
             raise StudioAgentError("Unknown Studio phong request field")
         raw = json.dumps(request, allow_nan=False, separators=(",", ":")).encode()
@@ -367,9 +381,46 @@ class StudioPhongSettingsHost:
         product = {"content_type": "image/png", "encoding": "base64", "sha256": hashlib.sha256(png).hexdigest(),
                    "blob": base64.b64encode(png).decode()}
         if window is not None:
-            if frame.get("sensor_window") != window:
+            if frame.get("tile" if tile is not None else "sensor_window") != window:
                 raise StudioAgentError("Studio Phong sensor window receipt differs")
         if page is not None:
-            product["machine_page"] = {"width": size[0], "height": size[1], "crop": page["crop"],
+            # a tile's machine page is the whole sensor's: its regions and crop in sensor pixels
+            full = (phong["width"], phong["height"]) if tile is not None else size
+            product["machine_page"] = {"width": full[0], "height": full[1], "crop": page["crop"],
                                        "camera": page["camera"], "regions": page["regions"]}
         return product
+
+
+def render_tiled(host, request, *, tile=1024, guard=32, scale=1):
+    """A Phong still of a sensor larger than one raster: `request`'s phong
+    {width, height} drawn as tiles of at most `tile` pixels, each with a
+    `guard` band on every side inside the sensor (the lens pass reaches its
+    blur radius across a tile edge; the guard is discarded), joined, then
+    box-filtered down by the integer `scale` (supersampling: the sensor is
+    rendered `scale` times the stored size). Returns (PIL image, the machine
+    page of the first tile or None; its regions and crop in sensor pixels, so
+    divide them by `scale` for the stored image)."""
+    import io
+
+    from PIL import Image
+    phong = request["phong"]
+    width, height = phong["width"], phong["height"]
+    if type(scale) is not int or scale < 1 or width % scale or height % scale:
+        raise StudioAgentError("A tiled render's scale must divide its sensor")
+    if tile + 2 * guard > MAX_RASTER:
+        raise StudioAgentError(f"A tile and its guard must fit {MAX_RASTER}")
+    joined = Image.new("RGB", (width, height))
+    page = None
+    for y in range(0, height, tile):
+        for x in range(0, width, tile):
+            w, h = min(tile, width - x), min(tile, height - y)
+            gx, gy = max(0, x - guard), max(0, y - guard)
+            gw, gh = min(width, x + w + guard) - gx, min(height, y + h + guard) - gy
+            product = host.render({**request, "phong": {**phong, "tile": {"x": gx, "y": gy, "width": gw, "height": gh}}})
+            with Image.open(io.BytesIO(base64.b64decode(product["blob"]))) as drawn:
+                joined.paste(drawn.convert("RGB").crop((x - gx, y - gy, x - gx + w, y - gy + h)), (x, y))
+            if page is None and product.get("machine_page") is not None:
+                page = product["machine_page"]
+    if scale > 1:
+        joined = joined.resize((width // scale, height // scale), Image.Resampling.BOX)
+    return joined, page

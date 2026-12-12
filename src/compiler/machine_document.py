@@ -82,7 +82,7 @@ def machine_document(model: Mapping[str, Any]) -> dict[str, Any]:
     views = []
     for view in model["views"]:
         views.append({"name": view["name"], "identity": view["identity"], "image": view["image"],
-                      "width": view["width"], "height": view["height"]})
+                      "width": view["width"], "height": view["height"], "scroll": bool(view.get("scroll"))})
         owners["global"]["controls"].append({"id": view["identity"], "role": "tab", "label": view["name"]})
         owners["global"]["actions"].append({"source": view["identity"], "type": "show",
                                             "destination": view["identity"]})
@@ -92,7 +92,7 @@ def machine_document(model: Mapping[str, Any]) -> dict[str, Any]:
                 continue
             entry = {**node, "view": view["name"], "order": order}
             o = owner(node["id"])
-            if role in ("control", "media"):
+            if role in ("control", "media", "door", "door-handle"):
                 o["controls"].append(entry)
                 if node.get("control_positions"):
                     o["shaders"].append({"kind": "switch", "of": node["id"], "view": view["name"],
@@ -131,7 +131,7 @@ def write_document_text(document: Mapping[str, Any], path: str | Path, *, images
     lines = [MACHINE_DOCUMENT_SCHEMA, f"label {_q(document['label'])}"]
     for v in document["views"]:
         lines.append(f"view {_q(v['name'])} {_q(v['identity'])} {int(v['width'])} {int(v['height'])} "
-                     f"{_q(images[v['name']])}")
+                     f"{_q(images[v['name']])}" + (" scroll" if v.get("scroll") else ""))
     for name, value in document["settings"].items():
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             lines.append(f"setting {_q(name)} {_num(value)}")
@@ -157,7 +157,7 @@ def write_document_text(document: Mapping[str, Any], path: str | Path, *, images
                 _num(c.get("control_step") if c.get("control_step") is not None else 1),
                 "1" if c.get("control_multiplicative") else "0",
                 _num(c.get("control_sweep_deg") or 0), positions, _q(c.get("label")),
-                _q(",".join(c.get("accepts") or ())))))
+                _q(",".join(c.get("accepts") or ())), c["role"])))
         for axis in ("inputs", "outputs"):
             for s in o[axis]:
                 x0, y0, x1, y1 = s["box"]
@@ -194,7 +194,7 @@ def write_document_text(document: Mapping[str, Any], path: str | Path, *, images
 
 #: The action rules, once: the web page's bench state applies an action with
 #: these, and the shell's apply_action is the same rules in C++. `state` =
-#: {settings, cables, view, pending, serial, quantum, limits}; `nodeOf(id)` gives a
+#: {settings, cables, view, pending, serial, quantum, limits, doors (a door's id -> its setting, closed when not 0)}; `nodeOf(id)` gives a
 #: node; `say(text)` reports a refused patch.
 MACHINE_DOCUMENT_RULES_JS = r"""
 function canPatch(a, b) {
@@ -220,8 +220,27 @@ function machineQuantumAndLimits(nodes) {
   }
   return {quantum, limits};
 }
+// the closed door a node lies behind (its centre inside the door's region, in its view), if any
+function machineSealedBy(state, nodeOf, id) {
+  const n = nodeOf(id); if (!n || !n.box) return null;
+  const cx = (n.box[0] + n.box[2]) / 2, cy = (n.box[1] + n.box[3]) / 2;
+  for (const [door, setting] of Object.entries(state.doors || {})) {
+    const d = nodeOf(door), closed = Number(state.settings[setting]) !== 0;
+    if (closed && d && door !== id && d.view === n.view && cx >= d.box[0] && cx <= d.box[2] && cy >= d.box[1] && cy <= d.box[3]) return d;
+  }
+  return null;
+}
 function applyMachineAction(state, nodeOf, action, say) {
   const p = action.parameters || {};
+  if (action.type === "door") {
+    state.settings[action.destination] = Number(state.settings[action.destination]) !== 0 ? 0 : 1;
+    state.pending = null;
+    return;
+  }
+  if (action.type !== "show" && machineSealedBy(state, nodeOf, action.source)) {
+    say("the cabinet door is closed");
+    return;
+  }
   if (action.type === "adjust") {
     const node = nodeOf(action.source), step = node.control_step ?? 1, v = Number(state.settings[action.destination]);
     let next = node.control_multiplicative ? v * Math.pow(step, p.delta) : v + step * p.delta;

@@ -7558,6 +7558,158 @@ def settle_repository_ssa_shape_metadata(module: IRModule) -> bool:
             return changed_any
 
 
+def _post_operand_conformance(
+    book: Any, function: Any, result: SSAValue, position: int, form: str,
+    source: SSAValue, conformed: SSAValue, callee: str,
+) -> None:
+    """One ``tensor_operand_conformance`` row: how the operand at
+    ``position`` of the elementwise kernel producing ``result`` meets the
+    result's shape (``materialized``, ``storage_view`` or ``strided``),
+    DERIVED from the operand's and the result's ``ssa_value`` cells, and the
+    conformed value's when it is a value of its own. A row already stating
+    this fact is not restated."""
+
+    from .concordance_declarations import (
+        TENSOR_OPERAND_CONFORMANCE, TENSOR_SSA_LOWERING,
+    )
+    from .identity_concordance import Derived, Mode
+    from .ssa_record_return_state import (
+        function_scope_of, ssa_value_identity_cell,
+    )
+
+    row = (function_scope_of(function), str(function.name), int(result.id), int(position))
+    fact = (
+        str(form), int(source.id), int(conformed.id),
+        tuple(int(e) for e in (source.shape or ())),
+        tuple(int(e) for e in (result.shape or ())), str(callee),
+    )
+    cells = [ssa_value_identity_cell(function, value.id, book=book)
+             for value in (source, result)]
+    if any(cell is None for cell in cells):
+        raise ValueError(
+            f"{TENSOR_OPERAND_CONFORMANCE.name}: no ssa_value cell for {row!r} -- "
+            "the operand and the result must both be on the book"
+        )
+    if int(conformed.id) != int(source.id):
+        cells.append(ssa_value_identity_cell(function, conformed.id, book=book))
+    stored = book.pages.get(TENSOR_OPERAND_CONFORMANCE.name)
+    if stored is not None and stored.latest(row) == fact:
+        return
+    book.post(
+        TENSOR_OPERAND_CONFORMANCE, row, fact, stage=TENSOR_SSA_LOWERING,
+        provenance=Derived(tuple(dict.fromkeys(c for c in cells if c is not None))),
+        mode=Mode.REVISE,
+    )
+
+
+def _accumulator_operand(
+    original, instruction, data_args, result, int64_binary, opcode_value,
+    mixed_runtime_geometry, shape_unknown, tensor_table, function_argument_ids,
+    original_uses, accumulated, physical_of, leaving=frozenset(),
+):
+    """The (position, operand) whose storage this float64 elementwise binary
+    may write its result into: an operand with the result's exact static
+    shape and float64 span storage, held by a temporary this function made
+    (or by an earlier accumulator), whose one use in the function is this
+    instruction. The kernels read element ``k`` of that operand before
+    writing element ``k`` of the result and touch no other element of it, so
+    the write is safe. A result that leaves the function (``leaving``: its
+    returns and declared outputs) stays its own value, since the caller names
+    it by its own id. ``None`` when no operand qualifies."""
+
+    from .tensor_kernel_lanes import BROADCAST_BINARY_OPCODES
+
+    shape = tuple(int(e) for e in (result.shape or ()))
+    if (int64_binary or len(data_args) != 2 or not shape
+            or int(opcode_value) not in BROADCAST_BINARY_OPCODES
+            or int(result.id) in mixed_runtime_geometry or shape_unknown(result)
+            or len(original.args) != len(instruction.args)
+            or (original.res is not None and int(original.res.id) in leaving)):
+        return None
+    for position, operand in enumerate(data_args):
+        index = next((i for i, a in enumerate(instruction.args) if a is operand), None)
+        if index is None:
+            continue
+        authored = original.args[index]
+        if (tuple(operand.shape or ()) != shape or shape_unknown(operand)
+                or int(operand.id) in function_argument_ids
+                or original_uses.get(int(authored.id), 0) != 1
+                or (int(authored.id) != int(operand.id)
+                    and int(authored.id) not in accumulated)
+                or any(other is not operand and int(other.id) == int(operand.id)
+                       for other in data_args)):
+            continue
+        descriptor = tensor_table.by_id(int(operand.id))
+        physical = physical_of(operand)
+        if (descriptor is None or descriptor.storage != "temporary"
+                or descriptor.metadata_state != "static"
+                or physical is None or physical.storage != "span"
+                or physical.physical_dtype != "float64"):
+            continue
+        return position, operand
+    return None
+
+
+def _strided_binary_operands(
+    data_args, result, int64_binary, opcode_value, mixed_runtime_geometry,
+    shape_unknown, tensor_table, physical_of,
+):
+    """Element strides for the two operands of a float64 elementwise binary
+    whose operands and result all have static shapes and float64 span
+    storage, when at least one operand's shape is not the result's: each
+    operand's stride on an axis is 0 where it broadcasts. ``None`` keeps the
+    per-operand conformance."""
+
+    from .tensor_kernel_lanes import BROADCAST_BINARY_OPCODES, BROADCAST_MAX_RANK
+
+    shape = tuple(int(e) for e in (result.shape or ()))
+    if (int64_binary or len(data_args) != 2
+            or int(opcode_value) not in BROADCAST_BINARY_OPCODES
+            or not shape or len(shape) > BROADCAST_MAX_RANK
+            or int(result.id) in mixed_runtime_geometry
+            or shape_unknown(result)
+            or all(tuple(a.shape or ()) == shape for a in data_args)):
+        return None
+    strides = []
+    for operand in data_args:
+        descriptor = tensor_table.by_id(int(operand.id))
+        physical = physical_of(operand)
+        if (shape_unknown(operand) or descriptor is None
+                or descriptor.metadata_state != "static"
+                or physical is None or physical.storage != "span"
+                or physical.physical_dtype != "float64"):
+            return None
+        operand_shape = tuple(int(e) for e in (operand.shape or ()))
+        if len(operand_shape) > len(shape):
+            return None
+        aligned = (1,) * (len(shape) - len(operand_shape)) + operand_shape
+        if any(a != 1 and a != r for a, r in zip(aligned, shape)):
+            return None
+        axis_strides, running = [0] * len(shape), 1
+        for axis in range(len(shape) - 1, -1, -1):
+            axis_strides[axis] = 0 if aligned[axis] == 1 and shape[axis] != 1 else running
+            running *= aligned[axis]
+        strides.append(tuple(axis_strides))
+    return tuple(strides)
+
+
+def _storage_view_conforms(operand: SSAValue, result: SSAValue) -> bool:
+    """The operand already holds the result's elements in the result's order:
+    its shape is the result's once leading unit axes are removed from both
+    (``(22, 22)`` under ``(1, 22, 22)``), so reading its own storage under the
+    result's shape is the conformance -- no copy."""
+
+    def core(shape):
+        shape = tuple(int(e) for e in (shape or ()))
+        while shape and shape[0] == 1:
+            shape = shape[1:]
+        return shape
+
+    return (tuple(operand.shape or ()) != tuple(result.shape or ())
+            and core(operand.shape) == core(result.shape)
+            and len(tuple(operand.shape or ())) <= len(tuple(result.shape or ())))
+
+
 def _post_scalar_kernel_input_conversion(
     book: Any, function: Any, block_name: str, consumer_id: int,
     operand_position: int, source: SSAValue, converted: SSAValue,
@@ -9416,6 +9568,28 @@ def lower_tensor_calls_to_repository_ssa(
             return value
 
         aliases: dict[int, SSAValue] = {}
+        # Uses of each authored value in this function (instruction operands
+        # and declared outputs): an accumulator may take an operand's storage
+        # only when that instruction is the operand's one use.
+        original_uses: dict[int, int] = {}
+        for _block in function.blocks.values():
+            for _instruction in _block.instrs:
+                for _argument in _instruction.args:
+                    original_uses[int(_argument.id)] = original_uses.get(int(_argument.id), 0) + 1
+        for _output in tuple((function.metadata or {}).get("source_output_value_ids") or ()):
+            original_uses[int(_output)] = original_uses.get(int(_output), 0) + 2
+        accumulated: set[int] = set()
+        # What leaves this function (its returns, its declared outputs): such a
+        # result is not this function's to place in an operand's storage. An
+        # outlined region's caller names it by its own id (output_ids).
+        leaving: set[int] = {
+            int(_output) for _output in
+            tuple((function.metadata or {}).get("source_output_value_ids") or ())
+        }
+        for _block in function.blocks.values():
+            for _instruction in _block.instrs:
+                if str(_instruction.op) in {"Ret", "Return"}:
+                    leaving.update(int(_argument.id) for _argument in _instruction.args)
         pending_runtime_view_guards = []
         pending_runtime_broadcast_guards = []
         mixed_runtime_geometry: dict[int, SSAValue] = {}
@@ -18578,6 +18752,102 @@ def lower_tensor_calls_to_repository_ssa(
                                         instruction,
                                         output_argument=2,
                                     ))
+                                elif (absorbed := _accumulator_operand(
+                                    original, instruction, data_args, result, int64_binary,
+                                    opcode_value, mixed_runtime_geometry, shape_unknown,
+                                    tensor_table, function_argument_ids, original_uses,
+                                    accumulated, lambda value: posted_ssa_value_fact(
+                                        function, int(value.id), book=book,
+                                    ), leaving,
+                                )) is not None:
+                                    # The result is written into this operand's own storage
+                                    # (this instruction is its one use) and becomes an alias
+                                    # of that storage: no new frame value.
+                                    position, storage = absorbed
+                                    strided = _strided_binary_operands(
+                                        data_args, result, int64_binary, opcode_value,
+                                        mixed_runtime_geometry, shape_unknown,
+                                        tensor_table, lambda value: posted_ssa_value_fact(
+                                            function, int(value.id), book=book,
+                                        ),
+                                    )
+                                    if strided is not None:
+                                        shape_vector, shape_def = int_vector(result.shape)
+                                        left_strides, left_def = int_vector(strided[0])
+                                        right_strides, right_def = int_vector(strided[1])
+                                        rank_value, rank_def = constant(len(result.shape), "int32")
+                                        prefix.extend((shape_def, left_def, right_def, rank_def))
+                                        emitted.append(call(
+                                            "broadcast_binary_double",
+                                            [data_args[0], data_args[1], storage,
+                                             shape_vector, left_strides, right_strides,
+                                             rank_value, count, opcode_ssa],
+                                            result, instruction, output_argument=2,
+                                        ))
+                                        kernel_name = "broadcast_binary_double"
+                                    else:
+                                        emitted.append(call(
+                                            binary_kernel,
+                                            [data_args[0], data_args[1], storage, count, opcode_ssa],
+                                            result, instruction, output_argument=2,
+                                        ))
+                                        kernel_name = binary_kernel
+                                    # the call writes its output argument in place: declared on
+                                    # the call, for every lane (and every region it is outlined into)
+                                    emitted[-1].attributes["ssa_output_in_place"] = True
+                                    _post_operand_conformance(
+                                        book, function, result, position,
+                                        "accumulate", storage, storage, kernel_name,
+                                    )
+                                    storage_descriptor = tensor_table.by_id(int(storage.id))
+                                    register_tensor(
+                                        result, storage="view",
+                                        metadata_state="static",
+                                        alias_of=storage_descriptor.tensor_id,
+                                        data_value_id=storage_descriptor.data_value_id,
+                                    )
+                                    aliases[int(result.id)] = SSAValue(
+                                        storage.id, dtype=storage.dtype,
+                                        shape=tuple(storage.shape),
+                                        device=storage.device,
+                                        accounting=dict(storage.accounting or {}),
+                                    )
+                                    accumulated.add(int(result.id))
+                                    for operand_position, operand in enumerate(data_args):
+                                        if strided is not None and tuple(operand.shape) != tuple(result.shape):
+                                            _post_operand_conformance(
+                                                book, function, result, operand_position,
+                                                "strided", operand, operand,
+                                                "broadcast_binary_double",
+                                            )
+                                elif (strided := _strided_binary_operands(
+                                    data_args, result, int64_binary, opcode_value,
+                                    mixed_runtime_geometry, shape_unknown,
+                                    tensor_table, lambda value: posted_ssa_value_fact(
+                                        function, int(value.id), book=book,
+                                    ),
+                                )) is not None:
+                                    # Each operand is read by element strides, 0 on its
+                                    # broadcast axes: no broadcast copy of either operand.
+                                    shape_vector, shape_def = int_vector(result.shape)
+                                    left_strides, left_def = int_vector(strided[0])
+                                    right_strides, right_def = int_vector(strided[1])
+                                    rank_value, rank_def = constant(len(result.shape), "int32")
+                                    prefix.extend((shape_def, left_def, right_def, rank_def))
+                                    emitted.append(call(
+                                        "broadcast_binary_double",
+                                        [data_args[0], data_args[1], binary_output,
+                                         shape_vector, left_strides, right_strides,
+                                         rank_value, count, opcode_ssa],
+                                        result, instruction, output_argument=2,
+                                    ))
+                                    for operand_position, operand in enumerate(data_args):
+                                        if tuple(operand.shape) != tuple(result.shape):
+                                            _post_operand_conformance(
+                                                book, function, result, operand_position,
+                                                "strided", operand, operand,
+                                                "broadcast_binary_double",
+                                            )
                                 else:
                                     conformed_args = []
                                     for operand_position, operand in enumerate(data_args):
@@ -18601,6 +18871,25 @@ def lower_tensor_calls_to_repository_ssa(
                                                 == kernel_dtype
                                             )
                                         ):
+                                            conformed_args.append(operand)
+                                            continue
+                                        if (
+                                            int(result.id) not in mixed_runtime_geometry
+                                            and not shape_unknown(operand)
+                                            and not shape_unknown(result)
+                                            and _storage_view_conforms(operand, result)
+                                            and operand_descriptor is not None
+                                            and operand_descriptor.metadata_state == "static"
+                                            and operand_physical is not None
+                                            and operand_physical.storage == "span"
+                                            and operand_physical.physical_dtype == kernel_dtype
+                                        ):
+                                            # The operand's own storage, read under the result's
+                                            # shape: the same elements in the same order.
+                                            _post_operand_conformance(
+                                                book, function, result, operand_position,
+                                                "storage_view", operand, operand, binary_kernel,
+                                            )
                                             conformed_args.append(operand)
                                             continue
                                         broadcast_source = operand

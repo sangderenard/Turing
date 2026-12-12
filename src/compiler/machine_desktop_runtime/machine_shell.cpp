@@ -43,6 +43,7 @@
 #include <SDL3/SDL_opengl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -64,8 +65,13 @@
 namespace {
 
 struct Drive { std::string placement, sound, picture; std::uint64_t lines = 0, pixels = 0; };
+// A column one canvas writes and another reads (the receiver's lamp: its winding's load into the power canvas, the
+// winding's volts back): the shell carries its latest value across, as it sets a setting.
+struct Crossing { std::string placement, column, from, to; };
 struct Desktop {
     std::string bench, exec;
+    std::map<std::string, std::string> canvases;   // every other canvas (the rack's power) -> its bench file
+    std::vector<Crossing> crossings;
     std::vector<std::string> core;
     double rate = 48000.0;
     std::string document;
@@ -91,6 +97,8 @@ bool read_desktop(const std::string& path, Desktop& d, std::string& why) {
         std::string key;
         if (!(s >> key)) continue;
         if (key == "bench") std::getline(s >> std::ws, d.bench);
+        else if (key == "canvas") { std::string name, path; s >> name; std::getline(s >> std::ws, path); d.canvases[name] = path; }
+        else if (key == "crossing") { Crossing c; s >> c.placement >> c.column >> c.from >> c.to; d.crossings.push_back(c); }
         else if (key == "rate") s >> d.rate;
         else if (key == "exec") std::getline(s >> std::ws, d.exec);
         else if (key == "core") { std::string c; std::getline(s >> std::ws, c); d.core.push_back(c); }
@@ -127,6 +135,11 @@ struct Bench {
     std::deque<std::uint64_t> retired;          // medium tensors replaced, kept until the bench has moved on
     std::map<std::string, std::deque<std::vector<double>>> heard;   // each speaker port's frames not yet played
     std::uint64_t frame = 0;
+    // Every other canvas (the rack's power), united into this graph: its tables run beside the bench's, at its own
+    // rate (its frame a tick), its inputs fed and its outputs drained each step.
+    struct United { std::string name; std::uint64_t frame = 1; nodus::machine::BenchGraph made; };
+    std::vector<United> united;
+    std::vector<Crossing> crossings;
 };
 
 NodusHeadlessFifoConfig tensor_fifo(int32_t slots) {
@@ -242,27 +255,100 @@ bool take_speakers(Bench& b, std::vector<double>& left, std::vector<double>& rig
     return true;
 }
 
-// A setting: every element of the machine's field (a parameter a frame stage reads holds one per sample).
-bool write_setting(Bench& b, const std::string& placement, const std::string& column, double value) {
-    const auto it = b.made.module.find(placement);
-    if (it == b.made.module.end()) return false;
-    unsigned long long count = 0;
+// A machine's float64 field on a graph: every element (a parameter a frame stage reads holds one per sample).
+double* field_of(NodusHeadlessGraph* graph, const nodus::machine::BenchGraph& made, const std::string& placement,
+                 const std::string& column, unsigned long long& count) {
+    const auto it = made.module.find(placement);
+    if (it == made.module.end()) return nullptr;
     const char* storage = nullptr;
-    auto* field = nodus_headless_module_object_field(b.graph, it->second, column.c_str(), &count, &storage);
-    if (!field || !storage || std::string(storage) != "float64") return false;
-    std::fill_n(static_cast<double*>(field), count, value);
+    auto* field = nodus_headless_module_object_field(graph, it->second, column.c_str(), &count, &storage);
+    if (!field || !storage || std::string(storage) != "float64" || count == 0) return nullptr;
+    return static_cast<double*>(field);
+}
+
+// A setting: every element of the machine's field.
+bool write_setting(Bench& b, const std::string& placement, const std::string& column, double value) {
+    unsigned long long count = 0;
+    double* field = field_of(b.graph, b.made, placement, column, count);
+    if (!field) return false;
+    std::fill_n(field, count, value);
     return true;
 }
 
 bool read_setting(Bench& b, const std::string& placement, const std::string& column, double& value) {
-    const auto it = b.made.module.find(placement);
-    if (it == b.made.module.end()) return false;
     unsigned long long count = 0;
-    const char* storage = nullptr;
-    auto* field = nodus_headless_module_object_field(b.graph, it->second, column.c_str(), &count, &storage);
-    if (!field || !storage || std::string(storage) != "float64" || count == 0) return false;
-    value = *static_cast<double*>(field);
+    const double* field = field_of(b.graph, b.made, placement, column, count);
+    if (!field) return false;
+    value = *field;
     return true;
+}
+
+// ---- another canvas (the rack's power): built alone, saved as a Nodus canvas file, united into the bench's graph
+bool unite_canvas(Bench& b, const std::string& name, const std::string& path, std::string& why) {
+    nodus::machine::MachineBench other;
+    if (!nodus::machine::read_machine_bench(path, other, &why)) return false;
+    auto* alone = nodus_headless_create();
+    Bench::United u;
+    u.name = name;
+    u.frame = other.frame;
+    if (!alone || !nodus::machine::add_machine_bench(alone, other, 3 /* Free */, 9, u.made, &why)) return false;
+    const std::string file = path + ".united.canvas";
+    const bool saved = nodus_headless_save_file(alone, file.c_str()) != 0;
+    nodus_headless_destroy(alone);
+    if (!saved) { why = "save " + file; return false; }
+    const int32_t base = nodus_headless_get_module_count(b.graph);
+    if (!nodus_headless_union_file(b.graph, file.c_str())) { why = "unite " + file; return false; }
+    for (auto& [placement, module] : u.made.module) module += base;
+    // the run's start, which the canvas file does not carry: the values, and each delayed cable's silence
+    for (const auto h : u.made.primed) nodus_tensor_destroy(h);
+    u.made.primed.clear();
+    if (!nodus::machine::start_machine_bench(b.graph, other, u.made, &why)) return false;
+    b.united.push_back(std::move(u));
+    return true;
+}
+
+// The crossings between the bench and every other canvas: each column's latest value, from the canvas that writes
+// it into the one that reads it (both in this one graph).
+void carry_crossings(Bench& b) {
+    auto made = [&](const std::string& name) -> const nodus::machine::BenchGraph* {
+        if (name == "bench") return &b.made;
+        for (const auto& u : b.united)
+            if (u.name == name) return &u.made;
+        return nullptr;
+    };
+    for (const auto& x : b.crossings) {
+        const auto* mf = made(x.from);
+        const auto* mt = made(x.to);
+        if (!mf || !mt) continue;
+        unsigned long long nf = 0, nt = 0;
+        const double* from = field_of(b.graph, *mf, x.placement, x.column, nf);
+        double* to = field_of(b.graph, *mt, x.placement, x.column, nt);
+        if (from && to) std::fill_n(to, nt, from[nf - 1]);
+    }
+}
+
+// One step of the whole graph: every united canvas's inputs fed a packet of silence (where there is room), the
+// crossings carried, a step, and every united output drained.
+void step_bench(Bench& b) {
+    for (const auto& u : b.united)
+        for (const auto& name : u.made.inputs) {
+            const std::uint64_t shape[1] = {u.frame};
+            const auto h = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+            nodus_tensor_zero(h, 0, 0);
+            NodusHeadlessPublishResult res{};
+            if (!nodus_headless_push_token_ex(b.graph, name.c_str(), &h, sizeof(h), &res) || !res.accepted)
+                nodus_tensor_destroy(h);
+        }
+    carry_crossings(b);
+    nodus_headless_step(b.graph, 1.0 / 60.0);
+    for (const auto& u : b.united)
+        for (const auto& port : u.made.outputs)
+            for (;;) {
+                std::uint64_t h = 0;
+                std::size_t n = 0;
+                if (!nodus_headless_pull_token(b.graph, port.c_str(), &h, sizeof(h), &n) || n != 8) break;
+                nodus_tensor_destroy(h);
+            }
 }
 
 // A medium: its tensor's handle into the machine's field; the tensor it replaces is kept until the bench has run on.
@@ -329,7 +415,7 @@ std::vector<std::uint8_t> decode(Bench& b, const std::string& kind, const std::v
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (std::chrono::steady_clock::now() < deadline) {
-        nodus_headless_step(b.graph, 1.0 / 60.0);
+        step_bench(b);
         auto v = pull_decoded(b, kind);
         if (v) {
             if (v->empty())
@@ -455,7 +541,9 @@ std::vector<std::string> split_commas(const std::string& t) {
     return out;
 }
 
-struct DocView { std::string name, identity, image; int width = 0, height = 0; GLuint texture = 0; };
+// a view: a photograph and its nodes; a scrolled one (a rack's interior) is fitted to the window's width and
+// scrolled through its height
+struct DocView { std::string name, identity, image; int width = 0, height = 0; bool scroll = false; GLuint texture = 0; };
 
 // A node of the document: a control (knob, switch, drive), a socket, or a shader (what is drawn over the photograph).
 struct DocNode {
@@ -509,6 +597,8 @@ bool read_document(const std::string& path, Document& doc, std::string& why) {
             v.name = f(s); v.identity = f(s);
             s >> v.width >> v.height;
             v.image = f(s);
+            std::string mode;
+            v.scroll = (s >> mode) && mode == "scroll";
             doc.views.push_back(v);
         } else if (key == "setting") {
             const std::string name = f(s);
@@ -544,7 +634,8 @@ bool read_document(const std::string& path, Document& doc, std::string& why) {
                 n.accepts.push_back(all.substr(0, comma));
                 all = comma == std::string::npos ? std::string() : all.substr(comma + 1);
             }
-            n.role = type == "load" ? "media" : "control";
+            // the node's role: a control, a medium, a cabinet's door or its pull
+            s >> n.role;
             doc.index[n.id] = doc.nodes.size();
             doc.nodes.push_back(n);
         } else if (key == "socket") {
@@ -594,6 +685,13 @@ struct PageState {
     std::vector<Cable> cables;
     std::string view, pending;
     int serial = 0;
+    std::map<std::string, std::string> doors;           // a door's id -> its cabinet's setting (closed when not 0)
+    bool closed(const std::string& door) const {
+        const auto d = doors.find(door);
+        if (d == doors.end()) return false;
+        const auto v = settings.find(d->second);
+        return v != settings.end() && v->second != 0.0;
+    }
 };
 
 struct Action { std::string source, type, destination; int delta = 0; bool cycle = false; std::string name; };
@@ -628,7 +726,25 @@ std::string can_patch(const DocNode& a, const DocNode& b) {
     return {};
 }
 
+// the closed door a node lies behind (its centre inside the door's region, in its view), if any
+const DocNode* sealed_by(const PageState& st, const Document& doc, const std::string& id) {
+    const DocNode* n = node_of(doc, id);
+    if (!n) return nullptr;
+    for (const auto& [door, setting] : st.doors) {
+        const DocNode* d = node_of(doc, door);
+        if (st.closed(door) && d && door != id && d->view == n->view && d->holds(n->cx(), n->cy())) return d;
+    }
+    return nullptr;
+}
+
 void apply_action(PageState& st, const Document& doc, const Action& a, std::string& said) {
+    if (a.type == "door") {
+        double& v = st.settings[a.destination];
+        v = v != 0.0 ? 0.0 : 1.0;
+        st.pending.clear();
+        return;
+    }
+    if (a.type != "show" && sealed_by(st, doc, a.source)) { said = "the cabinet door is closed"; return; }
     if (a.type == "adjust") {
         const DocNode* n = node_of(doc, a.source);
         const double v = st.settings[a.destination];
@@ -683,6 +799,8 @@ PageState starting_state(const Document& doc) {
     st.media = doc.media;
     st.cables = doc.cables;
     st.view = doc.views.front().identity;
+    for (const auto& n : doc.nodes)
+        if (n.role == "door") st.doors[n.id] = n.destination;   // its cabinet's setting: the bench's value
     return st;
 }
 
@@ -711,7 +829,13 @@ std::string state_json(const PageState& st) {
         o << (first ? "" : ",") << "[\"" << json_escape(c.from) << "\",\"" << json_escape(c.to) << "\"]";
         first = false;
     }
-    o << "],\"view\":\"" << json_escape(st.view) << "\",\"pending\":\"" << json_escape(st.pending) << "\"}";
+    o << "],\"view\":\"" << json_escape(st.view) << "\",\"pending\":\"" << json_escape(st.pending) << "\",\"doors\":{";
+    first = true;
+    for (const auto& [door, setting] : st.doors) {
+        o << (first ? "" : ",") << "\"" << json_escape(door) << "\":\"" << json_escape(setting) << "\"";
+        first = false;
+    }
+    o << "}}";
     return o.str();
 }
 
@@ -846,7 +970,8 @@ const float ACCENT[4] = {1.0f, 0.702f, 0.251f, 1}, FLOW_IN[4] = {0.310f, 0.765f,
             TAB[4] = {0.208f, 0.188f, 0.157f, 1}, TAB_EDGE[4] = {0.290f, 0.267f, 0.227f, 1},
             PAGE_INK[4] = {0.114f, 0.106f, 0.094f, 1}, LCD_TOP[4] = {0.663f, 0.706f, 0.604f, 1},
             LCD_BOTTOM[4] = {0.592f, 0.639f, 0.529f, 1}, LCD_INK[4] = {0.118f, 0.141f, 0.102f, 1},
-            MEDIUM_INK[4] = {0.165f, 0.149f, 0.125f, 1}, RECENT[4] = {1.0f, 0.702f, 0.251f, 0.25f};
+            MEDIUM_INK[4] = {0.165f, 0.149f, 0.125f, 1}, RECENT[4] = {1.0f, 0.702f, 0.251f, 0.25f},
+            DOOR_SHADE[4] = {0.031f, 0.039f, 0.047f, 0.62f};      // a closed cabinet door's smoked glass
 constexpr float PI_F = 3.14159265358979f;
 
 void fill_rect(float x0, float y0, float x1, float y1, const float c[4]) {
@@ -921,10 +1046,19 @@ void stroke_cubic(const float p[8], float width, const float c[4]) {
 
 // Where the view lands: under the bar, letterboxed with the page's 16 px margin.
 struct Fit { float scale = 1, x = 0, y = 0, unit = 1; };   // unit: pixels per window point (a CSS pixel's analogue)
-Fit fit(const DocView& v, int ww, int wh, float unit, float bar) {
+// The view in the window: whole, or (scrolled) at the window's width from `offset` (clamped to its height)
+Fit fit(const DocView& v, int ww, int wh, float unit, float bar, float* offset = nullptr) {
     Fit f;
     f.unit = unit;
     const float pad = 16 * unit, top = bar + pad;
+    if (v.scroll && offset) {
+        f.scale = std::max((ww - 2 * pad) / v.width, 0.01f);
+        const float room = (wh - top - pad) / f.scale;
+        *offset = std::clamp(*offset, 0.0f, std::max(0.0f, v.height - room));
+        f.x = 0.5f * (ww - f.scale * v.width);
+        f.y = top - f.scale * *offset;
+        return f;
+    }
     f.scale = std::max(std::min((ww - 2 * pad) / v.width, (wh - top - pad) / v.height), 0.01f);
     f.x = 0.5f * (ww - f.scale * v.width);
     f.y = top + 0.5f * (wh - top - pad - f.scale * v.height);
@@ -973,6 +1107,7 @@ struct Ui {
     std::map<std::string, double> live;      // values the bench shows (a speaker cone's travel), read each frame
     std::string zoomed;                      // the control the zoom shows, until zoom_until once nothing is in use
     double zoom_until = 0;
+    std::map<std::string, float> scrolled;   // a scrolled view's offset, in its pixels from its top
 };
 
 const DocView& shown_view(const Ui& ui) {
@@ -983,8 +1118,17 @@ const DocView& shown_view(const Ui& ui) {
 // The route at a point (view coordinates): the last interactive node of the view, in its node order, that holds it.
 const DocNode* route_at(const Ui& ui, const DocView& v, float x, float y) {
     const DocNode* best = nullptr;
+    for (const auto& n : ui.doc.nodes) {
+        if (n.view != v.name || !n.holds(x, y)) continue;
+        const bool shut = (n.role == "door" || n.role == "door-handle") && ui.st.settings.count(n.destination) &&
+                          ui.st.settings.at(n.destination) != 0.0;
+        if (n.role == "door" && !shut) continue;                            // an open door covers nothing
+        if (n.role == "door-handle" && shut) continue;                     // closed: no pull out
+        if (!best || n.order >= best->order) best = &n;
+    }
+    // a closed door takes every point it covers
     for (const auto& n : ui.doc.nodes)
-        if (n.view == v.name && n.holds(x, y) && (!best || n.order >= best->order)) best = &n;
+        if (n.view == v.name && n.role == "door" && ui.st.closed(n.id) && n.holds(x, y)) return &n;
     return best;
 }
 
@@ -1120,6 +1264,11 @@ void draw_view(Ui& ui, const DocView& v, const Fit& f, const std::vector<PadButt
         const float p[8] = {X(x0), Y(y0), X(x0), Y(my), X(x1), Y(my), X(x1), Y(y1)};
         stroke_cubic(p, 5 * f.scale, DARK);
         stroke_cubic(p, 1.5f * f.scale, core);
+    }
+    // closed doors: darkness over what they cover, the cables behind them included
+    for (const auto& n : ui.doc.nodes) {
+        if (n.view != v.name || n.role != "door" || !st.closed(n.id)) continue;
+        fill_rect(X(n.x0), Y(n.y0), X(n.x1), Y(n.y1), DOOR_SHADE);
     }
     // what the pointer or the keyboard is on, and the dial being turned
     for (const std::string* id : {&ui.hover, &ui.focus, &ui.pad}) {
@@ -1322,7 +1471,7 @@ void click(Ui& ui, Shell& sh, const DocNode* n, double now) {
     ui.focus = n->id;
     if (n->type == "adjust" || n->type == "select") ui.pad = n->id;
     if (n->type == "select") issue_on(ui, sh, *n, 0, true, now);
-    else if (n->type == "patch") issue_on(ui, sh, *n, 0, false, now);
+    else if (n->type == "patch" || n->type == "door") issue_on(ui, sh, *n, 0, false, now);
     else if (n->type == "load") pick_medium(sh, *n);
 }
 
@@ -1401,6 +1550,12 @@ int main(int argc, char** argv) {
 
     Bench b;
     if (!open_bench(b, d, why)) return fail(why);
+    // every other canvas (the rack's power): united into the bench's graph, running beside it at its own rate
+    b.crossings = d.crossings;
+    for (const auto& [name, path] : d.canvases) {
+        if (!unite_canvas(b, name, path, why)) return fail("canvas " + name + ": " + why);
+        std::printf("canvas %s: united, %zu machines\n", name.c_str(), b.united.back().made.module.size());
+    }
     if (!load_start_media(b, d, why)) return fail(why);
     std::printf("%s: %zu machines, %zu cables, %zu silent inputs, speakers %zu, decoders %zu\n", b.bench.identity.c_str(),
                 b.bench.machines.size(), b.bench.cables.size(), b.made.inputs.size(), b.speakers.size(), b.decoder.size());
@@ -1434,7 +1589,7 @@ int main(int argc, char** argv) {
             }
             if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(120))
                 return fail("the bench's speakers stopped after " + std::to_string(got) + " frames");
-            nodus_headless_step(b.graph, 1.0 / 60.0);
+            step_bench(b);
             collect_outputs(b);
             std::vector<double> left, right;
             while (take_speakers(b, left, right)) {
@@ -1448,6 +1603,8 @@ int main(int argc, char** argv) {
                     got * double(S) / b.bench.rate / s, peak[0], peak[1]);
         nodus_headless_destroy(b.graph);
         for (const auto h : b.made.primed) nodus_tensor_destroy(h);
+        for (const auto& u : b.united)
+            for (const auto h : u.made.primed) nodus_tensor_destroy(h);
         return 0;
     }
 
@@ -1483,7 +1640,7 @@ int main(int argc, char** argv) {
         SDL_GetWindowSizeInPixels(w.window, &ww, &wh);
         const float unit = SDL_GetWindowPixelDensity(w.window);   // pixels per window point
         const DocView& view = shown_view(ui);
-        const Fit f = fit(view, ww, wh, unit, 44 * unit);
+        const Fit f = fit(view, ww, wh, unit, 44 * unit, &ui.scrolled[view.identity]);
         const DocNode* padded = node_of(ui.doc, ui.pad);
         const auto pad = padded && padded->view == view.name ? pad_buttons(*padded, view) : std::vector<PadButton>{};
         // pointer positions arrive in window points; the view and the bar are laid out in pixels
@@ -1543,6 +1700,8 @@ int main(int argc, char** argv) {
                 if (n && (n->type == "adjust" || n->type == "select")) {
                     const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
                     issue_on(ui, sh, *n, (e.wheel.y > 0 ? 1 : -1) * (shift ? 10 : 1), false, now);
+                } else if (view.scroll) {
+                    ui.scrolled[view.identity] -= 60.0f * unit * e.wheel.y / f.scale;   // clamped by fit
                 }
             } else if (e.type == SDL_EVENT_KEY_DOWN) {
                 const bool shift = (e.key.mod & SDL_KMOD_SHIFT) != 0;
@@ -1596,7 +1755,7 @@ int main(int argc, char** argv) {
         const int queued = w.audio ? SDL_GetAudioStreamQueued(w.audio) / int(2 * sizeof(float) * S) : 0;
         while (b.frame < played + ahead && (w.audio ? queued + (b.frame - played) < std::uint64_t(ahead) + 1 : true))
             if (!feed_silence(b)) break;
-        nodus_headless_step(b.graph, 1.0 / 60.0);
+        step_bench(b);
         collect_outputs(b);
         std::vector<double> left, right;
         while (take_speakers(b, left, right)) {
@@ -1647,5 +1806,7 @@ int main(int argc, char** argv) {
     SDL_Quit();
     nodus_headless_destroy(b.graph);
     for (const auto h : b.made.primed) nodus_tensor_destroy(h);
+    for (const auto& u : b.united)
+        for (const auto h : u.made.primed) nodus_tensor_destroy(h);
     return 0;
 }

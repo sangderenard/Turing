@@ -28,6 +28,9 @@ PACKAGE_SCHEMA = "engine-toy.bench-package.v1"
 
 
 def _batch(stage: Mapping[str, Any], frame: int) -> int | None:
+    # A frame stage of another canvas (the rack's power) runs at that canvas's own rate, one sample a tick: one row.
+    if stage["run"] == "frame" and stage.get("canvas", "bench") != "bench":
+        return 1
     return stage.get("batch") if stage["run"] == "texel" else frame if stage["run"] == "frame" else None
 
 
@@ -130,6 +133,13 @@ def build_web_target(origin: str | Path, out: str | Path, revision: str, cache: 
     shutil.copyfile(origin / record["network"]["canvas"]["path"], out / "bench.canvas")
     package["kpn"] = {"canvas": "bench.canvas", "contacts": record["network"]["contacts"],
                       "modules": record["network"]["modules"]}
+    # every other canvas (the rack's power): its own canvas file, contacts and modules, one sample a tick
+    package["kpns"] = {}
+    for name, net in (record.get("networks") or {}).items():
+        file = f"{name}.canvas"
+        shutil.copyfile(origin / net["canvas"]["path"], out / file)
+        package["kpns"][name] = {"canvas": file, "contacts": net["contacts"], "modules": net["modules"], "frame": 1}
+    package["crossings"] = [dict(c) for c in record.get("crossings") or ()]
     (out / "bench.json").write_text(json.dumps(package, indent=1))
 
     views = []
@@ -137,7 +147,7 @@ def build_web_target(origin: str | Path, out: str | Path, revision: str, cache: 
         image = Path(view["image"]["path"]).name
         shutil.copyfile(origin / view["image"]["path"], out / "views" / image)
         views.append({"name": view["name"], "width": view["width"], "height": view["height"],
-                      "image": f"views/{image}",
+                      "scroll": bool(view.get("scroll")), "image": f"views/{image}",
                       "regions": json.loads((origin / view["regions"]["path"]).read_text(encoding="utf-8"))})
     model = json.loads((origin / record["presentation"]["model"]["path"]).read_text(encoding="utf-8"))
     project_machine_page(model, views, runtime="bench_page.js").write(out / "index.html")
@@ -155,7 +165,7 @@ def build_web_target(origin: str | Path, out: str | Path, revision: str, cache: 
         "machine-web-runtime", ProductFile.from_root(origin, "targets/web/index.html"),
         ProductFile.from_root(origin, "targets/web/bench.json"))))
     print(f"wrote {out}: {len(package['compiled'])} compiled stages, "
-          f"{sum(e['bytes'] + e.get('batch', {}).get('bytes', 0) for e in package['compiled'].values())} B",
+          f"{sum(e.get('bytes', 0) + e.get('batch', {}).get('bytes', 0) for e in package['compiled'].values())} B",
           flush=True)
     return package
 

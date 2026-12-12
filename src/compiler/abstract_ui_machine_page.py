@@ -40,7 +40,10 @@ MACHINE_PAGE_SCHEMA = "abstract-ui-machine-page-v0"
 
 #: region roles a page draws, and the interaction each interactive one declares
 _INTERACTIONS = {"media": "load", "connector": "patch", "jack": "patch"}
-_ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media", "driver"}
+_ROLES = {"control", "pointer", "label", "connector", "jack", "readout", "screen", "media", "driver",
+          "door", "door-handle",
+          # drawn by baked textures (state as baked texture laws): a page places them, no action
+          "meter", "indicator", "digit-slot", "annunciator"}
 
 
 def _placement(identity: str) -> str:
@@ -70,6 +73,12 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
             kind = "select" if region.get("control_positions") else "adjust"
         elif role == "media":
             destination, kind = _setting_name(placement, region["setting"]), "load"
+        elif role in ("door", "door-handle"):
+            # a cabinet door, its cabinet's setting (closed 1, open 0): closed, it
+            # covers its region (darkened, the cables behind it sealed) and nothing
+            # under it takes an action; a click on it opens it, and the open
+            # door's pull closes it
+            destination, kind = _setting_name(placement, region["setting"]), "door"
         elif role in _INTERACTIONS:
             destination, kind = region["id"], _INTERACTIONS[role]
         else:
@@ -104,10 +113,14 @@ def machine_page_model(bench: Mapping[str, Any], views: Sequence[Mapping[str, An
         name = str(view["name"])
         view_data.append({"identity": f"{root}/view/{name}", "name": name,
                           "image": str(view["image"]), "width": int(view["width"]),
-                          "height": int(view["height"]),
+                          "height": int(view["height"]), "scroll": bool(view.get("scroll")),
                           "nodes": machine_page_nodes(view, settings)})
     sockets = {n["id"] for v in view_data for n in v["nodes"] if n["role"] in ("connector", "jack")}
     for cable in bench.get("cables", ()):
+        if cable.get("rides"):
+            # a law wire an electrical cord carries between two parts' law ports (a power cord's supply and
+            # admittance): in the wiring, not drawn; the cord it rides is the thing in the picture
+            continue
         for end in (cable["from"], cable["to"]):
             if end not in sockets:
                 raise KeyError(f"cable {cable['identity']!r} ends on {end!r}, no socket in any view")
@@ -179,7 +192,9 @@ MACHINE_PAGE_CSS = """
 .mp-tabs button[aria-pressed=true]{background:var(--mp-accent);color:#1d1b18;border-color:var(--mp-accent)}
 .mp-body{display:flex;gap:16px;padding:16px;align-items:flex-start}
 .mp-stage{flex:1 1 auto;min-width:0}.mp-view{position:relative;max-width:100%;margin:0 auto}
-.mp-view[hidden]{display:none}.mp-view img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
+.mp-view[hidden]{display:none}
+.mp-scroller{max-height:calc(100vh - 96px);overflow-y:auto;overscroll-behavior:contain}
+.mp-scroller:has(> .mp-view[hidden]){display:none}.mp-scroller > .mp-view{max-width:none!important}.mp-view img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
 .mp-layer{position:absolute;inset:0}.mp-layer svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
 .mp-node{position:absolute;border-radius:4px;outline:none;container-type:size}
 .mp-node[data-interaction]{cursor:pointer}.mp-node[data-interaction]:hover,.mp-node[data-interaction]:focus-visible{box-shadow:0 0 0 2px var(--mp-accent)}
@@ -209,6 +224,10 @@ MACHINE_PAGE_CSS = """
 .mp-node[data-role=driver]{border-radius:50%;pointer-events:none;box-shadow:0 0 0 1px rgba(255,210,79,.0);transition:transform 40ms linear}
 .mp-node[data-role=driver] .mp-audio{position:absolute;right:-4%;top:-4%;font:700 max(10px,9cqh)/1 system-ui,sans-serif;color:#141414;
   background:var(--mp-out);border-radius:999px;padding:.25em .5em}
+.mp-node[data-role=door]{z-index:3;border-radius:2px;background:rgba(8,10,12,.62);
+  -webkit-backdrop-filter:brightness(.55) saturate(.6);backdrop-filter:brightness(.55) saturate(.6);transition:opacity .35s}
+.mp-node[data-role=door].open{opacity:0;pointer-events:none}.mp-node[data-role=door-handle]{z-index:4}
+.mp-node[data-role=door-handle][hidden]{display:none}
 .mp-switch{position:absolute;left:50%;top:50%;width:3px;height:42%;background:var(--mp-accent);transform-origin:50% 100%;border-radius:2px;pointer-events:none}
 .mp-bar h1{cursor:pointer}
 .mp-zoom{position:fixed;bottom:12px;right:12px;width:min(24vw,280px);aspect-ratio:4/3;overflow:hidden;z-index:15;pointer-events:none;
@@ -243,6 +262,7 @@ const bench = {
   cables: model.cables.map(c => ({...c})),
   view: model.views[0]?.identity,
   pending: null,
+  doors: Object.fromEntries(model.views.flatMap(v => v.nodes).filter(n => n.role === "door").map(n => [n.id, n.interaction.destination])),
   quantum: {},          // the finest step among the controls sharing a setting: carry is plain arithmetic on it
   limits: {},
   apply(action) { applyMachineAction(this, id => nodes.get(id), action, status); }
@@ -304,7 +324,10 @@ function project(view, into, live) {
   layer.append(document.createElementNS("http://www.w3.org/2000/svg", "svg"));
   layer.firstChild.setAttribute("viewBox", `0 0 ${view.width} ${view.height}`);
   frame.append(img, layer);
-  into.append(frame);
+  if (view.scroll && live) {          // a rack's interior: at the stage's width, scrolled through its height
+    const scroller = el("div", "mp-scroller"); scroller.append(frame); into.append(scroller);
+  } else into.append(frame);
+  const doors = [];   // drawn over everything else: the cables and the nodes behind a closed door
   for (const node of view.nodes) {
     if (node.role === "pointer") continue;            // the photograph's own pointer; a switch's position is drawn on its knob
     if (live) nodes.set(node.id, {...node, view: view.identity});
@@ -332,8 +355,10 @@ function project(view, into, live) {
     if (node.role === "media") e.append(el("span", "mp-medium"));
     if (node.role === "screen" && live) e.append(el("canvas"));   // the zoom shows the photograph's screen
     if (node.role === "driver" && node.audio) e.append(el("span", "mp-audio", `♪ ${node.audio.channel === "left" ? "L" : "R"}`));
-    layer.append(e); (live ? elements : zoomElements).set(node.id, e);
+    if (node.role === "door") doors.push(e); else layer.append(e);
+    (live ? elements : zoomElements).set(node.id, e);
   }
+  layer.append(...doors);
   return frame;
 }
 for (const view of model.views) {
@@ -375,6 +400,10 @@ function present() {
       e.replaceChildren(el("span", null, text));
       const control = live && elements.get(of.id);
       if (control && value != null && typeof value !== "object") control.title = `${of.label}: ${fmt(value)}`;
+    } else if (node.role === "door") {
+      e.classList.toggle("open", Number(bench.settings[node.interaction.destination]) === 0);
+    } else if (node.role === "door-handle") {
+      e.hidden = Number(bench.settings[node.interaction.destination]) !== 0;
     } else if (node.role === "connector" || node.role === "jack") {
       e.classList.toggle("plugged", bench.cables.some(c => c.from === id || c.to === id));
       e.classList.toggle("patch-pending", bench.pending === id);
@@ -568,7 +597,7 @@ root.addEventListener("click", event => {
   if (type === "adjust" || type === "select") showPad(t);
   if (type === "show") hidePad();
   if (type === "select") issue(id, type, destination, {cycle: true});
-  else if (type === "patch" || type === "show") issue(id, type, destination, {});
+  else if (type === "patch" || type === "show" || type === "door") issue(id, type, destination, {});
   else if (type === "load") pickMedium(id, destination);
 });
 root.addEventListener("keydown", event => {
