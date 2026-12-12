@@ -831,6 +831,16 @@ SOURCE_NAMED_TUPLE_LAYOUT = declare_page("source_named_tuple_layout", (
 SOURCE_RECORD_VIEW_SCHEMA = declare_page("source_record_view_schema", (
     RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
 ), tuple)
+#: A contract record declared ``template: <constructor>``: the constructor's
+#: reduction (the class's SOURCE_RECORD_VIEW_SCHEMA) sized these span fields
+#: from its parameters.  Row: the class declaration row ``(module, class)``,
+#: the same row as its CLASS_DECLARATION and schema.  Fact:
+#: ``(constructor, ((field, parameter, multiplier), ...))`` in field order,
+#: DERIVED from the schema cell.  Fields of one record value naming the same
+#: ``(parameter, multiplier)`` share one runtime geometry.
+PROGRAM_ABI_RECORD_TEMPLATE = declare_page("program_abi_record_template", (
+    RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
+), tuple)
 #: One source value's exact record view after constructor arguments or a
 #: returned-record call have specialized the class declaration.  The class
 #: schema remains the declaration; this row is the correlational identity of
@@ -5131,6 +5141,19 @@ TENSOR_ELEMENTWISE_EXTENT_BINDING = declare_page(
     "tensor_elementwise_extent_binding", (
         RowField("scope", K.SCOPE), RowField("function", K.NAME),
         RowField("result", K.VALUE_ID),
+    ), tuple,
+)
+#: A templated record field's runtime geometry is its sibling's: both are
+#: field formals of one record parameter whose PROGRAM_ABI_RECORD_TEMPLATE
+#: sizes them from the same ``(parameter, multiplier)``, so the field reads
+#: the anchor's extent values (the first such field present, in template
+#: order).  Fact: ``(anchor value, record identity, parameter, field, anchor
+#: field, constructor parameter, multiplier)``; DERIVED from the template
+#: cell and both formals' identity and binding cells.
+TENSOR_TEMPLATE_EXTENT_BINDING = declare_page(
+    "tensor_template_extent_binding", (
+        RowField("scope", K.SCOPE), RowField("function", K.NAME),
+        RowField("value", K.VALUE_ID),
     ), tuple,
 )
 #: A runtime prefix scan preserves its source's exact shape, rank and count,

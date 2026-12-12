@@ -333,6 +333,13 @@ class ProgramABIField:
     # read of the field is that literal.  Explicit, because a source-derived
     # schema's ``default`` is only a constructor default and stays runtime.
     constant: bool = False
+    # The span's runtime length as its record's constructor allocates it:
+    # ``(parameter, multiplier)`` for ``zeros((parameter * multiplier,))``.
+    # Derived, never authored: a record declaring ``template`` submits its
+    # constructor to reduction, and every field the constructor sizes from
+    # one parameter receives it here.  Fields of one record value naming the
+    # same extent share one runtime geometry.
+    extent: tuple[str, int] | None = None
 
     @classmethod
     def from_mapping(cls, location: str, raw: Any) -> "ProgramABIField":
@@ -355,6 +362,7 @@ class ProgramABIField:
             "rational",
             "control",
             "constant",
+            "extent",
         }
         extra = sorted(set(raw) - allowed)
         if raw.get("constant") and "default" not in raw:
@@ -698,6 +706,25 @@ class ProgramABIField:
                     f"{location}.shape has {len(shape)} extents but rank is "
                     f"{rank}"
                 )
+        raw_extent = raw.get("extent")
+        extent: tuple[str, int] | None = None
+        if raw_extent is not None:
+            if (
+                not isinstance(raw_extent, (list, tuple)) or len(raw_extent) != 2
+                or not isinstance(raw_extent[0], str) or not raw_extent[0]
+                or not isinstance(raw_extent[1], int)
+                or isinstance(raw_extent[1], bool) or raw_extent[1] < 1
+            ):
+                raise ExtractionContractError(
+                    f"{location}.extent must be [constructor parameter, "
+                    "positive multiplier]"
+                )
+            if storage != "span" or rank != 1 or shape is not None:
+                raise ExtractionContractError(
+                    f"{location}.extent requires a rank-1 span with no shape: "
+                    "the constructor parameter is its length"
+                )
+            extent = (str(raw_extent[0]), int(raw_extent[1]))
         return cls(
             storage,
             None if dtype is None else str(dtype),
@@ -721,6 +748,7 @@ class ProgramABIField:
             bool(raw.get("rational", False)),
             None if control is None else str(control),
             bool(raw.get("constant", False)),
+            extent,
         )
 
     def receipt(self) -> dict[str, Any]:
@@ -776,6 +804,8 @@ class ProgramABIField:
             result["rational"] = True
         if self.constant:
             result["constant"] = True
+        if self.extent is not None:
+            result["extent"] = list(self.extent)
         return result
 
 
@@ -783,6 +813,10 @@ class ProgramABIField:
 class ProgramABIRecord:
     identity: str
     fields: Mapping[str, ProgramABIField]
+    #: The record's constructor method submitted for reduction (``__init__``).
+    #: Its reduction supplies each span field's ``extent``; the record is then
+    #: a template over the constructor parameters that size its spans.
+    template: str | None = None
 
     def receipt(self) -> dict[str, Any]:
         return {
@@ -790,6 +824,7 @@ class ProgramABIRecord:
             "fields": {
                 name: field.receipt() for name, field in self.fields.items()
             },
+            **({} if self.template is None else {"template": self.template}),
         }
 
 
@@ -1013,7 +1048,16 @@ class ProgramABIContract:
             location = f"program_abi.records.{name}"
             if not isinstance(record_raw, Mapping):
                 raise ExtractionContractError(f"{location} must be a mapping")
-            extra_record = sorted(set(record_raw) - {"identity", "fields"})
+            extra_record = sorted(
+                set(record_raw) - {"identity", "fields", "template"}
+            )
+            template = record_raw.get("template")
+            if template is not None and (
+                not isinstance(template, str) or not template.isidentifier()
+            ):
+                raise ExtractionContractError(
+                    f"{location}.template must name the constructor method"
+                )
             if extra_record:
                 raise ExtractionContractError(
                     f"{location} has unknown fields {extra_record}"
@@ -1030,7 +1074,9 @@ class ProgramABIContract:
                 for field_name, field_raw in raw_fields.items()
             }
             identity = str(record_raw.get("identity") or name)
-            records[str(name)] = ProgramABIRecord(identity, fields)
+            records[str(name)] = ProgramABIRecord(
+                identity, fields, None if template is None else str(template),
+            )
         for record_name, record in records.items():
             for field_name, field in record.fields.items():
                 if field.record is not None and field.record not in records:
@@ -1085,7 +1131,7 @@ class ProgramABIContract:
                     abi_field, table_columns=derived_columns,
                 )
             normalized_records[record_name] = ProgramABIRecord(
-                record.identity, fields
+                record.identity, fields, record.template,
             )
         records = normalized_records
         raw_bindings = raw.get("bindings", ())

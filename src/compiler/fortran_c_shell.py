@@ -8006,6 +8006,88 @@ def _complete_program_abi_declared_fields(
     return result
 
 
+def _reduce_record_templates(
+    extraction_policy: Any,
+    inferred_record_schemas: Mapping[str, Mapping[str, Any]],
+) -> Any:
+    """Apply each templated contract record's constructor reduction.
+
+    A record declared ``template: __init__`` is submitted to the same
+    source-record reduction every authored class receives
+    (``_authored_dataclass_record_views``).  The span fields its constructor
+    sizes from one parameter carry ``extent`` there; this copies each onto
+    the contract field (adding the field when the contract omits it), posts
+    PROGRAM_ABI_RECORD_TEMPLATE derived from the class's schema cell, and
+    returns the policy with that ABI.  A template whose class was not
+    reduced, that sizes no span, or whose contract field disagrees with its
+    reduction is refused, never filled in.
+    """
+
+    if extraction_policy is None:
+        return None
+    receipt = extraction_policy.program_abi.receipt()
+    records = dict(receipt.get("records") or {})
+    templated = {name: record for name, record in records.items()
+                 if record.get("template") is not None}
+    if not templated:
+        return extraction_policy
+    from .concordance_declarations import (
+        INGESTION, PROGRAM_ABI_RECORD_TEMPLATE, SOURCE_RECORD_VIEW_SCHEMA,
+    )
+    from .identity_concordance import (
+        ConcordanceRefusal, Derived, Mode, current_identity_book,
+    )
+
+    book = current_identity_book()
+    for name, record in templated.items():
+        if record["template"] != "__init__":
+            raise ConcordanceRefusal(
+                f"record {name!r} template {record['template']!r}: only the "
+                "constructor (__init__) is reduced to a template"
+            )
+        class_name = str(record.get("identity") or name).rsplit(".", 1)[-1]
+        schema = inferred_record_schemas.get(class_name) or {}
+        schema_row = schema.get("source_record_view_schema")
+        schema_cell = (None if schema_row is None
+                       else book.latest_ref(SOURCE_RECORD_VIEW_SCHEMA, tuple(schema_row)))
+        sized = tuple(
+            (str(field), str(receipt_field["extent"][0]), int(receipt_field["extent"][1]))
+            for field, receipt_field in dict(schema.get("fields") or {}).items()
+            if receipt_field.get("extent") is not None
+        )
+        if schema_cell is None or not sized:
+            raise ConcordanceRefusal(
+                f"record {name!r} declares template __init__ but class "
+                f"{class_name!r} has no reduced constructor sizing a span "
+                "from its parameters"
+            )
+        fields = dict(record.get("fields") or {})
+        for field, parameter, multiplier in sized:
+            reduced = dict(schema["fields"][field])
+            declared = fields.get(field)
+            if declared is not None:
+                if (declared.get("storage") != "span" or declared.get("rank") != 1
+                        or declared.get("dtype") != reduced["dtype"]
+                        or declared.get("shape") is not None
+                        or declared.get("extent") not in (None, reduced["extent"])):
+                    raise ConcordanceRefusal(
+                        f"record {name!r} field {field!r} disagrees with its "
+                        f"constructor's reduction {reduced!r}: {declared!r}"
+                    )
+                fields[field] = {**declared, "extent": [parameter, multiplier]}
+            else:
+                fields[field] = reduced
+        records[name] = {**record, "fields": fields}
+        book.post(
+            PROGRAM_ABI_RECORD_TEMPLATE, tuple(map(str, schema_row)),
+            ("__init__", sized),
+            stage=INGESTION,
+            provenance=Derived((schema_cell,)),
+            mode=Mode.CONCORD,
+        )
+    return extraction_policy.with_program_abi({**receipt, "records": records})
+
+
 def _record_schemas_with_constructors(
     projection_schemas: Mapping[str, Mapping[str, Any]],
     complete_schemas: Mapping[str, Mapping[str, Any]],
@@ -9212,9 +9294,41 @@ def _authored_dataclass_record_views(
         # the authored row identity before either rule can make its decision.
         return dict(receipt)
 
-    def initialized_field_receipt(value: ast.AST) -> Mapping[str, Any] | None:
+    def initialized_field_receipt(
+        value: ast.AST, parameters: frozenset[str] = frozenset(),
+    ) -> Mapping[str, Any] | None:
         """Prove a scalar field from its authored initializer, without guessing."""
 
+        # ``self.f = AbstractTensor.zeros((n,))`` / ``zeros((n * 9,))`` with
+        # ``n`` an initializer parameter it never rebinds: a float64 span
+        # whose runtime length is that parameter (times the literal).  The
+        # constructor is the record's template; this is its reduction.
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr in {"zeros", "ones", "empty"}
+            and isinstance(value.func.value, ast.Name)
+            and value.func.value.id == "AbstractTensor"
+            and len(value.args) == 1 and not value.keywords
+            and isinstance(value.args[0], ast.Tuple)
+            and len(value.args[0].elts) == 1
+        ):
+            length = value.args[0].elts[0]
+            extent = None
+            if isinstance(length, ast.Name) and length.id in parameters:
+                extent = (length.id, 1)
+            elif isinstance(length, ast.BinOp) and isinstance(length.op, ast.Mult):
+                for name, literal in ((length.left, length.right),
+                                      (length.right, length.left)):
+                    if (isinstance(name, ast.Name) and name.id in parameters
+                            and isinstance(literal, ast.Constant)
+                            and type(literal.value) is int and literal.value >= 1):
+                        extent = (name.id, int(literal.value))
+            if extent is not None:
+                return {
+                    "storage": "span", "dtype": "float64", "rank": 1,
+                    "mutable": True, "extent": list(extent),
+                }
         scalar_type = None
         if isinstance(value, ast.Dict) and not value.keys:
             return {
@@ -9346,7 +9460,12 @@ def _authored_dataclass_record_views(
                         field_receipt(annotated_parameters[node.value.id])
                         if isinstance(node.value, ast.Name)
                         and node.value.id in annotated_parameters
-                        else initialized_field_receipt(node.value)
+                        else initialized_field_receipt(
+                            node.value, frozenset(
+                                argument.arg for argument in initializer_arguments
+                                if argument.arg not in rebound_names
+                            ),
+                        )
                     )
                 if not (
                     isinstance(target, ast.Attribute)
@@ -70668,6 +70787,11 @@ def _lower_ast_source_to_ssa_impl(
             selected[str(parameter)] = copy.deepcopy(schema)
         return selected
 
+    # A record declared ``template`` takes its span extents from its
+    # constructor's reduction before anything reads the contract's records.
+    extraction_policy = _reduce_record_templates(
+        extraction_policy, inferred_record_schemas,
+    )
     program_abi_receipt = (
         {"records": {}, "bindings": (), "values": ()}
         if extraction_policy is None else

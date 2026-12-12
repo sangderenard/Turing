@@ -4508,6 +4508,121 @@ def _resolve_record_parameter_field_binding(book, function, value_id, prior):
     )
 
 
+def _record_field_formal(function, value_id, *, book):
+    """``(class declaration row, parameter, field, cells)`` of a field formal.
+
+    Read from the book: the formal's FIELD_INCUMBENT binding cites its one
+    span VALUE_TYPE_ABI arm, which names the record parameter
+    (``program_abi_parameter``) and cites the class's field declaration
+    ``(module, class, field)``.  A planned region shares its root's scope,
+    so the root formal's binding serves the region's feed.  ``None`` for any
+    other value.
+    """
+    from .concordance_declarations import (
+        BindingKind, CLASS_FIELD_DECLARATION, CONTROL_VALUE_BINDING,
+        ControlBinding, VALUE_TYPE_ABI,
+    )
+    from .ssa_record_return_state import function_scope_of
+
+    binding = book.latest_ref(
+        CONTROL_VALUE_BINDING, (function_scope_of(function), int(value_id)),
+    )
+    fact = None if binding is None else book.page(binding.page).cell(
+        binding.row, binding.column,
+    )
+    if not isinstance(fact, ControlBinding) or fact.kind != BindingKind.FIELD_INCUMBENT:
+        return None
+    abis = tuple(cause for cause, _stage in book.edges_into(binding)
+                 if cause.page == VALUE_TYPE_ABI)
+    if len(abis) != 1:
+        return None
+    arms = tuple(getattr(
+        book.page(abis[0].page).cell(abis[0].row, abis[0].column),
+        "physical_alternatives", (),
+    ))
+    if len(arms) != 1:
+        return None
+    parameters = tuple(value for key, value in getattr(arms[0], "storage_identity", ())
+                       if key == "program_abi_parameter")
+    declarations = tuple(cell for cell in getattr(arms[0], "source_cells", ())
+                         if cell.page == CLASS_FIELD_DECLARATION)
+    if len(parameters) != 1 or len(declarations) != 1:
+        return None
+    declaration = declarations[0]
+    return (tuple(declaration.row[:2]), parameters[0], str(declaration.row[2]),
+            (binding, abis[0], declaration))
+
+
+def _template_extent_anchor(module, function, value_id, *, book):
+    """The formal whose runtime geometry a templated record field shares.
+
+    Returns ``(anchor id, template cell, fact)`` when ``value_id`` is a field
+    formal of a record parameter declared ``template`` and another formal of
+    this function (or the field itself) is the first field of that record
+    parameter, in template order, sized from the same ``(parameter,
+    multiplier)``; ``None`` when the field is not templated.
+    """
+    from .concordance_declarations import PROGRAM_ABI_RECORD_TEMPLATE
+
+    if PROGRAM_ABI_RECORD_TEMPLATE.name not in book.pages:
+        return None
+    identity = _record_field_formal(function, value_id, book=book)
+    if identity is None:
+        return None
+    record, parameter, field, _cells = identity
+    template = book.latest_ref(PROGRAM_ABI_RECORD_TEMPLATE, record)
+    if template is None:
+        return None
+    _constructor, sized = book.page(template.page).cell(template.row, template.column)
+    order = {name: (index, (size_parameter, multiplier))
+             for index, (name, size_parameter, multiplier) in enumerate(sized)}
+    if field not in order:
+        return None
+    extent = order[field][1]
+    candidates = []
+    for formal in function.args:
+        other = _record_field_formal(function, int(formal.id), book=book)
+        if (other is not None and other[:2] == (record, parameter)
+                and other[2] in order and order[other[2]][1] == extent):
+            candidates.append((order[other[2]][0], int(formal.id), other[2], other[3]))
+    if not candidates:
+        return None
+    _index, anchor, anchor_field, anchor_cells = min(candidates)
+    return anchor, (template, *identity[3], *anchor_cells), (
+        anchor, record, parameter, field, anchor_field, extent[0], int(extent[1]),
+    )
+
+
+def _post_template_extent_binding(module, function, value_id, anchor, *, book):
+    """Record that ``value_id`` reads ``anchor``'s runtime geometry."""
+    from .concordance_declarations import (
+        CONTROL_VALUE_BINDING, TENSOR_TEMPLATE_EXTENT_BINDING, TENSOR_SSA_LOWERING,
+    )
+    from .identity_concordance import ConcordanceRefusal, Derived, Mode
+    from .ssa_record_return_state import function_scope_of, ssa_value_identity_cell
+
+    anchor_id, template_cells, fact = anchor
+    scope = function_scope_of(function)
+    causes = list(template_cells)
+    for identity in (int(value_id), int(anchor_id)):
+        cell = ssa_value_identity_cell(function, identity, book=book)
+        if cell is None:
+            raise ConcordanceRefusal(
+                f"templated field formal %{identity} of {function.name} has no "
+                "ssa_value cell"
+            )
+        causes.append(cell)
+        binding = book.latest_ref(CONTROL_VALUE_BINDING, (scope, identity))
+        if binding is not None:
+            causes.append(binding)
+    return book.post(
+        TENSOR_TEMPLATE_EXTENT_BINDING, (scope, function.name, int(value_id)), fact,
+        stage=TENSOR_SSA_LOWERING,
+        provenance=Derived(tuple(dict.fromkeys(causes))),
+        mode=Mode.CONCORD,
+    )
+
+
 def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(), _ancestors=()):
     """Read exact local extents or the existing transported metadata binding.
 
@@ -4616,6 +4731,27 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
                 and set(execution) <= causes):
             return metadata, (*cells, inherited, *evidence[1], *execution)
         return None
+    from .concordance_declarations import TENSOR_TEMPLATE_EXTENT_BINDING
+    templated = (
+        book.latest_ref(TENSOR_TEMPLATE_EXTENT_BINDING, (
+            function_scope_of(function), function.name, int(value_id),
+        )) if TENSOR_TEMPLATE_EXTENT_BINDING.name in book.pages else None
+    )
+    if templated is not None:
+        # A templated record field reads its anchor sibling's geometry: the
+        # book's binding names the anchor, and the anchor's own evidence must
+        # name exactly this descriptor's extent values.
+        fact = book.page(templated.page).cell(templated.row, templated.column)
+        anchor = int(fact[0])
+        if anchor == int(value_id):
+            return None
+        evidence = _dynamic_tensor_geometry_evidence(
+            module, function, anchor, pending=pending,
+            _ancestors=(*_ancestors, value_id),
+        )
+        if evidence is None or tuple(int(value.id) for value in evidence[0]) != ids:
+            return None
+        return metadata, tuple(dict.fromkeys((*cells, templated, *evidence[1])))
     local = tuple(definitions.get(identity, ()) for identity in ids)
     if all(len(matches) == 1 for matches in local):
         for kind, matches in zip(kinds, local, strict=True):
@@ -9421,6 +9557,37 @@ def lower_tensor_calls_to_repository_ssa(
                     ))
                     dynamic_extents[tensor_id] = settled
                     return settled
+            # A field of a templated record shares its anchor sibling's
+            # geometry (PROGRAM_ABI_RECORD_TEMPLATE): mint the anchor's
+            # extents once and read them, recording the binding in the book.
+            template_anchor = _template_extent_anchor(
+                module, function, tensor_id, book=book,
+            )
+            if template_anchor is not None and template_anchor[0] != tensor_id:
+                anchor_value = next(
+                    value for value in function.args
+                    if int(value.id) == template_anchor[0]
+                )
+                # The anchor's descriptor must hold its extents, so a later
+                # pass reads them instead of minting a second set.
+                if tensor_table.by_id(int(anchor_value.id)) is None:
+                    register_tensor(anchor_value, storage="input")
+                shared = ensure_dynamic(prefix, anchor_value)
+                dynamic_extents[tensor_id] = shared
+                existing = tensor_table.by_id(tensor_id)
+                if existing is not None:
+                    tensor_table.tensors[tensor_id] = dataclasses.replace(
+                        existing,
+                        metadata_state="dynamic",
+                        byte_size=None,
+                        shape_value_id=int(shared["shape"].id),
+                        rank_value_id=int(shared["rank"].id),
+                        element_count_value_id=int(shared["element_count"].id),
+                    )
+                _post_template_extent_binding(
+                    module, function, tensor_id, template_anchor, book=book,
+                )
+                return shared
             minted: dict[str, SSAValue] = {}
             from .frame_identity_book import _frame_physical_fields
             # A dynamic reduction may have no physical row for its result
