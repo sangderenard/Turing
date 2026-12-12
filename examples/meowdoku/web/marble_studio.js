@@ -67,7 +67,7 @@ import {createOpticalMaterialControls} from "./marble_studio_optical.js";
 import {restoreOpticalSurfaceRows,prepareOpticalSnapshot} from "./marble_optical_authoring.js";
 import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
 import {createStudioPhongGl,initializeStudioPhongRuntimeRows,studioSceneGlassFaces} from "./studio_phong_gl.js";
-import {studioPhongLights,studioPhongEmissiveMeshLights} from "./studio_phong_lights.js";
+import {studioPhongLights,studioPhongEmissiveMeshLights,STUDIO_PHONG_MAX_LIGHTS} from "./studio_phong_lights.js";
 import {studioPhongScenePass} from "./studio_phong_draw.js";
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
@@ -3056,12 +3056,17 @@ async function frame(now=0) {
     // light per the shader's `uLightGroupId[i] == vGroupId` self-skip.
     // Spot cone angles come from the authored shape vocabulary shared with
     // the ray-traced photo path (ray_order.py's scrim/grid/snoot/bare).
-    const registeredFixtures=[...studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:displayedShop.emitters,
+    const studioLights=studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitters:displayedShop.emitters,
       opticsEmitters:displayedOpticsEmitters,pbr:{data:tables.pbr.data,stride:tables.pbr.table.floats_per_record},
-      emissionProfiles:shopEmissionProfiles}),
+      emissionProfiles:shopEmissionProfiles});
+    // the page's program is the exported 100-light compile: a scene's declared
+    // light groups join only when its separate pieces would not fit
+    const registeredFixtures=[...studioLights,
       ...studioPhongEmissiveMeshLights(importedSceneAsset?sceneGeometry().faces:[],
-        {data:tables.pbr.data,stride:tables.pbr.table.floats_per_record})];
-    if(registeredFixtures.length>100)throw new Error('Studio Phong has more than 100 emissive surfaces');
+        {data:tables.pbr.data,stride:tables.pbr.table.floats_per_record},
+        {budget:STUDIO_PHONG_MAX_LIGHTS-studioLights.length})];
+    if(registeredFixtures.length>STUDIO_PHONG_MAX_LIGHTS)
+      throw new Error(`Studio Phong has ${registeredFixtures.length} emissive surfaces, more than its ${STUDIO_PHONG_MAX_LIGHTS} lights`);
     // Fixture geometry and its material rows are built once per frame, before any face is drawn.
     {
       const pbrStride=tables.pbr.table.floats_per_record;

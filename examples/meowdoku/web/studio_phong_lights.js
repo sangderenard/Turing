@@ -33,12 +33,63 @@ export function studioPhongLights({fixtureRoles,roleColor,roleStrength,shopEmitt
       }))];
 }
 
+// The shader's light array: MAX_LIGHTS in base_material.frag.glsl sizes its six
+// light uniform arrays. Ordinary frames compile it as exported (100). A
+// reference render takes the ceiling out: its program is a second compile of
+// the same source with one declared text change, the define sized to as many
+// lights as this GPU's uniform room holds (studioPhongReferenceProgram), so
+// nothing about the ordinary program changes. Each light costs six uniform
+// vectors; the hardware is the only limit left.
+export const STUDIO_PHONG_MAX_LIGHTS=100;
+export const STUDIO_PHONG_LIGHT_LIMIT_PATCH=Object.freeze({
+  find:'#define MAX_LIGHTS 100',
+  replace:maxLights=>`#define MAX_LIGHTS ${maxLights}`,
+  uniformVectorsPerLight:6});
+
+// The fragment source compiled for `maxLights`: the exported source itself at
+// the exported size, else that source with the light-limit patch applied.
+export function studioPhongShaderForLightLimit(source,maxLights=STUDIO_PHONG_MAX_LIGHTS,gl=null){
+  if(!Number.isInteger(maxLights)||maxLights<1)throw new Error('Studio Phong light limit must be a positive integer');
+  if(maxLights===STUDIO_PHONG_MAX_LIGHTS)return source;
+  const {find,replace,uniformVectorsPerLight}=STUDIO_PHONG_LIGHT_LIMIT_PATCH;
+  if(source.split(find).length!==2)throw new Error(`Studio Phong shader has no single "${find}" to raise`);
+  if(gl){
+    // the exported size's vectors are known to fit; the extra ones must too
+    const room=gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS);
+    const extra=(maxLights-STUDIO_PHONG_MAX_LIGHTS)*uniformVectorsPerLight;
+    if(extra>0&&STUDIO_PHONG_MAX_LIGHTS*uniformVectorsPerLight+extra>room)
+      throw new Error(`Studio Phong cannot hold ${maxLights} lights: this GPU allows ${room} fragment uniform vectors, `+
+        `${uniformVectorsPerLight} a light`);
+  }
+  return source.replace(find,replace(maxLights));
+}
+
+// The reference program: the light-limit patch at the most lights that link,
+// from the GPU's whole uniform room down (the shader's other uniforms take
+// some). `prepare` adds the caller's defines to a source; `program` compiles
+// and links, throwing on failure. Returns {program, maxLights}.
+export function studioPhongReferenceProgram(gl,program,vertex,fragment,prepare=source=>source){
+  const per=STUDIO_PHONG_LIGHT_LIMIT_PATCH.uniformVectorsPerLight;
+  const room=gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS);
+  let last=null;
+  for(let maxLights=Math.floor(room/per);maxLights>=STUDIO_PHONG_MAX_LIGHTS;maxLights-=Math.max(1,Math.floor(maxLights/16))){
+    try{return {program:program(vertex,prepare(studioPhongShaderForLightLimit(fragment,maxLights))),maxLights};}
+    catch(error){last=error;}
+  }
+  throw new Error(`Studio Phong reference program would not link above ${STUDIO_PHONG_MAX_LIGHTS} lights: ${last?.message??''}`);
+}
+
 // An imported mesh's emissive material is a light source in the Phong preview.
-// OBJ files supply only triangles and material names here: no OBJ light
-// declaration is consumed. Each connected piece of an emissive material
-// (triangles that share a vertex) is one light at its emitting area's
-// area-weighted centroid. Keep disconnected bulbs and LCDs separate.
-export function studioPhongEmissiveMeshLights(faces,pbr){
+// OBJ files supply triangles, material names and, optionally, declared light
+// groups (obj_assets: a `g light:<name>` line; a face's `lightGroup`). Each
+// connected piece of an emissive material (triangles that share a vertex) is
+// one light at its emitting area's area-weighted centroid: disconnected bulbs,
+// LCDs and LED segments stay separate. Only when those pieces are more than
+// `budget` lights are a declared group's pieces of one material joined into one
+// light, at their joint lit area's centroid (a bar meter's colour zone, a lamp
+// button's cap and window). An emission edited to zero (unlit) drops its
+// triangles out of the centroid, so a group's light follows what is lit.
+export function studioPhongEmissiveMeshLights(faces,pbr,{budget=Infinity}={}){
   const {data,stride}=pbr, emitters=[], firstAtVertex=new Map(), parent=[];
   const root=i=>{while(parent[i]!==i){parent[i]=parent[parent[i]];i=parent[i];}return i;};
   const unite=(a,b)=>{a=root(a);b=root(b);if(a!==b)parent[b]=a;};
@@ -51,11 +102,21 @@ export function studioPhongEmissiveMeshLights(faces,pbr){
     if(!(area>0))continue;
     const index=emitters.length;
     parent.push(index);
-    emitters.push({id,color,area,center:a.map((q,i)=>(q+b[i]+c[i])/3)});
+    emitters.push({id,color,area,group:face.lightGroup,center:a.map((q,i)=>(q+b[i]+c[i])/3)});
     for(const point of [a,b,c]){
       const key=id+':'+point.join(',');
       if(firstAtVertex.has(key))unite(index,firstAtVertex.get(key));
       else firstAtVertex.set(key,index);
+    }
+  }
+  const pieces=new Set(emitters.map((_,i)=>root(i))).size;
+  if(pieces>budget){
+    const firstInGroup=new Map();
+    for(let i=0;i<emitters.length;i++){
+      const group=emitters[i].group;
+      if(group===undefined)continue;
+      const key=emitters[i].id+':'+group;
+      if(firstInGroup.has(key))unite(firstInGroup.get(key),i);else firstInGroup.set(key,i);
     }
   }
   const groups=new Map();

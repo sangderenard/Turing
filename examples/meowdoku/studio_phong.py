@@ -268,7 +268,7 @@ for(;;){
  try {
   if(loaded instanceof Error)throw loaded;
   const [assets,defaults,vertex,fragment]=loaded;
-  const {width,height,exposure_stops:exposureStops=0,sensor_window:sensorWindow=null,tile=null}=request.phong;
+  const {width,height,exposure_stops:exposureStops=0,sensor_window:sensorWindow=null,tile=null,reference_lights:referenceLights=false}=request.phong;
   const canvas=document.createElement('canvas');canvas.width=tile?tile.width:width;canvas.height=tile?tile.height:height;
   gl=canvas.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});
   if(!gl)throw Error('WebGL2 is unavailable');
@@ -280,7 +280,7 @@ for(;;){
   const page=request.phong.machine_page?validateMachinePage(request.phong.machine_page):null;
   const frame=renderStudioPhongFrame({gl,assets,shaders:{vertex,fragment},lighting:resolved.settings.lighting,
     prepared:resolved.prepared,camera:resolved.camera,importedScene:resolved.importedScene,width,height,exposureStops,
-    machinePage:page&&{page,camera:resolved.settings.camera},tile});
+    machinePage:page&&{page,camera:resolved.settings.camera},tile,referenceLights});
   const error=gl.getError();if(error)throw Error('WebGL error '+error);
   let picture=canvas;
   if(!tile&&(sensorWindow||frame.machinePage)){
@@ -464,7 +464,7 @@ class StudioPhongSettingsHost:
 
     Trusted startup names Chrome, the material catalogue and the baked
     defaults. A request is the Studio agent request (settings, objAssets) plus
-    phong={width,height[,exposure_stops][,sensor_window|tile]}; it supplies no
+    phong={width,height[,exposure_stops][,sensor_window|tile][,reference_lights]}; it supplies no
     path, URL or GLSL. Sensor windows use full-raster top-left pixel
     coordinates and crop a raster of at most MAX_RASTER a side. A tile is drawn
     at native resolution, the full camera's own sub-frustum, from a sensor of up
@@ -516,7 +516,7 @@ class StudioPhongSettingsHost:
         phong = request.get("phong")
         tile = phong.get("tile") if isinstance(phong, dict) else None
         limit = MAX_SENSOR if tile is not None else MAX_RASTER
-        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page", "sensor_window", "tile"} or
+        if (not isinstance(phong, dict) or set(phong) - {"width", "height", "exposure_stops", "machine_page", "sensor_window", "tile", "reference_lights"} or
                 not isinstance(phong.get("machine_page", {}), dict) or
                 any(type(phong.get(k)) is not int or not 16 <= phong[k] <= limit for k in ("width", "height")) or
                 not isinstance(phong.get("exposure_stops", 0), (int, float)) or
@@ -524,6 +524,10 @@ class StudioPhongSettingsHost:
             raise StudioAgentError(f"phong needs integer width and height 16..{limit} and exposure_stops -16..16")
         if tile is not None and "sensor_window" in phong:
             raise StudioAgentError("A phong request is a sensor window or a tile, not both")
+        # reference_lights: no light ceiling but the GPU's (a second compile of
+        # the shader, sized to its uniform room: studio_phong_lights.js)
+        if type(phong.get("reference_lights", False)) is not bool:
+            raise StudioAgentError("phong reference_lights must be true or false")
         window = phong.get("sensor_window", tile)
         if tile is not None and (not isinstance(tile, dict) or
                                  any(type(tile.get(k)) is not int or not 1 <= tile[k] <= MAX_RASTER
