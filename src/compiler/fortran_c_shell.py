@@ -44898,6 +44898,11 @@ def _class_surface_ssa_program(
                                 parameter_name, field_name, field,
                                 GLOBAL_MONOTONIC_IDS.declaration,
                                 stage=RECORD_ABI_MATERIALIZATION,
+                                record_name=next((
+                                    name for name, receipt in abi_records.items()
+                                    if str(dict(receipt).get("identity") or name)
+                                    == str(record.get("identity") or "")
+                                ), None),
                             )
                 # ``array(typecode)`` declares one mutable contiguous arena
                 # at construction.  A constructor normally only writes that

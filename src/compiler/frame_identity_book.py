@@ -617,6 +617,7 @@ def _post_reserved_storage_claim(
 def _post_unread_span_field_type_abi(
     function: Any, value_id: Any, record: Any, parameter_name: Any,
     field_name: Any, field: Any, demand_cell: Any, *, stage: Any,
+    record_name: Any = None,
 ) -> Any:
     """Give a minted, unread span field of a declared record its type entry.
 
@@ -648,9 +649,17 @@ def _post_unread_span_field_type_abi(
     rank = field.get("rank")
     if dtype is None or rank is None or int(rank) < 1:
         return None
+    # The contract's record key is its declared name (``PieceState`` for
+    # ``llvm_dt_system.PieceState``, whose class the program declares in its
+    # own source module): when the qualified identity names no declaration
+    # row, the declared name is read through the same bare-name rule.
     declaration = _record_field_declaration_cell(record, field_name)
+    if declaration is None and record_name is not None:
+        declaration = _record_field_declaration_cell(
+            record, field_name, identity=str(record_name),
+        )
     cells = _frame_cells(demand_cell, declaration)
-    if demand_cell is None or declaration is None:
+    if declaration is None:
         return None
     book = current_identity_book()
     scope = _frame_book_scope(function)

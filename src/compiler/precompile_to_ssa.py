@@ -1944,7 +1944,27 @@ def _runtime_rank_physical(
         and str(descriptor.get("dtype")) == str(value.dtype)
     ):
         return None
-    return {"storage": "span", "rank": int(descriptor["rank"])}, cell
+    physical = {"storage": "span", "rank": int(descriptor["rank"])}
+    # Program: ``_energy_time_limit``'s ``metrics.error_channels[ENERGY_J:
+    # ENERGY_J + 1]`` when ``metrics`` is the record ``coerce_metrics``
+    # returned: the slice's shape state is runtime-sized, and every product,
+    # quotient and select built from it posted span/rank with no physical
+    # dtype, so the dynamic cast of ``float(fraction) * energy / safe_power``
+    # had no source width to match its kernel's double input.  Rule: a
+    # runtime extent does not change the element width -- the state's dtype
+    # is posted under the same resolved-width rule as the static branch
+    # (Python's ``int``/``float`` spellings stay unposted).
+    from ..transmogrifier.dtype_layout import resolve
+
+    element = str(descriptor.get("dtype"))
+    layout = resolve(element)
+    if (
+        layout is not None
+        and layout.kind in {"bool", "int", "uint", "float"}
+        and element not in {"opaque_ref", "int", "float"}
+    ):
+        physical["physical_dtype"] = element
+    return physical, cell
 
 
 def _post_planned_region_identities(
@@ -10913,11 +10933,16 @@ class _ControlSSABuilder(TiledObject):
                 if self.enclosing_loop_states
                 else self.external_value(int(operand_id))
             )
-            if not tuple(source.shape or ()):
+            if not tuple(source.shape or ()) and not self._runtime_span_operand(source):
                 # The rank-0 merge is one ``scalar_item_merge`` row (plan 80
                 # B1.3), no longer a raw ``identity_transition`` revise.
                 self._post_scalar_item_merge(int(value_id), source)
                 return source
+            if not tuple(source.shape or ()):
+                # A runtime-sized span (``_runtime_span_operand``): the item
+                # is its element 0, read here as control lowering's ``item``
+                # reads it, never the span itself.
+                return self._scalar_item_element(source)
         if self.lexical_read_scope is None or not self.enclosing_loop_states:
             return self.external_value(int(value_id))
         feed_row = (
@@ -12985,7 +13010,7 @@ class _ControlSSABuilder(TiledObject):
             return operand_values[0]
         if expression.op == "item":
             source = operand_values[0]
-            if not source.shape:
+            if not source.shape and not self._runtime_span_operand(source):
                 if expression.value_id is not None:
                     source_id = int(expression.value_id)
                     # A rank-0 operand IS the item's value: the merge is one
@@ -13001,22 +13026,7 @@ class _ControlSSABuilder(TiledObject):
                         source_id, int(source.id), "scalar_item_identity",
                     ))
                 return source
-            index = self.constant_value(0, source)
-            address = self.fresh_value(
-                dtype="ptr", transform=ADDRESS, operands=(source, index),
-            )
-            self.emit(
-                Handler.GetElementPtr, [source, index], address,
-                attributes={"binding": "control_scalar_item"},
-            )
-            result = result_override or self.fresh_value(
-                dtype=source.dtype, transform=LOAD, operands=(address,),
-            )
-            self.emit(
-                Handler.Load, [address], result,
-                attributes={"binding": "control_scalar_item"},
-            )
-            return result
+            return self._scalar_item_element(source, result_override)
         handlers = {
             "add": Handler.Add, "sub": Handler.Sub,
             "mul": Handler.Mul, "div": Handler.Div,
@@ -13183,6 +13193,59 @@ class _ControlSSABuilder(TiledObject):
         ):
             return None
         return subject_id
+
+    def _scalar_item_element(
+        self, source: SSAValue, result_override: SSAValue | None = None,
+    ) -> SSAValue:
+        """``source.item()`` of a span: element 0, by GetElementPtr and Load."""
+
+        index = self.constant_value(0, source)
+        address = self.fresh_value(
+            dtype="ptr", transform=ADDRESS, operands=(source, index),
+        )
+        self.emit(
+            Handler.GetElementPtr, [source, index], address,
+            attributes={"binding": "control_scalar_item"},
+        )
+        result = result_override or self.fresh_value(
+            dtype=source.dtype, transform=LOAD, operands=(address,),
+        )
+        self.emit(
+            Handler.Load, [address], result,
+            attributes={"binding": "control_scalar_item"},
+        )
+        return result
+
+    def _runtime_span_operand(self, source: SSAValue) -> bool:
+        """Whether a shapeless operand is a runtime-sized span, by the book.
+
+        Program: ``float(limit.item())`` in ``_energy_time_limit`` when
+        ``metrics`` is the record ``coerce_metrics`` returned.  Wrong record:
+        ``limit`` is a span whose length is known only at run time, so its
+        static shape is ``()`` -- the same spelling as a scalar -- and the
+        item lowering made ``limit.item()`` the span itself; ``float(...)``
+        then became an elementwise cast of the whole span and the result
+        was posted both span and scalar.  Rule: an empty shape is a scalar
+        only when nothing in the book says otherwise: the operand's resolved
+        shape state of rank >= 1, or its posted ``ssa_value`` storage
+        ``span``, makes it a span whose element 0 is the item.
+        """
+
+        from .identity_concordance import (
+            SHAPE_STATE_PAGE, descriptor_from_shape_transformation_state,
+        )
+        book = self._book()
+        state = book.page(SHAPE_STATE_PAGE).latest(
+            (tuple(self.shape_scope), int(source.id))
+        ) if book.pages.get(SHAPE_STATE_PAGE.name) is not None else None
+        if isinstance(state, tuple) and state and state[0] == "resolved":
+            descriptor = descriptor_from_shape_transformation_state(state[1])
+            if descriptor is not None and int(descriptor.get("rank", 0) or 0) > 0:
+                return True
+        cell = book.latest_ref(SSA_VALUE, (self._scope(), int(source.id)))
+        fact = None if cell is None else book.page(SSA_VALUE).cell(cell.row, cell.column)
+        return (isinstance(fact, SSAValueFact) and fact.storage == "span"
+                and type(fact.rank) is int and fact.rank > 0)
 
     def _post_scalar_item_merge(self, item_id: int, source: SSAValue) -> Ref:
         """``scalar_item_merge`` row ``(function scope, item)`` -> the

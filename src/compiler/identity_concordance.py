@@ -9180,6 +9180,33 @@ class CorrelationTable:
                             or source.op) == "where"
                     and len(source.args) == 3
                 )
+                # Program: ``where(mask, field * 0.5, ones_like(field) * x)``
+                # over runtime-sized float64 spans (``fwheremin``).  Wrong
+                # record: once every arm and the result post float64, the
+                # lowering selects the incumbent ``where_double`` kernel
+                # (condition, both arms and result float), and this audit,
+                # which knew a selection only as the instruction, refused it.
+                # Rule: the float lane's ``where_double`` Call is the same
+                # selection: its first three arguments are the conformed
+                # arms, argument 3 the owned result data, argument 4 the
+                # output count; the arms are audited exactly as the
+                # instruction's.
+                where_call = (
+                    operation == "where"
+                    and source is not None and source.op == "Call"
+                    and source.attributes.get("callee") == "where_double"
+                    and source.attributes.get("ssa_output_argument") == 3
+                    and len(source.args) == 5
+                    and output_desc.data_value_id is not None
+                    and int(source.args[3].id) == output_desc.data_value_id
+                    and int(source.args[4].id) == output_count
+                    and result_fact.physical_dtype == "float64"
+                )
+                selection_arms = (
+                    tuple(source.args[:3]) if where_call
+                    else tuple(source.args) if selection else ()
+                )
+                selection = selection or where_call
                 valid = valid and (
                     (raw_int64 or float_call or float_equal or selection)
                     and helper_call is not None
@@ -9279,7 +9306,7 @@ class CorrelationTable:
                     broadcast_calls = tuple(
                         definition(int(value.id), "Call")
                         for value in (
-                            tuple(value for value in source.args
+                            tuple(value for value in selection_arms
                                   if definition(int(value.id), "Call")
                                   is not None)
                             if selection else source.args[:2]
