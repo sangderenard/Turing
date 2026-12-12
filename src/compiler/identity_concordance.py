@@ -9830,6 +9830,10 @@ class CorrelationTable:
                 # execution reader proves.
                 like_receipt = len(fact) == 5 and operation in {
                     "ones_like", "zeros_like", "empty_like", "full_like",
+                    # A counted span cast keeps its one source's geometry
+                    # (tensor_ssa_lowering._COUNTED_SPAN_CASTS); the
+                    # execution reader proves the cast call.
+                    "cast_bool_to_int64_values", "cast_int64_to_double_values",
                 }
                 valid = (
                     (like_receipt or signature is not None

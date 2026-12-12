@@ -4557,6 +4557,14 @@ def _scalar_elementwise_execution(module, function, instruction, fact, *, book):
     return (position_ref, conversion)
 
 
+# Counted span casts whose result keeps its source's runtime extents:
+# kernel -> (source physical dtype, result physical dtype).
+_COUNTED_SPAN_CASTS = {
+    "cast_bool_to_int64_values": ("bool", "int64"),
+    "cast_int64_to_double_values": ("int64", "float64"),
+}
+
+
 def _elementwise_extent_execution(module, function, instruction, fact, *, book):
     """Read the live execution of the existing elementwise geometry receipt."""
     if len(fact) == 6:
@@ -4586,6 +4594,38 @@ def _elementwise_extent_execution(module, function, instruction, fact, *, book):
                 or int(args[0].id) not in {int(instruction.res.id),
                                            descriptor.data_value_id}
                 or selected is None or len(selected.args) != 3):
+            return None
+        cells = tuple(ssa_value_identity_cell(owner, int(value.id), book=book)
+                      for owner, values in ((function, (*args, instruction.res)),
+                                            (selected, tuple(selected.args)))
+                      for value in values)
+        return tuple(dict.fromkeys(cells)) if all(cell is not None for cell in cells) else None
+    if operation in _COUNTED_SPAN_CASTS:
+        # A counted span cast (promote_dynamic_span_to_double: bool -> int64
+        # -> float64) writes the result's own storage over the source's
+        # count; the result keeps the source's extents.
+        if instruction.res is None or instruction.op != "Call":
+            return None
+        source_dtype, result_dtype = _COUNTED_SPAN_CASTS[operation]
+        source = posted_ssa_value_fact(function, source_id, book=book)
+        result = posted_ssa_value_fact(function, int(instruction.res.id), book=book)
+        selected = module.functions.get(operation)
+        table = module.tensor_tables.get(function.name)
+        descriptor = None if table is None else table.by_id(int(instruction.res.id))
+        args = instruction.args
+        if (source is None or result is None or source.storage != "span"
+                or result.storage != "span" or source.rank != result.rank
+                or source.physical_dtype != source_dtype
+                or result.physical_dtype != result_dtype
+                or instruction.attributes.get("callee") != operation
+                or instruction.attributes.get("ssa_output_argument") != 1
+                or len(args) != 3 or int(args[0].id) != source_id
+                or int(args[2].id) != count_id
+                or descriptor is None
+                or int(args[1].id) not in {int(instruction.res.id),
+                                           descriptor.data_value_id}
+                or selected is None or len(selected.args) != 3
+                or selected.metadata.get("ssa_output_argument") != 1):
             return None
         cells = tuple(ssa_value_identity_cell(owner, int(value.id), book=book)
                       for owner, values in ((function, (*args, instruction.res)),
@@ -10169,6 +10209,292 @@ def lower_tensor_calls_to_repository_ssa(
                 module, function, book, tensor_table, fresh, register_tensor,
                 result, count, element_dtype, prefix,
             )
+
+        promoted_span_geometry: dict[int, Any] = {}
+
+        def post_counted_cast_geometry(kernel_name, source, result, cast_call, evidence):
+            """Post ``result``'s extents as the elementwise image of ``source``.
+
+            Returns ``result``'s geometry evidence, as
+            _dynamic_tensor_geometry_evidence reads it back, or None when the
+            source had none (the binding is then not posted).
+            """
+            from .concordance_declarations import TENSOR_ELEMENTWISE_EXTENT_BINDING
+            from .ssa_record_return_state import function_scope_of, ssa_value_identity_cell
+            if evidence is None:
+                return None
+            metadata = evidence[0]
+            fact = (str(kernel_name), int(source.id), *(int(value.id) for value in metadata))
+            execution = _elementwise_extent_execution(
+                module, function, cast_call, fact, book=book,
+            )
+            if execution is None:
+                return None
+            post_unary_geometry(kernel_name, source, result, evidence, execution)
+            binding = book.latest_ref(TENSOR_ELEMENTWISE_EXTENT_BINDING, (
+                function_scope_of(function), function.name, int(result.id),
+            ))
+            cells = tuple(ssa_value_identity_cell(function, identity, book=book)
+                          for identity in (int(result.id),
+                                           *(int(value.id) for value in metadata)))
+            return metadata, (*cells, binding, *evidence[1], *execution)
+
+        def promote_dynamic_span_to_double(
+            operand: SSAValue, operand_physical: Any, operand_descriptor: Any,
+            prefix: list[Instr], instruction: Instr,
+        ) -> SSAValue:
+            """A dynamic int64/bool span as an owned float64 span.
+
+            The counted repository casts are the composite (bool -> int64 ->
+            float64); the converted value's fact derives from the selected
+            output formal and the operand's own cell.  Shared by the mixed
+            binary operand and by the runtime all-axis reduction.
+            """
+            # The no-explicit-cast weighted
+            # Mul has source16 int64/span/rank2
+            # with a runtime shape spelled ().
+            # A scalar Cast converted one limb
+            # and left broadcast_double reading
+            # unproved storage. Use the selected
+            # counted span kernel and its typed
+            # output formal for every limb.
+            from .ssa_call_input_adapters import (
+                _infer_pointer_storage,
+            )
+            from .ssa_record_return_state import (
+                revise_ssa_value as _revise_span_conversion,
+                ssa_value_identity_cell as _span_cell,
+            )
+            from .concordance_declarations import (
+                TENSOR_SSA_LOWERING as _SPAN_CAST_STAGE,
+            )
+            selected_cast = reference.module.functions.get(
+                "cast_int64_to_double_values"
+            )
+            if (selected_cast is None
+                    or selected_cast.metadata.get(
+                        "ssa_output_argument") != 1
+                    or len(selected_cast.args) != 3):
+                raise ValueError(
+                    "span promotion lacks selected "
+                    "counted cast output"
+                )
+            link_repository_function(
+                selected_cast.name, selected_cast,
+            )
+            _infer_pointer_storage({
+                selected_cast.name: selected_cast,
+            })
+            formal_cell = _span_cell(
+                selected_cast,
+                int(selected_cast.args[1].id),
+                book=book,
+            )
+            formal_fact = posted_ssa_value_fact(
+                selected_cast,
+                int(selected_cast.args[1].id),
+                book=book,
+            )
+            if (formal_cell is None
+                    or formal_fact is None
+                    or formal_fact.physical_dtype
+                    != "float64"):
+                raise ValueError(
+                    "span promotion lacks typed "
+                    "selected output formal"
+                )
+            source_descriptor = operand_descriptor
+            if (source_descriptor is None
+                    or source_descriptor.metadata_state
+                    != "dynamic"
+                    or any(value is None for value in (
+                        source_descriptor.shape_value_id,
+                        source_descriptor.rank_value_id,
+                        source_descriptor.element_count_value_id,
+                    ))):
+                raise ValueError(
+                    "span promotion lacks source "
+                    "runtime descriptor"
+                )
+            source_extents = ensure_dynamic(
+                prefix, operand,
+            )
+            source_count = source_extents[
+                "element_count"
+            ]
+            broadcast_source = fresh(
+                shape=operand.shape,
+                dtype="float64",
+            )
+            _revise_span_conversion(
+                function, int(broadcast_source.id),
+                dtype="float64",
+                shape=tuple(operand.shape),
+                stage=_SPAN_CAST_STAGE,
+                sources=(formal_cell,
+                         _span_cell(
+                             function,
+                             int(operand.id),
+                             book=book,
+                         )),
+                book=book,
+                physical={
+                    "physical_dtype": "float64",
+                    "storage": "span",
+                    "rank": int(
+                        operand_physical.rank
+                    ),
+                },
+            )
+            broadcast_source.accounting = {
+                **dict(
+                    broadcast_source.accounting
+                    or {}
+                ),
+                "physical_dtype": "float64",
+                "program_abi_storage": "span",
+                "program_abi_rank": int(
+                    operand_physical.rank
+                ),
+                "tensor_metadata_state": "dynamic",
+                "tensor_shape_value_id": int(
+                    source_descriptor.shape_value_id
+                ),
+                "tensor_rank_value_id": int(
+                    source_descriptor.rank_value_id
+                ),
+                "tensor_element_count_value_id": int(
+                    source_descriptor.element_count_value_id
+                ),
+            }
+            register_tensor(
+                broadcast_source,
+                storage="temporary",
+                metadata_state="dynamic",
+                extent_ids_from=source_descriptor,
+            )
+            span_storage = own_dynamic_tensor(
+                broadcast_source, source_count,
+                "float64", prefix,
+            )
+            # Program: exchange_time_bound's
+            # (spans.pub_contract == BIND) *
+            # spans.pub_exchange_time_present at a
+            # runtime participant count.  Wrong
+            # record: the checked equality's
+            # one-byte bool span had no counted
+            # promotion (only int64 had), so the
+            # double kernel received unproved
+            # bool storage.  Rule (composite, not
+            # a new operator): bool -> int64 by
+            # the selected counted
+            # cast_bool_to_int64_values, then the
+            # same counted int64 -> float64 cast.
+            cast_input = operand
+            # The operand's own geometry evidence; each counted cast's result
+            # then has the receipt of an elementwise extent binding on it.
+            cast_evidence = _dynamic_tensor_geometry_evidence(
+                module, function, int(operand.id), pending=prefix,
+            )
+            if operand_physical.physical_dtype == "bool":
+                bool_cast = reference.module.functions.get(
+                    "cast_bool_to_int64_values"
+                )
+                if (bool_cast is None
+                        or bool_cast.metadata.get(
+                            "ssa_output_argument") != 1
+                        or len(bool_cast.args) != 3):
+                    raise ValueError(
+                        "bool span promotion lacks "
+                        "selected counted cast output"
+                    )
+                link_repository_function(
+                    bool_cast.name, bool_cast,
+                )
+                _infer_pointer_storage({
+                    bool_cast.name: bool_cast,
+                })
+                bool_formal_cell = _span_cell(
+                    bool_cast,
+                    int(bool_cast.args[1].id),
+                    book=book,
+                )
+                bool_formal_fact = posted_ssa_value_fact(
+                    bool_cast,
+                    int(bool_cast.args[1].id),
+                    book=book,
+                )
+                if (bool_formal_cell is None
+                        or bool_formal_fact is None
+                        or bool_formal_fact.physical_dtype
+                        != "int64"):
+                    raise ValueError(
+                        "bool span promotion lacks "
+                        "typed selected output formal"
+                    )
+                cast_input = fresh(
+                    shape=operand.shape,
+                    dtype="int64",
+                )
+                _revise_span_conversion(
+                    function, int(cast_input.id),
+                    dtype="int64",
+                    shape=tuple(operand.shape),
+                    stage=_SPAN_CAST_STAGE,
+                    sources=(bool_formal_cell,
+                             _span_cell(
+                                 function,
+                                 int(operand.id),
+                                 book=book,
+                             )),
+                    book=book,
+                    physical={
+                        "physical_dtype": "int64",
+                        "storage": "span",
+                        "rank": int(
+                            operand_physical.rank
+                        ),
+                    },
+                )
+                cast_input.accounting = {
+                    **dict(broadcast_source.accounting),
+                    "physical_dtype": "int64",
+                }
+                register_tensor(
+                    cast_input,
+                    storage="temporary",
+                    metadata_state="dynamic",
+                    extent_ids_from=source_descriptor,
+                )
+                integer_storage = own_dynamic_tensor(
+                    cast_input, source_count,
+                    "int64", prefix,
+                )
+                bool_call = call(
+                    bool_cast.name,
+                    [operand, integer_storage,
+                     source_count],
+                    cast_input, instruction,
+                    output_argument=1,
+                )
+                prefix.append(bool_call)
+                cast_evidence = post_counted_cast_geometry(
+                    bool_cast.name, operand, cast_input, bool_call,
+                    cast_evidence,
+                )
+            double_call = call(
+                selected_cast.name,
+                [cast_input, span_storage,
+                 source_count],
+                broadcast_source, instruction,
+                output_argument=1,
+            )
+            prefix.append(double_call)
+            promoted_span_geometry[int(broadcast_source.id)] = post_counted_cast_geometry(
+                selected_cast.name, cast_input, broadcast_source, double_call,
+                cast_evidence,
+            )
+            return broadcast_source
 
         def has_private_region_result(result: SSAValue) -> bool:
             """Whether each exact region output is consumed before caller Ret.
@@ -17437,6 +17763,42 @@ def lower_tensor_calls_to_repository_ssa(
                         source_fact = posted_ssa_value_fact(
                             function, int(source.id), book=book,
                         )
+                        if (
+                            # Program: ``(spans.pub_contract == HOLD).any()``
+                            # in participants.exchange_time_bound with the
+                            # participant count parametric.  Wrong record:
+                            # the comparison's one-byte bool span reached the
+                            # runtime reduction, which accepted only float64
+                            # storage, so ``any`` stayed unlowered once its
+                            # geometry had arrived.  Rule (composite, not a
+                            # new operator): an any/all over a dynamic bool or
+                            # int64 span reduces the span the mixed binary
+                            # path already promotes it to -- the counted
+                            # bool -> int64 -> float64 casts -- with the same
+                            # geometry.
+                            operation in {"all", "any"}
+                            and geometry is not None and source_fact is not None
+                            and source_fact.storage == "span"
+                            and type(source_fact.rank) is int
+                            and source_fact.rank > 0
+                            and source_fact.physical_dtype in {"bool", "int64"}
+                            and source_descriptor is not None
+                            and source_descriptor.metadata_state == "dynamic"
+                        ):
+                            # The promoted span keeps the source's extent
+                            # ids; its geometry is the evidence the promotion
+                            # booked (an elementwise extent binding per
+                            # counted cast).  Re-deriving it from the block
+                            # found no producer yet, and every revisit then
+                            # minted another promotion.
+                            source = promote_dynamic_span_to_double(
+                                source, source_fact, source_descriptor,
+                                prefix, instruction,
+                            )
+                            geometry = promoted_span_geometry.get(int(source.id))
+                            source_fact = posted_ssa_value_fact(
+                                function, int(source.id), book=book,
+                            )
                         if (geometry is not None and source_fact is not None
                                 and source_fact.physical_dtype == "float64"
                                 and source_fact.storage == "span"
@@ -20118,235 +20480,11 @@ def lower_tensor_calls_to_repository_ssa(
                                             and operand_descriptor.metadata_state
                                             == "dynamic"
                                         ):
-                                            # The no-explicit-cast weighted
-                                            # Mul has source16 int64/span/rank2
-                                            # with a runtime shape spelled ().
-                                            # A scalar Cast converted one limb
-                                            # and left broadcast_double reading
-                                            # unproved storage. Use the selected
-                                            # counted span kernel and its typed
-                                            # output formal for every limb.
-                                            from .ssa_call_input_adapters import (
-                                                _infer_pointer_storage,
+                                            broadcast_source = promote_dynamic_span_to_double(
+                                                operand, operand_physical,
+                                                operand_descriptor, prefix,
+                                                instruction,
                                             )
-                                            from .ssa_record_return_state import (
-                                                revise_ssa_value as _revise_span_conversion,
-                                                ssa_value_identity_cell as _span_cell,
-                                            )
-                                            from .concordance_declarations import (
-                                                TENSOR_SSA_LOWERING as _SPAN_CAST_STAGE,
-                                            )
-                                            selected_cast = reference.module.functions.get(
-                                                "cast_int64_to_double_values"
-                                            )
-                                            if (selected_cast is None
-                                                    or selected_cast.metadata.get(
-                                                        "ssa_output_argument") != 1
-                                                    or len(selected_cast.args) != 3):
-                                                raise ValueError(
-                                                    "span promotion lacks selected "
-                                                    "counted cast output"
-                                                )
-                                            link_repository_function(
-                                                selected_cast.name, selected_cast,
-                                            )
-                                            _infer_pointer_storage({
-                                                selected_cast.name: selected_cast,
-                                            })
-                                            formal_cell = _span_cell(
-                                                selected_cast,
-                                                int(selected_cast.args[1].id),
-                                                book=book,
-                                            )
-                                            formal_fact = posted_ssa_value_fact(
-                                                selected_cast,
-                                                int(selected_cast.args[1].id),
-                                                book=book,
-                                            )
-                                            if (formal_cell is None
-                                                    or formal_fact is None
-                                                    or formal_fact.physical_dtype
-                                                    != "float64"):
-                                                raise ValueError(
-                                                    "span promotion lacks typed "
-                                                    "selected output formal"
-                                                )
-                                            source_descriptor = operand_descriptor
-                                            if (source_descriptor is None
-                                                    or source_descriptor.metadata_state
-                                                    != "dynamic"
-                                                    or any(value is None for value in (
-                                                        source_descriptor.shape_value_id,
-                                                        source_descriptor.rank_value_id,
-                                                        source_descriptor.element_count_value_id,
-                                                    ))):
-                                                raise ValueError(
-                                                    "span promotion lacks source "
-                                                    "runtime descriptor"
-                                                )
-                                            source_extents = ensure_dynamic(
-                                                prefix, operand,
-                                            )
-                                            source_count = source_extents[
-                                                "element_count"
-                                            ]
-                                            broadcast_source = fresh(
-                                                shape=operand.shape,
-                                                dtype="float64",
-                                            )
-                                            _revise_span_conversion(
-                                                function, int(broadcast_source.id),
-                                                dtype="float64",
-                                                shape=tuple(operand.shape),
-                                                stage=_SPAN_CAST_STAGE,
-                                                sources=(formal_cell,
-                                                         _span_cell(
-                                                             function,
-                                                             int(operand.id),
-                                                             book=book,
-                                                         )),
-                                                book=book,
-                                                physical={
-                                                    "physical_dtype": "float64",
-                                                    "storage": "span",
-                                                    "rank": int(
-                                                        operand_physical.rank
-                                                    ),
-                                                },
-                                            )
-                                            broadcast_source.accounting = {
-                                                **dict(
-                                                    broadcast_source.accounting
-                                                    or {}
-                                                ),
-                                                "physical_dtype": "float64",
-                                                "program_abi_storage": "span",
-                                                "program_abi_rank": int(
-                                                    operand_physical.rank
-                                                ),
-                                                "tensor_metadata_state": "dynamic",
-                                                "tensor_shape_value_id": int(
-                                                    source_descriptor.shape_value_id
-                                                ),
-                                                "tensor_rank_value_id": int(
-                                                    source_descriptor.rank_value_id
-                                                ),
-                                                "tensor_element_count_value_id": int(
-                                                    source_descriptor.element_count_value_id
-                                                ),
-                                            }
-                                            register_tensor(
-                                                broadcast_source,
-                                                storage="temporary",
-                                                metadata_state="dynamic",
-                                                extent_ids_from=source_descriptor,
-                                            )
-                                            span_storage = own_dynamic_tensor(
-                                                broadcast_source, source_count,
-                                                "float64", prefix,
-                                            )
-                                            # Program: exchange_time_bound's
-                                            # (spans.pub_contract == BIND) *
-                                            # spans.pub_exchange_time_present at a
-                                            # runtime participant count.  Wrong
-                                            # record: the checked equality's
-                                            # one-byte bool span had no counted
-                                            # promotion (only int64 had), so the
-                                            # double kernel received unproved
-                                            # bool storage.  Rule (composite, not
-                                            # a new operator): bool -> int64 by
-                                            # the selected counted
-                                            # cast_bool_to_int64_values, then the
-                                            # same counted int64 -> float64 cast.
-                                            cast_input = operand
-                                            if operand_physical.physical_dtype == "bool":
-                                                bool_cast = reference.module.functions.get(
-                                                    "cast_bool_to_int64_values"
-                                                )
-                                                if (bool_cast is None
-                                                        or bool_cast.metadata.get(
-                                                            "ssa_output_argument") != 1
-                                                        or len(bool_cast.args) != 3):
-                                                    raise ValueError(
-                                                        "bool span promotion lacks "
-                                                        "selected counted cast output"
-                                                    )
-                                                link_repository_function(
-                                                    bool_cast.name, bool_cast,
-                                                )
-                                                _infer_pointer_storage({
-                                                    bool_cast.name: bool_cast,
-                                                })
-                                                bool_formal_cell = _span_cell(
-                                                    bool_cast,
-                                                    int(bool_cast.args[1].id),
-                                                    book=book,
-                                                )
-                                                bool_formal_fact = posted_ssa_value_fact(
-                                                    bool_cast,
-                                                    int(bool_cast.args[1].id),
-                                                    book=book,
-                                                )
-                                                if (bool_formal_cell is None
-                                                        or bool_formal_fact is None
-                                                        or bool_formal_fact.physical_dtype
-                                                        != "int64"):
-                                                    raise ValueError(
-                                                        "bool span promotion lacks "
-                                                        "typed selected output formal"
-                                                    )
-                                                cast_input = fresh(
-                                                    shape=operand.shape,
-                                                    dtype="int64",
-                                                )
-                                                _revise_span_conversion(
-                                                    function, int(cast_input.id),
-                                                    dtype="int64",
-                                                    shape=tuple(operand.shape),
-                                                    stage=_SPAN_CAST_STAGE,
-                                                    sources=(bool_formal_cell,
-                                                             _span_cell(
-                                                                 function,
-                                                                 int(operand.id),
-                                                                 book=book,
-                                                             )),
-                                                    book=book,
-                                                    physical={
-                                                        "physical_dtype": "int64",
-                                                        "storage": "span",
-                                                        "rank": int(
-                                                            operand_physical.rank
-                                                        ),
-                                                    },
-                                                )
-                                                cast_input.accounting = {
-                                                    **dict(broadcast_source.accounting),
-                                                    "physical_dtype": "int64",
-                                                }
-                                                register_tensor(
-                                                    cast_input,
-                                                    storage="temporary",
-                                                    metadata_state="dynamic",
-                                                    extent_ids_from=source_descriptor,
-                                                )
-                                                integer_storage = own_dynamic_tensor(
-                                                    cast_input, source_count,
-                                                    "int64", prefix,
-                                                )
-                                                prefix.append(call(
-                                                    bool_cast.name,
-                                                    [operand, integer_storage,
-                                                     source_count],
-                                                    cast_input, instruction,
-                                                    output_argument=1,
-                                                ))
-                                            prefix.append(call(
-                                                selected_cast.name,
-                                                [cast_input, span_storage,
-                                                 source_count],
-                                                broadcast_source, instruction,
-                                                output_argument=1,
-                                            ))
                                             _post_scalar_kernel_input_conversion(
                                                 book, function, str(block_name),
                                                 int(result.id),
