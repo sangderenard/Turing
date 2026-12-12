@@ -1106,6 +1106,13 @@ assert.ok(bext.indexOf('uniform bool uOit;') > bext.indexOf('#endif') && bext.in
 assert.match(bext, /#else\nlayout\(location = 0\) out vec4 FragColor;\n#endif/);
 assert.equal((bext.match(/uniform bool uOit;/g) || []).length, 1);
 assert.throws(() => P.extendForOit('#ifdef A\nout vec4 FragColor;\nvoid main() {\n    FragColor = vec4(srgb, alpha);\n}\n#endif\n'), /#if blocks/);
+// nested: the last declaration sits two levels deep (#if inside #ifdef); the new declarations go after the OUTER #endif, not the
+// inner one, and each appears exactly once
+const nested = 'precision highp float;\n#if QUALITY > 1\n#ifdef SECOND\nlayout(location = 0) out vec4 FragColor;\n#else\nout vec4 FragColor;\n#endif\n#define OUTER_ONLY 1\n#else\n#define OUTER_ONLY 0\n#endif\nvoid main() {\n    vec3 srgb = vec3(1.0); float alpha = 0.5;\n    FragColor = vec4(srgb, alpha);\n}\n';
+const next = P.extendForOit(nested), outerEnd = next.lastIndexOf('#endif');
+assert.equal((next.match(/out vec4 oitTau;/g) || []).length, 1); assert.equal((next.match(/uniform bool uOit;/g) || []).length, 1);
+assert.ok(next.indexOf('out vec4 oitTau;') > outerEnd && next.indexOf('uniform bool uOit;') > outerEnd, 'oitTau and uOit after the outer #endif');
+assert.match(next, /#define OUTER_ONLY 0\n#endif\nlayout\(location = 1\) out vec4 oitTau;\nuniform bool uOit;/);
 // the depth formats a blit may need are all named
 for (const f of P.OIT_DEPTH_ORDER) assert.ok(P.OIT_DEPTH_FORMATS[f].internal && P.OIT_DEPTH_FORMATS[f].attach);
 console.log('ok');
