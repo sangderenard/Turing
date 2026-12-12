@@ -277,3 +277,10 @@ MATERIAL_CATALOG["ivory_nylon"] = _surface(
     (0.86, 0.82, 0.70), roughness=0.35, spec_strength=0.45, shininess=55, grain=0.0)
 MATERIAL_CATALOG["olive_drab_anodise"] = _surface(
     (0.26, 0.27, 0.17), roughness=0.55, spec_strength=0.30, shininess=30, grain=0.0)
+# A pixel display's face, dark until it is drawn (engine_toy lcd_display: a
+# page lays the screen's picture over it), and the amber polyimide of its
+# flex ribbon.
+MATERIAL_CATALOG["display_screen"] = _surface(
+    (0.03, 0.035, 0.04), roughness=0.08, spec_strength=0.9, shininess=160, grain=0.0)
+MATERIAL_CATALOG["kapton_flex"] = _surface(
+    (0.80, 0.45, 0.08), roughness=0.25, spec_strength=0.6, shininess=80, grain=0.0)
