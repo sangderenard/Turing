@@ -6285,8 +6285,12 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
                     if str(role) not in {"callee", "func", "definition"}
                     and int(parent) in target
                 )
+                # ``$arg0`` is the catalogue's spelling of the same first
+                # (value) argument; without it a catalogue-spelled cast_like
+                # counted both parents as references and assigned no class.
                 cast_value_roles = {
                     "operand", "value", "base", "self", "receiver", "arg:0", "arg0",
+                    "$arg0",
                 }
                 cast_references = tuple(
                     parent for parent, role in cast_parents
