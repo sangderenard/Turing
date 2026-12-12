@@ -149,9 +149,12 @@ def law_row_from_product(name: str, product: Mapping[str, Any], row: Mapping[str
 
 
 def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float = 48000.0,
-          canvas: str = "bench", nodus_root: str | Path | None = None) -> dict[str, Any]:
+          canvas: str = "bench", nodus_root: str | Path | None = None, compile_table: bool = False) -> dict[str, Any]:
     """`kind`'s table on `canvas`: its stages and sockets there. The bench canvas (the signals) runs a frame of the
-    origin's samples a tick; any other (the rack's power) runs on its own at its own speed, one sample a tick."""
+    origin's samples a tick; any other (the rack's power) runs on its own at its own speed, one sample a tick.
+
+    compile_table: the table's row stages compiled into one row (Nodus's tools/compile_row_table.py, its object form):
+    every stage must be a row stage hosted as its own tool; the table then runs that one row on its fields."""
     from src.compiler.machine_product import law_equations, load_machine_origin, row_source
     from tools.build_law_nodus_row import build as build_row
 
@@ -188,6 +191,7 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
     count: dict[str, int] = {}
     lines_stage, lines_bind = [], []
     receipts = []
+    joined: list[dict[str, Any]] = []                                  # compile_table: each row tool, its product and binds
 
     def field_of(column: str) -> str:
         while column in alias:
@@ -208,7 +212,8 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
                 raise RuntimeError(f"{kind}: row stage {stage['stage']} needs the Nodus tree (nodus_root)")
             lanes = int(row["lanes"])
             row_state = dict(row.get("state") or {})
-            missing = [c for c in row["inputs"] if field_of(c) not in storage and c not in values]
+            missing = [c for c in row["inputs"]
+                       if field_of(c) not in storage and c not in values and field_of(c) not in per_sample]
             if missing:
                 raise RuntimeError(f"{kind}: {stage['stage']} reads {missing}, which nothing gives a value")
             product = compile_row(row_source(origin, record, kind, stage["stage"]), row, directory / "rows" / name,
@@ -216,17 +221,21 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
             receipts.append({"manifest": product["receipt"]})
             if stage.get("host", "tool") == "tool":
                 lines_stage.append(f"tool {name} {product['receipt']}")
+                bind: dict[str, str] = {}
                 for column in row["inputs"]:
                     field = field_of(column)
                     if field != column:
                         lines_bind.append(f"bind {name} {column} {field}")
+                        bind[column] = field
                     need(field, lanes, "float64")
                 carried = {nxt: field_of(c) for c, nxt in row_state.items()}   # next output -> its state field
                 for column in row["outputs"]:
                     field = carried.get(column, column)
                     if field != column:
                         lines_bind.append(f"bind {name} {column} {field}")
+                        bind[column] = field
                     need(field, lanes, "float64")
+                joined.append({"product": product["product"], "bind": bind})
             else:
                 manifest = law_row_from_product(name, product, row, values, directory / "rows" / name)
                 lines_stage.append(f"stage frame 1 {lanes} {manifest}")
@@ -323,6 +332,8 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
             raise RuntimeError(f"{kind}: {line}: no stage writes it")
 
     directory.mkdir(parents=True, exist_ok=True)
+    if compile_table:
+        lines_stage, lines_bind = compile_rows(kind, stages, joined, storage, count, lookups, directory, nodus_root)
     class_path = directory / f"{kind}.table-class.txt"
     # A kind's table on another canvas (the rack's power) is a different table -- other columns, other rows -- so it
     # has an identity of its own: Nodus names its rows and its class by it, and both canvases unite into one graph.
@@ -347,6 +358,40 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
             "stages": [r["manifest"] for r in receipts]}
 
 
+# A class field's storage -> the compiled table's dtype (compile_row_table.py).
+_TABLE_DTYPE = {"float64": "f64", "float32": "f32", "int64": "i64", "int32": "i32", "uint8": "u8"}
+
+
+def compile_rows(kind: str, stages, joined, storage, count, lookups, directory: Path, nodus_root) -> tuple[list, list]:
+    """The table's row tools compiled into one row on its fields -> (its one stage line, no binds)."""
+    import subprocess
+
+    tools = [s for s in stages if s.get("row") is not None and s.get("host", "tool") == "tool"]
+    if len(tools) != len(stages) or not tools:
+        laws = [s["stage"] for s in stages if s not in tools]
+        raise RuntimeError(f"{kind}: compile_table compiles row tools; {laws} are not row stages hosted as tools")
+    if lookups:
+        raise RuntimeError(f"{kind}: compile_table: the table's lookups run between its rows")
+    unknown = sorted({storage[f] for f in storage} - set(_TABLE_DTYPE))
+    if unknown:
+        raise RuntimeError(f"{kind}: compile_table: fields stored as {unknown}")
+    entry = "table_" + "".join(c if c.isalnum() else "_" for c in kind)
+    where = directory / "table"
+    spec = {"table": entry, "turing_root": str(Path(__file__).resolve().parents[1]),
+            "module_library_root": str(where), "products_root": str(where / "products"),
+            "fields": [{"name": f, "dtype": _TABLE_DTYPE[storage[f]], "shape": [count[f]]} for f in storage],
+            "rows": joined}
+    (where / "products").mkdir(parents=True, exist_ok=True)
+    spec_path = where / f"{entry}.table.json"
+    spec_path.write_text(json.dumps(spec, indent=1), encoding="utf-8")
+    done = subprocess.run([sys.executable, str(Path(nodus_root) / "tools" / "compile_row_table.py"), str(spec_path)],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"{kind}: compile_row_table failed: {(done.stderr or done.stdout)[-2000:]}")
+    receipt = json.loads(done.stdout.strip().splitlines()[-1])["receipt"]
+    return [f"tool {entry} {receipt}"], []
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("origin")
@@ -354,8 +399,11 @@ def main() -> None:
     parser.add_argument("output")
     parser.add_argument("--rate", type=float, default=48000.0)
     parser.add_argument("--nodus", help="the Nodus tree, whose row-tool compiler builds the kind's row stages")
+    parser.add_argument("--compile-table", action="store_true",
+                        help="compile the table's row tools into one row (Nodus tools/compile_row_table.py)")
     args = parser.parse_args()
-    print(build(args.origin, args.kind, args.output, rate=args.rate, nodus_root=args.nodus))
+    print(build(args.origin, args.kind, args.output, rate=args.rate, nodus_root=args.nodus,
+                compile_table=args.compile_table))
 
 
 if __name__ == "__main__":
