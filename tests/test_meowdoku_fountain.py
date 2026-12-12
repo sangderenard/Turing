@@ -1106,7 +1106,7 @@ assert.ok(bext.indexOf('uniform bool uOit;') > bext.indexOf('#endif') && bext.in
 assert.match(bext, /#else\nlayout\(location = 0\) out vec4 FragColor;\n#endif/);
 assert.equal((bext.match(/uniform bool uOit;/g) || []).length, 1);
 assert.throws(() => P.extendForOit('#ifdef A\nout vec4 FragColor;\nvoid main() {\n    FragColor = vec4(srgb, alpha);\n}\n#endif\n'), /#if blocks/);
-// nested: the last declaration sits two levels deep (#if inside #ifdef); the new declarations go after the OUTER #endif, not the
+// nested: the last declaration sits two levels deep (#ifdef inside #if); the new declarations go after the OUTER #endif, not the
 // inner one, and each appears exactly once
 const nested = 'precision highp float;\n#if QUALITY > 1\n#ifdef SECOND\nlayout(location = 0) out vec4 FragColor;\n#else\nout vec4 FragColor;\n#endif\n#define OUTER_ONLY 1\n#else\n#define OUTER_ONLY 0\n#endif\nvoid main() {\n    vec3 srgb = vec3(1.0); float alpha = 0.5;\n    FragColor = vec4(srgb, alpha);\n}\n';
 const next = P.extendForOit(nested), outerEnd = next.lastIndexOf('#endif');
