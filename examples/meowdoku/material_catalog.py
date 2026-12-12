@@ -220,6 +220,9 @@ MATERIAL_CATALOG["rack_led_amber"] = _surface(
 MATERIAL_CATALOG["rack_led_red"] = _surface(
     (0.38, 0.03, 0.03), roughness=0.30, emission=(10.0, 0.35, 0.25),
     spec_strength=0.6, shininess=90)
+MATERIAL_CATALOG["rack_led_blue"] = _surface(
+    (0.03, 0.08, 0.40), roughness=0.30, emission=(0.25, 1.6, 10.0),
+    spec_strength=0.6, shininess=90)
 MATERIAL_CATALOG["rack_lamp_white"] = _surface(
     (0.80, 0.78, 0.72), roughness=0.55, transmission=0.3, emission=(6.0, 5.4, 4.2),
     spec_strength=0.3, shininess=30)
@@ -232,6 +235,8 @@ MATERIAL_CATALOG["rack_led_amber_off"] = _surface(
     (0.060, 0.028, 0.006), roughness=0.18, spec_strength=0.75, shininess=140)
 MATERIAL_CATALOG["rack_led_red_off"] = _surface(
     (0.055, 0.008, 0.008), roughness=0.18, spec_strength=0.75, shininess=140)
+MATERIAL_CATALOG["rack_led_blue_off"] = _surface(
+    (0.006, 0.012, 0.060), roughness=0.18, spec_strength=0.75, shininess=140)
 MATERIAL_CATALOG["rack_lamp_white_off"] = _surface(
     (0.30, 0.29, 0.27), roughness=0.55, transmission=0.3, spec_strength=0.3, shininess=30)
 
@@ -284,3 +289,13 @@ MATERIAL_CATALOG["display_screen"] = _surface(
     (0.03, 0.035, 0.04), roughness=0.08, spec_strength=0.9, shininess=160, grain=0.0)
 MATERIAL_CATALOG["kapton_flex"] = _surface(
     (0.80, 0.45, 0.08), roughness=0.25, spec_strength=0.6, shininess=80, grain=0.0)
+
+# A UPS's batteries: a VRLA block's moulded ABS case (dark grey, its lid's
+# terminals proud) and a lithium iron phosphate cell's blue PVC sleeve.
+MATERIAL_CATALOG["vrla_case_abs"] = _surface(
+    (0.16, 0.16, 0.17), roughness=0.55, spec_strength=0.25, shininess=40)
+MATERIAL_CATALOG["lfp_cell_sleeve"] = _surface(
+    (0.05, 0.22, 0.55), roughness=0.35, spec_strength=0.4, shininess=60)
+# A board-to-board ribbon: grey PVC flat cable, its pin-1 edge striped red.
+MATERIAL_CATALOG["ribbon_grey"] = _surface(
+    (0.62, 0.62, 0.60), roughness=0.5, spec_strength=0.25, shininess=30)
