@@ -299,3 +299,9 @@ MATERIAL_CATALOG["lfp_cell_sleeve"] = _surface(
 # A board-to-board ribbon: grey PVC flat cable, its pin-1 edge striped red.
 MATERIAL_CATALOG["ribbon_grey"] = _surface(
     (0.62, 0.62, 0.60), roughness=0.5, spec_strength=0.25, shininess=30)
+# Tiny print (engine_toy print_labels): each a label's ink. A label's glyphs come from its atlas texture
+# (nearest-neighbour, its alpha the glyphs); without the texture a label is a patch of its ink.
+for _name, _rgb in (("print_silkscreen", (0.93, 0.93, 0.90)), ("print_pad_white", (0.95, 0.95, 0.95)),
+                    ("print_pad_black", (0.04, 0.04, 0.04)), ("print_laser", (0.55, 0.56, 0.58)),
+                    ("print_pencil", (0.22, 0.22, 0.24)), ("print_pad_yellow", (0.95, 0.80, 0.10))):
+    MATERIAL_CATALOG[_name] = _surface(_rgb, roughness=0.7, spec_strength=0.1, shininess=10)
