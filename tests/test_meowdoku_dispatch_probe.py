@@ -44,23 +44,26 @@ def test_probe_exit_survives_a_locked_temp_file():
     import os
     import pytest
     probe = DispatchProbe()
-    with pytest.warns(RuntimeWarning, match="dispatch probe left"):
-        with probe:
-            probe.request("GET", "/api/whoami")
-            root = pathlib.Path(probe._tmp.name)
-            real_cleanup = probe._tmp.cleanup
+    root = held = real_cleanup = None
+    try:                                             # one finally around both context managers: if __exit__ or
+        with pytest.warns(RuntimeWarning, match="dispatch probe left"):   # the warns check fails, the handle
+            with probe:                              # still closes and the real cleanup still runs
+                root = pathlib.Path(probe._tmp.name)
+                real_cleanup = probe._tmp.cleanup
 
-            def locked_cleanup():                    # what Python 3.11 raises for a loaded DLL on Windows
-                raise PermissionError(13, "Access is denied", str(root / "palette_scorer.dll.tmp"))
-            probe._tmp.cleanup = locked_cleanup
-            held = open(root / "held.bin", "wb")     # on Windows this file really cannot be unlinked while open
-    try:
+                def locked_cleanup():                # what Python 3.11 raises for a loaded DLL on Windows
+                    raise PermissionError(13, "Access is denied", str(root / "palette_scorer.dll.tmp"))
+                probe._tmp.cleanup = locked_cleanup
+                probe.request("GET", "/api/whoami")
+                held = open(root / "held.bin", "wb")  # on Windows this file really cannot be unlinked while open
         if os.name == "nt":
             assert str(root / "held.bin") in probe.left_behind, probe.left_behind
         assert not (root / "web").exists()           # everything that could go, went
     finally:
-        held.close()
-        real_cleanup()
+        if held is not None:
+            held.close()
+        if real_cleanup is not None:                 # partial setup: nothing to clean before the dir existed
+            real_cleanup()
     assert not root.exists()
 
 
