@@ -48,11 +48,12 @@
   <h1>Loading studio</h1>
   <a href="/">back to the game</a>
   <span class="row"><span class="hint">phase</span><span id="phases" class="row"></span></span>
-  <span class="row" style="margin-left:auto">
+  <!-- a form so the password field is not flagged as formless; method=dialog outside a <dialog> makes Enter a no-op (no navigation, the token never reaches a URL) -->
+  <form method="dialog" class="row" style="margin-left:auto">
     <label style="grid-auto-flow:column;align-items:center;gap:8px"><span class="hint">owner token</span>
       <input id="token" type="password" autocomplete="off" placeholder="admin token (graduate / activate / delete)" size="30"></label>
     <span id="tokenNote" class="hint"></span>
-  </span>
+  </form>
 </header>
 <main>
   <section>
