@@ -33,6 +33,10 @@ _BINARY: dict[str, str] = {
     "floordiv": "floor({0} / {1})",
     "maximum": "max({0}, {1})", "minimum": "min({0}, {1})",
     "atan2": "atan2({0}, {1})",
+    # ``math.copysign``: WGSL has no builtin; the sign-bit splice is the
+    # IEEE operation itself, exact, and keeps a -0.0 sign.
+    "Copysign": "bitcast<f32>((bitcast<u32>({0}) & 0x7fffffffu) | (bitcast<u32>({1}) & 0x80000000u))",
+    "copysign": "bitcast<f32>((bitcast<u32>({0}) & 0x7fffffffu) | (bitcast<u32>({1}) & 0x80000000u))",
     "equal": "f32({0} == {1})", "not_equal": "f32({0} != {1})",
     "less": "f32({0} < {1})", "less_equal": "f32({0} <= {1})",
     "greater": "f32({0} > {1})", "greater_equal": "f32({0} >= {1})",

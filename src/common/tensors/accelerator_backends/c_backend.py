@@ -553,6 +553,7 @@ class CTensorOperations(AbstractTensor):
             "logical_and": C.CT_OP_LOGICAL_AND,
             "logical_or": C.CT_OP_LOGICAL_OR,
             "atan2": C.CT_OP_ATAN2,
+            "copysign": C.CT_OP_COPYSIGN,
         }
         unary_codes = {
             "sqrt": C.CT_OP_SQRT,

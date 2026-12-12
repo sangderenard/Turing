@@ -128,6 +128,10 @@ _BINARY: dict[str, str] = {
     "MatMul": "matmul({0}, {1})",
     "Max": "max({0}, {1})",
     "Min": "min({0}, {1})",
+    # ``math.copysign``: SIGN(A, B) is |A| with B's sign; with signed zeros
+    # (gfortran default) a -0.0 B gives the negative result, as Python.
+    "Copysign": "sign({0}, {1})",
+    "copysign": "sign({0}, {1})",
     # Canonical lowercase spellings used by FusedProgram steps.
     "add": "({0} + {1})",
     "sub": "({0} - {1})",

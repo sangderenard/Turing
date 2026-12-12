@@ -1510,10 +1510,16 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
     base = policy.program_abi.receipt()
     records = {name: base["records"][name] for name in ("Targets", "STController", "Metrics")}
     bindings = [b for b in base["bindings"] if b["record"] in records]
+    # ``batch`` / ``participants`` of None leave that extent parametric: the
+    # policy's own spelling of a runtime extent is a span with its rank and no
+    # ``shape`` (program_extraction.yaml's ``height``, ``roots``), so one
+    # artifact serves every batch and participant count.  Channel and
+    # telemetry counts are the program's declared layout and stay fixed.
     span = lambda length: {  # noqa: E731
-        "storage": "span", "dtype": "float64", "rank": 1,
-        "shape": [int(length)], "mutable": True,
+        "storage": "span", "dtype": "float64", "rank": 1, "mutable": True,
+        **({} if length is None else {"shape": [int(length)]}),
     }
+    count = lambda per: None if participants is None else participants * per  # noqa: E731
     scalar = lambda dtype: {  # noqa: E731
         "storage": "scalar", "dtype": dtype, "rank": 0, "mutable": False,
     }
@@ -1532,11 +1538,13 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
             "telemetry": span(len(TELEMETRY_FIELDS)),
             # The system's declared rollback choice rides on the state, so the
             # lowered round reads the same declared field the eager one does.
-            "rollback": scalar("bool"),
+            # This program's configuration: no save, no rollback, defined on
+            # the contract member so it is fixed when the system compiles.
+            "rollback": {**scalar("bool"), "default": False, "constant": True},
             "allow_increase_mid_round": scalar("bool"),
             "rollback_threshold_multiplier": scalar("float64"),
             **{name: span(participants) for name in (*PUBLICATION_FIELDS, *COURANT_FIELDS)},
-            **{name: span(participants * len(channel_names)) for name in
+            **{name: span(count(len(channel_names))) for name in
                ("pub_values", "pub_present", "pub_limits", "pub_limits_present")},
         },
     }
@@ -1544,7 +1552,7 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
         "identity": "src.common.dt_system.participants.StepSpans",
         "fields": {
             **{name: span(participants) for name in PUBLICATION_FIELDS},
-            **{name: span(participants * len(channel_names)) for name in
+            **{name: span(count(len(channel_names))) for name in
                ("pub_values", "pub_present", "pub_limits", "pub_limits_present")},
         },
     }
@@ -1563,17 +1571,36 @@ def dt_system_contract(entry, columns, batch, participants=1, *, channel_names=D
                 **records[record]["fields"][field_name], "shape": [len(channel_names)],
             }
     for field_name, span_field in records["StepSpans"]["fields"].items():
-        metrics_fields[field_name] = {
-            **metrics_fields[field_name],
-            **span_field,
-        }
+        refined = {**metrics_fields[field_name], **span_field}
+        if "shape" not in span_field:
+            # A parametric extent replaces the policy's placeholder [0].
+            refined.pop("shape", None)
+        metrics_fields[field_name] = refined
     bindings.append({"function": "*", "parameter": "spans", "record": "StepSpans"})
     bindings.append({"function": "*", "parameter": "state", "record": "PieceState"})
+    # The policy's declared scalar ABI for the dt controller's own functions
+    # (``run_superstep.dt_init``, ``step_with_dt_control_used.dt``/``ref``,
+    # ``_restore_type``'s operands) is part of this program's contract, as its
+    # records and bindings are.  Rebuilding ``values`` from the entry alone
+    # dropped them: ``_restore_type(dt_tensor, ref)`` (the ``cast_like``
+    # identity) then had no declared reference type, and the ``dt`` it hands
+    # ``advance_pieces`` had no settled dtype.
+    from src.common.dt_system import dt_controller as _dt_controller
     values = [
+        dict(value) for value in base.get("values", ())
+        if callable(getattr(_dt_controller, str(value.get("function")), None))
+    ]
+    values += [
         {"function": entry, "parameter": name, "storage": "scalar",
          "dtype": "float64", "rank": 0, "python_type": "builtins.float"}
         for name in ("round_dt", "dt_initial", "dx")
     ]
+    # ``advance_pieces`` is this program's advance callback, reached only as
+    # ``run_superstep``'s ``advance``; its ``dt`` is declared the way the policy
+    # declares ``symbolic_fluid_advance``'s (a scalar float the controller
+    # hands every attempt).
+    values.append({"function": "advance_pieces", "parameter": "dt", "storage": "scalar",
+                   "dtype": "float64", "rank": 0, "python_type": "builtins.float"})
     return policy.with_program_abi(
         {"records": records, "bindings": bindings, "values": values}
     ).with_execution_file(_CONTRACTS / "vehicle_full_native_execution.yaml")
@@ -1652,6 +1679,13 @@ def lowered_system(piece_files, *, backend=C_BACKEND, directory=None, optimizati
                                               channel_names=channel_names, controls=controls),
         progress=progress,
         retain_linked_piece_bodies=(piece_mode == "inline"),
+        # The host's call of the entry (``NativeSystem.prepare`` feeds these
+        # three as the contract's ``builtins.float`` scalars).  Without this
+        # record no class reached ``run_superstep``'s ``dt_init: float |
+        # AbstractTensor``, so ``ref`` stayed a union, ``_restore_type(dt, ref)``
+        # returned no single class and ``advance_pieces``' ``dt`` had no
+        # settled dtype ("no call record reaches formal 'dt'").
+        root_calls=[{"round_dt": float, "dt_initial": float, "dx": float}],
     )
     schedule = "parallel" if source_compilation == "auto" else source_compilation
     module, _outputs, exports = lower_ast_source_to_ssa(

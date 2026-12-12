@@ -656,7 +656,25 @@ def publish_program_abi_graph_identities(
                         ] = row_identity
                         changed_nodes.add(node_id)
                         changed = True
-            elif operation in {"phi", "boolop"}:
+            elif operation in {"phi", "boolop"} or (
+                # Program: ``last_metrics`` in ``run_superstep``
+                # (``dt_net_medium_edge``, ``rollback`` a runtime field) is
+                # the initial ``Metrics(...)`` or the loop's ``metrics``,
+                # read after the ``while`` loop through its value port.
+                # Wrong record: only the collection port carried an
+                # identity, so ``last_metrics.control_present`` (value 288)
+                # had no field contract and region planning refused the
+                # store into it (value 289).  Rule: a value LoopResult is the
+                # loop's merge of its carried value; like a Phi, it carries
+                # the one identity every value edge agrees on.
+                operation == "loopresult"
+                and attributes.get("result_kind") != "collection"
+            ):
+                if operation == "loopresult":
+                    parents = tuple(
+                        (parent, role) for parent, role in parents
+                        if role == "value"
+                    )
                 for key in (
                     "program_abi_record_identity",
                     "program_abi_sequence_row_identity",
@@ -6623,7 +6641,35 @@ class CorrelationTable:
                         parent for parent in causes
                         if parent.page == TENSOR_METADATA_RESULT_BINDING
                     )
-                    valid = (
+                    # A later tensor of the same Call adds its pairs (or, of
+                    # the same origin, reuses them and adds only its result
+                    # proof): every earlier pair stays, the revision cites its predecessor
+                    # and a producer result row.  The whole binding is then
+                    # checked below like a first posting, with the earlier
+                    # columns' SSA causes read through the predecessor chain.
+                    grown = (
+                        previous in causes
+                        and isinstance(previous_fact, tuple)
+                        and len(previous_fact) == 2
+                        and len(previous_fact[0]) <= len(fact[0])
+                        and set(zip(*previous_fact, strict=True))
+                            <= set(zip(*fact, strict=True))
+                        and bool(result_refs)
+                    )
+                    if grown:
+                        pending_bindings, seen_bindings = [previous], set()
+                        while pending_bindings:
+                            ancestor = pending_bindings.pop()
+                            if ancestor in seen_bindings:
+                                continue
+                            seen_bindings.add(ancestor)
+                            for source, _stage in book.edges_into(ancestor):
+                                if source.page == SSA_VALUE:
+                                    cited_rows.add(source.row)
+                                elif (source.page == TENSOR_METADATA_CALL_BINDING
+                                      and source.row == row):
+                                    pending_bindings.append(source)
+                    valid = grown or (
                         previous in causes
                         and isinstance(previous_fact, tuple)
                         and len(previous_fact) == 2
@@ -6635,7 +6681,7 @@ class CorrelationTable:
                         and 1 <= len(rebindings) <= len(previous_fact[0])
                         and bool(result_refs)
                     )
-                    if valid:
+                    if valid and not grown:
                         rebind_page = book.page(
                             AGGREGATE_PASSTHROUGH_REBINDING
                         )
@@ -7567,8 +7613,19 @@ class CorrelationTable:
                                 or layout.kind not in {"int", "uint", "float", "bool"}):
                             valid = False
                             break
+                        # The repository's bool is double-backed: a Boolean
+                        # fold's scalar descriptor (bool) and its row viewed
+                        # as the float64 its 0.0/1.0 storage is (the exact
+                        # region feed dtype) state one storage.
+                        double_backed_bool = (
+                            descriptor is not None
+                            and str(descriptor.dtype) == "bool"
+                            and scalar.physical_dtype == "float64"
+                            and str(scalar.dtype) in {"bool", "float64"}
+                        )
                         if (descriptor is not None
-                                and str(descriptor.dtype) != str(scalar.dtype)):
+                                and str(descriptor.dtype) != str(scalar.dtype)
+                                and not double_backed_bool):
                             valid = False
                             break
                         layouts.append((int(output.id), int(output.id), None))
@@ -8692,7 +8749,8 @@ class CorrelationTable:
             posted_ssa_value_fact, ssa_block_identity_cell,
         )
         from .tensor_ssa_lowering import (
-            _SHAPED_SSA_OPERATIONS, _dynamic_tensor_geometry_evidence,
+            _RUNTIME_COMPARISON_OPERATIONS, _SHAPED_SSA_OPERATIONS,
+            _dynamic_tensor_geometry_evidence,
         )
 
         book = identity_book(module)
@@ -8860,9 +8918,49 @@ class CorrelationTable:
                                 for cause in kernel_causes
                             ) for value_id in (source_id, actual_id))
                         )
+                        # A one-byte bool span reaches float64 through the
+                        # selected counted bool -> int64 cast, then the same
+                        # counted int64 -> float64 cast (tensor_ssa_lowering's
+                        # composite promotion); the intermediate is an int64
+                        # span over the source's own runtime count.
+                        counted_input_id = (
+                            None if counted_call is None
+                            or len(counted_call.args) != 3
+                            else int(counted_call.args[0].id)
+                        )
+                        if (
+                            source_fact is not None
+                            and source_fact.physical_dtype == "bool"
+                            and counted_input_id is not None
+                        ):
+                            bool_call = definition(counted_input_id, "Call")
+                            middle_fact = posted_ssa_value_fact(
+                                function, counted_input_id, book=book,
+                            )
+                            middle_desc = table.by_id(counted_input_id)
+                            counted_input_ok = (
+                                bool_call is not None
+                                and bool_call.attributes.get("callee")
+                                == "cast_bool_to_int64_values"
+                                and bool_call.attributes.get(
+                                    "ssa_output_argument") == 1
+                                and len(bool_call.args) == 3
+                                and int(bool_call.args[0].id) == source_id
+                                and int(bool_call.args[2].id)
+                                == int(counted_call.args[2].id)
+                                and middle_fact is not None
+                                and middle_fact.physical_dtype == "int64"
+                                and middle_fact.storage == "span"
+                                and middle_fact.rank == source_fact.rank
+                                and middle_desc is not None
+                                and middle_desc.data_value_id
+                                == int(bool_call.args[1].id)
+                            )
+                        else:
+                            counted_input_ok = counted_input_id == source_id
                         if (
                             common
-                            and source_fact.physical_dtype == "int64"
+                            and source_fact.physical_dtype in {"int64", "bool"}
                             and source_fact.storage == "span"
                             and source_fact.rank is not None
                             and source_fact.rank > 0
@@ -8875,7 +8973,7 @@ class CorrelationTable:
                             and counted_call.attributes.get(
                                 "ssa_output_argument") == 1
                             and len(counted_call.args) == 3
-                            and int(counted_call.args[0].id) == source_id
+                            and counted_input_ok
                             and source_desc is not None
                             and source_desc.metadata_state == "dynamic"
                             and source_desc.element_count_value_id
@@ -9047,9 +9145,9 @@ class CorrelationTable:
                 # Raw equality keeps its Boolean result while the checked
                 # operands use the float64 broadcast kernel.
                 float_equal = (
-                    operation == "equal"
+                    operation in _RUNTIME_COMPARISON_OPERATIONS
                     and source is not None
-                    and _SHAPED_SSA_OPERATIONS.get(source.op) == "equal"
+                    and _SHAPED_SSA_OPERATIONS.get(source.op) == operation
                     and len(source.args) == 2
                     and wide_fact.dtype == wide_fact.physical_dtype == "float64"
                     and narrow_fact.dtype == narrow_fact.physical_dtype == "float64"
@@ -9083,6 +9181,33 @@ class CorrelationTable:
                             or source.op) == "where"
                     and len(source.args) == 3
                 )
+                # Program: ``where(mask, field * 0.5, ones_like(field) * x)``
+                # over runtime-sized float64 spans (``fwheremin``).  Wrong
+                # record: once every arm and the result post float64, the
+                # lowering selects the incumbent ``where_double`` kernel
+                # (condition, both arms and result float), and this audit,
+                # which knew a selection only as the instruction, refused it.
+                # Rule: the float lane's ``where_double`` Call is the same
+                # selection: its first three arguments are the conformed
+                # arms, argument 3 the owned result data, argument 4 the
+                # output count; the arms are audited exactly as the
+                # instruction's.
+                where_call = (
+                    operation == "where"
+                    and source is not None and source.op == "Call"
+                    and source.attributes.get("callee") == "where_double"
+                    and source.attributes.get("ssa_output_argument") == 3
+                    and len(source.args) == 5
+                    and output_desc.data_value_id is not None
+                    and int(source.args[3].id) == output_desc.data_value_id
+                    and int(source.args[4].id) == output_count
+                    and result_fact.physical_dtype == "float64"
+                )
+                selection_arms = (
+                    tuple(source.args[:3]) if where_call
+                    else tuple(source.args) if selection else ()
+                )
+                selection = selection or where_call
                 valid = valid and (
                     (raw_int64 or float_call or float_equal or selection)
                     and helper_call is not None
@@ -9182,15 +9307,66 @@ class CorrelationTable:
                     broadcast_calls = tuple(
                         definition(int(value.id), "Call")
                         for value in (
-                            tuple(value for value in source.args
+                            tuple(value for value in selection_arms
                                   if definition(int(value.id), "Call")
                                   is not None)
                             if selection else source.args[:2]
                         )
                     )
-                    valid = len(broadcast_calls) == 2 and all(
-                        call is not None for call in broadcast_calls
-                    )
+                    valid = (len(broadcast_calls) in ({2, 3} if selection else {2})
+                             and all(call is not None for call in broadcast_calls))
+                    # (call, source operand, its input geometry) per conformed
+                    # arm. A binary's two calls are its (left, right) in
+                    # authored order. A selection conforms every span arm:
+                    # the broadcast's two operands and, over three spans, the
+                    # one arm sharing a representative's exact runtime
+                    # geometry (its own evidence names that triple).
+                    arms = ()
+                    if valid and not selection:
+                        arms = tuple(
+                            (call, operand_id,
+                             (wide_shape, wide_rank) if operand_id == wide
+                             else (narrow_shape, narrow_rank))
+                            for call, operand_id in zip(
+                                broadcast_calls, (left, right), strict=True,
+                            )
+                        )
+                    elif valid:
+                        groups = {
+                            (wide_shape, wide_rank, wide_count): (wide_shape, wide_rank),
+                            (narrow_shape, narrow_rank, narrow_count): (narrow_shape, narrow_rank),
+                        }
+                        selected = []
+                        for call in broadcast_calls:
+                            operand_id = int(call.args[0].id) if call.args else None
+                            geometry = None
+                            if operand_id == wide:
+                                geometry = (wide_shape, wide_rank)
+                            elif operand_id == narrow:
+                                geometry = (narrow_shape, narrow_rank)
+                            elif operand_id is not None and operand_id not in {left, right}:
+                                # The member's geometry is read now, by the
+                                # writer's own authority; the row cites the
+                                # member's scoped SSA value. (Its producer's
+                                # later receipts, such as an owned heap, may
+                                # join that evidence after the row was posted.)
+                                member = _dynamic_tensor_geometry_evidence(
+                                    module, function, operand_id,
+                                )
+                                if member is not None and book.latest_ref(
+                                    SSA_VALUE, (row[0], operand_id),
+                                ) in {cause for cause, _ in book.edges_into(ref)}:
+                                    geometry = groups.get(
+                                        tuple(int(value.id) for value in member[0])
+                                    )
+                            if geometry is None:
+                                valid = False
+                                break
+                            selected.append((call, operand_id, geometry))
+                        arms = tuple(selected)
+                        valid = valid and {left, right} <= {
+                            operand_id for _call, operand_id, _geometry in arms
+                        } and len({operand_id for _call, operand_id, _geometry in arms}) == len(arms)
                     if valid and selection:
                         # Each arm's kernel is its own element's.
                         arm_kernels = {
@@ -9204,21 +9380,13 @@ class CorrelationTable:
                                     function, operand_id, book=book,
                                 ), "physical_dtype", None))
                             )
-                            for call, operand_id in zip(
-                                broadcast_calls, (left, right), strict=True,
-                            )
+                            for call, operand_id, _geometry in arms
                         )
                     if valid:
                         broadcast_callee = (
                             None if selection
                             else "broadcast_double" if float_call or float_equal
                             else "broadcast_int64"
-                        )
-                        input_geometry = tuple(
-                            (wide_shape, wide_rank)
-                            if operand_id == wide else
-                            (narrow_shape, narrow_rank)
-                            for operand_id in (left, right)
                         )
                         valid = all(
                             (selection
@@ -9235,10 +9403,7 @@ class CorrelationTable:
                             and int(call.args[5].id) == output_rank
                             for operand_position, (
                                 call, operand_id, (shape_id, rank_id),
-                            ) in enumerate(zip(
-                                broadcast_calls, (left, right), input_geometry,
-                                strict=True,
-                            ))
+                            ) in enumerate(arms)
                         )
                 if valid and float_equal:
                     checked_block = function.blocks[pass_name]
@@ -9660,8 +9825,19 @@ class CorrelationTable:
                         module, function, instructions[0], fact, book=book,
                     ) if len(instructions) == 1 else None
                 )
+                # A runtime *_like keeps its one source's geometry (a
+                # one-source receipt); its execution is the fill_double the
+                # execution reader proves.
+                like_receipt = len(fact) == 5 and operation in {
+                    "ones_like", "zeros_like", "empty_like", "full_like",
+                    # A counted span cast keeps its one source's geometry
+                    # (tensor_ssa_lowering._COUNTED_SPAN_CASTS); the
+                    # execution reader proves the cast call.
+                    "cast_bool_to_int64_values", "cast_int64_to_double_values",
+                }
                 valid = (
-                    signature is not None and signature[0] == ("binary" if len(fact) == 6 else "unary")
+                    (like_receipt or signature is not None
+                     and signature[0] == ("binary" if len(fact) == 6 else "unary"))
                     and len(instructions) == 1
                     and execution is not None
                     and source is not None and result is not None
@@ -10037,7 +10213,7 @@ class CorrelationTable:
         """Computed metadata must traverse one exact aggregate call output."""
 
         from .concordance_declarations import (
-            AGGREGATE_PASSTHROUGH_REBINDING, SSA_VALUE,
+            AGGREGATE_PASSTHROUGH_REBINDING, PASSTHROUGH_OUTPUT_RETIREMENT, SSA_VALUE,
             TENSOR_METADATA_RESULT_BINDING,
             TENSOR_METADATA_CALL_BINDING,
             TENSOR_OWNED_HEAP_BINDING,
@@ -10357,6 +10533,32 @@ class CorrelationTable:
                     and folded == set(mapping)
                     and len(passthroughs) >= len(folded)
                 )
+                def returned_or_retired(position, callee_id, rebind_ref):
+                    # The callee returns its own formal at the folded
+                    # position, or that Ret slot was retired because every
+                    # call rebound it to its actual
+                    # (retire_passthrough_aggregate_outputs): its
+                    # PASSTHROUGH_OUTPUT_RETIREMENT row names this formal at
+                    # this old position and cites this call's rebinding.
+                    if (position < len(returns[0].args)
+                            and int(returns[0].args[position].id) == callee_id):
+                        return True
+                    # (Retiring an earlier slot shifts the later ones, so a
+                    # retired old position may still be inside the Ret.)
+                    label = next((name for name, block in callee.blocks.items()
+                                  if returns[0] in block.instrs), None)
+                    retirement_row = ((function_scope_of(callee), str(callee.name)),
+                                      str(label), int(position))
+                    retirement = book.latest_ref(PASSTHROUGH_OUTPUT_RETIREMENT,
+                                                 retirement_row)
+                    return (
+                        label is not None and retirement is not None
+                        and book.page(PASSTHROUGH_OUTPUT_RETIREMENT).cell(
+                            retirement.row, retirement.column) == callee_id
+                        and any(cause.page == rebind_ref.page and cause.row == rebind_ref.row
+                                for cause, _stage in book.edges_into(retirement))
+                    )
+
                 if valid:
                     for old_id, new_id, callee_id in zip(
                         previous_fact[2], fact[2], fact[1], strict=True,
@@ -10374,10 +10576,9 @@ class CorrelationTable:
                                 )
                                 or int(matching[0][2]) != int(callee_id)
                                 or int(matching[0][3]) != int(new_id)
-                                or int(matching[0][0]) >= len(returns[0].args)
-                                or int(returns[0].args[
-                                    int(matching[0][0])
-                                ].id) != int(callee_id)
+                                or not returned_or_retired(
+                                    int(matching[0][0]), int(callee_id), rebind[0],
+                                )
                                 or sum(int(actual.id) == int(new_id)
                                        and int(formal.id) == int(callee_id)
                                        for actual, formal in zip(
@@ -11446,6 +11647,24 @@ class CorrelationTable:
                 physical = (fact.storage, fact.physical_dtype,
                             tuple(fact.shape), fact.rank)
                 exact = len(views) == 1 and next(iter(views)) == physical
+                # Program: publish_window's ``metrics.dt_limit`` and
+                # pi_update's ``dt_min`` (optional scalar fields).  Wrong
+                # record: the payload, posted as its one material arm
+                # (``_optional_payload_contract_physical``), was refused here
+                # because its ABI row is ``NoneType | float``.  Rule: a None
+                # arm has no payload; an optional's payload is exactly the
+                # one material arm of a two-arm row whose other arm is None,
+                # and its presence is the separate Boolean value.
+                if not exact and len(arms) == 2:
+                    _material = tuple(arm for arm in arms
+                                      if str(arm.storage) != 'none')
+                    exact = (
+                        len(_material) == 1
+                        and (_material[0].storage, _material[0].dtype,
+                             tuple(_material[0].shape), _material[0].rank)
+                        == physical
+                        and _material[0].storage not in {'sequence', 'record'}
+                    )
                 if not exact and len(arms) > 1:
                     # A None arm has no payload.  A tagged union may share
                     # one material slot only when the live function's union
@@ -12573,8 +12792,15 @@ class CorrelationTable:
         function = module.functions.get(str(row[0]))
         valid = (
             function is not None and isinstance(fact, tuple) and len(fact) == 10
-            and fact[0] == "all-axis-runtime" and fact[2] in {"all", "any"}
+            and fact[0] == "all-axis-runtime"
+            and fact[2] in {"all", "any", "min", "max"}
             and all(type(value) is int for value in (fact[1], *fact[3:]))
+        )
+        # The same counted flat view serves a runtime min/max (tensor_ssa_
+        # lowering's all-axis runtime branch); its scalar result keeps the
+        # float64 source dtype where any/all's is a double-backed bool.
+        result_dtype = (
+            "bool" if valid and fact[2] in {"all", "any"} else "float64"
         )
         if valid:
             (_, source_id, operation, shape_id, rank_id, count_id,
@@ -12585,11 +12811,31 @@ class CorrelationTable:
             source = posted_ssa_value_fact(function, source_id, book=book)
             result = posted_ssa_value_fact(function, row[1], book=book)
             geometry = _dynamic_tensor_geometry_evidence(module, function, source_id)
+            # A Boolean fold's double-backed bool can later be VIEWED as the
+            # float64 its 0.0/1.0 storage already is (physical call input
+            # adaptation installs the consumer region's exact feed dtype).
+            # The fold's own stamp is then read from the row's history: some
+            # revision states dtype bool over physical float64.
+            result_row = (scope, int(row[1]))
+            result_last = book.latest_ref(SSA_VALUE, result_row)
+            stamped_bool = result_last is not None and any(
+                getattr(book.page(SSA_VALUE).cell(result_row, column),
+                        "dtype", None) == "bool"
+                and getattr(book.page(SSA_VALUE).cell(result_row, column),
+                            "physical_dtype", None) == "float64"
+                for column in range(result_last.column + 1)
+            )
+            result_dtype_ok = result is not None and (
+                result.dtype == result_dtype
+                or (result_dtype == "bool" and result.dtype == "float64"
+                    and stamped_bool)
+            )
             valid = (
                 source is not None and source.physical_dtype == "float64"
                 and source.storage == "span" and type(source.rank) is int
                 and source.rank > 0 and result is not None
-                and result.dtype == "bool" and result.physical_dtype == "float64"
+                and result_dtype_ok
+                and result.physical_dtype == "float64"
                 and result.storage == "scalar" and result.rank == 0
                 and geometry is not None
                 and tuple(int(value.id) for value in geometry[0])
@@ -12597,9 +12843,16 @@ class CorrelationTable:
                 and set(geometry[1]) <= causes
             )
             required = tuple(ssa_value_identity_cell(function, value_id, book=book)
-                             for value_id in (source_id, row[1], *fact[3:]))
-            valid = valid and all(cell is not None and cell in causes
-                                  for cell in required)
+                             for value_id in (source_id, *fact[3:]))
+            # The result is a cause through the revision the fold posted;
+            # a later view of the same row (above) does not re-cite it.
+            result_cited = result_last is not None and any(
+                cell.page == SSA_VALUE and cell.row == result_row
+                for cell in causes
+            )
+            valid = valid and result_cited and all(
+                cell is not None and cell in causes for cell in required
+            )
         if valid:
             locations = [(block.name, index, instruction)
                          for block in function.blocks.values()
@@ -12678,8 +12931,17 @@ class CorrelationTable:
             )
         if valid:
             origins = (kernel.metadata.get("llvm_repository_kernel") or (None, {}))[1]
-            result_cell = ssa_value_identity_cell(function, row[1], book=book)
-            result_causes = {cause for cause, _ in book.edges_into(result_cell)}
+            # The kernel's typed output formal is a cause of the revision
+            # the fold posted on its result row; a later view of the row
+            # derives from that revision (the causes of every revision are
+            # read).
+            result_causes = {
+                cause
+                for column in range(result_last.column + 1)
+                for cause, _ in book.edges_into(
+                    type(result_last)(result_last.page, result_row, column),
+                )
+            }
             for position, formal in enumerate(kernel.args[:2]):
                 cell = ssa_value_identity_cell(kernel, formal.id, book=book)
                 formal_fact = posted_ssa_value_fact(kernel, formal.id, book=book)
@@ -22092,6 +22354,40 @@ class IdentityBook:
             cells = tuple(dict.fromkeys(cell for cell in reads.values() if cell is not None))
             if not cells:
                 raise ConcordanceRefusal(f"live derivation has no authoritative inputs: {key!r}")
+            if previous is not None:
+                # Program: the parametric no-law dt system's generated
+                # ``advance_pieces`` (planned region 2, an int64 (1,) span).
+                # Wrong record: a VALUE_TYPE_ABI cell was concorded onto that
+                # value's existing ssa_value cell as a new cause, without a
+                # revision.  The recipe reads that cell's parents
+                # (``read.sources``), so the snapshot changed and the view was
+                # recomputed; but its Derived cells are only the read cells,
+                # which were unchanged, so the revision named the previous
+                # revision's cells and the book refused it ("REVISE without a
+                # changed source").  Rule: an input the recipe read through an
+                # edge is an input; a revision cites the parents and
+                # dependents that are new since the previous snapshot.
+                old_parents = {
+                    parent
+                    for _source, parents in getattr(previous, "edge_reads", ())
+                    for parent in parents
+                }
+                old_children = {
+                    child
+                    for _source, _authority, children in getattr(
+                        previous, "dependent_reads", ()
+                    )
+                    for child in children
+                }
+                target_ref = self.latest_ref(page, row)
+                cells = tuple(dict.fromkeys((
+                    *cells,
+                    *(parent for parents in edge_reads.values()
+                      for parent in parents if parent not in old_parents),
+                    *(child for children in dependent_reads.values()
+                      for child in children
+                      if child not in old_children and child != target_ref),
+                )))
             incumbent = self.latest_ref(page, row)
             # Even an equal answer must name its new generation when inputs
             # changed. Downstream views then observe the revision causally.

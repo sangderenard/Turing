@@ -1201,6 +1201,59 @@ def _callsite_argument_is_initializer(
     )
 
 
+def _declared_span_formal_descriptor(caller: Any, argument_id: int) -> Any:
+    """The descriptor of a caller formal the ProgramABI declares a span of a
+    complete static shape, or None.
+
+    Program: ``o_n_next, ... = step_0(d, dt, n)`` then ``n[...] = o_n_next``
+    (the dt system's ``advance_pieces``; every column a declared (64,)
+    float64 span).  Wrong record: ``n`` is written after the call, so it was
+    no initializer (``_callsite_argument_is_initializer``) and the call's
+    copy of ``step_0`` received no descriptor for ``n``; its formal had no
+    dtype and region planning refused ``n * nan``.  The initializer rule is
+    about contents (a list grown before or after the call); an indexed write
+    into a declared span changes elements, never its extents or dtype, which
+    the declaration fixes for the whole function.  Rule: a parameter Input
+    whose ProgramABI value contract is a span with a complete static shape
+    keeps that declared descriptor at every call; anything else keeps the
+    initializer rule.
+    """
+
+    if int(argument_id) not in caller.G:
+        return None
+    node = caller.G.nodes[int(argument_id)]
+    attributes = node.get("attributes") or {}
+    if (
+        str(node.get("op") or node.get("type") or "").casefold() != "input"
+        or attributes.get("binding_kind") != "parameter"
+        or attributes.get("program_abi_storage") != "span"
+    ):
+        return None
+    contract = dict(
+        (caller.G.graph.get("parameter_value_abi") or {}).get(
+            str(attributes.get("binding_name") or "")
+        ) or {}
+    )
+    declared_shape = contract.get("shape")
+    if (
+        contract.get("storage") != "span"
+        or declared_shape is None
+        or not all(isinstance(extent, int) for extent in declared_shape)
+    ):
+        return None
+    descriptor = _tensor_descriptor(caller, int(argument_id))
+    if (
+        not isinstance(descriptor, Mapping)
+        or tuple(descriptor.get("shape") or ()) != tuple(declared_shape)
+        or (
+            contract.get("dtype") is not None
+            and str(descriptor.get("dtype")) != str(contract["dtype"])
+        )
+    ):
+        return None
+    return descriptor
+
+
 def _callsite_argument_descriptor(
     caller: Any, call_id: int, argument_id: int,
 ) -> Any:
@@ -1220,7 +1273,9 @@ def _callsite_argument_descriptor(
     if not _callsite_argument_is_initializer(
         caller, call_id, argument_id, carried_storage=True,
     ):
-        return None
+        # A non-initializer actual of a contract-declared span formal keeps
+        # that formal's declared descriptor (dt-inline-compile).
+        return _declared_span_formal_descriptor(caller, int(argument_id))
     descriptor = _tensor_descriptor(caller, int(argument_id))
     if descriptor is not None:
         return descriptor
@@ -6520,6 +6575,61 @@ def _build_shell_hierarchy_plan(
                     f"of different settled dtypes ({recorded!r} and {dtype!r})"
                 )
 
+    def note_call_result_records(callee_graph, plan_call) -> None:
+        """Carry each bound callee value's record view to its caller value.
+
+        A record value has no ``value_shapes`` dtype for
+        ``note_call_result_dtypes`` to read; its identity is the callee
+        value's ``source_value_record_view`` row.  Program:
+        ``dt_net_medium_edge`` with ``rollback`` a runtime field.
+        ``run_superstep``'s call of ``step_with_dt_control_used`` was
+        specialized (and its result record published) before that callee's
+        own ``coerce_metrics`` call posted the view on its returned
+        ``metrics`` (263), so the one-time callsite publication found no view
+        and ``run_superstep``'s ``metrics`` (258) never received one; the
+        field read ``metrics.control_values`` (261) then had no field
+        contract and region planning refused value 262.  Rule: the plan's
+        call edge, built after the callee is planned, joins the callee
+        value's record view to the caller value it binds, before the
+        caller's region values are typed.  A caller value that already owns
+        a view keeps it: this edge only supplies a missing one.
+        """
+
+        from .concordance_declarations import SOURCE_VALUE_RECORD_VIEW
+        from .identity_concordance import current_identity_book, shape_scope_of
+        from ..common.tensors.topological_reducer import node_identity_cell
+
+        if callee_graph is None or not hasattr(callee_graph, "G"):
+            return
+        book = current_identity_book()
+        for callee_id, caller_id in plan_call.result_bindings:
+            if int(callee_id) not in callee_graph.G or int(caller_id) not in graph.G:
+                continue
+            record = _source_value_record_view(callee_graph, int(callee_id))
+            if record is None:
+                continue
+            incumbent_view = _source_value_record_view(graph, int(caller_id))
+            if incumbent_view is not None:
+                _project_call_result_record_identity(
+                    graph, int(caller_id), incumbent_view,
+                )
+                continue
+            callee_value = int(
+                callee_graph.G.nodes[int(callee_id)].get("value_id", callee_id)
+            )
+            _post_source_value_record_view(
+                graph, int(caller_id), record,
+                sources=(
+                    book.latest_ref(
+                        SOURCE_VALUE_RECORD_VIEW,
+                        (shape_scope_of(callee_graph), callee_value),
+                    ),
+                    node_identity_cell(graph, int(plan_call.callsite_id)),
+                    node_identity_cell(graph, int(caller_id)),
+                ),
+            )
+            _project_call_result_record_identity(graph, int(caller_id), record)
+
     def planned_scalar_dtypes() -> dict[int, str]:
         """``_planned_scalar_dtypes`` of this plan's graph, computed once."""
 
@@ -7258,6 +7368,9 @@ def _build_shell_hierarchy_plan(
                 ),
             ))
             note_call_result_dtypes(items[-1])
+            note_call_result_records(
+                getattr(child, "process_graph", None), items[-1],
+            )
             continue
         region_index = region_by_node.get(int(node_id))
         if (
@@ -8605,7 +8718,7 @@ def _build_shell_hierarchy_plan(
                     "neg", "abs", "sqrt", "exp", "log", "round", "trunc",
                     "floor", "ceil", "isfinite", "isnan", "isinf",
                     "logical_not", "invert", "tanh", "sin", "cos", "tan", "asin",
-                    "acos", "atan", "atan2", "sinh", "cosh", "asinh", "acosh",
+                    "acos", "atan", "atan2", "copysign", "sinh", "cosh", "asinh", "acosh",
                     # ("div" is the AST spelling of the same operator;
                     # without it a quotient whose operands are tensor-method
                     # results -- ``rho.atan2(c) / (rho + 1e-12)`` -- carried
@@ -9039,12 +9152,22 @@ def _build_shell_hierarchy_plan(
             # actual (an unannotated ``atoms`` bound to ``[a, b]``) keeps
             # the element class the call edge settled
             # (``sequence_element_class_ref``): its row is that class.
+            # Program: ``reasons: list[str] = []`` then ``reasons.append(
+            # "hard_failure")`` (dt_controller ``step_with_dt_control_used``,
+            # compiled with ``rollback`` a runtime field).  Wrong record: the
+            # annotated list declared ``builtins.str`` elements, the rule
+            # below knew only int/float/bool, and planning refused "region
+            # value 68 (List ...) has no settled dtype".  Rule: an authored
+            # string crosses the compiled boundary as the compiler's int64
+            # token (the reducer posts ``sequence_element_dtypes: ('int64',)``
+            # for this very node), so a ``str`` row is int64.
             if attributes.get("aggregate_kind") in {"list", "tuple"} and (
                 str(attributes.get("sequence_element_class_ref") or "")
-                .removeprefix("builtins.") in {"int", "float", "bool"}
+                .removeprefix("builtins.") in {"int", "float", "bool", "str"}
             ):
                 return (record[0], record[1], {
                     "int": "int64", "float": "float64", "bool": "bool",
+                    "str": "int64",
                 }[str(attributes["sequence_element_class_ref"])
                   .removeprefix("builtins.")]), _dtype_producer_cells(
                     graph, int(value_id),
@@ -15129,6 +15252,19 @@ def _ordinary_conditional_control_programs(
             if not {"body", "orelse"}.issubset(phi_parents):
                 continue
             merged_id = int(phi_data.get("value_id", phi_node_id))
+            # Program: ``t = (a, b); if flag: t = (b, a)`` then ``t[0] +
+            # t[1]``.  Wrong record: the merged tuple was carried as one
+            # value, so its tuple arm needed a binding no lowering gives
+            # ("carried-name-arm-missing").  Rule: a merge the book gives a
+            # member layout is carried by its member Phis (collected here
+            # by the same conditional id); the whole is not a carried value.
+            if phi_attributes.get("producer_kind") == "aggregate_phi":
+                from .resident_sequence_materialization import (
+                    merge_has_member_layout,
+                )
+
+                if merge_has_member_layout(graph.G, merged_id):
+                    continue
             binding_name = phi_attributes.get("binding_name")
             if (
                 phi_attributes.get("initial_value_id") is None
@@ -23479,6 +23615,65 @@ def _compile_whole_process_graph(
     return shell
 
 
+_NOT_CONTRACT_CONSTANT = object()
+
+
+def _contract_constant_field_read(graph: Any, node_id: int) -> Any:
+    """The declared literal of ``owner.field`` when ``owner`` is a parameter
+    the ProgramABI binds to a record whose ``field`` is a contract CONSTANT
+    (``extraction_contract.ProgramABIField.constant``); else
+    ``_NOT_CONTRACT_CONSTANT``.
+
+    Program: ``step_with_dt_control_used(..., rollback=state.rollback)`` in
+    ``run_superstep`` (``dt_net_medium_edge``; ``PieceState.rollback`` a
+    contract constant False).  Wrong record: only a callsite copy's fold
+    (``declared_record_field``) read the constant, so the caller's argument
+    was not source-static, the shared callee's ``planner_specialization`` for
+    ``rollback`` was ``specialization_dynamic_argument``, and the base shell
+    of ``step_with_dt_control_used`` planned the whole retry path the
+    program is compiled without (its ``dt_retry`` phi refused "consumed as a
+    host scalar but class resolution returned missing_source_value_class").
+    Rule: a constant field is fixed when the program compiles, wherever it is
+    read; its read is the declared default, exactly as the callsite fold
+    already returns it.
+    """
+
+    data = graph.G.nodes.get(int(node_id), {})
+    expression = data.get("expr_obj")
+    if not (
+        str(data.get("type") or "") in {"GetAttr", "getattr"}
+        or isinstance(expression, ast.Attribute)
+    ):
+        return _NOT_CONTRACT_CONSTANT
+    owner = next((
+        int(parent)
+        for parent, role in (data.get("parents") or ())
+        if str(role) in {"value", "base", "operand", "object"}
+    ), None)
+    if owner is None or owner not in graph.G:
+        return _NOT_CONTRACT_CONSTANT
+    owner_data = graph.G.nodes[owner]
+    owner_attributes = owner_data.get("attributes") or {}
+    if (
+        str(owner_data.get("type") or "") != "Input"
+        or owner_attributes.get("binding_kind") != "parameter"
+    ):
+        return _NOT_CONTRACT_CONSTANT
+    record = dict(
+        (graph.G.graph.get("parameter_record_abi") or {}).get(
+            str(owner_attributes.get("binding_name") or "")
+        ) or {}
+    )
+    attribute = str(
+        (data.get("attributes") or {}).get("attribute")
+        or getattr(expression, "attr", "")
+    )
+    field = dict(dict(record.get("fields") or {}).get(attribute) or {})
+    if not field.get("constant") or "default" not in field:
+        return _NOT_CONTRACT_CONSTANT
+    return copy.deepcopy(field["default"])
+
+
 def _source_static_value(graph: Any, node_id: int, visiting=None) -> bool:
     """Whether a call argument is structural source data, not runtime data."""
 
@@ -23488,6 +23683,8 @@ def _source_static_value(graph: Any, node_id: int, visiting=None) -> bool:
         return False
     visiting.add(node_id)
     data = graph.G.nodes[node_id]
+    if _contract_constant_field_read(graph, node_id) is not _NOT_CONTRACT_CONSTANT:
+        return True
     if data.get("type") in {"Constant", "Const", "const", "StaticReference"}:
         # A structurally specialized aggregate is not source data.
         #
@@ -23548,6 +23745,9 @@ def _source_static_literal(
     if node_id in visiting or node_id not in graph.G:
         raise ValueError("value is not source-static")
     data = graph.G.nodes[node_id]
+    contract_constant = _contract_constant_field_read(graph, node_id)
+    if contract_constant is not _NOT_CONTRACT_CONSTANT:
+        return contract_constant
     if data.get("type") in {"Constant", "Const", "const"}:
         return _constant_value(data)
     if data.get("type") == "StaticReference":
@@ -23735,11 +23935,36 @@ def _propagate_callsite_planner_specializations(graph: Any) -> None:
     dynamic_argument = object()
     not_source_static = object()
     tensor_argument = object()
+    # Program: ``step_with_dt_control_used(..., rollback=state.rollback)`` in
+    # ``run_superstep`` (``PieceState.rollback`` a contract constant).  Wrong
+    # record: the module catalogue graph (no ``function_name``) holds the same
+    # authored call as ``run_superstep``'s extracted graph, but there
+    # ``state`` is an unbound name ``Load``; that duplicate counted as a
+    # dynamic argument and vetoed the literal the function graph proves.
+    # Rule: an authored call is one occurrence.  A catalogue call whose
+    # authored expression is also a call of an extracted function graph is
+    # that graph's occurrence and contributes through it alone.
+    function_call_occurrences = {
+        _ast_source_signature(node_data["expr_obj"])
+        for function_graph in graphs
+        if function_graph.G.graph.get("function_name")
+        for _call_id, node_data in function_graph.G.nodes(data=True)
+        if (node_data.get("attributes") or {}).get("callee_ref") is not None
+        and isinstance(node_data.get("expr_obj"), ast.Call)
+    }
     for caller in graphs:
+        catalogue = not caller.G.graph.get("function_name")
         for _node_id, data in caller.G.nodes(data=True):
             attributes = data.get("attributes") or {}
             reference = attributes.get("callee_ref")
             if reference is None:
+                continue
+            if (
+                catalogue
+                and isinstance(data.get("expr_obj"), ast.Call)
+                and _ast_source_signature(data["expr_obj"])
+                in function_call_occurrences
+            ):
                 continue
             try:
                 callee = function_table.entry(int(reference)).graph
@@ -29740,6 +29965,38 @@ def _tensor_descriptor_rule(
         # late Cast emission: leaf(id(value)) otherwise planned leaf's formal
         # as double and rounded handles above 2**53 across the call boundary.
         return {"shape": (), "dtype": "int64", "rank": 0}
+    # Program: ``boundary_values = tuple(sorted({float(v) for v in
+    # event_boundaries ...}))`` then ``for boundary in boundary_values``
+    # (dt_controller.run_superstep).  Wrong record: the SetComp carried its
+    # float64 rank-1 sequence descriptor, but ``sorted`` and ``tuple`` had no
+    # rule, so the loop target, every value computed from it, the loop's
+    # carried ``dt_try`` and the callee formal it reached all had no ABI.
+    # Rule: ``sorted``/``tuple``/``list`` of one sequence keep that
+    # sequence's element class and count (``sorted`` only reorders); the
+    # exact arg:0 edge is read, and only a rank >= 1 operand qualifies.
+    if (
+        str(data.get("op") or data.get("type") or "").casefold() == "call"
+        and attributes.get("static_python_reference") in {
+            "sorted", "tuple", "list",
+        }
+    ):
+        sequence_sources = tuple(
+            int(parent)
+            for parent, role in data.get("parents") or ()
+            if str(role).casefold() in {"arg:0", "arg0"}
+            and int(parent) in graph.G
+        )
+        other_arguments = any(
+            str(role).casefold().startswith(("arg:", "kw:"))
+            and str(role).casefold() not in {"arg:0", "arg0"}
+            for _parent, role in data.get("parents") or ()
+        )
+        if len(sequence_sources) == 1 and not other_arguments:
+            sequence = _tensor_descriptor(graph, sequence_sources[0], seen)
+            if sequence is not None and int(sequence.get(
+                "rank", len(tuple(sequence.get("shape") or ())),
+            )) >= 1:
+                return dict(sequence)
     if reference is not None:
         entry = graph.function_table.entry(int(reference))
         host = entry.metadata.get("host_ssa_module")
@@ -30406,6 +30663,41 @@ def _tensor_descriptor_rule(
                     "shape": (), "dtype": str(linked_contract["dtype"]),
                     "rank": 0,
                 }
+            # Program: ``for boundary in tuple(sorted({float(v) ...}))``
+            # (dt_controller.run_superstep).  Wrong record: the iterable was
+            # a described float64 rank-1 sequence, but no rule here read the
+            # iterable's own descriptor, so ``boundary`` had none and neither
+            # did the ``dt_try`` computed from it.  Rule: one target over a
+            # described sequence is one row of it -- ``sequence_row_shape``
+            # for a dynamic resident sequence, else the shape past the
+            # leading axis -- with the sequence's element dtype.
+            if len(targets) == 1:
+                iterable_descriptor = _tensor_descriptor(graph, iterable, seen)
+                if isinstance(iterable_descriptor, Mapping):
+                    iterable_rank = int(iterable_descriptor.get(
+                        "rank",
+                        len(tuple(iterable_descriptor.get("shape") or ())),
+                    ))
+                    iterable_dtype = str(
+                        iterable_descriptor.get("dtype") or ""
+                    )
+                    if iterable_descriptor.get("sequence_row_shape") is not None:
+                        row_shape = tuple(map(
+                            int, iterable_descriptor["sequence_row_shape"],
+                        ))
+                    else:
+                        row_shape = tuple(map(
+                            int, iterable_descriptor.get("shape") or (),
+                        ))[1:]
+                    if (
+                        iterable_rank >= 1
+                        and len(row_shape) == iterable_rank - 1
+                        and iterable_dtype not in {"", "None", "unknown"}
+                    ):
+                        return {
+                            "shape": row_shape, "dtype": iterable_dtype,
+                            "rank": len(row_shape),
+                        }
             # Program: ``xs = [1, 4, 9]; sum([x * n for x in xs])`` (corpus
             # c241).  Wrong record: before the structural fold an authored
             # list display carries no ``aggregate_kind`` attribute, only its
@@ -30870,8 +31162,46 @@ def _tensor_descriptor_rule(
                 }
                 and int(parent) in graph.G
             )
+            def literal_arm_descriptor(arm: int) -> dict[str, Any] | None:
+                # Program: ``floor = dt_min if dt_min is not None else 1e-30``
+                # (dt_controller ``STController.pi_update``; ``dt_min`` an
+                # optional float64 controller field).  Wrong record: the
+                # literal arm had no descriptor, so the merge was unresolved,
+                # and ``floor_t``, the PI error, ``log_dt``, ``self.acc`` and
+                # the returned dt all followed; every ``pi_update`` call
+                # returned ``(None,)`` and the dt handed to
+                # ``_apply_energy_sidechain`` had no settled dtype.  Rule: an
+                # authored Python scalar literal arm states its own class
+                # (float -> float64, int -> its literal width, bool -> bool);
+                # the agreement test below still decides the merge, so a
+                # literal of another class keeps it unresolved.
+                arm_data = graph.G.nodes[int(arm)]
+                if str(arm_data.get("type") or arm_data.get("op") or "") not in {
+                    "Constant", "Const", "const",
+                }:
+                    return None
+                literal = arm_data.get("constant")
+                if literal is None:
+                    literal = (arm_data.get("attributes") or {}).get("value")
+                if isinstance(literal, bool):
+                    return {"shape": (), "dtype": "bool", "rank": 0}
+                if isinstance(literal, int):
+                    from ..transmogrifier.dtype_layout import (
+                        python_int_literal_dtype,
+                    )
+
+                    return {
+                        "shape": (), "dtype": python_int_literal_dtype(literal),
+                        "rank": 0,
+                    }
+                if isinstance(literal, float):
+                    return {"shape": (), "dtype": "float64", "rank": 0}
+                return None
+
             descriptors = tuple(
-                _tensor_descriptor(graph, arm, seen) for arm in arms
+                _tensor_descriptor(graph, arm, seen)
+                or literal_arm_descriptor(arm)
+                for arm in arms
             )
             tensor_union_debug = os.environ.get(
                 "TURING_DEBUG_TENSOR_UNION", ""
@@ -32653,7 +32983,17 @@ def _tensor_descriptor_rule(
             # the ``cumsum`` of ``_first_occurrence`` read a rank-0 scalar,
             # its tensor lowering declined (no extents), and the op reached
             # the LLVM emitter as an un-lowered ``cumsum``.
-            operand_roles = {"operand", "value", "base", "self", "receiver"}
+            # Program: ``_restore_type(dt_new, ref_prev)`` (dt_controller
+            # ``pi_update``), the ``cast_like`` identity whose declared inputs
+            # are ``$arg0`` (value) and ``$arg1`` (reference).  Wrong record:
+            # only method roles named the value, so the identity's ``arg:0``
+            # matched nothing, the result had no descriptor, and every
+            # ``dt_next`` built from it reached ``_apply_energy_sidechain``
+            # untyped ("region value 13 (item ...) has no settled dtype").
+            # Rule: ``arg:0`` is the value exactly as ``operand`` is.
+            operand_roles = {
+                "operand", "value", "base", "self", "receiver", "arg:0", "arg0",
+            }
             parents = tuple(
                 int(parent) for parent, role in data.get("parents") or ()
                 if str(role) not in {"callee", "func", "definition"}
@@ -34533,6 +34873,11 @@ def _fold_callsite_structural_values(
         field = dict(matching_records[0].get("fields") or {}).get(attribute)
         if field is None:
             return unresolved
+        if field.get("constant"):
+            # A contract CONSTANT (extraction_contract.ProgramABIField
+            # .constant): the program is compiled for this value, so the read
+            # is the literal itself, as a folded parameter default is.
+            return field.get("default")
         dtype = field.get("dtype")
         nested_records = dict(
             (graph.G.graph.get("program_abi") or {}).get("records") or {}
@@ -37853,6 +38198,12 @@ def _fold_callsite_structural_values(
                     selected_role = (
                         "body" if bool(predicate) else "orelse"
                     )
+                    # The arm the fold removes, recorded beside the arm it
+                    # keeps, as the call-site fold below records it:
+                    # control_activity.memberships reads both from the row.
+                    rejected_role = (
+                        "orelse" if selected_role == "body" else "body"
+                    )
                     # The row is the record of this fold: DERIVED from the
                     # test's ``proven_literal`` cell and the control cell.
                     # A test absent from ``known`` is recorded as
@@ -37873,16 +38224,7 @@ def _fold_callsite_structural_values(
                                 ),
                                 "predicate_value_id": parents.get("test"),
                                 "selected_role": selected_role,
-                                # The record names both branches, as the
-                                # writer of the same row below does:
-                                # control_activity.memberships reads
-                                # ``rejected_role`` and raised KeyError on
-                                # this row (tests/test_llvm_training_runtime,
-                                # 2026-11-22, case 9f272724).
-                                "rejected_role": (
-                                    "orelse" if selected_role == "body"
-                                    else "body"
-                                ),
+                                "rejected_role": rejected_role,
                                 "proof": "structural_constant_predicate",
                             },
                             parents.get("test"),
@@ -37900,6 +38242,17 @@ def _fold_callsite_structural_values(
                 else:
                     rejected_nodes = ()
                 replace_alias(node_id, value.source_id)
+                # A rejected effect leaves the pre-fold effect snapshot with
+                # its node, as in the statement fold.
+                mutation_records = graph.G.graph.get(
+                    "source_sequence_mutation_records"
+                )
+                if mutation_records and rejected_nodes:
+                    graph.G.graph["source_sequence_mutation_records"] = {
+                        int(effect_id): record
+                        for effect_id, record in mutation_records.items()
+                        if int(effect_id) not in set(rejected_nodes)
+                    }
                 known.pop(node_id, None)
                 for rejected_id in sorted(rejected_nodes, reverse=True):
                     remove_node(rejected_id)
@@ -38154,16 +38507,53 @@ def _fold_callsite_structural_values(
             # rejected compartment.  This is source control, not a heuristic
             # over node numbering, and it survives clean-graph AST copies via
             # source signatures.
-            function_body = tuple(
-                graph.G.graph.get("function_body") or ()
+            # Program: ``for attempt in ...: advance(); if not rollback:
+            # return ...; state.restore(saved)`` (dt_controller
+            # ``step_with_dt_control_used`` with ``rollback`` a contract
+            # constant False; ``saved`` is then the IfExp's ``None`` arm).
+            # Wrong record: only a top-level ``if`` of the function body
+            # rejected its lexical tail, so inside the retry loop the
+            # unreachable ``state.restore(saved)`` stayed, the call's copy of
+            # ``restore`` received ``snapshot=None``, and region planning
+            # refused ``d, n, ... = snapshot`` ("region value 3 (Indexed in
+            # function 'restore') has no settled dtype").  Rule: the tail is
+            # the rest of the statement list that CONTAINS the ``if`` -- a
+            # function, loop, branch, ``with`` or ``try`` block alike -- since
+            # a terminal arm leaves that list wherever it is nested.
+            def containing_statement_list(statements):
+                for index, statement in enumerate(statements):
+                    if (
+                        isinstance(statement, ast.If)
+                        and _ast_source_signature(statement)
+                        == _ast_source_signature(expression)
+                    ):
+                        return tuple(statements), index
+                    for field_name in ("body", "orelse", "finalbody"):
+                        nested = getattr(statement, field_name, None)
+                        if isinstance(nested, list) and nested:
+                            found = containing_statement_list(nested)
+                            if found is not None:
+                                return found
+                    for handler in getattr(statement, "handlers", ()) or ():
+                        found = containing_statement_list(handler.body)
+                        if found is not None:
+                            return found
+                return None
+
+            function_body, source_index = containing_statement_list(
+                list(graph.G.graph.get("function_body") or ())
+            ) or ((), None)
+            # Only a terminal arm of a TOP-LEVEL ``if`` is the function's one
+            # exit (every path through it returns there): its slots become
+            # the roots and the other return sites are retired below.  A
+            # nested terminal arm leaves its own statement list; return sites
+            # after that list (``return`` after the retry loop) stay
+            # reachable and keep the function's exit merge.
+            top_level_terminal = (
+                source_index is not None
+                and tuple(function_body)
+                == tuple(graph.G.graph.get("function_body") or ())
             )
-            source_index = next((
-                index
-                for index, statement in enumerate(function_body)
-                if isinstance(statement, ast.If)
-                and _ast_source_signature(statement)
-                == _ast_source_signature(expression)
-            ), None)
             selected_statements = (
                 tuple(expression.body)
                 if selected_role == "body"
@@ -38310,6 +38700,34 @@ def _fold_callsite_structural_values(
                     branch_memberships.get(int(node_id), frozenset())
                 )
             }
+            # Program: dt_controller ``step_with_dt_control_used`` with
+            # ``rollback`` a contract constant False: the tail after ``if not
+            # rollback: ... return`` holds ``if (not math.isfinite(...)) ...:
+            # dt_retry = dt_tensor * 0.5``.  Wrong record: the tail's
+            # statements left by source signature, but the merge Phi of that
+            # nested conditional (``dt_retry``, value 491) has no source
+            # expression of its own; it stayed with only its test parent,
+            # both value arms removed, and planning refused it "consumed as a
+            # host scalar but class resolution returned
+            # missing_source_value_class".  Rule: a merge belongs to its
+            # conditional (``source_conditional_id``); a Phi of a rejected
+            # conditional is rejected with it, to the fixed point.
+            while True:
+                rejected_merges = {
+                    int(node_id)
+                    for node_id, data in graph.G.nodes(data=True)
+                    if int(node_id) not in rejected_nodes
+                    and str(data.get("type")) == "Phi"
+                    and (data.get("attributes") or {}).get(
+                        "source_conditional_id"
+                    ) is not None
+                    and int((data.get("attributes") or {})[
+                        "source_conditional_id"
+                    ]) in rejected_nodes
+                }
+                if not rejected_merges:
+                    break
+                rejected_nodes |= rejected_merges
             # Program: the `isinstance(offset, int)` early-return inside
             # `validate_batch_envelope` is structurally disproved for an
             # int64 span. Wrong record: the rejected Return/Tuple and its
@@ -38394,10 +38812,34 @@ def _fold_callsite_structural_values(
                     for effect_id, record in mutation_records.items()
                     if int(effect_id) not in rejected_nodes
                 }
+            # Program: ``failures.append(...)`` inside ``while True:`` after
+            # the folded ``if not rollback: ... return`` (dt_controller
+            # ``step_with_dt_control_used``, rollback a contract constant).
+            # Wrong record: the loop node's ``loop_state_effects`` receipt
+            # still named the rejected append; the loop's control mutation
+            # list carried it and the sequence contract derived from cells
+            # that no longer exist ("post sequence_contract_concordance ...
+            # Derived names no source cell").  Rule: a rejected effect leaves
+            # every loop's state-effect receipt with its node, as it leaves
+            # the mutation snapshot.
+            for _loop_node_id, _loop_data in graph.G.nodes(data=True):
+                _loop_attributes = _loop_data.get("attributes") or {}
+                _loop_effects = _loop_attributes.get("loop_state_effects")
+                if not _loop_effects:
+                    continue
+                _kept_effects = tuple(
+                    effect for effect in _loop_effects
+                    if int(effect.get("effect_node_id", -1)) not in rejected_nodes
+                )
+                if len(_kept_effects) != len(tuple(_loop_effects)):
+                    _loop_data["attributes"] = {
+                        **_loop_attributes,
+                        "loop_state_effects": _kept_effects,
+                    }
             remove_node(int(control_id))
             identities = graph.G.graph.get("identity_table") or {}
             return_sites_pruned_for_selected_arm = False
-            if selected_slot_values:
+            if selected_slot_values and top_level_terminal:
                 graph.roots = list(selected_slot_values)
                 # The roots are the selected site's slots, not the return
                 # STATEMENT's value (for ``return a, b, c`` the Tuple node).
@@ -38432,7 +38874,7 @@ def _fold_callsite_structural_values(
                     )
                     if slot_value is not None and int(slot_value) in graph.G:
                         identities[str(output_name)] = (int(slot_value),)
-                if source_index is not None:
+                if top_level_terminal:
                     # The source return ledger is also an output authority.
                     # A proven top-level terminal arm makes later return
                     # sites unreachable; retaining their slots can otherwise
@@ -38481,6 +38923,107 @@ def _fold_callsite_structural_values(
             }
             pruned = True
             break
+
+    # Program: ``if dt_min is not None: dt_min_t = tensor(dt_min); ...`` then
+    # ``if osc: ... if dt_min is not None: dt_new = maximum(dt_new,
+    # dt_min_t)`` (dt_controller ``STController.pi_update``, ``dt_min`` an
+    # optional controller field, so neither test folds).  Wrong record: the
+    # read of the one-arm binding stayed the reducer's external Input
+    # placeholder; nothing fed it, and planning refused "region value 2
+    # (input 'dt_min_t' in function 'pi_update') has no settled dtype".  Rule:
+    # the placeholder IS the arm producer wherever every reader's guards
+    # imply every guard of that producer -- each producer guard (owner, arm)
+    # is matched by a reader guard on the same arm whose test is the same SSA
+    # value, or a structurally identical pure expression of the same SSA
+    # values.  Exactly one surviving producer in the name's history must
+    # qualify; anything less keeps the placeholder (and its refusal).
+    runtime_memberships = _branch_compartments(graph)
+
+    def control_test(owner: int) -> int | None:
+        if int(owner) not in graph.G:
+            return None
+        return next((
+            int(parent)
+            for parent, role in graph.G.nodes[int(owner)].get("parents") or ()
+            if str(role) == "test" and int(parent) in graph.G
+        ), None)
+
+    def same_value(left: int, right: int, depth: int = 0) -> bool:
+        if int(left) == int(right):
+            return True
+        if depth > 6 or left not in graph.G or right not in graph.G:
+            return False
+        left_data, right_data = graph.G.nodes[left], graph.G.nodes[right]
+        left_kind = str(left_data.get("op") or left_data.get("type") or "")
+        right_kind = str(right_data.get("op") or right_data.get("type") or "")
+        if left_kind != right_kind or left_kind.casefold() in {
+            "input", "call", "phi", "loopresult", "getattr", "getitem",
+        }:
+            # Only pure value expressions over identical operands compare
+            # equal; a read, a call or a merge is its own value.
+            return False
+        if left_kind.casefold() in {"constant", "const"}:
+            left_value = left_data.get("constant", (left_data.get("attributes") or {}).get("value"))
+            right_value = right_data.get("constant", (right_data.get("attributes") or {}).get("value"))
+            return type(left_value) is type(right_value) and left_value == right_value
+        left_parents = tuple((str(role), int(parent)) for parent, role in left_data.get("parents") or ())
+        right_parents = tuple((str(role), int(parent)) for parent, role in right_data.get("parents") or ())
+        if not left_parents or len(left_parents) != len(right_parents):
+            return False
+        if (left_data.get("attributes") or {}).get("operator") != (right_data.get("attributes") or {}).get("operator"):
+            return False
+        return all(
+            left_role == right_role and same_value(left_id, right_id, depth + 1)
+            for (left_role, left_id), (right_role, right_id)
+            in zip(left_parents, right_parents)
+        )
+
+    def guards_imply(reader_guards, producer_guards) -> bool:
+        for owner, arm in producer_guards:
+            producer_test = control_test(int(owner))
+            if not any(
+                str(reader_arm) == str(arm) and (
+                    int(reader_owner) == int(owner)
+                    or (
+                        producer_test is not None
+                        and control_test(int(reader_owner)) is not None
+                        and same_value(producer_test, control_test(int(reader_owner)))
+                    )
+                )
+                for reader_owner, reader_arm in reader_guards
+            ):
+                return False
+        return True
+
+    correlated_identities = graph.G.graph.get("identity_table") or {}
+    for _name, history in tuple(correlated_identities.items()):
+        ordered = tuple(int(value_id) for value_id in history or () if int(value_id) in graph.G)
+        if len(ordered) < 2:
+            continue
+        placeholder_id = ordered[-1]
+        placeholder = graph.G.nodes[placeholder_id]
+        if not (
+            placeholder.get("type") == "Input"
+            and (placeholder.get("attributes") or {}).get("binding_kind") == "external"
+        ):
+            continue
+        readers = tuple(int(child) for child in graph.G.successors(placeholder_id))
+        if not readers:
+            continue
+        qualified = tuple(dict.fromkeys(
+            producer_id
+            for producer_id in ordered[:-1]
+            if runtime_memberships.get(int(producer_id))
+            and all(
+                guards_imply(
+                    runtime_memberships.get(int(reader), frozenset()),
+                    runtime_memberships[int(producer_id)],
+                )
+                for reader in readers
+            )
+        ))
+        if len(qualified) == 1:
+            replace_alias(int(placeholder_id), int(qualified[0]))
 
     identities = graph.G.graph.get("identity_table") or {}
     protected_values = {
@@ -40295,6 +40838,43 @@ def _source_value_record_view_with_cell(
     )
 
 
+def _project_call_result_record_identity(
+    graph: Any, node_id: int, record: Mapping[str, Any],
+) -> None:
+    """Project a call result's joined record view onto its graph identity.
+
+    Constructors and formals carry both the book's record view and the
+    graph projection ``program_abi_record_identity``; the identity
+    publication (``publish_program_abi_graph_identities``) moves records
+    into and out of collections through that projection only.  Program:
+    ``dt_net_medium_edge`` with ``rollback`` a runtime field.
+    ``run_superstep``'s ``metrics`` (258) received its ``Metrics`` view
+    through the call edge but not the projection, so
+    ``unresolved.append(metrics)`` gave ``unresolved`` no row identity,
+    ``first = unresolved[0]`` no record identity, and region planning
+    refused ``first.control_values[0]`` (value 140).  Rule: the view a call
+    edge joins to its result is that value's record identity; project it
+    and republish this graph's identities from it.
+    """
+
+    identity = record.get("identity")
+    if not identity or int(node_id) not in graph.G:
+        return
+    attributes = graph.G.nodes[int(node_id)].setdefault("attributes", {})
+    incumbent = attributes.get("program_abi_record_identity")
+    if incumbent == str(identity):
+        return
+    if incumbent is not None:
+        raise ValueError(
+            "call result record identity disagreement: "
+            f"recorded={incumbent!r}, joined view={identity!r}"
+        )
+    attributes["program_abi_record_identity"] = str(identity)
+    from .identity_concordance import publish_program_abi_graph_identities
+
+    publish_program_abi_graph_identities(graph.G, force=True)
+
+
 def _post_source_value_record_view(
     graph: Any, node_id: int, record: Mapping[str, Any], *, sources: Iterable,
 ) -> Any:
@@ -41569,30 +42149,211 @@ def _callsite_literal_shell_type(
         specialize_python_precision_widths(caller)
 
     def publish_call_result_record(specialized_graph: Any) -> None:
-        """Join one exact returned record view to this call result value."""
+        """Join exact returned record views to this call's result values.
+
+        A record that is the call's one result joins to the call value.  A
+        record that is a member of a returned tuple joins to the caller's
+        projection of that member (``r[k]``), through the same output paths
+        and CALL_RESULT_PROJECTION binding the planner's ``PlanCall`` uses.
+
+        Program: ``dt_net_medium_edge`` compiled with ``rollback`` a runtime
+        field.  ``advance_pieces`` returns ``True, Metrics(...)``;
+        ``step_with_dt_control_used`` reads ``coerce_metrics(advance(...)[1])``
+        and returns ``metrics, dt_next, dt``; ``run_superstep`` reads
+        ``metrics.control_values[0]``.  Wrong record: only a one-output callee
+        joined its returned record view, so the view stopped at the
+        ``Metrics(...)`` constructor (rows only at ``advance_pieces`` 377 and
+        ``run_superstep`` 81).  ``advance(...)[1]``, the ``coerce_metrics``
+        formal and result, and ``run_superstep``'s ``metrics`` (258) had no
+        view; the field read ``metrics.control_values`` (261) had no field
+        contract, the planner deferred it as computed from an unbound call,
+        and region planning refused value 262.  Rule: every returned member
+        that owns a record view transfers it across the exact projection
+        binding of its own call edge, as the one-result case does.
+        """
 
         outputs = tuple(
             specialized_graph.G.graph.get("function_outputs") or ()
         )
-        if len(outputs) != 1:
-            return
         identities = specialized_graph.G.graph.get("identity_table") or {}
-        for candidate in reversed(tuple(identities.get(str(outputs[0]), ()))):
-            if int(candidate) not in specialized_graph.G:
-                continue
-            record = _source_value_record_view(
-                specialized_graph, int(candidate),
+        if len(outputs) == 1:
+            for candidate in reversed(tuple(identities.get(str(outputs[0]), ()))):
+                if int(candidate) not in specialized_graph.G:
+                    continue
+                record = _source_value_record_view(
+                    specialized_graph, int(candidate),
+                )
+                if record is None:
+                    continue
+                _post_source_value_record_view(
+                    caller, int(node_id), record,
+                    sources=_callsite_return_record_sources(
+                        caller, original, specialized_graph,
+                        int(node_id), int(candidate),
+                    ),
+                )
+                _project_call_result_record_identity(caller, int(node_id), record)
+                return
+            # Program: ``total_out = _restore_type(total, ref_dt)`` in
+            # ``run_superstep`` (``dt_init: float | AbstractTensor``).  Wrong
+            # record: the reducer's call-result class read the shared
+            # ``_restore_type``, whose ``ref`` is a union, so the call result
+            # had no class in any scope; ``run_superstep``'s returned members
+            # then had none, and ``dt_system_over``'s ``advanced``/``dt_next``
+            # reached ``publish_window`` without storage.  This callsite's
+            # copy resolves its one returned value's class.  Rule: a call
+            # result with no class row of its own takes the class its
+            # callsite copy resolved for the one returned value, DERIVED from
+            # the copy's class cell and the call's own node cell, as the
+            # tuple-member transfer below does.
+            from ..common.tensors.topological_reducer import (
+                _concord_source_value_class as _result_concord_class,
+                _resolved_source_value_class as _result_resolved_class,
+                _source_numeric_scope as _result_class_scope,
+                node_identity_cell as _result_node_cell,
             )
+            from .concordance_declarations import (
+                SOURCE_VALUE_CLASS as _RESULT_SOURCE_VALUE_CLASS,
+            )
+            from .identity_concordance import (
+                Derived as _ResultDerived,
+                current_identity_book as _result_book,
+            )
+
+            returned = next((
+                int(candidate)
+                for candidate in reversed(tuple(identities.get(str(outputs[0]), ())))
+                if int(candidate) in specialized_graph.G
+            ), None)
+            result_class, result_limbs = (
+                (None, 1) if returned is None
+                else _result_resolved_class(specialized_graph, returned)
+            )
+            caller_result_scope = _result_class_scope(caller)
+            result_page = _result_book().page(_RESULT_SOURCE_VALUE_CLASS)
+            caller_value_id = int(
+                caller.G.nodes[int(node_id)].get("value_id", node_id)
+            ) if int(node_id) in caller.G else int(node_id)
+            if (
+                result_class is not None
+                and result_page.latest((caller_result_scope, caller_value_id)) is None
+            ):
+                _result_concord_class(
+                    caller_result_scope, caller_value_id, str(result_class),
+                    precision_limbs=int(result_limbs),
+                    source="call result (callsite copy)",
+                    provenance=_ResultDerived(tuple(
+                        cell for cell in (
+                            _result_book().latest_ref(
+                                _RESULT_SOURCE_VALUE_CLASS,
+                                (_result_class_scope(specialized_graph), returned),
+                            ),
+                            _result_node_cell(caller, int(node_id)),
+                        ) if cell is not None
+                    )),
+                )
+        output_ids = tuple(
+            int(identities[str(name)][-1])
+            for name in outputs
+            if identities.get(str(name))
+        )
+        if not output_ids or caller.G.graph.get("lexical_read_scope") is None:
+            return
+        output_paths = _authored_output_paths(specialized_graph, output_ids)
+        if tuple(output_paths) == ((0,),):
+            return
+        from .concordance_declarations import CALL_RESULT_PROJECTION
+        from .identity_concordance import current_identity_book
+        from ..common.tensors.topological_reducer import node_identity_cell
+
+        bindings = _call_result_bindings(
+            caller, int(node_id), output_paths,
+            result_is_output=(
+                len(output_ids) == 1
+                and set(dict(
+                    specialized_graph.G.graph.get("return_container_kinds")
+                    or {}
+                ).values()) == {"value"}
+            ),
+        )
+        book = current_identity_book()
+        projection_scope = _call_projection_scope(caller)
+        from ..common.tensors.topological_reducer import (
+            _concord_source_value_class as _member_concord_class,
+            _resolved_source_value_class as _member_resolved_class,
+            _source_numeric_scope as _member_class_scope,
+        )
+        from .concordance_declarations import (
+            SOURCE_VALUE_CLASS as _MEMBER_SOURCE_VALUE_CLASS,
+        )
+        from .identity_concordance import Derived as _MemberDerived
+
+        for member_id, projection_id in bindings:
+            if int(projection_id) == int(node_id):
+                continue
+            record = _source_value_record_view(specialized_graph, int(member_id))
             if record is None:
+                # Program: ``advanced, dt_next, metrics = run_superstep(...)``
+                # in ``dt_system_over``; ``run_superstep`` returns
+                # ``_restore_type(total, ref_dt), _restore_type(last, ref_dt),
+                # last_metrics``.  Wrong record: the reducer's member rule
+                # read each returned value's class in the shared callee,
+                # where ``dt_init: float | AbstractTensor`` leaves
+                # ``_restore_type`` without one class, so ``advanced`` and
+                # ``dt_next`` had no class row and no storage, and
+                # ``publish_window``'s stores of them refused "index
+                # assignment value extent is unknown".  This callsite's copy
+                # resolves each returned member's class.  Rule: a member
+                # projection with no class row of its own takes the class its
+                # callsite copy resolved for that returned member, DERIVED
+                # from the copy's class cell, the call-return sources and the
+                # projection's binding, as the record view crosses here.
+                member_class, member_limbs = _member_resolved_class(
+                    specialized_graph, int(member_id),
+                )
+                caller_class_scope = _member_class_scope(caller)
+                if member_class is not None and book.page(
+                    _MEMBER_SOURCE_VALUE_CLASS
+                ).latest((caller_class_scope, int(projection_id))) is None:
+                    _member_concord_class(
+                        caller_class_scope, int(projection_id), str(member_class),
+                        precision_limbs=int(member_limbs),
+                        source="call result member (callsite copy)",
+                        provenance=_MemberDerived(tuple(
+                            cell for cell in (
+                                book.latest_ref(
+                                    _MEMBER_SOURCE_VALUE_CLASS,
+                                    (
+                                        _member_class_scope(specialized_graph),
+                                        int(member_id),
+                                    ),
+                                ),
+                                # A scalar member has no record view, so
+                                # the record-return sources do not apply.
+                                book.latest_ref(
+                                    CALL_RESULT_PROJECTION,
+                                    (projection_scope, int(node_id), int(projection_id)),
+                                ),
+                                node_identity_cell(caller, int(projection_id)),
+                            ) if cell is not None
+                        )),
+                    )
                 continue
             _post_source_value_record_view(
-                caller, int(node_id), record,
-                sources=_callsite_return_record_sources(
-                    caller, original, specialized_graph,
-                    int(node_id), int(candidate),
+                caller, int(projection_id), record,
+                sources=(
+                    *_callsite_return_record_sources(
+                        caller, original, specialized_graph,
+                        int(node_id), int(member_id),
+                    ),
+                    book.latest_ref(
+                        CALL_RESULT_PROJECTION,
+                        (projection_scope, int(node_id), int(projection_id)),
+                    ),
+                    node_identity_cell(caller, int(projection_id)),
                 ),
             )
-            return
+            _project_call_result_record_identity(caller, int(projection_id), record)
 
     cached = _CALLSITE_SHELL_TYPE_CACHE.get(key)
     if cached is not None:

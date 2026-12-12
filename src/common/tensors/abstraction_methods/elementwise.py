@@ -492,6 +492,24 @@ def atan2(self, other):
     return finalize(result)
 
 
+def copysign(self, other):
+    """Elementwise ``math.copysign(self, other)``: ``|self|`` with ``other``'s sign bit.
+
+    Exact (no rounding), so there is no signal core: every backend spells the
+    IEEE sign-bit operation itself, and ``-0.0`` keeps its sign.
+    """
+    from ..abstraction import AbstractTensor
+    if not isinstance(self, AbstractTensor):
+        self = AbstractTensor.tensor(self)
+    if not isinstance(other, AbstractTensor):
+        other = AbstractTensor.tensor(other)
+    finalize = AbstractTensor._pre_autograd("copysign", [self, other])
+    other_arg = other.data
+    result = type(self)(track_time=self.track_time, tape=getattr(self, "_tape", None))
+    result.data = self.copysign_(other_arg)
+    return finalize(result)
+
+
 def round(self):
     """Elementwise round to the nearest integer."""
     from ..abstraction import AbstractTensor

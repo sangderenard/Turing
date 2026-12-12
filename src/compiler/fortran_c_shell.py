@@ -147,6 +147,8 @@ from .frame_identity_book import (
     _frame_value_cell as _frame_value_cell,
     _monotonic_ssa_ids as _monotonic_ssa_ids,
     _post_result_storage_lease as _post_result_storage_lease,
+    _post_reserved_storage_claim as _post_reserved_storage_claim,
+    _post_unread_span_field_type_abi as _post_unread_span_field_type_abi,
     _rebind_linked_storage_alias as _rebind_linked_storage_alias,
     _record_field_declaration_cell as _record_field_declaration_cell,
     _result_storage_lease_cell as _result_storage_lease_cell,
@@ -911,6 +913,85 @@ def _apply_concorded_function_aliases(
                     )
                     receipts.append((*row[1:], *fact))
     return tuple(receipts)
+
+
+def _merge_same_field_reads(graph_obj: Any, planning_page: Any, control_name: str,
+                            *, root_scope: Any = None) -> dict[int, int]:
+    """One value per field of a record parameter the function never rebinds.
+
+    Program: ``exchange_time_bound`` reads ``spans.pub_exchange_time`` twice
+    (``spans.pub_exchange_time * f`` and ``ones_like(spans.pub_exchange_time)``).
+    Wrong record: each Attribute load was its own external value, so the
+    function took the field as two inputs, each planned region read its own
+    copy's length, and a ``where`` over both saw two unrelated runtime
+    geometries of one buffer.  Rule: a read whose VALUE_TYPE_ABI arm is
+    declared field ``f`` of record parameter ``p`` (``program_abi_parameter``
+    plus the class's field declaration cell) is the same pointer as every
+    other such read of ``(p, f)`` when the function has no ``SetAttr`` of
+    ``f`` (a rebinding would start a new value; element stores keep the
+    pointer).  Every later read is a planning alias of the first (lowest
+    canonical id), DERIVED from both reads' type ABI rows, their canonical
+    cells and the field declaration.  Returns the aliases bound.
+    """
+
+    from .concordance_declarations import (
+        CANONICAL_VALUE, CLASS_FIELD_DECLARATION, INGESTION_VALUE, VALUE_TYPE_ABI,
+    )
+    from .identity_concordance import current_identity_book
+    from .precompile_to_ssa import _bind_planning_alias
+
+    scope = graph_obj.graph.get("lexical_read_scope")
+    if scope is None or planning_page is None:
+        return {}
+    scope = tuple(scope)
+    book = current_identity_book()
+    rebound = {
+        str((data.get("attributes") or {}).get("attribute"))
+        for _node, data in graph_obj.nodes(data=True)
+        if data.get("type") == "SetAttr"
+    }
+    groups: dict[tuple, list[tuple[int, tuple]]] = {}
+    for node, data in graph_obj.nodes(data=True):
+        if data.get("op") != "GetAttr" or type(node) is not int:
+            continue
+        abi = book.latest_ref(VALUE_TYPE_ABI, (scope, int(node)))
+        if abi is None:
+            continue
+        arms = tuple(getattr(book.page(abi.page).cell(abi.row, abi.column),
+                             "physical_alternatives", ()))
+        if len(arms) != 1:
+            continue
+        parameters = tuple(value for key, value in getattr(arms[0], "storage_identity", ())
+                           if key == "program_abi_parameter")
+        declarations = tuple(cell for cell in getattr(arms[0], "source_cells", ())
+                             if cell.page == CLASS_FIELD_DECLARATION)
+        if len(parameters) != 1 or len(declarations) != 1:
+            continue
+        field = str(declarations[0].row[-1])
+        if field in rebound:
+            continue
+        canonical = (book.latest_ref(CANONICAL_VALUE, (scope, int(node)))
+                     or book.latest_ref(INGESTION_VALUE, (scope, int(node))))
+        groups.setdefault((parameters[0], declarations[0].row), []).append(
+            (int(node), (abi, declarations[0], *((canonical,) if canonical else ()))),
+        )
+    bound: dict[int, int] = {}
+    for reads in groups.values():
+        if len(reads) < 2:
+            continue
+        reads.sort()
+        resident, resident_cells = reads[0]
+        for alias, alias_cells in reads[1:]:
+            if planning_page.resolve_alias(control_name, alias) != alias:
+                continue
+            _bind_planning_alias(
+                planning_page, control_name, alias,
+                planning_page.resolve_alias(control_name, resident),
+                tuple(dict.fromkeys((*alias_cells, *resident_cells))),
+                root_scope=root_scope,
+            )
+            bound[alias] = resident
+    return bound
 
 
 def _publish_concordant_function_aliases(
@@ -3548,6 +3629,25 @@ def _linked_caller_member(
                     resolved.add(int(caller_member))
                     sequence_members.add(int(caller_member))
                 continue
+        if (
+            caller_field is None
+            and member[0] == "sequence"
+            and field.storage is SSARecordFieldStorage.SEQUENCE
+        ):
+            # Program: ``ok, metrics = advance(state, dt); metrics =
+            # coerce_metrics(metrics)``, where ``advance`` builds a Metrics
+            # without ``unresolved_report`` (``default_factory=list``) and a
+            # consumer downstream of ``coerce_metrics`` reads the table.  Wrong
+            # record: the callee's table member had no caller member, and this
+            # refused ("... bound to caller record 262, which has no such
+            # field").  Rule (owner, 2026-11-27): record fields materialize
+            # lazily and the caller owns memory.  A table the caller's record
+            # never materialized is not present here, so the callee's member
+            # is a missing storage slot.  The frame-storage completion
+            # propagates it into the caller's formals, up to whoever owns the
+            # memory, the same way an ordinary dataclass's untouched
+            # ``default_factory`` field is born in its user's frame.
+            return None
         if caller_field is None:
             raise ValueError(
                 f"{caller_symbol} callsite {record.callsite_id}: callee "
@@ -4781,6 +4881,48 @@ def _prune_unused_callee_formals_once(
                 *((instruction.res,) if instruction.res is not None else ()),
             )
         }
+        # A span's length crosses with its pointer.  A formal that a live
+        # value's accounting names as its shape/rank/count describes that
+        # value, and the tensor a kept length formal describes
+        # (``tensor_extent_for``) is the pointer it was read from: both are
+        # referenced even when no instruction reads them.
+        metadata_keys = (
+            "tensor_shape_value_id", "tensor_rank_value_id",
+            "tensor_element_count_value_id",
+        )
+        formal_by_id = {int(formal.id): formal for formal in callee.args}
+        live_values = [
+            value
+            for block in callee.blocks.values()
+            for instruction in block.instrs
+            for value in (
+                *instruction.args,
+                *((instruction.res,) if instruction.res is not None else ()),
+            )
+        ]
+        frontier = [
+            *(int(identity)
+              for value in live_values
+              for key in metadata_keys
+              if type(identity := (value.accounting or {}).get(key)) is int),
+            *(identity for identity in formal_by_id if identity in referenced),
+        ]
+        followed: set[int] = set()
+        while frontier:
+            identity = frontier.pop()
+            formal = formal_by_id.get(identity)
+            if formal is None or identity in followed:
+                continue
+            followed.add(identity)
+            referenced.add(identity)
+            accounting = dict(formal.accounting or {})
+            described = accounting.get("tensor_extent_for")
+            if type(described) is int:
+                frontier.append(int(described))
+            frontier.extend(
+                int(value_id) for key in metadata_keys
+                if type(value_id := accounting.get(key)) is int
+            )
         local_definition_counts = Counter(
             int(instruction.res.id)
             for block in callee.blocks.values()
@@ -6501,9 +6643,29 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
             else:
                 detach_inputs(positive)
             positive_data = graph.nodes[positive]
+            # Program: ``while True: ok, metrics = advance(...); ...;
+            # continue`` over ``metrics: Metrics`` with optional
+            # ``dt_limit`` / ``advanced_dt``.  Wrong record: each presence
+            # Input was posted DERIVED from the formal's own value cell, so
+            # ``loop_site_facts.site_values`` walked inputs 41 and 42 back to
+            # the ``metrics`` ingestion cell and found three local nodes for
+            # one value ("loop site value has multiple local identities").
+            # Rule: a presence Input is a parameter in its own right, not a
+            # version of the record.  Its identity derives from the field's
+            # declaration and the formal's non-value evidence (authored
+            # default, scalar-parameter row); the owning parameter and field
+            # are carried in its attributes and the presence receipt.
             post_derived_node_identity(
                 view, positive,
-                (*owner_cells, field_cell),
+                (
+                    field_cell,
+                    *(
+                        cell for cell in formal_cells
+                        if cell.page.name not in {
+                            "ingestion_value", "canonical_value",
+                        }
+                    ),
+                ),
                 stage=PLANNER_STRUCTURAL_FOLD,
             )
             _set_operands(view, positive, [], cause="optional_presence_input")
@@ -7966,6 +8128,88 @@ def _complete_program_abi_declared_fields(
     return result
 
 
+def _reduce_record_templates(
+    extraction_policy: Any,
+    inferred_record_schemas: Mapping[str, Mapping[str, Any]],
+) -> Any:
+    """Apply each templated contract record's constructor reduction.
+
+    A record declared ``template: __init__`` is submitted to the same
+    source-record reduction every authored class receives
+    (``_authored_dataclass_record_views``).  The span fields its constructor
+    sizes from one parameter carry ``extent`` there; this copies each onto
+    the contract field (adding the field when the contract omits it), posts
+    PROGRAM_ABI_RECORD_TEMPLATE derived from the class's schema cell, and
+    returns the policy with that ABI.  A template whose class was not
+    reduced, that sizes no span, or whose contract field disagrees with its
+    reduction is refused, never filled in.
+    """
+
+    if extraction_policy is None:
+        return None
+    receipt = extraction_policy.program_abi.receipt()
+    records = dict(receipt.get("records") or {})
+    templated = {name: record for name, record in records.items()
+                 if record.get("template") is not None}
+    if not templated:
+        return extraction_policy
+    from .concordance_declarations import (
+        INGESTION, PROGRAM_ABI_RECORD_TEMPLATE, SOURCE_RECORD_VIEW_SCHEMA,
+    )
+    from .identity_concordance import (
+        ConcordanceRefusal, Derived, Mode, current_identity_book,
+    )
+
+    book = current_identity_book()
+    for name, record in templated.items():
+        if record["template"] != "__init__":
+            raise ConcordanceRefusal(
+                f"record {name!r} template {record['template']!r}: only the "
+                "constructor (__init__) is reduced to a template"
+            )
+        class_name = str(record.get("identity") or name).rsplit(".", 1)[-1]
+        schema = inferred_record_schemas.get(class_name) or {}
+        schema_row = schema.get("source_record_view_schema")
+        schema_cell = (None if schema_row is None
+                       else book.latest_ref(SOURCE_RECORD_VIEW_SCHEMA, tuple(schema_row)))
+        sized = tuple(
+            (str(field), str(receipt_field["extent"][0]), int(receipt_field["extent"][1]))
+            for field, receipt_field in dict(schema.get("fields") or {}).items()
+            if receipt_field.get("extent") is not None
+        )
+        if schema_cell is None or not sized:
+            raise ConcordanceRefusal(
+                f"record {name!r} declares template __init__ but class "
+                f"{class_name!r} has no reduced constructor sizing a span "
+                "from its parameters"
+            )
+        fields = dict(record.get("fields") or {})
+        for field, parameter, multiplier in sized:
+            reduced = dict(schema["fields"][field])
+            declared = fields.get(field)
+            if declared is not None:
+                if (declared.get("storage") != "span" or declared.get("rank") != 1
+                        or declared.get("dtype") != reduced["dtype"]
+                        or declared.get("shape") is not None
+                        or declared.get("extent") not in (None, reduced["extent"])):
+                    raise ConcordanceRefusal(
+                        f"record {name!r} field {field!r} disagrees with its "
+                        f"constructor's reduction {reduced!r}: {declared!r}"
+                    )
+                fields[field] = {**declared, "extent": [parameter, multiplier]}
+            else:
+                fields[field] = reduced
+        records[name] = {**record, "fields": fields}
+        book.post(
+            PROGRAM_ABI_RECORD_TEMPLATE, tuple(map(str, schema_row)),
+            ("__init__", sized),
+            stage=INGESTION,
+            provenance=Derived((schema_cell,)),
+            mode=Mode.CONCORD,
+        )
+    return extraction_policy.with_program_abi({**receipt, "records": records})
+
+
 def _record_schemas_with_constructors(
     projection_schemas: Mapping[str, Mapping[str, Any]],
     complete_schemas: Mapping[str, Mapping[str, Any]],
@@ -8682,13 +8926,44 @@ def _graph_sequence_record_abi(graph_obj: Any) -> dict[object, Mapping[str, Any]
         if len(matches) != 1:
             continue
         identity, record = matches[0]
+        mutable = str(binding_name) not in set(map(
+            str, graph_obj.graph.get("function_parameters") or ()
+        ))
+        # Program: ``unresolved: list[Metrics] = []`` then
+        # ``unresolved.append(metrics)`` in ``run_superstep``
+        # (``dt_net_medium_edge``, ``rollback`` a runtime field).  Wrong
+        # record: once ``metrics`` carried its record identity, the append
+        # gave the list (value 84) a row identity, so the loop above
+        # resolved it by value id (table-row columns, shaped spans) while
+        # this loop resolved the same list again by its name (physical
+        # columns, all ``()``).  Both keys map to value 84 and the second
+        # commit refused "sequence row layout concordance disagreement".
+        # Rule: a sequence has one record.  A binding whose values the
+        # exact row identity already resolved is that record; its
+        # annotation only states the binding's own mutability (an
+        # authored local is writable), and a different schema is refused.
+        exact_values = tuple(dict.fromkeys(
+            int(value_id)
+            for value_id in identities.get(str(binding_name), ())
+            if int(value_id) in resolved
+        ))
+        if exact_values:
+            declared_identity = str(record.get("identity") or identity)
+            for value_id in exact_values:
+                incumbent = str(resolved[value_id].get("identity") or "")
+                if incumbent != declared_identity:
+                    raise ValueError(
+                        "sequence record disagreement for binding "
+                        f"{str(binding_name)!r} value {value_id}: row "
+                        f"identity={incumbent!r}, annotation={declared_identity!r}"
+                    )
+                resolved[value_id]["mutable"] = mutable
+            continue
         resolved[str(binding_name)] = {
             **copy.deepcopy(dict(record)),
             "identity": identity,
             "aggregate_kind": "tuple",
-            "mutable": str(binding_name) not in set(map(
-                str, graph_obj.graph.get("function_parameters") or ()
-            )),
+            "mutable": mutable,
             "source_derived": True,
         }
     return resolved
@@ -9141,9 +9416,41 @@ def _authored_dataclass_record_views(
         # the authored row identity before either rule can make its decision.
         return dict(receipt)
 
-    def initialized_field_receipt(value: ast.AST) -> Mapping[str, Any] | None:
+    def initialized_field_receipt(
+        value: ast.AST, parameters: frozenset[str] = frozenset(),
+    ) -> Mapping[str, Any] | None:
         """Prove a scalar field from its authored initializer, without guessing."""
 
+        # ``self.f = AbstractTensor.zeros((n,))`` / ``zeros((n * 9,))`` with
+        # ``n`` an initializer parameter it never rebinds: a float64 span
+        # whose runtime length is that parameter (times the literal).  The
+        # constructor is the record's template; this is its reduction.
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr in {"zeros", "ones", "empty"}
+            and isinstance(value.func.value, ast.Name)
+            and value.func.value.id == "AbstractTensor"
+            and len(value.args) == 1 and not value.keywords
+            and isinstance(value.args[0], ast.Tuple)
+            and len(value.args[0].elts) == 1
+        ):
+            length = value.args[0].elts[0]
+            extent = None
+            if isinstance(length, ast.Name) and length.id in parameters:
+                extent = (length.id, 1)
+            elif isinstance(length, ast.BinOp) and isinstance(length.op, ast.Mult):
+                for name, literal in ((length.left, length.right),
+                                      (length.right, length.left)):
+                    if (isinstance(name, ast.Name) and name.id in parameters
+                            and isinstance(literal, ast.Constant)
+                            and type(literal.value) is int and literal.value >= 1):
+                        extent = (name.id, int(literal.value))
+            if extent is not None:
+                return {
+                    "storage": "span", "dtype": "float64", "rank": 1,
+                    "mutable": True, "extent": list(extent),
+                }
         scalar_type = None
         if isinstance(value, ast.Dict) and not value.keys:
             return {
@@ -9275,7 +9582,12 @@ def _authored_dataclass_record_views(
                         field_receipt(annotated_parameters[node.value.id])
                         if isinstance(node.value, ast.Name)
                         and node.value.id in annotated_parameters
-                        else initialized_field_receipt(node.value)
+                        else initialized_field_receipt(
+                            node.value, frozenset(
+                                argument.arg for argument in initializer_arguments
+                                if argument.arg not in rebound_names
+                            ),
+                        )
                     )
                 if not (
                     isinstance(target, ast.Attribute)
@@ -12705,12 +13017,27 @@ def _field_slot_ops(
         for parent, role in loop.get("parents") or ()
         if str(role) == "iterable"
     }
+    # Program: dt_controller ``floor_reasons = ()`` then, in one arm,
+    # ``floor_reasons = tuple(reasons)``, then ``len(floor_reasons)``.
+    # Wrong record: the snapshot arm was born as a sequence but the ``()``
+    # display stayed a record, so the merge (promoted into its initial
+    # arena) named no declared storage and ``len`` became an unaccounted
+    # formal.  Rule: a tuple display that a tuple ``aggregate_phi`` merges
+    # with a tuple sequence (a snapshot) is born as a local sequence of its
+    # members, as an iterated tuple display is.  Read from the book
+    # (``branch_carried_tuple_ids``): a tuple merge the reducer gives no
+    # member layout has a length the branch decides, and it and each tuple
+    # arm it merges are runtime sequences.
+    from .resident_sequence_materialization import branch_carried_tuple_ids
+
+    carried_tuples = branch_carried_tuple_ids(graph_obj)
     for node_id in sorted(graph_obj.nodes(), key=lambda value: int(value)):
         data = graph_obj.nodes[node_id]
         attributes = data.get("attributes") or {}
         aggregate_kind = attributes.get("aggregate_kind")
         snapshot = (aggregate_kind == "tuple" and (
             attributes.get("producer_kind") == "aggregate_materialization"
+            or int(data.get("value_id", node_id)) in carried_tuples
             or (attributes.get("variadic_positional_parameter")
                 and attributes.get("source_aggregate_layout_row"))
             or (
@@ -14535,6 +14862,29 @@ def _graph_control_expression(
         return ControlExpression("value", value_id=node_id, read=read)
     expression = data.get("expr_obj")
     attributes = data.get("attributes") or {}
+    if attributes.get("binding_kind") == "program_abi_optional_presence":
+        # Program: dt_controller ``if rejected and ctrl.dt_min is not None``
+        # in a function with a ``raise``: ``_hoist_exception_calls`` spells
+        # the BoolOp ``t = rejected; if t: t = (ctrl.dt_min is not None)``,
+        # and ``_lower_optional_record_presence_graph`` turned that Compare
+        # into the field's presence Input.  Wrong record: the Input was a
+        # plain ``value`` leaf, so the name-carried arm named an id no arm
+        # binds (``carried-name-arm-missing``).  Rule: the presence Input IS
+        # the optional-presence expression of its ProgramABI field -- the
+        # same expression a direct ``if ctrl.dt_min is not None`` lowers.
+        record = dict(
+            graph_obj.graph.get("parameter_record_abi") or {}
+        ).get(str(attributes.get("program_abi_parameter")), {})
+        return ControlExpression(
+            "optional_presence",
+            value_id=node_id,
+            program_abi_parameter=str(attributes["program_abi_parameter"]),
+            program_abi_field=str(attributes["program_abi_field"]),
+            program_abi_record=(
+                None if record.get("identity") is None
+                else str(record["identity"])
+            ),
+        )
     literal = attributes.get("value", data.get("constant"))
     if isinstance(expression, ast.Constant):
         literal = expression.value
@@ -15159,6 +15509,20 @@ def _attach_graph_control_expressions(
                 for alias in (*block.carried_aliases, *guarded_results):
                     value_id = int(alias[index])
                     if value_id == int(alias[2]):
+                        continue
+                    # Program: ``t = (3, 4); if flag: t = (1, 2); len(t)``.
+                    # Wrong record: the arm's tuple was given the control
+                    # expression of its TRUTH test (``sequence_nonempty``),
+                    # so the arm's value became ``len > 0``, an arena was
+                    # minted for the display and its capacity/status were
+                    # "never defined".  Rule: an arm value is a value, not a
+                    # test.  An aggregate arm is carried by its own storage
+                    # or by its member Phis (the book's member layout),
+                    # never by a scalar expression of the whole aggregate.
+                    if (
+                        graph_obj.nodes.get(value_id, {}).get("attributes")
+                        or {}
+                    ).get("aggregate_kind") in _TRUTHINESS_AGGREGATE_KINDS:
                         continue
                     expression = _graph_control_expression(
                         graph_obj, value_id, resident=resident,
@@ -26615,6 +26979,60 @@ def _class_surface_ssa_program(
                     <= {"int", "uint"}
                 ):
                     physical = {**physical, "dtype": str(settled_return[1])}
+            # Program: ``float(AbstractTensor.tensor(growth).log().item())``
+            # (dt shadow ``shadow_dt_limit``).  Wrong record: once the
+            # classmethod ``tensor`` call carried its result class (landed
+            # 2026-11-29, bound classmethod signatures), ``.log()`` matched
+            # its ``-> AbstractTensor`` annotation, whose receipt is the
+            # repository's default flat span (rank 1, dynamic, dtype
+            # unknown); the value's resolved shape state is a rank-0
+            # float64, so the physical concordance refused "'scalar' versus
+            # 'span'".  Rule (as for ``-> int`` above): ``-> AbstractTensor``
+            # is a class, not extents.  A value whose shape transformation
+            # state is resolved has that state's physical view; the
+            # annotation's default span is only the fallback.
+            resolved_state_cell = None
+            if (
+                physical is not None
+                and str(physical.get("storage") or "") == "span"
+                and any(
+                    str(identity).rsplit(".", 1)[-1] == "AbstractTensor"
+                    for identity in (
+                        *declared_types, physical.get("python_type") or "",
+                    )
+                )
+            ):
+                state_cell = shape_identity_book.latest_ref(
+                    _SHAPE_STATE_PAGE,
+                    (_abi_shape_scope_of(planned_graph), int(value_id)),
+                )
+                state_fact = (
+                    None if state_cell is None else
+                    shape_identity_book.page(_SHAPE_STATE_PAGE).cell(
+                        state_cell.row, state_cell.column,
+                    )
+                )
+                if (
+                    isinstance(state_fact, tuple)
+                    and len(state_fact) >= 2
+                    and state_fact[0] == "resolved"
+                    and isinstance(state_fact[1], tuple)
+                    and len(state_fact[1]) >= 4
+                    and str(state_fact[1][3]) == "static"
+                    and state_fact[1][1] not in (None, "", "unknown")
+                ):
+                    state_shape = tuple(state_fact[1][0] or ())
+                    state_rank = int(state_fact[1][2] or 0)
+                    if state_rank == 0 and state_shape == ():
+                        physical = {
+                            "storage": "scalar",
+                            "dtype": str(state_fact[1][1]),
+                            "rank": 0,
+                            "shape": (),
+                            "mutable": physical.get("mutable"),
+                            "python_type": physical.get("python_type"),
+                        }
+                        resolved_state_cell = state_cell
             contract = value_contracts.setdefault(value_id, {})
             _admit_contract_types(contract, declared_types)
             if physical is not None:
@@ -26636,6 +27054,7 @@ def _class_surface_ssa_program(
                         id(planned_graph), {}
                     ).get(value_id, ()),
                     declaration_cell,
+                    resolved_state_cell,
                     _identity_cell(planned_graph, value_id),
                 ) if cell is not None
             ))
@@ -27317,7 +27736,256 @@ def _class_surface_ssa_program(
                     isinstance(class_fact, tuple)
                     and class_fact and str(class_fact[0])
                 ):
-                    continue
+                    # Program: ``attempt_log.append({..., "soft_channel_mask":
+                    # soft_channels.copy(), ...})`` in
+                    # ``step_with_dt_control_used`` (``dt_net_medium_edge``,
+                    # ``rollback`` a runtime field).  Wrong record: a tensor
+                    # computed by AbstractTensor operators and methods has no
+                    # SOURCE_VALUE_CLASS row, so the value 302 had no contract
+                    # class, no VALUE_TYPE_ABI, dropped out of the dict-value
+                    # column's union, and the store refused "authored
+                    # heterogeneous table value has no exact native type
+                    # evidence".  Rule: a container member whose own planned
+                    # tensor descriptor states a rank >= 1 tensor contract IS
+                    # an AbstractTensor; that descriptor's shape-state cell is
+                    # the class cause, and ``_physical_type_arms`` builds its
+                    # span arm from the same descriptor.  (Not every classless
+                    # tensor: a VALUE_TYPE_ABI span arm on an ordinary
+                    # ``AbstractTensor.tensor([...])`` makes its slice-store
+                    # extent dynamic, measured on this program.)
+                    from .glsl_deployment_strategy import (
+                        _descriptor_states_tensor_contract as _states_tensor,
+                        _tensor_descriptor as _member_tensor_descriptor,
+                    )
+                    from .identity_concordance import (
+                        SHAPE_STATE_PAGE as _MEMBER_SHAPE_STATE,
+                        shape_scope_of as _member_shape_scope,
+                    )
+
+                    member_owner = planned_process_graphs_by_graph.get(
+                        id(planned_graph)
+                    )
+                    container_member = any(
+                        isinstance(
+                            planned_graph.nodes[child].get("expr_obj"),
+                            (ast.Dict, ast.List, ast.Tuple, ast.Set),
+                        )
+                        or (
+                            isinstance(
+                                planned_graph.nodes[child].get("expr_obj"),
+                                ast.Call,
+                            )
+                            and isinstance(
+                                planned_graph.nodes[child]["expr_obj"].func,
+                                ast.Attribute,
+                            )
+                            and planned_graph.nodes[child]["expr_obj"].func.attr
+                            in {"append", "add", "insert", "extend"}
+                        )
+                        for child in planned_graph.successors(node_id)
+                    ) or (
+                        # ``advance_pieces``' read of the data column
+                        # ``state.d`` (value 12): a ProgramABI record span
+                        # field read retains the view it was read through, and
+                        # its record-field binding at control SSA finish needs
+                        # the value's type ABI.
+                        str(attributes.get("program_abi_storage") or "")
+                        == "span"
+                    )
+                    # Program: ``o0_n_next, o0_dt_limit, o0_max_vel, =
+                    # step_0(d, dt, n)`` then ``state.n[...] = o0_n_next``
+                    # (``advance_pieces``; ``step_i`` an LLVM piece).  Wrong
+                    # record: a source callee's returned tensors get their
+                    # class in the callee (its return tuple's members), but a
+                    # piece's declaration shell is dropped for its linked
+                    # SSA, so the caller's projections had no class, no
+                    # VALUE_TYPE_ABI, no storage, and every planned region
+                    # storing one refused "index assignment value extent is
+                    # unknown".  The class is declared: the call's
+                    # ``llvm_piece`` extraction decision states each output
+                    # slot's buffer dtype and shape (``piece_abi``).  Rule: a
+                    # projection ``call[k]`` of an ``llvm_piece`` call whose
+                    # declared output buffer is a rank >= 1 float64 span is an
+                    # AbstractTensor, when the projection's own planned
+                    # descriptor has that declared shape.
+                    piece_output_shape = None
+                    if attributes.get("authored_call_result_projection"):
+                        _projection_parents = dict(
+                            (str(role), int(parent))
+                            for parent, role in planned_graph.nodes[node_id].get(
+                                "parents"
+                            ) or ()
+                        )
+                        _base = _projection_parents.get("base")
+                        _index = _projection_parents.get("index")
+                        # The call's extraction decision is a node field
+                        # (``extraction_contract``); the catalogue graph
+                        # also mirrors it in ``attributes``.  A callsite copy
+                        # (``advance_pieces__specialized_...``) keeps only the
+                        # node field.
+                        _piece_contract = dict(
+                            (planned_graph.nodes[_base].get("attributes") or {}).get(
+                                "extraction_contract"
+                            )
+                            or planned_graph.nodes[_base].get("extraction_contract")
+                            or {}
+                        ) if _base is not None and _base in planned_graph else {}
+                        _piece_abi = dict(
+                            dict(_piece_contract.get("parameters") or {}).get(
+                                "piece_abi"
+                            ) or {}
+                        )
+                        _index_value = (
+                            None if _index is None or _index not in planned_graph
+                            else planned_graph.nodes[_index].get(
+                                "constant",
+                                (planned_graph.nodes[_index].get("attributes") or {})
+                                .get("value"),
+                            )
+                        )
+                        _slots = tuple(_piece_abi.get("output_slots") or ())
+                        _valid_index = (
+                            isinstance(_index_value, int)
+                            and not isinstance(_index_value, bool)
+                        )
+                        _shape = _dtype = None
+                        if (
+                            _piece_contract.get("kind") == "llvm_piece"
+                            and _valid_index
+                            and 0 <= _index_value < len(_slots)
+                        ):
+                            _slot = int(_slots[_index_value])
+                            _shape = tuple(
+                                (_piece_abi.get("buffer_shapes") or ())[_slot]
+                            )
+                            _dtype = str(
+                                (_piece_abi.get("buffer_dtypes") or ())[_slot]
+                            )
+                        elif _valid_index and _base is not None and _base in planned_graph:
+                            # A callsite copy (``advance_pieces__specialized_
+                            # ...``) keeps the call's ``callee_ref`` but not its
+                            # extraction decision.  The reference names the
+                            # function-table entry whose linked piece root
+                            # (``host_ssa_module``/``host_ssa_root``) carries
+                            # the same declared buffer ABI (``llvm_piece``);
+                            # the root's Ret order is the output order.
+                            _callee_ref = (
+                                planned_graph.nodes[_base].get("attributes") or {}
+                            ).get("callee_ref")
+                            _table = getattr(member_owner, "function_table", None)
+                            try:
+                                _entry = (
+                                    None if _callee_ref is None or _table is None
+                                    else _table.entry(int(_callee_ref))
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                _entry = None
+                            _host = None if _entry is None else (
+                                _entry.metadata.get("host_ssa_module")
+                            )
+                            _root = None if _host is None else _host.functions.get(
+                                str(_entry.metadata.get("host_ssa_root") or "")
+                            )
+                            _piece = dict(
+                                (None if _root is None else _root.metadata.get("llvm_piece"))
+                                or {}
+                            )
+                            _returned = () if _root is None else next((
+                                tuple(int(value.id) for value in instruction.args)
+                                for block in _root.blocks.values()
+                                for instruction in block.instrs
+                                if str(instruction.op).casefold() in {"ret", "return"}
+                            ), ())
+                            _order = tuple(map(int, _piece.get("buffer_order") or ()))
+                            if (
+                                _piece and 0 <= _index_value < len(_returned)
+                                and _returned[_index_value] in _order
+                            ):
+                                _position = _order.index(_returned[_index_value])
+                                _shape = tuple(
+                                    (_piece.get("buffer_shapes") or ())[_position]
+                                )
+                                _dtype = str(
+                                    (_piece.get("buffer_dtypes") or ())[_position]
+                                )
+                        if _shape and _dtype in {"double", "float64"}:
+                            piece_output_shape = tuple(map(int, _shape))
+                    # Program: ``ratios = penalties(spans)`` then
+                    # ``ratios.max()`` (``participants.worst_penalty``).
+                    # Wrong record: a source callee's single returned tensor
+                    # is an operator result (``AbstractTensor.where``) with
+                    # no class row, so the call result had no class, no
+                    # VALUE_TYPE_ABI and no storage, and the planned region
+                    # reducing it refused "tensor extent/shape or structural
+                    # operands are not available in SSA" (operand (45,)).
+                    # The callsite copy states the return exactly
+                    # (``callsite_return_specialization``: one output, its
+                    # shape, dtype and rank).  Rule: a Call result whose
+                    # callsite return specialization is one rank >= 1
+                    # numeric span is an AbstractTensor, when its own planned
+                    # descriptor has that shape.
+                    if (
+                        piece_output_shape is None
+                        and str(planned_graph.nodes[node_id].get("type") or "")
+                        in {"Call", "call"}
+                        and attributes.get("callee_ref") is not None
+                        and member_owner is not None
+                    ):
+                        _return_page = shape_identity_book.page(
+                            "callsite_return_specialization"
+                        )
+                        _caller_shape_scope = _member_shape_scope(member_owner)
+                        _returns = {
+                            tuple(
+                                (tuple(map(int, item[0] or ())), str(item[1]), int(item[2]))
+                                for item in fact
+                            )
+                            for row in _return_page.rows()
+                            if len(row) == 3
+                            and row[0] == _caller_shape_scope
+                            and int(row[2]) == int(value_id)
+                            for fact in (_return_page.latest(row),)
+                            if isinstance(fact, tuple) and fact
+                            and all(isinstance(item, tuple) and len(item) >= 3 for item in fact)
+                        }
+                        if len(_returns) == 1:
+                            (_return,) = _returns
+                            if (
+                                len(_return) == 1
+                                and _return[0][0]
+                                and _return[0][2] == len(_return[0][0]) >= 1
+                                and _return[0][1] in {"float64", "float32", "int64", "int32", "bool"}
+                            ):
+                                piece_output_shape = _return[0][0]
+                    container_member = (
+                        container_member or piece_output_shape is not None
+                    )
+                    member_descriptor = (
+                        _member_tensor_descriptor(member_owner, int(node_id))
+                        if container_member and member_owner is not None
+                        else None
+                    )
+                    if (
+                        piece_output_shape is not None
+                        and isinstance(member_descriptor, Mapping)
+                        and tuple(member_descriptor.get("shape") or ())
+                        != piece_output_shape
+                    ):
+                        member_descriptor = None
+                    member_state_cell = (
+                        shape_identity_book.latest_ref(
+                            _MEMBER_SHAPE_STATE,
+                            (_member_shape_scope(member_owner), int(value_id)),
+                        )
+                        if isinstance(member_descriptor, Mapping)
+                        and int(member_descriptor.get("rank", 0) or 0) >= 1
+                        and _states_tensor(member_descriptor)
+                        else None
+                    )
+                    if member_state_cell is None:
+                        continue
+                    class_cell = member_state_cell
+                    class_fact = ("src.common.tensors.abstraction.AbstractTensor",)
                 identity = str(class_fact[0])
             else:
                 raise ValueError(
@@ -29986,6 +30654,130 @@ def _class_surface_ssa_program(
                         if contract.get("python_type") is not None else ())
                     )
                 )))
+                if len(alternatives) > 1:
+                    # Program: ``dt_net_medium_edge`` with ``rollback`` a
+                    # runtime field.  The contract binds every ``spans``
+                    # parameter to ``StepSpans`` (``dt_system_contract``),
+                    # whose span extents it also writes into Metrics'
+                    # publication fields; the controller passes ``metrics`` to
+                    # ``penalties(spans)``, ``judged``, ``worst_penalty`` and
+                    # ``exchange_time_bound``.  Wrong record: each callsite
+                    # copy's formal carries the exact ``Metrics`` record view
+                    # of its actual, and the binding added ``StepSpans`` as a
+                    # second arm, so the formal became a two-record union the
+                    # native union parameter lowering refuses ("record arm
+                    # lacks its descriptor-backed side-by-side frame").  Rule:
+                    # the value's own SOURCE_VALUE_RECORD_VIEW is the record it
+                    # is; another record arm whose shared fields that view's
+                    # record carries with the same physical receipt is that
+                    # view's declared interface, not a second arm.
+                    from .glsl_deployment_strategy import (
+                        _source_value_record_view as _arm_record_view,
+                    )
+
+                    def _arm_field_receipt(field: Any) -> tuple:
+                        field = dict(field or {})
+                        shape = field.get("shape")
+                        rank = int(field.get("rank", 0) or 0)
+                        # Program: the same dt system with its participant
+                        # count parametric (``dt_system_contract(..., None)``).
+                        # Wrong record: the contract declares a runtime span
+                        # extent the policy's way, a span with its rank and no
+                        # ``shape``; the record view spells the same field
+                        # ``shape=()`` with ``metadata_state='dynamic'``.  The
+                        # receipts compared None with (), so Metrics no longer
+                        # covered StepSpans and ``exchange_time_bound(spans)``
+                        # refused the two-record union.  Rule: a span of rank
+                        # r >= 1 whose extents are not stated (no shape, or a
+                        # dynamic view with () / all -1) is one receipt, the
+                        # dynamic extent; stated extents still compare exactly.
+                        dynamic_extent = (
+                            str(field.get("storage") or "") == "span"
+                            and rank >= 1
+                            and (
+                                shape is None
+                                or (
+                                    field.get("metadata_state") == "dynamic"
+                                    and tuple(shape) in {(), (-1,) * rank}
+                                )
+                            )
+                        )
+                        return (
+                            str(field.get("storage") or ""),
+                            str(field.get("dtype") or ""),
+                            "dynamic" if dynamic_extent
+                            else None if shape is None else tuple(map(int, shape)),
+                            rank,
+                        )
+
+                    view_owner = planned_process_graphs_by_graph.get(
+                        id(planned_graph)
+                    )
+                    value_view = (
+                        _arm_record_view(view_owner, int(value_id))
+                        if view_owner is not None and int(value_id) in planned_graph
+                        else None
+                    )
+                    view_identity = (
+                        None if not value_view else
+                        _canonical_program_abi_type_identity(
+                            value_view.get("identity"), program_abi,
+                        )
+                    )
+                    view_fields = dict((value_view or {}).get("fields") or {})
+                    covered = view_identity in alternatives and all(
+                        other == view_identity
+                        or (
+                            (other_name := _program_abi_record_for_type_identity(
+                                other, program_abi,
+                            )) is not None
+                            and (other_fields := dict(dict(dict(
+                                (program_abi or {}).get("records") or {}
+                            ).get(other_name) or {}).get("fields") or {}))
+                            # Every field the two records share has one
+                            # physical receipt.  A field only the interface
+                            # declares (StepSpans' ``channel_names``, a class
+                            # default the contract does not bind) is absent
+                            # from the view; a read of it through this formal
+                            # finds no view field and refuses by name, so it
+                            # is never silently supplied here.
+                            and any(
+                                field_name in view_fields
+                                for field_name in other_fields
+                            )
+                            and all(
+                                field_name not in view_fields
+                                or _arm_field_receipt(view_fields[field_name])
+                                == _arm_field_receipt(other_fields[field_name])
+                                for field_name in other_fields
+                            )
+                        )
+                        for other in alternatives
+                    )
+                    if os.environ.get("TURING_DEBUG_RECORD_VIEW_ARMS"):
+                        print(
+                            "RECORD-VIEW-ARMS "
+                            f"function={planned_graph.graph.get('function_name')!r} "
+                            f"value={int(value_id)} alternatives={alternatives!r} "
+                            f"view_owner={view_owner is not None} "
+                            f"view_identity={view_identity!r} covered={covered!r} "
+                            f"view_fields={sorted(view_fields)[:6]!r}",
+                            file=sys.stderr, flush=True,
+                        )
+                    if covered:
+                        spelling = next(
+                            identity for identity in (
+                                contract.get("python_types")
+                                or (contract.get("python_type"),)
+                            )
+                            if identity is not None
+                            and _canonical_program_abi_type_identity(
+                                identity, program_abi,
+                            ) == view_identity
+                        )
+                        contract["python_type"] = spelling
+                        contract.pop("python_types", None)
+                        alternatives = (view_identity,)
                 if not alternatives:
                     continue
                 physical_alternatives = _physical_type_arms(
@@ -34915,6 +35707,10 @@ def _class_surface_ssa_program(
                 if kind is not None:
                     parameter_entry_kinds[int(value_id)] = kind
 
+        _merge_same_field_reads(
+            graph_obj, planning_concordance, symbol,
+            root_scope=graph_obj.graph.get("tensor_shape_concordance_scope"),
+        )
         module_ir, shortfalls, shell_section_outputs = (
             lower_control_sections_to_ssa(
                 control,
@@ -35489,6 +36285,36 @@ def _class_surface_ssa_program(
                 ) if str(contract.get("storage") or "") not in {
                     "keyed", "table",
                 } else None
+                # Program: ``state.telemetry[6] = metrics.dt_limit if
+                # metrics.dt_limit is not None else 0.0`` (publish_window,
+                # ``Metrics.dt_limit`` optional).  Wrong record: the payload
+                # formal's contract row is the union ``NoneType | float``, so
+                # ``_contract_physical`` rightly read nothing and the fallback
+                # below posted storage/rank with no physical dtype; the
+                # region storing it refused "index assignment value extent is
+                # unknown".  Rule: the presence lowering marks every read of
+                # an optional field with its presence identity
+                # (``program_abi_optional_presence_value_id``); for a formal so
+                # marked the payload is the material arm, read by the same
+                # ``_optional_payload_contract_physical`` the control builder
+                # applies to its payload values.
+                if (
+                    _formal_row is None
+                    and str(contract.get("storage") or "") not in {
+                        "keyed", "table",
+                    }
+                    and int(formal.id) in graph_obj
+                    and (graph_obj.nodes[int(formal.id)].get("attributes") or {}).get(
+                        "program_abi_optional_presence_value_id"
+                    ) is not None
+                ):
+                    from .precompile_to_ssa import (
+                        _optional_payload_contract_physical as _formal_payload_physical,
+                    )
+                    _formal_row = _formal_payload_physical(
+                        _formal_current_book(), formal,
+                        _frame_graph_cell(graph_obj, int(formal.id)),
+                    )
                 if _formal_row is not None:
                     # Program: ``raise ValueError(f"serial {serial} ...")``
                     # (id_space.compose; IdentityBook._admit_raw_write; seven
@@ -38680,8 +39506,17 @@ def _class_surface_ssa_program(
                         )
                     return operand
                 from .concordance_declarations import ADDRESS, CONTROL_CONST
+                from ..transmogrifier.dtype_layout import python_int_literal_dtype
 
-                index = recovery_value("int", CONTROL_CONST, value_id, operand)
+                # The element index is the literal 0 at its exact native width,
+                # as control lowering's ``item`` mints it (``constant_value``:
+                # ``python_int_literal_dtype``).  Program: ``float(present
+                # .item())`` in ``_energy_time_limit`` recovered here with a
+                # bare ``int`` index; the constant audit's literal domain is
+                # int64 and refused the materialization.
+                index = recovery_value(
+                    python_int_literal_dtype(0), CONTROL_CONST, value_id, operand,
+                )
                 address = recovery_value(
                     "ptr", ADDRESS, value_id, operand, index,
                 )
@@ -40884,26 +41719,19 @@ def _class_surface_ssa_program(
         cells: list[Any] = []
         identity = str(record.get("identity") or "")
         top_field = str(field_path).split(".", 1)[0]
-        schema_row = record.get("source_record_view_schema")
-        if isinstance(schema_row, (tuple, list)) and len(schema_row) == 2:
-            cells.append(access_book.latest_ref(
-                CLASS_FIELD_DECLARATION,
-                (*tuple(schema_row), top_field),
-            ))
-        else:
-            declaration_page = access_book.pages.get(
-                CLASS_FIELD_DECLARATION.name
-            )
-            if declaration_page is not None:
-                cells.extend(
-                    access_book.latest_ref(
-                        CLASS_FIELD_DECLARATION, declaration_row,
-                    )
-                    for declaration_row in declaration_page.rows()
-                    if len(declaration_row) == 3
-                    and str(declaration_row[1]) == identity
-                    and str(declaration_row[2]) == top_field
-                )
+        # Program: dt_net_medium_edge (constant rollback), the
+        # ``_no_exchange_observed`` callsite fork's ``metrics`` layout role
+        # for ``Metrics.advanced_dt``.  Wrong record: this survey kept its
+        # own declaration join, comparing the row's bare class (``Metrics``)
+        # to the contract's qualified identity
+        # (``src.common.dt_system.dt_scaler.Metrics``), so it found no
+        # declaration cell and the access had no cause ("no source cell").
+        # Rule: the field's declaration cell is the one
+        # ``_record_field_declaration_cell`` names (schema row, else the
+        # row whose ``(module, class)`` is the qualified identity).
+        from .frame_identity_book import _record_field_declaration_cell
+
+        cells.append(_record_field_declaration_cell(record, top_field))
         cells.append(access_book.latest_ref(
             CONTRACT_DEMAND_PAGE,
             (DemandKind.PARAMETER_RECORD, identity),
@@ -44094,6 +44922,18 @@ def _class_surface_ssa_program(
                                 else GLOBAL_MONOTONIC_IDS.mint(),
                             )
                         )
+                        if incoming_slot is None and scalar_slot:
+                            _post_unread_span_field_type_abi(
+                                function, candidate_ids[0], record,
+                                parameter_name, field_name, field,
+                                GLOBAL_MONOTONIC_IDS.declaration,
+                                stage=RECORD_ABI_MATERIALIZATION,
+                                record_name=next((
+                                    name for name, receipt in abi_records.items()
+                                    if str(dict(receipt).get("identity") or name)
+                                    == str(record.get("identity") or "")
+                                ), None),
+                            )
                 # ``array(typecode)`` declares one mutable contiguous arena
                 # at construction.  A constructor normally only writes that
                 # field, so waiting for a later indexed read to mark it a
@@ -46806,6 +47646,52 @@ def _class_surface_ssa_program(
                     )
                     if sequence is None:
                         continue
+                    # Program: ``Metrics(..., unresolved_report=[])`` (an
+                    # omitted ``default_factory=list`` field, or an authored
+                    # empty display).  Wrong record: an empty display proves
+                    # no element type, so its arena kept column dtype
+                    # ``unknown`` while the record field declares
+                    # ``token: int64``; the callee view of the same field
+                    # (``coerce_metrics``) is int64, and the returned-record
+                    # binding refused ("incompatible receiver layout").  Rule:
+                    # as for a parameter's field arena (c628), an unknown
+                    # column is completed from the field's declared columns,
+                    # and a proven column that disagrees refuses by name.
+                    declared_columns = tuple(field.get("columns") or ())
+                    if (
+                        declared_columns
+                        and len(declared_columns) == len(sequence.column_value_ids)
+                    ):
+                        resident_dtypes = tuple(sequence.column_dtypes or (
+                            ("unknown",) * len(declared_columns)
+                        ))
+                        refined_dtypes = []
+                        for resident_dtype, column in zip(
+                            resident_dtypes, declared_columns, strict=True,
+                        ):
+                            declared_dtype = str(
+                                dict(column).get("dtype") or "unknown"
+                            )
+                            if resident_dtype in {None, "unknown"}:
+                                refined_dtypes.append(declared_dtype)
+                            elif declared_dtype in {"unknown", resident_dtype}:
+                                refined_dtypes.append(resident_dtype)
+                            else:
+                                raise ValueError(
+                                    f"{symbol}: constructor field "
+                                    f"{record['identity']}.{field_name} has "
+                                    "conflicting sequence column dtypes: "
+                                    f"{resident_dtype!r} != {declared_dtype!r}"
+                                )
+                        if tuple(refined_dtypes) != tuple(resident_dtypes):
+                            sequence = replace(
+                                sequence, column_dtypes=tuple(refined_dtypes),
+                            )
+                            _frame_register_sequence(
+                                function, sequence_table, sequence,
+                                stage=RECORD_LITERAL_MATERIALIZATION,
+                                revise=True,
+                            )
                     fields.append(SSARecordFieldDescriptor(
                         str(field_name),
                         SSARecordFieldStorage.SEQUENCE,
@@ -46973,7 +47859,24 @@ def _class_surface_ssa_program(
                             dtype=str(dtype),
                             accounting={"optional_inactive_payload": True},
                         )
-                        constants.append(Instr("Const", [], payload, attributes={"value": 0}))
+                        # Program: ``Metrics(...)`` built without
+                        # ``advanced_dt`` (optional float64).  Wrong record:
+                        # the inactive payload Const held the Python int 0
+                        # typed float64, refused by the constant
+                        # materialization audit ("exact integer domain
+                        # int64").  Rule: the stand-in literal is the zero
+                        # of the payload's own dtype kind.
+                        from ..transmogrifier.dtype_layout import resolve as _resolve_dtype
+                        _payload_layout = _resolve_dtype(str(dtype))
+                        constants.append(Instr("Const", [], payload, attributes={
+                            "value": (
+                                False if _payload_layout is not None
+                                and _payload_layout.kind == "bool"
+                                else 0.0 if _payload_layout is not None
+                                and _payload_layout.kind == "float"
+                                else 0
+                            ),
+                        }))
                         values[int(payload.id)] = payload
                     payload.accounting = {
                         **dict(payload.accounting or {}),
@@ -51205,11 +52108,22 @@ def _class_surface_ssa_program(
                         ),
                     } if field is not None else {}),
                 })
-                _post_result_storage_lease(
+                lease_cell = _post_result_storage_lease(
                     all_functions[caller_symbol], caller_symbol,
                     int(planned_call.callsite_id), old_id, new_id,
                     lease_cells, stage=FRAME_BINDING,
                 )
+                # The reservation's type CLAIM (_post_reserved_storage_claim):
+                # on the caller's storage and on the callee value it binds,
+                # both DERIVED from the lease row and its cells.
+                for claimed_function, claimed_id in (
+                    (all_functions[caller_symbol], new_id),
+                    (callee_function, old_id),
+                ):
+                    _post_reserved_storage_claim(
+                        claimed_function, claimed_id,
+                        (lease_cell, *lease_cells), stage=FRAME_BINDING,
+                    )
                 value.dtype = storage_dtype
                 value.shape = source_structure.shape
                 if field is not None:
@@ -51527,6 +52441,57 @@ def _class_surface_ssa_program(
                                 receipts.append(receipt)
                             all_functions[caller_symbol].metadata[
                                 "unbound_empty_result_fields"
+                            ] = tuple(receipts)
+                            continue
+                        if (
+                            resident is None
+                            and field.storage is SSARecordFieldStorage.SEQUENCE
+                            and not any(
+                                str(
+                                    node_data.get("type")
+                                    or node_data.get("op") or ""
+                                ).casefold() in {"getattr", "setattr"}
+                                and str((
+                                    node_data.get("attributes") or {}
+                                ).get("attribute")) == str(field.name)
+                                for _node_id, node_data in caller_graph.nodes(
+                                    data=True
+                                )
+                            )
+                        ):
+                            # Program: ``ok, metrics = advance(state, dt);
+                            # metrics = coerce_metrics(metrics)`` in
+                            # ``step_with_dt_control_used``: ``advance`` builds
+                            # Metrics without ``unresolved_report``, and this
+                            # caller never reads or writes it.  Wrong record:
+                            # ``coerce_metrics``'s view publishes the table, and
+                            # the receiver, which never materialized it, refused
+                            # ("returned record formal lacks receiver field").
+                            # Rule (owner, 2026-11-27, option 2): the caller
+                            # owns this storage.  The callee's table members
+                            # are missing frame-storage slots, and
+                            # ``_linked_caller_member`` leaves them to the
+                            # frame-storage completion, which grows the
+                            # caller's formals up to the memory owner.  The
+                            # receiver therefore holds no view of the field.
+                            # A caller that touches the field materializes it
+                            # and is bound below.
+                            receipts = list(
+                                all_functions[caller_symbol].metadata.get(
+                                    "caller_owned_sequence_result_fields", ()
+                                ) or ()
+                            )
+                            receipt = {
+                                "callee": str(callee_symbol),
+                                "callsite_id": int(planned_call.callsite_id),
+                                "record": str(root.identity),
+                                "field": str(field.name),
+                                "sequence_id": int(field.sequence_id),
+                            }
+                            if receipt not in receipts:
+                                receipts.append(receipt)
+                            all_functions[caller_symbol].metadata[
+                                "caller_owned_sequence_result_fields"
                             ] = tuple(receipts)
                             continue
                         if resident is None or (
@@ -54359,6 +55324,38 @@ def _class_surface_ssa_program(
                                         dominators[candidate_name] = updated
                                         settled = False
 
+                            # Program: ``while True: ok, m = _advance(m, x);
+                            # m = coerce_metrics(m); ...; if rejected:
+                            # continue; return x, m``.  Wrong record: the
+                            # loop header Phi of ``m`` takes callsite 10's
+                            # result on an incoming edge from
+                            # ``unreachable_return_control`` (the block
+                            # opened after the in-loop ``return``), a block
+                            # no path from entry reaches.  Its dominator set
+                            # is only itself, so the marker in ``while_body``
+                            # did not "dominate" it and the call was
+                            # relocated INTO that dead block, where its
+                            # operand resolved to its own result.  Rule: a
+                            # consumer on a block unreachable from entry
+                            # never executes and demands no dominance; only
+                            # reachable consumers constrain the placement.
+                            reachable_blocks = {entry_name}
+                            reachable_pending = [entry_name]
+                            while reachable_pending:
+                                reached = caller.blocks[reachable_pending.pop()]
+                                for successor in reached.successors:
+                                    if (
+                                        successor in caller.blocks
+                                        and successor not in reachable_blocks
+                                    ):
+                                        reachable_blocks.add(successor)
+                                        reachable_pending.append(successor)
+                            consumers = [
+                                (consumer_name, consumer_index)
+                                for consumer_name, consumer_index in consumers
+                                if consumer_name in reachable_blocks
+                            ]
+
                             marker_dominates = all(
                                 block.name in dominators[consumer_name]
                                 and (
@@ -55481,11 +56478,19 @@ def _class_surface_ssa_program(
                                 dtype=storage_dtype,
                                 shape=source_structure.shape,
                             )
-                            _post_result_storage_lease(
+                            _late_lease_cell = _post_result_storage_lease(
                                 caller, record.caller, int(record.callsite_id),
                                 source_id, caller_value_id, lease_cells,
                                 stage=FRAME_LINK,
                             )
+                            for _claimed_function, _claimed_id in (
+                                (caller, caller_value_id), (callee, source_id),
+                            ):
+                                _post_reserved_storage_claim(
+                                    _claimed_function, _claimed_id,
+                                    (_late_lease_cell, *lease_cells),
+                                    stage=FRAME_LINK,
+                                )
                             value = clone_value(
                                 source,
                                 caller_value_id,
@@ -55763,12 +56768,22 @@ def _class_surface_ssa_program(
                                             callee, callee_value_id,
                                         ),
                                     )
-                                    _post_result_storage_lease(
+                                    _field_lease_cell = _post_result_storage_lease(
                                         caller, record.caller,
                                         int(record.callsite_id),
                                         callee_value_id, caller_value_id,
                                         _field_lease_cells, stage=FRAME_LINK,
                                     )
+                                    for _claimed_function, _claimed_id in (
+                                        (caller, caller_value_id),
+                                        (callee, callee_value_id),
+                                    ):
+                                        _post_reserved_storage_claim(
+                                            _claimed_function, _claimed_id,
+                                            (_field_lease_cell,
+                                             *_field_lease_cells),
+                                            stage=FRAME_LINK,
+                                        )
                                     value = clone_value(
                                         source,
                                         caller_value_id,
@@ -58098,6 +59113,31 @@ def _class_surface_ssa_program(
                             ) is not None
                         ):
                             result_is_caller_formal = True
+                        # Program: ``metrics = coerce_metrics(metrics)`` in
+                        # ``step_with_dt_control_used`` (``coerce_metrics``
+                        # returns its record formal).  Wrong record: the call
+                        # result is frame-aliased to the caller's actual (262,
+                        # the ``Metrics`` handle, ``opaque_ref``), and this path
+                        # republished the callee formal's untyped view onto
+                        # it ("incomplete producer publication ... unresolved
+                        # evidence cannot erase resident type 'opaque_ref'").
+                        # Rule: as for a list above, a call that returns its
+                        # argument's own record reads the actual's row.  It
+                        # does not redefine it with the callee's view.  The
+                        # record is proven on the caller's side, because the
+                        # aliased actual is a record of the caller's table.
+                        # A handle-only callee formal (``coerce_metrics(value)``
+                        # has no record table) carries no record view of its
+                        # own.
+                        if (
+                            aliased_return_argument_index is not None
+                            and caller_record_table is not None
+                            and aliased_return_argument_index < len(call_arguments)
+                            and int(call_arguments[
+                                int(aliased_return_argument_index)
+                            ].id) in caller_record_table.records
+                        ):
+                            result_is_caller_formal = True
                         # Program: ``box.pick(n, other=spare)`` returning its
                         # formal ``other`` (issue bf7aa159).  Wrong record:
                         # the result aliases the actual ``spare`` (an int64
@@ -58303,6 +59343,24 @@ def _class_surface_ssa_program(
                             "callee_reference": record.callee_reference,
                             "native_result_contract": native_result_contract,
                             "callee_input_ids": tuple(int(formal.id) for formal in callee.args),
+                            # Program: ``result, constant = law(x)`` with
+                            # ``law`` an LLVMPiece (the dt system's ``step_i``).
+                            # Wrong record: the call was linked to the piece
+                            # root, but no instruction carried the boundary's
+                            # extraction identity, so the full-native gate
+                            # counted the ``llvm.<symbol>`` boundary
+                            # unmaterialized ("declared_boundary").  Rule: a
+                            # linked call to a function whose ``llvm_piece``
+                            # receipt names its symbol IS that boundary's
+                            # materialization; it carries ``llvm.<symbol>``,
+                            # the identity ``_decide_llvm_piece`` declared.
+                            **({
+                                "extraction_identity": "llvm." + str(
+                                    callee.metadata["llvm_piece"]["symbol"]
+                                ),
+                            } if (callee.metadata.get("llvm_piece") or {}).get(
+                                "symbol"
+                            ) else {}),
                             **({
                                 "ssa_output_argument": int(
                                     aliased_return_argument_index
@@ -58319,6 +59377,15 @@ def _class_surface_ssa_program(
                                 "result_aliases_frame": True,
                                 "semantic_result_id": int(caller_result_id),
                                 "ssa_output_call_record": record.cell,
+                                # The caller's control scope: the scope its
+                                # ``control_value_binding`` rows (graph id ->
+                                # scheduled SSA operand) are keyed by, read by
+                                # ``frame_aliased_result_binding``.
+                                "ssa_output_caller_scope": str(
+                                    (caller.metadata or {}).get(
+                                        "tensor_shape_concordance_scope"
+                                    ) or caller.name
+                                ),
                             } if aliased_return_argument_index is not None else {}),
                             **({
                                 "result_convention": "ssa.aggregate",
@@ -59078,6 +60145,46 @@ def _class_surface_ssa_program(
                                     )
                                     union_outputs[int(caller_result_id)] = members
                                     union_outputs[int(record.callsite_id)] = members
+                                # Program: llvm_dt_system's ``advance_pieces``
+                                # (``metrics = Metrics(...); return True,
+                                # metrics``), linking the piece calls inside
+                                # it.  Wrong record: the constructed record
+                                # (377) has a posted return layout of 26
+                                # physical members, but this rebuild published
+                                # its ``structural_record_result`` handle in
+                                # the one authored slot.  The Ret shrank to
+                                # ``(ok, 377)``, and the caller's linker found
+                                # an output with no SSA identity ("physical
+                                # structure lacks SSA identity ... 377").
+                                # Rule: an authored record output whose return
+                                # layout is posted publishes that layout's
+                                # members, as the public-return settlement
+                                # expands it.  A handle stands only for a
+                                # record with no posted layout.
+                                caller_values = function_values(caller)
+                                for output_id, layout in (
+                                    _concordant_record_return_layouts(caller).items()
+                                ):
+                                    if int(output_id) not in {
+                                        int(output_aliases.get(int(value_id), int(value_id)))
+                                        for value_id in source_output_ids
+                                    } | set(map(int, source_output_ids)):
+                                        continue
+                                    members = tuple(
+                                        returned.get(int(member_id))
+                                        or caller_values.get(int(member_id))
+                                        for member_id in layout
+                                    )
+                                    if layout and all(
+                                        member is not None for member in members
+                                    ):
+                                        for value_id in source_output_ids:
+                                            if int(output_aliases.get(
+                                                int(value_id), int(value_id),
+                                            )) == int(output_id) or int(value_id) == int(output_id):
+                                                union_outputs.setdefault(
+                                                    int(value_id), members,
+                                                )
                                 selected_outputs = []
                                 for value_id in source_output_ids:
                                     union_frame = union_outputs.get(
@@ -59494,6 +60601,21 @@ def _class_surface_ssa_program(
                         )
                         record_alias_changed = True
             current_values = function_values(function)
+            # Program: ``metrics, dt_next, dt_used = step_with_dt_control_used(
+            # ...)`` then ``return ..., metrics`` in ``run_superstep``.  Wrong
+            # record: the returned Metrics' scalar fields are result storage
+            # that this function leases for the call (``allocate_result_storage``:
+            # a minted value passed as the call's ``caller_storage`` operand).
+            # It is a parameter only after frame-storage completion runs, so
+            # it was neither a formal nor an instruction result here, and the
+            # Ret expansion raised ``KeyError`` on the lease (dt run after
+            # 95984a48).  Rule: the lease is one SSA value with its own minted
+            # row.  An operand of this function's instructions resolves to that
+            # exact object, as a definition does.
+            for _operand_block in function.blocks.values():
+                for _operand_instruction in _operand_block.instrs:
+                    for _operand in _operand_instruction.args:
+                        current_values.setdefault(int(_operand.id), _operand)
             layouts = _concordant_record_return_layouts(function)
             for block in function.blocks.values():
                 for instruction in block.instrs:
@@ -59534,11 +60656,37 @@ def _class_surface_ssa_program(
                             function.metadata.get("carried_port_values")
                             or {}
                         )
-                        physical_fields = tuple(
-                            carried.get(
-                                int(value_id), current_values[value_id]
+                        def _layout_member(value_id):
+                            value_id = int(value_id)
+                            if value_id in carried:
+                                return carried[value_id]
+                            resident = current_values.get(value_id)
+                            if resident is not None:
+                                return resident
+                            # A result-storage lease for a returned record's
+                            # field (see above) may not be an operand yet,
+                            # because frame-storage completion has not run.
+                            # Its identity is its own minted ``ssa_value`` row:
+                            # build the value from that posted fact, never
+                            # from a guess.
+                            from .ssa_record_return_state import posted_ssa_value_fact
+                            fact = posted_ssa_value_fact(function, value_id)
+                            if fact is None:
+                                raise ValueError(
+                                    f"{function.name}: returned record "
+                                    f"{int(returned_record.record_id)} names "
+                                    f"member {value_id}, which has no SSA "
+                                    "identity in this function"
+                                )
+                            member = SSAValue(
+                                value_id, dtype=fact.dtype,
+                                shape=tuple(fact.shape or ()),
                             )
-                            for value_id in layout
+                            current_values[value_id] = member
+                            return member
+
+                        physical_fields = tuple(
+                            _layout_member(value_id) for value_id in layout
                         )
                         expanded.extend(physical_fields)
                         layout = tuple(int(value.id) for value in physical_fields)
@@ -62072,7 +63220,11 @@ def _class_surface_ssa_program(
                         actual_storage_dtype = (actual.accounting or {}).get("physical_dtype") or actual_dtype
                         formal_storage_dtype = formal_accounting.get("physical_dtype") or formal_dtype
                         if scalar_region_formal(callee, formal):
-                            formal_storage_dtype = formal_dtype
+                            # The formal's posted physical row decides, as in
+                            # ``physical_call_input_conflicts`` (see
+                            # ``scalar_region_storage_dtype``).
+                            from .ssa_call_input_adapters import scalar_region_storage_dtype
+                            formal_storage_dtype = scalar_region_storage_dtype(callee, formal)
                         if (actual_is_physical and formal_is_physical
                                 and actual_storage_dtype not in {"", "unknown"}
                                 and formal_storage_dtype not in {"", "unknown"}
@@ -67647,6 +68799,7 @@ def _lower_ast_source_to_ssa_impl(
         glyph_format_module.decimal_integer_glyph_tokens,
         glyph_format_module.lower_hex_digit_glyph_token,
         glyph_format_module.prefixed_lower_hex_integer_glyph_tokens,
+        glyph_format_module.general_float_glyph_tokens,
     )
     existing_top_level_names = {
         statement.name
@@ -68609,6 +69762,66 @@ def _lower_ast_source_to_ssa_impl(
                 piece_module = _linked_piece_interface_module(piece)
                 report(f"ssa-source: linked ABI {piece_binding_name}: "
                        f"1 declaration, {len(piece.module.functions) - 1} helper bodies excluded")
+            # Program: ``def caller(x): result, constant = law(x)`` with
+            # ``law`` an LLVMPiece whose bodies are retained (the dt system's
+            # ``step_i`` under ``piece_mode="inline"``;
+            # test_static_link_imports_piece_interface_not_helper_bodies[True]).
+            # Wrong record: the piece's functions were merged into this
+            # program with no owner, so ``semantic_output_ids_of(net__net)``
+            # read the caller's book, found no SEMANTIC_OUTPUT rows for
+            # ``net__net@control:0`` and refused ("the book owning the
+            # function is not the book consulted").  The rows exist: they are
+            # in the piece's own ``identity_book``, which travels with the
+            # piece.  Rule: a retained piece body is a completed product and
+            # is recorded with its owner exactly as a linked repository unit
+            # is (project_compilation_product's ``accepted_ssa_component``):
+            # the piece module's own book, pinned by the digest of the body.
+            piece_owner_book = (
+                piece_module.metadata.get("identity_book")
+                if retain_linked_piece_bodies else None
+            )
+            # A kernel's rows are posted in every compile book it reaches (a
+            # piece object is linked by several compiles in one process), so
+            # this runs per link, not once per piece.
+            if piece_owner_book is not None:
+                from ..common.tensors.accelerator_backends.llvm_repository_ssa import (
+                    post_repository_kernel_identity as _post_piece_kernel,
+                )
+
+                for function in piece_module.functions.values():
+                    if function.metadata.get("llvm_repository_kernel"):
+                        _post_piece_kernel(function)
+            if piece_owner_book is not None and not any(
+                "accepted_ssa_component" in function.metadata
+                for function in piece_module.functions.values()
+            ):
+                import pickle as _piece_pickle
+
+                piece_body_sha256 = hashlib.sha256(_piece_pickle.dumps(
+                    (piece_module, str(piece.entry), dict(piece.outputs or {})),
+                    protocol=_piece_pickle.HIGHEST_PROTOCOL,
+                )).hexdigest()
+                # Program: advance_pieces calling net, medium and edge with a
+                # tensor_ssa_reference.  Wrong record: the repository
+                # kernels a piece module carries (``binary_double`` ...,
+                # ``llvm_repository_kernel``) were stamped the piece's own,
+                # so the caller's import of the same library kernel met "two
+                # owners".  Rule: a library kernel is the repository's, never
+                # a piece body; only the piece's own functions are stamped.
+                # A kernel's rows are posted in every book it reaches from its
+                # own source record (``post_repository_kernel_identity``), so
+                # this compile's book receives the piece's kernel copies' rows
+                # here ("physical structure lacks SSA identity:
+                # ('unary_double', 278)" otherwise), above.
+                for function in piece_module.functions.values():
+                    if function.metadata.get("llvm_repository_kernel"):
+                        continue
+                    function.metadata["accepted_ssa_component"] = {
+                        "schema": "turing.accepted-ssa-component.v1",
+                        "artifact_sha256": piece_body_sha256,
+                        "linked_piece": str(piece_binding_name),
+                        "identity_book": piece_owner_book,
+                    }
             piece_root = piece_module.functions[str(piece.entry)]
             piece_root.metadata["llvm_piece"] = {
                 "symbol": str(piece.artifact.name),
@@ -69751,6 +70964,11 @@ def _lower_ast_source_to_ssa_impl(
             selected[str(parameter)] = copy.deepcopy(schema)
         return selected
 
+    # A record declared ``template`` takes its span extents from its
+    # constructor's reduction before anything reads the contract's records.
+    extraction_policy = _reduce_record_templates(
+        extraction_policy, inferred_record_schemas,
+    )
     program_abi_receipt = (
         {"records": {}, "bindings": (), "values": ()}
         if extraction_policy is None else
@@ -70319,9 +71537,38 @@ def _lower_ast_source_to_ssa_impl(
             for item in graph.G.graph.get("shell_file_contexts", ())
         ]
         used_shell_contexts: set[int] = set()
+        # Program: ``root(xs: list[float])`` returning ``helper(xs)``, with
+        # ``general_float_glyph_tokens`` installed as authored source for
+        # every program and calling ``math.copysign``.  Wrong record: the
+        # gate read every boundary occurrence in the ingested source, so the
+        # formatter's copysign -- in a definition no recipe called, absent
+        # from the module -- was refused as unmaterialized.  Rule: a boundary
+        # is an execution obligation of a linked function.  Join its owner's
+        # source-span row to the functions' ``authored_function_identity``;
+        # a boundary with no recorded owner row stays an obligation.
+        linked_owner_rows = {
+            tuple(identity_row)
+            for function in module.functions.values()
+            for identity_row in (
+                function.metadata.get("authored_function_identity"),
+            )
+            if identity_row
+        }
         for boundary in extraction_boundaries:
             contract = dict(boundary.get("extraction_contract") or {})
             identity = str(contract.get("identity") or "")
+            # First, before any count is consumed: an unlinked owner's
+            # occurrence must not take a linked occurrence's materialization.
+            owner_row = boundary.get("owner_definition_row")
+            if owner_row is not None and tuple(owner_row) not in linked_owner_rows:
+                boundary_transformations.append({
+                    "source_identity": identity,
+                    "source_rule": contract.get("rule_id"),
+                    "transformation": "owner-definition-not-linked",
+                    "owner_name": boundary.get("owner_name"),
+                    "owner_definition_row": tuple(owner_row),
+                })
+                continue
             if identity and remaining.get(identity, 0) > 0:
                 remaining[identity] -= 1
                 continue

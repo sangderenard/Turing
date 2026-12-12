@@ -609,6 +609,7 @@ PAGE_LIFECYCLE: dict[str, PageLifecycle] = {
     "ssa_deployment_outline": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "static_shape_parameter": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),
     "tensor_elementwise_extent_binding": PageLifecycle(EMISSION, EMISSION, EMISSION),
+    "tensor_declared_input_extent": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "tensor_heap_consumer_nonescape": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),
     "tensor_heap_owner_call_binding": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),
     "tensor_heap_release_binding": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),

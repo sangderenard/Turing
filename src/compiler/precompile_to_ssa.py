@@ -1827,6 +1827,50 @@ def _contract_physical(
     return None
 
 
+def _optional_payload_contract_physical(
+    book: Any, value: Any, *cells: Any,
+) -> tuple[dict[str, Any], Ref] | None:
+    """The physical view of an optional's PAYLOAD read from its contract row.
+
+    Program: ``telemetry[6] = metrics.dt_limit if metrics.dt_limit is not
+    None else 0.0`` (``publish_window``; ``Metrics.dt_limit`` an optional
+    scalar field).  Wrong record: the payload's ``value_type_abi`` row is the
+    union ``NoneType | float``; ``_contract_physical`` rightly posts nothing
+    for a union, so the payload, and the conditional merge built on it, had
+    no storage and the planned region storing the merge refused "index
+    assignment value extent is unknown".  The absent arm is carried by the
+    payload's separate presence value (``optional_presence_value_id``), so
+    the payload itself is only ever the material arm.  Rule: for a value the
+    builder declares an optional payload, a contract row whose arms are the
+    absent arm and exactly one material arm of the value's own dtype posts
+    that arm's storage and rank, DERIVED from the same contract cell.
+    """
+
+    for cell in cells:
+        if not isinstance(cell, Ref) or cell.page not in (
+            CANONICAL_VALUE, INGESTION_VALUE,
+        ):
+            continue
+        contract = book.current_ref(VALUE_TYPE_ABI, cell.row)
+        if contract is None:
+            continue
+        fact = book.page(VALUE_TYPE_ABI).cell(contract.row, contract.column)
+        arms = tuple(getattr(fact, "physical_alternatives", ()))
+        material = tuple(arm for arm in arms if arm.storage != "none")
+        if len(material) != 1 or len(arms) != 2:
+            return None
+        arm = material[0]
+        if str(arm.dtype) != str(value.dtype):
+            return None
+        if arm.storage == "scalar" and tuple(value.shape or ()):
+            return None
+        physical = {"storage": str(arm.storage), "rank": int(arm.rank)}
+        if str(arm.dtype) not in {"", "None", "unknown"}:
+            physical["physical_dtype"] = str(arm.dtype)
+        return physical, contract
+    return None
+
+
 def _runtime_rank_physical(
     book: Any, shape_scope: Any, value: Any,
 ) -> tuple[dict[str, Any], Ref] | None:
@@ -1900,12 +1944,33 @@ def _runtime_rank_physical(
         and str(descriptor.get("dtype")) == str(value.dtype)
     ):
         return None
-    return {"storage": "span", "rank": int(descriptor["rank"])}, cell
+    physical = {"storage": "span", "rank": int(descriptor["rank"])}
+    # Program: ``_energy_time_limit``'s ``metrics.error_channels[ENERGY_J:
+    # ENERGY_J + 1]`` when ``metrics`` is the record ``coerce_metrics``
+    # returned: the slice's shape state is runtime-sized, and every product,
+    # quotient and select built from it posted span/rank with no physical
+    # dtype, so the dynamic cast of ``float(fraction) * energy / safe_power``
+    # had no source width to match its kernel's double input.  Rule: a
+    # runtime extent does not change the element width -- the state's dtype
+    # is posted under the same resolved-width rule as the static branch
+    # (Python's ``int``/``float`` spellings stay unposted).
+    from ..transmogrifier.dtype_layout import resolve
+
+    element = str(descriptor.get("dtype"))
+    layout = resolve(element)
+    if (
+        layout is not None
+        and layout.kind in {"bool", "int", "uint", "float"}
+        and element not in {"opaque_ref", "int", "float"}
+    ):
+        physical["physical_dtype"] = element
+    return physical, cell
 
 
 def _post_planned_region_identities(
     book: Any, scope: str, function: Function, signature_cell: Any,
     graph_cell: Any, shape_scope: Any = None,
+    optional_payload_ids: frozenset[int] = frozenset(),
 ) -> None:
     """The identity cells of one planned region function (plan 100, 4.1
     item 2 and 2.6), posted where ``lower_control_sections_to_ssa``
@@ -1946,6 +2011,20 @@ def _post_planned_region_identities(
             _declared = _contract_physical(
                 book, value, graph_cell(int(value.id)),
             )
+            # Program: publish_window's ``metrics.dt_limit if
+            # metrics.dt_limit is not None else 0.0`` stored by planned
+            # region 6.  Wrong record: the payload formal's contract row is
+            # ``NoneType | float``; ``_contract_physical`` rightly read
+            # nothing, so the region formal had no storage and the store
+            # refused "index assignment value extent is unknown".  Rule: a
+            # formal the presence lowering declared an optional payload
+            # (``optional_presence_value_id``) is the material arm, read by
+            # ``_optional_payload_contract_physical`` exactly as the control
+            # builder reads its payload values.
+            if not _declared and int(value.id) in optional_payload_ids:
+                _declared = _optional_payload_contract_physical(
+                    book, value, graph_cell(int(value.id)),
+                )
             sources = tuple(dict.fromkeys(cell for cell in (
                 signature_cell, graph_cell(int(value.id)),
                 book.latest_ref(CONTROL_VALUE_BINDING, row),
@@ -2084,7 +2163,62 @@ def register_sequence_lowering(
             }
         return value
 
-    for function in lowering.functions:
+    # Program: ``f'value={value}'`` -- ``append_decimal_integer_glyphs``'
+    # append helper calls its own ``__reserve`` helper; both come from this
+    # one lowering.  Wrong record: every helper formal was DERIVED from the
+    # frame's (``caller_scope``) row, while the formal/actual occurrence
+    # names the append helper as the reserve's caller, so the reserve's heap
+    # length cell refused ``missing_unique_span_abi`` (its occurrence actual
+    # was not among its row's causes).  Rule: a helper called by helpers of
+    # this lowering derives each storage formal from the actual those exact
+    # calls pass at its position, in that calling helper's scope; callers
+    # register first.  A helper no sibling calls is the frame's callee.
+    _helper_names = {str(function.name) for function in lowering.functions}
+    _sibling_calls: dict[str, list[tuple[str, Any]]] = {}
+    for _function in lowering.functions:
+        for _block in _function.blocks.values():
+            for _call in _block.instrs:
+                _callee = str((_call.attributes or {}).get("callee") or "")
+                if (
+                    str(_call.op) == "Call" and _callee in _helper_names
+                    and _callee != str(_function.name)
+                ):
+                    _sibling_calls.setdefault(_callee, []).append(
+                        (str(_function.name), _call)
+                    )
+    _ordered: list[Any] = []
+    _placed: set[str] = set()
+
+    def _place(function: Any, visiting: frozenset = frozenset()) -> None:
+        name = str(function.name)
+        if name in _placed or name in visiting:
+            return
+        for caller_name, _call in _sibling_calls.get(name, ()):
+            _place(next(
+                item for item in lowering.functions
+                if str(item.name) == caller_name
+            ), visiting | {name})
+        _placed.add(name)
+        _ordered.append(function)
+
+    for _function in lowering.functions:
+        _place(_function)
+
+    def _formal_caller_rows(function: Any, argument: Any) -> tuple:
+        calls = _sibling_calls.get(str(function.name))
+        if not calls:
+            return ((caller_scope, int(argument.id)),)
+        position = next(
+            index for index, value in enumerate(function.args)
+            if value is argument
+        )
+        return tuple(dict.fromkeys(
+            (caller_name, int(call.args[position].id))
+            for caller_name, call in calls
+            if len(call.args) == len(function.args)
+        ))
+
+    for function in _ordered:
         scope = str(function.name)
         mint_page = book.pages.get("concordance_mint")
         minted_with_edges = {
@@ -2158,24 +2292,35 @@ def register_sequence_lowering(
                 # fields.  Rule: the formal is the same storage, so its
                 # row is DERIVED from the caller's row and carries the
                 # fields that row records; none recorded posts none.
-                _caller_ref = book.latest_ref(
-                    SSA_VALUE, (caller_scope, int(argument.id)),
+                _caller_refs = tuple(
+                    book.latest_ref(SSA_VALUE, caller_row)
+                    for caller_row in _formal_caller_rows(function, argument)
                 )
-                _caller_fact = (
-                    None if _caller_ref is None else
-                    book.page(SSA_VALUE).cell(
-                        _caller_ref.row, _caller_ref.column,
+                _carried_views = {
+                    tuple(sorted({
+                        name: getattr(_caller_fact, name)
+                        for name in (
+                            "physical_dtype", "storage", "rank", "arena",
+                            "device",
+                        )
+                        if isinstance(_caller_fact, SSAValueFact)
+                        and getattr(_caller_fact, name) not in (None, False)
+                    }.items()))
+                    for _caller_fact in (
+                        None if _caller_ref is None else
+                        book.page(SSA_VALUE).cell(
+                            _caller_ref.row, _caller_ref.column,
+                        )
+                        for _caller_ref in _caller_refs
                     )
-                )
-                _carried = {
-                    name: getattr(_caller_fact, name)
-                    for name in (
-                        "physical_dtype", "storage", "rank", "arena",
-                        "device",
-                    )
-                    if isinstance(_caller_fact, SSAValueFact)
-                    and getattr(_caller_fact, name) not in (None, False)
                 }
+                # Every calling row must state one physical view; callers
+                # that disagree carry none, exactly like an unrecorded row.
+                _carried = (
+                    dict(next(iter(_carried_views)))
+                    if len(_carried_views) == 1 and None not in _caller_refs
+                    else {}
+                )
                 # Program: ``[5] * (n % 4 + 1)`` (scratch c_k1).  Wrong
                 # record: a sequence helper's heap column formal is the
                 # arena's ``ptr`` CELL by construction (``_storage_values``),
@@ -2204,7 +2349,7 @@ def register_sequence_lowering(
                     stage=stage,
                     provenance=Derived(tuple(
                         (owner,) if not _carried
-                        else (owner, _caller_ref)
+                        else (owner, *_caller_refs)
                     )),
                     mode=Mode.REVISE,
                 )
@@ -7683,6 +7828,12 @@ class _ControlSSABuilder(TiledObject):
                     "program_abi_parameter": parameter_name,
                 } if parameter_name is not None else {}),
                 **self._posted_physical_accounting(source),
+                # Each row of the tag column is one scalar int64 tag; declared
+                # at birth like the handle and payload columns below, so the
+                # caller and helper occurrences carry one row shape (the
+                # ``attempt_log`` store helper of ``step_with_dt_control_used``
+                # otherwise re-posted its shape edge with none and was refused).
+                "sequence_row_shape": (),
             })
             self.arguments.append(source)
             self.variant_type_tag_columns[key] = source
@@ -7707,11 +7858,27 @@ class _ControlSSABuilder(TiledObject):
                     ] = shared_column
                     payload_columns[identity] = int(shared_column.id)
                     continue
-                if storage == "sequence":
+                if storage in {"sequence", "record", "reference"}:
                     # A heterogeneous table stores a descriptor identity for
                     # an aggregate arm, never the aggregate's Python object
                     # or its inline elements.  The module sequence table owns
                     # the descriptor addressed by this fixed-width handle.
+                    #
+                    # Program: ``attempt_log.append({"dt": ..., "accepted":
+                    # ..., "metrics": metrics, ...})`` in
+                    # ``step_with_dt_control_used`` (``dt_net_medium_edge``,
+                    # ``rollback`` a runtime field).  Wrong record: once
+                    # ``metrics`` carried its Metrics record identity, the
+                    # dict-value column had a ``record`` arm and this refused
+                    # it, though a record is a handle onto its fields'
+                    # storage exactly as a list is onto its sequence.  Rule:
+                    # a record arm is the same fixed-width handle column; the
+                    # row stores the record's resident identity.  Reading a
+                    # record back out of such a column needs a record pool
+                    # and is refused by its reader, not here.  The same dict's
+                    # ``"reasons": tuple(reasons)`` is a ``reference`` arm
+                    # (a handle onto storage the row does not hold inline);
+                    # it takes the same handle column.
                     payload = self.fresh_value(
                         dtype="int64",
                         transform=ROW_COLUMN_PROJECTION,
@@ -7730,12 +7897,26 @@ class _ControlSSABuilder(TiledObject):
                             arm.storage_identity
                         ),
                         "descriptor_handle_column": True,
+                        **({f"{storage}_handle_column": True}
+                           if storage in {"record", "reference"} else {}),
                         "compiler_frame_storage": str(self.function_name),
                         "compiler_frame_sequence_id": int(iterable_id),
                         "compiler_frame_member": (
                             "value_union", int(column_projection), identity,
                         ),
                         **self._posted_physical_accounting(payload),
+                        # Program: the ``attempt_log`` store helper of
+                        # ``step_with_dt_control_used`` (``dt_net_medium_edge``,
+                        # ``rollback`` a runtime field).  Wrong record: a
+                        # handle column's caller occurrence carried no row
+                        # shape while its helper occurrence recorded ``()``,
+                        # so metadata transport re-posted the column's shape
+                        # edge with ``sequence_row_shape`` None and the book
+                        # refused a REVISE with no changed cause.  Rule: each
+                        # row of a handle column is one scalar int64 handle,
+                        # declared at its birth as the value-payload column
+                        # below declares its arm's shape.
+                        "sequence_row_shape": (),
                     })
                     self.arguments.append(payload)
                     self.variant_type_payload_columns[
@@ -8331,8 +8512,28 @@ class _ControlSSABuilder(TiledObject):
                 result.append(handle)
                 continue
             if storage in {"record", "reference"}:
-                # Aggregate arms are expanded by their authoritative
-                # descriptor, never coerced into one logical payload cell.
+                # The record/reference arm's handle column (see
+                # ``_native_type_tag_sequence_column``): the row holding this
+                # record stores its resident identity; every other row's slot
+                # is inactive under the companion tag.
+                handle = self.fresh_value(
+                    dtype="int64", transform=CONTROL_CONST,
+                    operands=(self._canonical_cell(int(value_id)),),
+                )
+                active = source_alternatives == (identity,)
+                self.emit(
+                    Handler.Const, [], handle,
+                    attributes={
+                        "value": int(resident_value_id) if active else 0,
+                        **({"native_record_handle_for": int(value_id)}
+                           if active else {
+                               "native_value_union_inactive_arm": identity,
+                               "native_value_union_source_id": int(value_id),
+                           }),
+                        "native_value_union_alternative": identity,
+                    },
+                )
+                result.append(handle)
                 continue
             payloads = retained.get(identity)
             if payloads is None and source_alternatives == (identity,):
@@ -8377,6 +8578,25 @@ class _ControlSSABuilder(TiledObject):
                 payload = self.external_value(
                     int(resident_value_id), dtype=str(arm.dtype),
                 )
+            if (
+                storage == "scalar"
+                and payload is value
+                and source_alternatives == (identity,)
+                and str(payload.dtype or "unknown") == "unknown"
+                and str(arm.dtype or "unknown") != "unknown"
+                and tuple(payload.shape or ()) == tuple(arm.shape or ())
+            ):
+                # Program: ``attempt_log.append({..., "accepted": not
+                # rejected, ...})`` in ``step_with_dt_control_used``
+                # (``dt_net_medium_edge``, ``rollback`` a runtime field).
+                # Wrong record: the value 366 reached the row store with no
+                # SSA dtype, though the bool arm it selects is sourced from
+                # that very value's class cell, and the store refused
+                # "changes its physical ABI: payload=(None, ())".  Rule: as for
+                # a shared payload slot above, the value's own selected arm
+                # types it; the arm's source cells are the revision's causes.
+                value.dtype = str(arm.dtype)
+                self._revise_value(value, *tuple(arm.source_cells or ()))
             if (
                 str(payload.dtype or "unknown") != str(arm.dtype or "unknown")
                 or tuple(payload.shape or ()) != tuple(arm.shape or ())
@@ -9395,6 +9615,12 @@ class _ControlSSABuilder(TiledObject):
         # id's canonical cell) declares them.  Rule: DERIVED from that row
         # (``_contract_physical``); an id with no contract row posts none.
         _declared = _contract_physical(book, value, *sources)
+        if not _declared and (
+            getattr(self, "source_value_descriptions", {}) or {}
+        ).get(int(value.id), {}).get("optional_presence_value_id") is not None:
+            _declared = _optional_payload_contract_physical(
+                book, value, *sources,
+            )
         if _declared:
             fact = replace(fact, **_declared[0])
             sources = (*sources, _declared[1])
@@ -9902,6 +10128,30 @@ class _ControlSSABuilder(TiledObject):
             int(source_id) for source_id in source_ids
             if merged_names and binding_names.get(int(source_id), set()) - merged_names
         )
+
+    def _entry_presence_arm(
+        self, value_id: Any, expression: ControlExpression,
+    ) -> bool:
+        """An arm value that is its optional field's presence Input.
+
+        Program: ``t = rejected; if t: t = (ctrl.dt_min is not None)`` (the
+        exception hoist's spelling of ``rejected and ctrl.dt_min is not
+        None``).  The arm's value is the ProgramABI presence Input, a
+        function-entry formal: it is read, never defined in the arm.
+        Claiming it as the arm's product would give the formal a second,
+        instruction-less definition.  Rule: lower the presence expression
+        (the formal and its bool physical, as a direct predicate does) and
+        let the carried merge read that formal.
+        """
+
+        if not (
+            expression.op == "optional_presence"
+            and expression.value_id is not None
+            and int(expression.value_id) == int(value_id)
+        ):
+            return False
+        self.lower_control_expression(expression)
+        return True
 
     def _lower_failure_exit(self, block: FailureExitBlock) -> None:
         """Test the native error slot after a failure site's region.
@@ -10698,11 +10948,16 @@ class _ControlSSABuilder(TiledObject):
                 if self.enclosing_loop_states
                 else self.external_value(int(operand_id))
             )
-            if not tuple(source.shape or ()):
+            if not tuple(source.shape or ()) and not self._runtime_span_operand(source):
                 # The rank-0 merge is one ``scalar_item_merge`` row (plan 80
                 # B1.3), no longer a raw ``identity_transition`` revise.
                 self._post_scalar_item_merge(int(value_id), source)
                 return source
+            if not tuple(source.shape or ()):
+                # A runtime-sized span (``_runtime_span_operand``): the item
+                # is its element 0, read here as control lowering's ``item``
+                # reads it, never the span itself.
+                return self._scalar_item_element(source)
         if self.lexical_read_scope is None or not self.enclosing_loop_states:
             return self.external_value(int(value_id))
         feed_row = (
@@ -12770,7 +13025,7 @@ class _ControlSSABuilder(TiledObject):
             return operand_values[0]
         if expression.op == "item":
             source = operand_values[0]
-            if not source.shape:
+            if not source.shape and not self._runtime_span_operand(source):
                 if expression.value_id is not None:
                     source_id = int(expression.value_id)
                     # A rank-0 operand IS the item's value: the merge is one
@@ -12786,22 +13041,7 @@ class _ControlSSABuilder(TiledObject):
                         source_id, int(source.id), "scalar_item_identity",
                     ))
                 return source
-            index = self.constant_value(0, source)
-            address = self.fresh_value(
-                dtype="ptr", transform=ADDRESS, operands=(source, index),
-            )
-            self.emit(
-                Handler.GetElementPtr, [source, index], address,
-                attributes={"binding": "control_scalar_item"},
-            )
-            result = result_override or self.fresh_value(
-                dtype=source.dtype, transform=LOAD, operands=(address,),
-            )
-            self.emit(
-                Handler.Load, [address], result,
-                attributes={"binding": "control_scalar_item"},
-            )
-            return result
+            return self._scalar_item_element(source, result_override)
         handlers = {
             "add": Handler.Add, "sub": Handler.Sub,
             "mul": Handler.Mul, "div": Handler.Div,
@@ -12968,6 +13208,59 @@ class _ControlSSABuilder(TiledObject):
         ):
             return None
         return subject_id
+
+    def _scalar_item_element(
+        self, source: SSAValue, result_override: SSAValue | None = None,
+    ) -> SSAValue:
+        """``source.item()`` of a span: element 0, by GetElementPtr and Load."""
+
+        index = self.constant_value(0, source)
+        address = self.fresh_value(
+            dtype="ptr", transform=ADDRESS, operands=(source, index),
+        )
+        self.emit(
+            Handler.GetElementPtr, [source, index], address,
+            attributes={"binding": "control_scalar_item"},
+        )
+        result = result_override or self.fresh_value(
+            dtype=source.dtype, transform=LOAD, operands=(address,),
+        )
+        self.emit(
+            Handler.Load, [address], result,
+            attributes={"binding": "control_scalar_item"},
+        )
+        return result
+
+    def _runtime_span_operand(self, source: SSAValue) -> bool:
+        """Whether a shapeless operand is a runtime-sized span, by the book.
+
+        Program: ``float(limit.item())`` in ``_energy_time_limit`` when
+        ``metrics`` is the record ``coerce_metrics`` returned.  Wrong record:
+        ``limit`` is a span whose length is known only at run time, so its
+        static shape is ``()`` -- the same spelling as a scalar -- and the
+        item lowering made ``limit.item()`` the span itself; ``float(...)``
+        then became an elementwise cast of the whole span and the result
+        was posted both span and scalar.  Rule: an empty shape is a scalar
+        only when nothing in the book says otherwise: the operand's resolved
+        shape state of rank >= 1, or its posted ``ssa_value`` storage
+        ``span``, makes it a span whose element 0 is the item.
+        """
+
+        from .identity_concordance import (
+            SHAPE_STATE_PAGE, descriptor_from_shape_transformation_state,
+        )
+        book = self._book()
+        state = book.page(SHAPE_STATE_PAGE).latest(
+            (tuple(self.shape_scope), int(source.id))
+        ) if book.pages.get(SHAPE_STATE_PAGE.name) is not None else None
+        if isinstance(state, tuple) and state and state[0] == "resolved":
+            descriptor = descriptor_from_shape_transformation_state(state[1])
+            if descriptor is not None and int(descriptor.get("rank", 0) or 0) > 0:
+                return True
+        cell = book.latest_ref(SSA_VALUE, (self._scope(), int(source.id)))
+        fact = None if cell is None else book.page(SSA_VALUE).cell(cell.row, cell.column)
+        return (isinstance(fact, SSAValueFact) and fact.storage == "span"
+                and type(fact.rank) is int and fact.rank > 0)
 
     def _post_scalar_item_merge(self, item_id: int, source: SSAValue) -> Ref:
         """``scalar_item_merge`` row ``(function scope, item)`` -> the
@@ -14776,85 +15069,112 @@ class _ControlSSABuilder(TiledObject):
         # promoting that view redirected keyed tensor payloads to its scalar
         # key storage. Require either an explicit row-layout contract or the
         # posted physical span of the exact authored parameter.
-        if parameter_owner is not None and (
+        _parameter_rooted = parameter_owner is not None and (
             (column_dtypes and all(
                 dtype not in {None, "", "unknown"} for dtype in column_dtypes
             )) or _proved_span_owner
-        ):
-            members = (
-                *self.sequence_storage_values[value_id],
-                *((status_address,) if status_address is not None else ()),
-                *child_pool_values,
+        )
+        # Program: ``def render(value: int): return f'value={value}'``.
+        # Wrong record: ``decimal_integer_glyph_tokens``' local DYNAMIC
+        # ``result`` list minted its length, capacity, status and heap-owner
+        # cells through ``storage_cell`` with no storage or rank, and only a
+        # parameter-rooted descriptor was ever revised below.  Every proof
+        # chain from a helper formal (``append_decimal_integer_glyphs``'
+        # ``destination`` heap owner) ended on those empty rows, so
+        # ``require_physical_layout`` answered ``missing_unique_span_abi``
+        # and the call adapter refused ``physical-call-formal-unproven``.
+        # Rule: the member storage rule is the descriptor schema's, known at
+        # birth for EVERY sequence; it is posted on each member's row here.
+        # Only the borrowed-parameter ownership view (``program_abi_*``
+        # accounting) stays gated on a parameter-rooted descriptor.
+        members = (
+            *self.sequence_storage_values[value_id],
+            *((status_address,) if status_address is not None else ()),
+            *child_pool_values,
+        )
+        arena_ids = {*descriptor.column_value_ids,
+                     *((descriptor.live_flags_value_id,) if descriptor.live_flags_value_id is not None else ())}
+        # A fixed caller-owned mapping's selected child row borrows the
+        # same parameter's pool. Omitting these exact descriptor members
+        # classified its row arena as private and refused valid capacity.
+        if child_table_pool is not None:
+            arena_ids.update(child_table_pool.column_value_ids)
+            arena_ids.add(child_table_pool.length_value_id)
+            if child_table_pool.status_value_id is not None:
+                arena_ids.add(child_table_pool.status_value_id)
+        # Program: gen_sort.py (``xs: list[int]`` parameter).  Wrong record:
+        # the descriptor members (data arena, length address, capacity,
+        # status address, live flags) were given ProgramABI storage/rank
+        # in accounting only, their rows carrying none.  Rule: post
+        # first, accounting is a view.  A member is a span when the
+        # descriptor schema names it a column/live-flag arena or its
+        # shape is non-empty, else a scalar; the row is revised DERIVED
+        # from the sequence contract cell, the owner's
+        # ``parameter_abi_kind`` cell and the member's own row, and the
+        # accounting is set FROM the posted fact.
+        for member in members:
+            # Program: corpus c372 (``ys = [n, 1]; if n > 0: ys.append(n)``,
+            # then ``short_length(ys)``).  Wrong record: once the member rule
+            # ran for every sequence, a LOCAL sequence's own value (``ys``,
+            # 2) was posted a ``span`` member, while its value ABI says
+            # ``sequence``; the physical view refused the two.  A
+            # parameter-rooted sequence's own value is the borrowed column
+            # the ProgramABI binding names (the incumbent rule below); a
+            # local sequence's own value is its handle, whose storage its own
+            # ABI states.  Rule: the schema member rule does not restate a
+            # local sequence's own value.
+            if not _parameter_rooted and int(member.id) == int(value_id):
+                continue
+            span = int(member.id) in arena_ids or bool(member.shape)
+            _storage = "span" if span else "scalar"
+            # Program: ``for k in d`` over ``d: dict[int, int]`` and
+            # ``for a, b in ps`` over ``ps: list[tuple[int, int]]``.
+            # Wrong record: a member the ProgramABI binding already
+            # posted ``sequence`` (the sequence's own value) or
+            # ``reference`` (a tuple element's cell) was restated
+            # ``span``, and the physical view refused the two.  Rule: a
+            # member whose row already carries one of those kinds keeps
+            # it, with its rank.
+            _rank = 1 if span else 0
+            _prior_cell = self._book().latest_ref(
+                SSA_VALUE, (self._scope(), int(member.id)),
             )
-            arena_ids = {*descriptor.column_value_ids,
-                         *((descriptor.live_flags_value_id,) if descriptor.live_flags_value_id is not None else ())}
-            # A fixed caller-owned mapping's selected child row borrows the
-            # same parameter's pool. Omitting these exact descriptor members
-            # classified its row arena as private and refused valid capacity.
-            if child_table_pool is not None:
-                arena_ids.update(child_table_pool.column_value_ids)
-                arena_ids.add(child_table_pool.length_value_id)
-                if child_table_pool.status_value_id is not None:
-                    arena_ids.add(child_table_pool.status_value_id)
-            # Program: gen_sort.py (``xs: list[int]`` parameter).  Wrong record:
-            # the descriptor members (data arena, length address, capacity,
-            # status address, live flags) were given ProgramABI storage/rank
-            # in accounting only, their rows carrying none.  Rule: post
-            # first, accounting is a view.  A member is a span when the
-            # descriptor schema names it a column/live-flag arena or its
-            # shape is non-empty, else a scalar; the row is revised DERIVED
-            # from the sequence contract cell, the owner's
-            # ``parameter_abi_kind`` cell and the member's own row, and the
-            # accounting is set FROM the posted fact.
-            for member in members:
-                span = int(member.id) in arena_ids or bool(member.shape)
-                _storage = "span" if span else "scalar"
-                # Program: ``for k in d`` over ``d: dict[int, int]`` and
-                # ``for a, b in ps`` over ``ps: list[tuple[int, int]]``.
-                # Wrong record: a member the ProgramABI binding already
-                # posted ``sequence`` (the sequence's own value) or
-                # ``reference`` (a tuple element's cell) was restated
-                # ``span``, and the physical view refused the two.  Rule: a
-                # member whose row already carries one of those kinds keeps
-                # it, with its rank.
-                _rank = 1 if span else 0
-                _prior_cell = self._book().latest_ref(
-                    SSA_VALUE, (self._scope(), int(member.id)),
+            _prior = (
+                None if _prior_cell is None else
+                self._book().page(SSA_VALUE).cell(
+                    _prior_cell.row, _prior_cell.column,
                 )
-                _prior = (
-                    None if _prior_cell is None else
-                    self._book().page(SSA_VALUE).cell(
-                        _prior_cell.row, _prior_cell.column,
-                    )
-                )
-                _prior_storage = getattr(_prior, "storage", None)
-                if (
-                    _prior_storage == "reference"
-                    or (_prior_storage == "sequence"
-                        and int(member.id) == int(value_id))
-                ):
-                    _storage = _prior_storage
-                    if getattr(_prior, "rank", None) is not None:
-                        _rank = int(_prior.rank)
-                _member_cell = self._revise_value(
-                    member,
-                    self._sequence_contract_cell(value_id), _owner_kind,
-                    _data_cell,
-                    stage=self._stage(),
-                    physical={
-                        "storage": _storage,
-                        "rank": _rank,
-                    },
-                )
-                _member_fact = self._book().page(SSA_VALUE).cell(
-                    _member_cell.row, _member_cell.column,
-                )
-                member.accounting = {
-                    **dict(member.accounting or {}),
-                    "program_abi_parameter": str(parameter_owner),
-                    "program_abi_storage": _member_fact.storage,
-                    "program_abi_rank": _member_fact.rank,
-                }
+            )
+            _prior_storage = getattr(_prior, "storage", None)
+            if (
+                _prior_storage == "reference"
+                or (_prior_storage == "sequence"
+                    and int(member.id) == int(value_id))
+            ):
+                _storage = _prior_storage
+                if getattr(_prior, "rank", None) is not None:
+                    _rank = int(_prior.rank)
+            _member_cell = self._revise_value(
+                member,
+                self._sequence_contract_cell(value_id), _owner_kind,
+                _data_cell,
+                stage=self._stage(),
+                physical={
+                    "storage": _storage,
+                    "rank": _rank,
+                },
+            )
+            _member_fact = self._book().page(SSA_VALUE).cell(
+                _member_cell.row, _member_cell.column,
+            )
+            if not _parameter_rooted:
+                continue
+            member.accounting = {
+                **dict(member.accounting or {}),
+                "program_abi_parameter": str(parameter_owner),
+                "program_abi_storage": _member_fact.storage,
+                "program_abi_rank": _member_fact.rank,
+            }
         from .source_sequence_lifetime import publish_sequence_lifetime
         publish_sequence_lifetime(
             self, descriptor, parameter_kind=_owner_kind,
@@ -21038,6 +21358,56 @@ class _ControlSSABuilder(TiledObject):
         receiver_fact = book.page(SSA_VALUE).cell(
             receiver_ssa_cell.row, receiver_ssa_cell.column
         )
+        # Program: ``ok, metrics = advance(state, dt); metrics =
+        # coerce_metrics(metrics); int(metrics.pub_exchange_time.shape[0])``
+        # (dt_controller.step_with_dt_control_used) with the participant
+        # count a runtime extent.  Wrong record: the receiver is a field of a
+        # call's record result, which call-result settlement binds later; at
+        # this first demand it is the stand-in minted from absence, with no
+        # storage or rank, although its own canonical identity carries the
+        # record contract's singleton VALUE_TYPE_ABI (span float64 rank 1,
+        # dynamic).  The read refused "lacks physical receiver/result proof".
+        # Rule, as the parameter seed does for a widthless formal: the
+        # stand-in's ssa_value row is revised from that exact singleton ABI
+        # (``_contract_physical``), DERIVED from its canonical cell and the
+        # ABI cell; anything but one span view posts nothing and still refuses.
+        if (
+            isinstance(receiver_fact, SSAValueFact)
+            and receiver_fact.storage is None
+            and self._is_stand_in(receiver_id)
+        ):
+            receiver_canonical = self._canonical_cell(receiver_id)
+            receiver_abi_cell = (
+                None if receiver_canonical is None
+                else book.current_ref(VALUE_TYPE_ABI, receiver_canonical.row)
+            )
+            receiver_arms = tuple(getattr(
+                None if receiver_abi_cell is None else book.page(
+                    VALUE_TYPE_ABI
+                ).cell(receiver_abi_cell.row, receiver_abi_cell.column),
+                "physical_alternatives", (),
+            ))
+            if (
+                len(receiver_arms) == 1
+                and receiver_arms[0].storage == "span"
+                and str(receiver_arms[0].dtype) not in {"", "None", "unknown"}
+                and str(receiver.dtype or "unknown") in {
+                    "", "None", "unknown", str(receiver_arms[0].dtype),
+                }
+            ):
+                receiver.dtype = str(receiver_arms[0].dtype)
+                receiver_physical = _contract_physical(
+                    book, receiver, receiver_canonical,
+                )
+                if receiver_physical is not None:
+                    receiver_ssa_cell = self._revise_value(
+                        receiver, receiver_canonical, receiver_physical[1],
+                        *tuple(receiver_arms[0].source_cells),
+                        physical=receiver_physical[0],
+                    )
+                    receiver_fact = book.page(SSA_VALUE).cell(
+                        receiver_ssa_cell.row, receiver_ssa_cell.column
+                    )
         result_abi_cell = book.latest_ref(VALUE_TYPE_ABI, row)
         result_abi = (
             book.page(VALUE_TYPE_ABI).cell(result_abi_cell.row, result_abi_cell.column)
@@ -21414,6 +21784,8 @@ class _ControlSSABuilder(TiledObject):
             failure_exits[guard_key] = []
         self.lower(conditional.body, path=f"{path}.body")
         for value_id, expression in conditional.body_value_expressions:
+            if self._entry_presence_arm(value_id, expression):
+                continue
             # Bind the reducer's exact arm identity. ``result_override``
             # prevents the expression lowerer from minting a parallel value;
             # ``lower_control_expression`` posts the operand-derived binding.
@@ -21545,6 +21917,8 @@ class _ControlSSABuilder(TiledObject):
         if conditional.orelse is not None:
             self.lower(conditional.orelse, path=f"{path}.orelse")
         for value_id, expression in conditional.orelse_value_expressions:
+            if self._entry_presence_arm(value_id, expression):
+                continue
             result = self.produced_value(
                 int(value_id), claim_provisional_definition=True,
                 cause=(conditional_cell,),
@@ -21684,7 +22058,45 @@ class _ControlSSABuilder(TiledObject):
             ):
                 merged.shape = tuple(true_value.shape)
                 merged.device = true_value.device
-            self._revise_value(merged, true_value, false_value)
+            # Program: ``state.pub_dt_courant[i] = dt / m_dt_limit if
+            # m_dt_limit > 0.0 else 0.0`` (``advance_pieces``).  Wrong
+            # record: both arms' rows state the scalar float64 rank-0 view,
+            # but the merge row was revised with KEEP_PHYSICAL and carried
+            # none, so the planned region storing it could not prove its
+            # extent ("index assignment value extent is unknown").  Rule: a
+            # conditional merge whose arms state ONE physical view (storage,
+            # rank, physical dtype) of the merge's own dtype and shape is that
+            # view, DERIVED from both arm cells; arms that disagree post none.
+            _arm_facts = tuple(
+                self._book().page(SSA_VALUE).latest(
+                    (self._scope(), int(arm.id))
+                )
+                for arm in (true_value, false_value)
+            )
+            _merge_physical = KEEP_PHYSICAL
+            if all(isinstance(fact, SSAValueFact) for fact in _arm_facts):
+                _views = {
+                    (fact.storage, fact.rank, fact.physical_dtype,
+                     str(fact.dtype), tuple(fact.shape or ()))
+                    for fact in _arm_facts
+                }
+                if len(_views) == 1:
+                    _storage, _rank, _physical_dtype, _dtype, _shape = next(
+                        iter(_views)
+                    )
+                    if (
+                        _storage is not None and _rank is not None
+                        and _dtype == str(merged.dtype)
+                        and _shape == tuple(merged.shape or ())
+                    ):
+                        _merge_physical = {
+                            "storage": _storage, "rank": int(_rank),
+                            **({"physical_dtype": _physical_dtype}
+                               if _physical_dtype is not None else {}),
+                        }
+            self._revise_value(
+                merged, true_value, false_value, physical=_merge_physical,
+            )
             self.emit(
                 Handler.Phi, [true_value, false_value], merged,
                 attributes={
@@ -34322,6 +34734,14 @@ def lower_control_sections_to_ssa(
             _post_planned_region_identities(
                 _book(), str(tensor_shape_concordance_scope), region_function,
                 signature_cell, _graph_cell, shape_scope=shape_scope,
+                optional_payload_ids=frozenset(
+                    int(value_id)
+                    for value_id, description in (
+                        source_value_descriptions or {}
+                    ).items()
+                    if description.get("optional_presence_value_id")
+                    is not None
+                ),
             )
             _concord_region_feed_consumers(
                 lexical_read_scope, tensor_shape_concordance_scope,

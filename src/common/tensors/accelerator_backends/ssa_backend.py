@@ -1393,6 +1393,7 @@ for _operation in (
     "asin", "acos", "atan", "sinh", "cosh", "asinh", "acosh", "atanh", "sign",
     "less", "less_equal", "greater", "greater_equal", "equal", "not_equal",
     "maximum", "minimum", "logical_and", "logical_or", "atan2",
+    "copysign",
 ):
     setattr(SSATensorOperations, f"{_operation}_", _operator_hook(_operation))
 

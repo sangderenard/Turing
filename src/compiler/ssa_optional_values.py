@@ -818,9 +818,11 @@ def lower_optional_scalar_returns(module: Any) -> tuple[dict[str, Any], ...]:
                             edge_instructions.append(Instr(
                                 "Const", [], payload,
                                 attributes={
-                                    "value": (
-                                        False if dtype.casefold() == "bool" else 0
-                                    ),
+                                    # The zero of the payload's own dtype
+                                    # kind (a float payload holds 0.0; an
+                                    # int literal typed float64 is refused
+                                    # by the constant materialization audit).
+                                    "value": _inactive_payload_zero(dtype),
                                     "optional_inactive_payload": True,
                                 },
                             ))
@@ -1567,10 +1569,7 @@ def lower_optional_scalar_arguments(module: Any) -> tuple[dict[str, Any], ...]:
                         accounting={"optional_inactive_payload": True},
                     )
                     inserted.append(Instr("Const", [], payload, attributes={
-                        "value": (
-                            False if str(formal.dtype).casefold() == "bool"
-                            else 0
-                        ),
+                        "value": _inactive_payload_zero(formal.dtype),
                         "optional_inactive_payload": True,
                     }))
                     call.args[index] = payload
@@ -1637,3 +1636,14 @@ def lower_optional_scalar_arguments(module: Any) -> tuple[dict[str, Any], ...]:
 
 
 __all__ = ["lower_optional_scalar_arguments", "lower_optional_scalar_returns"]
+
+
+def _inactive_payload_zero(dtype):
+    """The literal an absent optional payload stands on: its dtype's zero."""
+    from ..transmogrifier.dtype_layout import resolve
+    layout = resolve(str(dtype))
+    if str(dtype).casefold() == "bool" or (layout is not None and layout.kind == "bool"):
+        return False
+    if layout is not None and layout.kind == "float":
+        return 0.0
+    return 0

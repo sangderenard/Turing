@@ -46,6 +46,9 @@ _BINARY: dict[str, str] = {
     ),
     "Pow": "{out} = call double @llvm.pow.f64(double {0}, double {1})",
     "Atan2": "{out} = call double @atan2(double {0}, double {1})",
+    # ``math.copysign``: exact, the IEEE sign-bit operation (-0.0 keeps
+    # its sign), so the intrinsic is the operation itself.
+    "Copysign": "{out} = call double @llvm.copysign.f64(double {0}, double {1})",
     "FloorDiv": (
         "{out}.q = fdiv double {0}, {1}\n"
         "{out} = call double @llvm.floor.f64(double {out}.q)"
@@ -179,6 +182,7 @@ _FUSED_BINARY: dict[str, str] = {
         "{out} = uitofp i1 {out}.c to double"
     ),
     "ATAN2": "{out} = call double @atan2(double {0}, double {1})",
+    "COPYSIGN": "{out} = call double @llvm.copysign.f64(double {0}, double {1})",
     "LOGICAL_OR": (
         "{out}.a = fcmp une double {0}, 0.0\n"
         "{out}.b = fcmp une double {1}, 0.0\n"
@@ -370,6 +374,7 @@ _TENSOR: dict[str, str] = {
     "logical_and": "binary_double",
     "logical_or": "binary_double",
     "atan2": "binary_double",
+    "copysign": "binary_double",
     "add_scalar": "binary_scalar_double",
     "abs": "unary_double",
     "neg": "unary_double",
@@ -7725,9 +7730,21 @@ def _emit_repository_call_module(
     # symbol under the root's row, from its origin row, the call
     # instructions that name it and every unit whose text calls it.
     kernel_texts = {**declarations, **definitions}
+    # A linked piece's owner is the book recorded on its root at link time
+    # (``accepted_ssa_component``); its text is cited from that book.
+    from .frame_identity_book import _frame_owner_book as _piece_owner_book
+
+    piece_owners = {
+        str(function.metadata["llvm_piece"]["symbol"]): _piece_owner_book(function)
+        for function in module.functions.values()
+        if (function.metadata.get("llvm_piece") or {}).get("symbol")
+        and function.metadata.get("accepted_ssa_component")
+    }
     piece_cells = {
         piece_symbol: piece_source_cell(
             emission, entry_name, piece_symbol, piece_ir, stage=EMISSION_LLVM,
+            owner_book=piece_owners.get(piece_symbol, (None, None))[0],
+            artifact_sha256=piece_owners.get(piece_symbol, (None, None))[1],
         )
         for piece_symbol, piece_ir in linked_pieces.items()
     } if emission is not None else {}

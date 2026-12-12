@@ -109,6 +109,38 @@ def _declared_piece_signature_definition(name: str, piece: Any) -> ast.FunctionD
                     left=ast.Name(id=formal, ctx=ast.Load()), op=ast.Mult(),
                     right=nan(),
                 )
+            # Program: ``o_n_next, o_dt_limit, o_max_vel, = step_0(d, dt,
+            # n)`` (the dt system's ``advance_pieces``; every formal is a
+            # (64,) span the piece reads).  Wrong record: the declaration
+            # read only the first formal at each result's shape (``d *
+            # nan``), so ``dt`` and ``n`` were unused formals of the
+            # declaration; the call's planned bindings carried ``d`` alone,
+            # and the caller's ``parameter_names`` dropped ``dt`` (formal
+            # parity: "3 formals but only 2 named").  The piece's ABI reads
+            # every argument (``buffer_order`` holds every argument id).
+            # Rule: the declaration form is ``declare_external``'s -- NaN
+            # poison of EVERY formal -- added to each result at that
+            # result's own declared shape: a formal declared at the result's
+            # shape, or at rank 0, contributes ``formal * nan`` (broadcast
+            # preserves the result's shape); the result's dtype and shape
+            # are unchanged.  A ``constant_outputs`` entry stays its literal.
+            result_shape = shapes[value_id]
+            first = (
+                None if not isinstance(value, ast.BinOp)
+                else getattr(value.left, "id", None)
+            )
+            for formal_name, formal_id in zip(argument_names, argument_ids):
+                if formal_name == first:
+                    continue
+                if shapes.get(formal_id) not in {result_shape, ()}:
+                    continue
+                value = ast.BinOp(
+                    left=value, op=ast.Add(),
+                    right=ast.BinOp(
+                        left=ast.Name(id=formal_name, ctx=ast.Load()),
+                        op=ast.Mult(), right=nan(),
+                    ),
+                )
         body.append(ast.Assign(
             targets=[ast.Name(id=output, ctx=ast.Store())], value=value,
         ))

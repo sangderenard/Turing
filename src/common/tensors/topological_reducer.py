@@ -5225,6 +5225,14 @@ def _link_integer_glyph_formatter_calls(
             "prefixed_lower_hex_integer_glyph_tokens"
         )
     ), None)
+    float_formatter_entry = next((
+        entry
+        for entry in function_table
+        if str(entry.qualified_name) == (
+            "src.compiler.glyph_sequence_format."
+            "general_float_glyph_tokens"
+        )
+    ), None)
     rewritten_components = list(components)
     for ordinal, component in enumerate(components):
         if (
@@ -5309,8 +5317,53 @@ def _link_integer_glyph_formatter_calls(
             and integer_value
             and integer_formatter_entry is not None
         )
-        if not typed_integer_format:
+        # Program: ``print(f"... first at dt={float(x.item()):.6g}")``
+        # (dt_controller ``run_superstep``) and ``f"advanced={v:.17g}"``.
+        # Wrong record: only int operands had an authored formatter, so a
+        # formatted float component had no producer and materialization
+        # refused "formatted glyph component has no resident producer".
+        # Rule: a concorded ``float`` operand with exactly a ``.<digits>g``
+        # spec and no conversion calls the authored general formatter with
+        # that precision; every other float spec keeps the refusal.
+        float_precision = None
+        if (
+            not typed_integer_format
+            and component.projection_kind == "scalar"
+            and value_class_identity in {"float", "builtins.float"}
+            and component.conversion == -1
+            and float_formatter_entry is not None
+            and format_tokens is not None
+            and len(format_tokens) >= 3
+            and format_tokens[0] == int(string_token("."))
+            and format_tokens[-1] == int(string_token("g"))
+        ):
+            digit_values = {
+                int(string_token(str(digit))): digit for digit in range(10)
+            }
+            precision_tokens = format_tokens[1:-1]
+            if all(int(token) in digit_values for token in precision_tokens):
+                float_precision = 0
+                for token in precision_tokens:
+                    float_precision = float_precision * 10 + digit_values[int(token)]
+                # Python's ``.0g`` is one significant digit.
+                float_precision = max(1, float_precision)
+        if not typed_integer_format and float_precision is None:
             continue
+        formatter_arguments = ((int(component.operand_value_id), "arg:0"),)
+        if float_precision is not None:
+            integer_formatter_entry = float_formatter_entry
+            integer_formatter_name = "general_float_glyph_tokens"
+            precision_id = new_node(
+                "Constant",
+                repr(int(float_precision)),
+                attributes={"value": int(float_precision)},
+                source_cell=tuple(dict.fromkeys(filter(None, (
+                    glyph_cell, value_class_cell, format_spec_cell,
+                )))),
+            )
+            formatter_arguments = (
+                *formatter_arguments, (int(precision_id), "arg:1"),
+            )
         call_id = new_node(
             "Call",
             str(integer_formatter_name),
@@ -5328,7 +5381,7 @@ def _link_integer_glyph_formatter_calls(
                 "sequence_column_dtypes": ("int64",),
                 "source_glyph_component": (row, int(ordinal)),
             },
-            parents=((int(component.operand_value_id), "arg:0"),),
+            parents=formatter_arguments,
             source_cell=tuple(dict.fromkeys(filter(None, (
                 glyph_cell,
                 value_class_cell,
@@ -6205,6 +6258,69 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
                         )
                         changed = True
             continue
+        node_attributes = data.get("attributes") or {}
+        node_operation = str(
+            node_attributes.get("tensor_operation")
+            or node_attributes.get("tensor")
+            or node_attributes.get("tensor_candidate")
+            or data.get("op") or data.get("type") or ""
+        ).casefold()
+        if node_operation == "cast_like" and not conditional_phi:
+            # Program: ``total_out = _restore_type(total, ref_dt)`` in
+            # ``run_superstep`` (the catalogued ``cast_like`` identity: value
+            # ``$arg0``, reference ``$arg1``).  Wrong record: the result had a
+            # descriptor (the value's extents, the reference's dtype) but no
+            # class, so it had no VALUE_TYPE_ABI and no storage;
+            # ``run_superstep`` returned classless ``advanced``/``dt_next``
+            # and ``publish_window``'s stores of them refused "index
+            # assignment value extent is unknown".  Rule: a ``cast_like``
+            # result has its REFERENCE's class (a float reference gives a
+            # float, a tensor reference an AbstractTensor), DERIVED from the
+            # node's cell and the reference's class cell.
+            cast_value_id = int(data.get("value_id", node_id))
+            if page.latest((scope, cast_value_id)) is None:
+                cast_parents = tuple(
+                    (int(parent), str(role))
+                    for parent, role in data.get("parents") or ()
+                    if str(role) not in {"callee", "func", "definition"}
+                    and int(parent) in target
+                )
+                # ``$arg0`` is the catalogue's spelling of the same first
+                # (value) argument; without it a catalogue-spelled cast_like
+                # counted both parents as references and assigned no class.
+                cast_value_roles = {
+                    "operand", "value", "base", "self", "receiver", "arg:0", "arg0",
+                    "$arg0",
+                }
+                cast_references = tuple(
+                    parent for parent, role in cast_parents
+                    if role.casefold() not in cast_value_roles
+                )
+                if len(cast_references) == 1 and len(cast_parents) == 2:
+                    reference_value = int(
+                        target.nodes[cast_references[0]].get(
+                            "value_id", cast_references[0],
+                        )
+                    )
+                    reference_cell = book.latest_ref(
+                        SOURCE_VALUE_CLASS, (scope, reference_value),
+                    )
+                    if reference_cell is not None:
+                        reference_fact = page.cell(
+                            reference_cell.row, reference_cell.column,
+                        )
+                        _concord_source_value_class(
+                            scope, cast_value_id, str(reference_fact[0]),
+                            precision_limbs=int(reference_fact[1]),
+                            source="cast_like reference class",
+                            provenance=_Derived(tuple(dict.fromkeys(
+                                cell for cell in (
+                                    node_identity_cell(graph, int(node_id)),
+                                    reference_cell,
+                                ) if cell is not None
+                            ))),
+                        )
+                        changed = True
         method_class = _abstract_tensor_method_result_class(
             graph, int(node_id), data, scope, page,
         )
@@ -10558,6 +10674,17 @@ def _normalize_lexical_values(
                     f"value={int(merged_id)} recorded={incumbent!r}"
                 )
             return incumbent_cell
+        # Program: ``t = (a, b); if flag: t = (b, a)`` then ``t[0] + t[1]``.
+        # Wrong record: each member Phi named the TEST value as its
+        # conditional while the statement's merge names the ``if`` itself,
+        # so the conditional (which collects its Phis by that id) never
+        # carried the members: ``t[0]`` became a function input
+        # ("carried-name-arm-missing").  Rule: a member Phi belongs to the
+        # conditional its merge belongs to; an expression-form merge (no
+        # statement id) keeps its test.
+        conditional_id = (
+            graph.G.nodes[int(merged_id)].get("attributes") or {}
+        ).get("source_conditional_id", int(test_id))
         members = []
         for index, (body_member, else_member) in enumerate(zip(
             body_layout.members, else_layout.members,
@@ -10575,7 +10702,7 @@ def _normalize_lexical_values(
                 member_id = new_node(
                     "Phi", f"aggregate member {index}",
                     attributes={
-                        "source_conditional_id": int(test_id),
+                        "source_conditional_id": int(conditional_id),
                         "aggregate_parent_value_id": int(merged_id),
                         "aggregate_index": int(index),
                     },
@@ -18631,11 +18758,21 @@ def _normalize_lexical_values(
                 # (one row) and ``active[2] = 5`` faulted out of range.
                 # Rule: an annotation declares the binding's kind; the
                 # replication that produced the value stays its producer.
+                # Program: ``floor_reasons: tuple[str, ...] = ()`` then
+                # ``floor_reasons = tuple(reasons)`` (dt_controller's
+                # ``step_with_dt_control_used``).  Wrong record: the
+                # annotation replaced the conversion's
+                # ``aggregate_materialization`` producer, so no snapshot
+                # copied ``reasons``' rows into the tuple and the branch
+                # copied an arena nothing wrote.  Same rule: a conversion
+                # stays its producer.
                 aggregate_attributes.update({
                     "producer_kind": (
-                        "sequence_replication"
-                        if aggregate_attributes.get("producer_kind")
-                        == "sequence_replication"
+                        aggregate_attributes["producer_kind"]
+                        if aggregate_attributes.get("producer_kind") in {
+                            "sequence_replication",
+                            "aggregate_materialization",
+                        }
                         else "annotated_aggregate_binding"
                     ),
                     "aggregate_kind": aggregate_kind,

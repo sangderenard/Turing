@@ -547,6 +547,10 @@ def _floored_integer_helper(op: str, operands) -> str:
 #: identically zero -- a plausible number, silently wrong, which is worse
 #: than refusing to emit.
 _TERNARY = {"fma": "fma"}
+#: Two-operand <math.h> functions an SSA opcode names exactly, keyed
+#: casefolded.  ``math.copysign`` is C99 ``copysign``: the IEEE sign-bit
+#: operation, so a -0.0 second operand gives the negative result, as Python.
+_BINARY_MATH = {"copysign": "copysign"}
 _UNARY = {
     "Abs": "fabs", "Sqrt": "sqrt", "Neg": None,
     "Tanh": "tanh",
@@ -776,6 +780,8 @@ def emit_ssa_function_to_c(
             )
         elif op in _BINARY and len(args) == 2:
             rendered = f"({args[0]} {_BINARY[op]} {args[1]})"
+        elif op.casefold() in _BINARY_MATH and len(args) == 2:
+            rendered = f"{_BINARY_MATH[op.casefold()]}({args[0]}, {args[1]})"
         elif op in _FLOORED and len(args) == 2:
             # This lane is all-double, so only the floating spelling can
             # apply; the floored correction is the same one either way.
@@ -1066,6 +1072,7 @@ def supported_scalar_operations() -> frozenset[str]:
         | set(_UNARY)
         | set(_C_COMPARISONS)
         | set(_TERNARY)
+        | {"Copysign"}
         | {
             "Cast", "CastLike", "cast_like", "Select", "Not", "LNot",
             "SExt", "ZExt", "Trunc", "UiToFp", "SiToFp", "FpToSi", "BitCast",
@@ -2484,7 +2491,9 @@ def emit_ssa_module_to_c(
         ArtifactEmission, emission_book, emission_recorder,
         imported_kernel_scope, kernel_callers, post_artifact_part,
         post_api_contract, post_program_abi_field_slots, value_cell,
+        linked_piece_text_sources as _linked_piece_text_sources,
     )
+    from .frame_identity_book import _frame_owner_book as _piece_owner_book
 
     from .work_contract import active_contract
     if deployment_cores is not None and (not isinstance(deployment_cores, int) or isinstance(deployment_cores, bool) or deployment_cores < 1):
@@ -4742,6 +4751,12 @@ def emit_ssa_module_to_c(
                 )
             elif op == "Pow" and len(elements) == 2 and not integral:
                 expression = f"pow({elements[0]}, {elements[1]})"
+            elif (op.casefold() in _BINARY_MATH and len(elements) == 2
+                  and not integral):
+                expression = (
+                    f"{_BINARY_MATH[op.casefold()]}"
+                    f"({elements[0]}, {elements[1]})"
+                )
             elif op in {"where", "Select"} and len(elements) == 3:
                 # A kept selection (its Boolean mask is not a double
                 # kernel's operand, rule of 2026-11-18) is one select per
@@ -8651,6 +8666,12 @@ def emit_ssa_module_to_c(
                         f"const double t{result_id} = "
                         f"fma({args[0]}, {args[1]}, {args[2]});"
                     )
+                elif op.casefold() in _BINARY_MATH and len(args) == 2:
+                    declared_storage_type = "double"
+                    declared = (
+                        f"const double t{result_id} = "
+                        f"{_BINARY_MATH[op.casefold()]}({args[0]}, {args[1]});"
+                    )
                 elif op in _BINARY and len(args) == 2:
                     integral = all(map(is_integer, instruction.args))
                     kind = _scalar_c_type(instruction.res.dtype)
@@ -9919,8 +9940,24 @@ def emit_ssa_module_to_c(
             else ArtifactEmission(
                 emission, Backend.C_MODULE, module_text, buffer_order_cell,
                 api_contract=api_contract_cell,
-                piece_sources={str(section.piece['symbol']): (section.receipt,)
-                               for section in (native_sections or {}).values()},
+                # A linked LLVM piece's text derives from its build book's
+                # MODULE_TEXT row (``linked_piece_text_sources``), as the
+                # LLVM lane's PIECE_FILE does; a C-shell section's from its
+                # section receipt.
+                piece_sources={
+                    **{
+                        str(record["symbol"]): _linked_piece_text_sources(
+                            emission, str(record["symbol"]),
+                            str(record["llvm_ir"]), *_piece_owner_book(function),
+                        )
+                        for function in module.functions.values()
+                        for record in (function.metadata.get("llvm_piece") or {},)
+                        if record.get("symbol") and record.get("llvm_ir")
+                        and function.metadata.get("accepted_ssa_component")
+                    },
+                    **{str(section.piece['symbol']): (section.receipt,)
+                       for section in (native_sections or {}).values()},
+                },
             )
         ),
     )

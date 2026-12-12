@@ -161,6 +161,11 @@ class NumPyTensorOperations(AbstractTensor):
         other = other.data if isinstance(other, AbstractTensor) else other
         return np.arctan2(self.data, other)
 
+    def copysign_(self, other):
+        import numpy as np
+        other = other.data if isinstance(other, AbstractTensor) else other
+        return np.copysign(self.data, other)
+
     def complex_(self, imag):
         import numpy as np
         imag = imag.data if isinstance(imag, AbstractTensor) else imag

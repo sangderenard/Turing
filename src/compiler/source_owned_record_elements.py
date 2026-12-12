@@ -51,6 +51,18 @@ def publish_field_sequence_elements(tree):
             if container is not list or not any(element is t for t in (int, float, bool, str)):
                 continue
             owner_span = post_source_span(owner, owner)
+            # Program: ``step(metrics: Metrics, ...)`` with ``Metrics`` (its
+            # ``unresolved_report: list[str]``) read by reference from
+            # ``dt_scaler``.  Wrong record: the reference ClassDef carries its
+            # own module's identity, not ``_python_source_identity``, so it
+            # was admitted here with THIS tree's module cell and rebound
+            # census; the final concordance then refused the binding ("field
+            # sequence annotation binding is unproven": module row
+            # ``<string:...>`` vs ``dt_scaler``).  Rule: a field's annotation
+            # names resolve in the class's own module; only a class this
+            # submitted module defines is admitted here.
+            if owner_span is not None and owner_span.row[0] != module.row[0]:
+                continue
             field = None if owner_span is None else book.latest_ref(
                 CLASS_FIELD_DECLARATION, (*owner_span.row[:2], statement.target.id))
             if field is None:
