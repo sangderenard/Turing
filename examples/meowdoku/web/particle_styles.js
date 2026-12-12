@@ -158,15 +158,26 @@ export const OIT_FRAG_WRITE = `
         FragColor = vec4(srgb, alpha);
         oitTau = vec4(0.0);
     }`;
+// Every declaration of the colour output, with or without its location 0 qualifier.
+const FRAG_COLOR_DECL = /(?:layout\s*\(\s*location\s*=\s*0\s*\)\s*)?\bout\s+vec4\s+FragColor\s*;/g;
+const PP_NEST = /^[ \t]*#[ \t]*(if|ifdef|ifndef|endif)\b.*$/gm;
 // -> the fragment source with the OIT outputs added (the original colour write is kept, unchanged, for uOit = false);
-// throws an Error naming what the source did not have.
+// throws an Error naming what the source did not have.  The shader may declare FragColor in both branches of an #ifdef (the
+// scene shader does, under PLUCK_SECONDARY_FIELD): every declaration gets location 0 (two outputs need explicit locations), and
+// oitTau and uOit go after the #endif that closes the last declaration's block, so an inactive branch cannot swallow them.
 export function extendForOit(frag) {
-  const out = /\bout\s+vec4\s+FragColor\s*;/.exec(frag);
-  if (!out) throw new Error("the fragment shader has no `out vec4 FragColor;`");
+  const decls = [...frag.matchAll(FRAG_COLOR_DECL)];
+  if (!decls.length) throw new Error("the fragment shader has no `out vec4 FragColor;`");
+  const last = decls[decls.length - 1];
   const write = /FragColor\s*=\s*vec4\s*\(\s*srgb\s*,\s*alpha\s*\)\s*;/.exec(frag);
-  if (!write || write.index < out.index) throw new Error("the fragment shader's final colour write was not found");
-  return frag.slice(0, out.index) + "layout(location = 0) out vec4 FragColor;\nlayout(location = 1) out vec4 oitTau;\nuniform bool uOit;"
-    + frag.slice(out.index + out[0].length, write.index) + OIT_FRAG_WRITE.trim() + frag.slice(write.index + write[0].length);
+  if (!write || write.index < last.index) throw new Error("the fragment shader's final colour write was not found");
+  let at = last.index + last[0].length, depth = 0;
+  for (const m of frag.slice(0, last.index).matchAll(PP_NEST)) depth += m[1] === "endif" ? -1 : 1;
+  const ends = new RegExp(PP_NEST.source, "gm"); ends.lastIndex = at;
+  for (let m; depth > 0 && (m = ends.exec(frag));) { depth += m[1] === "endif" ? -1 : 1; at = m.index + m[0].length; }
+  if (depth !== 0 || at > write.index) throw new Error("the fragment shader's FragColor declaration is not outside its #if blocks before the colour write");
+  return frag.slice(0, at).replace(FRAG_COLOR_DECL, "layout(location = 0) out vec4 FragColor;") + "\nlayout(location = 1) out vec4 oitTau;\nuniform bool uOit;"
+    + frag.slice(at, write.index) + OIT_FRAG_WRITE.trim() + frag.slice(write.index + write[0].length);
 }
 
 // ---------------------------------------------------------------- colour source (pure)

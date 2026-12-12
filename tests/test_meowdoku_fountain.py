@@ -1098,6 +1098,14 @@ assert.match(ext, /layout\(location = 0\) out vec4 FragColor;/); assert.match(ex
 assert.match(ext, /else \{\s*FragColor = vec4\(srgb, alpha\);/); assert.match(ext, /-log\(1\.0 - oa\)/);
 assert.throws(() => P.extendForOit('void main() {}'), /FragColor/);
 assert.throws(() => P.extendForOit('out vec4 FragColor;\nvoid main() {}'), /colour write/);
+// FragColor declared in both branches of an #ifdef (the scene shader, PLUCK_SECONDARY_FIELD): the new declarations go after the
+// #endif, never into a branch that may be inactive, and the #else declaration gets its location too
+const branched = 'precision highp float;\n#ifdef SECOND\nlayout(location = 0) out vec4 FragColor;\nlayout(location = 1) out uvec2 R;\n#else\nout vec4 FragColor;\n#endif\nvoid main() {\n    vec3 srgb = vec3(1.0); float alpha = 0.5;\n    FragColor = vec4(srgb, alpha);\n}\n';
+const bext = P.extendForOit(branched);
+assert.ok(bext.indexOf('uniform bool uOit;') > bext.indexOf('#endif') && bext.indexOf('out vec4 oitTau;') > bext.indexOf('#endif'));
+assert.match(bext, /#else\nlayout\(location = 0\) out vec4 FragColor;\n#endif/);
+assert.equal((bext.match(/uniform bool uOit;/g) || []).length, 1);
+assert.throws(() => P.extendForOit('#ifdef A\nout vec4 FragColor;\nvoid main() {\n    FragColor = vec4(srgb, alpha);\n}\n#endif\n'), /#if blocks/);
 // the depth formats a blit may need are all named
 for (const f of P.OIT_DEPTH_ORDER) assert.ok(P.OIT_DEPTH_FORMATS[f].internal && P.OIT_DEPTH_FORMATS[f].attach);
 console.log('ok');
