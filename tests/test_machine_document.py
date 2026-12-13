@@ -79,6 +79,11 @@ def _bench():
 SCRIPT = """
 # the cabinet starts closed: what it covers takes no action until it opens
 adjust dev/d.knob_trim 5
+# its pull does not open it (the pull is for closing an open door); TRIM stays sealed
+door cab/c.door_pull
+adjust dev/d.knob_trim 5
+door cab/c.door_glass
+# open, the glass does not close it again
 door cab/c.door_glass
 # carry and borrow on a shared setting, then its readout's limit
 adjust gen/g.knob_fine 7
@@ -185,6 +190,28 @@ def test_the_page_and_the_document_derive_the_same_steps_and_limits(tmp_path):
     web = _node(tmp_path, MACHINE_DOCUMENT_RULES_JS, model, "")
     assert web["quantum"] == quantum
     assert {k: tuple(v) for k, v in web["limits"].items()} == limits
+
+
+def test_a_door_opens_by_its_glass_and_closes_by_its_pull_only(tmp_path):
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    script = """
+door cab/c.door_pull
+adjust dev/d.knob_trim 1
+door cab/c.door_glass
+adjust dev/d.knob_trim 2
+door cab/c.door_glass
+adjust dev/d.knob_trim 4
+door cab/c.door_pull
+adjust dev/d.knob_trim 8
+door cab/c.door_pull
+adjust dev/d.knob_trim 16
+"""
+    web = _node(tmp_path, MACHINE_DOCUMENT_RULES_JS, _bench(), script)
+    # the pull refused while closed (1 sealed); the glass opened (2), refused while open (4 still moves); the pull
+    # closed (8 sealed) and was refused again while closed (16 sealed)
+    assert web["settings"]["dev/trim"] == 0.6
+    assert web["settings"]["cab/door_closed"] == 1
 
 
 def test_the_shell_applies_an_action_script_as_the_web_page_does(tmp_path):
