@@ -75,18 +75,38 @@ if (edges.some(e => e.primed)) {
   if (!refused) console.log("delayed inputs: none of them closes a loop");
   else console.log("delayed inputs: their loop is refused without them");
 }
-// an edge holds at most CAPACITY packets: a host refuses one primed with more, and takes one primed with exactly that
+// an edge holds at most CAPACITY packets. A host takes an edge primed with exactly that: its local writer starts with
+// no credits and its local reader with CAPACITY packets queued. It refuses one primed with more before it rewires
+// anything: the edges it had, their credits, queues and port handlers stay as they were.
 {
   const { CAPACITY } = await import(pathToFileURL(join(dir, "bench_host.js")).href);
-  const edge = primed => ({ id: "probe.out>probe.in", from: { placement: "elsewhere", column: "out" },
-    to: { placement: "elsewhere", column: "in" }, primed });
-  const host = new Host(pkg, kinds, [], rate, { paced: false });
-  let over = null;
-  try { host.wire([edge(CAPACITY + 1)]); } catch (err) { over = String(err && err.message); }
-  if (!over || !/holds at most/.test(over)) fail(`an edge primed with ${CAPACITY + 1} packets is taken (${over})`);
-  try { host.wire([edge(CAPACITY)]); } catch (err) { fail(`an edge primed with ${CAPACITY} packets is refused: ${err && err.message}`); }
-  host.close();
-  console.log(`primed edges: ${CAPACITY + 1} packets refused, ${CAPACITY} taken`);
+  const [first] = edges;
+  const primed = n => edges.map(e => e === first ? { ...e, primed: n } : e);
+  const refused = (host, why) => {
+    const had = host.edges, kept = [...had.values()].map(e => [e, e.credits, e.queue.length, e.port && e.port.onmessage]);
+    let over = null;
+    try { host.wire(primed(CAPACITY + 1)); } catch (err) { over = String(err && err.message); }
+    if (!over || !/holds at most/.test(over)) fail(`${why}: an edge primed with ${CAPACITY + 1} packets is taken (${over})`);
+    if (host.edges !== had || kept.some(([e, c, q, h]) => had.get(e.id) !== e || e.credits !== c || e.queue.length !== q ||
+      (e.port && e.port.onmessage !== h))) fail(`${why}: a refused rewire changed the edges the host had`);
+  };
+  const local = new Host(pkg, kinds, Object.keys(pkg.instances), rate, { paced: false, limit: 0 });
+  local.wire(primed(CAPACITY));
+  const full = local.edges.get(first.id);
+  if (!full.writer || !full.reader || full.credits !== 0 || full.queue.length !== CAPACITY)
+    fail(`an edge primed with ${CAPACITY} packets: writer ${full.writer} with ${full.credits} credits, reader ${full.reader} with ${full.queue.length} queued`);
+  refused(local, "both ends here");
+  local.close();
+  // the reader elsewhere, across a port: the writer's port handler survives a refused rewire
+  const channel = new MessageChannel();
+  const writing = new Host(pkg, kinds, Object.keys(pkg.instances).filter(p => p !== first.to.placement), rate, { paced: false, limit: 0 });
+  writing.wire(primed(CAPACITY), { [first.id]: channel.port1 });
+  const out = writing.edges.get(first.id);
+  if (!out.writer || out.reader || out.credits !== 0 || !out.port.onmessage)
+    fail(`an edge primed with ${CAPACITY} packets to a reader elsewhere: ${out.credits} credits, handler ${!!out.port.onmessage}`);
+  refused(writing, "reader elsewhere");
+  writing.close(); channel.port1.close(); channel.port2.close();
+  console.log(`primed edges: ${CAPACITY} taken (writer 0 credits, reader ${CAPACITY} queued); ${CAPACITY + 1} refused, the edges kept`);
 }
 const tone = { kind: "audio", rate: 48000, channels: [0, 1].map(c =>
   Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(2 * Math.PI * (440 + 110 * c) * i / 48000))) };
