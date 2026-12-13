@@ -214,6 +214,26 @@ adjust dev/d.knob_trim 16
     assert web["settings"]["cab/door_closed"] == 1
 
 
+def test_a_refused_door_action_keeps_the_cable_end_already_picked(tmp_path):
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    # each refused door action falls between the two ends of a cable; both cables must still be made
+    script = """
+patch dev/d.input
+patch gen/g.output
+door cab/c.door_pull
+patch dev/d.input_b
+door cab/c.door_glass
+patch gen/g.ground
+door cab/c.door_glass
+patch dev/d.ground
+"""
+    web = _node(tmp_path, MACHINE_DOCUMENT_RULES_JS, _bench(), script)
+    assert web["cables"] == [["dev/d.output", "dev/d.jack"], ["gen/g.output", "dev/d.input_b"],
+                             ["gen/g.ground", "dev/d.ground"]]
+    assert web["pending"] == "" and web["settings"]["cab/door_closed"] == 0
+
+
 def test_the_shell_applies_an_action_script_as_the_web_page_does(tmp_path):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
