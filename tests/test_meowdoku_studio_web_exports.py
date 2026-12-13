@@ -121,6 +121,21 @@ class StudioWebExports(unittest.TestCase):
         self.assertIn('link("My files", "/files.html", caps.has("message"))',
                       (WEB / "site-nav.js").read_text(encoding="utf-8"))
 
+    def test_invite_list_error_stays_out_of_the_make_status_line(self):
+        # #sent answers the make attempt; render() runs right after "Invitation made", so a failed list read
+        # must be shown in the list table, never written over that line (ticket a0756167, case c2320746).
+        source = (WEB / "invite.js").read_text(encoding="utf-8")
+        start = source.index("async function render() {")
+        render = source[start:source.index("\nfunction show(", start)]
+        self.assertNotIn('$("sent")', render)
+        failure = render[render.index('request("/api/invitations")'):render.index("return;")]
+        self.assertIn("list.replaceChildren();", failure)
+        self.assertIn("Your invitations could not be read: ${error.message}", failure)
+        self.assertIn("cell.textContent =", failure)
+        submit = source[source.index('$("form").addEventListener("submit"'):]
+        self.assertLess(submit.index('"Invitation made: its link and code are shown below."'),
+                        submit.index("await render();"))
+
 
 if __name__ == "__main__":
     unittest.main()
