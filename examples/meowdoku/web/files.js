@@ -111,6 +111,13 @@ try {
     $("identity").replaceChildren(node("span", "Please "));
     const link = node("a", "sign in"); link.href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
     $("identity").append(link, node("span", " to upload files."));
+  } else if (!(who.capabilities || []).includes("message")) {
+    // /api/user-files needs the message capability (server.py _user_files_route), and site-nav.js hides "My files"
+    // without it. An account that opens this page anyway gets the reason, not a form whose every request is refused.
+    // The server's check stays the authority: this only decides what the page shows.
+    $("identity").textContent = `Signed in as ${who.username}. This account cannot keep files here: storing and sharing ` +
+      "files needs the message permission, which your role does not have. An operator can grant it.";
+    $("file-key-box").hidden = true;
   } else {
     $("identity").textContent = `Signed in as ${who.username}.`;
     $("upload-box").hidden = false;

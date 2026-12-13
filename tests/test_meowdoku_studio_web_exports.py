@@ -105,6 +105,22 @@ class StudioWebExports(unittest.TestCase):
         self.assertIn('new URLSearchParams(location.search).get("next")',
                       (WEB / "login.js").read_text(encoding="utf-8"))
 
+    def test_files_page_explains_a_missing_message_permission(self):
+        # /api/user-files is refused without "message"; a signed-in account lacking it must get the reason,
+        # not the upload form and file list, and refresh() must not run for it.
+        source = (WEB / "files.js").read_text(encoding="utf-8")
+        main = source[source.index('const who = await json("/api/whoami");'):]
+        guard = main.index('} else if (!(who.capabilities || []).includes("message")) {')
+        branch = main[guard:main.index("} else {", guard)]
+        self.assertIn("needs the message permission", branch)
+        self.assertIn('$("file-key-box").hidden = true;', branch)
+        self.assertNotIn("refresh()", branch)
+        self.assertNotIn('$("upload-box").hidden = false', branch)
+        self.assertLess(guard, main.index('$("upload-box").hidden = false;'))
+        self.assertLess(guard, main.index("await refresh();"))
+        self.assertIn('link("My files", "/files.html", caps.has("message"))',
+                      (WEB / "site-nav.js").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
