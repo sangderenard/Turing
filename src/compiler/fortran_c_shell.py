@@ -1588,11 +1588,34 @@ def _drop_unused_root_private_formals(function: Any, sequence_table: Any = None)
             *((instruction.res,) if instruction.res is not None else ()),
         )
     }
+    # Program: ``def same(a): return a`` then ``t = same(a)`` in root.  The
+    # call's result is the caller's own frame list (``result_aliases_frame``
+    # with ``res`` == ``args[ssa_output_argument]``), not a new local value.
+    # Counting it as a local definition erased the root's storage formal for
+    # that list's column, and C emission then found a dynamic compiler-frame
+    # value with no activation capacity (issue bc5de4c2, corpus c829/c854).
+    # Rule: a frame-aliased call result names the formal it aliases; it
+    # defines nothing locally.
+    def _frame_aliased_result(instruction: Any) -> bool:
+        attributes = instruction.attributes or {}
+        position = attributes.get("ssa_output_argument")
+        if (
+            str(instruction.op).casefold() != "call"
+            or not attributes.get("result_aliases_frame")
+            or position is None
+            or not 0 <= int(position) < len(instruction.args)
+        ):
+            return False
+        return int(instruction.args[int(position)].id) == int(
+            instruction.res.id
+        )
+
     locally_defined = {
         int(instruction.res.id)
         for block in function.blocks.values()
         for instruction in block.instrs
         if instruction.res is not None
+        and not _frame_aliased_result(instruction)
     }
     removable = {
         int(argument.id)
