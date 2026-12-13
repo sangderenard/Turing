@@ -80,7 +80,9 @@ if (edges.some(e => e.primed)) {
 // anything: the edges it had, their credits, queues and port handlers stay as they were.
 {
   const { CAPACITY } = await import(pathToFileURL(join(dir, "bench_host.js")).href);
-  const [first] = edges;
+  // an edge between two machines: the reader-elsewhere host below leaves out the reader's placement, writer kept
+  const first = edges.find(e => e.from.placement !== e.to.placement);
+  if (!first) fail("primed edges: the network has no edge between two machines to probe");
   const primed = n => edges.map(e => e === first ? { ...e, primed: n } : e);
   const refused = (host, why) => {
     const had = host.edges, kept = [...had.values()].map(e => [e, e.credits, e.queue.length, e.port && e.port.onmessage]);
