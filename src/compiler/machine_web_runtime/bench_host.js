@@ -54,7 +54,13 @@ export class Host {
 
   // `edges` every edge with an end here; `ports` {edgeId: MessagePort} for
   // those whose other end is elsewhere. Packets in flight are dropped.
+  // An edge primed with more than CAPACITY silent packets is refused, before
+  // anything is rewired: it would start holding more than CAPACITY packets,
+  // with its writer owing credits it never had.
   wire(edges, ports = {}) {
+    for (const spec of edges)
+      if ((spec.primed || 0) > CAPACITY)
+        throw new Error(`edge ${spec.id} is primed with ${spec.primed} packets; an edge holds at most ${CAPACITY}`);
     for (const e of this.edges.values()) if (e.port) e.port.onmessage = null;
     this.edges = new Map();
     for (const spec of edges) {

@@ -65,10 +65,28 @@ for (const e of edges) {
 }
 if (edges.some(e => e.primed)) {
   const undelayed = { ...pkg, sockets: Object.fromEntries(Object.entries(pkg.sockets).map(([k, s]) => [k, { ...s, delay_frames: 0 }])) };
+  // only the loop refusal counts as refused: any other error is a failure, not a pass
   let refused = false;
-  try { network(undelayed, canvasCables(pkg, canvasText)); } catch (_) { refused = true; }
+  try { network(undelayed, canvasCables(pkg, canvasText)); }
+  catch (err) {
+    if (!/loop with no delayed input/.test(String(err && err.message))) fail(`the undelayed network threw: ${err && err.message}`);
+    refused = true;
+  }
   if (!refused) console.log("delayed inputs: none of them closes a loop");
   else console.log("delayed inputs: their loop is refused without them");
+}
+// an edge holds at most CAPACITY packets: a host refuses one primed with more, and takes one primed with exactly that
+{
+  const { CAPACITY } = await import(pathToFileURL(join(dir, "bench_host.js")).href);
+  const edge = primed => ({ id: "probe.out>probe.in", from: { placement: "elsewhere", column: "out" },
+    to: { placement: "elsewhere", column: "in" }, primed });
+  const host = new Host(pkg, kinds, [], rate, { paced: false });
+  let over = null;
+  try { host.wire([edge(CAPACITY + 1)]); } catch (err) { over = String(err && err.message); }
+  if (!over || !/holds at most/.test(over)) fail(`an edge primed with ${CAPACITY + 1} packets is taken (${over})`);
+  try { host.wire([edge(CAPACITY)]); } catch (err) { fail(`an edge primed with ${CAPACITY} packets is refused: ${err && err.message}`); }
+  host.close();
+  console.log(`primed edges: ${CAPACITY + 1} packets refused, ${CAPACITY} taken`);
 }
 const tone = { kind: "audio", rate: 48000, channels: [0, 1].map(c =>
   Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(2 * Math.PI * (440 + 110 * c) * i / 48000))) };
