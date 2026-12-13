@@ -739,8 +739,15 @@ const DocNode* sealed_by(const PageState& st, const Document& doc, const std::st
 
 void apply_action(PageState& st, const Document& doc, const Action& a, std::string& said) {
     if (a.type == "door") {
+        // the glass opens a closed door, the pull closes an open one; from the other side the action is refused
+        const DocNode* n = node_of(doc, a.source);
         double& v = st.settings[a.destination];
-        v = v != 0.0 ? 0.0 : 1.0;
+        const bool closed = v != 0.0;
+        if (n && ((n->role == "door" && !closed) || (n->role == "door-handle" && closed))) {
+            said = closed ? "the cabinet door is already closed" : "the cabinet door is already open";
+            return;
+        }
+        v = closed ? 0.0 : 1.0;
         st.pending.clear();
         return;
     }

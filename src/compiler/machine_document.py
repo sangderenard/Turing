@@ -233,7 +233,13 @@ function machineSealedBy(state, nodeOf, id) {
 function applyMachineAction(state, nodeOf, action, say) {
   const p = action.parameters || {};
   if (action.type === "door") {
-    state.settings[action.destination] = Number(state.settings[action.destination]) !== 0 ? 0 : 1;
+    // the glass opens a closed door, the pull closes an open one; from the other side the action is refused
+    const role = nodeOf(action.source)?.role, closed = Number(state.settings[action.destination]) !== 0;
+    if ((role === "door" && !closed) || (role === "door-handle" && closed)) {
+      say(closed ? "the cabinet door is already closed" : "the cabinet door is already open");
+      return;
+    }
+    state.settings[action.destination] = closed ? 0 : 1;
     state.pending = null;
     return;
   }
