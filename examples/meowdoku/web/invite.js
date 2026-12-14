@@ -23,10 +23,17 @@ function describe(item) {
   return `waiting, until ${when(item.expires)}`;
 }
 
+// A failure to read the list is shown in the list. #sent belongs to the form: it answers the make attempt only, so a failed
+// reload right after "Invitation made" must not replace that line (ticket a0756167, case c2320746).
 async function render() {
   const list = $("list");
   let invitations = [];
-  try { ({ invitations } = await request("/api/invitations")); } catch (error) { $("sent").textContent = error.message; return; }
+  try { ({ invitations } = await request("/api/invitations")); } catch (error) {
+    list.replaceChildren();
+    const cell = list.insertRow().insertCell();
+    cell.colSpan = 4; cell.className = "bad"; cell.textContent = `Your invitations could not be read: ${error.message}`;
+    return;
+  }
   list.replaceChildren();
   if (!invitations.length) {
     const row = list.insertRow(), cell = row.insertCell();
