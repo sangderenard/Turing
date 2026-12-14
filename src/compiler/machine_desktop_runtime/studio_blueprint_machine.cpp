@@ -12,6 +12,7 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace studio {
 namespace {
@@ -34,12 +35,13 @@ int module(NodusHeadlessGraph* graph, const std::string& name) {
     return nodus_headless_add_module(graph, &desc);
 }
 
-void join(NodusHeadlessGraph* graph, int from, int output, int to, int input) {
+int join(NodusHeadlessGraph* graph, int from, int output, int to, int input, int slots = 4) {
     GP_CanvasEdgeDesc edge{from, output, to, input};
     const int i = nodus_headless_add_edge(graph, &edge, 0);
-    const NodusHeadlessFifoConfig fifo{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
+    const NodusHeadlessFifoConfig fifo{8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
     if (i < 0 || !nodus_headless_configure_edge_fifo(graph, i, &fifo))
-        throw std::runtime_error("Cannot connect the Blueprint LC fiber FIFO");
+        throw std::runtime_error("Cannot connect the Blueprint signal FIFO");
+    return i;
 }
 
 int port(int row, int index = 0) {
@@ -287,7 +289,8 @@ int64_t& BlueprintMachine::field(const char* name) const {
 }
 
 void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Endpoint source, Endpoint sink,
-                            const std::filesystem::path& folder, Endpoint video, const std::string& video_board) {
+                            const std::filesystem::path& folder, Endpoint video, const std::string& video_board,
+                            Endpoint buffer, int buffer_slots) {
     packet_->folder = folder;
     root_ = root;
     canvas_ = source.canvas;
@@ -335,7 +338,20 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
         if (video_tx < 0 || video_rx < 0 || dvi_out < 0 || dvi_in < 0)
             throw std::runtime_error("Cannot wire DVI-D ports");
         join(canvas_, table_, port(video_tx), nodus_headless_canvas_root_module(canvas_), dvi_out);
-        join(video.canvas, nodus_headless_canvas_root_module(video.canvas), dvi_in, projector, port(video_rx));
+        const int video_root = nodus_headless_canvas_root_module(video.canvas);
+        if (buffer.canvas) {
+            const auto frame_in = nodus_headless_declare_canvas_port(buffer.canvas,"frame_in",1,1);
+            const auto frame_out = nodus_headless_declare_canvas_port(buffer.canvas,"frame_out",0,1);
+            const auto root_port = nodus_headless_canvas_root_module(buffer.canvas);
+            if (frame_in < 0 || frame_out < 0 || !nodus_headless_row_canvas(video.canvas,buffer.holder,buffer.row))
+                throw std::runtime_error("Cannot mount the projector's video buffer board");
+            video_buffer_edge_ = join(buffer.canvas,root_port,frame_in,root_port,frame_out,buffer_slots);
+            video_buffer_ = buffer.canvas;
+            join(video.canvas,video_root,dvi_in,buffer.holder,port(buffer.row));
+            join(video.canvas,buffer.holder,port(buffer.row,1),projector,port(video_rx));
+        } else {
+            join(video.canvas,video_root,dvi_in,projector,port(video_rx));
+        }
         nodus_headless_row_canvas(house, video.holder, video.row);
         join(house, source.holder, port(source.row, 1), video.holder, port(video.row));
     }
@@ -364,6 +380,40 @@ std::vector<uint8_t> BlueprintMachine::take_slide() { return std::move(packet_->
 int BlueprintMachine::channel() const { return static_cast<int>(field("channel")); }
 std::size_t BlueprintMachine::reference() const { return static_cast<std::size_t>(field("reference")); }
 bool BlueprintMachine::wall_enabled() const { return field("wall") != 0; }
+
+void BlueprintMachine::verify_video_buffer(std::ostream& receipt) {
+    NodusHeadlessFifoConfig fifo{};
+    if (!video_buffer_ || !nodus_headless_get_edge_fifo_config(video_buffer_,video_buffer_edge_,&fifo) ||
+        fifo.slots != 2 || fifo.top_k != 0)
+        throw std::runtime_error("Missing the placed two-slot Nodus buffer edge");
+    const auto make_frame = [](uint8_t value) {
+        const uint64_t shape[] = {1};
+        Tensor frame{nodus_tensor_create(NODUS_DTYPE_U8,1,shape)};
+        if (!frame.id || nodus_tensor_write(frame.id,0,&value,1) != 1)
+            throw std::runtime_error("Cannot allocate the verification frame");
+        return std::exchange(frame.id,0);
+    };
+    Tensor first{make_frame(1)}, second{make_frame(2)}, refused{make_frame(3)};
+    auto write = [&](Tensor& frame) {
+        if (!nodus_headless_canvas_port_publish(video_buffer_,"frame_in",&frame.id,sizeof(frame.id))) return false;
+        frame.id = 0;
+        return true;
+    };
+    if (!write(first) || !write(second) || write(refused))
+        throw std::runtime_error("The configured video edge did not apply backpressure at two frames");
+    for (const uint8_t expected : {1, 2}) {
+        Tensor frame;
+        std::size_t size{};
+        uint8_t value{};
+        if (!nodus_headless_canvas_port_consume(video_buffer_,"frame_out",&frame.id,sizeof(frame.id),&size) ||
+            size != sizeof(frame.id) || nodus_tensor_read(frame.id,0,&value,1) != 1 || value != expected)
+            throw std::runtime_error("The video FIFO changed frame order");
+    }
+    const std::vector<uint8_t> source{90,110,130};
+    if (send_video(source) != source) throw std::runtime_error("The projector received a different DVI frame");
+    receipt << "The projector's buffer board used one native two-slot edge. The third write met backpressure.\n"
+            << "The edge released frames in order, and the existing DVI transmitter reached the projector through the board.\n";
+}
 
 const std::vector<uint8_t>& BlueprintMachine::send_video(std::vector<uint8_t> pixels) {
     if (!video_tx_registered_ || pixels.empty()) throw std::runtime_error("Ceiling projector has no DVI-D signal");

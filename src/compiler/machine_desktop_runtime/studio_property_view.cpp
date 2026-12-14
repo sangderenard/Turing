@@ -7954,6 +7954,13 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             return 0;
         }
         if (!receipt.empty()) {
+            if (std::getenv("NODUS_VERIFY_VIDEO_BUFFER")) {
+                if (!scene.map_machine || !scene.map_machine->blueprint())
+                    throw std::runtime_error("The video buffer verification needs the placed Blueprint and projector");
+                std::ofstream report(receipt);
+                scene.map_machine->blueprint()->verify_video_buffer(report);
+                return 0;
+            }
             if (std::getenv("NODUS_VERIFY_PHONG_PANEL")) {
                 studio::verify_phong_panel(*window,scene,worker,receipt);
                 return 0;

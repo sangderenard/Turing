@@ -20,7 +20,8 @@ public:
     ~BlueprintMachine();
     const std::string& identity() const { return board_; }
     void boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Endpoint source, Endpoint sink,
-              const std::filesystem::path& folder, Endpoint video, const std::string& video_board);
+              const std::filesystem::path& folder, Endpoint video, const std::string& video_board,
+              Endpoint buffer, int buffer_slots);
     const std::vector<Spawn>& spawns() const;
     const std::string& map_identity() const;
     const std::string& collision() const;
@@ -35,6 +36,7 @@ public:
     const std::vector<uint8_t>& send_video(std::vector<uint8_t> pixels);
     void control(int command);
     void verify(std::ostream& receipt);
+    void verify_video_buffer(std::ostream& receipt);
 
 private:
     struct Transport;
@@ -45,6 +47,8 @@ private:
     int table_{-1};
     bool publisher_registered_{}, receiver_registered_{};
     bool video_tx_registered_{}, video_rx_registered_{};
+    NodusHeadlessGraph* video_buffer_{};
+    int video_buffer_edge_{-1};
     std::int64_t& field(const char* name) const;
 };
 } // namespace studio

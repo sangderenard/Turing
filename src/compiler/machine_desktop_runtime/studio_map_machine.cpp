@@ -2579,6 +2579,10 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         blueprint_machine = std::make_shared<BlueprintMachine>(std::move(board));
     } else if (key == "map_blueprint_video") {
         row >> std::quoted(blueprint_video_board);
+    } else if (key == "map_blueprint_video_buffer") {
+        if (!(row >> std::quoted(blueprint_video_buffer) >> blueprint_video_slots) ||
+            blueprint_video_buffer.empty() || blueprint_video_slots < 1)
+            throw std::runtime_error("Invalid projector video buffer board");
     } else if (key == "map_view_rack") {
         row >> std::quoted(camera_board) >> std::quoted(filter_board);
     } else if (key == "map_table_mode") {
@@ -4362,7 +4366,15 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         add_canvas(house, board.substr(0, board.rfind('/')), empty_canvas, &producer);
         if (!blueprint_video_board.empty())
             add_canvas(house, blueprint_video_board.substr(0, blueprint_video_board.rfind('/')), empty_canvas, &video);
-        blueprint_machine->boot(root.get(), house, producer, walk_endpoint, folder, video, blueprint_video_board);
+        BlueprintMachine::Endpoint buffer;
+        if (!blueprint_video_buffer.empty()) {
+            if (!video.canvas || !blueprint_video_buffer.starts_with(
+                    blueprint_video_board.substr(0,blueprint_video_board.rfind('/')+1)))
+                throw std::runtime_error("The video buffer needs its projector seat");
+            add_canvas(video.canvas,blueprint_video_buffer,empty_canvas,&buffer);
+        }
+        blueprint_machine->boot(root.get(), house, producer, walk_endpoint, folder, video, blueprint_video_board,
+                                buffer, blueprint_video_slots);
         if (!filter_board.empty()) {
             BlueprintMachine::Endpoint camera, filter;
             add_canvas(house, camera_board.substr(0, camera_board.rfind('/')), empty_canvas, &camera);

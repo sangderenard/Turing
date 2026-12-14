@@ -797,6 +797,15 @@ void main() {""")
                     not projector["to"].startswith(projector["board"].removesuffix(".input") + ".dvi.")):
                     raise ValueError("DVI-D must connect the Blueprint board to the placed ceiling projector")
                 add("map_blueprint_video", quoted(projector["board"]))
+                if buffer := projector.get("buffer"):
+                    board, = buffer["circuit"]["boards"]
+                    chip, = board["chips"]
+                    settings = chip["settings"]
+                    if (not buffer["board"].startswith(projector["board"].rsplit("/", 1)[0] + "/")
+                            or chip["source"] != "nodus.canvas_row"
+                            or settings["slots"] < 1 or settings["keep"] != 0):
+                        raise ValueError("The projector's DVI tensor stream needs a placed lossless buffer board")
+                    add("map_blueprint_video_buffer", quoted(buffer["board"]), settings["slots"])
         if (walking := data.get("walk_machine")) and not standalone_walk:
             card, = walking["circuit"]["boards"]
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")

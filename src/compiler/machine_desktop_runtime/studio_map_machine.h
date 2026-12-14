@@ -441,6 +441,8 @@ private:
     std::shared_ptr<BlueprintMachine> blueprint_machine;
     std::string blueprint_map;
     std::string blueprint_video_board;
+    std::string blueprint_video_buffer;
+    int blueprint_video_slots{};
     std::string camera_board, filter_board;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;
