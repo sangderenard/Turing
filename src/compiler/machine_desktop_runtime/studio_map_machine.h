@@ -318,6 +318,7 @@ private:
         NodusHeadlessGraph* graph{};
         int table{-1};
         std::uint64_t silence{};
+        std::size_t next_input{};
         double period{}, elapsed{}, rate{};
         double* scalar(const std::string& field) const;
         bool request_mode(int mode) const;

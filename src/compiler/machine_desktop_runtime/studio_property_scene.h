@@ -182,6 +182,7 @@ struct FaceControl {
     Vec panel_center;
     Point2 panel_half;
     std::optional<std::size_t> required_part;
+    bool is_phong() const { return machine == "phong" || machine == "nodus.studio.phong.panel"; }
 };
 
 struct LightPanelPose { int pose{}; std::string action; Vec center, normal; };

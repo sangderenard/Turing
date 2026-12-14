@@ -950,12 +950,16 @@ int Scene::send(WalkCommand command) {
             if (const auto result = map_machine->walk(command)) {
                 const auto& walk = walking();
                 if (std::all_of(walk.position.begin(),walk.position.end(),[](double value) { return std::isfinite(value); }) &&
-                    std::isfinite(walk.yaw) && std::isfinite(walk.pitch)) return *result;
+                    std::isfinite(walk.yaw) && std::isfinite(walk.pitch)) {
+                    walk_recovery = false;
+                    return *result;
+                }
                 throw std::runtime_error("Walk / Collide returned an invalid pose");
             }
-            std::fputs("SDL walk recovery: Walk / Collide did not complete its command\n",stderr);
+            if (!walk_recovery)
+                std::fputs("SDL walk recovery: Walk / Collide did not complete its command\n",stderr);
         } catch (const std::exception& error) {
-            std::fprintf(stderr,"SDL walk recovery: %s\n",error.what());
+            if (!walk_recovery) std::fprintf(stderr,"SDL walk recovery: %s\n",error.what());
         }
         local_walk = map_machine->release_walk();
         if (!local_walk) throw std::runtime_error("Walk / Collide lost its world state");
@@ -974,7 +978,6 @@ int Scene::send(WalkCommand command) {
 void Scene::retry_machine_walk() {
     if (!walk_recovery || !map_machine || !local_walk) return;
     map_machine->resume_walk(std::move(local_walk));
-    walk_recovery = false;
 }
 
 void Scene::reset() {
@@ -1079,7 +1082,7 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
     const bool geometry_detail = (control.machine == "geometry" && control.action == "detail") ||
         (control.machine == "nodus.studio.geometry.filter" && control.action == "mesh_detail");
     if (paused_machines) {
-        if (control.machine == "phong" || control.machine == "nodus.studio.phong.panel")
+        if (control.is_phong())
             return paused_machines->phong_control(control.action,steps);
         if (control.machine == "nodus.studio.light" &&
             (control.action == "light_limit" || control.action == "exposure_limit"))
@@ -1106,7 +1109,7 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
         return map_machine->light_panel_control(control.action,steps);
     if (control.machine == "light" || control.machine == "nodus.studio.light")
         return map_machine->light_control(control.action, steps);
-    if (control.machine == "phong" || control.machine == "nodus.studio.phong.panel")
+    if (control.is_phong())
         return map_machine->phong_control(control.action, steps);
     if (control.machine == "hdr" || control.machine == "nodus.studio.hdr")
         return map_machine->hdr_control(control.action, steps);
@@ -1899,7 +1902,7 @@ bool Scene::drag_face_control(double y, double x) {
 
 void Scene::release_face_control(bool click) {
     if (click && held_control && aimed_face_control() == held_control && !face_drag_moved &&
-        (held_control->detented || held_control->machine == "geometry"))
+        (held_control->detented || held_control->is_phong() || held_control->machine == "geometry"))
         dispatch_control(*held_control,0);
     held_control = nullptr;
     face_drag_distance = 0.;

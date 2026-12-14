@@ -741,8 +741,9 @@ struct Renderer {
     void upload_sheet_meshes(const StillInput* still = nullptr);
     bool upload_light(const StillSettings* still = nullptr);
     std::optional<LightSurface> light_surface;
-    void upload_lights(const Mat& view, bool project_wall, std::span<const Light> fixed,
-                       std::span<const Light> mesh, bool captured_mix = false);
+    std::size_t upload_lights(const Mat& view, bool project_wall, std::span<const Light> fixed,
+                              std::span<const Light> mesh, bool captured_mix = false);
+    void prepare_phong_display();
     void prepare_displays();
     bool invoke_phong(const std::function<void(const PhongView&)>& draw);
     void draw_frame(int width, int height, const LiveShadows& shadows, GLuint output, const ViewRack::Plan* plan,
@@ -1596,16 +1597,18 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
             poses.at(scene.monitor_knob_pose) = pose;
         }
     }
-    if (scene.map_machine) for (const auto& knob : scene.light_panel_poses) {
-        auto position = scene.map_machine->light_position(knob.action);
-        if (!position) position = scene.map_machine->phong_position(knob.action);
-        if (!position) position = scene.map_machine->hdr_position(knob.action);
-        if (!position && scene.map_machine->views())
-            position = scene.map_machine->views()->camera_position(knob.action);
-        if ((knob.action == "detail" || knob.action == "mesh_detail") && scene.map_machine->views())
-            position = scene.map_machine->views()->high_detail() ? 1. : 0.;
-        if (knob.action == "sampled_visibility" && scene.map_machine->views())
-            position = scene.map_machine->views()->sampled_visibility_enabled() ? 1. : 0.;
+    if (const auto* map = scene.inventory_machine()) for (const auto& knob : scene.light_panel_poses) {
+        auto position = map->phong_position(knob.action);
+        if (scene.safety_mode() && !position) continue;
+        if (!position) position = map->light_position(knob.action);
+        if (!position) position = map->hdr_position(knob.action);
+        if (const auto* views = map->views()) {
+            if (!position) position = views->camera_position(knob.action);
+            if (knob.action == "detail" || knob.action == "mesh_detail")
+                position = views->high_detail() ? 1. : 0.;
+            if (knob.action == "sampled_visibility")
+                position = views->sampled_visibility_enabled() ? 1. : 0.;
+        }
         if (!position) continue;
         const auto pose = rigid(knob.normal,(.5-*position)*1.5*std::numbers::pi,knob.center,knob.center);
         poses.at(knob.pose) = multiply(poses.at(knob.pose),pose);
@@ -1723,8 +1726,11 @@ void Renderer::draw_recovery(int width, int height, bool changed, double exposur
     shadows.lights = &scene.light_sources(studio_light_slots);
     frame_phong = frame_filtered = frame_has_camera = false;
     scene_occluded = 0;
+    gl.UseProgram(phong.id);
+    prepare_phong_display();
     draw_frame(width,height,shadows,0,nullptr,
                {scene.walking().eye(),scene.heading(),scene.fov,double(width)/height,exposure},false,false);
+    if (gpu_profile && scene.map_machine) scene.map_machine->phong_profile(profile_sample);
 }
 
 void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLuint output, const ViewRack::Plan* plan,
@@ -1766,7 +1772,8 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
     const Mat view = eye_view(camera.eye,camera.direction);
     phong.matrix("uMV", view);
     phong.matrix("uMVP", multiply(camera_projection(camera.aspect,camera.fov),view));
-    upload_lights(view,project_wall,std::span(live_lights).first(fixed),std::span(live_lights).subspan(fixed));
+    const auto active_lights = upload_lights(view,project_wall,std::span(live_lights).first(fixed),
+                                             std::span(live_lights).subspan(fixed));
     draw_materials(plan,prepare_glass(plan,camera.eye,camera.direction,{},use_filter));
     preview_msaa.resolve(color_target,width,height,optical);
     if (optical) {
@@ -1776,7 +1783,7 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
     }
     if (gpu_profile) {
         gpu_profile->end();
-        profile_sample = {timing[0],timing[1],submitted_triangles*.001,-1.,double(live_lights.size()),-1.};
+        profile_sample = {timing[0],timing[1],submitted_triangles*.001,-1.,double(active_lights),-1.};
     }
 }
 
@@ -1803,16 +1810,19 @@ bool Renderer::upload_light(const StillSettings* still) {
     return changed;
 }
 
+void Renderer::prepare_phong_display() {
+    if (scene.phong_led < 0 || hold_profile_digits) return;
+    const auto digits = scene.map_machine ? scene.map_machine->phong_digits() : std::array<int,30>{};
+    for (std::size_t i = 0; i < digits.size(); ++i) {
+        const auto field = "uPhongDigits["+std::to_string(i)+"]";
+        phong.integer(field.c_str(),digits[i]);
+    }
+}
+
 void Renderer::prepare_displays() {
     gl.UseProgram(phong.id);
     if (scene.light_profile_screen) update_light_profiles();
-    if (scene.phong_led >= 0 && scene.map_machine && !hold_profile_digits) {
-        const auto digits = scene.map_machine->phong_digits();
-        for (std::size_t i = 0; i < digits.size(); ++i) {
-            const auto field = "uPhongDigits["+std::to_string(i)+"]";
-            phong.integer(field.c_str(),digits[i]);
-        }
-    }
+    prepare_phong_display();
     if (scene.projection && scene.map_machine && scene.map_machine->blueprint()) update_blueprint();
     if (scene.monitor) {
         if (scene.monitor->roster) update_console();
@@ -1823,27 +1833,31 @@ void Renderer::prepare_displays() {
     }
 }
 
-void Renderer::upload_lights(const Mat& view, bool project_wall, std::span<const Light> fixed,
-                             std::span<const Light> mesh, bool captured_mix) {
+std::size_t Renderer::upload_lights(const Mat& view, bool project_wall, std::span<const Light> fixed,
+                                    std::span<const Light> mesh, bool captured_mix) {
     const auto xyz = [&](GLint location, const Vec& v) { gl.Uniform3f(location, float(v[0]), float(v[1]), float(v[2])); };
     xyz(phong.location("uStudioSunDirection"), direction(view, scene.sun_direction * -1));
     const auto count = fixed.size()+mesh.size();
     if (count > light_fields.size()) throw std::runtime_error("Studio Phong light batch exceeds the shader array");
     phong.integer("uNumLights",int(count));
+    std::size_t active{};
     for (std::size_t i = 0; i < count; ++i) {
         const auto& light = i < fixed.size() ? fixed[i] : mesh[i-fixed.size()];
         const auto mix = !captured_mix && scene.map_machine
             ? scene.map_machine->light_mix(light.profile,light.group)
             : LightMixValue{light.intensity_gain,light.priority,light.falloff};
         const auto& fields = light_fields[i];
+        const auto power = wall && i == 1 && !project_wall ? 0.f : float(light.intensity);
+        if (power > 0.f && mix.intensity > 0. && light.color != Vec{}) ++active;
         xyz(fields.position, point(view, light.position));
         xyz(fields.color, light.color * mix.intensity);
         xyz(fields.axis, direction(view, light.axis));
-        gl.Uniform1f(fields.power, wall && i == 1 && !project_wall ? 0.f : float(light.intensity));
+        gl.Uniform1f(fields.power,power);
         gl.Uniform2f(fields.cone, float(light.cone[0]), float(light.cone[1]));
         xyz(fields.world,light.position);
         gl.Uniform1f(fields.falloff,float(mix.falloff));
     }
+    return active;
 }
 
 GLsizei Renderer::prepare_glass(const ViewRack::Plan* plan, const Vec& eye, const Vec& forward,
@@ -2363,8 +2377,8 @@ CaptureTimings Renderer::hdr(const StudioHdrCapture& request, CapturePath path, 
                         << ", " << plan->optics->focal_mm << " mm f/" << plan->optics->f_number
                         << ", focus " << plan->optics->focus_m << " m\n";
     if (!report) throw std::runtime_error("Could not write Player Camera HDR receipt");
-    if (!inputs)
-        scene.map_machine->phong_profile({-1.,-1.,-1.,double(SDL_GetTicksNS()-beginning)*1e-9,double(lights.size()),-1.});
+    if (!still)
+        scene.map_machine->phong_profile({-1.,-1.,-1.,timing.total,-1.,-1.});
     scene.map_machine->idle(1./120.);
     return timing;
 }
@@ -6736,7 +6750,8 @@ void verify_bench_printer(Scene& scene,const std::filesystem::path& receipt) {
 
 class CaptureJob final : public StudioStillJob {
 public:
-    CaptureJob(const Scene& scene, StudioHdrCapture shot) : shot_(std::move(shot)) {
+    CaptureJob(const Scene& scene, StudioHdrCapture shot)
+        : shot_(std::move(shot)), map_(*scene.map_machine) {
         shot_.still_input = shot_.output;
         shot_.still_input.replace_extension(".shot");
         auto& map = *scene.map_machine;
@@ -6808,12 +6823,17 @@ public:
     }
 
     void complete(bool success) override {
-        if (success) std::fprintf(stderr,"HDR still saved %s\n",shot_.output.string().c_str());
+        if (success) {
+            map_.phong_profile({-1.,-1.,-1.,double(SDL_GetTicksNS()-started_)*1e-9,-1.,-1.});
+            std::fprintf(stderr,"HDR still saved %s\n",shot_.output.string().c_str());
+        }
         else std::fprintf(stderr,"HDR still failed. See %s\n",still_file(shot_,".capture.log").string().c_str());
     }
 
 private:
     StudioHdrCapture shot_;
+    MapMachine& map_;
+    Uint64 started_{SDL_GetTicksNS()};
 };
 
 void verify_background_still(Window& window, Scene& scene, Renderer& renderer, PhongWorkerGraphics& worker,
@@ -6853,10 +6873,14 @@ void verify_background_still(Window& window, Scene& scene, Renderer& renderer, P
     if (map.rack_table_modes("clinical_lab/resident_rack") != modes ||
         map.hdr_monitor(0)->revision <= linear_revision || map.hdr_monitor(1)->revision <= hdr_revision)
         throw std::runtime_error("The still did not reach both HDR monitors with the filter in Free");
+    map.idle(1./120.);
+    if (!(map.phong_digits()[17] & 128))
+        throw std::runtime_error("The completed still did not update HDR SEC on the live Phong panel");
     std::ofstream report(receipt);
     report << "The HDR button sent a FIFO pulse to the placed machine. Its Nodus exec row ran the still.\n"
            << "The Geometry Filter remained in Free, and both rack monitors received their still.\n"
-           << "Walked " << distance << " m and drew " << frames << " frames before the still completed.\n";
+           << "Walked " << distance << " m and drew " << frames << " frames before the still completed.\n"
+           << "The running Phong panel received the completed still duration.\n";
 }
 
 void verify_case_booklet(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
@@ -6950,29 +6974,31 @@ struct WalkFrame {
 };
 
 WalkFrame present_walk_frame(Window& window, Scene& scene, PhongWorkerGraphics& worker,
-                             std::unique_ptr<Renderer>& local, std::optional<PhongRenderer>& failed_route,
+                             std::unique_ptr<Renderer>& local, std::string& render_error,
                              int width, int height, bool changed, double exposure) {
     const auto* map = scene.map_machine.get();
     const auto route = map ? map->phong_renderer() : PhongRenderer::sdl;
-    if (failed_route && *failed_route != route) failed_route.reset();
     const bool missing_fiber = map && map->phong_renderer_requested() == PhongRenderer::library &&
                                !map->phong_render_cable_seated();
     const auto local_renderer = [&]() -> Renderer& {
         if (!local) local = std::make_unique<Renderer>(scene);
         return *local;
     };
-    if (!missing_fiber && !failed_route) try {
+    if (!missing_fiber && !scene.safety_mode()) try {
         if (route == PhongRenderer::library) {
             if (!worker.context) worker.attach(window,scene);
             worker.submit({double(width),double(height),changed ? 1. : 0.,exposure});
             worker.present(width,height);
+            scene.map_machine->phong_profile(worker.renderer->profile_sample);
+            render_error.clear();
             return {*worker.renderer,true,false};
         }
         local_renderer().draw(width,height,changed,exposure,0,true,true,route == PhongRenderer::board);
+        render_error.clear();
         return {*local,false,false};
     } catch (const std::exception& error) {
-        std::fprintf(stderr,"SDL render recovery: %s\n",error.what());
-        failed_route = route;
+        if (render_error != error.what()) std::fprintf(stderr,"SDL render recovery: %s\n",error.what());
+        render_error = error.what();
         window.restore_context();
         changed = true;
     }
@@ -7004,7 +7030,7 @@ void verify_unplugged_render_fiber(Window& window, Scene& scene, PhongWorkerGrap
         throw std::runtime_error("Cannot aim at the in-game Phong render plug " + part.identity);
     };
     std::unique_ptr<Renderer> local;
-    std::optional<PhongRenderer> failure;
+    std::string failure;
     const auto draw = [&](bool changed) {
         return present_walk_frame(window,scene,worker,local,failure,480,270,changed,0.);
     };
@@ -7035,6 +7061,97 @@ void verify_unplugged_render_fiber(Window& window, Scene& scene, PhongWorkerGrap
            << "Longest fallback frame at 480x270: " << longest_ms << " ms.\n"
            << "Reseated the same plug in-game. A fresh FIFO carried a new Library presentation.\n";
     map.verify_initial_table_modes(report);
+}
+
+void verify_phong_panel(Window& window, Scene& scene, PhongWorkerGraphics& worker,
+                        const std::filesystem::path& receipt) {
+    auto& map = *scene.map_machine;
+    // Give the tone source more than four frames to send before its four-slot FIFO can drain.
+    map.idle(.12);
+    const auto aim = [&](std::string_view action) {
+        const auto control = std::find_if(scene.face_controls.begin(),scene.face_controls.end(),[&](const auto& part) {
+            return part.is_phong() && part.action == action;
+        });
+        if (control == scene.face_controls.end()) throw std::runtime_error("Missing Phong knob " + std::string(action));
+        const auto reach = control->normal*.60+control->up*.41;
+        const auto heading = unit(reach*-1.);
+        scene.place_for_verification(control->center+reach);
+        const auto& walk = scene.walking();
+        scene.look((std::atan2(heading[2],heading[0])-walk.yaw)/walk.sensitivity,
+                   (walk.pitch-std::asin(heading[1]))/walk.sensitivity);
+        if (scene.aimed_face_control() != &*control)
+            throw std::runtime_error("Cannot aim at the Phong " + std::string(action) + " knob from the aisle");
+    };
+    const auto click = [&] {
+        if (!scene.use_face_control(0,true)) throw std::runtime_error("Cannot grab the Phong knob");
+        scene.release_face_control(true);
+    };
+    const auto original = map.phong_panel();
+    aim("ev");
+    click();
+    aim("softness");
+    if (!scene.use_face_control(0,true) || !scene.drag_face_control(-12.))
+        throw std::runtime_error("Cannot drag the Phong shadow filter");
+    scene.release_face_control(true);
+    aim("coverage");
+    click();
+    aim("aa");
+    if (!scene.use_face_control(-1)) throw std::runtime_error("Cannot scroll the Phong AA selector");
+    const auto adjusted = map.phong_panel();
+    if (adjusted.exposure_trim != original.exposure_trim+.25 || adjusted.shadow_radius != original.shadow_radius+.5 ||
+        adjusted.full_shadows == original.full_shadows || adjusted.samples != 2)
+        throw std::runtime_error("Phong did not retain its clicked, dragged and scrolled settings");
+    // Restore Fast to test the normal walking workload.
+    aim("coverage");
+    click();
+    std::unique_ptr<Renderer> local;
+    std::string failure;
+    std::ofstream report(receipt);
+    const auto adapter = std::exchange(worker.adapter,"unavailable verification adapter");
+    const auto recovered = present_walk_frame(window,scene,worker,local,failure,320,180,true,0.);
+    worker.adapter = adapter;
+    if (!recovered.recovery || failure.empty() || scene.safety_mode() ||
+        !present_walk_frame(window,scene,worker,local,failure,320,180,true,0.).library ||
+        !failure.empty() || map.phong_renderer() != PhongRenderer::library)
+        throw std::runtime_error("A failed Library frame latched SDL recovery");
+    report << "A full audio FIFO left the house running. One rejected Library frame used SDL and the next used the same Library route.\n";
+    for (const auto mode : {PhongRenderer::library,PhongRenderer::sdl,PhongRenderer::board}) {
+        if (map.phong_renderer() != mode) {
+            aim("renderer");
+            click();
+        }
+        if (map.phong_renderer() != mode) throw std::runtime_error("The Phong renderer selector did not change routes");
+        map.phong_profile({0.,0.,0.,-1.,0.,-1.});
+        map.idle(1./120.);
+        for (int i=0; i<4; ++i) {
+            const auto frame = present_walk_frame(window,scene,worker,local,failure,320,180,i==0,0.);
+            if (!failure.empty() || frame.library != (mode == PhongRenderer::library) ||
+                frame.renderer.frame_phong != (mode == PhongRenderer::board) ||
+                frame.renderer.panel_settings.samples != 2 || frame.renderer.panel_settings.exposure_trim != adjusted.exposure_trim)
+                throw std::runtime_error("The selected renderer did not use the Phong board controls");
+            SDL_GL_SwapWindow(window.window);
+            map.idle(1./120.);
+        }
+        const auto digits = map.phong_digits();
+        const auto nonzero = [&](int field) {
+            const auto glyphs = std::span(digits).subspan(5*field,5);
+            return std::any_of(glyphs.begin(),glyphs.end(),[](int mask) { return (mask & 127) && (mask & 127) != 63; });
+        };
+        if (!(digits[2] & 128) || !(digits[7] & 128) || !nonzero(0) || !nonzero(2) || !nonzero(4))
+            throw std::runtime_error("The live route did not feed the GPU, shadow, triangle and light readouts");
+        report << (mode == PhongRenderer::library ? "Tensor State Library" : mode == PhongRenderer::sdl ? "SDL" : "Phong board")
+               << " presented with live GPU, shadow, triangle and active-light readouts.\n";
+    }
+    scene.set_safety_mode(true);
+    aim("ev");
+    click();
+    if (map.phong_panel().exposure_trim != adjusted.exposure_trim+.25)
+        throw std::runtime_error("Cannot adjust the Phong setting while the render machines are paused");
+    scene.set_safety_mode(false);
+    if (map.phong_panel().exposure_trim != adjusted.exposure_trim+.25)
+        throw std::runtime_error("The Phong safety-mode adjustment disappeared on resume");
+    report << "Clicked exposure, shadows and renderer, dragged the shadow filter, scrolled antialiasing, "
+              "and retained an exposure adjustment through SDL Safety and resume.\n";
 }
 
 void verify_light_profiles(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
@@ -7199,8 +7316,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     std::string_view previous_path;
     Uint64 fps_window_started{};
     std::size_t fps_frames{};
-    PhongRenderer fps_renderer = PhongRenderer::sdl;
-    std::optional<PhongRenderer> failed_render_route;
+    std::string_view fps_renderer;
+    std::string render_error;
     std::string last_title;
     constexpr auto walk_title = "Marble Studio | WASD · C bend · Ctrl crouch · E use";
     constexpr auto idle_title = "Marble Studio property | Click to walk · F3 render path · F8 SDL safety";
@@ -7244,6 +7361,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     double exposure = 0, pending = 0;
     Uint64 last = SDL_GetTicksNS();
     while (running) try {
+        if (!scene.safety_mode() && scene.using_walk_recovery()) scene.retry_machine_walk();
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == id)) {
@@ -7430,10 +7548,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                 }
                 else if (e.key.scancode == SDL_SCANCODE_F8) {
                     try {
-                        if (failed_render_route || scene.using_walk_recovery()) {
-                            failed_render_route.reset();
-                            scene.retry_machine_walk();
-                        } else scene.set_safety_mode(!scene.safety_mode());
+                        scene.set_safety_mode(!scene.safety_mode());
+                        if (!scene.safety_mode()) scene.retry_machine_walk();
                         capture(false);
                         exposure = pending = 0.;
                         dirty = true;
@@ -7572,8 +7688,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             SDL_Delay(30);
             continue;
         }
-        const auto route = scene.map_machine ? scene.map_machine->phong_renderer() : PhongRenderer::sdl;
-        const auto frame = present_walk_frame(window,scene,worker,local,failed_render_route,width,height,dirty,exposure);
+        const auto frame = present_walk_frame(window,scene,worker,local,render_error,width,height,dirty,exposure);
         const auto& renderer = frame.renderer;
         const std::string_view render_path = frame.library ? "Tensor State Library" : renderer.frame_phong ? "Phong rack" : "SDL";
         const auto* aimed = captured ? scene.aimed_face_control() : nullptr;
@@ -7582,7 +7697,26 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             aimed ? ("Marble Studio | "+aimed->label+
             (aimed->machine.empty() ? " · mapped" : aimed->drag ? " · drag or wheel" : " · click")) :
             captured ? walk_title : idle_title;
-        if (inventory_target) {
+        if (aimed && aimed->is_phong()) {
+            if (const auto* map = scene.inventory_machine()) {
+                const auto panel = map->phong_panel();
+                std::ostringstream value;
+                value << std::fixed << std::setprecision(2);
+                if (aimed->action == "ev") value << panel.exposure_trim << " EV";
+                else if (aimed->action == "softness") value << panel.shadow_radius;
+                else if (aimed->action == "coverage") value << (panel.full_shadows ? "Full" : "Fast");
+                else if (aimed->action == "aa") {
+                    if (panel.samples) value << panel.samples << 'x';
+                    else value << "Off";
+                } else if (aimed->action == "renderer") {
+                    constexpr const char* names[]{"SDL","Phong","Tensor State Library"};
+                    value << names[static_cast<int>(map->phong_renderer_requested())];
+                }
+                title = "Marble Studio | "+aimed->label+" · "+value.str()+" · click, drag or wheel";
+                if (scene.safety_mode()) title += " · applies on resume";
+            }
+        }
+        if (inventory_target && !(aimed && aimed->is_phong())) {
             const auto& item = scene.inventory_parts.at(*inventory_target);
             if (item.output_bin && scene.aimed_fabricator_output()) title = "Marble Studio | " + item.label + " · E open";
             else if (item.panel_cover) title = "Marble Studio | " + item.label +
@@ -7649,9 +7783,9 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         }
         if (scene.safety_mode()) title += scene.can_resume_machines() ?
             " · SDL SAFETY · F8 resume machines" : " · SDL SAFETY";
-        else if (failed_render_route || scene.using_walk_recovery())
-            title += failed_render_route && scene.using_walk_recovery() ? " · SDL render and walk recovery · F8 retry" :
-                     failed_render_route ? " · SDL render recovery · F8 retry" : " · SDL walk recovery · F8 retry";
+        else if (!render_error.empty() || scene.using_walk_recovery())
+            title += !render_error.empty() && scene.using_walk_recovery() ? " · SDL render and walk recovery" :
+                     !render_error.empty() ? " · SDL render recovery" : " · SDL walk recovery";
         else if (frame.recovery) title += " · SDL render recovery · reseat render fiber";
         if (title != last_title) {
             SDL_SetWindowTitle(window.window,title.c_str());
@@ -7682,10 +7816,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         const bool swapped = SDL_GL_SwapWindow(window.window);
         if (swapped && scene.map_machine) {
             const auto now = SDL_GetTicksNS();
-            if (!fps_window_started || fps_renderer != route) {
+            if (!fps_window_started || fps_renderer != render_path) {
                 fps_window_started = now;
                 fps_frames = 0;
-                fps_renderer = route;
+                fps_renderer = render_path;
             } else {
                 ++fps_frames;
                 if (const auto elapsed = now-fps_window_started; elapsed >= 400'000'000) {
@@ -7820,6 +7954,10 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             return 0;
         }
         if (!receipt.empty()) {
+            if (std::getenv("NODUS_VERIFY_PHONG_PANEL")) {
+                studio::verify_phong_panel(*window,scene,worker,receipt);
+                return 0;
+            }
             if (std::getenv("NODUS_VERIFY_EMISSIVE_IMPORTANCE")) {
                 studio::verify_emissive_importance(scene,renderer,receipt);
                 return 0;

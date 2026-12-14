@@ -3757,9 +3757,16 @@ void MapMachine::feed_tones(double dt) {
         if (!tone_powered(owner)) continue;
         tone.elapsed += dt;
         while (tone.elapsed >= tone.period) {
-            for (const auto& port : tone.inputs)
-                if (!nodus_headless_push_token(tone.graph,port.c_str(),&tone.silence,sizeof(tone.silence)))
+            for (; tone.next_input < tone.inputs.size(); ++tone.next_input) {
+                const auto& port = tone.inputs[tone.next_input];
+                NodusHeadlessPublishResult publication{};
+                if (!nodus_headless_push_token_ex(tone.graph,port.c_str(),&tone.silence,sizeof(tone.silence),&publication))
                     throw std::runtime_error("Cannot clock " + port);
+                if (!publication.accepted) break;
+            }
+            // A full FIFO holds this sample and any unserved pins until the next tick.
+            if (tone.next_input != tone.inputs.size()) break;
+            tone.next_input = 0;
             tone.elapsed -= tone.period;
         }
     }
