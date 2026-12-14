@@ -80,6 +80,16 @@ void HousePower::record(std::string_view key,std::istream& row) {
             throw std::runtime_error("Invalid transformer "+unit.id);
         transformers_.push_back(std::move(unit));
         controls_.push_back(std::move(control));
+    } else if (key=="house_power_rack") {
+        auto& rack=racks_.emplace_back();
+        row >> std::quoted(rack.id) >> std::quoted(rack.branch);
+    } else if (key=="house_power_rack_parameter" && !racks_.empty()) {
+        double value{};
+        row >> std::quoted(name) >> value;
+        racks_.back().columns.emplace(name,value);
+    } else if (key=="house_power_rack_outlet" && !racks_.empty()) {
+        auto& outlet=racks_.back().outlets.emplace_back();
+        row >> outlet.index >> std::quoted(outlet.owner) >> outlet.admittance;
     } else {
         throw std::runtime_error("Unknown house power record");
     }
@@ -102,6 +112,12 @@ void HousePower::boot(const std::filesystem::path& folder) {
         if (!law.call) throw std::runtime_error(SDL_GetError());
         law.feed.resize(law.inputs.size());
         law.result.resize(law.outputs.size());
+    }
+    if (!racks_.empty()) {
+        (void)kernels_.at("rack_strip");
+        for (const auto& rack:racks_)
+            if (std::ranges::find(branches_,rack.branch,&Breaker::id)==branches_.end())
+                throw std::runtime_error("Rack has no room feed: "+rack.id);
     }
     grid_voltage_=state_.at("utility_v");
     state_["gen_rpm"]=0.;
@@ -138,6 +154,7 @@ void HousePower::step(double seconds) {
         auto& demand=s[branch.backed?"load_w":"utility_load_w"];
         demand+=branch.card_installed?branch.card_w:branch.meter_w;
         for (const auto& unit:transformers_) if (unit.branch==branch.id) demand+=unit.primary_w;
+        for (const auto& rack:racks_) if (rack.branch==branch.id) demand+=rack.wall_w;
     }
     kernels_.at("start").run(s);
     kernels_.at("transfer").run(s);
@@ -174,6 +191,18 @@ void HousePower::step(double seconds) {
         branch.amps=s.at("room_amps");
         for (const auto& unit:transformers_)
             if (unit.branch==branch.id && unit.primary_v>0.) branch.amps+=unit.primary_w/unit.primary_v;
+        for (auto& rack:racks_) {
+            if (rack.branch!=branch.id) continue;
+            rack.columns["wall_v"]=branch.volts;
+            for (const auto& outlet:rack.outlets)
+                rack.columns["outlet_"+std::to_string(outlet.index)+"_admittance_s"]=outlet.connected?outlet.admittance:0.;
+            kernels_.at("rack_strip").run(rack.columns);
+            const auto amps=std::max(0.,rack.columns.at("strip_a"));
+            rack.wall_w=branch.volts*amps;
+            branch.amps+=amps;
+            for (auto& outlet:rack.outlets)
+                outlet.volts=outlet.connected?rack.columns.at("outlet_"+std::to_string(outlet.index)+"_v"):0.;
+        }
         if (s.at("room_trip")>.5 || branch.amps>branch.rating) branch.tripped=true;
         if (branch.tripped) branch.amps=0.;
         if (branch.tripped) branch.volts=0.;
@@ -188,6 +217,10 @@ void HousePower::step(double seconds) {
             branch.amps=0.;
             for (auto& unit:transformers_) if (unit.branch==branch.id)
                 unit.primary_v=unit.primary_w=unit.secondary_v=unit.secondary_a=unit.load_ohm=0.;
+            for (auto& rack:racks_) if (rack.branch==branch.id) {
+                rack.wall_w=0.;
+                for (auto& outlet:rack.outlets) outlet.volts=0.;
+            }
         }
         (branch.backed?transfer_w:utility_w)+=branch.volts*branch.amps;
     }
@@ -292,6 +325,32 @@ const HousePower::Control* HousePower::aimed(const Position& eye,const Position&
     return result;
 }
 
+const HousePower::Control* HousePower::control(std::string_view id) const {
+    const auto selected=std::ranges::find(controls_,id,&Control::id);
+    return selected==controls_.end()?nullptr:&*selected;
+}
+
+std::optional<double> HousePower::rack_volts(std::string_view owner) const {
+    for (const auto& rack:racks_)
+        if (const auto item=std::ranges::find(rack.outlets,owner,&Rack::Outlet::owner); item!=rack.outlets.end())
+            return item->volts;
+    return {};
+}
+
+std::string_view HousePower::rack_room(std::string_view owner) const {
+    for (const auto& rack:racks_)
+        if (std::ranges::find(rack.outlets,owner,&Rack::Outlet::owner)!=rack.outlets.end()) {
+            const auto branch=std::ranges::find(branches_,rack.branch,&Breaker::id);
+            return branch==branches_.end()?std::string_view{}:std::string_view(branch->room);
+        }
+    return {};
+}
+
+void HousePower::sample_rack_connections(const std::function<bool(std::string_view)>& connected) {
+    for (auto& rack:racks_) for (auto& outlet:rack.outlets)
+        outlet.connected=connected(outlet.owner);
+}
+
 std::vector<HousePower::Breaker*> HousePower::breakers(std::string_view panel) {
     std::vector<Breaker*> result;
     for (auto& branch:branches_) if (branch.panel==panel) result.push_back(&branch);
@@ -323,11 +382,6 @@ void HousePower::adjust_card(Breaker& branch,double delta) {
     if (!branch.card_installed) return;
     branch.card_w=std::clamp(branch.card_w+delta,0.,240.*branch.rating);
     apply();
-}
-
-const HousePower::Control* HousePower::control(std::string_view id) const {
-    const auto selected=std::ranges::find(controls_,id,&Control::id);
-    return selected==controls_.end()?nullptr:&*selected;
 }
 
 void HousePower::switch_utility() { utility_closed_=!utility_closed_; apply(); }

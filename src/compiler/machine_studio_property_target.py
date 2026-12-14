@@ -444,6 +444,12 @@ def _package_house_electrical(electric, native, out, add, quoted):
         add("house_power_transformer",quoted(transformer["id"]),quoted(transformer["room"]),
             quoted(transformer["branch"]),*transformer["position"],*transformer["half"],*transformer["normal"],
             transformer["rated_v"],transformer["rated_a"],transformer["efficiency"],quoted(transformer["card"]))
+    for rack in electric.get("racks", ()):
+        add("house_power_rack", quoted(rack["id"]), quoted(rack["branch"]))
+        for field,value in rack["parameters"].items():
+            add("house_power_rack_parameter", quoted(field), value)
+        for outlet in rack["outlets"]:
+            add("house_power_rack_outlet", outlet["index"], quoted(outlet["owner"]), outlet["admittance"])
 
 
 def _bake_generator_engine(destination: Path) -> Path:
@@ -480,6 +486,9 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
 
     manifest, assets_dir, out = (path.resolve() for path in (manifest, assets_dir, out))
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    shop = data.get("property_services", {}).get("engine_shop")
+    if shop:
+        data["placements"].extend(shop["output_mesh"])
     blueprint = data.get("blueprint_machine")
     projector = blueprint and blueprint.get("wall_projector")
     view_rack = data.get("view_rack")
@@ -942,13 +951,17 @@ void main() {""")
             surfaces.extend(link["treads"])
             surface_parts.update(s["part"] for s in link["treads"])
             surface_parts.update(link["risers"])
-    for surface in surfaces:
-        polygon = surface["polygon_m"]
-        add("surface", *polygon[0], *polygon[1], *polygon[-1])
-
     owners = {}
     service_pointer_poses = {}
     next_pose = 1  # pose 0 is the identity for every static object
+    if shop:
+        owners[shop["bay"]] = next_pose
+        add("engine_shop_output", next_pose, quoted(shop["output"]))
+        next_pose += 1
+        for machine in shop["stations"]:
+            add("engine_shop_station", quoted(machine["label"]), *machine["position"], *machine["normal"],
+                *machine["half"], len(machine["requires"]), *(quoted(part) for part in machine["requires"]),
+                len(machine["produces"]), *(quoted(part) for part in machine["produces"]))
     generator=data.get("property_services",{}).get("generator",{})
     if generator.get("engine") or generator_engine_product is not None:
         if not generator.get("engine") or not generator.get("bake"):
@@ -1158,6 +1171,23 @@ void main() {""")
         if pose in poses:
             chassis_base_poses.add(pose)
         add("inventory_chassis_poses",index,*poses)
+    garden = data.get("garden_play") if data.get("map_machine") else None
+    terrain = {}
+    if garden:
+        soil = garden["wheelbarrow"]
+        add("garden_soil", quoted(garden["shovel"]["part"]), soil["capacity_l"], soil["initial_l"])
+        for surface in walk.get("terrain_surfaces", ()):
+            part = surface["part"]
+            if part not in garden["terrain"]:
+                continue
+            terrain[part] = owners[part] = next_pose
+            next_pose += 1
+            polygon = surface["polygon_m"]
+            add("garden_block", quoted(part), terrain[part], polygon[0][1],
+                *(value for axis in (0, 2) for value in (min(p[axis] for p in polygon), max(p[axis] for p in polygon))))
+    for surface in surfaces:
+        polygon = surface["polygon_m"]
+        add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
     add("poses", next_pose)
 
     boxes = walk["collision_boxes"]

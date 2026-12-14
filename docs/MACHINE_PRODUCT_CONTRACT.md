@@ -341,6 +341,12 @@ build environment's site packages to `PYTHONPATH` for the placed Fabricator
 Python rows. The generator check runs with `NODUS_VERIFY_GENERATOR=1` and
 `--verify=output/generator-check.txt` on a fresh property save.
 
+The rack power check uses `NODUS_VERIFY_RACK_POWER=1` with `--verify`. It
+disconnects a placed cord through the inventory board and checks the strip,
+neighboring outlet, room supply, and utility reading. The garden shovel uses
+**E** to dig and **F** to fill. The garage shop stations use **E** and save
+the completed operations beside the property.
+
 The standalone target bakes the installed generator with PyInstaller in the
 build environment. It finds Engine Sim in the adjacent checkout or at
 `ENGINE_TOY_ROOT`. To reuse an existing Engine Sim product, build the worker

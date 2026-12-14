@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,6 +57,7 @@ struct Light {
 
 struct Support {
     Vec origin, u, v;
+    int pose{};
     bool contains(double x, double z) const;
 };
 
@@ -330,6 +332,27 @@ struct Scene {
         double angle{};
     };
     std::optional<EnginePose> generator_pose;
+    struct GardenBlock {
+        std::string identity;
+        int pose{}, layers{};
+        double base{}, left{}, right{}, back{}, front{};
+    };
+    std::vector<GardenBlock> garden_blocks;
+    std::string garden_shovel;
+    double garden_soil{}, garden_capacity{};
+    void restore_garden_soil(WalkWorld& world);
+    bool save_garden_soil() const;
+    struct ShopStation {
+        std::string label;
+        Vec position{}, normal{}, half{};
+        std::vector<std::string> requires_parts, produces;
+    };
+    std::vector<ShopStation> engine_shop;
+    std::set<std::string> engine_shop_parts;
+    int shop_output_pose{};
+    std::string shop_output;
+    const ShopStation* aimed_engine_shop() const;
+    bool use_engine_shop();
     const FaceControl* aimed_face_control() const;
     bool face_control_available(const FaceControl& control) const;
     const RackBinder* aimed_rack_binder() const;
@@ -350,6 +373,7 @@ struct Scene {
     std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
     bool use_inventory_part(bool precise = false);
     bool place_inventory_part();
+    bool edit_garden_soil(int layers);
     bool aimed_workbench() const;
     bool aimed_notebook() const;
     bool aimed_panel_sketchbook() const;

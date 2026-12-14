@@ -101,6 +101,7 @@ static void collision_record(WalkWorld& state, const std::string& key, std::istr
     if (key == "surface") {
         Support surface{};
         row >> surface.origin >> surface.u >> surface.v;
+        if (row && row.rdbuf()->in_avail() && row >> std::ws && !row.eof()) row >> surface.pose;
         surface.u = surface.u - surface.origin;
         surface.v = surface.v - surface.origin;
         if (row) state.surfaces.push_back(surface);
@@ -161,6 +162,33 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             house_power.install_generator(folder/std::filesystem::u8path(program),std::move(identity));
         }
         else if (key=="generator_engine_bake") continue;
+        else if (key=="garden_soil") {
+            row >> std::quoted(garden_shovel) >> garden_capacity >> garden_soil;
+            if (!row || garden_shovel.empty() || !(garden_soil>=0. && garden_soil<=garden_capacity))
+                throw std::runtime_error("Invalid wheelbarrow soil supply");
+        } else if (key=="garden_block") {
+            auto& block=garden_blocks.emplace_back();
+            row >> std::quoted(block.identity) >> block.pose >> block.base >> block.left >> block.right >> block.back >> block.front;
+            if (!row || block.identity.empty() || !(block.left<block.right && block.back<block.front))
+                throw std::runtime_error("Invalid garden block");
+        } else if (key=="engine_shop_output") {
+            row >> shop_output_pose >> std::quoted(shop_output);
+            if (!row || shop_output_pose<=0 || shop_output.empty()) throw std::runtime_error("Invalid engine shop output");
+        } else if (key=="engine_shop_station") {
+            auto& station=engine_shop.emplace_back();
+            const auto parts=[&](std::vector<std::string>& names) {
+                std::size_t count{};
+                row >> count;
+                if (!row || count>16) throw std::runtime_error("Invalid engine shop station parts");
+                names.resize(count);
+                for (auto& name:names) row >> std::quoted(name);
+            };
+            row >> std::quoted(station.label) >> station.position >> station.normal >> station.half;
+            parts(station.requires_parts);
+            parts(station.produces);
+            if (!row || station.label.empty() || station.produces.empty())
+                throw std::runtime_error("Invalid engine shop station");
+        }
         else if (key == "physics") row >> std::quoted(dll) >> std::quoted(entry);
         else if (key == "input") {
             double value{};
@@ -728,6 +756,19 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         }
     }
     const auto valid_pose = [&](int k) { return k >= 0 && std::size_t(k) < state.poses.size(); };
+    for (const auto& surface:state.surfaces) if (!valid_pose(surface.pose))
+        throw std::runtime_error("Invalid garden support pose");
+    for (const auto& block:garden_blocks) if (!block.pose || !valid_pose(block.pose))
+        throw std::runtime_error("Invalid garden block pose");
+    restore_garden_soil(state);
+    if (shop_output_pose) {
+        if (!valid_pose(shop_output_pose)) throw std::runtime_error("Missing engine shop output mesh");
+        std::ifstream work(folder/"engine-shop.txt");
+        std::string version, part;
+        if (work>>version && version=="studio-engine-shop-v1")
+            while (work>>std::quoted(part)) engine_shop_parts.insert(part);
+        if (!engine_shop_parts.contains(shop_output)) state.poses[shop_output_pose][13]=1024.f;
+    }
     if (!valid_pose(monitor_knob_pose)) throw std::runtime_error("Invalid map console knob pose");
     for (const auto& glyph : tone_segments)
         if (!valid_pose(glyph.pose)) throw std::runtime_error("Invalid tone-generator LCD pose");
@@ -1915,6 +1956,171 @@ bool Scene::place_inventory_part() {
     return true;
 }
 
+namespace {
+constexpr double garden_block_height=.15;
+constexpr int garden_layer_limit=3;
+
+Mat garden_block_pose(int layers) {
+    auto pose=identity;
+    pose[13]=static_cast<float>(layers*garden_block_height);
+    return pose;
+}
+}
+
+void Scene::restore_garden_soil(WalkWorld& world) {
+    if (garden_blocks.empty()) return;
+    std::ifstream file(folder/"garden-soil.txt");
+    std::string schema;
+    double soil{};
+    if (!(file>>schema>>soil) || schema!="studio-garden-soil-v1" || !(soil>=0. && soil<=garden_capacity)) return;
+    std::map<std::string,int,std::less<>> layers;
+    std::string part;
+    int height{};
+    while (file>>std::quoted(part)>>height) {
+        if (height < -garden_layer_limit || height > garden_layer_limit || !layers.emplace(part,height).second) return;
+    }
+    if (!file.eof()) return;
+    garden_soil=soil;
+    for (auto& block:garden_blocks) {
+        const auto saved=layers.find(block.identity);
+        if (saved==layers.end()) continue;
+        block.layers=saved->second;
+        const auto transform=garden_block_pose(block.layers);
+        world.poses.at(block.pose)=transform;
+        for (auto& box:world.colliders) if (box.pose==block.pose) box.update(transform);
+    }
+}
+
+bool Scene::save_garden_soil() const {
+    const auto path=folder/"garden-soil.txt";
+    auto temporary=path;
+    temporary+=".tmp";
+    std::ofstream file(temporary);
+    file << "studio-garden-soil-v1 " << std::setprecision(17) << garden_soil << '\n';
+    for (const auto& block:garden_blocks) if (block.layers)
+        file << std::quoted(block.identity) << ' ' << block.layers << '\n';
+    file.close();
+    if (!file) return false;
+    std::error_code error;
+    std::filesystem::rename(temporary,path,error);
+    return !error;
+}
+
+bool Scene::edit_garden_soil(int layers) {
+    if (!map_machine || garden_blocks.empty()) return false;
+    const auto slot=map_machine->inventory_selection();
+    const auto slots=map_machine->inventory_slots();
+    if (!slot || std::size_t(slot)>slots.size() || !slots[slot-1] ||
+        inventory_parts.at(slots[slot-1]-1).identity!=garden_shovel) return false;
+    const auto& world=walking();
+    const auto eye=world.eye(), forward=heading();
+    if (forward[1]>=-.025) return false;
+    GardenBlock* hit=nullptr;
+    double reach=2.7;
+    for (auto& block:garden_blocks) {
+        const auto t=(block.base+world.poses.at(block.pose)[13]-eye[1])/forward[1];
+        if (t<=0. || t>reach) continue;
+        const auto p=eye+forward*t;
+        if (p[0]<block.left || p[0]>block.right || p[2]<block.back || p[2]>block.front) continue;
+        hit=&block;
+        reach=t;
+    }
+    if (!hit || inventory_ray_blocked(world,eye,forward,reach,hit->pose)) return false;
+    const auto next=hit->layers+layers;
+    if (std::abs(next)>garden_layer_limit) {
+        inventory_feedback="Soil block reached its digging limit";
+        return true;
+    }
+    const auto& body=world.position;
+    if (layers>0 && body[0]+world.radius>hit->left && body[0]-world.radius<hit->right &&
+        body[2]+world.radius>hit->back && body[2]-world.radius<hit->front) {
+        inventory_feedback="Step off the block before filling it";
+        return true;
+    }
+    const auto volume=(hit->right-hit->left)*(hit->front-hit->back)*garden_block_height*1000.;
+    const auto next_soil=garden_soil-layers*volume;
+    if (next_soil<0. || next_soil>garden_capacity) {
+        inventory_feedback=layers>0?"The wheelbarrow is out of soil":"The wheelbarrow is full";
+        return true;
+    }
+    const auto previous_soil=garden_soil;
+    garden_soil=next_soil;
+    hit->layers=next;
+    if (!save_garden_soil()) {
+        garden_soil=previous_soil;
+        hit->layers-=layers;
+        inventory_feedback="Could not save the soil edit";
+        return true;
+    }
+    const auto transform=garden_block_pose(next);
+    if (local_walk) {
+        local_walk->poses.at(hit->pose)=transform;
+        for (auto& box:local_walk->colliders) if (box.pose==hit->pose) box.update(transform);
+    } else map_machine->set_inventory_pose(hit->pose,transform);
+    inventory_feedback=layers>0?"Filled one soil layer":"Dug one soil layer";
+    return true;
+}
+
+const Scene::ShopStation* Scene::aimed_engine_shop() const {
+    const auto& world=walking();
+    const auto eye=world.eye(), forward=heading();
+    const ShopStation* station=nullptr;
+    double reach=1.8;
+    for (const auto& item:engine_shop) {
+        const auto facing=dot(forward,item.normal);
+        if (facing>=-1e-8) continue;
+        const auto offset=item.position-eye;
+        const Vec absolute_normal{std::abs(item.normal[0]),std::abs(item.normal[1]),std::abs(item.normal[2])};
+        const auto distance=(dot(offset,item.normal)+dot(item.half,absolute_normal))/facing;
+        if (distance<=.02 || distance>=reach) continue;
+        const auto miss=eye+forward*distance-item.position;
+        if (std::abs(miss[0])>item.half[0]+.001 || std::abs(miss[1])>item.half[1]+.001 ||
+            std::abs(miss[2])>item.half[2]+.001 || inventory_ray_blocked(world,eye,forward,distance)) continue;
+        reach=distance;
+        station=&item;
+    }
+    return station;
+}
+
+bool Scene::use_engine_shop() {
+    const auto* station=aimed_engine_shop();
+    if (!station) return false;
+    if (house_power.ready() && !house_power.supplies("garage")) {
+        inventory_feedback="The engine shop has no power";
+        return true;
+    }
+    for (const auto& part:station->requires_parts) if (!engine_shop_parts.contains(part)) {
+        inventory_feedback="Required part: "+part;
+        return true;
+    }
+    auto next=engine_shop_parts;
+    next.insert(station->produces.begin(),station->produces.end());
+    if (next==engine_shop_parts) {
+        inventory_feedback=station->label+" has finished this work";
+        return true;
+    }
+    const auto path=folder/"engine-shop.txt";
+    auto temporary=path;
+    temporary+=".tmp";
+    std::ofstream file(temporary);
+    file << "studio-engine-shop-v1\n";
+    for (const auto& part:next) file << std::quoted(part) << '\n';
+    file.close();
+    std::error_code error;
+    if (file) std::filesystem::rename(temporary,path,error);
+    if (!file || error) {
+        inventory_feedback="Could not save the engine shop work";
+        return true;
+    }
+    engine_shop_parts=std::move(next);
+    if (engine_shop_parts.contains(shop_output) && shop_output_pose) {
+        if (local_walk) local_walk->poses.at(shop_output_pose)=identity;
+        else map_machine->set_inventory_pose(shop_output_pose,identity);
+    }
+    inventory_feedback=station->produces.front()+" complete";
+    return true;
+}
+
 bool Scene::use_face_control(int steps, bool capture) {
     const auto* nearest = aimed_face_control();
     if (!nearest || nearest->machine.empty() || (steps && !nearest->drag)) return false;
@@ -2172,7 +2378,7 @@ void WalkWorld::vertical(double dt) {
     double support = -std::numeric_limits<double>::infinity();
     if (vertical_velocity <= .18) {
         for (const auto& surface : surfaces) {
-            const double height = surface.origin[1];
+            const double height = surface.origin[1]+poses.at(surface.pose)[13];
             if (height > support && height <= previous_foot+.202 && height >= next_foot-.058 &&
                 surface.contains(position[0], position[2])) support = height;
         }

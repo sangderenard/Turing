@@ -7573,6 +7573,101 @@ void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
     if (!report) throw std::runtime_error("Could not write the generator verification receipt");
 }
 
+void verify_rack_power(Scene& scene, const std::filesystem::path& receipt) {
+    constexpr std::string_view tone="lab_scope_cabinet/scope_cabinet/tone_ch1";
+    constexpr std::string_view neighbor="lab_scope_cabinet/scope_cabinet/tone_ch2";
+    auto& power=scene.house_power;
+    auto* map=scene.map_machine.get();
+    const auto cord=std::ranges::find(scene.inventory_parts,tone,&InventoryPart::power_target);
+    if (!map || cord==scene.inventory_parts.end() || !power.utility_closed() ||
+        power.rack_volts(tone).value_or(0.)<100. || power.rack_volts(neighbor).value_or(0.)<100.)
+        throw std::runtime_error("The scope rack needs both supplied tone-generator cords");
+    const auto piece=static_cast<std::size_t>(cord-scene.inventory_parts.begin());
+    const auto settle=[&] { for (int tick=0;tick<6;++tick) scene.step_house_power(.25); };
+    settle();
+    const auto loaded=power.read("utility_w");
+    if (map->use_inventory_part(piece)!=1) throw std::runtime_error("Cannot disconnect the placed power cord");
+    settle();
+    const auto unplugged=power.read("utility_w");
+    if (power.rack_volts(tone).value_or(-1.)!=0. || power.rack_volts(neighbor).value_or(0.)<100. ||
+        loaded-unplugged<8.) throw std::runtime_error("Disconnected cord failed to unload the strip: "+
+            std::to_string(loaded)+" W before, "+std::to_string(unplugged)+" W after, "+
+            std::to_string(power.rack_volts(tone).value_or(-1.))+" V at the disconnected inlet");
+    if (map->use_inventory_part(piece)!=2) throw std::runtime_error("Cannot reconnect the placed power cord");
+    settle();
+    if (power.rack_volts(tone).value_or(0.)<100.) throw std::runtime_error("Reconnected cord stayed unpowered");
+    power.switch_utility();
+    if (power.rack_volts(tone).value_or(-1.)!=0. || power.volts_at("studio-lighting")<100.)
+        throw std::runtime_error("The lab rack did not stay isolated from backup power");
+    power.switch_utility();
+    std::ofstream report(receipt);
+    report << "Power arrived through the two installed scope rack cords. Unplugging one removed " << loaded-unplugged
+           << " W at the utility meter. Reconnection restored the outlet. The lab rack lost supply during transfer.\n";
+    if (!report) throw std::runtime_error("Could not write the rack verification receipt");
+}
+
+void verify_garden_soil(Scene& scene, const std::filesystem::path& receipt) {
+    auto* map=scene.map_machine.get();
+    const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
+    if (!map || shovel==scene.inventory_parts.end() || scene.garden_blocks.empty())
+        throw std::runtime_error("Soil verification needs the installed garden shed and shovel");
+    const auto item=static_cast<std::size_t>(shovel-scene.inventory_parts.begin());
+    if (map->use_inventory_part(item)!=1 || !map->equip_inventory_item(item))
+        throw std::runtime_error("The shed shovel could not be equipped");
+    const auto before=scene.garden_soil;
+    const auto aim_at=[&](const Vec& point,const Vec& offset) {
+        scene.place_for_verification(point+offset);
+        const auto facing=unit(point-scene.walking().position);
+        const auto& walk=scene.walking();
+        scene.look((std::atan2(facing[2],facing[0])-walk.yaw)/walk.sensitivity,
+                   (walk.pitch-std::asin(facing[1]))/walk.sensitivity);
+    };
+    for (const auto& block:scene.garden_blocks) {
+        const Vec point{(block.left+block.right)*.5,block.base,(block.back+block.front)*.5};
+        for (const auto offset:{Vec{.87,1.42,0.},Vec{-.87,1.42,0.},Vec{0.,1.42,.87},Vec{0.,1.42,-.87}}) {
+            aim_at(point,offset);
+            if (!scene.edit_garden_soil(-1) || scene.garden_soil<=before) continue;
+            const auto edited=std::ranges::find(scene.garden_blocks,-1,&Scene::GardenBlock::layers);
+            if (edited==scene.garden_blocks.end() || std::abs(scene.walking().poses.at(edited->pose)[13]+.15)>1e-5 ||
+                std::ranges::find(scene.walking().surfaces,edited->pose,&Support::pose)==scene.walking().surfaces.end())
+                throw std::runtime_error("Digging did not move the same visual and walk support");
+            const Vec dug{(edited->left+edited->right)*.5,edited->base-.15,(edited->back+edited->front)*.5};
+            aim_at(dug,offset);
+            if (!scene.edit_garden_soil(1) || std::abs(scene.garden_soil-before)>1e-8 || edited->layers!=0)
+                throw std::runtime_error("Filling did not restore the block and conserve soil");
+            std::ofstream report(receipt);
+            report << "Equipped the shed shovel. Digging moved the mesh and walk support. Filling restored the same block and soil volume.\n";
+            if (!report) throw std::runtime_error("Could not write the soil verification receipt");
+            return;
+        }
+    }
+    throw std::runtime_error("No garden block could be dug from the surrounding yard");
+}
+
+void verify_engine_shop(Scene& scene, const std::filesystem::path& receipt) {
+    if (scene.engine_shop.size()!=5 || !scene.shop_output_pose || !scene.engine_shop_parts.empty())
+        throw std::runtime_error("Engine shop verification needs the five garage tools and a new save");
+    const auto use=[&](const Scene::ShopStation& station) {
+        scene.place_for_verification(station.position+station.normal*.55);
+        const auto direction=station.normal*-1.;
+        const auto& walk=scene.walking();
+        scene.look((std::atan2(direction[2],direction[0])-walk.yaw)/walk.sensitivity,
+                   (walk.pitch-std::asin(direction[1]))/walk.sensitivity);
+        if (scene.aimed_engine_shop()!=&station || !scene.use_engine_shop())
+            throw std::runtime_error("Cannot operate "+station.label+" from the garage aisle");
+    };
+    use(scene.engine_shop.back());
+    if (scene.engine_shop_parts.contains(scene.shop_output) || scene.walking().poses.at(scene.shop_output_pose)[13]!=1024.f)
+        throw std::runtime_error("The assembly stand accepted missing parts");
+    for (const auto& station:scene.engine_shop) use(station);
+    if (!scene.engine_shop_parts.contains(scene.shop_output) || scene.walking().poses.at(scene.shop_output_pose)[13]!=0.f)
+        throw std::runtime_error("The completed work did not reveal the actual Engine Sim mesh");
+    std::ofstream report(receipt);
+    report << "The garage lathe, mill, boring and honing machine, and grinder supplied the assembly stand.\n"
+           << "The stand rejected missing parts and displayed the assembled Engine Sim engine after the completed work.\n";
+    if (!report) throw std::runtime_error("Could not write the engine shop verification receipt");
+}
+
 void verify_emissive_importance(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
     auto& map = *scene.map_machine;
     const auto groups = map.views()->geometry_groups();
@@ -7932,6 +8027,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     resume_after_manual = captured;
                     capture(false);
                     manual = std::make_unique<RackPage>(scene,nullptr,true);
+                } else if (captured && e.key.scancode == SDL_SCANCODE_F) {
+                    dirty=scene.edit_garden_soil(1) || dirty;
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
                     if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading())) {
                         capture(false);
@@ -7977,7 +8074,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                         }
                         continue;
                     }
-                    if (scene.place_inventory_part() || scene.use_inventory_part()) {
+                    if (scene.use_engine_shop() || scene.edit_garden_soil(-1) ||
+                        scene.place_inventory_part() || scene.use_inventory_part()) {
                         dirty = true;
                         continue;
                     }
@@ -8352,6 +8450,22 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
                 studio::verify_house_clock(scene,receipt);
                 return 0;
             }
+            if (std::getenv("NODUS_VERIFY_GENERATOR")) {
+                studio::verify_generator(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_RACK_POWER")) {
+                studio::verify_rack_power(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_GARDEN_SOIL")) {
+                studio::verify_garden_soil(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_ENGINE_SHOP")) {
+                studio::verify_engine_shop(scene,receipt);
+                return 0;
+            }
             if (std::getenv("NODUS_VERIFY_LIGHT_PROFILES")) {
                 studio::verify_light_profiles(scene,renderer,receipt);
                 return 0;
@@ -8447,10 +8561,6 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
                         std::ofstream(receipt,std::ios::app)
                             << "Physical renderer selector exercised SDL, Phong board and Library paths. FPS field displayed 59.75.\n";
                     }
-            if (std::getenv("NODUS_VERIFY_GENERATOR")) {
-                studio::verify_generator(scene,receipt);
-                return 0;
-            }
                 }
                 return 0;
             }

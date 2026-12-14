@@ -3802,6 +3802,8 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
 void MapMachine::feed_tones(double dt) {
     for (auto& [owner, tone] : tones) {
         if (!tone_powered(owner)) continue;
+        if (house_power_) if (const auto volts=house_power_->rack_volts(owner))
+            if (auto* inlet=tone.scalar("mains_inlet_v")) *inlet=*volts;
         tone.elapsed += dt;
         while (tone.elapsed >= tone.period) {
             for (; tone.next_input < tone.inputs.size(); ++tone.next_input) {
@@ -3855,10 +3857,12 @@ void MapMachine::refresh_socketed_boards(double dt) {
         std::optional<std::size_t> active;
         const auto cord=tone_power_cords.find(std::string(owner));
         const bool plugged=cord==tone_power_cords.end() || !owners[cord->second];
-        const auto room=power_room(owner);
+        const auto rack_room=house_power_?house_power_->rack_room(owner):std::string_view{};
+        const auto room=rack_room.empty()?power_room(owner):rack_room;
         const bool studio_lights=room=="photo_studio" || room=="dark_studio";
         const auto* supply=house_power_?house_power_->transformer_for(studio_lights?"photo_studio":room):nullptr;
-        const double mains=house_power_?(studio_lights?house_power_->volts_at("studio-lighting"):house_power_->volts_in(room)):120.;
+        const double mains=house_power_?house_power_->rack_volts(owner).value_or(
+            studio_lights?house_power_->volts_at("studio-lighting"):house_power_->volts_in(room)):120.;
         if (board.seat && installed[*board.seat] && !owners[*board.chassis] && bench != board.chassis &&
             plugged && mains>=85. && (!supply || supply->secondary_v>=8.)) active = installed[*board.seat]-1;
         if (active != board.active_chip) {
@@ -3940,13 +3944,21 @@ bool MapMachine::tone_powered(const std::string& owner) const {
     const auto cord = tone_power_cords.find(owner);
     if (cord!=tone_power_cords.end() && inventory_owners()[cord->second]) return false;
     if (!house_power_) return true;
-    const auto room=power_room(owner);
+    const auto rack_room=house_power_->rack_room(owner);
+    const auto room=rack_room.empty()?power_room(owner):rack_room;
     const auto* supply=house_power_->transformer_for(room);
-    return house_power_->supplies(room) && (!supply || supply->branch=="studio-lighting" || supply->secondary_v>=8.);
+    const auto rack_volts=house_power_->rack_volts(owner);
+    return (rack_volts?*rack_volts>=85.:house_power_->supplies(room)) &&
+           (!supply || supply->branch=="studio-lighting" || supply->secondary_v>=8.);
 }
 
 void MapMachine::sample_house_power() {
     if (!house_power_ || !house_power_->ready()) return;
+    const auto owners=inventory_owners();
+    house_power_->sample_rack_connections([&](std::string_view owner) {
+        const auto cord=tone_power_cords.find(std::string(owner));
+        return cord==tone_power_cords.end() || !owners[cord->second];
+    });
     const double now=double(SDL_GetTicksNS())*1e-9;
     const double elapsed=now-power_sample_time_;
     power_sample_time_=now;
@@ -3968,12 +3980,15 @@ void MapMachine::sample_house_power() {
         board.timing_sampled=measured;
     };
     for (auto& [owner,tone]:tones) {
-        const auto room=power_room(owner);
+        const auto rack_room=house_power_->rack_room(owner);
+        const auto room=rack_room.empty()?power_room(owner):rack_room;
         const auto* unit=house_power_->transformer_for(room);
         if (unit && unit->branch!="studio-lighting") add(tone,room,tone_powered(owner));
     }
     for (auto& [owner,board]:socketed_boards) {
-        const auto room=power_room(owner);
+        const auto chassis=std::string_view(owner).substr(0,owner.rfind('/'));
+        const auto rack_room=house_power_->rack_room(chassis);
+        const auto room=rack_room.empty()?power_room(owner):rack_room;
         add(board,room=="dark_studio"?"photo_studio":room,board.active_chip.has_value());
     }
     for (const auto& [room,metrics]:readings) house_power_->sample_transformer(room,metrics[0],metrics[1]);

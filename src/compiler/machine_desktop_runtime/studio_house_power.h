@@ -4,9 +4,11 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <istream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,9 +44,9 @@ public:
     void boot(const std::filesystem::path& folder);
     bool advance(double elapsed);
     const Control* aimed(const Position& eye, const Position& direction) const;
+    const Control* control(std::string_view id) const;
     std::vector<Breaker*> breakers(std::string_view panel);
     void switch_branch(Breaker& branch);
-    const Control* control(std::string_view id) const;
     void switch_panel(std::string_view panel);
     void swap_card(Breaker& branch);
     void adjust_card(Breaker& branch, double delta);
@@ -54,6 +56,9 @@ public:
     double light_level(std::string_view scope) const;
     double volts_in(std::string_view room) const;
     double volts_at(std::string_view branch) const;
+    std::optional<double> rack_volts(std::string_view owner) const;
+    std::string_view rack_room(std::string_view owner) const;
+    void sample_rack_connections(const std::function<bool(std::string_view)>& connected);
     bool supplies(std::string_view room) const;
     Transformer* transformer(std::string_view id);
     const Transformer* transformer_for(std::string_view room) const;
@@ -80,6 +85,18 @@ private:
         std::vector<double> feed, result;
         void run(Columns& state, const Columns& override = {});
     };
+    struct Rack {
+        struct Outlet {
+            int index{};
+            std::string owner;
+            double admittance{}, volts{};
+            bool connected{true};
+        };
+        std::string id, branch;
+        Columns columns;
+        std::vector<Outlet> outlets;
+        double wall_w{};
+    };
     void step(double seconds);
     void step_engine(double seconds);
     void apply();
@@ -92,6 +109,7 @@ private:
     std::vector<Control> controls_;
     std::vector<Breaker> branches_;
     std::vector<Transformer> transformers_;
+    std::vector<Rack> racks_;
     std::map<std::string,std::string,std::less<>> light_branches_;
     std::filesystem::path save_path_;
     struct CloseProcess {
