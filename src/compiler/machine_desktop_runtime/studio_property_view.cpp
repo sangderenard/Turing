@@ -3941,8 +3941,8 @@ public:
                     fmt(unit->rated_a,2)+" A",2,ink);
             text_at(canvas,42,294,"Equivalent load  "+fmt(unit->load_ohm)+" ohm",2,ink);
             text_at(canvas,42,366,"Retained numeric fields  "+fmt(unit->field_bytes/1024.,0)+" KiB",2,accent);
-            text_at(canvas,42,412,unit->timing?"Nodus work  "+fmt(unit->work_fraction*100.)+"% of one core":
-                    "Nodus work  timing disabled",2,accent);
+            text_at(canvas,42,412,unit->timing?"Nodus wall-time duty  "+fmt(unit->work_fraction*100.)+"%":
+                    "Nodus timing disabled",2,accent);
             text_at(canvas,42,486,unit->card_installed?"Winding simulation card seated":"Expansion slot empty · Thin supply",2,ink);
             text_at(canvas,42,682,"C  Card    T  Optional timing    Esc  Close",2,ink);
         } else if (id_=="meter") {
