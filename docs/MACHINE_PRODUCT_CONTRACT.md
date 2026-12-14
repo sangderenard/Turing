@@ -349,6 +349,14 @@ bed. The garage shop stations use **E** and save the completed operations
 beside the property. `house-plan.json` preserves the authored layout for a
 later export with `--plan`.
 
+Aim at the shed programmer, irrigation meter, or wheelbarrow and press **E**
+to open its panel. The programmer can swap or eject cards, start a cycle, and
+select one live metric for all slots. The meter limits flow to the installed
+pipe and regulator ratings. The wheelbarrow can assign soil profiles to
+individual beds within its four slots. Irrigation and soil card state persist
+beside the property. `NODUS_VERIFY_IRRIGATION=1` exercises the installed
+controls, an overloaded header, and save and restore.
+
 The standalone target bakes the installed generator with PyInstaller in the
 build environment. It finds Engine Sim in the adjacent checkout or at
 `ENGINE_TOY_ROOT`. To reuse an existing Engine Sim product, build the worker

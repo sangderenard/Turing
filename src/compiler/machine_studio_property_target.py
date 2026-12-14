@@ -1180,6 +1180,21 @@ void main() {""")
     if garden:
         soil = garden["wheelbarrow"]
         add("garden_soil", quoted(garden["shovel"]["part"]), soil["capacity_l"], soil["initial_l"])
+        if meter := garden.get("water_meter"):
+            add("irrigation_controls", *garden["programmer"], *meter["position"], *soil["position"],
+                meter["regulated_kpa"], meter["min_kpa"], meter["rated_l_s"], meter["flow_coefficient"],
+                soil["slots"])
+            for name, profile in soil["profiles"].items():
+                add("irrigation_profile", quoted(name), profile["capacity_mm"], profile["infiltration_mm_s"],
+                    profile["drain_mm_s"])
+            for number, region in garden["regions"].items():
+                if region["identity"] in meter["regions"]:
+                    add("irrigation_region", int(number), region["nozzle_l_s_at_100_kpa"])
+            data["placements"].extend(garden.get("unseated_meshes", ()))
+            for slot in garden["slots"]:
+                owners[slot["part"]] = next_pose
+                add("irrigation_slot", next_pose, slot["number"] if slot["installed"] else 0)
+                next_pose += 1
         blocks = []
         for surface in walk.get("terrain_surfaces", ()):
             part = surface["part"]

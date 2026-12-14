@@ -3886,6 +3886,150 @@ private:
     GLuint texture_{}, frame_{};
 };
 
+class IrrigationPage {
+public:
+    IrrigationPage(Scene& scene,Scene::GardenControl control):scene_(scene),control_(control) { paint(); }
+
+    static std::string_view label(Scene::GardenControl control) {
+        constexpr std::array<std::string_view,3> names{"Sprinkler programmer","Irrigation water meter","Soil wheelbarrow"};
+        return names.at(static_cast<std::size_t>(control));
+    }
+
+    void key(SDL_Scancode key) {
+        auto& water=*scene_.irrigation;
+        if (control_==Scene::GardenControl::meter) {
+            if (key==SDL_SCANCODE_SPACE) {
+                water.open=!water.open;
+                saved_=scene_.save_irrigation();
+            }
+        } else if (control_==Scene::GardenControl::programmer) {
+            const auto slot=water.slots.at(selected_).region;
+            select(key,water.slots.size());
+            if (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT)
+                saved_=scene_.exchange_irrigation_card(selected_,next_region(water,slot,key));
+            if (key==SDL_SCANCODE_DELETE) saved_=scene_.exchange_irrigation_card(selected_,0);
+            if (key==SDL_SCANCODE_SPACE) {
+                scene_.run_irrigation_card(selected_);
+                saved_=scene_.save_irrigation();
+            }
+            if (key==SDL_SCANCODE_M) metric_=(metric_+1)%metrics.size();
+        } else {
+            select(key,water.soil_cards.size());
+            auto card=water.soil_cards.at(selected_);
+            if (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT) {
+                do card.region=next_region(water,card.region,key);
+                while (card.region && std::ranges::any_of(water.soil_cards,[&](const auto& other) {
+                    return &other!=&water.soil_cards[selected_] && other.region==card.region;
+                }));
+                saved_=scene_.set_soil_card(selected_,card.region,card.profile);
+            }
+            if (key==SDL_SCANCODE_C && card.region) {
+                auto profile=water.profiles.upper_bound(card.profile);
+                if (profile==water.profiles.end()) profile=water.profiles.begin();
+                saved_=scene_.set_soil_card(selected_,card.region,profile->first);
+            }
+            if (key==SDL_SCANCODE_DELETE) saved_=scene_.set_soil_card(selected_,0,"loam");
+        }
+        paint();
+    }
+
+    void present(int width,int height) {
+        if (SDL_GetTicks()-last_paint_>=250) paint();
+        sheet_.present(width,height);
+    }
+
+private:
+    void select(SDL_Scancode key,std::size_t count) {
+        if (key==SDL_SCANCODE_UP && selected_>0) --selected_;
+        if (key==SDL_SCANCODE_DOWN && selected_+1<count) ++selected_;
+    }
+
+    static int next_region(const Scene::Irrigation& water,int region,SDL_Scancode key) {
+        if (key==SDL_SCANCODE_RIGHT) {
+            const auto next=water.regions.upper_bound(region);
+            return next==water.regions.end()?0:next->first;
+        }
+        if (!region) return water.regions.rbegin()->first;
+        const auto current=water.regions.lower_bound(region);
+        return current==water.regions.begin()?0:std::prev(current)->first;
+    }
+
+    static std::string fmt(double value) {
+        std::ostringstream out;
+        out << std::fixed << std::setprecision(2) << value;
+        return out.str();
+    }
+
+    void paint() {
+        last_paint_=SDL_GetTicks();
+        constexpr SDL_Color paper{228,235,222,255}, ink{30,49,35,255}, selected{192,215,182,255};
+        const auto& water=*scene_.irrigation;
+        auto* canvas=sheet_.canvas();
+        color(canvas,paper);
+        SDL_RenderClear(canvas);
+        text_at(canvas,42,34,label(control_),3,ink);
+        if (control_==Scene::GardenControl::programmer) {
+            text_at(canvas,56,90,"Slot",2,ink);
+            text_at(canvas,246,90,"Region",2,ink);
+            text_at(canvas,510,90,"State",2,ink);
+            text_at(canvas,810,90,metrics[metric_],2,ink);
+            const auto first=selected_>8?selected_-8:0;
+            for (std::size_t i=first;i<water.slots.size() && i<first+10;++i) {
+                const auto y=128+static_cast<int>(i-first)*44;
+                highlight(canvas,selected,i,y);
+                const auto number=water.slots[i].region;
+                text_at(canvas,56,y,std::to_string(i+1),2,ink);
+                text_at(canvas,246,y,number?"Bed "+std::to_string(number):"Empty",2,ink);
+                if (!number) continue;
+                const auto& zone=water.regions.at(number);
+                const std::array<double,6> values{60.*zone.flow,zone.pressure,zone.applied,
+                    zone.area?100.*std::min(1.,zone.soil/(zone.area*water.profile(number).capacity)):0.,
+                    zone.area?zone.surface/zone.area:0.,zone.runoff};
+                text_at(canvas,510,y,zone.waiting?"Waiting":zone.flow>0.?"Watering":water.open?"Idle":"Valve closed",2,ink);
+                text_at(canvas,810,y,fmt(values[metric_]),2,ink);
+            }
+            text_at(canvas,42,610,"Up/Down Slot    Left/Right Exchange card    Delete Eject",2,ink);
+            text_at(canvas,42,641,"Space Start cycle    M Change metric    Esc Close",2,ink);
+        } else if (control_==Scene::GardenControl::meter) {
+            text_at(canvas,42,120,water.open?"Valve open":"Valve closed",3,ink);
+            text_at(canvas,42,200,"Flow                 "+fmt(water.flow*60.)+" / "+fmt(water.rating*60.)+" L/min",2,ink);
+            text_at(canvas,42,250,"Outlet pressure      "+fmt(water.pressure)+" kPa",2,ink);
+            text_at(canvas,42,300,"Total delivery       "+fmt(water.total)+" L",2,ink);
+            text_at(canvas,42,350,"Regions waiting      "+std::to_string(water.waiting),2,ink);
+            text_at(canvas,42,641,"Space Toggle valve    Esc Close",2,ink);
+        } else {
+            text_at(canvas,42,100,"Soil   "+fmt(scene_.garden_soil)+" / "+fmt(scene_.garden_capacity)+" L",2,ink);
+            for (std::size_t i=0;i<water.soil_cards.size();++i) {
+                const auto y=170+static_cast<int>(i)*52;
+                highlight(canvas,selected,i,y);
+                const auto& card=water.soil_cards[i];
+                text_at(canvas,56,y,"Slot "+std::to_string(i+1),2,ink);
+                text_at(canvas,270,y,card.region?"Bed "+std::to_string(card.region)+"    "+card.profile:"Empty",2,ink);
+            }
+            text_at(canvas,42,610,"Up/Down Slot    Left/Right Assign bed    C Change soil",2,ink);
+            text_at(canvas,42,641,"Delete Eject    Esc Close",2,ink);
+        }
+        if (!saved_) text_at(canvas,42,675,"Could not save irrigation settings",2,ink);
+        sheet_.upload();
+    }
+
+    void highlight(SDL_Renderer* canvas,SDL_Color shade,std::size_t row,int y) const {
+        if (row!=selected_) return;
+        const SDL_FRect rect{42.f,static_cast<float>(y-8),940.f,36.f};
+        color(canvas,shade);
+        SDL_RenderFillRect(canvas,&rect);
+    }
+
+    static constexpr std::array<std::string_view,6> metrics{"Flow (L/min)","Pressure (kPa)","Applied (L)",
+                                                            "Moisture (%)","Standing (mm)","Runoff (L)"};
+    Scene& scene_;
+    Scene::GardenControl control_;
+    PageSurface sheet_;
+    std::size_t selected_{}, metric_{};
+    Uint64 last_paint_{};
+    bool saved_{true};
+};
+
 class HousePowerPage {
 public:
     HousePowerPage(HousePower& power, const HousePower::Control& control)
@@ -7696,6 +7840,56 @@ void verify_engine_shop(Scene& scene, const std::filesystem::path& receipt) {
     if (!report) throw std::runtime_error("Could not write the engine shop verification receipt");
 }
 
+void verify_irrigation(Scene& scene, const std::filesystem::path& receipt) {
+    auto& water=scene.irrigation.value();
+    if (water.slots.size()!=20 || water.regions.size()<=water.slots.size())
+        throw std::runtime_error("Irrigation verification needs the twenty-slot layout");
+    for (std::size_t i=0;i<water.controls.size();++i) {
+        const auto position=water.controls[i];
+        bool found=false;
+        for (const auto heading:std::array<Vec,4>{Vec{1,0,0},Vec{-1,0,0},Vec{0,0,1},Vec{0,0,-1}}) {
+            scene.place_for_verification(position-heading*.95);
+            const auto& walk=scene.walking();
+            scene.look((std::atan2(heading[2],heading[0])-walk.yaw)/walk.sensitivity,
+                       walk.pitch/walk.sensitivity);
+            if (scene.aimed_garden_control()==static_cast<Scene::GardenControl>(i)) { found=true; break; }
+        }
+        if (!found) throw std::runtime_error("Cannot reach "+std::string(IrrigationPage::label(static_cast<Scene::GardenControl>(i))));
+    }
+    for (std::size_t i=0;i<water.slots.size();++i)
+        if (!scene.exchange_irrigation_card(i,static_cast<int>(i)+1))
+            throw std::runtime_error("Could not install an authorized sprinkler card");
+    scene.step_irrigation(.25);
+    if (!water.waiting || !(water.flow>0. && water.flow<=water.rating+1e-9))
+        throw std::runtime_error("The irrigation meter did not limit the overloaded header");
+    double applied{};
+    for (const auto& [id,region]:water.regions) applied+=region.applied;
+    if (std::abs(applied-water.total)>1e-8)
+        throw std::runtime_error("Meter volume differed from delivered zone volume");
+    const auto soil=water.regions.at(1).soil;
+    if (!scene.exchange_irrigation_card(1,1) || water.slots[0].region!=2 || water.slots[1].region!=1 ||
+        water.regions.at(1).soil!=soil)
+        throw std::runtime_error("Swapping cards failed to preserve the beds' state");
+    if (!scene.exchange_irrigation_card(2,0) || !scene.set_soil_card(0,1,"sand") ||
+        scene.set_soil_card(1,1,"clay") || water.profile(1).capacity==water.profile(2).capacity)
+        throw std::runtime_error("Soil card ownership did not follow the selected bed");
+    const auto waiting=water.waiting;
+    water.open=false;
+    scene.step_irrigation(.25);
+    if (water.flow!=0. || std::abs(water.total-applied)>1e-8 || !scene.save_irrigation())
+        throw std::runtime_error("The closed meter allowed flow or failed to save");
+    scene.restore_irrigation();
+    const auto& restored=*scene.irrigation;
+    if (restored.open || restored.slots[0].region!=2 || restored.slots[2].region ||
+        restored.soil_cards[0].region!=1 || restored.profile(1).capacity==restored.profile(2).capacity)
+        throw std::runtime_error("Irrigation settings failed to restore");
+    std::ofstream report(receipt);
+    report << "Reached the sprinkler programmer, water meter, and soil wheelbarrow in the full property.\n"
+           << "With twenty cards running, " << waiting << " zones waited for pressure and meter volume matched delivery.\n"
+           << "Swapped cards without moving soil state, assigned the sand profile, isolated the meter, and restored the save.\n";
+    if (!report) throw std::runtime_error("Could not write the irrigation verification receipt");
+}
+
 void verify_emissive_importance(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
     auto& map = *scene.map_machine;
     const auto groups = map.views()->geometry_groups();
@@ -7755,6 +7949,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     std::unique_ptr<GeometryGroupsPage> geometry_groups;
     std::unique_ptr<HouseClockPage> house_clock;
     std::unique_ptr<HousePowerPage> house_power;
+    std::unique_ptr<IrrigationPage> irrigation;
     std::optional<HotbarOverlay> hotbar;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false;
     bool resume_after_manual = true;
@@ -7875,6 +8070,17 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     sketchbook->drag(e.motion.x,e.motion.y,width,height);
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.windowID == id &&
                            e.button.button == SDL_BUTTON_LEFT) sketchbook->release();
+            }
+            else if (irrigation) {
+                if (e.type==SDL_EVENT_KEY_DOWN && e.key.windowID==id && !e.key.repeat) {
+                    if (e.key.scancode==SDL_SCANCODE_ESCAPE || e.key.scancode==SDL_SCANCODE_E) {
+                        irrigation.reset();
+                        capture(true);
+                    } else {
+                        irrigation->key(e.key.scancode);
+                        dirty=true;
+                    }
+                }
             }
             else if (house_power) {
                 if (e.type==SDL_EVENT_KEY_DOWN && e.key.windowID==id && !e.key.repeat) {
@@ -8058,6 +8264,11 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                 } else if (captured && e.key.scancode == SDL_SCANCODE_F) {
                     dirty=scene.edit_garden_soil((e.key.mod&SDL_KMOD_SHIFT)?0:1) || dirty;
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
+                    if (const auto target=scene.aimed_garden_control()) {
+                        capture(false);
+                        irrigation=std::make_unique<IrrigationPage>(scene,*target);
+                        continue;
+                    }
                     if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading())) {
                         capture(false);
                         house_power=std::make_unique<HousePowerPage>(scene.house_power,*control);
@@ -8143,6 +8354,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         while (pending >= dt) {
             dirty = scene.move_doors(dt) || dirty;
             dirty = scene.step_house_power(dt) || dirty;
+            scene.step_irrigation(dt);
             if (captured) {
                 if (respawn) scene.reset();
                 scene.look(axis(SDL_GAMEPAD_AXIS_RIGHTX)*dt*2.4/scene.walking().sensitivity,
@@ -8216,6 +8428,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_case_booklet()) title = "Marble Studio | Table booklet · E open";
+        if (captured) if (const auto target=scene.aimed_garden_control())
+            title="Marble Studio | "+std::string(IrrigationPage::label(*target))+" · E open";
         if (captured) if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading()))
             title="Marble Studio | "+control->label+" · E open";
         if (aimed && scene.map_machine && aimed->action == "go" && scene.map_machine->programmer_owner(aimed->owner))
@@ -8294,6 +8508,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         if (notebook) notebook->present(width,height);
         else if (circuit) circuit->present(width,height);
         else if (sketchbook) sketchbook->present(width,height);
+        else if (irrigation) irrigation->present(width,height);
         else if (house_power) house_power->present(width,height);
         else if (house_clock) house_clock->present(width,height);
         else if (geometry_groups) geometry_groups->present(width,height);
@@ -8367,6 +8582,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         dirty = true;
     }
     scene.house_power.save();
+    scene.save_irrigation();
     close_pad();
 }
 } // namespace
@@ -8492,6 +8708,10 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             }
             if (std::getenv("NODUS_VERIFY_ENGINE_SHOP")) {
                 studio::verify_engine_shop(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_IRRIGATION")) {
+                studio::verify_irrigation(scene,receipt);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_LIGHT_PROFILES")) {

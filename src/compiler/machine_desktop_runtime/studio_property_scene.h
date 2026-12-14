@@ -350,6 +350,35 @@ struct Scene {
     bool save_garden_soil() const;
     void erode_garden(int zone);
     void update_garden_block(const GardenBlock& block);
+    enum class GardenControl { programmer, meter, wheelbarrow };
+    struct Irrigation {
+        struct Slot { int pose{}, region{}; };
+        struct Profile { double capacity{}, infiltration{}, drain{}; };
+        struct SoilCard { int region{}; std::string profile{"loam"}; };
+        struct Region {
+            double nozzle{}, area{}, phase{}, soil{}, surface{}, applied{}, runoff{}, flow{}, pressure{};
+            bool waiting{};
+        };
+        std::array<Vec,3> controls{};
+        std::vector<Slot> slots;
+        std::vector<SoilCard> soil_cards;
+        std::map<std::string,Profile> profiles;
+        std::map<int,Region> regions;
+        double regulated{}, minimum{}, rating{}, coefficient{};
+        double clock{}, remainder{}, flow{}, pressure{}, total{};
+        int waiting{};
+        bool open{true};
+        const Profile& profile(int region) const;
+    };
+    std::optional<Irrigation> irrigation;
+    std::optional<GardenControl> aimed_garden_control() const;
+    void update_irrigation_cards(WalkWorld& world) const;
+    void restore_irrigation();
+    bool save_irrigation() const;
+    bool exchange_irrigation_card(std::size_t slot, int region);
+    void run_irrigation_card(std::size_t slot);
+    bool set_soil_card(std::size_t slot, int region, const std::string& profile);
+    void step_irrigation(double elapsed);
     struct ShopStation {
         std::string label;
         Vec position{}, normal{}, half{};
