@@ -14,7 +14,9 @@ if(WIN32)
   target_link_options(machine_shell PRIVATE "/INCLUDE:nodus_exec_row_source")
 endif()
 
-# The shell runs from its own folder: the DLLs it links (Nodus's tensor core, SDL) go beside it.
-add_custom_command(TARGET machine_shell POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:machine_shell> $<TARGET_FILE_DIR:machine_shell>
-  COMMAND_EXPAND_LISTS)
+# Windows runs from the shell folder with its dependent DLLs alongside it.
+if(WIN32)
+  add_custom_command(TARGET machine_shell POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:machine_shell> $<TARGET_FILE_DIR:machine_shell>
+    COMMAND_EXPAND_LISTS)
+endif()

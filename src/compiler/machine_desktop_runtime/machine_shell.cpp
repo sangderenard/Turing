@@ -176,15 +176,12 @@ bool add_decoder(Bench& b, const std::string& kind, std::string& why) {
 }
 
 bool open_bench(Bench& b, const Desktop& d, std::string& why) {
+#if defined(_WIN32)
     // the media decoder: the exec rows this host declares (FFmpeg, reading stdin, writing raw float32 or RGBA). The
     // host declares the core roots its rows may not work in, in the process environment the rows read.
     std::string core;
     for (const auto& c : d.core) core += (core.empty() ? "" : ";") + c;
-#if defined(_WIN32)
     SetEnvironmentVariableA("NODUS_EXEC_CORE_ROOTS", core.c_str());
-#else
-    setenv("NODUS_EXEC_CORE_ROOTS", core.c_str(), 1);
-#endif
     std::string report;
     if (nodus::exec::register_declared_rows(d.exec, tool_registry_global(), report) < 3) {
         why = "the decoder rows: " + report;
@@ -203,6 +200,10 @@ bool open_bench(Bench& b, const Desktop& d, std::string& why) {
     for (const auto& o : b.made.outputs)
         if (std::find(b.speakers.begin(), b.speakers.end(), o) == b.speakers.end()) b.drained.push_back(o);
     return true;
+#else
+    why = "The media bench requires the Windows exec-row decoder";
+    return false;
+#endif
 }
 
 // A frame of silence into every input no cable reaches.
@@ -260,7 +261,7 @@ bool take_speakers(Bench& b, std::vector<double>& left, std::vector<double>& rig
 
 // A machine's float64 field on a graph: every element (a parameter a frame stage reads holds one per sample).
 double* field_of(NodusHeadlessGraph* graph, const nodus::machine::BenchGraph& made, const std::string& placement,
-                 const std::string& column, unsigned long long& count) {
+                 const std::string& column, std::uint64_t& count) {
     const auto it = made.module.find(placement);
     if (it == made.module.end()) return nullptr;
     const char* storage = nullptr;
@@ -271,7 +272,7 @@ double* field_of(NodusHeadlessGraph* graph, const nodus::machine::BenchGraph& ma
 
 // A setting: every element of the machine's field.
 bool write_setting(Bench& b, const std::string& placement, const std::string& column, double value) {
-    unsigned long long count = 0;
+    std::uint64_t count = 0;
     double* field = field_of(b.graph, b.made, placement, column, count);
     if (!field) return false;
     std::fill_n(field, count, value);
@@ -279,7 +280,7 @@ bool write_setting(Bench& b, const std::string& placement, const std::string& co
 }
 
 bool read_setting(Bench& b, const std::string& placement, const std::string& column, double& value) {
-    unsigned long long count = 0;
+    std::uint64_t count = 0;
     const double* field = field_of(b.graph, b.made, placement, column, count);
     if (!field) return false;
     value = *field;
@@ -323,7 +324,7 @@ void carry_crossings(Bench& b) {
         const auto* mf = made(x.from);
         const auto* mt = made(x.to);
         if (!mf || !mt) continue;
-        unsigned long long nf = 0, nt = 0;
+        std::uint64_t nf = 0, nt = 0;
         const double* from = field_of(b.graph, *mf, x.placement, x.column, nf);
         double* to = field_of(b.graph, *mt, x.placement, x.column, nt);
         if (from && to) std::fill_n(to, nt, from[nf - 1]);
@@ -358,7 +359,7 @@ void step_bench(Bench& b) {
 bool install_medium(Bench& b, const std::string& placement, const std::string& field, std::uint64_t handle) {
     const auto it = b.made.module.find(placement);
     if (it == b.made.module.end()) return false;
-    unsigned long long count = 0;
+    std::uint64_t count = 0;
     const char* storage = nullptr;
     auto* slot = static_cast<std::uint64_t*>(
         nodus_headless_module_object_field(b.graph, it->second, field.c_str(), &count, &storage));
