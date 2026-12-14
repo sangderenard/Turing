@@ -498,6 +498,10 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
         raise ValueError("Expected an enclosed Machine Sim Studio property")
     assets = json.loads((assets_dir / "assets.json").read_text(encoding="utf-8"))
     out.mkdir(parents=True, exist_ok=True)
+    if data.get("house_plan") == "house-plan.json":
+        source = manifest.parent / "house-plan.json"
+        if source != out / source.name:
+            shutil.copy2(source, out / source.name)
     if product := data.get("emissive_importance_product"):
         shutil.copytree(manifest.parent/product, out/"emissive-importance",
                         dirs_exist_ok=True, ignore=shutil.ignore_patterns("compiler-work", "*.pdb", "*.lib"))
@@ -1176,6 +1180,7 @@ void main() {""")
     if garden:
         soil = garden["wheelbarrow"]
         add("garden_soil", quoted(garden["shovel"]["part"]), soil["capacity_l"], soil["initial_l"])
+        blocks = []
         for surface in walk.get("terrain_surfaces", ()):
             part = surface["part"]
             if part not in garden["terrain"]:
@@ -1183,8 +1188,28 @@ void main() {""")
             terrain[part] = owners[part] = next_pose
             next_pose += 1
             polygon = surface["polygon_m"]
-            add("garden_block", quoted(part), terrain[part], polygon[0][1],
-                *(value for axis in (0, 2) for value in (min(p[axis] for p in polygon), max(p[axis] for p in polygon))))
+            bounds = tuple((min(p[axis] for p in polygon), max(p[axis] for p in polygon)) for axis in (0, 2))
+            blocks.append((garden["terrain"][part], bounds))
+            add("garden_block", quoted(part), terrain[part], polygon[0][1], *(v for pair in bounds for v in pair),
+                garden["terrain"][part])
+        if erosion := garden.get("erosion"):
+            name = Path(erosion["library"]).name
+            shutil.copyfile(manifest.parent / "native" / name, out / name)
+            if tuple(erosion["outputs"]) != ("flux",):
+                raise ValueError("Invalid yard erosion kernel output")
+            add("garden_flux", quoted(name), quoted(erosion["entry"]),
+                *(erosion["inputs"].index(field) for field in ("height_a", "height_b", "spacing")))
+            for i, (region, a) in enumerate(blocks):
+                for j in range(i + 1, len(blocks)):
+                    peer, b = blocks[j]
+                    if peer != region:
+                        continue
+                    for axis in (0, 1):
+                        shared = min(a[1-axis][1], b[1-axis][1]) - max(a[1-axis][0], b[1-axis][0])
+                        touching = min(abs(a[axis][0] - b[axis][1]), abs(b[axis][0] - a[axis][1])) < 1e-6
+                        if touching and shared > 1e-6:
+                            spacing = abs(sum(a[axis]) - sum(b[axis])) * .5
+                            add("garden_erosion_edge", i, j, spacing, shared * spacing)
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))

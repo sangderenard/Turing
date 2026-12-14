@@ -334,14 +334,22 @@ struct Scene {
     std::optional<EnginePose> generator_pose;
     struct GardenBlock {
         std::string identity;
-        int pose{}, layers{};
-        double base{}, left{}, right{}, back{}, front{};
+        int pose{}, layers{}, zone{};
+        double base{}, left{}, right{}, back{}, front{}, eroded{};
     };
     std::vector<GardenBlock> garden_blocks;
+    struct ErosionEdge { std::size_t a{}, b{}; double spacing{}, area{}; };
+    std::vector<ErosionEdge> erosion_edges;
+    std::array<std::size_t,3> erosion_inputs{};
+    std::string erosion_library, erosion_entry;
+    std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> erosion_object{nullptr,SDL_UnloadObject};
+    PhysicsLaw erosion_flux{};
     std::string garden_shovel;
     double garden_soil{}, garden_capacity{};
     void restore_garden_soil(WalkWorld& world);
     bool save_garden_soil() const;
+    void erode_garden(int zone);
+    void update_garden_block(const GardenBlock& block);
     struct ShopStation {
         std::string label;
         Vec position{}, normal{}, half{};

@@ -344,8 +344,10 @@ Python rows. The generator check runs with `NODUS_VERIFY_GENERATOR=1` and
 The rack power check uses `NODUS_VERIFY_RACK_POWER=1` with `--verify`. It
 disconnects a placed cord through the inventory board and checks the strip,
 neighboring outlet, room supply, and utility reading. The garden shovel uses
-**E** to dig and **F** to fill. The garage shop stations use **E** and save
-the completed operations beside the property.
+**E** to dig, **F** to fill, and **Shift+F** to settle loose soil in the aimed
+bed. The garage shop stations use **E** and save the completed operations
+beside the property. `house-plan.json` preserves the authored layout for a
+later export with `--plan`.
 
 The standalone target bakes the installed generator with PyInstaller in the
 build environment. It finds Engine Sim in the adjacent checkout or at

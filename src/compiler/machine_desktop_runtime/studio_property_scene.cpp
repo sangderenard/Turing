@@ -12,6 +12,7 @@
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 namespace studio {
 Vec operator+(const Vec& a, const Vec& b) { return {a[0]+b[0], a[1]+b[1], a[2]+b[2]}; }
@@ -169,8 +170,23 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         } else if (key=="garden_block") {
             auto& block=garden_blocks.emplace_back();
             row >> std::quoted(block.identity) >> block.pose >> block.base >> block.left >> block.right >> block.back >> block.front;
+            if (row && row.rdbuf()->in_avail() && row >> std::ws && !row.eof()) row >> block.zone;
             if (!row || block.identity.empty() || !(block.left<block.right && block.back<block.front))
                 throw std::runtime_error("Invalid garden block");
+        } else if (key=="garden_flux") {
+            row >> std::quoted(erosion_library) >> std::quoted(erosion_entry);
+            for (auto& input:erosion_inputs) row >> input;
+            auto ordered=erosion_inputs;
+            std::ranges::sort(ordered);
+            if (!row || ordered!=std::array<std::size_t,3>{0,1,2} ||
+                std::filesystem::path(erosion_library).filename()!=erosion_library)
+                throw std::runtime_error("Invalid yard erosion kernel ABI");
+        } else if (key=="garden_erosion_edge") {
+            auto& edge=erosion_edges.emplace_back();
+            row >> edge.a >> edge.b >> edge.spacing >> edge.area;
+            if (!row || edge.a==edge.b || edge.a>=garden_blocks.size() || edge.b>=garden_blocks.size() ||
+                garden_blocks[edge.a].zone!=garden_blocks[edge.b].zone || !(edge.spacing>0. && edge.area>0.))
+                throw std::runtime_error("Invalid garden erosion neighbors");
         } else if (key=="engine_shop_output") {
             row >> shop_output_pose >> std::quoted(shop_output);
             if (!row || shop_output_pose<=0 || shop_output.empty()) throw std::runtime_error("Invalid engine shop output");
@@ -760,6 +776,13 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         throw std::runtime_error("Invalid garden support pose");
     for (const auto& block:garden_blocks) if (!block.pose || !valid_pose(block.pose))
         throw std::runtime_error("Invalid garden block pose");
+    if (!erosion_library.empty()) {
+        const auto file=(folder/erosion_library).u8string();
+        erosion_object.reset(SDL_LoadObject(reinterpret_cast<const char*>(file.c_str())));
+        if (!erosion_object) throw std::runtime_error(SDL_GetError());
+        erosion_flux=reinterpret_cast<PhysicsLaw>(SDL_LoadFunction(erosion_object.get(),erosion_entry.c_str()));
+        if (!erosion_flux) throw std::runtime_error(SDL_GetError());
+    }
     restore_garden_soil(state);
     if (shop_output_pose) {
         if (!valid_pose(shop_output_pose)) throw std::runtime_error("Missing engine shop output mesh");
@@ -1960,9 +1983,9 @@ namespace {
 constexpr double garden_block_height=.15;
 constexpr int garden_layer_limit=3;
 
-Mat garden_block_pose(int layers) {
+Mat garden_block_pose(double height) {
     auto pose=identity;
-    pose[13]=static_cast<float>(layers*garden_block_height);
+    pose[13]=static_cast<float>(height);
     return pose;
 }
 }
@@ -1972,20 +1995,25 @@ void Scene::restore_garden_soil(WalkWorld& world) {
     std::ifstream file(folder/"garden-soil.txt");
     std::string schema;
     double soil{};
-    if (!(file>>schema>>soil) || schema!="studio-garden-soil-v1" || !(soil>=0. && soil<=garden_capacity)) return;
-    std::map<std::string,int,std::less<>> layers;
+    if (!(file>>schema>>soil) || !(soil>=0. && soil<=garden_capacity) ||
+        (schema!="studio-garden-soil-v1" && schema!="studio-garden-soil-v2")) return;
+    std::map<std::string,std::pair<int,double>,std::less<>> layers;
     std::string part;
     int height{};
     while (file>>std::quoted(part)>>height) {
-        if (height < -garden_layer_limit || height > garden_layer_limit || !layers.emplace(part,height).second) return;
+        double eroded{};
+        if (schema=="studio-garden-soil-v2" && !(file>>eroded)) return;
+        if (height < -garden_layer_limit || height > garden_layer_limit ||
+            !(std::abs(height*garden_block_height+eroded)<=garden_layer_limit*garden_block_height+1e-6) ||
+            !layers.emplace(part,std::pair{height,eroded}).second) return;
     }
     if (!file.eof()) return;
     garden_soil=soil;
     for (auto& block:garden_blocks) {
         const auto saved=layers.find(block.identity);
         if (saved==layers.end()) continue;
-        block.layers=saved->second;
-        const auto transform=garden_block_pose(block.layers);
+        std::tie(block.layers,block.eroded)=saved->second;
+        const auto transform=garden_block_pose(block.layers*garden_block_height+block.eroded);
         world.poses.at(block.pose)=transform;
         for (auto& box:world.colliders) if (box.pose==block.pose) box.update(transform);
     }
@@ -1996,14 +2024,53 @@ bool Scene::save_garden_soil() const {
     auto temporary=path;
     temporary+=".tmp";
     std::ofstream file(temporary);
-    file << "studio-garden-soil-v1 " << std::setprecision(17) << garden_soil << '\n';
-    for (const auto& block:garden_blocks) if (block.layers)
-        file << std::quoted(block.identity) << ' ' << block.layers << '\n';
+    file << "studio-garden-soil-v2 " << std::setprecision(17) << garden_soil << '\n';
+    for (const auto& block:garden_blocks) if (block.layers || block.eroded!=0.)
+        file << std::quoted(block.identity) << ' ' << block.layers << ' ' << block.eroded << '\n';
     file.close();
     if (!file) return false;
     std::error_code error;
     std::filesystem::rename(temporary,path,error);
     return !error;
+}
+
+void Scene::update_garden_block(const GardenBlock& block) {
+    const auto transform=garden_block_pose(block.layers*garden_block_height+block.eroded);
+    if (local_walk) {
+        local_walk->poses.at(block.pose)=transform;
+        for (auto& box:local_walk->colliders) if (box.pose==block.pose) box.update(transform);
+    } else map_machine->set_inventory_pose(block.pose,transform);
+}
+
+void Scene::erode_garden(int zone) {
+    if (!erosion_flux) { inventory_feedback="This property has no erosion kernel"; return; }
+    std::vector<double> offsets(garden_blocks.size());
+    double moved{};
+    const auto area=[](const GardenBlock& block) { return (block.right-block.left)*(block.front-block.back); };
+    for (const auto& edge:erosion_edges) {
+        const auto& a=garden_blocks[edge.a];
+        const auto& b=garden_blocks[edge.b];
+        if (a.zone!=zone) continue;
+        double inputs[3]{}, flux{};
+        inputs[erosion_inputs[0]]=a.layers*garden_block_height+a.eroded;
+        inputs[erosion_inputs[1]]=b.layers*garden_block_height+b.eroded;
+        inputs[erosion_inputs[2]]=edge.spacing;
+        erosion_flux(inputs,&flux);
+        if (!std::isfinite(flux)) { inventory_feedback="The erosion kernel returned invalid soil movement"; return; }
+        const auto volume=flux*std::min({edge.area,area(a),area(b)});
+        moved+=std::abs(volume);
+        offsets[edge.a]-=volume/area(a);
+        offsets[edge.b]+=volume/area(b);
+    }
+    if (moved<1e-8) { inventory_feedback="No loose soil moved in this bed"; return; }
+    for (std::size_t i=0;i<offsets.size();++i) garden_blocks[i].eroded+=offsets[i];
+    if (!save_garden_soil()) {
+        for (std::size_t i=0;i<offsets.size();++i) garden_blocks[i].eroded-=offsets[i];
+        inventory_feedback="Could not save the soil edit";
+        return;
+    }
+    for (std::size_t i=0;i<offsets.size();++i) if (offsets[i]!=0.) update_garden_block(garden_blocks[i]);
+    inventory_feedback="Loose soil settled within this bed";
 }
 
 bool Scene::edit_garden_soil(int layers) {
@@ -2026,8 +2093,10 @@ bool Scene::edit_garden_soil(int layers) {
         reach=t;
     }
     if (!hit || inventory_ray_blocked(world,eye,forward,reach,hit->pose)) return false;
+    if (!layers) { erode_garden(hit->zone); return true; }
     const auto next=hit->layers+layers;
-    if (std::abs(next)>garden_layer_limit) {
+    if (std::abs(next)>garden_layer_limit ||
+        std::abs(next*garden_block_height+hit->eroded)>garden_layer_limit*garden_block_height+1e-6) {
         inventory_feedback="Soil block reached its digging limit";
         return true;
     }
@@ -2052,11 +2121,7 @@ bool Scene::edit_garden_soil(int layers) {
         inventory_feedback="Could not save the soil edit";
         return true;
     }
-    const auto transform=garden_block_pose(next);
-    if (local_walk) {
-        local_walk->poses.at(hit->pose)=transform;
-        for (auto& box:local_walk->colliders) if (box.pose==hit->pose) box.update(transform);
-    } else map_machine->set_inventory_pose(hit->pose,transform);
+    update_garden_block(*hit);
     inventory_feedback=layers>0?"Filled one soil layer":"Dug one soil layer";
     return true;
 }

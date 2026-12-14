@@ -7637,6 +7637,34 @@ void verify_garden_soil(Scene& scene, const std::filesystem::path& receipt) {
                 throw std::runtime_error("Filling did not restore the block and conserve soil");
             std::ofstream report(receipt);
             report << "Equipped the shed shovel. Digging moved the mesh and walk support. Filling restored the same block and soil volume.\n";
+            if (scene.erosion_flux && !scene.erosion_edges.empty()) {
+                const auto& edge=scene.erosion_edges.front();
+                auto& mound=scene.garden_blocks[edge.a];
+                const auto bed=mound.zone;
+                mound.layers=3;
+                scene.update_garden_block(mound);
+                const auto volume=[&] {
+                    double result{};
+                    for (const auto& tile:scene.garden_blocks) if (tile.zone==bed)
+                        result+=(tile.right-tile.left)*(tile.front-tile.back)*(.15*tile.layers+tile.eroded);
+                    return result;
+                };
+                const auto soil_volume=volume();
+                scene.erode_garden(bed);
+                const auto& neighbor=scene.garden_blocks[edge.b];
+                if (!(mound.eroded<0. && neighbor.eroded>0.) || std::abs(volume()-soil_volume)>1e-9 ||
+                    std::abs(scene.walking().poses.at(mound.pose)[13]-(.45+mound.eroded))>1e-6)
+                    throw std::runtime_error("Erosion did not move and conserve the bed's soil");
+                const auto settled=mound.eroded;
+                mound.eroded=0.;
+                WalkWorld restored;
+                restored.poses.resize(scene.walking().poses.size(),identity);
+                scene.restore_garden_soil(restored);
+                if (std::abs(settled-mound.eroded)>1e-10 ||
+                    std::abs(restored.poses.at(mound.pose)[13]-(.45+settled))>1e-6)
+                    throw std::runtime_error("Saved soil erosion did not restore its geometry");
+                report << "Thermal erosion moved the mound into lower neighbors, conserved soil, and restored the moved block from disk.\n";
+            }
             if (!report) throw std::runtime_error("Could not write the soil verification receipt");
             return;
         }
@@ -8028,7 +8056,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     capture(false);
                     manual = std::make_unique<RackPage>(scene,nullptr,true);
                 } else if (captured && e.key.scancode == SDL_SCANCODE_F) {
-                    dirty=scene.edit_garden_soil(1) || dirty;
+                    dirty=scene.edit_garden_soil((e.key.mod&SDL_KMOD_SHIFT)?0:1) || dirty;
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
                     if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading())) {
                         capture(false);
