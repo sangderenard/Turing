@@ -30,6 +30,12 @@ public:
         bool backed{}, closed{true}, tripped{}, card_installed{};
         double rating{}, meter_w{}, card_w{}, volts{}, amps{};
     };
+    struct Transformer {
+        std::string id, room, branch, card;
+        double rated_v{}, rated_a{}, efficiency{}, primary_v{}, primary_w{};
+        double secondary_v{}, secondary_a{}, load_ohm{}, work_fraction{}, field_bytes{};
+        bool card_installed{}, timing{};
+    };
 
     void record(std::string_view key, std::istream& row);
     void boot(const std::filesystem::path& folder);
@@ -45,7 +51,13 @@ public:
     void save() const;
     double light_level(std::string_view scope) const;
     double volts_in(std::string_view room) const;
+    double volts_at(std::string_view branch) const;
     bool supplies(std::string_view room) const;
+    Transformer* transformer(std::string_view id);
+    const Transformer* transformer_for(std::string_view room) const;
+    void sample_transformer(std::string_view room,double work_fraction,double field_bytes);
+    void transformer_card(Transformer& unit);
+    void transformer_timing(Transformer& unit);
     bool ready() const { return !kernels_.empty(); }
     double read(std::string_view column) const;
     bool utility_closed() const { return utility_closed_; }
@@ -73,6 +85,7 @@ private:
     std::map<std::string,Panel> panels_;
     std::vector<Control> controls_;
     std::vector<Breaker> branches_;
+    std::vector<Transformer> transformers_;
     std::map<std::string,std::string,std::less<>> light_branches_;
     std::filesystem::path save_path_;
     double pending_{};

@@ -66,6 +66,20 @@ void HousePower::record(std::string_view key,std::istream& row) {
     } else if (key=="house_power_light") {
         row >> std::quoted(name) >> std::quoted(id);
         light_branches_.emplace(name,id);
+    } else if (key=="house_power_transformer") {
+        Transformer unit;
+        Control control;
+        row >> std::quoted(unit.id) >> std::quoted(unit.room) >> std::quoted(unit.branch);
+        control.id=unit.id;
+        control.label="Isolation transformer";
+        vec(control.center);
+        vec(control.half);
+        vec(control.normal);
+        row >> unit.rated_v >> unit.rated_a >> unit.efficiency >> std::quoted(unit.card);
+        if (!(unit.rated_v>0.) || !(unit.rated_a>0.) || !(unit.efficiency>0. && unit.efficiency<=1.))
+            throw std::runtime_error("Invalid transformer "+unit.id);
+        transformers_.push_back(std::move(unit));
+        controls_.push_back(std::move(control));
     } else {
         throw std::runtime_error("Unknown house power record");
     }
@@ -74,9 +88,10 @@ void HousePower::record(std::string_view key,std::istream& row) {
 
 void HousePower::boot(const std::filesystem::path& folder) {
     if (!ready()) return;
-    if (kernels_.size()!=6 || branches_.empty() || !(service_rating_>0)) throw std::runtime_error("Incomplete house power service");
-    for (const auto* id : {"start","transfer","feeder","supply","meter","room"}) {
-        auto& law=kernels_.at(id);
+    if (branches_.empty() || !(service_rating_>0)) throw std::runtime_error("Incomplete house power service");
+    for (const auto* id : {"start","transfer","feeder","supply","meter","room"}) (void)kernels_.at(id);
+    if (!transformers_.empty()) (void)kernels_.at("transformer");
+    for (auto& [id,law]:kernels_) {
         if (law.inputs.empty() || law.outputs.empty() ||
             std::filesystem::path(law.library).filename()!=law.library)
             throw std::runtime_error("Invalid house power kernel path or schema");
@@ -119,7 +134,9 @@ void HousePower::step(double seconds) {
     s["load_w"]=s["utility_load_w"]=0.;
     for (const auto& branch:branches_) {
         if (!branch.closed || branch.tripped || !panel_closed(branch.panel)) continue;
-        s[branch.backed?"load_w":"utility_load_w"]+=branch.card_installed?branch.card_w:branch.meter_w;
+        auto& demand=s[branch.backed?"load_w":"utility_load_w"];
+        demand+=branch.card_installed?branch.card_w:branch.meter_w;
+        for (const auto& unit:transformers_) if (unit.branch==branch.id) demand+=unit.primary_w;
     }
     kernels_.at("start").run(s);
     kernels_.at("transfer").run(s);
@@ -131,6 +148,21 @@ void HousePower::step(double seconds) {
     s["utility_out_t"]=s.at("utility_out_t_next");
     s["ags_latch"]=s.at("ags_latch_next");
     s["gen_ok_t"]=s.at("gen_ok_t_next");
+    for (auto& unit:transformers_) {
+        const auto branch=std::find_if(branches_.begin(),branches_.end(),
+                                      [&](const auto& row){return row.id==unit.branch &&
+                                          (row.room==unit.room || (row.id=="studio-lighting" && unit.room=="photo_studio"));});
+        if (branch==branches_.end()) throw std::runtime_error("Transformer has no room feed: "+unit.id);
+        unit.primary_v=branch_feed(*branch);
+        kernels_.at("transformer").run(s,{{"primary_v",unit.primary_v},{"secondary_nominal_v",unit.rated_v},
+            {"secondary_limit_a",unit.rated_a},{"efficiency",unit.efficiency},{"analog_amps",.12},
+            {"work_fraction",unit.timing?unit.work_fraction:0.},{"field_bytes",unit.field_bytes},
+            {"winding_card",unit.card_installed?1.:0.}});
+        unit.secondary_v=s.at("secondary_v");
+        unit.secondary_a=s.at("secondary_a");
+        unit.load_ohm=s.at("secondary_load_ohm");
+        unit.primary_w=s.at("primary_w");
+    }
 
     std::map<std::string,double> panel_amps;
     double utility_w=0., transfer_w=0.;
@@ -138,8 +170,11 @@ void HousePower::step(double seconds) {
         branch.volts=branch_feed(branch);
         kernels_.at("room").run(s,{{"room_v",branch.volts},{"room_limit_a",branch.rating},
             {"room_card",branch.card_installed?1.:0.},{"room_meter_w",branch.meter_w},{"room_card_w",branch.card_w}});
-        if (s.at("room_trip")>.5) branch.tripped=true;
-        branch.amps=branch.tripped?0.:s.at("room_amps");
+        branch.amps=s.at("room_amps");
+        for (const auto& unit:transformers_)
+            if (unit.branch==branch.id && unit.primary_v>0.) branch.amps+=unit.primary_w/unit.primary_v;
+        if (s.at("room_trip")>.5 || branch.amps>branch.rating) branch.tripped=true;
+        if (branch.tripped) branch.amps=0.;
         if (branch.tripped) branch.volts=0.;
         panel_amps[branch.panel]+=branch.amps;
         if (branch.panel=="grotto-panel") panel_amps["utility-junction"]+=branch.amps;
@@ -148,7 +183,11 @@ void HousePower::step(double seconds) {
         if (panel_amps[id]>panel.rating) panel.tripped=true;
     for (auto& branch:branches_) {
         branch.volts=branch_feed(branch);
-        if (branch.volts==0.) branch.amps=0.;
+        if (branch.volts==0.) {
+            branch.amps=0.;
+            for (auto& unit:transformers_) if (unit.branch==branch.id)
+                unit.primary_v=unit.primary_w=unit.secondary_v=unit.secondary_a=unit.load_ohm=0.;
+        }
         (branch.backed?transfer_w:utility_w)+=branch.volts*branch.amps;
     }
     // Meter final outlet deliveries after room and panel trips. Preserve the compiled charger draw.
@@ -248,6 +287,35 @@ double HousePower::volts_in(std::string_view room) const {
 
 bool HousePower::supplies(std::string_view room) const { return volts_in(room)>=96.; }
 
+double HousePower::volts_at(std::string_view id) const {
+    const auto branch=std::find_if(branches_.begin(),branches_.end(),[&](const auto& row){return row.id==id;});
+    return branch==branches_.end()||!ready()?120.:branch->volts;
+}
+
+HousePower::Transformer* HousePower::transformer(std::string_view id) {
+    const auto found=std::find_if(transformers_.begin(),transformers_.end(),[&](const auto& unit){return unit.id==id;});
+    return found==transformers_.end()?nullptr:&*found;
+}
+
+const HousePower::Transformer* HousePower::transformer_for(std::string_view room) const {
+    const auto found=std::find_if(transformers_.begin(),transformers_.end(),[&](const auto& unit){return unit.room==room;});
+    return found==transformers_.end()?nullptr:&*found;
+}
+
+void HousePower::sample_transformer(std::string_view room,double work_fraction,double field_bytes) {
+    for (auto& unit:transformers_) if (unit.room==room) {
+        unit.work_fraction=std::clamp(work_fraction,0.,1.);
+        unit.field_bytes=field_bytes;
+    }
+}
+
+void HousePower::transformer_card(Transformer& unit) { unit.card_installed=!unit.card_installed; apply(); }
+void HousePower::transformer_timing(Transformer& unit) {
+    unit.timing=!unit.timing;
+    if (!unit.timing) unit.work_fraction=0.;
+    apply();
+}
+
 void HousePower::save() const {
     if (save_path_.empty()) return;
     auto temporary=save_path_;
@@ -258,6 +326,7 @@ void HousePower::save() const {
     for (const auto& [id,panel]:panels_) out << "panel " << id << ' ' << panel.closed << ' ' << panel.tripped << '\n';
     for (const auto& row:branches_) out << "branch " << row.id << ' ' << row.closed << ' ' << row.tripped
         << ' ' << row.card_installed << ' ' << row.card_w << '\n';
+    for (const auto& unit:transformers_) out << "transformer " << unit.id << ' ' << unit.card_installed << ' ' << unit.timing << '\n';
     out.close();
     if (!out) return;
     std::error_code ignored;
@@ -287,6 +356,12 @@ void HousePower::restore() {
             bool closed{},tripped{};
             if (row >> id >> closed >> tripped; row && panels_.contains(id)) {
                 panels_.at(id).closed=closed; panels_.at(id).tripped=tripped;
+            }
+        } else if (type=="transformer") {
+            bool card{},timing{};
+            if (row >> id >> card >> timing) if (auto* unit=transformer(id)) {
+                unit->card_installed=card;
+                unit->timing=timing;
             }
         } else if (type=="branch") {
             bool closed{},tripped{},card{};

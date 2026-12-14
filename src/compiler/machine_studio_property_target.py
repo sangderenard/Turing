@@ -427,6 +427,10 @@ def _package_house_electrical(electric, native, out, add, quoted):
             quoted(branch["room"]),branch["feed"],branch["amps"],branch["meter_w"],quoted(branch["card"]))
     for scope, branch in electric["light_branches"].items():
         add("house_power_light",quoted(scope),quoted(branch))
+    for transformer in electric.get("transformers", ()):
+        add("house_power_transformer",quoted(transformer["id"]),quoted(transformer["room"]),
+            quoted(transformer["branch"]),*transformer["position"],*transformer["half"],*transformer["normal"],
+            transformer["rated_v"],transformer["rated_a"],transformer["efficiency"],quoted(transformer["card"]))
 
 
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
@@ -911,6 +915,14 @@ void main() {""")
     owners = {}
     service_pointer_poses = {}
     next_pose = 1  # pose 0 is the identity for every static object
+    if (generator := data.get("property_services",{}).get("generator")) and generator.get("bake"):
+        baked=[row for row in data["placements"]
+               if row[11]==generator["bake"] and "engine-sim-bake" in row[12]]
+        if not baked or not any(row[3]==generator["flywheel"] for row in baked):
+            raise ValueError("The installed generator is missing its Engine Sim mesh or crank group")
+        owners[generator["flywheel"]]=next_pose
+        add("generator_engine_bake",next_pose,*generator["shaft_at"],*generator["crank_axis"])
+        next_pose+=1
     for link in walk["connections"]:
         door = link.get("door")
         if not door:

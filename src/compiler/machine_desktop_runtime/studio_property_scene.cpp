@@ -151,6 +151,12 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (!map_machine) throw std::runtime_error("Map data was supplied without a placed machine");
             map_machine->record(key, row);
         } else if (key.starts_with("house_power_")) house_power.record(key,row);
+        else if (key=="generator_engine_bake") {
+            auto& bake=generator_bake.emplace();
+            row >> bake.pose >> bake.origin >> bake.axis;
+            if (!row || bake.pose<=0 || std::abs(dot(bake.axis,bake.axis)-1.)>.001)
+                throw std::runtime_error("Invalid installed Engine Sim bake");
+        }
         else if (key == "physics") row >> std::quoted(dll) >> std::quoted(entry);
         else if (key == "input") {
             double value{};
@@ -777,6 +783,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
     if (!grouped_lights.empty()) grouped_lights.insert(grouped_lights.begin(),lights.begin(),lights.end());
     lights.insert(lights.end(), lamps.begin(), lamps.end());
     house_power.boot(folder);
+    if (generator_bake && !valid_pose(generator_bake->pose)) throw std::runtime_error("Invalid generator shaft pose");
     if (house_power.ready()) step_house_power(0.);
     state.start_direction = target-eye;
     authored_eye_height = authored_eye;
@@ -792,6 +799,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
     (void)state.physics_out.at("velocity_y_next");
     state.load_physics(folder / std::filesystem::u8path(dll), entry);
     if (map_machine) {
+        if (house_power.ready()) map_machine->set_house_power(&house_power);
         if (map_machine->boot_walk(local_walk)) local_walk.reset();
         map_machine->sync_player(walking().position, WalkWorld::eye_height);
         if (!standalone_still) {
@@ -839,8 +847,25 @@ const std::vector<Light>& Scene::light_sources(std::size_t limit) const {
 
 bool Scene::step_house_power(double elapsed) {
     if (!house_power.ready()) return false;
-    if (elapsed>0. && !house_power.advance(elapsed)) return false;
     bool dirty=false;
+    if (generator_bake && elapsed>0. && house_power.read("gen_run")>.5) {
+        auto& bake=*generator_bake;
+        const auto delta=walking().position-bake.origin;
+        if (dot(delta,delta)<25.) {
+            bake.phase=std::fmod(bake.phase+elapsed*house_power.read("gen_rpm")*std::numbers::pi/30.,
+                                 2.*std::numbers::pi);
+            const auto shaft=rigid(bake.axis,bake.phase,bake.origin,bake.origin);
+            if (local_walk) local_walk->poses.at(bake.pose)=shaft;
+            else map_machine->set_inventory_pose(bake.pose,shaft);
+            dirty=true;
+        }
+    }
+    house_power_sample+=elapsed;
+    if (house_power_sample>=.25) {
+        if (map_machine) map_machine->sample_house_power();
+        house_power_sample=0.;
+    }
+    if (elapsed>0. && !house_power.advance(elapsed)) return dirty;
     for (auto* rows : {&lights,&grouped_lights})
         for (auto& light:*rows) {
             const auto level=house_power.light_level(light.group);

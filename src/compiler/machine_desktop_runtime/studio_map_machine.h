@@ -135,6 +135,8 @@ public:
     bool console_panel_input(const std::string& pin, int steps);
     bool tone_control(const std::string& owner, const std::string& pin, int steps);
     bool tone_powered(const std::string& owner) const;
+    void set_house_power(HousePower* power) { house_power_ = power; }
+    void sample_house_power();
     bool tone_panel_connected(const std::string& owner) const;
     std::optional<double> tone_frequency(const std::string& owner) const;
     std::vector<std::pair<std::string, int>> rack_table_modes(const std::string& rack) const;
@@ -322,6 +324,9 @@ private:
         std::uint64_t silence{};
         std::size_t next_input{};
         double period{}, elapsed{}, rate{};
+        std::size_t field_bytes{};
+        double timed_seconds{};
+        bool timing_sampled{};
         double* scalar(const std::string& field) const;
         bool request_mode(int mode) const;
     };
@@ -335,9 +340,15 @@ private:
         NodusHeadlessGraph* graph{};
         int table{-1};
         std::optional<std::size_t> seat, chassis, active_chip;
+        std::size_t field_bytes{};
+        double timed_seconds{};
+        bool timing_sampled{};
         std::span<double> field(const char* name) const;
     };
     std::map<std::string,SocketedBoard,std::less<>> socketed_boards;
+    HousePower* house_power_{};
+    std::map<NodusHeadlessGraph*,bool> power_timing_;
+    double power_sample_time_{};
     void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder);
     void refresh_socketed_boards(double dt);
 

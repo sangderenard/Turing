@@ -323,6 +323,13 @@ struct Scene {
     bool use_face_control(int steps = 0, bool capture = false);
     bool step_house_power(double elapsed);
     HousePower house_power;
+    double house_power_sample{};
+    struct EngineBake {
+        int pose{};
+        Vec origin{}, axis{};
+        double phase{};
+    };
+    std::optional<EngineBake> generator_bake;
     const FaceControl* aimed_face_control() const;
     bool face_control_available(const FaceControl& control) const;
     const RackBinder* aimed_rack_binder() const;

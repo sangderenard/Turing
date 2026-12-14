@@ -3892,6 +3892,10 @@ public:
         : power_(power), id_(control.id), title_(control.label), rows_(power.breakers(control.id)) { paint(); }
 
     void key(SDL_Scancode key) {
+        if (auto* unit=power_.transformer(id_)) {
+            if (key==SDL_SCANCODE_C) power_.transformer_card(*unit);
+            if (key==SDL_SCANCODE_T) power_.transformer_timing(*unit);
+        }
         if (id_=="meter" && key==SDL_SCANCODE_U) power_.switch_utility();
         if (id_=="generator" && key==SDL_SCANCODE_G) power_.cycle_generator();
         if (!rows_.empty()) {
@@ -3930,7 +3934,18 @@ public:
         const auto source=sources.at(static_cast<std::size_t>(power_.read("source")));
         text_at(canvas,42,85,"Utility "+fmt(power_.read("mains_v"))+" V    Backed "+fmt(power_.read("panel_v"))+
                 " V    Transfer: "+std::string(source),2,accent);
-        if (id_=="meter") {
+        if (const auto* unit=power_.transformer(id_)) {
+            text_at(canvas,42,146,unit->room,2,ink);
+            text_at(canvas,42,196,"Primary    "+fmt(unit->primary_v)+" V    "+fmt(unit->primary_w)+" W",2,ink);
+            text_at(canvas,42,248,"Secondary  "+fmt(unit->secondary_v)+" V    "+fmt(unit->secondary_a,2)+" A / "+
+                    fmt(unit->rated_a,2)+" A",2,ink);
+            text_at(canvas,42,294,"Equivalent load  "+fmt(unit->load_ohm)+" ohm",2,ink);
+            text_at(canvas,42,366,"Retained numeric fields  "+fmt(unit->field_bytes/1024.,0)+" KiB",2,accent);
+            text_at(canvas,42,412,unit->timing?"Nodus work  "+fmt(unit->work_fraction*100.)+"% of one core":
+                    "Nodus work  timing disabled",2,accent);
+            text_at(canvas,42,486,unit->card_installed?"Winding simulation card seated":"Expansion slot empty · Thin supply",2,ink);
+            text_at(canvas,42,682,"C  Card    T  Optional timing    Esc  Close",2,ink);
+        } else if (id_=="meter") {
             text_at(canvas,42,168,fmt(power_.read("utility_kwh"),3)+" kWh",4,ink);
             text_at(canvas,42,240,fmt(power_.read("utility_w"),0)+" W from utility",2,ink);
             text_at(canvas,42,295,power_.utility_closed()?"Utility service connected":"Utility service disconnected",2,ink);
