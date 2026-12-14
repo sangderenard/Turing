@@ -235,6 +235,19 @@ def _package_table_modes(data, add, quoted):
             quoted(setting["mode"]))
 
 
+def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add, quoted):
+    for owner, regions in faceplates.items():
+        for control in regions:
+            if control["role"] != "control":
+                continue
+            add("face_control", quoted(owner), quoted(control["id"]), quoted(control["label"]),
+                quoted(control.get("machine", "")), quoted(control.get("action", "")), int(control["drag"]),
+                *control["center"], *control["right"], *control["up"], *control["normal"], *control["half"],
+                int(control.get("rear", False)), *control["face_center"], *control["face_half"],
+                int(bool(control.get("control_positions"))),shifted_controls.get(control["id"],0),
+                retrofit_controls.get(control["id"],-1))
+
+
 def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=()):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
@@ -1097,16 +1110,7 @@ void main() {""")
                         details.append(f"{board['board']}: {', '.join(board['chips'])}   ({status})")
                 values = [card["title"], card["identity"], card["room"], card["drawing"], *details]
                 stream.write(" ".join(quoted(value) for value in values) + "\n")
-    for owner, regions in data.get("faceplates", {}).items():
-        for control in regions:
-            if control["role"] != "control":
-                continue
-            add("face_control", quoted(owner), quoted(control["id"]), quoted(control["label"]),
-                quoted(control.get("machine", "")), quoted(control.get("action", "")), int(control["drag"]),
-                *control["center"], *control["right"], *control["up"], *control["normal"], *control["half"],
-                int(control.get("rear", False)), *control["face_center"], *control["face_half"],
-                int(bool(control.get("control_positions"))),shifted_controls.get(control["id"],0),
-                retrofit_controls.get(control["id"],-1))
+    _package_face_controls(data.get("faceplates", {}), shifted_controls, retrofit_controls, add, quoted)
     write_faceplate_cache(data,out/"faceplates.json")
     if monitor := data.get("map_display"):
         add("monitor", material_ids["display_screen"], *monitor["pixels"], *monitor["center"],
