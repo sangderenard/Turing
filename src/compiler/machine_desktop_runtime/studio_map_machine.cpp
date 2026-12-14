@@ -693,6 +693,8 @@ struct PhongCircuit {
     std::exception_ptr failure;
     uint64_t work{};
     bool paint{};
+    mutable std::mutex importance_lock;
+    std::vector<std::size_t> emissive_order;
 
     ~PhongCircuit() {
         if (work) nodus_tensor_destroy(work);
@@ -749,13 +751,34 @@ public:
                 uint64_t handle{};
                 std::size_t size{};
                 if (port.consume(port.host,0,&handle,sizeof(handle),&size)) {
-                    std::array<double,10> view{};
                     NodusTensorDesc desc{};
-                    const bool valid = size == sizeof(handle) && nodus_tensor_describe(handle,&desc) == NODUS_OK &&
-                        desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1 && desc.shape[0] == view.size() &&
+                    const bool shape_valid = size == sizeof(handle) && nodus_tensor_describe(handle,&desc) == NODUS_OK &&
+                        desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1 && desc.shape[0] >= 2 && desc.shape[0] <= (1u<<20);
+                    double tag{};
+                    const bool valid = shape_valid && nodus_tensor_read(handle,(desc.shape[0]-1)*sizeof(tag),
+                                                                       &tag,sizeof(tag)) == sizeof(tag);
+                    if (valid && tag == emissive_importance_packet) {
+                        std::vector<double> packet(desc.shape[0]);
+                        const auto bytes = packet.size()*sizeof(double);
+                        const bool complete = nodus_tensor_read(handle,0,packet.data(),bytes) == int64_t(bytes);
+                        nodus_tensor_destroy(handle);
+                        if (!complete || !std::isfinite(packet[packet.size()-2]) || packet[packet.size()-2] < 1.)
+                            throw std::runtime_error("Phong scene chip rejected emissive importance");
+                        std::vector<std::size_t> groups;
+                        for (const auto value : std::span(packet).first(packet.size()-2)) {
+                            if (!std::isfinite(value) || value < 0 || value >= (1u<<20) || value != std::floor(value))
+                                throw std::runtime_error("Phong scene chip rejected an emissive group identity");
+                            groups.push_back(static_cast<std::size_t>(value));
+                        }
+                        const std::lock_guard lock(circuit_.importance_lock);
+                        circuit_.emissive_order = std::move(groups);
+                        return;
+                    }
+                    std::array<double,10> view{};
+                    const bool camera = valid && desc.shape[0] == view.size() &&
                         nodus_tensor_read(handle,0,view.data(),sizeof(view)) == sizeof(view);
                     nodus_tensor_destroy(handle);
-                    if (!valid || !std::isfinite(view.back()) || view.back() < 1)
+                    if (!camera || !std::isfinite(view.back()) || view.back() < 1)
                         throw std::runtime_error("Phong scene chip rejected the Camera view");
                     std::copy_n(view.begin(),9,circuit_.columns<double>("view",9));
                     circuit_.scalar("camera_revision") = static_cast<int64_t>(view.back());
@@ -3922,6 +3945,12 @@ std::vector<std::pair<std::string,int>> MapMachine::machine_table_modes(std::str
     return result;
 }
 
+std::filesystem::path MapMachine::clock_table_product(const NodusHeadlessGraph* graph, int module,
+                                                     const std::filesystem::path& folder) const {
+    if (graph == canvas && module == table) return packaged_file(folder,receipt);
+    return view_rack ? view_rack->table_product(graph,module) : std::filesystem::path{};
+}
+
 bool MapMachine::set_machine_table_mode(std::string_view owner, std::string_view table, int mode) {
     if (table.empty()) return false;
     NodusHeadlessGraph* graph{};
@@ -4032,8 +4061,15 @@ static std::string load_board_row(const std::filesystem::path& abi_path, const s
     constexpr const char* suffix = ".so";
 #endif
     const auto binary = library / "bin" / (abi.module_name + "_cpython" + suffix);
+    const auto sources = library / "source/tools";
+    const auto retained = sources / (abi.module_name + ".py");
+    nodus::python_row::Descriptor deployed;
+    std::error_code path_error;
+    const bool installed_source = nodus::python_row::read_descriptor(
+        (sources / (abi.module_name + ".pyabi")).string(),&deployed,nullptr) &&
+        std::filesystem::equivalent(std::filesystem::u8path(deployed.source_path),retained,path_error);
     char tool[1024]{};
-    if (!(std::filesystem::is_regular_file(binary) &&
+    if (!(installed_source && std::filesystem::is_regular_file(binary) &&
           gp_plugin_load_from_path(binary.string().c_str(),tool,sizeof(tool)))) {
         GP_PythonRowDeploymentReport report{};
         if (!nodus_headless_deploy_python_row(abi_path.string().c_str(),"cpython",nullptr,nullptr,nullptr,nullptr,
@@ -4759,6 +4795,13 @@ LightMixValue MapMachine::light_mix(std::string_view profile, std::string_view g
 uint64_t MapMachine::light_mix_revision() const {
     const auto* light = compute ? compute->light() : nullptr;
     return light && !light->sources.empty() ? uint64_t(light->selection()[4]) : 0;
+}
+
+std::vector<std::size_t> MapMachine::phong_emissive_order() const {
+    const auto* board = compute ? compute->phong() : nullptr;
+    if (!board) return {};
+    const std::lock_guard lock(board->importance_lock);
+    return board->emissive_order;
 }
 
 LightMixDisplay MapMachine::light_mix_display() const {

@@ -4,6 +4,7 @@
 #include "studio_property_scene.h"
 #include "studio_view_rack.h"
 #include "tensor_state_library_tool.h"
+#include "thread_manager.h"
 
 #include <SDL3/SDL_opengl.h>
 #include <SDL3/SDL_opengl_glext.h>
@@ -24,6 +25,7 @@
 #include <numbers>
 #include <numeric>
 #include <mutex>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -696,6 +698,7 @@ struct Renderer {
     std::optional<uint64_t> light_profile_revision;
     std::optional<uint64_t> preview_mix_revision;
     std::vector<Light> preview_lights;
+    std::vector<std::size_t> preview_emissive_order;
     std::size_t preview_light_limit{};
     ConsoleSurface blueprint_display;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> blueprint_slide{nullptr, SDL_DestroySurface};
@@ -1377,18 +1380,39 @@ Renderer::LiveShadows Renderer::prepare_live_shadows(bool changed) {
     const auto* map = scene.map_machine.get();
     const auto limit = std::min<std::size_t>(studio_light_slots,map ? map->light_budget().lights : studio_light_slots);
     const auto revision = map ? map->light_mix_revision() : 0;
-    if (preview_mix_revision != revision || preview_light_limit != limit) {
+    const auto& candidates = scene.lights.size() > limit && !scene.grouped_lights.empty()
+        ? scene.grouped_lights : scene.lights;
+    auto importance = map && candidates.size() > limit ? map->phong_emissive_order() : std::vector<std::size_t>{};
+    if (preview_mix_revision != revision || preview_light_limit != limit || preview_emissive_order != importance) {
         preview_mix_revision = revision;
         preview_light_limit = limit;
-        preview_lights = scene.lights.size() > limit && !scene.grouped_lights.empty()
-            ? scene.grouped_lights : scene.lights;
-        const auto first_point = preview_lights.begin()+(wall ? 2 : 1);
-        for (auto light = first_point; light != preview_lights.end(); ++light)
+        preview_emissive_order = std::move(importance);
+        auto selected = candidates;
+        const auto first_point = selected.begin()+(wall ? 2 : 1);
+        for (auto light = first_point; light != selected.end(); ++light)
             light->priority = map ? map->light_mix(light->profile,light->group).priority : 0.;
-        std::stable_sort(first_point,preview_lights.end(),
-                         [](const auto& a,const auto& b) { return a.priority > b.priority; });
-        if (preview_lights.size() > limit) preview_lights.resize(limit);
-        live_shadow_sources = nullptr;
+        std::map<std::string_view,std::size_t> rank;
+        if (map && map->views()) {
+            const auto groups = map->views()->geometry_groups();
+            for (std::size_t i=0; i<preview_emissive_order.size(); ++i) {
+                const auto group = preview_emissive_order[i];
+                if (group < groups.size()) rank.emplace(groups[group].identity,i);
+            }
+        }
+        const auto order = [&](std::string_view group) {
+            const auto match = rank.find(group);
+            return match == rank.end() ? rank.size() : match->second;
+        };
+        std::stable_sort(first_point,selected.end(),[&](const auto& a,const auto& b) {
+            if (a.priority != b.priority) return a.priority > b.priority;
+            return order(a.group) < order(b.group);
+        });
+        if (selected.size() > limit) selected.resize(limit);
+        // Only an actual change to the point-light positions invalidates the shadow layers.
+        if (!std::equal(selected.begin(),selected.end(),preview_lights.begin(),preview_lights.end(),
+                        [](const Light& a,const Light& b) { return a.position == b.position; }))
+            live_shadow_sources = nullptr;
+        preview_lights = std::move(selected);
     }
     frame.lights = &preview_lights;
     if (frame.sun) frame.views.push_back(sun);
@@ -3728,14 +3752,15 @@ private:
 
 class HouseClockPage {
 public:
-    explicit HouseClockPage(NodusHeadlessGraph* root) {
-        collect(root,"House canvas",0);
+    explicit HouseClockPage(const Scene& scene) : scene_(scene) {
+        collect(scene.map_machine->house_graph(),"House canvas",0);
         if (!canvases_.empty()) paint();
     }
     void select(int offset) {
         if (canvases_.empty()) return;
         selected_ = std::clamp(selected_+offset,0,int(canvases_.size())-1);
         module_ = 0;
+        first_row_ = 0;
         paint();
     }
     void table(int offset) {
@@ -3743,6 +3768,12 @@ public:
         const auto count=nodus_headless_get_module_count(canvases_[selected_].graph);
         if (count <= 0) return;
         module_ = ((module_+offset)%count+count)%count;
+        first_row_ = 0;
+        paint();
+    }
+    void rows() {
+        inspect_rows_ = !inspect_rows_;
+        first_row_ = 0;
         paint();
     }
     void execution_mode(int mode) {
@@ -3784,7 +3815,11 @@ public:
             if (x >= 945 && x < 1005) select(1);
         } else if (event.type == SDL_EVENT_MOUSE_WHEEL &&
                    x >= 0 && x < raster_width && y >= header && y < PageSurface::height) {
-            nodus_headless_ui_mouse(canvases_[selected_].graph,4,x,y-header,0,0,0,scroll);
+            if (inspect_rows_) {
+                constexpr int visible = 21;
+                const auto count = nodus_headless_get_module_row_count(canvases_[selected_].graph,module_);
+                first_row_ = std::clamp(first_row_ - int(std::round(scroll)),0,std::max(0,count-visible));
+            } else nodus_headless_ui_mouse(canvases_[selected_].graph,4,x,y-header,0,0,0,scroll);
             paint();
         }
     }
@@ -3794,10 +3829,12 @@ public:
 private:
     static constexpr int header=87, raster_width=PageSurface::width, raster_height=PageSurface::height-header;
     struct Entry { NodusHeadlessGraph* graph; std::string title; };
+    const Scene& scene_;
     std::vector<Entry> canvases_;
     std::vector<uint8_t> pixels_=std::vector<uint8_t>(raster_width*raster_height*4);
     PageSurface sheet_;
-    int selected_{},module_{};
+    int selected_{},module_{},first_row_{};
+    bool inspect_rows_{};
 
     void collect(NodusHeadlessGraph* graph,std::string title,int depth) {
         if (!graph) return;
@@ -3814,9 +3851,6 @@ private:
     }
     void paint() {
         const auto& item=canvases_[selected_];
-        if (!nodus_headless_ui_viewport(item.graph,raster_width,raster_height) ||
-            !gp_canvas_raster_rgba(nodus_headless_canvas_context(item.graph),pixels_.data(),int32_t(pixels_.size())))
-            throw std::runtime_error("Cannot draw the live Nodus canvas");
         auto* renderer=sheet_.canvas();
         color(renderer,{18,31,40,255});
         SDL_RenderClear(renderer);
@@ -3832,10 +3866,47 @@ private:
             text_at(renderer,18,36,std::string(table.label)+"   "+name+"   1 / "+std::to_string(int64_t(skip)+1),
                     1.f,{227,241,247,255});
         }
-        text_at(renderer,18,62,"PgUp/PgDn Canvas   Up/Down Table   0 Inherit  1 Sequential  2 Pooled  3 Slip  4 Free   -/+ Cadence   Esc Close",
+        text_at(renderer,18,62,"PgUp/PgDn Canvas  Up/Down Table  0 Inherit  1 Sequential  2 Pooled  3 Slip  4 Free  -/+ Cadence  R Rows",
                 1.f,{164,204,221,255});
         text_at(renderer,768,22,std::to_string(selected_+1)+"/"+std::to_string(canvases_.size()),1.5f,{227,241,247,255});
         text_at(renderer,898,22,"PREV  NEXT",1.25f,{227,241,247,255});
+        const auto canvas = nodus_headless_canvas_context(item.graph);
+        if (inspect_rows_) {
+            const auto receipt = scene_.map_machine->clock_table_product(item.graph,module_,scene_.folder);
+            constexpr SDL_Color heading{164,204,221,255}, body{227,241,247,255};
+            if (!receipt.empty()) {
+                const auto package = receipt.parent_path();
+                text_at(renderer,18,93,receipt.lexically_relative(scene_.folder).generic_string(),1.f,heading);
+                std::string retained;
+                for (const auto* file : {"authored-source.py","compiler-request.json","extraction-contract.yaml","repository-ssa.txt"}) {
+                    if (std::filesystem::is_regular_file(package/file)) {
+                        if (!retained.empty()) retained += "   ";
+                        retained += file;
+                    }
+                }
+                text_at(renderer,18,112,retained,1.f,heading);
+            }
+            text_at(renderer,18,142,"ROW  KIND      IN  OUT  LIVE TOOL",1.f,heading);
+            const int count = gp_canvas_get_module_row_count(canvas,module_);
+            for (int row=first_row_; row<std::min(first_row_+21,count); ++row) {
+                GP_CanvasModuleRowInfo info{};
+                char plugin[512]{};
+                if (!gp_canvas_get_module_row(canvas,module_,row,&info,plugin,sizeof(plugin))) continue;
+                const auto kind = static_cast<ModuleRowKind>(info.kind);
+                const char* name = kind == ModuleRowKind::Input ? "Input" : kind == ModuleRowKind::Output ? "Output" : "Tool";
+                const float y = 169.f+24.f*float(row-first_row_);
+                text_at(renderer,18,y,std::to_string(row+1),1.f,body);
+                text_at(renderer,58,y,name,1.f,body);
+                text_at(renderer,132,y,std::to_string(info.consumes),1.f,body);
+                text_at(renderer,166,y,std::to_string(info.produces),1.f,body);
+                text_at(renderer,212,y,*plugin ? std::string(plugin).substr(0,97) : std::to_string(info.tool),1.f,body);
+            }
+            sheet_.upload();
+            return;
+        }
+        if (!nodus_headless_ui_viewport(item.graph,raster_width,raster_height) ||
+            !gp_canvas_raster_rgba(canvas,pixels_.data(),int32_t(pixels_.size())))
+            throw std::runtime_error("Cannot draw the live Nodus canvas");
         std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> image(
             SDL_CreateSurfaceFrom(raster_width,raster_height,SDL_PIXELFORMAT_RGBA32,pixels_.data(),raster_width*4),
             SDL_DestroySurface);
@@ -7033,10 +7104,12 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
     if (scene.aimed_face_control() != &*clock)
         throw std::runtime_error("The vestibule clock could not be aimed at");
     auto* root=scene.map_machine->house_graph();
-    HouseClockPage page(root);
+    HouseClockPage page(scene);
     if (page.canvas_count() < 3) throw std::runtime_error("House clock did not discover nested canvases");
     page.select(1);
     page.select(-1);
+    page.rows();
+    page.rows();
     int before{};
     if (!nodus_headless_get_module_exec_mode(root,0,&before)) throw std::runtime_error("Missing root table");
     const int mode=before == 1 ? 0 : 1;
@@ -7056,6 +7129,54 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
     std::ofstream report(receipt);
     report << "Aimed at the vestibule clock. Opened the live house Nodus graph and "
            << page.canvas_count()-1 << " nested canvases. Changed and restored a root table's mode and cadence.\n";
+}
+
+void verify_emissive_importance(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
+    auto& map = *scene.map_machine;
+    const auto groups = map.views()->geometry_groups();
+    std::map<std::string_view,std::size_t> group_ids;
+    for (std::size_t i=0; i<groups.size(); ++i) group_ids.emplace(groups[i].identity,i);
+    std::ofstream report(receipt);
+    std::vector<std::size_t> previous;
+    if (!map.light_control("light_limit",-4)) throw std::runtime_error("Cannot set the live light budget for ranking");
+    for (const auto eye : {Vec{15.71,4.644,-3.78},Vec{28.,1.65,10.5}}) {
+        scene.place_for_verification(eye);
+        const auto center = scene.walking().eye();
+        std::set<std::size_t> expected;
+        for (const auto& light : scene.lights) {
+            const auto group = group_ids.find(light.group);
+            if (group == group_ids.end() || light.intensity <= 0.) continue;
+            const auto radius = 6.+std::sqrt(light.intensity/std::numbers::pi);
+            const auto delta = light.position-center;
+            if (dot(delta,delta) <= radius*radius) expected.insert(group->second);
+        }
+        renderer.draw(320,180,true,0.);
+        std::vector<std::size_t> order;
+        for (int tick=0; tick<120; ++tick) {
+            map.idle(1./120.);
+            order = map.phong_emissive_order();
+            if (std::set(order.begin(),order.end()) == expected) break;
+            SDL_Delay(1);
+        }
+        if (expected.empty() || order == previous || order.size() != expected.size() ||
+            std::set(order.begin(),order.end()) != expected)
+            throw std::runtime_error("The placed Phong board did not receive the expected emissive groups");
+        renderer.draw(320,180,false,0.);
+        if (renderer.preview_lights.size() != map.light_budget().lights)
+            throw std::runtime_error("The ranked preview exceeded its live light budget");
+        bool distant_seen = false;
+        const auto fixed = scene.wall_projection ? 2u : 1u;
+        for (const auto& source : std::span(renderer.preview_lights).subspan(fixed)) {
+            const auto group = group_ids.find(source.group);
+            if (group == group_ids.end() || !expected.contains(group->second)) distant_seen = true;
+            else if (distant_seen) throw std::runtime_error("The live preview selected distant groups before local groups");
+        }
+        report << "Viewer " << center[0] << ' ' << center[1] << ' ' << center[2] << ": "
+               << order.size() << " intersecting groups arrived at the Phong scene chip.\n";
+        previous = std::move(order);
+    }
+    report << "Geometry Filter's compiled LLVM chip sent groups over Filter to Camera to Phong optical FIFOs.\n"
+           << "The capped preview staged local groups before distant groups and retained both fixed lights.\n";
 }
 
 void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
@@ -7106,7 +7227,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         auto* map=scene.map_machine.get();
         if (!control || !map || control->machine != "clock" || control->action != "open") return false;
         capture(false);
-        house_clock=std::make_unique<HouseClockPage>(map->house_graph());
+        house_clock=std::make_unique<HouseClockPage>(scene);
         return true;
     };
     const auto open_geometry_groups = [&] {
@@ -7202,6 +7323,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                         house_clock->cadence(-1);
                     else if (e.key.scancode == SDL_SCANCODE_EQUALS || e.key.scancode == SDL_SCANCODE_KP_PLUS)
                         house_clock->cadence(1);
+                    else if (e.key.scancode == SDL_SCANCODE_R) house_clock->rows();
                 } else if ((e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.windowID == id) ||
                            (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.windowID == id)) {
                     int width{},height{};
@@ -7693,6 +7815,10 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             return 0;
         }
         if (!receipt.empty()) {
+            if (std::getenv("NODUS_VERIFY_EMISSIVE_IMPORTANCE")) {
+                studio::verify_emissive_importance(scene,renderer,receipt);
+                return 0;
+            }
             if (std::getenv("NODUS_VERIFY_HOUSE_CLOCK")) {
                 studio::verify_house_clock(scene,receipt);
                 return 0;

@@ -693,7 +693,10 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             fiber_geometry = std::make_shared<const std::vector<float>>(blueprint->take_geometry());
             fiber_slide = blueprint->take_slide();
             if (fiber_geometry->size() != vertices*6) throw std::runtime_error("Blueprint mesh disagrees with its instances");
-            if (auto* rack = map_machine->views()) rack->attach_geometry(fiber_geometry);
+            if (auto* rack = map_machine->views()) {
+                rack->attach_geometry(fiber_geometry);
+                rack->attach_emitters(lamps);
+            }
             state.surfaces.clear();
             state.colliders.clear();
             std::istringstream received(blueprint->collision());

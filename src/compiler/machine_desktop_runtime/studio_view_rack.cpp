@@ -3,6 +3,7 @@
 
 #include "tool_registry.h"
 #include "python_row_tool.h"
+#include "turing_product_adopter.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
@@ -20,7 +21,12 @@
 namespace studio {
 namespace {
 constexpr const char* names[]{"nodus.studio.geometry.bounds", "nodus.studio.geometry.pose",
-                             "nodus.studio.geometry.camera", "nodus.studio.geometry.filter"};
+                             "nodus.studio.geometry.camera", "nodus.studio.geometry.filter",
+                             "nodus.studio.geometry.emissive_input", "nodus.studio.geometry.emissive_output"};
+constexpr std::array<int,6> board_ports{2,2,5,7,1,1};
+constexpr std::size_t emissive_batch = 512;
+constexpr std::array<const char*,6> importance_fields{
+    "delta_x","delta_y","delta_z","light_radius","viewer_radius","overlap_margin_m2"};
 constexpr char camera_schema[] = "nodus.table-class.v1\nclass PlayerCamera\n"
     "field fov float64 1\nfield aspect float64 1\nfield exposure float64 1\n"
     "field tile_x float64 1\nfield tile_y float64 1\nfield light float64 1\n"
@@ -52,12 +58,13 @@ int contact(int row, int ordinal) {
     return GP_CANVAS_ROW_PORT_CONTACT_BASE + row*GP_CANVAS_ROW_PORT_STRIDE + ordinal;
 }
 
-void connect(NodusHeadlessGraph* canvas, int from, int output, int to, int input) {
+int connect(NodusHeadlessGraph* canvas, int from, int output, int to, int input) {
     GP_CanvasEdgeDesc edge{from,output,to,input};
     const NodusHeadlessFifoConfig fifo{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
     const auto link = nodus_headless_add_edge(canvas, &edge, 0);
     if (link < 0 || !nodus_headless_configure_edge_fifo(canvas, link, &fifo))
         throw std::runtime_error("Cannot wire a view rack optical FIFO");
+    return link;
 }
 
 struct Port {
@@ -118,12 +125,14 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return kind_ == 3 || kind_ == 2 ? 5 : 2; }
+    int32_t row_port_count() const override { return board_ports[kind_]; }
     ToolRowPort row_port(int32_t pin) const override {
-        static constexpr const char* ports[][5]{{"bounds","backup"},{"pose","override"},{"view","plan","backup","phong","head_pose"},
-            {"bounds","pose","view","plan","override"}};
+        static constexpr const char* ports[][7]{{"bounds","backup"},{"pose","override"},
+            {"view","plan","backup","phong","head_pose"},
+            {"bounds","pose","view","plan","override","emissive_result","emissive_view"},
+            {"emissive_view"},{"emissive_result"}};
         const bool input = (kind_ == 1 && pin == 1) || (kind_ == 2 && (pin == 1 || pin == 2 || pin == 4)) ||
-                           (kind_ == 3 && pin < 3);
+                           (kind_ == 3 && (pin < 3 || pin == 5)) || kind_ == 4;
         return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .3f+.16f*pin,
                 ports[kind_][pin], 8};
     }
@@ -353,7 +362,7 @@ struct ViewRack::Circuit {
     NodusHeadlessGraph* geometry_filter{};
     int camera_table{};
     int filter_table{};
-    std::array<bool,4> registered{};
+    std::array<bool,6> registered{};
     std::string error, filter_error;
     std::vector<double> bounds_source, bounds, pose_source, pose, view_source, view, plan_frame;
     std::vector<double> backup, walk_override;
@@ -371,6 +380,19 @@ struct ViewRack::Circuit {
     std::int64_t* sampled_visibility{};
     std::uint64_t group_revision{}, last_group_revision{};
     std::vector<double> phong_view;
+    std::vector<double> importance_view, importance_result, importance_relay, importance_phong;
+    std::array<double*,importance_fields.size()> importance_columns{};
+    std::filesystem::path importance_receipt;
+    int importance_table{-1};
+    struct Emitter { Vec position; std::size_t group; double radius; };
+    std::vector<Emitter> emitters;
+    std::optional<Vec> last_importance_eye;
+    std::vector<std::size_t> importance_order;
+    std::size_t importance_offset{};
+    std::map<std::size_t,double> importance_scores;
+    Vec importance_eye{};
+    double importance_revision{};
+    bool importance_batch_ready{};
     bool has_phong{};
     std::weak_ptr<WalkWorld> walk_world;
     std::vector<double> last_pose, last_view;
@@ -441,6 +463,55 @@ struct ViewRack::Circuit {
         }
     }
 
+    void prepare_importance(const ToolRowPortAccess& port) {
+        std::vector<double> view_packet;
+        if ((!importance_revision || importance_offset >= emitters.size()) &&
+            importance_result.empty() && receive(port,0,view_packet)) {
+            if (view_packet.size() != 4) throw std::runtime_error("Invalid Geometry Filter emissive view");
+            importance_eye = {view_packet[0],view_packet[1],view_packet[2]};
+            importance_revision = view_packet[3];
+            importance_offset = 0;
+            importance_scores.clear();
+            importance_result.clear();
+        }
+        importance_batch_ready = importance_revision > 0. && importance_offset < emitters.size();
+        if (!importance_batch_ready) return;
+        const auto count = std::min(emissive_batch,emitters.size()-importance_offset);
+        for (std::size_t i=0; i<count; ++i) {
+            const auto& emitter = emitters[importance_offset+i];
+            const auto delta = emitter.position-importance_eye;
+            for (std::size_t axis=0; axis<3; ++axis) importance_columns[axis][i] = delta[axis];
+            importance_columns[3][i] = emitter.radius;
+            importance_columns[4][i] = 6.; // The current live-view sphere, in world metres.
+        }
+    }
+
+    void finish_importance(const ToolRowPortAccess& port) {
+        if (importance_batch_ready) {
+            const auto count = std::min(emissive_batch, emitters.size()-importance_offset);
+            for (std::size_t i=0; i<count; ++i) {
+                const double score = importance_columns[5][i];
+                if (!std::isfinite(score)) throw std::runtime_error("Emissive chip returned a non-finite margin");
+                if (score < 0.) continue;
+                auto& group = importance_scores[emitters[importance_offset+i].group];
+                group = std::max(group,score);
+            }
+            importance_offset += count;
+            importance_batch_ready = false;
+            if (importance_offset == emitters.size()) {
+                importance_order.clear();
+                for (const auto& item : importance_scores) importance_order.push_back(item.first);
+                std::stable_sort(importance_order.begin(),importance_order.end(),[&](auto a,auto b) {
+                    return importance_scores.at(a) > importance_scores.at(b);
+                });
+                importance_result.reserve(importance_order.size()+2);
+                for (const auto group : importance_order) importance_result.push_back(double(group));
+                importance_result.insert(importance_result.end(),{importance_revision,emissive_importance_packet});
+            }
+        }
+        if (!importance_result.empty() && publish(port,0,importance_result)) importance_result.clear();
+    }
+
     void filter(const ToolRowPortAccess& ports) {
         std::vector<double> incoming;
         bool geometry = false, movement = false;
@@ -502,6 +573,19 @@ struct ViewRack::Circuit {
                 const auto id = int(pose[i]);
                 geometry_translations[id] = {pose[i+1],pose[i+2],pose[i+3]};
             }
+        }
+        if (!emitters.empty()) {
+            if (movement) {
+                const Vec eye{pose[0],pose[1],pose[2]};
+                if (last_importance_eye != eye) {
+                    last_importance_eye = eye;
+                    importance_view = {eye[0],eye[1],eye[2],pose.back()};
+                }
+            }
+            if (!importance_view.empty() && publish(ports,6,importance_view)) importance_view.clear();
+            receive(ports,5,importance_relay);
+            if (!importance_relay.empty() && shadow_reply.empty() &&
+                publish(ports,3,importance_relay)) importance_relay.clear();
         }
         dirty = dirty || geometry || movement || settings;
         if (!shadow_reply.empty()) {
@@ -573,6 +657,8 @@ struct ViewRack::Circuit {
                 head_pose = std::move(incoming_pose);
         }
         if (!phong_view.empty() && publish(ports,3,phong_view)) phong_view.clear();
+        if (phong_view.empty() && !importance_phong.empty() && publish(ports,3,importance_phong))
+            importance_phong.clear();
         if (!group_source.empty() && publish(ports,0,group_source)) group_source.clear();
         if (group_source.empty() && !view_source.empty() && publish(ports,0,view_source)) view_source.clear();
         if (group_source.empty() && view_source.empty() && !shadow_request.empty() && publish(ports,0,shadow_request))
@@ -600,6 +686,10 @@ struct ViewRack::Circuit {
             } else s.pass += first < 0 ? 1 : count;
         }
         if (!receive(ports, 1, plan_frame)) return;
+        if (plan_frame.back() == emissive_importance_packet) {
+            if (has_phong) importance_phong = std::move(plan_frame);
+            return;
+        }
         if (plan_frame.back() == shadow_packet) {
             shadow_frame = std::move(plan_frame);
             return;
@@ -852,6 +942,50 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     }
     c.camera_table = tables[2];
     c.filter_table = tables[3];
+    const auto importance_product = folder/"emissive-importance";
+    const auto importance_receipt = importance_product/"nodus-row-tool-product.receipt";
+    if (std::filesystem::exists(importance_receipt)) {
+        char tool[512]{}, source[4096]{};
+        GP_TuringProductAdoptionReport adoption{};
+        const auto receipt = importance_receipt.string();
+        if (!gp_turing_product_loaded_tool(receipt.c_str(),tool,sizeof(tool)) &&
+            !gp_turing_product_adopt_and_load(receipt.c_str(),NODUS_REPO_ROOT,importance_product.string().c_str(),
+                                             &adoption,tool,sizeof(tool),source,sizeof(source)))
+            throw std::runtime_error("Cannot adopt the Geometry Filter's emissive sphere chip");
+        const auto table = add_table(filter.canvas,"Emissive importance");
+        c.importance_receipt = importance_receipt;
+        c.importance_table = table;
+        auto schema = std::string("nodus.table-class.v1\nclass EmissiveImportance\n");
+        for (const auto* field : importance_fields)
+            schema += std::string("field ") + field + " float64 " + std::to_string(emissive_batch) + "\n";
+        if (!nodus_headless_set_module_class(filter.canvas,table,schema.c_str()))
+            throw std::runtime_error("Cannot configure the emissive sphere chip columns");
+        for (std::size_t i=0; i<importance_fields.size(); ++i) {
+            uint64_t count{};
+            const char* storage{};
+            c.importance_columns[i] = static_cast<double*>(nodus_headless_module_object_field(
+                filter.canvas,table,importance_fields[i],&count,&storage));
+            if (!c.importance_columns[i] || count != emissive_batch || !storage || std::string_view(storage) != "float64")
+                throw std::runtime_error("Geometry Filter emissive column does not match the chip contract");
+        }
+        const auto bind = [&](int kind,BoardRow::Step step) {
+            c.registered[kind] = tool_registry_global().register_tool({names[kind],names[kind],ToolCaps::None,{},
+                [&c,kind,step=std::move(step)] {
+                    return std::unique_ptr<ITool,std::function<void(ITool*)>>(
+                        new BoardRow(kind,step,c.filter_error),[](ITool* tool){ delete tool; });
+                }});
+            return c.registered[kind] ? nodus_headless_bind_plugin_tool(filter.canvas,table,names[kind]) : -1;
+        };
+        const auto input = bind(4,[&c](const ToolRowPortAccess& port) { c.prepare_importance(port); });
+        const auto chip = nodus_headless_bind_plugin_tool(filter.canvas,table,tool);
+        const auto output = bind(5,[&c](const ToolRowPortAccess& port) { c.finish_importance(port); });
+        if (input < 0 || chip < 0 || output < 0)
+            throw std::runtime_error("Cannot mount the emissive importance rows");
+        connect(filter.canvas,tables[3],contact(rows[3],6),table,contact(input,0));
+        const auto reply = connect(filter.canvas,table,contact(output,0),tables[3],contact(rows[3],5));
+        if (!nodus_headless_set_edge_delay(filter.canvas,reply,1))
+            throw std::runtime_error("Cannot configure the emissive chip's return FIFO");
+    }
     c.detail() = 1;
     c.load_optics(folder/"camera-optics.txt");
     c.load_heads(folder/"camera-heads.txt",rows[2]);
@@ -879,6 +1013,22 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
 }
 
 bool ViewRack::has_sampled_visibility() const { return bool(circuit_->visibility_chip); }
+void ViewRack::attach_emitters(std::span<const Light> lamps) {
+    auto& c = *circuit_;
+    if (!c.importance_columns[0]) return;
+    std::map<std::string_view,std::size_t> groups;
+    for (std::size_t i=0; i<c.groups.size(); ++i) groups.emplace(c.groups[i].identity,i);
+    for (const auto& lamp : lamps) {
+        const auto group = groups.find(lamp.group);
+        if (group == groups.end() || lamp.intensity <= 0.) continue;
+        c.emitters.push_back({lamp.position,group->second,std::sqrt(lamp.intensity/std::numbers::pi)});
+    }
+}
+
+std::filesystem::path ViewRack::table_product(const NodusHeadlessGraph* graph,int module) const {
+    const auto& c = *circuit_;
+    return graph == c.geometry_filter && module == c.importance_table ? c.importance_receipt : std::filesystem::path{};
+}
 bool ViewRack::sampled_visibility_enabled() const {
     return has_sampled_visibility() && *circuit_->sampled_visibility != 0;
 }

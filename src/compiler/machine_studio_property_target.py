@@ -415,6 +415,9 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
         raise ValueError("Expected an enclosed Machine Sim Studio property")
     assets = json.loads((assets_dir / "assets.json").read_text(encoding="utf-8"))
     out.mkdir(parents=True, exist_ok=True)
+    if product := data.get("emissive_importance_product"):
+        shutil.copytree(manifest.parent/product, out/"emissive-importance",
+                        dirs_exist_ok=True, ignore=shutil.ignore_patterns("compiler-work", "*.pdb", "*.lib"))
     if data.get("workbench_panels") == "workbench":
         shutil.copytree(manifest.parent/"workbench",out/"workbench",dirs_exist_ok=True)
     if optics := data.get("camera_optics"):

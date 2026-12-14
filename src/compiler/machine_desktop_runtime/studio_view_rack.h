@@ -5,6 +5,8 @@
 #include <span>
 
 namespace studio {
+inline constexpr double emissive_importance_packet = -5.;
+
 class ViewRack {
 public:
     struct Optics {
@@ -48,6 +50,8 @@ public:
     bool sampled_visibility_enabled() const;
     bool adjust_sampled_visibility(int steps);
     void attach_geometry(std::shared_ptr<const std::vector<float>> geometry);
+    void attach_emitters(std::span<const Light> lamps);
+    std::filesystem::path table_product(const NodusHeadlessGraph* graph, int module) const;
     struct GeometryGroup {
         std::string identity;
         std::vector<std::string> labels;

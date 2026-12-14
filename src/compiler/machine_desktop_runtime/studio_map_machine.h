@@ -141,6 +141,8 @@ public:
     std::vector<std::pair<std::string,int>> machine_table_modes(std::string_view owner) const;
     bool set_machine_table_mode(std::string_view owner, std::string_view table, int mode);
     NodusHeadlessGraph* house_graph() const { return root.get(); }
+    std::filesystem::path clock_table_product(const NodusHeadlessGraph* graph, int module,
+                                               const std::filesystem::path& folder) const;
     void apply_initial_table_modes();
     void verify_initial_table_modes(std::ostream& receipt) const;
     void boot_inventory(std::span<const InventoryPart> parts);
@@ -277,6 +279,7 @@ public:
     LightMixValue light_mix(std::string_view profile, std::string_view group) const;
     LightMixDisplay light_mix_display() const;
     uint64_t light_mix_revision() const;
+    std::vector<std::size_t> phong_emissive_order() const;
     std::optional<LightSurface> light_surface() const;
     double light_phase() const;
     double light_rate() const;
