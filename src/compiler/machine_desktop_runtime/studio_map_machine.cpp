@@ -924,8 +924,13 @@ public:
                 for (auto it = first; it != last; ++it) {
                     const auto k = it-ip;
                     if (port[k] != query[2]) continue;
-                    resolve(1,it,port+k,local+k,query[1],query[2],&answer[1]);
-                    actions(1,it,port+k,count+k,query[1],query[2],&answer[2]);
+                    if (resolve && actions) {
+                        resolve(1,it,port+k,local+k,query[1],query[2],&answer[1]);
+                        actions(1,it,port+k,count+k,query[1],query[2],&answer[2]);
+                    } else {
+                        answer[1]=local[k];
+                        answer[2]=count[k];
+                    }
                     break;
                 }
                 pending[i] = answer;
@@ -969,12 +974,15 @@ public:
         if (identity.empty() || cards.empty() || cards.size()*2 > GP_CANVAS_ROW_PORT_STRIDE || routes.empty())
             throw std::runtime_error("Incomplete RestRoute service or too many Ethernet cards for one row");
         const auto stored = read_file(packaged_file(folder,topology));
-        const auto path = packaged_file(folder,library).u8string();
-        native.reset(SDL_LoadObject(reinterpret_cast<const char*>(path.c_str())));
-        if (!native) throw std::runtime_error(SDL_GetError());
-        const auto lookup = reinterpret_cast<NativeRestLookup>(SDL_LoadFunction(native.get(),"RestRoute__resolve"));
-        const auto actions = reinterpret_cast<NativeRestLookup>(SDL_LoadFunction(native.get(),"RestRoute__offered_actions"));
-        if (!lookup || !actions) throw std::runtime_error("The native RestRoute methods are missing");
+        NativeRestLookup lookup{}, actions{};
+        if (!library.empty()) {
+            const auto path = packaged_file(folder,library).u8string();
+            native.reset(SDL_LoadObject(reinterpret_cast<const char*>(path.c_str())));
+            if (!native) throw std::runtime_error(SDL_GetError());
+            lookup = reinterpret_cast<NativeRestLookup>(SDL_LoadFunction(native.get(),"RestRoute__resolve"));
+            actions = reinterpret_cast<NativeRestLookup>(SDL_LoadFunction(native.get(),"RestRoute__offered_actions"));
+            if (!lookup || !actions) throw std::runtime_error("The native RestRoute methods are missing");
+        }
         std::sort(routes.begin(),routes.end(),[](const Route& a,const Route& b) {
             return std::tie(a.ip,a.port) < std::tie(b.ip,b.port);
         });

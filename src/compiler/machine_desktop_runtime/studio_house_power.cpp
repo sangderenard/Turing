@@ -325,6 +325,11 @@ void HousePower::adjust_card(Breaker& branch,double delta) {
     apply();
 }
 
+const HousePower::Control* HousePower::control(std::string_view id) const {
+    const auto selected=std::ranges::find(controls_,id,&Control::id);
+    return selected==controls_.end()?nullptr:&*selected;
+}
+
 void HousePower::switch_utility() { utility_closed_=!utility_closed_; apply(); }
 void HousePower::cycle_generator() { state_["gen_mode"]=std::fmod(read("gen_mode")+1.,3.); apply(); }
 

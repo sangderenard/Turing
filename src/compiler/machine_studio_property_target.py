@@ -118,14 +118,19 @@ vec2 inputUv(vec2 uv) { return (uv*uSize-uInputTile.xy)/uInputTile.zw; }""")
         (out / f"studio-camera-dof.{ext}.glsl").write_text(shader_source, encoding="utf-8")
 
 
-def _package_map_machine(data, out: Path, origin: Path, product: Path, add, quoted) -> None:
+def _package_map_machine(data, out: Path, origin: Path | None, product: Path | None, add, quoted) -> None:
     from src.compiler.machine_product import load_machine_origin
+    from src.compiler.machine_studio_map_product import compile_map_product, write_map_origin
 
     machine = data["map_machine"]
     board = machine["board"]
     circuit = machine["circuit"]
     chip, = (chip for card in circuit["boards"] for chip in card["chips"]
              if chip["kind"] == "nodus" and chip["settings"].get("class") == "MapState")
+    if origin is None:
+        origin = write_map_origin(data["living_map"], out / "map-build" / "origin")
+    if product is None:
+        product = compile_map_product(chip, out / "map-build")
     route, = (route for route in data["rest_routes"]
               if route["chip"] == board.removesuffix("_board") + "_rest")
     program = json.loads((product / "nodus-compiled-table.json").read_text(encoding="utf-8"))
@@ -332,18 +337,24 @@ def _package_rest_routes(data, out, product, add, quoted):
     edges = data.get("rest_work", ())
     if not edges:
         return
-    if product is None:
-        raise ValueError("The coax service requires its saved RestRoute canvas and native library")
-    topology, library = product
     directory = out / "rest-route"
     directory.mkdir(exist_ok=True)
-    for source in (topology, library):
-        target = directory / source.name
-        if source.resolve() != target.resolve():
-            shutil.copy2(source, target)
     service, = {edge["rest_work"]["service"] for edge in edges}
-    add("map_rest_service", quoted(service), quoted(f"rest-route/{topology.name}"),
-        quoted(f"rest-route/{library.name}"))
+    if product is None:
+        from .nodus_canvas_kpn import CanvasDocument, CanvasModule, CanvasNode, serialize_canvas
+
+        topology = directory / "RestRoute.canvas"
+        canvas = CanvasDocument(modules=[CanvasModule(label=service)], nodes=[CanvasNode(0, 0)])
+        topology.write_text(serialize_canvas(canvas), encoding="utf-8")
+        library_path = ""
+    else:
+        topology, library = product
+        for source in (topology, library):
+            target = directory / source.name
+            if source.resolve() != target.resolve():
+                shutil.copy2(source, target)
+        library_path = f"rest-route/{library.name}"
+    add("map_rest_service", quoted(service), quoted(f"rest-route/{topology.name}"), quoted(library_path))
     for route in data["rest_routes"]:
         interface = route["interface"]
         address, local_port = interface["loopback"].rsplit(":", 1)
@@ -783,8 +794,6 @@ void main() {""")
 
     lines = ["nodus.machine-studio-property.v1"]
     if data.get("map_machine"):
-        if map_origin is None or map_product is None:
-            raise ValueError("The placed map machine requires its compiled house origin and table product")
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
         _package_tone_tables(data, out, tone_table, add, quoted)
         if programmer := data.get("chip_programmer"):

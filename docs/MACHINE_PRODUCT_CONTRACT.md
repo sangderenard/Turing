@@ -331,14 +331,20 @@ python -m src.compiler.machine_studio_property_target studio-property.json studi
 machine_shell --studio-property output/studio-property.sdl.txt
 ```
 
-When the property includes the map machine, give the lowering its compiled
-house origin with `--map-origin` and its compiled MapState row product with
-`--map-product`. The shell loads the canvas on the placed machine and verifies
-the table fields against that machine's PCB contract during packaging.
+The target builds the placed traversal canvas and compiles the MapState row
+with Nodus. `--map-origin` and `--map-product` reuse existing products. The
+target verifies the fields against the placed map machine's PCB contract.
+For the full property, set `NODUS_PROGRAMMER_DISK` to a writable Fabricator
+drive, `NODUS_PROGRAMMER_PYTHON` to the installed Machine Sim Python, and
+`NODUS_PROGRAMMER_TURING` to the Turing checkout. Add `engine_toy` and the
+build environment's site packages to `PYTHONPATH` for the placed Fabricator
+Python rows. The generator check runs with `NODUS_VERIFY_GENERATOR=1` and
+`--verify=output/generator-check.txt` on a fresh property save.
 
-For a live generator, bake the Engine Sim worker from the `engine_toy`
-directory with PyInstaller in the Engine Sim Python environment. Set
-`TURING_ROOT` to the Turing checkout and build for the desktop shell's platform.
+The standalone target bakes the installed generator with PyInstaller in the
+build environment. It finds Engine Sim in the adjacent checkout or at
+`ENGINE_TOY_ROOT`. To reuse an existing Engine Sim product, build the worker
+from `engine_toy` with `TURING_ROOT` set to the Turing checkout.
 
 ```sh
 python -m PyInstaller --onedir --name generator-engine \
@@ -353,8 +359,7 @@ Pass `dist/generator-engine/generator-engine` (or `generator-engine.exe` on
 Windows) to the property target with `--generator-engine-product`. The
 installer bundles the executable with its support files. Its `EngineCycleSim`
 owns the starter, crank angle, and speed. The shell feeds alternator shaft
-torque back to it and uses measured speed for transfer. Packages without an
-engine product show the installed mesh and keep generator power unavailable.
+torque back to it and uses measured speed for transfer.
 
 The walk requires OpenGL 4.3. Click to capture the mouse, move with WASD, and
 press E to operate the door in front of the camera. Escape releases the

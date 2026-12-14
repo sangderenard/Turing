@@ -7530,6 +7530,49 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
            << page.canvas_count()-1 << " nested canvases. Changed and restored a root table's mode and cadence.\n";
 }
 
+void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
+    auto& power=scene.house_power;
+    const auto* control=power.control("generator");
+    if (!scene.map_machine || scene.safety_mode() || !scene.generator_pose || !control || !power.generator_available())
+        throw std::runtime_error("Generator verification requires the full house and its Engine Sim product");
+    scene.place_for_verification(control->center+control->normal*.55);
+    const auto direction=control->normal*-1.;
+    const auto& walk=scene.walking();
+    scene.look((std::atan2(direction[2],direction[0])-walk.yaw)/walk.sensitivity,
+               (walk.pitch-std::asin(direction[1]))/walk.sensitivity);
+    if (power.aimed(scene.walking().position,scene.heading())!=control)
+        throw std::runtime_error("The generator start selector could not be aimed at");
+    HousePowerPage panel(power,*control);
+    if (!power.utility_closed() || power.read("gen_rpm")!=0.)
+        throw std::runtime_error("The generator check needs a new property save with utility service");
+    while (power.read("gen_mode")!=1.) panel.key(SDL_SCANCODE_G);
+    power.switch_utility();
+    if (power.read("source")!=2.) throw std::runtime_error("The inverter did not cover engine startup");
+    bool cranked=false;
+    const auto update=[&] {
+        scene.step_house_power(1./120.);
+        if (power.generator_failed()) throw std::runtime_error("The Engine Sim worker disconnected");
+        cranked|=power.read("gen_rpm")>0. && power.read("gen_rpm")<500.;
+        SDL_Delay(8);
+    };
+    const auto started=SDL_GetTicks();
+    while (power.read("source")!=1. && SDL_GetTicks()-started<26000) update();
+    const auto rpm=power.read("gen_rpm"), torque=power.read("gen_shaft_nm");
+    if (!cranked || power.read("source")!=1. || rpm<3100. || torque<=0. ||
+        scene.generator_pose->angle==0. || scene.generator_pose->angle!=power.crank_angle())
+        throw std::runtime_error("Engine Sim did not drive the installed crank and take the transfer load");
+    while (power.read("gen_mode")!=0.) panel.key(SDL_SCANCODE_G);
+    const auto stopped=SDL_GetTicks();
+    while (power.read("engine_running")>.5 && SDL_GetTicks()-stopped<3500) update();
+    if (power.read("source")!=2. || power.read("engine_running")>.5)
+        throw std::runtime_error("The generator did not stop and transfer back to the inverter");
+    power.switch_utility();
+    std::ofstream report(receipt);
+    report << "Cold start, crank pose, shaft load, generator transfer and inverter return passed in the full property.\n"
+           << "Loaded crank " << rpm << " rpm, alternator torque " << torque << " Nm.\n";
+    if (!report) throw std::runtime_error("Could not write the generator verification receipt");
+}
+
 void verify_emissive_importance(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
     auto& map = *scene.map_machine;
     const auto groups = map.views()->geometry_groups();
@@ -8404,6 +8447,10 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
                         std::ofstream(receipt,std::ios::app)
                             << "Physical renderer selector exercised SDL, Phong board and Library paths. FPS field displayed 59.75.\n";
                     }
+            if (std::getenv("NODUS_VERIFY_GENERATOR")) {
+                studio::verify_generator(scene,receipt);
+                return 0;
+            }
                 }
                 return 0;
             }
