@@ -90,6 +90,9 @@ bool compiler_adopted(std::uint64_t payload) {
 
 int add_table(NodusHeadlessGraph* graph, const std::string& name) {
     GP_CanvasModuleDesc desc{};
+    const auto index = nodus_headless_get_module_count(graph);
+    desc.x = 28+450*(index%2);
+    desc.y = 112+350*(index/2);
     desc.w = 420;
     desc.h = 320;
     std::snprintf(desc.label, sizeof(desc.label), "%s", name.c_str());

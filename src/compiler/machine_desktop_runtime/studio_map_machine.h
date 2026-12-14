@@ -140,6 +140,7 @@ public:
     bool set_rack_table_mode(const std::string& rack, const std::string& table, int mode);
     std::vector<std::pair<std::string,int>> machine_table_modes(std::string_view owner) const;
     bool set_machine_table_mode(std::string_view owner, std::string_view table, int mode);
+    NodusHeadlessGraph* house_graph() const { return root.get(); }
     void apply_initial_table_modes();
     void verify_initial_table_modes(std::ostream& receipt) const;
     void boot_inventory(std::span<const InventoryPart> parts);

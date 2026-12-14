@@ -3726,6 +3726,128 @@ private:
     GLuint texture_{}, frame_{};
 };
 
+class HouseClockPage {
+public:
+    explicit HouseClockPage(NodusHeadlessGraph* root) {
+        collect(root,"House canvas",0);
+        if (!canvases_.empty()) paint();
+    }
+    void select(int offset) {
+        if (canvases_.empty()) return;
+        selected_ = std::clamp(selected_+offset,0,int(canvases_.size())-1);
+        module_ = 0;
+        paint();
+    }
+    void table(int offset) {
+        if (canvases_.empty()) return;
+        const auto count=nodus_headless_get_module_count(canvases_[selected_].graph);
+        if (count <= 0) return;
+        module_ = ((module_+offset)%count+count)%count;
+        paint();
+    }
+    void execution_mode(int mode) {
+        if (canvases_.empty()) return;
+        auto* graph=canvases_[selected_].graph;
+        constexpr std::array actions{GP_CANVAS_ACTION_MODULE_EXEC_SEQUENTIAL,GP_CANVAS_ACTION_MODULE_EXEC_POOLED,
+                                     GP_CANVAS_ACTION_MODULE_EXEC_SLIP,GP_CANVAS_ACTION_MODULE_EXEC_FREE};
+        int current{};
+        if (!nodus_headless_get_module_exec_mode(graph,module_,&current) || current == mode) return;
+        const auto action=mode < 0 ? current : mode;
+        if (action >= 0 && action < int(actions.size()))
+            nodus_headless_module_action(graph,module_,actions[action]);
+        paint();
+    }
+    void cadence(int step) {
+        if (canvases_.empty()) return;
+        auto* canvas=nodus_headless_canvas_context(canvases_[selected_].graph);
+        int skip{};
+        if (!gp_canvas_get_module_exec_skip_count(canvas,module_,&skip)) return;
+        const auto next=std::clamp<int64_t>(int64_t(skip)+step,0,std::numeric_limits<int>::max());
+        if (gp_canvas_set_module_exec_skip_count(canvas,module_,int(next))) paint();
+    }
+    void mouse(const SDL_Event& event,int width,int height) {
+        if (canvases_.empty() || width <= 0 || height <= 0) return;
+        const auto scale = std::min(.94*width/PageSurface::width,.94*height/PageSurface::height);
+        const float left = float((width-PageSurface::width*scale)*.5);
+        const float top = float((height-PageSurface::height*scale)*.5);
+        float x{},y{},scroll{};
+        if (event.type == SDL_EVENT_MOUSE_WHEEL) {
+            x=event.wheel.mouse_x; y=event.wheel.mouse_y;
+            scroll=event.wheel.y*(event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f);
+        } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            x=event.button.x; y=event.button.y;
+        } else return;
+        x = float((x-left)/scale);
+        y = float((y-top)/scale);
+        if (y > 19 && y < 50 && event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
+            if (x > 889 && x < 945) select(-1);
+            if (x >= 945 && x < 1005) select(1);
+        } else if (event.type == SDL_EVENT_MOUSE_WHEEL &&
+                   x >= 0 && x < raster_width && y >= header && y < PageSurface::height) {
+            nodus_headless_ui_mouse(canvases_[selected_].graph,4,x,y-header,0,0,0,scroll);
+            paint();
+        }
+    }
+    void present(int width,int height) const { sheet_.present(width,height); }
+    std::size_t canvas_count() const { return canvases_.size(); }
+
+private:
+    static constexpr int header=87, raster_width=PageSurface::width, raster_height=PageSurface::height-header;
+    struct Entry { NodusHeadlessGraph* graph; std::string title; };
+    std::vector<Entry> canvases_;
+    std::vector<uint8_t> pixels_=std::vector<uint8_t>(raster_width*raster_height*4);
+    PageSurface sheet_;
+    int selected_{},module_{};
+
+    void collect(NodusHeadlessGraph* graph,std::string title,int depth) {
+        if (!graph) return;
+        canvases_.push_back({graph,title});
+        const auto count=nodus_headless_get_module_count(graph);
+        for (int module=0; module<count; ++module) {
+            GP_CanvasModuleDesc desc{};
+            if (!nodus_headless_get_module_desc(graph,module,&desc)) continue;
+            const auto rows=nodus_headless_get_module_row_count(graph,module);
+            for (int row=0; row<rows; ++row)
+                if (auto* child=nodus_headless_row_canvas(graph,module,row))
+                    collect(child,depth==0 ? desc.label : title+" / "+desc.label,depth+1);
+        }
+    }
+    void paint() {
+        const auto& item=canvases_[selected_];
+        if (!nodus_headless_ui_viewport(item.graph,raster_width,raster_height) ||
+            !gp_canvas_raster_rgba(nodus_headless_canvas_context(item.graph),pixels_.data(),int32_t(pixels_.size())))
+            throw std::runtime_error("Cannot draw the live Nodus canvas");
+        auto* renderer=sheet_.canvas();
+        color(renderer,{18,31,40,255});
+        SDL_RenderClear(renderer);
+        const auto title=item.title.size() > 65 ? "..." + item.title.substr(item.title.size()-62) : item.title;
+        text_at(renderer,18,10,title,1.5f,{227,241,247,255});
+        GP_CanvasModuleDesc table{};
+        int mode{-1},skip{};
+        constexpr std::array modes{"Sequential","Pooled","Slip","Free"};
+        if (nodus_headless_get_module_desc(item.graph,module_,&table) &&
+            nodus_headless_get_module_exec_mode(item.graph,module_,&mode)) {
+            const auto* name=mode >= 0 && mode < int(modes.size()) ? modes[mode] : "Inherit";
+            gp_canvas_get_module_exec_skip_count(nodus_headless_canvas_context(item.graph),module_,&skip);
+            text_at(renderer,18,36,std::string(table.label)+"   "+name+"   1 / "+std::to_string(int64_t(skip)+1),
+                    1.f,{227,241,247,255});
+        }
+        text_at(renderer,18,62,"PgUp/PgDn Canvas   Up/Down Table   0 Inherit  1 Sequential  2 Pooled  3 Slip  4 Free   -/+ Cadence   Esc Close",
+                1.f,{164,204,221,255});
+        text_at(renderer,768,22,std::to_string(selected_+1)+"/"+std::to_string(canvases_.size()),1.5f,{227,241,247,255});
+        text_at(renderer,898,22,"PREV  NEXT",1.25f,{227,241,247,255});
+        std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> image(
+            SDL_CreateSurfaceFrom(raster_width,raster_height,SDL_PIXELFORMAT_RGBA32,pixels_.data(),raster_width*4),
+            SDL_DestroySurface);
+        std::unique_ptr<SDL_Texture,decltype(&SDL_DestroyTexture)> texture(
+            image ? SDL_CreateTextureFromSurface(renderer,image.get()) : nullptr,SDL_DestroyTexture);
+        const SDL_FRect bounds{0,float(header),float(raster_width),float(raster_height)};
+        if (!texture || !SDL_RenderTexture(renderer,texture.get(),nullptr,&bounds))
+            throw std::runtime_error("Cannot present the live Nodus canvas");
+        sheet_.upload();
+    }
+};
+
 class GeometryGroupsPage {
 public:
     explicit GeometryGroupsPage(ViewRack& filter) : filter_(filter) { paint(); }
@@ -6896,6 +7018,44 @@ void verify_light_profiles(Scene& scene, Renderer& renderer, const std::filesyst
            << "Selected-profile adjustment stayed local. All changed each light's falloff from 2.0 to 2.4.\n";
 }
 
+void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
+    const auto clock=std::find_if(scene.face_controls.begin(),scene.face_controls.end(),[](const auto& control) {
+        return control.machine=="clock" && control.action=="open";
+    });
+    if (clock == scene.face_controls.end()) throw std::runtime_error("Missing the vestibule clock");
+    scene.place_for_verification(clock->center+clock->normal*.60);
+    const auto direction=clock->normal*-1.;
+    const auto& walk=scene.walking();
+    scene.look((std::atan2(direction[2],direction[0])-walk.yaw)/walk.sensitivity,
+               (walk.pitch-std::asin(direction[1]))/walk.sensitivity);
+    if (scene.aimed_face_control() != &*clock)
+        throw std::runtime_error("The vestibule clock could not be aimed at");
+    auto* root=scene.map_machine->house_graph();
+    HouseClockPage page(root);
+    if (page.canvas_count() < 3) throw std::runtime_error("House clock did not discover nested canvases");
+    page.select(1);
+    page.select(-1);
+    int before{};
+    if (!nodus_headless_get_module_exec_mode(root,0,&before)) throw std::runtime_error("Missing root table");
+    const int mode=before == 1 ? 0 : 1;
+    page.execution_mode(mode);
+    int after{};
+    if (!nodus_headless_get_module_exec_mode(root,0,&after) || after != mode)
+        throw std::runtime_error("House clock did not change the actual root table");
+    page.execution_mode(before);
+    auto* canvas=nodus_headless_canvas_context(root);
+    int skip{};
+    if (!gp_canvas_get_module_exec_skip_count(canvas,0,&skip)) throw std::runtime_error("Missing root cadence");
+    page.cadence(1);
+    int adjusted{};
+    if (!gp_canvas_get_module_exec_skip_count(canvas,0,&adjusted) || adjusted != skip+1)
+        throw std::runtime_error("House clock did not change the actual root table cadence");
+    page.cadence(-1);
+    std::ofstream report(receipt);
+    report << "Aimed at the vestibule clock. Opened the live house Nodus graph and "
+           << page.canvas_count()-1 << " nested canvases. Changed and restored a root table's mode and cadence.\n";
+}
+
 void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     std::unique_ptr<Renderer> local;
     std::unique_ptr<RackPage> manual;
@@ -6904,6 +7064,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     std::unique_ptr<CircuitPage> circuit;
     std::unique_ptr<StockPage> stock;
     std::unique_ptr<GeometryGroupsPage> geometry_groups;
+    std::unique_ptr<HouseClockPage> house_clock;
     std::optional<HotbarOverlay> hotbar;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false;
     bool render_status = false;
@@ -6938,6 +7099,14 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         return std::abs(value) < .12 ? 0 : value;
     };
     bool pad_respawn = false;
+    const auto open_house_clock = [&] {
+        const auto* control=scene.aimed_face_control();
+        auto* map=scene.map_machine.get();
+        if (!control || !map || control->machine != "clock" || control->action != "open") return false;
+        capture(false);
+        house_clock=std::make_unique<HouseClockPage>(map->house_graph());
+        return true;
+    };
     const auto open_geometry_groups = [&] {
         const auto* control = scene.aimed_face_control();
         auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
@@ -7015,6 +7184,29 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.windowID == id &&
                            e.button.button == SDL_BUTTON_LEFT) sketchbook->release();
             }
+            else if (house_clock) {
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id) {
+                    if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
+                        house_clock.reset();
+                        capture(true);
+                    } else if (e.key.scancode == SDL_SCANCODE_PAGEUP) house_clock->select(-1);
+                    else if (e.key.scancode == SDL_SCANCODE_PAGEDOWN) house_clock->select(1);
+                    else if (e.key.scancode == SDL_SCANCODE_UP) house_clock->table(-1);
+                    else if (e.key.scancode == SDL_SCANCODE_DOWN) house_clock->table(1);
+                    else if (e.key.scancode == SDL_SCANCODE_0) house_clock->execution_mode(-1);
+                    else if (e.key.scancode >= SDL_SCANCODE_1 && e.key.scancode <= SDL_SCANCODE_4)
+                        house_clock->execution_mode(e.key.scancode-SDL_SCANCODE_1);
+                    else if (e.key.scancode == SDL_SCANCODE_MINUS || e.key.scancode == SDL_SCANCODE_KP_MINUS)
+                        house_clock->cadence(-1);
+                    else if (e.key.scancode == SDL_SCANCODE_EQUALS || e.key.scancode == SDL_SCANCODE_KP_PLUS)
+                        house_clock->cadence(1);
+                } else if ((e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.windowID == id) ||
+                           (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.windowID == id)) {
+                    int width{},height{};
+                    SDL_GetWindowSize(window.window,&width,&height);
+                    house_clock->mouse(e,width,height);
+                }
+            }
             else if (geometry_groups) {
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id && !e.key.repeat) {
                     if (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_E) {
@@ -7064,7 +7256,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             }
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id && e.button.button == SDL_BUTTON_LEFT) {
                 if (captured) {
-                    if (open_geometry_groups()) continue;
+                    if (open_house_clock() || open_geometry_groups()) continue;
                     if (scene.use_inventory_part(true)) {
                         dirty = true;
                         continue;
@@ -7159,7 +7351,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                         manual = std::make_unique<RackPage>(scene,*cover);
                         continue;
                     }
-                    if (open_geometry_groups()) continue;
+                    if (open_house_clock() || open_geometry_groups()) continue;
                     if (scene.aimed_fabricator_output()) {
                         if (scene.office_stock && scene.aimed_inventory_part() == scene.office_stock->mail)
                             scene.refresh_office_mail();
@@ -7350,6 +7542,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         if (notebook) notebook->present(width,height);
         else if (circuit) circuit->present(width,height);
         else if (sketchbook) sketchbook->present(width,height);
+        else if (house_clock) house_clock->present(width,height);
         else if (geometry_groups) geometry_groups->present(width,height);
         else if (manual) manual->present(width,height);
         else if (stock) stock->present(width,height);
@@ -7498,6 +7691,10 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             return 0;
         }
         if (!receipt.empty()) {
+            if (std::getenv("NODUS_VERIFY_HOUSE_CLOCK")) {
+                studio::verify_house_clock(scene,receipt);
+                return 0;
+            }
             if (std::getenv("NODUS_VERIFY_LIGHT_PROFILES")) {
                 studio::verify_light_profiles(scene,renderer,receipt);
                 return 0;
