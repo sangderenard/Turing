@@ -1093,6 +1093,10 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
         }
     }
     if (!map_machine) return false;
+    if (control.machine == "nodus.studio.video.matrix" && map_machine->video_matrix()) {
+        map_machine->video_matrix()->select(control.action == "shell_source" ? 0 : 1,steps);
+        return true;
+    }
     if (!steps && control.action == "go" && map_machine->programmer_owner(control.owner)) {
         map_machine->program_notebook(inventory_feedback);
         return true;

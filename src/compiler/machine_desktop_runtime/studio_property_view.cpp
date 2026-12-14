@@ -64,6 +64,7 @@ namespace {
     X(PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC, RenderbufferStorageMultisample) \
     X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer) X(PFNGLGETINTERNALFORMATIVPROC, GetInternalformativ) \
     X(PFNGLFENCESYNCPROC, FenceSync) X(PFNGLWAITSYNCPROC, WaitSync) X(PFNGLDELETESYNCPROC, DeleteSync) \
+    X(PFNGLCLIENTWAITSYNCPROC, ClientWaitSync) \
     X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D) \
     X(PFNGLFRAMEBUFFERTEXTURELAYERPROC, FramebufferTextureLayer) \
     X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus) \
@@ -641,10 +642,12 @@ struct Renderer {
         if (!inputs && mesh_buffer) gl.DeleteBuffers(1,&mesh_buffer);
         gl.DeleteBuffers(1,&shadow_draws);
         if (live_shadow_texture) glDeleteTextures(1,&live_shadow_texture);
+        if (projector_slide) glDeleteTextures(1,&projector_slide);
         glDeleteTextures(GLsizei(hdr_textures.size()),hdr_textures.data());
     }
     void draw(int width, int height, bool changed, double exposure, GLuint output = 0,
-              bool filter_view = true, bool camera_blur = true, bool dispatch_board = true);
+              bool filter_view = true, bool camera_blur = true, bool dispatch_board = true,
+              const ViewRack::StillCamera* video_camera = nullptr);
     void draw_recovery(int width, int height, bool changed, double exposure);
     CaptureTimings hdr(const StudioHdrCapture& request, CapturePath path = CapturePath::configured,
                        CaptureReference* reference = nullptr);
@@ -663,7 +666,8 @@ struct Renderer {
     std::unique_ptr<Program> accumulate;
     Mat sun;
     std::optional<Mat> wall;
-    GLuint vao{}, pose_buffer{}, draws{}, visible_draws{}, glass_draws{}, fbo{}, shadow_texture{};
+    GLuint vao{}, pose_buffer{}, draws{}, visible_draws{}, glass_draws{}, fbo{}, shadow_texture{}, projector_slide{};
+    uint64_t projected_video{};
     GLuint shadow_draws{};
     std::vector<Draw> caster_draws;
     GLuint mesh_buffer{};
@@ -1051,6 +1055,7 @@ void Renderer::update_blueprint() {
             throw std::runtime_error("Cannot supply the ceiling projector's DVI-D raster");
         const auto& received = blueprint.send_video(std::move(frame));
         gl.ActiveTexture(GL_TEXTURE17);
+        glBindTexture(GL_TEXTURE_2D,projector_slide);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, projector->width, projector->height, GL_RGBA, GL_UNSIGNED_BYTE,
                         received.data());
     }
@@ -1248,7 +1253,9 @@ Renderer::Renderer(Scene& scene, PhongInputs* resident) : scene(scene), inputs(r
     }
     if (const auto& projector = scene.wall_projection) {
         wall = wall_projection(*projector);
-        bind_texture(gl, 17, GL_TEXTURE_2D);
+        glGenTextures(1,&projector_slide);
+        gl.ActiveTexture(GL_TEXTURE17);
+        glBindTexture(GL_TEXTURE_2D,projector_slide);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, projector->width, projector->height, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1609,6 +1616,10 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
             if (knob.action == "sampled_visibility")
                 position = views->sampled_visibility_enabled() ? 1. : 0.;
         }
+        if (const auto* video = map->video_matrix()) {
+            if (knob.action == "shell_source") position = double(video->selected(0));
+            if (knob.action == "projector_source") position = video->selected(1)*.5;
+        }
         if (!position) continue;
         const auto pose = rigid(knob.normal,(.5-*position)*1.5*std::numbers::pi,knob.center,knob.center);
         poses.at(knob.pose) = multiply(poses.at(knob.pose),pose);
@@ -1639,7 +1650,7 @@ void Renderer::upload_poses(std::span<const Mat> poses) {
 }
 
 void Renderer::draw(int width, int height, bool changed, double exposure, GLuint output, bool filter_view,
-                    bool camera_blur, bool dispatch_board) {
+                    bool camera_blur, bool dispatch_board, const ViewRack::StillCamera* video_camera) {
     upload_sheet_meshes();
     sync_geometry_groups();
     if (scene.safety_mode()) select_mesh_detail(false);
@@ -1648,8 +1659,14 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
     const auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
     const auto poses = sample_geometry && rack && rack->sampled_visibility_enabled() && filter_view
         ? resolved_poses(scene,scene.map_machine->seek_turn()) : std::vector<Mat>{};
-    const auto* plan = filter_view ? update_view(width,height,exposure,scene.lights.size(),poses) : nullptr;
+    const auto* plan = filter_view ? update_view(width,height,exposure,scene.lights.size(),poses,video_camera) : nullptr;
     prepare_displays();
+    if (wall && inputs && scene.map_machine && scene.map_machine->video_matrix()) {
+        const auto& frame = scene.map_machine->video_matrix()->output(1);
+        gl.ActiveTexture(GL_TEXTURE17);
+        glBindTexture(GL_TEXTURE_2D,frame.texture ? frame.texture : projector_slide);
+        projected_video = frame.sequence;
+    }
     if (scene.map_machine) for (int i = 0; i < 2; ++i) {
         if (!hdr_textures[i]) continue;
         const auto* frame = scene.map_machine->hdr_monitor(i);
@@ -2403,6 +2420,13 @@ GLuint capture_target(Renderer& renderer, int width, int height, std::array<GLui
 }
 
 struct PhongWorkerGraphics {
+    struct LiveSlot {
+        VideoFrame frame{};
+        GLuint target{};
+        std::array<GLuint,2> attachments{};
+        GLsync ready{}, read{};
+        bool published{};
+    };
     Scene* scene{};
     SDL_Window* window{};
     SDL_GLContext context{};
@@ -2413,6 +2437,10 @@ struct PhongWorkerGraphics {
     Renderer* renderer{};
     GLuint color{}, read_target{};
     GLsync rendered{}, presented{};
+    std::array<std::array<LiveSlot,2>,2> live_slots{};
+    std::array<bool,2> live_changes{};
+    uint64_t live_sequence{};
+    bool buffered{};
     std::optional<StudioHdrCapture> shot;
     bool hold_profile_digits{};
     bool sample_geometry = true;
@@ -2445,6 +2473,52 @@ struct PhongWorkerGraphics {
             if (failure) std::rethrow_exception(failure);
             throw;
         }
+    }
+
+    static bool signalled(const Gl& gl,GLsync fence) {
+        if (!fence) return true;
+        const auto result = gl.ClientWaitSync(fence,0,0);
+        if (result == GL_WAIT_FAILED) throw std::runtime_error("Cannot poll the live video slot");
+        return result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED;
+    }
+
+    void poll_video(VideoMatrix& matrix) {
+        const Gl gl;
+        matrix.receive();
+        for (auto& feed : live_slots) {
+            // Report completed generations in capture order even when the slots alternate.
+            const auto first = feed[0].frame.sequence > feed[1].frame.sequence ? 1 : 0;
+            if (publish_ready(gl,matrix,feed[first])) publish_ready(gl,matrix,feed[1-first]);
+        }
+    }
+
+    bool present_video(const VideoFrame& frame,int width,int height) {
+        if (!frame.sequence || !frame.texture) return false;
+        auto& feed = live_slots.at(frame.feed);
+        const auto slot = std::find_if(feed.begin(),feed.end(),[&](const auto& s) {
+            return s.frame.sequence == frame.sequence && s.published;
+        });
+        if (slot == feed.end()) return false;
+        const Gl gl;
+        if (!read_target) gl.GenFramebuffers(1,&read_target);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read_target);
+        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frame.texture,0);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
+        gl.BlitFramebuffer(0,0,int(frame.width),int(frame.height),0,0,width,height,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+        if (slot->read) gl.DeleteSync(slot->read);
+        slot->read = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+        glFlush();
+        if (!slot->read || glGetError()!=GL_NO_ERROR) throw std::runtime_error("Cannot blit the ready video frame");
+        return true;
+    }
+
+    static bool publish_ready(const Gl& gl,VideoMatrix& matrix,LiveSlot& slot) {
+        if (!slot.ready) return true;
+        if (!signalled(gl,slot.ready) || !matrix.publish(slot.frame)) return false;
+        gl.DeleteSync(std::exchange(slot.ready,nullptr));
+        slot.published = true;
+        return true;
     }
 
     void present(int width,int height) {
@@ -2501,6 +2575,13 @@ public:
             }
             if (graphics_.rendered) renderer_->gl.DeleteSync(std::exchange(graphics_.rendered,nullptr));
             glFinish();
+            for (auto& feed : graphics_.live_slots) for (auto& slot : feed) {
+                if (slot.ready) renderer_->gl.DeleteSync(slot.ready);
+                if (slot.read) renderer_->gl.DeleteSync(slot.read);
+                if (slot.target) renderer_->gl.DeleteFramebuffers(1,&slot.target);
+                glDeleteTextures(2,slot.attachments.data());
+                slot = {};
+            }
         }
         if (target_) renderer_->gl.DeleteFramebuffers(1,&target_);
         glDeleteTextures(2,attachments_.data());
@@ -2573,6 +2654,10 @@ private:
             graphics_.capture_timings = renderer_->hdr(*graphics_.shot,CapturePath::tensor,graphics_.reference);
             return;
         }
+        if (graphics_.buffered && scene.map_machine->video_matrix()) {
+            run_video(frame,*scene.map_machine->video_matrix());
+            return;
+        }
         const auto& gl=renderer_->gl;
         if (graphics_.presented) {
             gl.WaitSync(graphics_.presented,0,GL_TIMEOUT_IGNORED);
@@ -2596,6 +2681,41 @@ private:
         glFlush();
         if (const auto error=glGetError(); !graphics_.rendered || error!=GL_NO_ERROR)
             throw std::runtime_error("Studio Phong worker OpenGL error " + std::to_string(error));
+    }
+
+    void run_video(const std::array<double,4>& frame,VideoMatrix& matrix) {
+        auto& scene = *graphics_.scene;
+        const auto* views = scene.map_machine->views();
+        if (!views) return;
+        const auto& gl = renderer_->gl;
+        const auto width = int(frame[0]), height = int(frame[1]);
+        if (frame[2]!=0.) graphics_.live_changes.fill(true);
+        for (int feed=0; feed<2; ++feed) {
+            if (matrix.selected(0) != feed && matrix.selected(1) != feed) continue;
+            const auto camera = views->video_camera(scene.walking(),scene.fov,double(width)/height,feed);
+            if (!camera) continue;
+            auto& pool = graphics_.live_slots[feed];
+            const auto slot = std::find_if(pool.begin(),pool.end(),[&](const auto& item) {
+                return !item.ready && (!item.published || !matrix.retains(item.frame)) &&
+                    PhongWorkerGraphics::signalled(gl,item.read);
+            });
+            if (slot == pool.end()) continue;
+            if (slot->read) gl.DeleteSync(std::exchange(slot->read,nullptr));
+            const bool resized = slot->frame.width != unsigned(width) || slot->frame.height != unsigned(height);
+            if (resized || !slot->target) {
+                if (slot->target) gl.DeleteFramebuffers(1,&slot->target);
+                glDeleteTextures(2,slot->attachments.data());
+                slot->target = capture_target(*renderer_,width,height,&slot->attachments);
+            }
+            slot->frame = {++graphics_.live_sequence,slot->attachments[0],unsigned(width),unsigned(height),unsigned(feed)};
+            slot->published = false;
+            renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,false,&*camera);
+            slot->ready = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+            glFlush();
+            if (!slot->ready || glGetError()!=GL_NO_ERROR)
+                throw std::runtime_error("Cannot submit the live video frame");
+            graphics_.live_changes[feed] = false;
+        }
     }
     PhongWorkerGraphics& graphics_;
     nodus::gpu::TensorStateLibraryTool& library_;
@@ -6987,15 +7107,25 @@ WalkFrame present_walk_frame(Window& window, Scene& scene, PhongWorkerGraphics& 
     if (!missing_fiber && !scene.safety_mode()) try {
         if (route == PhongRenderer::library) {
             if (!worker.context) worker.attach(window,scene);
-            worker.submit({double(width),double(height),changed ? 1. : 0.,exposure});
-            worker.present(width,height);
-            scene.map_machine->phong_profile(worker.renderer->profile_sample);
+            if (auto* matrix = scene.map_machine->video_matrix(); matrix && worker.buffered) {
+                worker.poll_video(*matrix);
+                if (worker.present_video(matrix->output(0),width,height)) {
+                    scene.map_machine->phong_profile(worker.renderer->profile_sample);
+                    render_error.clear();
+                    return {*worker.renderer,true,false};
+                }
+            } else {
+                worker.submit({double(width),double(height),changed ? 1. : 0.,exposure});
+                worker.present(width,height);
+                scene.map_machine->phong_profile(worker.renderer->profile_sample);
+                render_error.clear();
+                return {*worker.renderer,true,false};
+            }
+        } else {
+            local_renderer().draw(width,height,changed,exposure,0,true,true,route == PhongRenderer::board);
             render_error.clear();
-            return {*worker.renderer,true,false};
+            return {*local,false,false};
         }
-        local_renderer().draw(width,height,changed,exposure,0,true,true,route == PhongRenderer::board);
-        render_error.clear();
-        return {*local,false,false};
     } catch (const std::exception& error) {
         if (render_error != error.what()) std::fprintf(stderr,"SDL render recovery: %s\n",error.what());
         render_error = error.what();
@@ -7154,6 +7284,44 @@ void verify_phong_panel(Window& window, Scene& scene, PhongWorkerGraphics& worke
               "and retained an exposure adjustment through SDL Safety and resume.\n";
 }
 
+void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
+                       const std::filesystem::path& receipt) {
+    auto& map = *scene.map_machine;
+    auto* matrix = map.video_matrix();
+    if (!matrix || !worker.connected(scene)) throw std::runtime_error("The live video boards are missing");
+    worker.buffered = true;
+    matrix->select(1,-1);
+    std::ofstream report(receipt);
+    for (const auto& feeds : {std::array{0,1},std::array{1,0}}) {
+        if (matrix->selected(0) != feeds[0]) matrix->select(0,1);
+        if (matrix->selected(1) != feeds[1]) matrix->select(1,-1);
+        int presented = 0;
+        uint64_t last{};
+        bool projector_sampled = false;
+        for (int tick=0; tick<120 && presented<4; ++tick) {
+            map.idle(1./120.);
+            worker.poll_video(*matrix);
+            const auto shell = matrix->output(0), projector = matrix->output(1);
+            if (shell.texture && projector.texture && shell.feed == unsigned(feeds[0]) &&
+                projector.feed == unsigned(feeds[1]) && shell.texture != projector.texture &&
+                shell.sequence != last && worker.present_video(shell,320,180)) {
+                last = shell.sequence;
+                ++presented;
+                if (!SDL_GL_SwapWindow(window.window)) throw std::runtime_error(SDL_GetError());
+            }
+            worker.submit({320.,180.,0.,0.});
+            projector_sampled = projector_sampled || (projector.texture && projector.feed == unsigned(feeds[1]) &&
+                worker.renderer && worker.renderer->projected_video == projector.sequence);
+            SDL_Delay(1);
+        }
+        if (presented != 4 || !projector_sampled)
+            throw std::runtime_error("The video matrix did not deliver independent ready feeds");
+        report << "SDL selected " << (feeds[0] ? "Studio" : "Player") << " while the wall sampled "
+               << (feeds[1] ? "Studio" : "Player") << ". Presented four new ready frames through the output FIFO.\n";
+    }
+    report << "Both routes used resident GPU textures. The SDL blit used ready frames without a producer fence wait.\n";
+}
+
 void verify_light_profiles(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
     auto& map = *scene.map_machine;
     const auto run = [&](std::string_view action,int steps) {
@@ -7297,6 +7465,7 @@ void verify_emissive_importance(Scene& scene, Renderer& renderer, const std::fil
 }
 
 void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
+    worker.buffered = scene.map_machine && scene.map_machine->video_matrix();
     std::unique_ptr<Renderer> local;
     std::unique_ptr<RackPage> manual;
     std::unique_ptr<NotebookPage> notebook;
@@ -7546,6 +7715,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     previous_present = 0;
                     present_count = changed_views = 0;
                 }
+                else if (e.key.scancode == SDL_SCANCODE_F9 || e.key.scancode == SDL_SCANCODE_F10) {
+                    if (auto* matrix = scene.map_machine ? scene.map_machine->video_matrix() : nullptr)
+                        matrix->select(e.key.scancode == SDL_SCANCODE_F9 ? 0 : 1,1);
+                }
                 else if (e.key.scancode == SDL_SCANCODE_F8) {
                     try {
                         scene.set_safety_mode(!scene.safety_mode());
@@ -7655,6 +7828,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             }
         }
         if (!running) break;
+        if (worker.buffered && worker.connected(scene) &&
+            scene.map_machine->phong_renderer() == PhongRenderer::library) {
+            worker.poll_video(*scene.map_machine->video_matrix());
+        }
         const Uint64 now = SDL_GetTicksNS();
         pending += std::min(double(now-last)*1e-9, .10);
         last = now;
@@ -7786,7 +7963,16 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         else if (!render_error.empty() || scene.using_walk_recovery())
             title += !render_error.empty() && scene.using_walk_recovery() ? " · SDL render and walk recovery" :
                      !render_error.empty() ? " · SDL render recovery" : " · SDL walk recovery";
-        else if (frame.recovery) title += " · SDL render recovery · reseat render fiber";
+        else if (frame.recovery) title += scene.map_machine->phong_worker_connected() && worker.buffered
+            ? " · awaiting video" : " · SDL render recovery · reseat render fiber";
+        if (const auto* matrix = scene.map_machine ? scene.map_machine->video_matrix() : nullptr;
+            matrix && render_status) {
+            constexpr const char* names[]{"Player","Studio","Blueprint"};
+            title += " · F9 Screen ";
+            title += names[matrix->selected(0)];
+            title += " · F10 Projector ";
+            title += names[matrix->selected(1)];
+        }
         if (title != last_title) {
             SDL_SetWindowTitle(window.window,title.c_str());
             last_title = std::move(title);
@@ -7801,7 +7987,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             glClear(GL_COLOR_BUFFER_BIT);
             glDisable(GL_SCISSOR_TEST);
         }
-        dirty = false;
+        const bool video_dirty = std::exchange(dirty,false);
         if (notebook) notebook->present(width,height);
         else if (circuit) circuit->present(width,height);
         else if (sketchbook) sketchbook->present(width,height);
@@ -7814,6 +8000,16 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             hotbar->present(scene,width,height);
         }
         const bool swapped = SDL_GL_SwapWindow(window.window);
+        if (swapped && worker.buffered && scene.map_machine && worker.connected(scene) &&
+            scene.map_machine->phong_renderer() == PhongRenderer::library) {
+            try {
+                worker.submit({double(width),double(height),video_dirty ? 1. : 0.,exposure});
+            } catch (const std::exception& error) {
+                if (render_error != error.what()) std::fprintf(stderr,"Live video order: %s\n",error.what());
+                render_error = error.what();
+                window.restore_context();
+            }
+        }
         if (swapped && scene.map_machine) {
             const auto now = SDL_GetTicksNS();
             if (!fps_window_started || fps_renderer != render_path) {
@@ -7954,6 +8150,10 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             return 0;
         }
         if (!receipt.empty()) {
+            if (std::getenv("NODUS_VERIFY_LIVE_VIDEO")) {
+                studio::verify_live_video(*window,scene,worker,receipt);
+                return 0;
+            }
             if (std::getenv("NODUS_VERIFY_VIDEO_BUFFER")) {
                 if (!scene.map_machine || !scene.map_machine->blueprint())
                     throw std::runtime_error("The video buffer verification needs the placed Blueprint and projector");

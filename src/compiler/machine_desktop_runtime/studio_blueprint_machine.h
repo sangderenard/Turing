@@ -7,6 +7,35 @@
 #include <iosfwd>
 
 namespace studio {
+struct VideoFrame {
+    std::uint64_t sequence{};
+    std::uint32_t texture{}, width{}, height{}, feed{};
+};
+
+class VideoMatrix {
+public:
+    ~VideoMatrix();
+    void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,2>& buffers,
+              const std::array<int,2>& holders, const std::array<int,2>& rows, int slots);
+    bool publish(VideoFrame frame);
+    void receive();
+    void attach_projector(NodusHeadlessGraph* projector) { projector_ = projector; }
+    int selected(int sink) const { return int(*selection_.at(sink)); }
+    void select(int sink,int steps);
+    const VideoFrame& output(int sink) const { return outputs_.at(sink); }
+    bool retains(VideoFrame frame) const;
+
+private:
+    struct Switch;
+    NodusHeadlessGraph* canvas_{};
+    NodusHeadlessGraph* projector_{};
+    bool registered_{};
+    std::array<std::int64_t*,2> selection_{};
+    std::array<VideoFrame,2> inputs_{}, outputs_{};
+    std::array<std::uint64_t,2> delivered_{};
+    std::array<int,2> routes_{-1,-1};
+};
+
 class BlueprintMachine {
 public:
     struct Endpoint {
@@ -22,6 +51,8 @@ public:
     void boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Endpoint source, Endpoint sink,
               const std::filesystem::path& folder, Endpoint video, const std::string& video_board,
               Endpoint buffer, int buffer_slots);
+    static void wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,
+                                    Endpoint projector,VideoMatrix& router);
     const std::vector<Spawn>& spawns() const;
     const std::string& map_identity() const;
     const std::string& collision() const;

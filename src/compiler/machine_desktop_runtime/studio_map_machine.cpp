@@ -2583,6 +2583,11 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (!(row >> std::quoted(blueprint_video_buffer) >> blueprint_video_slots) ||
             blueprint_video_buffer.empty() || blueprint_video_slots < 1)
             throw std::runtime_error("Invalid projector video buffer board");
+    } else if (key == "map_video_matrix") {
+        if (!(row >> std::quoted(video_matrix_board_) >> std::quoted(video_feed_boards_[0])
+                  >> std::quoted(video_feed_boards_[1]) >> video_feed_slots_) ||
+            video_feed_slots_ < 2 || video_feed_boards_[0] == video_feed_boards_[1])
+            throw std::runtime_error("Invalid live video board assembly");
     } else if (key == "map_view_rack") {
         row >> std::quoted(camera_board) >> std::quoted(filter_board);
     } else if (key == "map_table_mode") {
@@ -4324,8 +4329,22 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_programmer(house,folder);
     boot_panel_order(house,folder);
     if (rest_route) rest_route->boot(house,folder);
-    BlueprintMachine::Endpoint compute_endpoint;
+    BlueprintMachine::Endpoint compute_endpoint, matrix_endpoint;
     if (compute) compute->boot(house, folder, compute_endpoint);
+    if (!video_matrix_board_.empty()) {
+        if (!compute_endpoint.canvas) throw std::runtime_error("The video matrix needs its compute rack");
+        auto* matrix = add_canvas(compute_endpoint.canvas,video_matrix_board_,empty_canvas,&matrix_endpoint);
+        std::array<NodusHeadlessGraph*,2> buffers{};
+        std::array<int,2> holders{}, rows{};
+        for (int feed=0; feed<2; ++feed) {
+            BlueprintMachine::Endpoint endpoint;
+            buffers[feed] = add_canvas(matrix,video_feed_boards_[feed],empty_canvas,&endpoint);
+            holders[feed] = endpoint.holder;
+            rows[feed] = endpoint.row;
+        }
+        video_matrix_ = std::make_unique<VideoMatrix>();
+        video_matrix_->boot(matrix,buffers,holders,rows,video_feed_slots_);
+    }
     if (compute && compute->light()) {
         if (!rest_route) throw std::runtime_error("Light's Ethernet board needs the placed RestRoute service");
         const auto* light = compute->light();
@@ -4375,6 +4394,8 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         }
         blueprint_machine->boot(root.get(), house, producer, walk_endpoint, folder, video, blueprint_video_board,
                                 buffer, blueprint_video_slots);
+        if (video_matrix_ && video.canvas)
+            BlueprintMachine::wire_live_projector(house,compute_endpoint,matrix_endpoint,video,*video_matrix_);
         if (!filter_board.empty()) {
             BlueprintMachine::Endpoint camera, filter;
             add_canvas(house, camera_board.substr(0, camera_board.rfind('/')), empty_canvas, &camera);

@@ -409,6 +409,7 @@ struct ViewRack::Circuit {
     struct Head {
         std::string owner;
         int64_t* requested{};
+        const double* pose{};
         std::array<int64_t*,4> detents{};
     };
     std::vector<Head> heads;
@@ -806,7 +807,7 @@ struct ViewRack::Circuit {
             const auto row = nodus_headless_bind_plugin_tool(camera,table,head_tool);
             if (row < 0) throw std::runtime_error("Cannot bind posed Studio camera head board");
             connect(camera,table,contact(row,0),camera_table,contact(camera_row,4));
-            Head head{std::move(owner),request_field};
+            Head head{std::move(owner),request_field,pose_field};
             for (std::size_t control = 0; control < head.detents.size(); ++control) {
                 auto* value = static_cast<int64_t*>(nodus_headless_module_object_field(
                     camera,table,camera_controls[control].data(),&count,&storage));
@@ -1064,6 +1065,16 @@ ViewRack::StillCamera ViewRack::still_camera(const WalkWorld& walk, double fov, 
     return {mounted ? Vec{c.head_pose[0],c.head_pose[1],c.head_pose[2]} : walk.eye(),
             mounted ? Vec{c.head_pose[3],c.head_pose[4],c.head_pose[5]} : walk.heading(),
             optics ? optics->field(aspect) : fov,optics};
+}
+
+std::optional<ViewRack::StillCamera> ViewRack::video_camera(const WalkWorld& walk,double fov,double aspect,int feed) const {
+    const auto optics = camera_optics();
+    if (optics) fov = optics->field(aspect);
+    if (!feed) return StillCamera{walk.eye(),walk.heading(),fov,optics};
+    const auto& c = *circuit_;
+    if (c.heads.empty()) return {};
+    const auto* pose = c.heads.at(c.selected_head.value_or(0)).pose;
+    return StillCamera{{pose[0],pose[1],pose[2]},{pose[3],pose[4],pose[5]},fov,optics};
 }
 
 const ViewRack::Plan& ViewRack::update(const WalkWorld& walk, double fov, double aspect, double exposure,

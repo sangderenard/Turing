@@ -35,13 +35,17 @@ int module(NodusHeadlessGraph* graph, const std::string& name) {
     return nodus_headless_add_module(graph, &desc);
 }
 
-int join(NodusHeadlessGraph* graph, int from, int output, int to, int input, int slots = 4) {
+int connect_fifo(NodusHeadlessGraph* graph,int from,int output,int to,int input,NodusHeadlessFifoConfig fifo) {
     GP_CanvasEdgeDesc edge{from, output, to, input};
     const int i = nodus_headless_add_edge(graph, &edge, 0);
-    const NodusHeadlessFifoConfig fifo{8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
     if (i < 0 || !nodus_headless_configure_edge_fifo(graph, i, &fifo))
-        throw std::runtime_error("Cannot connect the Blueprint signal FIFO");
+        throw std::runtime_error("Cannot connect the signal FIFO from " + std::to_string(from) + "." +
+            std::to_string(output) + " to " + std::to_string(to) + "." + std::to_string(input));
     return i;
+}
+
+int join(NodusHeadlessGraph* graph,int from,int output,int to,int input,int slots = 4) {
+    return connect_fifo(graph,from,output,to,input,{8,slots,0,nodus_headless_abstract_tensor_type_id(),2,16,0});
 }
 
 int port(int row, int index = 0) {
@@ -74,6 +78,147 @@ struct FiberTool : ITool {
     int32_t row_port_count() const override { return 1; }
 };
 } // namespace
+
+namespace {
+constexpr char video_matrix_tool[] = "nodus.studio.video.matrix";
+constexpr const char* video_inputs[]{"player_video","studio_video"};
+constexpr const char* video_outputs[]{"shell_video","projector_video"};
+constexpr const char* video_routes[]{"shell_source","projector_source"};
+constexpr NodusHeadlessFifoConfig video_fifo{sizeof(VideoFrame),2,0,-1,2,0,0};
+}
+
+struct VideoMatrix::Switch final : FiberTool {
+    explicit Switch(VideoMatrix& matrix) : matrix_(matrix) {}
+    const char* id_cstr() const noexcept override { return video_matrix_tool; }
+    const char* name_cstr() const noexcept override { return "Video matrix switch"; }
+    int32_t row_port_count() const override { return 4; }
+    ToolRowPort row_port(int32_t pin) const override {
+        const bool in = pin < 2;
+        return {in ? ToolPortKind::Argument : ToolPortKind::Return,in ? 0.f : 1.f,
+                pin%2 ? .7f : .3f,in ? video_inputs[pin] : video_outputs[pin-2],sizeof(VideoFrame)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded = true;
+        if (!context.row_ports) return;
+        const auto& ports = *context.row_ports;
+        for (int feed=0; feed<2; ++feed) {
+            VideoFrame frame{};
+            std::size_t size{};
+            while (ports.consume(ports.host,feed,&frame,sizeof(frame),&size)) {
+                if (size != sizeof(frame) || frame.feed != unsigned(feed)) {
+                    context.succeeded = false;
+                    return;
+                }
+                matrix_.inputs_[feed] = frame;
+            }
+        }
+        for (int sink=0; sink<2; ++sink) {
+            const auto source = matrix_.selected(sink);
+            const auto frame = source < 2 ? matrix_.inputs_.at(source) : VideoFrame{};
+            if (frame.sequence == matrix_.delivered_[sink] && source == matrix_.routes_[sink]) continue;
+            if (ports.can_publish(ports.host,sink+2,1) && ports.publish(ports.host,sink+2,&frame,sizeof(frame))) {
+                matrix_.routes_[sink] = source;
+                matrix_.delivered_[sink] = frame.sequence;
+            }
+        }
+    }
+    VideoMatrix& matrix_;
+};
+
+VideoMatrix::~VideoMatrix() {
+    if (registered_) tool_registry_global().unregister_tool(video_matrix_tool);
+}
+
+void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadlessGraph*,2>& buffers,
+                       const std::array<int,2>& holders,const std::array<int,2>& rows,int slots) {
+    canvas_ = canvas;
+    registered_ = tool_registry_global().register_tool({video_matrix_tool,"Video matrix switch",ToolCaps::None,{},
+        [this] { return row(new Switch(*this)); }});
+    const auto table = module(canvas_,"Video matrix board");
+    constexpr auto schema = "nodus.table-class.v1\nclass VideoMatrix\nfield shell_source int64 1\n"
+                            "field projector_source int64 1\n";
+    const auto chip = table < 0 ? -1 : nodus_headless_bind_plugin_tool(canvas_,table,video_matrix_tool);
+    if (!registered_ || chip < 0 || !nodus_headless_set_module_class(canvas_,table,schema))
+        throw std::runtime_error("Cannot mount the video matrix board");
+    for (int sink=0; sink<2; ++sink) {
+        uint64_t count{};
+        const char* type{};
+        selection_[sink] = static_cast<int64_t*>(nodus_headless_module_object_field(
+            canvas_,table,video_routes[sink],&count,&type));
+        if (!selection_[sink] || count != 1 || !type || std::string_view(type) != "int64")
+            throw std::runtime_error("Missing video matrix selector");
+    }
+    *selection_[1] = 2; // Blueprint until the panel selects a live feed.
+    auto fifo = video_fifo;
+    fifo.slots = slots;
+    for (int feed=0; feed<2; ++feed) {
+        auto* buffer = buffers[feed];
+        const auto input = nodus_headless_declare_canvas_port(canvas_,video_inputs[feed],1,1);
+        const auto in = nodus_headless_declare_canvas_port(buffer,"frame_in",1,1);
+        const auto out = nodus_headless_declare_canvas_port(buffer,"frame_out",0,1);
+        const auto boundary = nodus_headless_canvas_root_module(buffer);
+        const auto output = nodus_headless_declare_canvas_port(canvas_,video_outputs[feed],0,1);
+        const auto root = nodus_headless_canvas_root_module(canvas_);
+        if (input < 0 || in < 0 || out < 0 || output < 0 ||
+            !nodus_headless_row_canvas(canvas_,holders[feed],rows[feed]))
+            throw std::runtime_error("Cannot seat the live video buffer");
+        connect_fifo(buffer,boundary,in,boundary,out,fifo);
+        connect_fifo(canvas_,root,input,holders[feed],port(rows[feed]),video_fifo);
+        connect_fifo(canvas_,holders[feed],port(rows[feed],1),table,port(chip,feed),video_fifo);
+        connect_fifo(canvas_,table,port(chip,feed+2),root,output,video_fifo);
+    }
+}
+
+void VideoMatrix::select(int sink,int steps) {
+    auto& source = *selection_.at(sink);
+    const int positions = sink == 0 ? 2 : 3;
+    source = (source+((steps ? steps : 1)%positions)+positions)%positions;
+}
+
+bool VideoMatrix::publish(VideoFrame frame) {
+    return frame.feed < 2 && nodus_headless_canvas_port_publish(canvas_,video_inputs[frame.feed],&frame,sizeof(frame));
+}
+
+void VideoMatrix::receive() {
+    for (int sink=0; sink<2; ++sink) {
+        VideoFrame frame{};
+        std::size_t size{};
+        auto* input = sink == 1 && projector_ ? projector_ : canvas_;
+        const auto* port = input == projector_ ? "live_frame" : video_outputs[sink];
+        while (nodus_headless_canvas_port_consume(input,port,&frame,sizeof(frame),&size)) {
+            if (size != sizeof(frame)) throw std::runtime_error("Invalid video matrix output packet");
+            outputs_[sink] = frame;
+        }
+    }
+}
+
+bool VideoMatrix::retains(VideoFrame frame) const {
+    const auto same = [frame](VideoFrame current) { return current.sequence == frame.sequence; };
+    return frame.sequence && (inputs_.at(frame.feed).sequence <= frame.sequence ||
+        std::any_of(outputs_.begin(),outputs_.end(),same) ||
+        std::find(delivered_.begin(),delivered_.end(),frame.sequence) != delivered_.end());
+}
+
+void BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,
+                                           Endpoint projector,VideoMatrix& router) {
+    const auto compute_pin = nodus_headless_canvas_port_count(compute.canvas);
+    const auto projector_pin = nodus_headless_canvas_port_count(projector.canvas);
+    const auto transmit = nodus_headless_declare_canvas_port(compute.canvas,"live_projector",0,1);
+    const auto input = nodus_headless_declare_canvas_port(projector.canvas,"live_video",1,1);
+    const auto output = nodus_headless_declare_canvas_port(projector.canvas,"live_frame",0,1);
+    if (transmit < 0 || input < 0 || output < 0 ||
+        !nodus_headless_row_canvas(compute.canvas,matrix.holder,matrix.row) ||
+        !nodus_headless_row_canvas(house,compute.holder,compute.row) ||
+        !nodus_headless_row_canvas(house,projector.holder,projector.row))
+        throw std::runtime_error("Cannot wire the matrix to the projector video input board");
+    const auto lens = nodus_headless_canvas_root_module(projector.canvas);
+    connect_fifo(compute.canvas,matrix.holder,port(matrix.row,3),
+                 nodus_headless_canvas_root_module(compute.canvas),transmit,video_fifo);
+    connect_fifo(house,compute.holder,port(compute.row,compute_pin),
+                 projector.holder,port(projector.row,projector_pin),video_fifo);
+    connect_fifo(projector.canvas,lens,input,lens,output,video_fifo);
+    router.attach_projector(projector.canvas);
+}
 
 struct BlueprintMachine::Transport {
     std::filesystem::path folder;

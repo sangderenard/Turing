@@ -46,6 +46,7 @@ public:
                        std::span<const Mat> poses = {}, int width = 0, int height = 0,
                        const StillCamera* still = nullptr);
     StillCamera still_camera(const WalkWorld& walk, double fov, double aspect) const;
+    std::optional<StillCamera> video_camera(const WalkWorld& walk,double fov,double aspect,int feed) const;
     bool has_sampled_visibility() const;
     bool sampled_visibility_enabled() const;
     bool adjust_sampled_visibility(int steps);

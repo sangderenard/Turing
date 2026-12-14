@@ -252,6 +252,13 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
     add("map_compute_rack", quoted(rack["identity"]))
+    if matrix := rack.get("video_matrix"):
+        buffers = [matrix["buffers"][feed] for feed in ("player", "studio")]
+        settings = [part["circuit"]["boards"][0]["chips"][0]["settings"] for part in buffers]
+        if settings[0] != settings[1] or settings[0]["slots"] < 2 or settings[0]["keep"] != 0:
+            raise ValueError("Live video requires matching lossless double buffers")
+        add("map_video_matrix", quoted(matrix["board"]), *(quoted(part["board"]) for part in buffers),
+            settings[0]["slots"])
     for placement, machine in rack["boards"].items():
         chips = [chip for card in machine["boards"] for chip in card["chips"]]
         phong = machine["name"] == "phong-renderer"

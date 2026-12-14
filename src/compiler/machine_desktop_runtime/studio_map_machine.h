@@ -21,6 +21,7 @@ namespace studio {
 class ComputeRack;
 class RestRouteService;
 class BlueprintMachine;
+class VideoMatrix;
 class ViewRack;
 
 struct MapOccupant {
@@ -285,6 +286,7 @@ public:
     double light_rate() const;
     std::optional<double> light_position(std::string_view action) const;
     BlueprintMachine* blueprint() const { return blueprint_machine.get(); }
+    VideoMatrix* video_matrix() const { return video_matrix_.get(); }
     ViewRack* views() const { return view_rack.get(); }
 
 private:
@@ -443,6 +445,10 @@ private:
     std::string blueprint_video_board;
     std::string blueprint_video_buffer;
     int blueprint_video_slots{};
+    std::unique_ptr<VideoMatrix> video_matrix_;
+    std::string video_matrix_board_;
+    std::array<std::string,2> video_feed_boards_;
+    int video_feed_slots_{};
     std::string camera_board, filter_board;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;
