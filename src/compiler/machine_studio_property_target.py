@@ -11,6 +11,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 
@@ -431,6 +433,28 @@ def _package_house_electrical(electric, native, out, add, quoted):
         add("house_power_transformer",quoted(transformer["id"]),quoted(transformer["room"]),
             quoted(transformer["branch"]),*transformer["position"],*transformer["half"],*transformer["normal"],
             transformer["rated_v"],transformer["rated_a"],transformer["efficiency"],quoted(transformer["card"]))
+
+
+def _bake_generator_engine(destination: Path) -> Path:
+    turing = Path(__file__).resolve().parents[2]
+    engine = Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "nogodsnomasters" / "engine_toy"))
+    worker = engine / "generator_engine_row.py"
+    if not worker.is_file():
+        worker = turing.parent / "engine_toy" / "generator_engine_row.py"
+    if not worker.is_file():
+        raise FileNotFoundError("Engine Sim source is required. Set ENGINE_TOY_ROOT or supply --generator-engine-product.")
+    with tempfile.TemporaryDirectory(prefix="generator-engine-", dir=destination.parent) as work:
+        scratch = Path(work)
+        command = [sys.executable, "-m", "PyInstaller", "--onedir", "--name", "generator-engine",
+                   "--workpath", str(scratch / "work"), "--distpath", str(scratch / "dist"),
+                   "--specpath", str(scratch), "--paths", str(turing),
+                   "--add-data", f"{turing / 'src' / 'common'}:src/common",
+                   "--add-data", f"{turing / 'configs'}:configs"]
+        for module in ("torch", "tensorflow", "IPython", "matplotlib", "pytest"):
+            command.extend(("--exclude-module", module))
+        subprocess.run([*command, str(worker.resolve())], cwd=scratch, check=True)
+        shutil.copytree(scratch / "dist" / "generator-engine", destination, dirs_exist_ok=True)
+    return destination / ("generator-engine.exe" if os.name == "nt" else "generator-engine")
 
 
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
@@ -916,18 +940,18 @@ void main() {""")
     owners = {}
     service_pointer_poses = {}
     next_pose = 1  # pose 0 is the identity for every static object
-    if generator_engine_product is not None:
-        generator=data.get("property_services",{}).get("generator",{})
+    generator=data.get("property_services",{}).get("generator",{})
+    if generator.get("engine") or generator_engine_product is not None:
         if not generator.get("engine") or not generator.get("bake"):
             raise ValueError("This property has no installed Engine Sim generator")
         baked=[row for row in data["placements"]
                if row[11]==generator["bake"] and "engine-sim-bake" in row[12]]
         if not baked or not any(row[3]==generator["flywheel"] for row in baked):
             raise ValueError("The installed generator is missing its Engine Sim mesh or crank group")
-        program=generator_engine_product.resolve()
+        package=out/"generator-engine"
+        program=generator_engine_product.resolve() if generator_engine_product else _bake_generator_engine(package)
         if program.name not in {"generator-engine","generator-engine.exe"} or not program.is_file():
             raise ValueError("Expected the Engine Sim generator executable and its runtime directory")
-        package=out/"generator-engine"
         if program.parent!=package:
             shutil.copytree(program.parent,package,dirs_exist_ok=True)
         owners[generator["flywheel"]]=next_pose
