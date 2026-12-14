@@ -1860,9 +1860,10 @@ std::size_t Renderer::upload_lights(const Mat& view, bool project_wall, std::spa
     std::size_t active{};
     for (std::size_t i = 0; i < count; ++i) {
         const auto& light = i < fixed.size() ? fixed[i] : mesh[i-fixed.size()];
-        const auto mix = !captured_mix && scene.map_machine
+        auto mix = !captured_mix && scene.map_machine
             ? scene.map_machine->light_mix(light.profile,light.group)
             : LightMixValue{light.intensity_gain,light.priority,light.falloff};
+        if (!captured_mix && scene.map_machine) mix.intensity *= light.intensity_gain;
         const auto& fields = light_fields[i];
         const auto power = wall && i == 1 && !project_wall ? 0.f : float(light.intensity);
         if (power > 0.f && mix.intensity > 0. && light.color != Vec{}) ++active;
@@ -2030,7 +2031,8 @@ CaptureTimings Renderer::hdr(const StudioHdrCapture& request, CapturePath path, 
         auto& source = selected[i];
         const auto mix = still && !still->light_mix.empty() ? still->light_mix[i] :
             scene.map_machine->light_mix(source.profile,source.group);
-        source.intensity_gain = mix.intensity;
+        source.intensity_gain = mix.intensity *
+            (still && !still->light_mix.empty() ? 1. : source.intensity_gain);
         source.priority = mix.priority;
         source.falloff = mix.falloff;
     }
@@ -3882,6 +3884,95 @@ private:
     Gl gl_;
     ConsoleSurface sheet_;
     GLuint texture_{}, frame_{};
+};
+
+class HousePowerPage {
+public:
+    HousePowerPage(HousePower& power, const HousePower::Control& control)
+        : power_(power), id_(control.id), title_(control.label), rows_(power.breakers(control.id)) { paint(); }
+
+    void key(SDL_Scancode key) {
+        if (id_=="meter" && key==SDL_SCANCODE_U) power_.switch_utility();
+        if (id_=="generator" && key==SDL_SCANCODE_G) power_.cycle_generator();
+        if (!rows_.empty()) {
+            if (key==SDL_SCANCODE_UP) selected_=std::max(0,selected_-1);
+            if (key==SDL_SCANCODE_DOWN) selected_=std::min(int(rows_.size())-1,selected_+1);
+            if (key==SDL_SCANCODE_SPACE) power_.switch_branch(*rows_[selected_]);
+            if (key==SDL_SCANCODE_C) power_.swap_card(*rows_[selected_]);
+            if (key==SDL_SCANCODE_EQUALS || key==SDL_SCANCODE_KP_PLUS)
+                power_.adjust_card(*rows_[selected_],100.);
+            if (key==SDL_SCANCODE_MINUS || key==SDL_SCANCODE_KP_MINUS)
+                power_.adjust_card(*rows_[selected_],-100.);
+        }
+        if (key==SDL_SCANCODE_B && power_.panels().contains(id_)) power_.switch_panel(id_);
+        paint();
+    }
+
+    void present(int width,int height) {
+        if (SDL_GetTicks()-last_paint_>=250) paint();
+        sheet_.present(width,height);
+    }
+
+    void paint() {
+        last_paint_=SDL_GetTicks();
+        constexpr SDL_Color paper{232,237,236,255}, ink{20,38,42,255}, line{204,217,218,255},
+                            accent{26,83,81,255}, trip{140,47,31,255};
+        auto* canvas=sheet_.canvas();
+        color(canvas,paper);
+        SDL_RenderClear(canvas);
+        text_at(canvas,42,34,title_,3,ink);
+        const auto fmt=[](double value,int decimals=1) {
+            std::ostringstream out;
+            out << std::fixed << std::setprecision(decimals) << value;
+            return out.str();
+        };
+        const std::array<std::string_view,4> sources{"Utility","Generator","Battery inverter","Off"};
+        const auto source=sources.at(static_cast<std::size_t>(power_.read("source")));
+        text_at(canvas,42,85,"Utility "+fmt(power_.read("mains_v"))+" V    Backed "+fmt(power_.read("panel_v"))+
+                " V    Transfer: "+std::string(source),2,accent);
+        if (id_=="meter") {
+            text_at(canvas,42,168,fmt(power_.read("utility_kwh"),3)+" kWh",4,ink);
+            text_at(canvas,42,240,fmt(power_.read("utility_w"),0)+" W from utility",2,ink);
+            text_at(canvas,42,295,power_.utility_closed()?"Utility service connected":"Utility service disconnected",2,ink);
+            text_at(canvas,42,682,"U  Switch utility service    Esc  Close",2,ink);
+        } else if (id_=="generator") {
+            const std::array<std::string_view,3> modes{"OFF","RUN","AUTO"};
+            const auto mode=modes.at(static_cast<std::size_t>(power_.read("gen_mode")));
+            text_at(canvas,42,168,std::string(mode)+(power_.read("gen_run")>.5?" · Engine running":" · Engine stopped"),3,ink);
+            text_at(canvas,42,241,"Battery "+fmt(power_.read("battery_soc")*100.)+"%",2,ink);
+            text_at(canvas,42,682,"G  Change start selector    Esc  Close",2,ink);
+        } else {
+            constexpr int rows=12;
+            const auto& panel=power_.panels().at(id_);
+            text_at(canvas,42,124,fmt(panel.rating,0)+" A main    "+
+                (panel.tripped?"Tripped":panel.closed?"Closed":"Open"),2,panel.tripped?trip:ink);
+            if (id_=="utility-junction")
+                text_at(canvas,42,175,"UTILITY ONLY    Feeds the chip lab panel",2,accent);
+            const int first=std::max(0,selected_-rows+1);
+            for (int i=first; i<std::min(int(rows_.size()),first+rows); ++i) {
+                const auto* branch=rows_[i];
+                const float y=176.f+(i-first)*36.f;
+                if (i==selected_) box(canvas,36,y-8,950,32,line);
+                text_at(canvas,42,y,branch->label,2,ink);
+                text_at(canvas,369,y,branch->backed?"Backed":"Utility",2,accent);
+                text_at(canvas,480,y,branch->tripped?"TRIPPED":branch->closed?"On":"Off",2,branch->tripped?trip:ink);
+                text_at(canvas,602,y,fmt(branch->volts,0)+" V",2,ink);
+                text_at(canvas,707,y,fmt(branch->amps)+"/"+fmt(branch->rating,0)+" A",2,ink);
+                text_at(canvas,878,y,branch->card_installed?"Card":"Meter",2,accent);
+            }
+            if (!rows_.empty() && rows_[selected_]->card_installed)
+                text_at(canvas,42,625,"Room card    "+fmt(rows_[selected_]->card_w,0)+" W demand",2,accent);
+            text_at(canvas,42,677,"Up/Down  Room    Space  Breaker    C  Card    +/-  Demand    B  Main    Esc  Close",2,ink);
+        }
+        sheet_.upload();
+    }
+private:
+    HousePower& power_;
+    std::string id_, title_;
+    std::vector<HousePower::Breaker*> rows_;
+    Uint64 last_paint_{};
+    int selected_{};
+    PageSurface sheet_;
 };
 
 class HouseClockPage {
@@ -6888,7 +6979,11 @@ public:
         settings.budget = map.light_budget();
         const auto point_limit = studio_light_slots-(scene.wall_projection ? 2 : 1);
         const auto& sources = scene.light_sources(std::min(settings.budget.lights,settings.budget.exposures*point_limit));
-        for (const auto& source : sources) input.light_mix.push_back(map.light_mix(source.profile,source.group));
+        for (const auto& source : sources) {
+            auto mix=map.light_mix(source.profile,source.group);
+            mix.intensity*=source.intensity_gain;
+            input.light_mix.push_back(mix);
+        }
         if (const auto light = map.light_surface()) { settings.light = *light; settings.has_light = true; }
         settings.route = map.phong_renderer();
         settings.high_detail = rack.high_detail();
@@ -7474,6 +7569,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     std::unique_ptr<StockPage> stock;
     std::unique_ptr<GeometryGroupsPage> geometry_groups;
     std::unique_ptr<HouseClockPage> house_clock;
+    std::unique_ptr<HousePowerPage> house_power;
     std::optional<HotbarOverlay> hotbar;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false;
     bool resume_after_manual = true;
@@ -7594,6 +7690,17 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     sketchbook->drag(e.motion.x,e.motion.y,width,height);
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.windowID == id &&
                            e.button.button == SDL_BUTTON_LEFT) sketchbook->release();
+            }
+            else if (house_power) {
+                if (e.type==SDL_EVENT_KEY_DOWN && e.key.windowID==id && !e.key.repeat) {
+                    if (e.key.scancode==SDL_SCANCODE_ESCAPE || e.key.scancode==SDL_SCANCODE_E) {
+                        house_power.reset();
+                        capture(true);
+                    } else {
+                        house_power->key(e.key.scancode);
+                        dirty=scene.step_house_power(0.) || dirty;
+                    }
+                }
             }
             else if (house_clock) {
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id) {
@@ -7764,6 +7871,11 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     capture(false);
                     manual = std::make_unique<RackPage>(scene,nullptr,true);
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
+                    if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading())) {
+                        capture(false);
+                        house_power=std::make_unique<HousePowerPage>(scene.house_power,*control);
+                        continue;
+                    }
                     if (const auto* cover = scene.aimed_case_booklet()) {
                         capture(false);
                         manual = std::make_unique<RackPage>(scene,*cover);
@@ -7842,6 +7954,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         pad_respawn = reset_button;
         while (pending >= dt) {
             dirty = scene.move_doors(dt) || dirty;
+            dirty = scene.step_house_power(dt) || dirty;
             if (captured) {
                 if (respawn) scene.reset();
                 scene.look(axis(SDL_GAMEPAD_AXIS_RIGHTX)*dt*2.4/scene.walking().sensitivity,
@@ -7915,6 +8028,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_case_booklet()) title = "Marble Studio | Table booklet · E open";
+        if (captured) if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading()))
+            title="Marble Studio | "+control->label+" · E open";
         if (aimed && scene.map_machine && aimed->action == "go" && scene.map_machine->programmer_owner(aimed->owner))
             title += " · " + scene.map_machine->notebook_status();
         if (aimed && scene.map_machine && aimed->machine == "crt_tone_source.oscillator") {
@@ -7991,6 +8106,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         if (notebook) notebook->present(width,height);
         else if (circuit) circuit->present(width,height);
         else if (sketchbook) sketchbook->present(width,height);
+        else if (house_power) house_power->present(width,height);
         else if (house_clock) house_clock->present(width,height);
         else if (geometry_groups) geometry_groups->present(width,height);
         else if (manual) manual->present(width,height);
@@ -8062,6 +8178,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         exposure = pending = 0.;
         dirty = true;
     }
+    scene.house_power.save();
     close_pad();
 }
 } // namespace

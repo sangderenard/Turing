@@ -150,7 +150,8 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (key == "map_machine" && !map_machine) map_machine = std::make_unique<MapMachine>();
             if (!map_machine) throw std::runtime_error("Map data was supplied without a placed machine");
             map_machine->record(key, row);
-        } else if (key == "physics") row >> std::quoted(dll) >> std::quoted(entry);
+        } else if (key.starts_with("house_power_")) house_power.record(key,row);
+        else if (key == "physics") row >> std::quoted(dll) >> std::quoted(entry);
         else if (key == "input") {
             double value{};
             row >> name >> value;
@@ -775,6 +776,8 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
                                            "Blueprint projector", "Blueprint projector"});
     if (!grouped_lights.empty()) grouped_lights.insert(grouped_lights.begin(),lights.begin(),lights.end());
     lights.insert(lights.end(), lamps.begin(), lamps.end());
+    house_power.boot(folder);
+    if (house_power.ready()) step_house_power(0.);
     state.start_direction = target-eye;
     authored_eye_height = authored_eye;
     state.spawn = safe_spawn(state, eye, authored_eye_height);
@@ -832,6 +835,21 @@ const std::vector<Light>& Scene::light_sources(std::size_t limit) const {
     throw std::runtime_error("Studio has " + std::to_string(lights.size()) + " light sources and " +
         std::to_string(grouped_lights.size()) + " after consolidating declared groups. Available slots: " +
         std::to_string(limit));
+}
+
+bool Scene::step_house_power(double elapsed) {
+    if (!house_power.ready()) return false;
+    if (elapsed>0. && !house_power.advance(elapsed)) return false;
+    bool dirty=false;
+    for (auto* rows : {&lights,&grouped_lights})
+        for (auto& light:*rows) {
+            const auto level=house_power.light_level(light.group);
+            if (light.intensity_gain!=level) {
+                light.intensity_gain=level;
+                dirty=true;
+            }
+        }
+    return dirty;
 }
 
 void WalkWorld::load_physics(const std::filesystem::path& file, const std::string& entry) {

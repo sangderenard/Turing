@@ -1,0 +1,83 @@
+#pragma once
+
+#include <SDL3/SDL.h>
+
+#include <array>
+#include <filesystem>
+#include <istream>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace studio {
+
+class HousePower {
+public:
+    using Position = std::array<double,3>;
+    struct Control {
+        std::string id, label;
+        Position center{}, half{}, normal{};
+    };
+    struct Panel {
+        std::string label;
+        double rating{};
+        bool closed{true}, tripped{};
+    };
+    struct Breaker {
+        std::string id, label, panel, room, card;
+        bool backed{}, closed{true}, tripped{}, card_installed{};
+        double rating{}, meter_w{}, card_w{}, volts{}, amps{};
+    };
+
+    void record(std::string_view key, std::istream& row);
+    void boot(const std::filesystem::path& folder);
+    bool advance(double elapsed);
+    const Control* aimed(const Position& eye, const Position& direction) const;
+    std::vector<Breaker*> breakers(std::string_view panel);
+    void switch_branch(Breaker& branch);
+    void switch_panel(std::string_view panel);
+    void swap_card(Breaker& branch);
+    void adjust_card(Breaker& branch, double delta);
+    void switch_utility();
+    void cycle_generator();
+    void save() const;
+    double light_level(std::string_view scope) const;
+    double volts_in(std::string_view room) const;
+    bool supplies(std::string_view room) const;
+    bool ready() const { return !kernels_.empty(); }
+    double read(std::string_view column) const;
+    bool utility_closed() const { return utility_closed_; }
+    const std::map<std::string,Panel>& panels() const { return panels_; }
+private:
+    using Columns = std::map<std::string,double,std::less<>>;
+    struct Unload {
+        void operator()(SDL_SharedObject* object) const { SDL_UnloadObject(object); }
+    };
+    struct Kernel {
+        std::string library, entry;
+        std::unique_ptr<SDL_SharedObject,Unload> object;
+        void (*call)(const double*,double*){};
+        std::vector<std::string> inputs, outputs;
+        std::vector<double> feed, result;
+        void run(Columns& state, const Columns& override = {});
+    };
+    void step(double seconds);
+    void apply();
+    void restore();
+    bool panel_closed(std::string_view panel) const;
+    double branch_feed(const Breaker& branch) const;
+    std::map<std::string,Kernel,std::less<>> kernels_;
+    Columns state_;
+    std::map<std::string,Panel> panels_;
+    std::vector<Control> controls_;
+    std::vector<Breaker> branches_;
+    std::map<std::string,std::string,std::less<>> light_branches_;
+    std::filesystem::path save_path_;
+    double pending_{};
+    double service_rating_{200.};
+    double grid_voltage_{120.};
+    bool utility_closed_{true};
+};
+}

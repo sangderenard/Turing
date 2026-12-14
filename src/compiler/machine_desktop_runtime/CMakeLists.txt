@@ -1,7 +1,7 @@
 # The machine product's desktop shell: our program, Nodus linked in (machine_shell.cpp). Built as a Nodus host: the
 # Nodus tree adds this directory through NODUS_HOSTS, so the engine's targets and dependencies are at hand here.
 find_package(OpenGL REQUIRED)
-add_executable(machine_shell machine_shell.cpp studio_property_scene.cpp studio_property_view.cpp studio_blueprint_machine.cpp studio_view_rack.cpp
+add_executable(machine_shell machine_shell.cpp studio_property_scene.cpp studio_property_view.cpp studio_blueprint_machine.cpp studio_view_rack.cpp studio_house_power.cpp
                studio_map_machine.cpp ${CMAKE_SOURCE_DIR}/module_library/source/tools/canvas_row.cpp
                ${CMAKE_SOURCE_DIR}/src/headless/nodus_headless_abi.cpp
                ${CMAKE_SOURCE_DIR}/src/headless/machine_table.cpp)

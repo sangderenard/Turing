@@ -1,5 +1,7 @@
 #pragma once
 
+#include "studio_house_power.h"
+
 #include <SDL3/SDL.h>
 
 #include <array>
@@ -319,6 +321,8 @@ struct Scene {
     bool touch_map_console();
     bool use_blueprint();
     bool use_face_control(int steps = 0, bool capture = false);
+    bool step_house_power(double elapsed);
+    HousePower house_power;
     const FaceControl* aimed_face_control() const;
     bool face_control_available(const FaceControl& control) const;
     const RackBinder* aimed_rack_binder() const;

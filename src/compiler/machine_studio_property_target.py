@@ -402,6 +402,33 @@ def _package_tone_tables(data, out, table, add, quoted):
                 quoted(region["setting"]), region.get("control_step", 1), len(region.get("control_positions", ())))
 
 
+def _package_house_electrical(electric, native, out, add, quoted):
+    if electric["schema"] != "house-electrical-v1":
+        raise ValueError("Invalid house electrical service contract")
+    for role, kernel in electric["kernels"].items():
+        name=Path(kernel["library"]).name
+        library=native/name
+        if library != out/name:
+            shutil.copyfile(library,out/name)
+        add("house_power_kernel",role,quoted(name),quoted(kernel["entry"]))
+        for field,value in kernel["inputs"].items():
+            add("house_power_input",role,field,value)
+        for field in kernel["outputs"]:
+            add("house_power_output",role,field)
+    add("house_power_service",electric["utility_amps"])
+    for panel in electric["panels"]:
+        add("house_power_panel",panel["id"],quoted(panel["label"]),*panel["position"],
+            *panel["half"],*panel["normal"],panel["amps"])
+    for device in electric["controls"]:
+        add("house_power_control",device["id"],quoted(device["label"]),*device["position"],
+            *device["half"],*device["normal"])
+    for branch in electric["branches"]:
+        add("house_power_branch",quoted(branch["id"]),quoted(branch["label"]),branch["panel"],
+            quoted(branch["room"]),branch["feed"],branch["amps"],branch["meter_w"],quoted(branch["card"]))
+    for scope, branch in electric["light_branches"].items():
+        add("house_power_light",quoted(scope),quoted(branch))
+
+
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    map_origin: Path | None = None, map_product: Path | None = None,
                    compute_programs: tuple[Path, Path] | None = None,
@@ -865,6 +892,9 @@ void main() {""")
         add("input", name, physics["defaults"].get(name, 0))
     for name in physics["outputs"]:
         add("output", name)
+
+    if (electric := data.get("house_electrical")) and electric.get("kernels"):
+        _package_house_electrical(electric,manifest.parent/"native",out,add,quoted)
 
     surfaces = [surface for room in walk["floor_surfaces"].values() for surface in room]
     surfaces.extend(walk.get("terrain_surfaces", ()))

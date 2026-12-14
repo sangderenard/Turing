@@ -780,6 +780,14 @@ def emit_ssa_function_to_c(
             )
         elif op in _BINARY and len(args) == 2:
             rendered = f"({args[0]} {_BINARY[op]} {args[1]})"
+        elif op in _C_COMPARISONS and len(args) == 2:
+            rendered = f"({args[0]} {_C_COMPARISONS[op]} {args[1]})"
+        elif op in _LOGICAL_BINARY and len(args) >= 2:
+            rendered = "(" + f" {_LOGICAL_BINARY[op]} ".join(args) + ")"
+        elif op == "LNot" and len(args) == 1:
+            rendered = f"(!({args[0]}))"
+        elif op == "Select" and len(args) == 3:
+            rendered = f"(({args[0]}) ? ({args[1]}) : ({args[2]}))"
         elif op.casefold() in _BINARY_MATH and len(args) == 2:
             rendered = f"{_BINARY_MATH[op.casefold()]}({args[0]}, {args[1]})"
         elif op in _FLOORED and len(args) == 2:
