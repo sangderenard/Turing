@@ -540,8 +540,9 @@ function playerColliderVerticalOverlap(position, collider) {
 function resolvePlayerHorizontalMotion(previous, target) {
   const playerRadius=Number(model.viewer.camera.collision_radius||.001),sides=viewportControls.colliderSides;
   let x=target[0],z=target[2],blockedX=false,blockedZ=false;
+  const maxStepTop=previous[1]-model.viewer.camera.eye_height+.202;
   const colliders=shaderViewer.colliders.filter(collider=>collider.role!=="projectile-body"&&
-    !collider.surface&&
+    (!collider.surface||collider.terrainStep&&collider.maximum[1]>maxStepTop)&&
     playerColliderVerticalOverlap(previous,collider));
   colliders.forEach(collider=>{
     const radius=playerRadius*(collider.walkRadiusScale??1);

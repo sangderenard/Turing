@@ -39,12 +39,13 @@ export function createStudioInventory(player, objects) {
       }
     }
   }
-  function take(identity){
+  function take(identity,preferredSlot=null){
     const object=objectFor(identity);
     if(object.placement.custody!=='placed')return false;
     if(inventory.items.some(item=>item.entity===identity&&item.quantity>0))return false;
-    const available=hotbar.slots.find(slot=>!slot.item||
+    const free=hotbar.slots.filter(slot=>!slot.item||
       inventory.items.find(item=>item.identity===slot.item)?.quantity===0);
+    const available=free.find(slot=>slot.number===preferredSlot)??free[0];
     if(!available)return false;
     const item=itemFor(identity)??{
       identity:`${inventory.identity}/held:${identity}`,entity:identity,name:object.label,
@@ -52,6 +53,7 @@ export function createStudioInventory(player, objects) {
       properties:{operation:'place-preserved-object',tool:placement.identity.replace('/placement','/tools/placement')},
     };
     if(!itemFor(identity))inventory.items.push(item);
+    for(const slot of hotbar.slots)if(slot.item===item.identity)slot.item=null;
     item.quantity=1;item.slot=available.number;available.item=item.identity;
     object.placement={...object.placement,custody:'inventory',
       original_center:copy(object.center),semantic_owner:object.semantic_owner,
@@ -80,7 +82,16 @@ export function createStudioInventory(player, objects) {
     item.quantity=0;
     return true;
   }
-  function snapshot(){return {inventory:copy(inventory),hotbar:copy(hotbar),objects:[...world.values()].map(copy)};}
+  function snapshot(exclude=null){
+    const saved={inventory:copy(inventory),hotbar:copy(hotbar),objects:[...world.values()].map(copy)};
+    if(exclude){
+      const item=saved.inventory.items.find(row=>row.entity===exclude);
+      saved.objects=saved.objects.filter(object=>object.identity!==exclude);
+      saved.inventory.items=saved.inventory.items.filter(row=>row.entity!==exclude);
+      for(const slot of saved.hotbar.slots)if(slot.item===item?.identity)slot.item=null;
+    }
+    return saved;
+  }
   function restore(saved,allowedIds){
     const allowed=new Set(allowedIds),held=new Set();
     if(!saved||saved.inventory?.schema!==inventory.schema||
@@ -151,8 +162,8 @@ export function studioAssemblyPersistence(player,{doc=globalThis.document,storag
   };
   return Object.freeze({
     load(){const value=payload();return value?.version===contract.version?value:null;},
-    save(station,inventory){const value=JSON.stringify({version:contract.version,revision:++sequence,
-      station,player:inventory.snapshot()});
+    save(station,inventory,exclude){const value=JSON.stringify({version:contract.version,revision:++sequence,
+      station,player:inventory.snapshot(exclude)});
       let cookieStored=false;
       try{doc.cookie=`${cookieName}=${encodeURIComponent(value)}; max-age=31536000; SameSite=Lax; path=/`;
         cookieStored=doc.cookie.split('; ').some(entry=>entry===`${cookieName}=${encodeURIComponent(value)}`);}catch{}

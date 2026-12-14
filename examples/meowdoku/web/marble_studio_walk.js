@@ -53,6 +53,9 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
   const model={viewer:{camera:{eye_height:body.eyeHeight,collision_radius:body.radius},
     control_policy:policy},document_geometry:{},
     input_contract:structuredClone(setup.player.input_contract)};
+  if(setup.gardenTools)model.input_contract.commands.push({
+    action:'fill-terrain',keys:{KeyF:null},routes:['game'],forward:true,
+  });
   const inventory=sharedInventory??createStudioInventory(setup.player,setup.objects);
   const state=createLivingMapControlState(model);
   const entityState=new Map([[actorId,{worldPosition:[...body.start],velocity:[0,0,0],facing:[0,-1,0]}]]);
@@ -86,7 +89,9 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
     cycleActiveToolMode:unsupported('tool mode'),
     clearActiveVehicle:unsupported('vehicle'),setActiveVehicle:unsupported('vehicle'),
     closeSceneContextMenu:onCloseContextMenu,
-    forwardControlAction:command=>{if(command.action==='interact')onUse({pose:pose(),inventory,scene:setup});},
+    forwardControlAction:({action})=>{
+      if(action==='interact'||action==='fill-terrain')onUse({pose:pose(),inventory,scene:setup,action});
+    },
     beginViewportPrimary:()=>{if(!context.primaryActionState.down){context.primaryActionState.down=true;onSelect({pose:pose(),inventory,scene:setup});}},
     endViewportPrimary:()=>{context.primaryActionState.down=false;},beginViewportSecondary:unsupported('secondary'),
     endViewportSecondary:unsupported('secondary'),respawnViewportActor:()=>{state.position=[...body.start];},
@@ -126,6 +131,14 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
     get aimMode(){return aimMode;},
     setAimMode(mode){if(mode!=='orbit'&&mode!=='free')throw Error('Unknown walking aim mode');aimMode=mode;if(mode==='orbit')aimAtActiveObject();},
     pose,
+    visit({eye,heading}){
+      state.position=[...eye];
+      entityState.get(actorId).worldPosition=[...eye];
+      state.yaw=Math.atan2(heading[2],heading[0]);
+      state.pitch=Math.asin(heading[1]);
+      physicsRuntime.verticalVelocity=0;
+      physicsRuntime.grounded=false;
+    },
     use(options={}){return onUse({pose:pose(),inventory,scene:setup,...options});},
     select(){return onSelect({pose:pose(),inventory,scene:setup});},
     releaseForContextMenu(){walk.setViewportControlHighlight(false);document.exitPointerLock?.();},

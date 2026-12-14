@@ -851,6 +851,7 @@ void main() {""")
         add("output", name)
 
     surfaces = [surface for room in walk["floor_surfaces"].values() for surface in room]
+    surfaces.extend(walk.get("terrain_surfaces", ()))
     surface_parts = {s["part"] for s in surfaces}
     for link in walk["connections"]:
         if link["kind"] == "stair":

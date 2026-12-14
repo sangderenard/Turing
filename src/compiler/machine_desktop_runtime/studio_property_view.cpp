@@ -5178,7 +5178,7 @@ public:
             feedback_ = scene.inventory_feedback;
             auto* canvas = sheet_.canvas.get();
             box(canvas,0,0,width_,height_,{14,22,27,255});
-            text_at(canvas,8,7,feedback_.empty() ? "1-0  Hotbar" : feedback_,1.5f,{201,221,222,255});
+            text_at(canvas,8,7,feedback_.empty() ? "1-0  Hotbar    I  Inventory" : feedback_,1.5f,{201,221,222,255});
             for (std::size_t index = 0; index < slots.size(); ++index) {
                 const float x = static_cast<float>(index*100);
                 const bool active = static_cast<int>(index+1) == selected;
@@ -7190,6 +7190,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     std::unique_ptr<HouseClockPage> house_clock;
     std::optional<HotbarOverlay> hotbar;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false;
+    bool resume_after_manual = true;
     bool render_status = false;
     std::array<double,120> present_intervals{};
     std::size_t present_count{}, changed_views{};
@@ -7353,7 +7354,9 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     if (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_E ||
                         e.key.scancode == SDL_SCANCODE_I) {
                         manual.reset();
-                        capture(true);
+                        capture(resume_after_manual);
+                        resume_after_manual = true;
+                        dirty = true;
                     } else manual->key(e.key.scancode);
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id &&
                            e.button.button == SDL_BUTTON_LEFT) {
@@ -7466,7 +7469,9 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                         if (item && scene.inventory_parts.at(item-1).cover)
                             scene.inventory_feedback = "Aim at the top of the case and press E";
                     }
-                } else if (captured && e.key.scancode == SDL_SCANCODE_I && scene.map_machine) {
+                } else if (e.key.scancode == SDL_SCANCODE_I && scene.map_machine &&
+                           !scene.map_machine->inventory_slots().empty()) {
+                    resume_after_manual = captured;
                     capture(false);
                     manual = std::make_unique<RackPage>(scene,nullptr,true);
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
@@ -7670,7 +7675,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         else if (geometry_groups) geometry_groups->present(width,height);
         else if (manual) manual->present(width,height);
         else if (stock) stock->present(width,height);
-        else if (captured && scene.map_machine && !scene.map_machine->inventory_slots().empty()) {
+        else if (scene.map_machine && !scene.map_machine->inventory_slots().empty()) {
             if (!hotbar) hotbar.emplace();
             hotbar->present(scene,width,height);
         }

@@ -41,9 +41,9 @@ function trackFrame(track, phase, k) {
   return {center:[(a[0]+b[0])/2,(a[1]+b[1])/2,0],angle:Math.atan2(b[1]-a[1],b[0]-a[0])};
 }
 
-export function createPropertyNavigation(walk) {
+export function createPropertyNavigation(walk, garden) {
   if(walk?.schema!=='engine-toy.house-walk-v1')throw new Error('Invalid Machine Sim walk map');
-  const surfaces=[...Object.values(walk.floor_surfaces).flat(),
+  const surfaces=[...Object.values(walk.floor_surfaces).flat(),...structuredClone(walk.terrain_surfaces??[]),
     ...walk.connections.filter(c=>c.kind==='stair').flatMap(c=>c.treads)];
   const surfaceNames=new Set(surfaces.map(s=>s.part));
   for(const flight of walk.connections.filter(c=>c.kind==='stair'))for(const part of flight.risers)
@@ -71,12 +71,20 @@ export function createPropertyNavigation(walk) {
         write(degrees){moving.matrix.set(rigid(door.axis,(degrees-door.current_deg)*radians,door.hinge_m));}});
     }
   }
+  const terrain=new Map();
+  for(const surface of surfaces)if(garden?.terrain[surface.part]){
+    terrain.set(surface.part,{surface,base:surface.polygon_m[0][1],mover:group([surface.part])});
+  }
+  if(garden){
+    group(garden.shovel.members);
+    for(const slot of garden.slots)group([slot.part]).visible=slot.installed;
+  }
   const rest=identity();
   const entries=walk.collision_boxes.map(box=>{
     const mover=owners.get(box.part);
     return {box,mover,collider:{identity:box.part,...boxBounds(box,mover?.matrix??rest),
       surface:surfaceNames.has(box.part),role:box.role,walkRadiusScale:box.walk_radius_scale,
-      walkSupport:box.walk_support}};
+      walkSupport:box.walk_support,terrainStep:terrain.has(box.part)}};
   });
   const floorY=Math.min(...surfaces.map(s=>s.polygon_m[0][1]))-.30;
   const ceilingY=Math.max(...entries.map(({collider})=>collider.maximum[1]))+3;
@@ -89,9 +97,19 @@ export function createPropertyNavigation(walk) {
   const setback=camera.eye_m.map((value,i)=>i===1?value:value-.34*heading[i]);
   const startSupported=surfaces.some(s=>Math.abs(s.polygon_m[0][1]-(setback[1]-camera.eye_height_m))<.046&&
     onPolygon(setback[0],setback[2],s.polygon_m));
+  const terrainEntries=new Map(entries.filter(e=>terrain.has(e.box.part)).map(e=>[e.box.part,e]));
   return {
-    bounds,spawn:startSupported?setback:camera.eye_m,heading,owners,rest,revision:0,
+    bounds,spawn:startSupported?setback:camera.eye_m,heading,owners,rest,terrain,revision:0,
     colliders:entries.map(e=>e.collider),
+    setTerrainHeight(part,offset){
+      const tile=terrain.get(part), entry=terrainEntries.get(part);
+      if(!tile || !Number.isFinite(offset) || Math.abs(offset)>.45)return false;
+      for(const point of tile.surface.polygon_m)point[1]=tile.base+offset;
+      tile.mover.matrix[13]=offset;
+      if(entry)Object.assign(entry.collider,boxBounds(entry.box,tile.mover.matrix));
+      this.revision++;
+      return true;
+    },
     sampleContactSurface(x,z,previousFoot,nextFoot,verticalVelocity){
       if(verticalVelocity>.18)return null;
       let support=null;
@@ -149,15 +167,15 @@ export async function loadStudioProperty(url) {
   if(!source.ok)throw new Error('Property geometry '+source.status);
   const bytes=await source.arrayBuffer();
   if(bytes.byteLength!==data.float_count*4)throw new Error('Incomplete property geometry');
-  return {data,coordinates:new Float32Array(bytes),navigation:createPropertyNavigation(data.walk)};
+  return {data,coordinates:new Float32Array(bytes),navigation:createPropertyNavigation(data.walk,data.garden_play)};
 }
 
 export function buildPropertyMeshes(property,G,ids,pbr,isOpaque) {
   const {data,coordinates,navigation}=property;
-  const groups=new Map();
-  for(const row of data.placements){
+  const groups=new Map(),excluded=new Set(data.geometry_excluded_labels??[]);
+  for(const row of [...data.placements,...(data.garden_play?.unseated_meshes??[])]){
     const [offset,count,name,part,axes,translation]=row,material=ids[name];
-    if(part===data.resident?.placement)continue;
+    if(part===data.resident?.placement||row[12]?.some(label=>excluded.has(label)))continue;
     if(!Number.isInteger(material)||count%9||offset<0||offset+2*count>coordinates.length)
       throw new Error('Invalid geometry or unregistered Studio material '+name);
     const moving=navigation.owners.get(part)??null;
@@ -194,7 +212,7 @@ export function buildPropertyMeshes(property,G,ids,pbr,isOpaque) {
         glass.push([...vectors(p),row.material,vectors(n)]);
       }
     }
-    return {matrix:moving?.matrix??navigation.rest,
+    return {matrix:moving?.matrix??navigation.rest,get visible(){return moving?.visible!==false;},
       solid:positions.length?G.packedMesh(positions,normals,materials):null,glass:glass.length?G.transparentMesh(glass):null};
   });
 }

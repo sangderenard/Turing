@@ -5,6 +5,7 @@ import {shiftedProjection,studioCameraPose,studioOrbitFromEye} from './marble_ca
 import {cameraMountGeometry,cameraHousingPreviewFaces} from './marble_camera_mount.js';
 import {createStudioWalk} from './marble_studio_walk.js';
 import {loadStudioProperty,buildPropertyMeshes} from './marble_property.js';
+import {createGardenGame,createGardenPanel} from './marble_garden.js';
 import {createStudioInventory,studioAssemblyPersistence} from './marble_studio_inventory.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
@@ -364,6 +365,7 @@ let freeCameraEye=null;
 let studioWalker=null,studioWalkRevision=null,studioWalkLastFrame=0,studioPlayerRecord=null;
 const propertyURL=new URLSearchParams(location.search).get('property');
 let studioProperty=null;
+let pendingGardenVisit=false;
 let studioInventory=null,studioAssemblyStore=null,studioAssemblySavedKey=null,studioAssemblyStationKey=null;
 let studioHotbarKey='';
 function renderStudioHotbar(){
@@ -1678,10 +1680,11 @@ function studioWalkScene(){
   for(const placedPart of placed)if(placedPart.entry.emitterBody>=0)
     lightTargets.push({kind:'laser',id:placedPart.part.id,label:placedPart.entry.label,
       center:opticsPlacementCenter(placedPart),radius:opticsPlacementRadius(placedPart)});
+  const shovel=studioProperty?.data.garden_play?.shovel;
   return {bounds:studioProperty?.navigation.bounds??bounds,
     table,unitM:studioProperty?1:subject.unitM,parts,subject,lightTargets,
-    navigation:studioProperty?.navigation,
-    objectIds:['studio/subject',...station.parts.map(part=>`studio/optics/${part.id}`)],
+    navigation:studioProperty?.navigation,gardenTools:Boolean(shovel),
+    objectIds:['studio/subject',...station.parts.map(part=>`studio/optics/${part.id}`),...(shovel?[shovel.part]:[])],
     target:activeStudioObject(subject,studioDisplayedSubjectCenter(subject,rollState?.position??null))?.center??subject.subjectCenter,
     player:studioPlayerRecord,objects:[
       {identity:'studio/subject',label:'Marble',center:subject.subjectCenter,
@@ -1689,6 +1692,8 @@ function studioWalkScene(){
       ...placed.map(({part,entry,origin})=>({identity:`studio/optics/${part.id}`,label:entry.label,center:origin,
         semantic_owner:'studio',source_container:part.support==='part'?`studio/optics/${part.mount}`:`studio/${part.support}`,
         placement:{custody:'placed'}})),
+      ...(shovel?[{identity:shovel.part,label:shovel.label,center:shovel.position,
+        semantic_owner:'studio',source_container:'garden_shed/shovel_hook',placement:{custody:'placed'}}]:[]),
     ]};
 }
 function rememberStudioAssembly(){
@@ -1702,9 +1707,10 @@ function rememberStudioAssembly(){
     const scene=studioWalkScene();studioInventory.syncObjects(scene.objects,scene.objectIds);
     studioAssemblyStationKey=stationKey;
   }
-  const key=JSON.stringify({station,player:studioInventory.snapshot()});
+  const gardenShovel=studioProperty?.data.garden_play?.shovel.part;
+  const key=JSON.stringify({station,player:studioInventory.snapshot(gardenShovel)});
   if(key===studioAssemblySavedKey)return;
-  studioAssemblyStore.save(station,studioInventory);
+  studioAssemblyStore.save(station,studioInventory,gardenShovel);
   studioAssemblySavedKey=key;
 }
 let studioLightContext=null;
@@ -1817,8 +1823,37 @@ function openStudioLightContext(target){
     event.preventDefault();event.stopPropagation();closeStudioLightContext();}},true);
   stage.append(menu);studioLightContext=menu;studioWalker?.releaseForContextMenu();close.focus();
 }
-function useStudioSceneObject({pose,inventory,scene,skipLightMenu=false}){
-  if(scene.navigation)return scene.navigation.use(pose);
+function useStudioSceneObject({pose,inventory,scene,skipLightMenu=false,action='interact'}){
+  if(scene.navigation){
+    const garden=studioProperty?.garden,spec=studioProperty?.data.garden_play;
+    if(garden){
+      const shovel=inventory.objectFor(spec.shovel.part);
+      const holdingShovel=inventory.selected()?.entity===shovel.identity;
+      const edit=delta=>{
+        const text=garden.game.edit(pose,delta);
+        garden.status(text);
+        garden.save();
+        return true;
+      };
+      if(action==='fill-terrain')return holdingShovel&&edit(1);
+      const target=garden.game.aim(pose,shovel.placement.custody==='placed');
+      if(target==='programmer'){
+        studioWalker?.releaseForContextMenu();
+        garden.panel.open();
+        return true;
+      }
+      if(target==='shovel'){
+        const taken=inventory.take(shovel.identity);
+        garden.status(taken?'Shovel equipped · E dig, F fill.':'Your hotbar is full.');
+        if(taken)garden.save();
+        return true;
+      }
+      if(scene.navigation.use(pose))return true;
+      if(holdingShovel)return edit(-1);
+      return false;
+    }
+    return scene.navigation.use(pose);
+  }
   const status=$('studio-inventory-status'),say=text=>{status.textContent=text;return true;};
   const reach=1.15/scene.unitM,forward=pose.target.map((v,i)=>v-pose.eye[i]);
   const length=Math.hypot(...forward)||1,direction=forward.map(v=>v/length);
@@ -2404,6 +2439,7 @@ function controls() {
   });
   document.addEventListener('keydown',event=>{
     if(!studioWalker?.active||event.ctrlKey||event.altKey||event.metaKey||event.isComposing)return;
+    if(studioProperty?.garden?.panel.dialog.open)return;
     if(event.code==='Escape'){
       activeStudioObjectId=null;studioSelectionCleared=true;activeStudioRegionIndex=0;
       activeObjectSelect.value='';closeStudioLightContext();
@@ -2611,9 +2647,11 @@ function controls() {
       status.textContent='Loading the Living Map compiled physics product…';
       await studioWalker.ready;
       if(!box.checked)return;
+      if(pendingGardenVisit){studioWalker.visit(studioProperty.data.garden_play.visit);pendingGardenVisit=false;}
       studioWalker.enable();studioWalker.setAimMode(!studioProperty&&$('studio-orbit-lock').checked?'orbit':'free');
       studioWalkLastFrame=performance.now();$('studio-table-setup').checked=false;
-      document.querySelector('.stage-note').textContent=studioProperty?
+      document.querySelector('.stage-note').textContent=studioProperty?.garden?
+        'WASD to walk · mouse to look · E to use or dig · F to fill · Escape to release':studioProperty?
         'WASD to walk · mouse to look · E for doors · Escape to release':
         'WASD to walk · mouse to look · Shift to run · Escape to release';
       liveRay?.cameraChanged();photo.sceneChanged();
@@ -2815,6 +2853,14 @@ async function frame(now=0) {
     (recordingRuntime?recordingRuntime.snap*recordingRuntime.manifest.law.dt:1/phongCapture.state.fps):
     (lastFrame?Math.min(0.025,(now-lastFrame)/1000):0);
   lastFrame=now;
+  if(studioProperty?.garden){
+    const garden=studioProperty.garden;
+    garden.game.step(garden.lastFrame===null?0:(now-garden.lastFrame)/1000);
+    garden.lastFrame=now;
+    garden.panel.refresh(now);
+    if(now>garden.feedbackUntil)$('garden-feedback').hidden=true;
+    if(now-garden.savedAt>=10000)garden.save();
+  }
   if(studioWalker?.active){
     if($('preview-engine').value!=='visual'){$('studio-walk-mode').checked=false;studioWalker.disable();}
     else {
@@ -2823,7 +2869,8 @@ async function frame(now=0) {
           $('studio-walk-status').textContent=error.message;}
       const elapsed=Math.min(1,Math.max(0,(now-studioWalkLastFrame)/1000));
       studioWalkLastFrame=now;
-      for(let remaining=elapsed;remaining>0;){const step=Math.min(.025,remaining);studioWalker.step(step);remaining-=step;}
+      if(!studioProperty?.garden?.panel.dialog.open)
+        for(let remaining=elapsed;remaining>0;){const step=Math.min(.025,remaining);studioWalker.step(step);remaining-=step;}
       const pose=studioWalker.pose();
       const eye=pose.eye.map(value=>(value*pose.body.unitM).toFixed(2));
       $('studio-walk-status').textContent=`${studioWalker.captured?'Walking':'Released · click the preview to resume'} · position ${eye.join(', ')} m (X, Y, Z) · slot ${studioWalker.inventory.hotbar.active_slot??'none'}: ${studioWalker.inventory.selected()?.name??'empty'} · WASD, mouse look, E use, 1–0 slots, Escape release`;
@@ -2871,6 +2918,8 @@ async function frame(now=0) {
   const w=Math.max(1,Math.round(canvas.clientWidth*devicePixelRatio)), h=Math.max(1,Math.round(canvas.clientHeight*devicePixelRatio));
   if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
   if(studioProperty){
+    renderStudioHotbar();
+    if(studioProperty.garden?.panel.dialog.open){requestAnimationFrame(frame);return;}
     const {navigation,meshes,lamps}=studioProperty;
     const pose=studioWalker?.pose()??{eye:navigation.spawn,target:navigation.spawn.map((value,i)=>value+navigation.heading[i])};
     const view=chaseViewMatrix(pose);
@@ -3401,7 +3450,7 @@ async function boot() {
       property.meshes=buildPropertyMeshes(property,{packedMesh,transparentMesh},ids,
         {data:tables.pbr.data,stride:materials.pbr.floats_per_record},isOpaquePreviewMaterial);
       const profiles=new Map(assets.emitterProfiles.records.map(row=>[row.key,row]));
-      property.lamps=property.data.lights.flatMap(light=>{
+      property.lamps=(property.data.lights??[]).flatMap(light=>{
         const color=profiles.get(light.profile)?.preview_rgb;
         return color?[{pos:light.point,dir:light.axis,coneCos:light.cone,area:1,strength:light.power,
           mat:-1,shape:'bare',color}]:[];
@@ -3423,11 +3472,54 @@ async function boot() {
         return shadowMatrices;
       }};
       studioProperty=property;
+      if(property.data.garden_play){
+        const spec=property.data.garden_play;
+        const key=`studio-garden:${new URL(propertyURL,document.baseURI).pathname}`;
+        let saved;
+        try{saved=JSON.parse(localStorage.getItem(key));}catch{}
+        const scene=studioWalkScene();
+        studioInventory.syncObjects(scene.objects,scene.objectIds);
+        const game=createGardenGame(spec,property.navigation,saved?.game);
+        const garden={game,lastFrame:null,savedAt:performance.now(),feedbackUntil:0,status(text){
+          $('studio-inventory-status').textContent=text;
+          const feedback=$('garden-feedback');
+          feedback.textContent=text;
+          feedback.hidden=false;
+          garden.feedbackUntil=performance.now()+3000;
+        },save(){
+          const slot=studioInventory.inventory.items.find(row=>row.entity===spec.shovel.part&&row.quantity===1)?.slot;
+          const mover=property.navigation.owners.get(spec.shovel.part);
+          if(mover.visible!==!slot){mover.visible=!slot;property.navigation.revision++;}
+          garden.savedAt=performance.now();
+          try{localStorage.setItem(key,JSON.stringify({game:game.snapshot(),shovelSlot:slot}));}
+          catch{$('studio-inventory-status').textContent='Garden progress could not be saved on this device.';}
+        }};
+        garden.panel=createGardenPanel(game,()=>garden.save());
+        property.garden=garden;
+        canvas.closest('.stage').classList.add('garden-stage');
+        if(Number.isInteger(saved?.shovelSlot))studioInventory.take(spec.shovel.part,saved.shovelSlot);
+        garden.save();
+        window.addEventListener('pagehide',()=>garden.save());
+        const visit=$('studio-visit-shed');
+        visit.hidden=false;
+        visit.addEventListener('click',()=>{
+          if(studioWalker?.active){
+            studioWalker.visit(spec.visit);studioWalker.enable();
+          }else{
+            pendingGardenVisit=true;
+            const control=$('studio-walk-mode');control.checked=true;
+            control.dispatchEvent(new Event('change'));
+          }
+        });
+        $('studio-inventory-status').textContent='Aim at the programmer or shovel and press E. With the shovel selected, aim at a garden block and press E to dig or F to fill.';
+      }
       cameraTripodStatus.hidden=true;
       canvas.setAttribute('aria-label','First-person Marble Studio property');
       $('studio-orbit-lock').checked=false;
       $('preview-engine').value='visual';
-      document.querySelector('.stage-note').textContent='Click to walk the property · WASD, mouse look, E opens or closes a door';
+      document.querySelector('.stage-note').textContent=property.garden?
+        'Click to walk · E to use · Visit garden shed to start by its door':
+        'Click to walk the property · WASD, mouse look, E opens or closes a door';
       canvas.addEventListener('click',()=>{
         if(!studioWalker?.active){
           const control=$('studio-walk-mode');control.checked=true;

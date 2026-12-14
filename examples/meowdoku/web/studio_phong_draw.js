@@ -75,7 +75,7 @@ export function studioPhongScenePass(input) {
         if(checker){add(checkerMesh);add(backdropMesh);}
       }
       add(importedSceneMesh);
-      for(const part of propertyMeshes)add(part.solid,part.matrix);
+      for(const part of propertyMeshes)if(part.visible!==false)add(part.solid,part.matrix);
       if(simOn){add(sim.cageOpaque,caseM);for(const model of particleObjects)add(interior,model);}
       else if(marbleInWorld){
         const model=multiply(object,preview);add(interior,model);add(glassOpaque,model);
@@ -132,10 +132,10 @@ export function studioPhongScenePass(input) {
     }
     if(propertyMeshes.length){
       integer(P,"uEnableEmissionDirect",1);
-      for(const part of propertyMeshes)drawOpaqueMesh(part.solid,multiply(view,part.matrix),true,null,part.matrix);
+      for(const part of propertyMeshes)if(part.visible!==false)drawOpaqueMesh(part.solid,multiply(view,part.matrix),true,null,part.matrix);
       integer(P,"uEnableEmissionDirect",0);
       gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
-      for(const part of propertyMeshes)drawGlassMesh(part.glass,multiply(view,part.matrix),true,null,part.matrix);
+      for(const part of propertyMeshes)if(part.visible!==false)drawGlassMesh(part.glass,multiply(view,part.matrix),true,null,part.matrix);
       gl.disable(gl.BLEND);gl.depthMask(true);setTransform(mv);
     }
     // Real emissive light-fixture geometry: visible quads, sized and shaped
