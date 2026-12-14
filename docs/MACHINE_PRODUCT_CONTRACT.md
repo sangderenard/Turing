@@ -336,6 +336,26 @@ house origin with `--map-origin` and its compiled MapState row product with
 `--map-product`. The shell loads the canvas on the placed machine and verifies
 the table fields against that machine's PCB contract during packaging.
 
+For a live generator, bake the Engine Sim worker from the `engine_toy`
+directory with PyInstaller in the Engine Sim Python environment. Set
+`TURING_ROOT` to the Turing checkout and build for the desktop shell's platform.
+
+```sh
+python -m PyInstaller --onedir --name generator-engine \
+  --paths "$TURING_ROOT" \
+  --add-data "$TURING_ROOT/src/common:src/common" \
+  --add-data "$TURING_ROOT/configs:configs" \
+  --exclude-module torch --exclude-module tensorflow --exclude-module IPython \
+  --exclude-module matplotlib --exclude-module pytest generator_engine_row.py
+```
+
+Pass `dist/generator-engine/generator-engine` (or `generator-engine.exe` on
+Windows) to the property target with `--generator-engine-product`. The
+installer bundles the executable with its support files. Its `EngineCycleSim`
+owns the starter, crank angle, and speed. The shell feeds alternator shaft
+torque back to it and uses measured speed for transfer. Packages without an
+engine product show the installed mesh and keep generator power unavailable.
+
 The walk requires OpenGL 4.3. Click to capture the mouse, move with WASD, and
 press E to operate the door in front of the camera. Escape releases the
 mouse. Add `--verify=output/walk-check.txt` to check the Studio house entrance

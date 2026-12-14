@@ -151,12 +151,16 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (!map_machine) throw std::runtime_error("Map data was supplied without a placed machine");
             map_machine->record(key, row);
         } else if (key.starts_with("house_power_")) house_power.record(key,row);
-        else if (key=="generator_engine_bake") {
-            auto& bake=generator_bake.emplace();
-            row >> bake.pose >> bake.origin >> bake.axis;
-            if (!row || bake.pose<=0 || std::abs(dot(bake.axis,bake.axis)-1.)>.001)
-                throw std::runtime_error("Invalid installed Engine Sim bake");
+        else if (key=="generator_engine") {
+            auto& engine=generator_pose.emplace();
+            std::string program, identity;
+            row >> engine.pose >> engine.origin >> engine.axis >> std::quoted(program) >> std::quoted(identity);
+            if (!row || engine.pose<=0 || identity.empty() || std::abs(dot(engine.axis,engine.axis)-1.)>.001 ||
+                (program!="generator-engine/generator-engine" && program!="generator-engine/generator-engine.exe"))
+                throw std::runtime_error("Invalid installed Engine Sim generator");
+            house_power.install_generator(folder/std::filesystem::u8path(program),std::move(identity));
         }
+        else if (key=="generator_engine_bake") continue;
         else if (key == "physics") row >> std::quoted(dll) >> std::quoted(entry);
         else if (key == "input") {
             double value{};
@@ -783,7 +787,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
     if (!grouped_lights.empty()) grouped_lights.insert(grouped_lights.begin(),lights.begin(),lights.end());
     lights.insert(lights.end(), lamps.begin(), lamps.end());
     house_power.boot(folder);
-    if (generator_bake && !valid_pose(generator_bake->pose)) throw std::runtime_error("Invalid generator shaft pose");
+    if (generator_pose && !valid_pose(generator_pose->pose)) throw std::runtime_error("Invalid generator shaft pose");
     if (house_power.ready()) step_house_power(0.);
     state.start_direction = target-eye;
     authored_eye_height = authored_eye;
@@ -848,24 +852,22 @@ const std::vector<Light>& Scene::light_sources(std::size_t limit) const {
 bool Scene::step_house_power(double elapsed) {
     if (!house_power.ready()) return false;
     bool dirty=false;
-    if (generator_bake && elapsed>0. && house_power.read("gen_run")>.5) {
-        auto& bake=*generator_bake;
-        const auto delta=walking().position-bake.origin;
-        if (dot(delta,delta)<25.) {
-            bake.phase=std::fmod(bake.phase+elapsed*house_power.read("gen_rpm")*std::numbers::pi/30.,
-                                 2.*std::numbers::pi);
-            const auto shaft=rigid(bake.axis,bake.phase,bake.origin,bake.origin);
-            if (local_walk) local_walk->poses.at(bake.pose)=shaft;
-            else map_machine->set_inventory_pose(bake.pose,shaft);
-            dirty=true;
-        }
-    }
     house_power_sample+=elapsed;
     if (house_power_sample>=.25) {
         if (map_machine) map_machine->sample_house_power();
         house_power_sample=0.;
     }
-    if (elapsed>0. && !house_power.advance(elapsed)) return dirty;
+    const bool power_tick=elapsed<=0. || house_power.advance(elapsed);
+    if (generator_pose && generator_pose->angle!=house_power.crank_angle()) {
+        auto& engine=*generator_pose;
+        engine.angle=house_power.crank_angle();
+        const auto shaft=rigid(engine.axis,engine.angle*std::numbers::pi/180.,engine.origin,engine.origin);
+        if (local_walk) local_walk->poses.at(engine.pose)=shaft;
+        else map_machine->set_inventory_pose(engine.pose,shaft);
+        const auto delta=walking().position-engine.origin;
+        dirty=dot(delta,delta)<25.;
+    }
+    if (!power_tick) return dirty;
     for (auto* rows : {&lights,&grouped_lights})
         for (auto& light:*rows) {
             const auto level=house_power.light_level(light.group);

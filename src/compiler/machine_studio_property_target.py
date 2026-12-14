@@ -439,6 +439,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    ray_receipt: Path | None = None,
                    rest_route: tuple[Path, Path] | None = None,
                    tone_table: Path | None = None,
+                   generator_engine_product: Path | None = None,
                    standalone_walk: bool = False) -> Path:
     import numpy as np
 
@@ -915,13 +916,23 @@ void main() {""")
     owners = {}
     service_pointer_poses = {}
     next_pose = 1  # pose 0 is the identity for every static object
-    if (generator := data.get("property_services",{}).get("generator")) and generator.get("bake"):
+    if generator_engine_product is not None:
+        generator=data.get("property_services",{}).get("generator",{})
+        if not generator.get("engine") or not generator.get("bake"):
+            raise ValueError("This property has no installed Engine Sim generator")
         baked=[row for row in data["placements"]
                if row[11]==generator["bake"] and "engine-sim-bake" in row[12]]
         if not baked or not any(row[3]==generator["flywheel"] for row in baked):
             raise ValueError("The installed generator is missing its Engine Sim mesh or crank group")
+        program=generator_engine_product.resolve()
+        if program.name not in {"generator-engine","generator-engine.exe"} or not program.is_file():
+            raise ValueError("Expected the Engine Sim generator executable and its runtime directory")
+        package=out/"generator-engine"
+        if program.parent!=package:
+            shutil.copytree(program.parent,package,dirs_exist_ok=True)
         owners[generator["flywheel"]]=next_pose
-        add("generator_engine_bake",next_pose,*generator["shaft_at"],*generator["crank_axis"])
+        add("generator_engine",next_pose,*generator["shaft_at"],*generator["crank_axis"],
+            quoted(f"generator-engine/{program.name}"),quoted(generator["engine"]))
         next_pose+=1
     for link in walk["connections"]:
         door = link.get("door")
@@ -1347,12 +1358,14 @@ def main() -> None:
     parser.add_argument("--compute-ray-bvh", type=Path, metavar="SPECTRAL_RECEIPT")
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
+    parser.add_argument("--generator-engine-product", type=Path, metavar="ENGINE_SIM_EXECUTABLE")
     parser.add_argument("--standalone-walk", action="store_true")
     args = parser.parse_args()
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
                                   map_origin=args.map_origin, map_product=args.map_product,
                                   compute_programs=args.compute_spring, ray_receipt=args.compute_ray_bvh,
                                   rest_route=args.rest_route, tone_table=args.tone_table,
+                                  generator_engine_product=args.generator_engine_product,
                                   standalone_walk=args.standalone_walk)))
 
 

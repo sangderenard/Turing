@@ -104,6 +104,7 @@ void HousePower::boot(const std::filesystem::path& folder) {
         law.result.resize(law.outputs.size());
     }
     grid_voltage_=state_.at("utility_v");
+    state_["gen_rpm"]=0.;
     save_path_=folder/"house-power-state.txt";
     restore();
     step(0.);
@@ -203,11 +204,65 @@ void HousePower::step(double seconds) {
 
 bool HousePower::advance(double elapsed) {
     if (!ready()) return false;
+    step_engine(elapsed);
     pending_+=elapsed;
     if (pending_<.25) return false;
     step(pending_);
     pending_=0.;
     return true;
+}
+
+void HousePower::CloseProcess::operator()(SDL_Process* process) const {
+    SDL_KillProcess(process,true);
+    SDL_DestroyProcess(process);
+}
+
+void HousePower::install_generator(const std::filesystem::path& program,std::string engine) {
+    engine_program_=program.string();
+    engine_id_=std::move(engine);
+}
+
+void HousePower::step_engine(double seconds) {
+    if (!generator_available() || engine_failed_) return;
+    const bool start=read("gen_run")>.5;
+    if (!engine_process_) {
+        if (!start) return;
+        const char* command[]{engine_program_.c_str(),engine_id_.c_str(),nullptr};
+        engine_process_.reset(SDL_CreateProcess(command,true));
+    }
+    const auto fail=[this] {
+        engine_process_.reset();
+        engine_failed_=true;
+        state_["gen_rpm"]=state_["engine_running"]=0.;
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"Engine Sim generator stopped responding");
+    };
+    if (!engine_process_ || SDL_WaitProcess(engine_process_.get(),false,nullptr)) { fail(); return; }
+
+    engine_pending_=std::min(.1,engine_pending_+seconds);
+    if (engine_request_time_) {
+        char buffer[128];
+        const auto received=SDL_ReadIO(SDL_GetProcessOutput(engine_process_.get()),buffer,sizeof(buffer));
+        engine_response_.append(buffer,received);
+        if (engine_response_.size()>sizeof(buffer) || SDL_GetTicks()-engine_request_time_>5000) { fail(); return; }
+        if (!engine_response_.ends_with('\n')) return;
+        std::istringstream reply(engine_response_);
+        double rpm{}, angle{};
+        int running{};
+        if (!(reply>>rpm>>angle>>running) || !std::isfinite(rpm) || rpm<0. || !std::isfinite(angle) ||
+            (running!=0 && running!=1)) { fail(); return; }
+        state_["gen_rpm"]=rpm;
+        state_["engine_running"]=running;
+        crank_angle_=angle;
+        engine_response_.clear();
+        engine_request_time_=0;
+    }
+    if (engine_pending_<.04 || (!start && read("gen_rpm")==0.)) return;
+    const auto request=std::to_string(engine_pending_)+" "+(start?"1 ":"0 ")+
+                       std::to_string(read("gen_shaft_nm"))+"\n";
+    auto* input=SDL_GetProcessInput(engine_process_.get());
+    if (!input || SDL_WriteIO(input,request.data(),request.size())!=request.size()) { fail(); return; }
+    engine_pending_=0.;
+    engine_request_time_=SDL_GetTicks();
 }
 
 const HousePower::Control* HousePower::aimed(const Position& eye,const Position& direction) const {

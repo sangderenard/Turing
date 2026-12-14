@@ -3953,8 +3953,12 @@ public:
         } else if (id_=="generator") {
             const std::array<std::string_view,3> modes{"OFF","RUN","AUTO"};
             const auto mode=modes.at(static_cast<std::size_t>(power_.read("gen_mode")));
-            text_at(canvas,42,168,std::string(mode)+(power_.read("gen_run")>.5?" · Engine running":" · Engine stopped"),3,ink);
+            const auto status=power_.generator_failed()?"Engine Sim disconnected":
+                !power_.generator_available()?"Engine Sim product missing":
+                power_.read("engine_running")>.5?"Engine running":power_.read("gen_run")>.5?"Starting":"Engine stopped";
+            text_at(canvas,42,168,std::string(mode)+" · "+status,3,ink);
             text_at(canvas,42,241,"Battery "+fmt(power_.read("battery_soc")*100.)+"%",2,ink);
+            if (power_.generator_available()) text_at(canvas,42,293,fmt(power_.read("gen_rpm"),0)+" rpm",2,ink);
             text_at(canvas,42,682,"G  Change start selector    Esc  Close",2,ink);
         } else {
             constexpr int rows=12;

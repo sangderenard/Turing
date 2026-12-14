@@ -38,6 +38,7 @@ public:
     };
 
     void record(std::string_view key, std::istream& row);
+    void install_generator(const std::filesystem::path& program, std::string engine);
     void boot(const std::filesystem::path& folder);
     bool advance(double elapsed);
     const Control* aimed(const Position& eye, const Position& direction) const;
@@ -61,6 +62,9 @@ public:
     bool ready() const { return !kernels_.empty(); }
     double read(std::string_view column) const;
     bool utility_closed() const { return utility_closed_; }
+    bool generator_available() const { return !engine_program_.empty(); }
+    bool generator_failed() const { return engine_failed_; }
+    double crank_angle() const { return crank_angle_; }
     const std::map<std::string,Panel>& panels() const { return panels_; }
 private:
     using Columns = std::map<std::string,double,std::less<>>;
@@ -76,6 +80,7 @@ private:
         void run(Columns& state, const Columns& override = {});
     };
     void step(double seconds);
+    void step_engine(double seconds);
     void apply();
     void restore();
     bool panel_closed(std::string_view panel) const;
@@ -88,6 +93,14 @@ private:
     std::vector<Transformer> transformers_;
     std::map<std::string,std::string,std::less<>> light_branches_;
     std::filesystem::path save_path_;
+    struct CloseProcess {
+        void operator()(SDL_Process* process) const;
+    };
+    std::unique_ptr<SDL_Process,CloseProcess> engine_process_;
+    std::string engine_program_, engine_id_, engine_response_;
+    Uint64 engine_request_time_{};
+    double engine_pending_{}, crank_angle_{};
+    bool engine_failed_{};
     double pending_{};
     double service_rating_{200.};
     double grid_voltage_{120.};
