@@ -483,8 +483,6 @@ void main() {""")
         frag = _replace(frag, "        vec3  Lcol  =",
             "        if (uLightFalloffPower[i] != 2.0) atten_r2 = pow(atten_r2, 0.5*uLightFalloffPower[i]);\n"
             "        vec3  Lcol  =")
-        anchor = "vec3  emit_mix = emit_dir + emit_dif"
-        frag = _replace(frag, anchor, anchor + " + lightProfileEmission(id)")
     if data.get("map_display", {}).get("roster"):
         frag = _replace(frag, "void main() {", """uniform int uMonitorMaterial;
 uniform sampler2D uMonitorBlueprint, uMonitorOverlay, uMonitorRoster;
@@ -540,6 +538,9 @@ vec3 monitorEmission(int material) {
 void main() {""")
         frag = _replace(frag, "vec3  emit_mix = emit_dir + emit_dif;",
                         "vec3  emit_mix = emit_dir + emit_dif + monitorEmission(id);")
+    if data.get("light_profile_display"):
+        anchor = "vec3  emit_mix = emit_dir + emit_dif"
+        frag = _replace(frag, anchor, anchor + " + lightProfileEmission(id)")
     if data.get("hdr_monitors"):
         frag = _replace(frag, "void main() {", """uniform int uRackMonitorMaterial;
 uniform sampler2D uRackLinearFrame, uRackHdrFrame;
