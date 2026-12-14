@@ -7022,7 +7022,9 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
     const auto clock=std::find_if(scene.face_controls.begin(),scene.face_controls.end(),[](const auto& control) {
         return control.machine=="clock" && control.action=="open";
     });
-    if (clock == scene.face_controls.end()) throw std::runtime_error("Missing the vestibule clock");
+    if (clock == scene.face_controls.end() || clock->normal[0] > -.9 ||
+        std::abs(clock->half[0]-clock->half[1]) > .002)
+        throw std::runtime_error("Missing the vestibule clock's room-facing dial");
     scene.place_for_verification(clock->center+clock->normal*.60);
     const auto direction=clock->normal*-1.;
     const auto& walk=scene.walking();
