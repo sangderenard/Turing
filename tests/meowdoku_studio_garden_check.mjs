@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createGardenGame} from '../examples/meowdoku/web/marble_garden.js';
-import {createPropertyNavigation} from '../examples/meowdoku/web/marble_property.js';
+import {createPropertyNavigation,visiblePropertyMeshes} from '../examples/meowdoku/web/marble_property.js';
 
 const {walk,garden_play:spec}=JSON.parse(readFileSync(process.argv[2],'utf8'));
 const nav=createPropertyNavigation(walk,spec),game=createGardenGame(spec,nav);
+const inView={bounds:{minimum:[.5,-.5,-.5],maximum:[1.5,.5,.5]}};
+const outOfView={bounds:{minimum:[1.5,-.5,-.5],maximum:[2.5,.5,.5]}};
+const moving={bounds:null};
+assert.deepEqual(visiblePropertyMeshes([inView,outOfView,moving],nav.rest),[inView,moving]);
 assert.equal(game.tiles.size,84);
 assert(game.zones.every(zone=>zone.area===1), 'each of the 21 beds controls one square metre');
 const empty=game.cards.indexOf(null);

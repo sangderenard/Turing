@@ -75,7 +75,7 @@ export function studioPhongScenePass(input) {
         if(checker){add(checkerMesh);add(backdropMesh);}
       }
       add(importedSceneMesh);
-      for(const part of propertyMeshes)if(part.visible!==false)add(part.solid,part.matrix);
+      for(const part of input.propertyShadowMeshes??propertyMeshes)if(part.visible!==false)add(part.solid,part.matrix);
       if(simOn){add(sim.cageOpaque,caseM);for(const model of particleObjects)add(interior,model);}
       else if(marbleInWorld){
         const model=multiply(object,preview);add(interior,model);add(glassOpaque,model);

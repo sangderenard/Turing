@@ -179,8 +179,9 @@ export function buildPropertyMeshes(property,G,ids,pbr,isOpaque) {
     if(!Number.isInteger(material)||count%9||offset<0||offset+2*count>coordinates.length)
       throw new Error('Invalid geometry or unregistered Studio material '+name);
     const moving=navigation.owners.get(part)??null;
-    if(!groups.has(moving))groups.set(moving,{solid:[],glass:[],count:0});
-    const group=groups.get(moving);
+    const key=moving??(row[9]?.split('/')[0]??'');
+    if(!groups.has(key))groups.set(key,{moving,solid:[],glass:[],count:0});
+    const group=groups.get(key);
     const base=material*pbr.stride;
     const item={offset,count,material,axes,translation};
     if(isOpaque(pbr.data[base+5],pbr.data[base+7])){group.solid.push(item);group.count+=count;}
@@ -198,21 +199,43 @@ export function buildPropertyMeshes(property,G,ids,pbr,isOpaque) {
       if(target)target[at/3]=material;
     }
   }
-  return [...groups].map(([moving,group])=>{
+  return [...groups.values()].map(group=>{
+    const {moving}=group;
     const positions=new Float32Array(group.count),normals=new Float32Array(group.count);
     const materials=new Int32Array(group.count/3);
+    const minimum=[Infinity,Infinity,Infinity],maximum=[-Infinity,-Infinity,-Infinity];
+    function extend(points){
+      for(let i=0;i<points.length;i+=3)for(let axis=0;axis<3;axis++){
+        const value=points[i+axis];
+        minimum[axis]=Math.min(minimum[axis],value);
+        maximum[axis]=Math.max(maximum[axis],value);
+      }
+    }
     let cursor=0;
     for(const row of group.solid){append(materials,row,cursor,positions,normals);cursor+=row.count;}
+    if(!moving)extend(positions);
     const glass=[];
     for(const row of group.glass){
       const p=new Float32Array(row.count),n=new Float32Array(row.count);
       append(null,row,0,p,n);
+      if(!moving)extend(p);
       for(let i=0;i<p.length;i+=9){
         const vectors=values=>[0,3,6].map(j=>Array.from(values.subarray(i+j,i+j+3)));
         glass.push([...vectors(p),row.material,vectors(n)]);
       }
     }
     return {matrix:moving?.matrix??navigation.rest,get visible(){return moving?.visible!==false;},
+      bounds:moving?null:{minimum,maximum},
       solid:positions.length?G.packedMesh(positions,normals,materials):null,glass:glass.length?G.transparentMesh(glass):null};
   });
+}
+
+export function visiblePropertyMeshes(meshes,clip){
+  const planes=[];
+  for(let axis=0;axis<3;axis++)for(const sign of [-1,1])
+    planes.push([0,4,8,12].map(offset=>clip[offset+3]+sign*clip[offset+axis]));
+  return meshes.filter(({bounds})=>!bounds||planes.every(plane=>{
+    const p=[0,1,2].map(i=>plane[i]>=0?bounds.maximum[i]:bounds.minimum[i]);
+    return dot(p,plane)+plane[3]>=0;
+  }));
 }

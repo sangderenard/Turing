@@ -4,7 +4,7 @@ import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose,studioOrbitFromEye} from './marble_camera_movements.js';
 import {cameraMountGeometry,cameraHousingPreviewFaces} from './marble_camera_mount.js';
 import {createStudioWalk} from './marble_studio_walk.js';
-import {loadStudioProperty,buildPropertyMeshes} from './marble_property.js';
+import {loadStudioProperty,buildPropertyMeshes,visiblePropertyMeshes} from './marble_property.js';
 import {createGardenGame,createGardenPanel} from './marble_garden.js';
 import {createStudioInventory,studioAssemblyPersistence} from './marble_studio_inventory.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt} from './marble_table_setup_view.js';
@@ -2929,7 +2929,8 @@ async function frame(now=0) {
     const cameraProjection=perspective(w/h,62,175,.055);
     gl.viewport(0,0,w,h);gl.clearColor(.035,.075,.12,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     gl.useProgram(P);
-    studioPhongScenePass({gl,P,view,mv:view,replacingScene:true,propertyMeshes:meshes,
+    const visible=visiblePropertyMeshes(meshes,multiply(cameraProjection,view));
+    studioPhongScenePass({gl,P,view,mv:view,replacingScene:true,propertyMeshes:visible,propertyShadowMeshes:meshes,
       studioShadow:studioProperty.shadow,registeredFixtures:lamps,
       cameraProjection,drawTransparent,roomBounds:navigation.bounds,exposureStops})
       .drawScene();
