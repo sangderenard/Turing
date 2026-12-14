@@ -10,6 +10,7 @@ import sympy
 from src.compiler.abstract_ui_physics import (
     PHYSICS_STATE_OUTPUTS,
     compile_symbolic_world_physics,
+    compile_symbolic_world_physics_c,
     compile_symbolic_world_physics_wasm,
     symbolic_world_physics_wasm_plugin,
     symbolic_world_physics_equations,
@@ -146,3 +147,24 @@ def test_physics_plugin_publishes_the_direct_scalar_arena_abi():
     assert plugin["abi"]["output_names"][-2:] == [
         "contact_penetration", "specific_kinetic_energy",
     ]
+
+
+def test_native_world_step_matches_the_wasm_input_and_output_contract(tmp_path):
+    gcc=shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("A host C compiler is needed to run the emitted world step")
+    import sys
+    native=compile_symbolic_world_physics_c()
+    wasm=compile_symbolic_world_physics_wasm()
+    assert native.input_names==wasm.input_names
+    assert native.output_names==wasm.output_names
+    source=tmp_path/"world.c"
+    source.write_text(native.source,encoding="utf-8")
+    library=tmp_path/("world.dll" if sys.platform=="win32" else "world.so")
+    subprocess.run([gcc,"-O2","-shared","-o",str(library),str(source),"-lm"],check=True,capture_output=True)
+    native.library_path=library
+    values=_defaults()
+    values.update(position_x=.95,position_y=1.65,velocity_x=10.,gravity_y=0.,linear_drag=0.,
+                  obstacle_active=1.,obstacle_normal_x=1.,obstacle_plane=1.)
+    expected=_evaluate(values)
+    assert native.run(values)==pytest.approx([expected[name] for name in native.output_names])

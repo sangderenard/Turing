@@ -301,7 +301,7 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     return material_index, material_extras
 
 
-def export_assets(out: Path) -> dict:
+def studio_assets() -> dict:
     _, _, MaterialDatabase = _spectral()
     from camera_designer.glass_catalog import glass
     if not np.isclose(MATERIAL_CATALOG["sf5_prism_glass"]["ior"], glass("SF5").n_d,
@@ -314,6 +314,26 @@ def export_assets(out: Path) -> dict:
         "pbr": tensors["pbr"], "phong": tensors["phong_compat"],
         "enamel": tensors["enamel"], "texstack": tensors["texture_stack"],
     }
+    return {
+        "material_index": material_index,
+        "material_extras": material_extras,
+        "materials": {name: {"floats_per_record": int(table.shape[1]), "records": int(table.shape[0]),
+                            "data": np.asarray(table, np.float32).reshape(-1).tolist()}
+                      for name, table in tables.items()},
+        "lights": [{"position": list(p), "color": list(c), "intensity": float(i)} for p, c, i in LIGHTS],
+    }
+
+
+def export_assets(out: Path, *, studio_only: bool = False) -> dict:
+    assets = studio_assets()
+    if not studio_only:
+        assets.update(meshes=game_mesh_assets(assets["material_index"]), terrain=export_terrain())
+    else:
+        assets["meshes"] = {}
+    return _write_studio_assets(out, assets)
+
+
+def game_mesh_assets(material_index: dict) -> dict:
     meshes = {}
 
     def pack(name, verts, normals, material=0):
@@ -461,16 +481,10 @@ def export_assets(out: Path) -> dict:
             pack(kind["mesh"] + "_lod", verts[front], normals[front])
         except Exception as error:  # noqa: BLE001  (the page falls back to the image variant)
             print(f"[export] emoji mesh {kind['name']} skipped: {error}", flush=True)
-    assets = {
-        "meshes": meshes,
-        "material_index": material_index,
-        "material_extras": material_extras,
-        "materials": {name: {"floats_per_record": int(table.shape[1]), "records": int(table.shape[0]),
-                             "data": np.asarray(table, np.float32).reshape(-1).tolist()}
-                      for name, table in tables.items()},
-        "lights": [{"position": list(p), "color": list(c), "intensity": float(i)} for p, c, i in LIGHTS],
-        "terrain": export_terrain(),
-    }
+    return meshes
+
+
+def _write_studio_assets(out: Path, assets: dict) -> dict:
     from meowdoku.material_library_export import export_named_emitter_profiles
     assets["emitterProfiles"]=export_named_emitter_profiles()
     # The optics station's parts are engine_toy's light-table machines, exported
@@ -481,7 +495,7 @@ def export_assets(out: Path) -> dict:
     if str(engine_toy) not in sys.path:
         sys.path.append(str(engine_toy))
     from studio_parts import studio_part_catalog
-    assets["lightTableParts"] = browser_light_table_parts(studio_part_catalog())
+    assets["lightTableParts"] = browser_light_table_parts(studio_part_catalog(include_instruments=False))
     # Studio uses the Living Map's authored player input, inventory, hotbar and
     # placement records. The browser receives these engine records verbatim.
     from src.compiler.abstract_ui_input_contract import load_input_contract
@@ -651,6 +665,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--out", default=str(WEB_DIR))
     parser.add_argument("--skip-boards", action="store_true", help="keep the existing boards.json")
+    parser.add_argument("--studio-only", action="store_true", help="export Studio without the game meshes, atlas or boards")
     args = parser.parse_args(argv)
     out = Path(args.out)
     (out / "shaders").mkdir(parents=True, exist_ok=True)
@@ -688,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copyfile(HERE / "web" / name, out / name)
     for name in ("marble_studio_native.js", "marble_studio_dynamic.js", "marble_studio_physics.js", "marble_studio_checkpoint.js", "marble_camera_movements.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
-    for name in ("marble_calibration_watch.html", "marble_calibration_watch.js"):
+    for name in ("marble_calibration_watch.html", "marble_calibration_watch.js", "marble_property.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
     shutil.copyfile(HERE / "web" / "llms.txt", out / "llms.txt")   # [LLMS] directions for agents (llmstxt.org), case 7ab138b9
     shutil.copyfile(HERE.parents[1] / "tests" / "data" / "mathlab_wgsl_sample.json", out / "mathlab_wgsl_sample.json")
@@ -710,7 +725,10 @@ def main(argv: list[str] | None = None) -> int:
                  "marble_light_stand_settings.js", "marble_light_stands.js", "marble_light_tools.js", "marble_scene_materials.js", "marble_sheet_thickness.js",
                  "marble_shop_light_controls.js", "marble_shop_lights.js", "marble_wide_light_supports.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
-    assets = export_assets(out)
+    assets = export_assets(out, studio_only=args.studio_only)
+    if args.studio_only:
+        print(f"[export] Studio -> {out}", flush=True)
+        return 0
     atlas = export_emoji_atlas(out, assets["meshes"])
     print(f"[export] emoji atlas {atlas['size'][0]}x{atlas['size'][1]}: {[k['name'] for k in atlas['kinds']]}", flush=True)
     print("[export] assets:", {role: mesh["triangles"] for role, mesh in assets["meshes"].items()},

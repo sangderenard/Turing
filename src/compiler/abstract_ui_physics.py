@@ -16,6 +16,7 @@ from typing import Any
 import sympy
 
 from .ssa_wasm_backend import SSAWasmArtifact, emit_ssa_function_to_wasm
+from .ssa_c_backend import CFunctionArtifact, emit_ssa_function_to_c
 from .symbolic_equation_compiler import (
     SymbolicEquationCompilation,
     SymbolicPublication,
@@ -273,6 +274,17 @@ def compile_symbolic_world_physics_wasm() -> SSAWasmArtifact:
 
 
 @lru_cache(maxsize=1)
+def compile_symbolic_world_physics_c() -> CFunctionArtifact:
+    """Lower the Living Map transition for native hosts from the same SSA."""
+    compiled=compile_symbolic_world_physics()
+    artifact=emit_ssa_function_to_c(compiled.module,compiled.function.name)
+    if not artifact.complete:
+        reasons="; ".join(item.reason for item in artifact.shortfalls)
+        raise RuntimeError(f"symbolic world physics does not lower to C: {reasons}")
+    return artifact
+
+
+@lru_cache(maxsize=1)
 def symbolic_world_physics_wasm_plugin() -> WorldWasmPlugin:
     """Publish the direct SSA WASM artifact through the common world ABI."""
 
@@ -309,5 +321,6 @@ __all__ = [
     "ABSTRACT_UI_PHYSICS_VERSION", "PHYSICS_STATE_OUTPUTS", "PhysicsParameter",
     "SymbolicWorldPhysics", "compile_symbolic_world_physics",
     "compile_symbolic_world_physics_wasm", "symbolic_world_physics_equations",
+    "compile_symbolic_world_physics_c",
     "symbolic_world_physics_wasm_plugin",
 ]

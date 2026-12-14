@@ -1,0 +1,467 @@
+#pragma once
+
+#include "studio_property_scene.h"
+#include "nodus_headless_abi.h"
+#include "machine_table.h"
+
+#include <cstdint>
+#include <atomic>
+#include <iosfwd>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string_view>
+
+class ITool;
+namespace nodus::gpu { class TensorStateLibraryTool; }
+
+namespace studio {
+class ComputeRack;
+class RestRouteService;
+class BlueprintMachine;
+class ViewRack;
+
+struct MapOccupant {
+    enum Control : std::int64_t { frozen = 1, muted = 2, banned = 4 };
+    std::string identity, room;
+    Vec feet;
+    std::int64_t flags{};
+    bool selected{};
+    std::int64_t slot{};
+};
+
+struct PhongView {
+    Vec eye, direction;
+    double fov, aspect, exposure;
+};
+
+enum class PhongRenderer { sdl, board, library };
+
+struct PhongPanelSettings {
+    double exposure_trim{};
+    double shadow_radius{1.};
+    bool full_shadows{};
+    int samples{};
+};
+
+struct HdrOutput {
+    double peak{}, scale{};
+};
+
+class StudioStillJob {
+public:
+    static constexpr std::string_view success = "NODUS_STUDIO_STILL_COMPLETE";
+    struct Preview { std::vector<float> pixels; double peak{}, exposure{}; };
+    virtual ~StudioStillJob() = default;
+    virtual std::string request() const = 0;
+    virtual std::optional<Preview> preview() const = 0;
+    virtual void normalized(HdrOutput output, std::uint64_t linear, std::uint64_t hdr) = 0;
+    virtual void complete(bool success) = 0;
+};
+
+struct HdrMonitorFrame {
+    static constexpr int width = 640, height = 360;
+    struct Fit { int width, height, left, top; };
+    static Fit fit(int source_width, int source_height);
+    std::vector<std::uint8_t> pixels;
+    std::uint64_t revision{};
+};
+
+std::uint8_t studio_hdr_display_sample(float sample, double scale);
+
+struct LightSurface {
+    Vec hull{};
+    std::array<float,48> temperature{};
+    float gain{.025f}, hull_amount{1.f};
+    bool operator==(const LightSurface&) const = default;
+};
+
+struct LightBudget {
+    static constexpr int max_sources = 500;
+    int lights = 100;
+    int exposures = 100;
+};
+
+struct LightMixValue {
+    double intensity{1.}, priority{}, falloff{2.};
+};
+
+struct LightMixRow {
+    std::string name;
+    LightMixValue value;
+    bool mixed{}, selected{};
+};
+
+struct LightMixDisplay {
+    std::vector<LightMixRow> rows;
+    bool all{}, grouped{}, priority{};
+    uint64_t revision{};
+};
+
+class MapMachine {
+public:
+    void install_still_source(std::function<std::unique_ptr<StudioStillJob>()> source);
+    using PhongJobFactory = std::function<std::unique_ptr<ITool>(nodus::gpu::TensorStateLibraryTool&, std::size_t)>;
+    static constexpr std::uint64_t phong_card = 8, phong_frame = 1000;
+    void install_phong_worker(PhongJobFactory factory);
+    bool phong_worker_connected() const;
+    bool phong_render_cable_seated() const;
+    std::optional<std::size_t> phong_render_cable_part() const;
+    void submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
+                      const std::atomic<std::uint64_t>& finished);
+    void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
+    MapMachine();
+    ~MapMachine();
+    void record(const std::string& key, std::istream& row);
+    void boot(const std::filesystem::path& folder);
+    bool boot_walk(std::shared_ptr<WalkWorld> state);
+    std::optional<int> walk(const WalkCommand& command);
+    std::shared_ptr<WalkWorld> release_walk();
+    void resume_walk(std::shared_ptr<WalkWorld> state);
+    const WalkWorld& walking() const;
+    const std::string& walk_identity() const { return walk_board; }
+    std::uint64_t walk_commands() const { return walk_count; }
+    void suspend_walk_for_verification();
+    void reset();
+    void idle(double dt);
+    void observe(const Vec& position, double height, double dt, bool already_stepped = false);
+    void sync_player(const Vec& eye, double eye_height);
+    bool update_occupant(std::string_view identity, const Vec& feet, std::string_view room);
+    std::vector<MapOccupant> occupants() const;
+    bool console_action(MapConsoleAction action, int steps = 0);
+    bool console_panel_input(const std::string& pin, int steps);
+    bool tone_control(const std::string& owner, const std::string& pin, int steps);
+    bool tone_powered(const std::string& owner) const;
+    bool tone_panel_connected(const std::string& owner) const;
+    std::optional<double> tone_frequency(const std::string& owner) const;
+    std::vector<std::pair<std::string, int>> rack_table_modes(const std::string& rack) const;
+    bool set_rack_table_mode(const std::string& rack, const std::string& table, int mode);
+    std::vector<std::pair<std::string,int>> machine_table_modes(std::string_view owner) const;
+    bool set_machine_table_mode(std::string_view owner, std::string_view table, int mode);
+    void apply_initial_table_modes();
+    void verify_initial_table_modes(std::ostream& receipt) const;
+    void boot_inventory(std::span<const InventoryPart> parts);
+    bool select_inventory_slot(int number);
+    bool equip_inventory_item(std::size_t index);
+    int use_inventory_part(std::size_t index);
+    int place_inventory_part();
+    int collect_fabricator_output(std::size_t index);
+    struct FabricatorPickup { int64_t number; std::string identity, name, revision; };
+    std::optional<FabricatorPickup> next_fabricator_pickup() const;
+    void register_fabricator_pickup(const FabricatorPickup& pickup, std::size_t index);
+    struct PrintPickup { std::size_t part; int serial; };
+    std::optional<PrintPickup> next_print_pickup() const;
+    void register_print_pickup(const PrintPickup& pickup, std::size_t index, std::string revision);
+    struct ProgrammedPickup {
+        std::uint64_t job;
+        int site;
+        std::size_t part;
+        std::string label, board;
+        std::filesystem::path receipt;
+    };
+    const std::optional<ProgrammedPickup>& next_programmed_pickup() const;
+    void register_programmed_pickup(std::size_t index);
+    std::optional<std::size_t> programmed_chip_in_socket(int site) const;
+    const ProgrammedPickup* programmed_chip(std::size_t index) const;
+    bool dimmer_control(std::string_view owner, std::string_view pin, int steps);
+    std::optional<double> dimmer_voltage(std::string_view board, std::size_t channel) const;
+    int prints_in_tray(std::size_t part) const;
+    std::optional<int> printer_filament(std::string_view owner) const;
+    bool fabrication_output_ready(std::size_t index) const;
+    std::span<const int64_t> inventory_output_released() const;
+    std::uint64_t output_revision() const { return inventory_output_revision; }
+    std::optional<std::size_t> bench_inventory_part() const;
+    void translate_inventory_pose(int pose, const Vec& offset);
+    void set_inventory_pose(int pose, const Mat& transform);
+    std::span<const int64_t> inventory_slots() const;
+    int inventory_selection() const;
+    bool inventory_carried_here(std::size_t index) const;
+    std::span<const int64_t> inventory_owners() const;
+    std::span<const int64_t> installed_panel_boards() const;
+    bool player_frozen() const;
+    int seek_turn() const;
+    MapDisplaySettings display_settings() const;
+    std::optional<int64_t> read_rest(std::string_view address, int port, std::string_view path);
+    const std::string& identity() const { return placement; }
+    const std::string& room() const;
+    const std::string& game_address() const { return ip; }
+    int game_port() const { return service_port; }
+    const std::string& rest_address() const { return loopback; }
+    void verify_compute(std::ostream& receipt);
+    bool sheet_control(std::string_view owner, std::string_view pin, std::string& feedback);
+    struct SheetPhase {
+        std::string name, tape, program;
+        double duration{};
+        std::vector<double> origin;
+    };
+    struct SheetOrder {
+        std::size_t item{};
+        std::string face, revision;
+        Vec minimum, maximum;
+        std::vector<float> mesh;
+        std::vector<SheetPhase> phases;
+    };
+    std::vector<SheetOrder> prepared_sheet_order() const;
+    void load_sheet_order(std::vector<SheetOrder>& orders);
+    struct PcbSurface {
+        std::string board, revision, material;
+        unsigned detail{};
+        std::vector<float> vertices;
+    };
+    std::vector<PcbSurface> prepared_pcbs(std::string_view face) const;
+    struct HarnessOrder {
+        std::vector<PcbSurface> surfaces;
+        std::vector<InventoryPart::Grip> grips;
+    };
+    std::map<std::string,HarnessOrder> prepared_harnesses() const;
+    void update_panel_mounts(const std::map<std::size_t,std::string>& revisions);
+    struct SheetStatus {
+        double started, completed, duration, elapsed_step;
+        int phase, cursor;
+        bool held;
+        std::string_view source, stage, job, recipe;
+    };
+    std::optional<SheetStatus> sheet_status(std::string_view owner) const;
+    void step_sheet_for_verification(double dt);
+    bool has_notebook() const;
+    std::size_t notebook_count() const;
+    std::string_view notebook_label() const;
+    std::string_view notebook_board() const;
+    void cycle_notebook(int direction);
+    std::string notebook_source() const;
+    void save_notebook(std::string_view source) const;
+    PanelOffsets panel_draft_offsets(std::string_view machine, const PanelOffsets& initial) const;
+    void save_panel_draft(std::string_view machine, const PanelOffsets& offsets) const;
+    bool has_panel_order() const { return panel_order.table >= 0; }
+    bool has_fabricator_jobs() const { return panel_order.period != nullptr; }
+    bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
+    bool has_office_stock() const { return panel_order.stock; }
+    std::string stock_command(std::string_view request);
+    void register_office_parcel(std::size_t index, std::string identity);
+    bool load_stock_parcel(std::size_t index, std::string_view location, std::string& feedback);
+    std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
+    bool has_circuit_editor() const { return panel_order.circuit_request != nullptr; }
+    std::string circuit_draft(std::string_view seed) const;
+    void save_circuit_draft(std::string_view source) const;
+    std::string run_circuit_draft(bool bench_check);
+    std::string fabricator_status() const;
+    int fabricator_completed() const;
+    void step_fabricator_for_verification(double dt);
+    bool programmer_owner(std::string_view owner) const;
+    bool program_notebook(std::string& feedback);
+    std::string notebook_status() const;
+    bool run_phong(const std::function<void(const PhongView&)>& draw);
+    bool resolve_phong(const std::function<void()>& resolve);
+    void phong_profile(const std::array<double,6>& samples);
+    PhongRenderer phong_renderer() const;
+    PhongRenderer phong_renderer_requested() const;
+    std::array<int,30> phong_digits() const;
+    std::uint64_t phong_frames() const;
+    PhongPanelSettings phong_panel() const;
+    bool phong_control(std::string_view action, int steps);
+    std::optional<double> phong_position(std::string_view action) const;
+    bool has_hdr() const;
+    HdrOutput run_hdr(const std::vector<float>& samples, int width, int height, double ev,
+                      std::optional<float> measured_peak);
+    const HdrMonitorFrame* hdr_monitor(int layer) const;
+    bool hdr_control(std::string_view action, int steps);
+    int hdr_capture_status() const;
+    std::optional<double> hdr_position(std::string_view action) const;
+    bool light_control(std::string_view action, int steps);
+    bool light_panel_control(std::string_view action, int steps);
+    LightBudget light_budget() const;
+    void set_light_catalog(std::span<const Light> sources);
+    LightMixValue light_mix(std::string_view profile, std::string_view group) const;
+    LightMixDisplay light_mix_display() const;
+    uint64_t light_mix_revision() const;
+    std::optional<LightSurface> light_surface() const;
+    double light_phase() const;
+    double light_rate() const;
+    std::optional<double> light_position(std::string_view action) const;
+    BlueprintMachine* blueprint() const { return blueprint_machine.get(); }
+    ViewRack* views() const { return view_rack.get(); }
+
+private:
+    struct InitialTableMode {
+        std::string owner, table;
+        std::vector<std::pair<std::string,int>> matches;
+    };
+    std::vector<InitialTableMode> initial_table_modes;
+    struct Place {
+        std::string name;
+        std::vector<Support> surfaces;
+    };
+    struct Crossing {
+        std::string name, from, to;
+        Vec approach;
+    };
+    struct OccupantSpawn {
+        std::string identity, room;
+        Vec eye;
+        bool local{};
+    };
+    struct ToneControl {
+        std::string field;
+        double increment{};
+        int positions{};
+    };
+    struct ToneGenerator {
+        std::string board, product;
+        std::map<std::string, ToneControl> controls;
+        std::vector<std::string> inputs;
+        NodusHeadlessGraph* graph{};
+        int table{-1};
+        std::uint64_t silence{};
+        double period{}, elapsed{}, rate{};
+        double* scalar(const std::string& field) const;
+        bool request_mode(int mode) const;
+    };
+    void boot_tones(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    void feed_tones(double dt);
+    std::map<std::string, ToneGenerator> tones;
+
+    struct SocketedBoard {
+        std::string product;
+        nodus::machine::MachineTable design;
+        NodusHeadlessGraph* graph{};
+        int table{-1};
+        std::optional<std::size_t> seat, chassis, active_chip;
+        std::span<double> field(const char* name) const;
+    };
+    std::map<std::string,SocketedBoard,std::less<>> socketed_boards;
+    void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder);
+    void refresh_socketed_boards(double dt);
+
+    struct SheetMotion {
+        struct Job {
+            std::string name, label;
+            int stock{};
+            std::vector<SheetPhase> phases;
+            int filament{};
+        };
+        std::string schema, descriptor, source, tool;
+        int stock{-1};
+        int filament{};
+        std::vector<Job> jobs;
+        NodusHeadlessGraph* graph{};
+        int table{-1};
+        template<class T> std::span<T> field(const char* name, std::string_view type) const;
+        std::size_t selected() const;
+        std::size_t slot(std::string_view name) const;
+        double count(const char* field, std::size_t job) const;
+        void load_job(std::size_t job) const;
+    };
+    void boot_sheet_motion(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    void feed_sheet_motion(double dt);
+    void publish_sheet_motion();
+    const SheetMotion* sheet_card(std::string_view owner) const;
+    std::map<std::string, SheetMotion> sheet_motion;
+    struct SheetOutput { const SheetMotion* card{}; std::size_t job{}; };
+    std::map<std::size_t,SheetOutput> sheet_outputs;
+    struct PrintOutput { const SheetMotion* card{}; std::size_t job{}; int offered{}; };
+    std::map<std::size_t,PrintOutput> print_outputs;
+    std::map<std::size_t,std::size_t> print_pickups;
+    std::uint64_t inventory_output_revision{};
+
+    struct ChipProgrammer {
+        struct Notebook {
+            std::string label, board, source, request, contract, request_fields;
+            std::filesystem::path source_file, extraction_contract;
+        };
+        std::string board, topology, prefix;
+        std::vector<Notebook> notebooks;
+        std::size_t selected{};
+        std::filesystem::path jobs;
+        int capacity{}, port{}, adopt{};
+        std::uint64_t loan_ticks{}, host_id{};
+        std::uint64_t job{};
+        std::uint64_t target_job{};
+        std::size_t target_notebook{};
+        int target_site{};
+        struct Socket { std::size_t part; std::optional<std::size_t> item; };
+        std::map<int,Socket> sockets;
+        std::optional<ProgrammedPickup> completed;
+        std::map<std::size_t,ProgrammedPickup> products;
+        std::optional<std::uint64_t> result;
+        std::string target_error;
+        mutable std::mutex mutex;
+        bool admitted{};
+        bool acquired{};
+    } programmer;
+    void boot_programmer(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    void settle_programmer_target(bool retry = false);
+
+    struct PanelOrder {
+        std::string board, schema, descriptor, manifest;
+        NodusHeadlessGraph* graph{};
+        int table{-1};
+        double* period{};
+        const int32_t* completed{};
+        int64_t* pickup_after{};
+        int64_t* take{};
+        const int64_t* offered{};
+        const int64_t* taken{};
+        bool sheets{};
+        bool fitted_pcbs{};
+        bool fitted_harnesses{};
+        bool stock{};
+        uint8_t* circuit_request{};
+        std::span<char> field(const char* name) const;
+        std::string text(const char* name) const;
+    } panel_order;
+    void boot_panel_order(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+
+    void* field_storage(const char* name, std::size_t count, std::string_view storage) const;
+    int64_t* field(const char* name, std::size_t count = 1) const;
+    int64_t place(const std::string& name) const;
+    void traverse(const Vec& position, double height, double dt, bool already_stepped);
+    std::string occupant_identity(std::size_t slot) const;
+    std::int64_t occupant_slot(std::string_view identity) const;
+    double* occupant_feet() const;
+    std::string machine, placement, chip, topology, schema, receipt, ip, loopback, spawn;
+    int service_port{};
+    std::vector<Place> places;
+    std::vector<Crossing> crossings;
+    std::vector<OccupantSpawn> occupant_spawns;
+    std::string player;
+    std::size_t occupant_capacity{}, identity_bytes{};
+    std::int64_t monitor_floors{};
+    std::string panel_tool;
+    bool panel_registered{};
+    std::map<std::string, std::string, std::less<>> reads;
+    std::shared_ptr<ComputeRack> compute;
+    std::unique_ptr<RestRouteService> rest_route;
+    std::shared_ptr<BlueprintMachine> blueprint_machine;
+    std::string blueprint_map;
+    std::string blueprint_video_board;
+    std::string camera_board, filter_board;
+    std::unique_ptr<ViewRack> view_rack;
+    std::shared_ptr<WalkWorld> walk_world;
+    std::string walk_board, walk_tool;
+    std::uint64_t walk_count{};
+    std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};
+    NodusHeadlessGraph* canvas{};
+    int table{-1};
+    int walk_table{-1};
+    bool walk_registered{};
+    std::string inventory_board, inventory_tool;
+    std::size_t inventory_items{}, inventory_width{}, inventory_actors{};
+    int inventory_table{-1};
+    std::optional<std::size_t> render_cable_part;
+    std::map<std::size_t,std::string> compute_cable_parts;
+    bool inventory_registered{};
+    std::shared_ptr<std::vector<std::string>> inventory_revisions;
+    std::map<std::size_t,std::shared_ptr<std::string>> mount_revisions;
+    std::map<std::size_t,int64_t> live_pickups;
+    std::map<std::string,std::size_t> tone_power_cords;
+    std::map<std::string,std::vector<std::size_t>> panel_boards;
+    std::span<int64_t> inventory_field(const char* name, std::size_t size) const;
+    std::string inventory_class(std::size_t items) const;
+    void append_inventory_pickup(std::size_t index, std::string revision);
+    int collect_inventory_pickup(std::size_t index, const std::function<bool()>& accept);
+    std::map<std::size_t,std::string> office_parcels;
+    int inventory_request(int action, int64_t target);
+};
+} // namespace studio

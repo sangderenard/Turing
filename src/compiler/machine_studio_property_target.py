@@ -1,0 +1,1293 @@
+"""Lower a Marble Studio property and its exported assets to the SDL shell."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import ipaddress
+import itertools
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def _glsl(source: str) -> str:
+    source = re.sub(r"^precision .*;\n", "", source, flags=re.MULTILINE)
+    source = re.sub(r"\b(?:highp|mediump|lowp)\s+", "", source)
+    return source.replace("#version 300 es", "#version 430 core", 1)
+
+
+def _replace(source: str, anchor: str, replacement: str) -> str:
+    if source.count(anchor) != 1:
+        raise ValueError(f"Studio shader transport changed at {anchor!r}")
+    return source.replace(anchor, replacement)
+
+
+def _package_emissive_lights(placements, coordinates, assets, add):
+    """Run Marble Studio's mesh-light registration on the placed triangles."""
+    import numpy as np
+
+    pbr = assets["materials"]["pbr"]
+    stride = pbr["floats_per_record"]
+    material_ids = assets["material_index"]
+    faces = []
+    for offset, count, name, motion, axes, placement, *details in placements:
+        if motion == "@resident":
+            continue
+        material = material_ids[name]
+        if not any(value > 0 for value in pbr["data"][material*stride+8:material*stride+11]):
+            continue
+        device = details[3] if len(details) > 3 else None
+        group = details[5] if len(details) > 5 else device
+        profile = (details[7] if len(details) > 7 else None) or name
+        triangles = coordinates[offset:offset+count].reshape(-1,3,3) @ np.asarray(axes) + placement
+        faces.extend([*triangle, material, device, profile, group or "House"] for triangle in triangles.tolist())
+    module = Path(__file__).resolve().parents[2] / "examples/meowdoku/web/studio_phong_lights.js"
+    script = """
+import {readFileSync} from 'node:fs';
+const {studioPhongEmissiveMeshLights: register} = await import(process.argv[1]);
+const {faces,pbr} = JSON.parse(readFileSync(0,'utf8'));
+for (const face of faces) {
+  if (face[4]) face.lightGroup = face[4];
+  face.emissionProfile = face[5];
+  face.triangleGroup = face[6];
+}
+console.log(JSON.stringify({full:register(faces,pbr), grouped:register(faces,pbr,{budget:0})}));
+"""
+    process = subprocess.run(
+        ["node", "--input-type=module", "-e", script, module.as_uri()],
+        input=json.dumps({"faces": faces, "pbr": {"data": pbr["data"], "stride": stride}}),
+        encoding="utf-8", stdout=subprocess.PIPE, check=True,
+    )
+    catalog = json.loads(process.stdout)
+    for key, label in (("full", "emissive_light"), ("grouped", "grouped_emissive_light")):
+        for light in catalog[key]:
+            add(label, *light["pos"], *light["color"], light["area"]*light["strength"],
+                json.dumps(light["profile"]), json.dumps(light["triangleGroup"]))
+
+
+def _package_camera_optics(optics, out):
+    from examples.meowdoku.marble_camera_back import BACK_PRESETS, BACK_SCHEMA, apply_camera_back
+    from examples.meowdoku.marble_lens_contract import SELECTION_SCHEMA, SENSOR_HEIGHT_M, apply_lens_selection
+
+    columns = ("focal_mm","focus_m","f_numbers","backs")
+    with (out / "camera-optics.txt").open("w", encoding="utf-8") as target:
+        target.write("studio-camera-optics-v1\n")
+        target.write(" ".join(str(len(optics[column])) for column in columns) + "\n")
+        for focal, focus, iris, back_key in itertools.product(*(optics[column] for column in columns)):
+            lens = {"schema":SELECTION_SCHEMA,"key":None,"source_sha256":None,
+                    "focal_length_m":focal/1000,"f_number":iris,"sensor_height_m":SENSOR_HEIGHT_M}
+            camera = apply_lens_selection({"focus_distance_m":focus},lens)
+            width, height = BACK_PRESETS[back_key]
+            back = {"schema":BACK_SCHEMA,"key":back_key,"width_m":width,"height_m":height,"fit":"center_crop"}
+            camera = apply_camera_back(camera,back,aspect=width/height)
+            row = (focal,focus,iris,width,height,camera["image_distance_m"],
+                   camera["aperture_radius_m"],camera["film_irradiance_ratio"])
+            target.write(" ".join(map(str,row)) + "\n")
+
+    # The shell consumes the same rectilinear lens pass as Marble Studio.
+    # Only the GLSL dialect changes when the machine is lowered.
+    shader = Path(__file__).resolve().parents[2] / "examples/meowdoku/web/marble_studio_dof.js"
+    source = shader.read_text(encoding="utf-8")
+    for name, ext in (("VERTEX","vert"),("FRAGMENT","frag")):
+        match = re.search(rf"\bconst {name}=`([^`]+)`;",source)
+        if match is None:
+            raise ValueError(f"Missing Studio DOF {name.lower()} shader")
+        shader_source = _glsl(match[1])
+        if name == "FRAGMENT":
+            # A capture lends the lens pass a padded sensor tile in full-frame coordinates.
+            shader_source = _replace(shader_source,"uniform vec2 uSize;","""uniform vec2 uSize;
+uniform vec2 uOutputOrigin;
+uniform vec4 uInputTile;
+uniform bool uLinearFilm;
+vec2 inputUv(vec2 uv) { return (uv*uSize-uInputTile.xy)/uInputTile.zw; }""")
+            shader_source = _replace(shader_source,"vec2 uv=gl_FragCoord.xy/uSize;",
+                                     "vec2 uv=(gl_FragCoord.xy+uOutputOrigin)/uSize;")
+            shader_source = _replace(shader_source,"floor(gl_FragCoord.xy)",
+                                     "floor(gl_FragCoord.xy+uOutputOrigin)")
+            for sampler, coordinate in (("uDepth","uv"),("uColor","uv"),("uColor","q")):
+                lookup = f"texture({sampler},{coordinate})"
+                shader_source = _replace(shader_source,lookup,f"texture({sampler},inputUv({coordinate}))")
+            shader_source = _replace(shader_source,"c=max(c*uGain,vec3(0.0));",
+                                     "c=max(c*uGain,vec3(0.0));\n  if(uLinearFilm)return c;")
+        (out / f"studio-camera-dof.{ext}.glsl").write_text(shader_source, encoding="utf-8")
+
+
+def _package_map_machine(data, out: Path, origin: Path, product: Path, add, quoted) -> None:
+    from src.compiler.machine_product import load_machine_origin
+
+    machine = data["map_machine"]
+    board = machine["board"]
+    circuit = machine["circuit"]
+    chip, = (chip for card in circuit["boards"] for chip in card["chips"]
+             if chip["kind"] == "nodus" and chip["settings"].get("class") == "MapState")
+    route, = (route for route in data["rest_routes"]
+              if route["chip"] == board.removesuffix("_board") + "_rest")
+    program = json.loads((product / "nodus-compiled-table.json").read_text(encoding="utf-8"))
+    fields = program["program"]["fields"]
+    pin_sizes = {pin["name"]: pin["signal"]["lanes"] * pin["signal"]["frame"] for pin in chip["pins"]}
+    occupancy = chip["settings"].get("occupants")
+    occupant_fields = {}
+    if occupancy:
+        capacity, identity_bytes = occupancy["capacity"], occupancy["identity_bytes"]
+        occupant_fields = {"occupant_count": ("int64", 1), "occupant_room": ("int64", capacity),
+                           "occupant_identity": ("int64", capacity * identity_bytes),
+                           "occupant_selected": ("int64", 1), "occupant_seek": ("int64", 1),
+                           "occupant_flags": ("int64", capacity),
+                           "occupant_feet": ("float64", capacity * 3)}
+        occupant_fields.update({name: ("int64", 1) for name in
+                                ("monitor_floor", "monitor_floors", "monitor_follow", "monitor_zoom", "monitor_pan_x",
+                                 "monitor_pan_y", "panel_command", "panel_value", "panel_result")})
+        types = {"int64": "i64", "float64": "f64"}
+        state_pins = {p["name"]: p["signal"]["element"] for p in chip["pins"] if p["direction"] == "state"}
+        if any(state_pins.get(name) != types[storage] for name, (storage, _) in occupant_fields.items()):
+            raise ValueError("Map occupant fields differ from the placed chip's state pins")
+    expected = {f["name"]: f["shape"][0] for f in fields} | {
+        name: size for name, (_, size) in occupant_fields.items()}
+    if any(f["dtype"] != "i64" for f in fields) or expected != pin_sizes:
+        raise ValueError("Compiled map table fields differ from the placed chip's pins")
+    if program["table"] != chip["settings"]["table"]:
+        raise ValueError("Compiled map table differs from the placed map chip")
+    record = load_machine_origin(origin)
+    model = json.loads((origin / record["presentation"]["model"]["path"]).read_text(encoding="utf-8"))
+    if model != data["living_map"]:
+        raise ValueError("Compiled house topology differs from the property")
+    package = out / "map-machine"
+    package.mkdir(exist_ok=True)
+    shutil.copyfile(origin / record["network"]["canvas"]["path"], package / "Traversal.canvas")
+    runtime_product = package / "product"
+    shutil.copytree(product, runtime_product, dirs_exist_ok=True)
+    class_file = package / "MapState.table-class.txt"
+    class_file.write_text(
+        f"nodus.table-class.v1\nclass {chip['settings']['class']}\n"
+        + "".join(f"field {field['name']} int64 {field['shape'][0]}\n" for field in fields)
+        + "".join(f"field {name} {storage} {size}\n" for name, (storage, size) in occupant_fields.items()),
+        encoding="utf-8",
+    )
+    loopback = route["interface"]["loopback"]
+    add("map_machine", quoted(circuit["name"]), quoted(board), quoted(chip["name"]),
+        quoted("map-machine/Traversal.canvas"), quoted("map-machine/MapState.table-class.txt"),
+        quoted("map-machine/product/nodus-row-tool-product.receipt"),
+        quoted(route["interface"]["ip"]), route["game_port"], quoted(loopback))
+    if items := data.get("inventory_parts"):
+        from .abstract_ui_tools import EntityInventory, Hotbar
+
+        owner = board.rsplit("/", 1)[0]
+        firmware, = (part for card in circuit["boards"] if card["name"] == "inventory"
+                     for part in card["chips"])
+        hotbar = Hotbar.from_inventory(EntityInventory(f"{owner}/inventory", owner))
+        add("map_inventory_board", quoted(f"{owner}/inventory_board"), quoted(firmware["source"]),
+            len(items), len(hotbar.slots), firmware["settings"]["actors"])
+    for endpoint in route["manifest"]["endpoints"]:
+        if endpoint["method"] == "GET" and endpoint["from"].startswith(chip["name"] + "."):
+            add("map_read", quoted(endpoint["path"]), quoted(endpoint["from"].split(".", 1)[1]))
+    rooms = [region["identity"] for region in model["regions"]]
+    if len(model["tracks"]) > pin_sizes["sources"]:
+        raise ValueError("House traversal count exceeds the compiled map table capacity")
+    add("map_spawn", quoted(data["walk"]["spawn"]["floor"]))
+    if occupancy:
+        console, = (chip for card in circuit["boards"] if card["name"] == "front_panel"
+                    for chip in card["chips"] if chip["name"] == "panel_io")
+        add("map_occupancy", capacity, identity_bytes, len(data["map_display"]["levels"]), quoted(console["source"]))
+        for person in data["map_occupants"]:
+            add("map_occupant", quoted(person["identity"]), quoted(person["room"]),
+                int(person.get("local_player", False)), *person["eye_m"])
+    for room in rooms:
+        add("map_place", quoted(room))
+        for surface in data["walk"]["floor_surfaces"][room]:
+            polygon = surface["polygon_m"]
+            add("map_surface", *polygon[0], *polygon[1], *polygon[-1])
+    connections = {link["id"]: link for link in data["walk"]["connections"]}
+    for edge in model["tracks"]:
+        link = connections[edge["relationship"]]
+        waypoint = link["path_m"][-1] if link["kind"] == "stair" else link["threshold_m"]
+        add("map_edge", quoted(edge["relationship"]), quoted(edge["source"]), quoted(edge["target"]), *waypoint)
+
+
+def write_faceplate_cache(data, target):
+    """Cache the geometry and action destinations once for both mesh levels."""
+    panels = data.get("faceplates", {})
+    actions = [dict(action) for action in data.get("machine_actions", ())]
+    for owner, regions in panels.items():
+        for region in regions:
+            if interaction := region.get("interaction"):
+                action = {"source":region["id"], "owner":owner, **interaction}
+                if region.get("machine"):
+                    action.update(machine=region["machine"], command=region["action"])
+                if binding := region.get("board_control"):
+                    action["board_control"] = binding
+                actions.append(action)
+    for link in data["walk"]["connections"]:
+        if door := link.get("door"):
+            actions.append({"source":door["part"],"type":"door","destination":link["id"]})
+    for door in data.get("cabinet_doors", ()):
+        actions.append({"source":door["name"],"type":"door","destination":door["name"]})
+    target.write_text(json.dumps({"schema":"machine-sim.faceplate-cache.v1","default_detail":"high",
+                                  "panels":panels,"actions":actions},separators=(",",":")),encoding="utf-8")
+
+
+def _package_table_modes(data, add, quoted):
+    for setting in data.get("table_run_modes", ()):
+        add("map_table_mode", quoted(setting["owner"]), quoted(setting["table"]),
+            quoted(setting["mode"]))
+
+
+def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=()):
+    pins = {}
+    plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
+    add("map_compute_rack", quoted(rack["identity"]))
+    for placement, machine in rack["boards"].items():
+        chips = [chip for card in machine["boards"] for chip in card["chips"]]
+        phong = machine["name"] == "phong-renderer"
+        chip = next(chip for chip in chips if chip["name"] == ("shade" if phong else "native"))
+        add("map_compute_board", quoted(placement), quoted(chip["source"]))
+        if "device" in chip["settings"]:
+            add("map_compute_worker", quoted(placement), chip["settings"]["device"])
+        orders = tuple(connector["name"] for connector in machine["connectors"] if connector["name"].startswith("order_"))
+        if orders:
+            add("map_compute_orders", len(orders))
+        owner = placement.rsplit("/", 1)[0]
+        for connector in machine["connectors"]:
+            pin, = (p for member in chips for p in member["pins"]
+                    if f"{member['name']}.{p['name']}" == connector["pin"])
+            pins[f"{owner}/{connector['part']}"] = (placement, pin["direction"], pin["name"])
+    for wire in rack["links"]:
+        source, output, output_pin = pins[wire["from"]]
+        sink, entrance, input_pin = pins[wire["to"]]
+        if wire.get("medium") == "lc-simplex":
+            if (output, entrance, wire["wire"], wire["keep"]) != ("out", "in", "abstract-tensor", 0):
+                raise ValueError(f"Invalid compute fiber {wire['cable']}")
+            add("map_compute_fiber", quoted(source), quoted(sink), int(wire["slots"]),
+                quoted(output_pin), quoted(input_pin), quoted(plugs.get(wire["cable"], "")))
+            continue
+        if (output, entrance, wire["wire"], wire["lanes"], wire["keep"]) != (
+                "out", "in", "abstract-tensor", 8, 0):
+            raise ValueError(f"Invalid compute cable {wire['cable']}")
+        add("map_compute_phong_work" if input_pin == "gpu_work_in" else "map_compute_link",
+            quoted(source), quoted(sink), int(wire["slots"]))
+    if panel := rack.get("light_panel"):
+        source, output, output_pin = pins[panel["from"]]
+        target, entrance, input_pin = pins[panel["to"]]
+        if (output, output_pin, entrance, input_pin) != ("out","controls","in","controls"):
+            raise ValueError("Light's DB-25 must connect the control panel to its chamber board")
+        controls = panel["controls"]
+        if len(controls) != 8 or [panel["pins"][str(pin)] for pin in range(1,9)] != [row[0] for row in controls]:
+            raise ValueError("Light's DB-25 signal assignments differ from the servo channels")
+        servo = panel["servo"]
+        if tuple(servo["outputs"]) != ("position_next",):
+            raise ValueError("Light's servo output contract changed")
+        add("map_compute_light_panel",quoted(source),quoted(target),int(panel["slots"]),
+            quoted(servo["library"]),quoted(servo["entry"]),*servo["inputs"])
+        for key, _label, low, high, initial, step in controls:
+            add("map_compute_light_adjustable",quoted(key),low,high,initial,step)
+    if programs or ray_receipt:
+        package = out / "compute"
+        package.mkdir(exist_ok=True)
+    if programs:
+        for source in programs:
+            target = package / source.name
+            if target.resolve() != source.resolve():
+                shutil.copy2(source, target)
+        add("map_compute_spring", *(quoted(f"compute/{source.name}") for source in programs))
+    if ray_receipt:
+        product = json.loads(ray_receipt.read_text(encoding="utf-8"))
+        if product["schema"] != "nodus.spectral-ray-bvh-vulkan.v1":
+            raise ValueError("Expected the authored Spectral BVH adaptation receipt")
+        source = ray_receipt.parent / Path(product["spirv"]).name
+        data = source.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != product["spirv_sha256"] or not product["original_sha256"].startswith("c4c823b095706d0c"):
+            raise ValueError("Spectral BVH artifact or its source identity differs from the installed firmware")
+        (package / source.name).write_bytes(data)
+        shutil.copy2(ray_receipt, package / ray_receipt.name)
+        add("map_compute_ray_bvh", quoted(f"compute/{source.name}"))
+
+
+def _package_rest_routes(data, out, product, add, quoted):
+    edges = data.get("rest_work", ())
+    if not edges:
+        return
+    if product is None:
+        raise ValueError("The coax service requires its saved RestRoute canvas and native library")
+    topology, library = product
+    directory = out / "rest-route"
+    directory.mkdir(exist_ok=True)
+    for source in (topology, library):
+        target = directory / source.name
+        if source.resolve() != target.resolve():
+            shutil.copy2(source, target)
+    service, = {edge["rest_work"]["service"] for edge in edges}
+    add("map_rest_service", quoted(service), quoted(f"rest-route/{topology.name}"),
+        quoted(f"rest-route/{library.name}"))
+    for route in data["rest_routes"]:
+        interface = route["interface"]
+        address, local_port = interface["loopback"].rsplit(":", 1)
+        if not ipaddress.ip_address(address).is_loopback or not 1 <= int(local_port) <= 65535:
+            raise ValueError(f"{route['chip']}: expected a localhost endpoint")
+        add("map_rest_route", int(ipaddress.IPv4Address(interface["ip"])), route["game_port"],
+            int(local_port), len(route["manifest"]["endpoints"]))
+    for edge in edges:
+        work = edge["rest_work"]
+        direction = work["direction"]
+        card = work["card"]
+        ends = (card, service) if direction == "request" else (service, card)
+        if direction not in ("request", "reply") or (edge["a"], edge["b"]) != ends or edge["keep"]:
+            raise ValueError(f"{edge['identity']}: invalid RestRoute FIFO")
+        add("map_rest_wire", quoted(card), direction, int(edge["slots"]))
+
+
+def _package_tone_tables(data, out, table, add, quoted):
+    placed = data.get("tone_generators", ())
+    if not placed or table is None:
+        return
+    package = out / "tone-generator"
+    package.mkdir(exist_ok=True)
+    lines = []
+    for line in table.read_text(encoding="utf-8").splitlines():
+        if line.startswith("class "):
+            source = Path(line.removeprefix("class "))
+            shutil.copy2(source, package / source.name)
+            line = f"class ./{source.name}"
+        elif line.startswith("stage "):
+            stage, clock, steps, batch, law = line.split(maxsplit=4)
+            source = Path(law)
+            law_rows = []
+            for record in source.read_text(encoding="utf-8").splitlines():
+                if record.startswith("dll "):
+                    binary = Path(record.removeprefix("dll "))
+                    shutil.copy2(binary, package / binary.name)
+                    record = f"dll ./{binary.name}"
+                law_rows.append(record)
+            (package / source.name).write_text("\n".join(law_rows) + "\n", encoding="utf-8")
+            line = f"{stage} {clock} {steps} {batch} ./{source.name}"
+        lines.append(line)
+    destination = package / table.name
+    destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for board in placed:
+        placement = board["board"]
+        owner = placement.rsplit("/", 1)[0]
+        chip, = (chip for card in board["circuit"]["boards"] for chip in card["chips"]
+                 if chip["source"] == "crt_tone_source.oscillator")
+        inputs = {pin["name"] for pin in chip["pins"] if pin["direction"] == "in"}
+        add("map_tone", quoted(owner), quoted(placement), quoted(destination.relative_to(out).as_posix()))
+        regions = [region for region in data["faceplates"][owner]
+                   if region.get("board_control", {}).get("placement") == placement]
+        if {region["board_control"]["pin"] for region in regions} != inputs:
+            raise ValueError(f"{placement}: tone faceplate differs from its PCB contacts")
+        for region in regions:
+            add("map_tone_control", quoted(owner), quoted(region["board_control"]["pin"]),
+                quoted(region["setting"]), region.get("control_step", 1), len(region.get("control_positions", ())))
+
+
+def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
+                   map_origin: Path | None = None, map_product: Path | None = None,
+                   compute_programs: tuple[Path, Path] | None = None,
+                   ray_receipt: Path | None = None,
+                   rest_route: tuple[Path, Path] | None = None,
+                   tone_table: Path | None = None,
+                   standalone_walk: bool = False) -> Path:
+    import numpy as np
+
+    manifest, assets_dir, out = (path.resolve() for path in (manifest, assets_dir, out))
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    blueprint = data.get("blueprint_machine")
+    projector = blueprint and blueprint.get("wall_projector")
+    view_rack = data.get("view_rack")
+    phong_glyphs = data.get("phong_glyphs")
+    walk = data["walk"]
+    if (data["schema"], walk["schema"]) != ("machine-sim.studio-property.v1", "engine-toy.house-walk-v1"):
+        raise ValueError("Expected an enclosed Machine Sim Studio property")
+    assets = json.loads((assets_dir / "assets.json").read_text(encoding="utf-8"))
+    out.mkdir(parents=True, exist_ok=True)
+    if data.get("workbench_panels") == "workbench":
+        shutil.copytree(manifest.parent/"workbench",out/"workbench",dirs_exist_ok=True)
+    if optics := data.get("camera_optics"):
+        _package_camera_optics(optics,out)
+    if heads := data.get("camera_heads"):
+        with (out/"camera-heads.txt").open("w",encoding="utf-8") as target:
+            for head in heads:
+                chip, = (chip for board in head["circuit"]["boards"] for chip in board["chips"])
+                if chip["source"] != "nodus.studio.camera.head":
+                    raise ValueError(f"Camera head {head['board']} has no pose firmware")
+                numbers = " ".join(str(value) for value in (*head["eye"],*head["direction"]))
+                target.write(f'{json.dumps(head["owner"])} {json.dumps(head["board"])} {numbers}\n')
+    shaders = assets_dir / "shaders"
+    vert = _glsl((shaders / "base_material.webgl.studio.vert.glsl").read_text(encoding="utf-8"))
+    # Adapt the vertex transport for instancing. The Phong material, emission,
+    # optical and shadow evaluations stay in the Studio shader.
+    vert = _replace(vert, "void main() {", """layout(location = 8) in mat4 aPlacement;
+layout(location = 12) in int aMotion;
+uniform samplerBuffer uPoseRows;
+void main() {
+    int row = aMotion * 4;
+    mat4 pose = mat4(texelFetch(uPoseRows, row), texelFetch(uPoseRows, row + 1),
+                     texelFetch(uPoseRows, row + 2), texelFetch(uPoseRows, row + 3));
+    mat4 model = pose * aPlacement;
+    vec4 worldPoint = model * vec4(aPos, 1.0);""")
+    vert = vert.replace("uMV  * vec4(aPos, 1.0)", "uMV * worldPoint")
+    vert = vert.replace("mat3(uMV) * aNorm", "mat3(uMV * model) * aNorm")
+    vert = vert.replace("vPosObj     = aPos", "vPosObj     = worldPoint.xyz")
+    vert = vert.replace("uMVP * vec4(aPos, 1.0)", "uMVP * worldPoint")
+    light = data.get("compute_rack", {}).get("light")
+    if light:
+        vert = _replace(vert, "void main() {", """layout(location=14) in int aLightSurface;
+uniform vec3 uLightHull, uLightCenter;
+uniform float uLightHullAmount;
+flat out int vLightSurface;
+out vec3 vLightLocal;
+void main() {""")
+        vert = _replace(vert, "vec4 worldPoint = model * vec4(aPos, 1.0);", """
+    vLightSurface = aLightSurface;
+    vLightLocal = aPos;
+    vec3 hullPoint = aPos;
+    if (aLightSurface == 1) {
+        vec3 fromCenter = aPos - uLightCenter;
+        float angle = atan(fromCenter.y, fromCenter.x);
+        hullPoint = uLightCenter + fromCenter * (1.0 + uLightHullAmount*(0.16*sin(3.0*angle+uLightHull.x)
+                                                    + 0.09*cos(5.0*angle+uLightHull.y)));
+        hullPoint.z += uLightHullAmount*0.007*sin(4.0*angle+uLightHull.z);
+    }
+    vec4 worldPoint = model * vec4(hullPoint, 1.0);""")
+    if phong_glyphs:
+        vert = _replace(vert, "void main() {", """layout(location=13) in int aPhongSegment;
+uniform int uPhongDigits[30];
+uniform int uPhongLedOn;
+void main() {""")
+        vert = _replace(vert, "vMatId      = aMatId;", """vMatId      = aMatId;
+    if (aPhongSegment >= 0 && (uPhongDigits[aPhongSegment/8] & (1 << (aPhongSegment%8))) != 0)
+        vMatId = uPhongLedOn;""")
+    frag = _glsl((shaders / "base_material.webgl.shadow.frag.glsl").read_text(encoding="utf-8"))
+    # The property sun uses the same directional adaptation as
+    # studioPhongDirectionalSource() in studio_phong_lights.js.
+    frag = _replace(frag, "void main() {", "uniform int uStudioSunIndex;\nuniform vec3 uStudioSunDirection;\nvoid main() {")
+    anchor = "        // Spot cone: a light with a direction"
+    frag = _replace(frag, anchor, "        if(i==uStudioSunIndex){L=uStudioSunDirection;"
+                    "Lcol=uLightColor[i]*uLightIntensity[i]*uLightCalibration;}\n" + anchor)
+    if data.get("light_profile_display"):
+        frag = _replace(frag, "void main() {", """uniform float uLightFalloffPower[MAX_LIGHTS];
+uniform int uLightProfileMaterial;
+uniform sampler2D uLightProfileFrame;
+uniform vec3 uLightProfileCenter, uLightProfileRight, uLightProfileUp, uLightProfileNormal;
+vec3 lightProfileEmission(int material) {
+    vec3 delta = vPosObj - uLightProfileCenter;
+    if (material != uLightProfileMaterial || abs(dot(delta,uLightProfileNormal)) > .001)
+        return vec3(0.0);
+    vec2 uv = vec2(.5+dot(delta,uLightProfileRight),.5-dot(delta,uLightProfileUp));
+    if (any(lessThan(uv,vec2(0.0))) || any(greaterThan(uv,vec2(1.0)))) return vec3(0.0);
+    return texture(uLightProfileFrame,uv).rgb;
+}
+void main() {""")
+        frag = _replace(frag, "        vec3  Lcol  =",
+            "        if (uLightFalloffPower[i] != 2.0) atten_r2 = pow(atten_r2, 0.5*uLightFalloffPower[i]);\n"
+            "        vec3  Lcol  =")
+        anchor = "vec3  emit_mix = emit_dir + emit_dif"
+        frag = _replace(frag, anchor, anchor + " + lightProfileEmission(id)")
+    if data.get("map_display", {}).get("roster"):
+        frag = _replace(frag, "void main() {", """uniform int uMonitorMaterial;
+uniform sampler2D uMonitorBlueprint, uMonitorOverlay, uMonitorRoster;
+uniform vec3 uMonitorCenter, uMonitorRight, uMonitorUp, uMonitorNormal;
+uniform vec3 uRosterCenter, uRosterRight, uRosterUp, uRosterNormal;
+uniform vec4 uMonitorCrop;
+uniform vec2 uMonitorInset;
+vec2 displayUv(vec3 center, vec3 right, vec3 up, vec3 normal) {
+    vec3 delta = vPosObj - center;
+    if (abs(dot(delta, normal)) > .001) return vec2(-1.0);
+    return vec2(.5 + dot(delta, right), .5 - dot(delta, up));
+}
+bool onDisplay(vec2 uv) {
+    return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+}
+vec3 monitorEmission(int material) {
+    if (material != uMonitorMaterial) return vec3(0.0);
+    vec2 uv = displayUv(uMonitorCenter, uMonitorRight, uMonitorUp, uMonitorNormal);
+    if (onDisplay(uv)) {
+        uv = (uv-vec2(.5))/uMonitorInset + vec2(.5);
+        if (!onDisplay(uv)) return vec3(.013, .025, .046);
+        uv = uMonitorCrop.xy + uv*uMonitorCrop.zw;
+        vec4 overlay = texture(uMonitorOverlay, uv);
+        return mix(texture(uMonitorBlueprint, uv).rgb, overlay.rgb, overlay.a);
+    }
+    uv = displayUv(uRosterCenter, uRosterRight, uRosterUp, uRosterNormal);
+    return onDisplay(uv) ? texture(uMonitorRoster, uv).rgb : vec3(0.0);
+}
+void main() {""")
+        frag = _replace(frag, "vec3  emit_mix = emit_dir + emit_dif;",
+                        "vec3  emit_mix = emit_dir + emit_dif + monitorEmission(id);")
+    elif data.get("map_display"):
+        frag = _replace(frag, "void main() {", """uniform int uMonitorMaterial;
+uniform sampler2D uMonitorBlueprint;
+uniform sampler2D uMonitorLabel;
+uniform vec3 uMonitorCenter, uMonitorRight, uMonitorUp, uMonitorNormal;
+uniform vec2 uMonitorPlayer;
+vec3 monitorEmission(int material) {
+    vec3 delta = vPosObj - uMonitorCenter;
+    if (material != uMonitorMaterial || abs(dot(delta, uMonitorNormal)) > .001) return vec3(0.0);
+    vec2 uv = vec2(.5 + dot(delta, uMonitorRight), .5 - dot(delta, uMonitorUp));
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    vec2 pixel = uv * vec2(textureSize(uMonitorBlueprint, 0));
+    vec2 offset = pixel - uMonitorPlayer;
+    vec3 color = texture(uMonitorBlueprint, uv).rgb;
+    if (length(offset) < 7.0) color = vec3(.11, .83, 1.0);
+    vec2 label = (offset - vec2(10.0, -15.0)) / vec2(textureSize(uMonitorLabel, 0));
+    if (all(greaterThanEqual(label, vec2(0.0))) && all(lessThanEqual(label, vec2(1.0)))) {
+        color = mix(color * .34, vec3(.86, .97, 1.0), texture(uMonitorLabel, label).r);
+    }
+    return color;
+}
+void main() {""")
+        frag = _replace(frag, "vec3  emit_mix = emit_dir + emit_dif;",
+                        "vec3  emit_mix = emit_dir + emit_dif + monitorEmission(id);")
+    if data.get("hdr_monitors"):
+        frag = _replace(frag, "void main() {", """uniform int uRackMonitorMaterial;
+uniform sampler2D uRackLinearFrame, uRackHdrFrame;
+uniform vec3 uRackLinearCenter, uRackLinearRight, uRackLinearUp, uRackLinearNormal;
+uniform vec3 uRackHdrCenter, uRackHdrRight, uRackHdrUp, uRackHdrNormal;
+vec3 rackImage(sampler2D frame, vec3 center, vec3 right, vec3 up, vec3 normal) {
+    vec3 delta = vPosObj - center;
+    vec2 uv = vec2(.5 + dot(delta, right), .5 - dot(delta, up));
+    if (abs(dot(delta, normal)) > .001 || any(lessThan(uv, vec2(0.0))) ||
+        any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    return texture(frame, uv).rgb;
+}
+vec3 rackMonitorEmission(int material) {
+    if (material != uRackMonitorMaterial) return vec3(0.0);
+    return rackImage(uRackLinearFrame, uRackLinearCenter, uRackLinearRight, uRackLinearUp, uRackLinearNormal) +
+           rackImage(uRackHdrFrame, uRackHdrCenter, uRackHdrRight, uRackHdrUp, uRackHdrNormal);
+}
+void main() {""")
+        anchor = "vec3  emit_mix = emit_dir + emit_dif"
+        # Avoid feeding the preceding capture back into the sensor through the displays.
+        rack_emission = "rackMonitorEmission(id)"
+        if view_rack:
+            rack_emission = "(uCapturePass == 0 ? rackMonitorEmission(id) : vec3(0.0))"
+        frag = _replace(frag, anchor, anchor + " + " + rack_emission)
+    if blueprint:
+        frag = _replace(frag, "void main() {", """uniform int uBlueprintMaterial;
+uniform sampler2D uBlueprintFrame;
+uniform vec3 uBlueprintCenter, uBlueprintRight, uBlueprintUp, uBlueprintNormal;
+vec3 blueprintEmission(int material) {
+    vec3 delta = vPosObj - uBlueprintCenter;
+    if (material != uBlueprintMaterial || abs(dot(delta, uBlueprintNormal)) > .002) return vec3(0.0);
+    vec2 uv = vec2(.5 + dot(delta, uBlueprintRight), .5 - dot(delta, uBlueprintUp));
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    return texture(uBlueprintFrame, uv).rgb;
+}
+void main() {""")
+        anchor = "vec3  emit_mix = emit_dir + emit_dif"
+        frag = _replace(frag, anchor, anchor + " + blueprintEmission(id)")
+    if projector:
+        frag = _replace(frag, "void main() {", """uniform sampler2D uWallFrame;
+vec3 wallProjectionColor() {
+    vec4 clip = uShadowMatrices[1] * vec4(vPosObj, 1.0);
+    if (clip.w <= 0.0 || abs(clip.z) >= clip.w) return vec3(0.0);
+    vec2 uv = .5 + .5 * (clip.xy / clip.w) * vec2(1.0, -1.0);
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    return texture(uWallFrame, uv).rgb;
+}
+void main() {""")
+        frag = _replace(frag, "        float NdotL =", "        if (i == 1) Lcol *= wallProjectionColor();\n        float NdotL =")
+        frag = _replace(frag, "        visibility = light_shadow_visibility(i, N, L);",
+            "        visibility = light_shadow_visibility(i, N, L);\n"
+            "        if (i == 1) visibility = clamp((visibility - .18) / .82, 0.0, 1.0);")
+    if view_rack:
+        # The native Camera uses the Studio depth comparison and 110-degree
+        # point-light faces from the persistent WebGL exposure lane.
+        frag = _replace(frag, "void main() {", """uniform int uCapturePass, uCaptureCount, uCaptureFixedCount;
+uniform bool uCapturePointShadows;
+uniform sampler2DArray uCaptureFixedMaps, uCapturePointMaps;
+uniform mat4 uCaptureShadowMatrices[2];
+uniform vec2 uCaptureShadowPlanes;
+uniform vec2 uCaptureShadowTexel;
+uniform sampler2DArray uLivePointShadowMaps;
+uniform int uLiveFirstPoint;
+uniform vec3 uLiveLightPosition[100];
+uniform vec2 uLiveShadowPlanes;
+uniform float uLiveShadowTexel;
+uniform float uPanelShadowRadius = 1.0;
+float studioCompareDepth(sampler2DArray atlas, vec2 uv, int layer, float depth, float bias,
+                         float texel, vec2 planes) {
+    float visible = 0.0;
+    for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+        float sampleDepth = texture(atlas, vec3(uv + vec2(x,y)*texel*uPanelShadowRadius, layer)).r;
+        if (planes.x > 0.0) sampleDepth = planes.x*planes.y/(planes.y-sampleDepth*(planes.y-planes.x));
+        visible += depth-bias <= sampleDepth ? 1.0 : 0.0;
+    }
+    return visible/9.0;
+}
+float studioPointVisibility(sampler2DArray atlas, vec3 N, vec3 L, vec3 light,
+                            int layer, vec2 planes, float texel) {
+    vec3 ray = vPosObj - light;
+    vec3 magnitude = abs(ray);
+    float distance = max(max(magnitude.x, magnitude.y), magnitude.z);
+    if (distance <= planes.x || distance >= planes.y) return 1.0;
+    vec3 forward;
+    if (magnitude.x >= max(magnitude.y, magnitude.z)) {
+        forward = vec3(sign(ray.x), 0, 0);
+        layer += ray.x >= 0.0 ? 0 : 1;
+    } else if (magnitude.y >= magnitude.z) {
+        forward = vec3(0, sign(ray.y), 0);
+        layer += ray.y >= 0.0 ? 2 : 3;
+    } else {
+        forward = vec3(0, 0, sign(ray.z));
+        layer += ray.z >= 0.0 ? 4 : 5;
+    }
+    vec3 up = abs(forward.y) > .5 ? vec3(0,0,1) : vec3(0,1,0);
+    vec3 side = cross(up,-forward);
+    vec3 vertical = cross(-forward,side);
+    vec2 uv = .5 + vec2(dot(ray,side),dot(ray,vertical)) * (.5 * .7002075382 / distance);
+    float bias = mix(.0015,.0045,1.0-max(dot(N,L),0.0));
+    return studioCompareDepth(atlas,uv,layer,distance,bias,texel,planes);
+}
+float captureVisibility(int light, vec3 N, vec3 L) {
+    if (light >= uCaptureFixedCount) {
+        if (!uCapturePointShadows) return 1.0;
+        return studioPointVisibility(uCapturePointMaps,N,L,uLiveLightPosition[light],6*(light-uCaptureFixedCount),
+                                     uCaptureShadowPlanes,uCaptureShadowTexel.y);
+    }
+    vec4 clip = uCaptureShadowMatrices[light] * vec4(vPosObj,1.0);
+    if (clip.w <= 0.0) return 1.0;
+    vec3 projected = .5 + .5 * clip.xyz / clip.w;
+    if (any(lessThanEqual(projected,vec3(0))) || any(greaterThanEqual(projected,vec3(1)))) return 1.0;
+    float bias = mix(.00025,.00065,1.0-max(dot(N,L),0.0));
+    return studioCompareDepth(uCaptureFixedMaps,projected.xy,light,projected.z,bias,
+                              uCaptureShadowTexel.x,vec2(0));
+}
+void main() {""")
+        frag = _replace(frag, "    for (int i = 0; i < n; ++i) {",
+            "    for (int i = 0; i < n; ++i) {\n        if (uCapturePass < 0 || "
+            "(uCapturePass > 0 && (i+1 < uCapturePass || i+1 >= uCapturePass+uCaptureCount))) continue;")
+        anchor = "        bool diffuse_sample = true;"
+        frag = _replace(frag, anchor, "        if (uCapturePass > 0) visibility = captureVisibility(i,N,L);\n"
+            "        bool livePoint = uCapturePass == 0 && uLiveFirstPoint > 0 && i >= uLiveFirstPoint;\n"
+            "        if (livePoint) visibility = studioPointVisibility(uLivePointShadowMaps,N,L,uLiveLightPosition[i],\n"
+            "            6*(i-uLiveFirstPoint),uLiveShadowPlanes,uLiveShadowTexel);\n"
+            "        float body_visibility = (uCapturePass > 0 || livePoint) ? visibility : 1.0;\n" + anchor)
+        for term in ("tr_acc += Lcol", "sss_acc += Lcol", "remit_acc += Lcol"):
+            frag = _replace(frag, term, term + " * body_visibility")
+        frag = _replace(frag, "    float emit_lum =", "    if (uCapturePass > 0) emit_mix = vec3(0.0);\n    float emit_lum =")
+        frag = _replace(frag, "if (uThermalEmission && vGroupId > 0)", "if (uCapturePass <= 0 && uThermalEmission && vGroupId > 0)")
+        frag = _replace(frag, "scatter_mask * 0.025", "(uCapturePass <= 0 ? scatter_mask * 0.025 : 0.0)")
+    if light:
+        frag = _replace(frag, "void main() {", """flat in int vLightSurface;
+in vec3 vLightLocal;
+uniform vec3 uLightCenter;
+uniform float uLightRadius;
+uniform float uLightTemperature[48];
+float lightTemperature() {
+    vec3 delta = vLightLocal-uLightCenter;
+    float a = 16.0 * fract(atan(delta.y,delta.x)/6.28318530718 + 1.0);
+    float r = 2.0 * clamp(length(delta)/max(.001,uLightRadius), 0.0, 1.0);
+    int i = int(a), j = (i+1)%16, b = min(int(r),1);
+    float inner = mix(uLightTemperature[b*16+i], uLightTemperature[b*16+j], fract(a));
+    float outer = mix(uLightTemperature[(b+1)*16+i], uLightTemperature[(b+1)*16+j], fract(a));
+    return mix(inner, outer, r-float(b));
+}
+void main() {""")
+        gate = " && uCapturePass <= 0" if view_rack else ""
+        anchor = "    float emit_lum ="
+        frag = _replace(frag, anchor, "    if (vLightSurface == 1" + gate + ") emit_mix += thermal_emission(lightTemperature());\n" + anchor)
+        anchor = "    float metallic = mat_metallic (id);"
+        frag = _replace(frag, anchor, "    if (vLightSurface == 2) albedo *= vec3(.78, .91, 1.0);\n" + anchor)
+        frag = _replace(frag, "    float alpha = opacity;", "    if (vLightSurface == 2) opacity = max(opacity, .07);\n    float alpha = opacity;")
+    (out / "studio.vert.glsl").write_text(vert, encoding="utf-8")
+    (out / "studio.frag.glsl").write_text(frag, encoding="utf-8")
+
+    def add(tag, *values):
+        lines.append(" ".join((tag, *(str(v) for v in values))))
+
+    def quoted(value):
+        return json.dumps(str(value), ensure_ascii=False)
+
+    lines = ["nodus.machine-studio-property.v1"]
+    if data.get("map_machine"):
+        if map_origin is None or map_product is None:
+            raise ValueError("The placed map machine requires its compiled house origin and table product")
+        _package_map_machine(data, out, map_origin, map_product, add, quoted)
+        _package_tone_tables(data, out, tone_table, add, quoted)
+        if programmer := data.get("chip_programmer"):
+            canvas = programmer["canvas"]
+            if Path(canvas).name != canvas:
+                raise ValueError(f"Invalid programmer canvas path {canvas}")
+            shutil.copyfile(manifest.parent / canvas, out / canvas)
+            add("map_programmer", quoted(programmer["board"]), quoted(canvas), quoted(programmer["prefix"]),
+                programmer["capacity"], programmer["loan_ticks"], programmer["port"], programmer["host_id"],
+                int(programmer["adopt"]))
+            notebooks = [programmer["notebook"]] if programmer.get("notebook") else []
+            for notebook in [*notebooks, *programmer.get("board_notebooks", ())]:
+                paths = [Path(notebook[key]) for key in ("source", "request", "contract")]
+                socket = [Path(notebook[key]) for key in ("socket_table","socket_class")] if "socket_table" in notebook else []
+                for path in [*paths,*socket]:
+                    if path.is_absolute() or ".." in path.parts:
+                        raise ValueError(f"Invalid workbench notebook path {path}")
+                    target = out / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(manifest.parent / path, target)
+                package = [quoted(path.as_posix()) for path in paths]
+                if "board" in notebook:
+                    add("map_programmer_board_notebook",quoted(notebook["label"]),quoted(notebook["board"]),*package)
+                    if socket:
+                        add("map_socketed_board",quoted(notebook["board"]),quoted(socket[0].as_posix()))
+                else:
+                    add("map_programmer_notebook",*package)
+        if order := data.get("fabricator_panel_order"):
+            paths = [Path(order[key]) for key in ("class", "descriptor", "manifest")]
+            for path in paths:
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid Fabricator Server package path {path}")
+                target = out / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(manifest.parent / path, target)
+            add("map_panel_order", quoted(order["board"]), *(quoted(path.as_posix()) for path in paths))
+        for motion in data.get("sheet_motion", ()):
+            jobs = motion.get("jobs", ())
+            phases = [phase for job in jobs for phase in job["phases"]] if jobs else motion["phases"]
+            paths = [motion["class"], motion["descriptor"], *(phase["file"] for phase in phases)]
+            for name in paths:
+                path = Path(name)
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid sheet motion package path {name}")
+                target = out / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(manifest.parent / path, target)
+            board = quoted(motion["board"])
+            add("map_sheet_motion", board, quoted(motion["class"]), quoted(motion["descriptor"]),
+                quoted(motion["source"]), motion["stock"], motion.get("filament",0))
+            if jobs:
+                for i,job in enumerate(jobs):
+                    add("map_sheet_job", board, i, quoted(job["name"]), quoted(job["label"]),
+                        job["stock"], job.get("filament",0))
+                    for phase in job["phases"]:
+                        add("map_sheet_phase", board, quoted(phase["name"]), quoted(phase["file"]),
+                            phase["duration"], len(phase["origin"]), *phase["origin"], i)
+            else:
+                for phase in phases:
+                    add("map_sheet_phase", board, quoted(phase["name"]), quoted(phase["file"]),
+                        phase["duration"], len(phase["origin"]), *phase["origin"])
+        _package_rest_routes(data, out, rest_route, add, quoted)
+        if blueprint:
+            link = blueprint["fiber"]
+            if (link["transport"] != "nodus-fifo" or not link["duplex"] or
+                not link["from"].startswith(blueprint["board"].rsplit("/", 1)[0] + "/") or
+                not link["to"].startswith(data["map_machine"]["board"].rsplit("/", 1)[0] + "/")):
+                raise ValueError("Blueprint fiber must connect the actual Blueprint and Walk / Collide machines")
+            add("map_blueprint", quoted(blueprint["board"]), quoted(data["living_map"]["identity"]))
+            if projector:
+                if (projector["format"] != "DVI-D" or
+                    not projector["from"].startswith(blueprint["board"].removesuffix(".main") + ".dvi.") or
+                    not projector["to"].startswith(projector["board"].removesuffix(".input") + ".dvi.")):
+                    raise ValueError("DVI-D must connect the Blueprint board to the placed ceiling projector")
+                add("map_blueprint_video", quoted(projector["board"]))
+        if (walking := data.get("walk_machine")) and not standalone_walk:
+            card, = walking["circuit"]["boards"]
+            chip, = (chip for chip in card["chips"] if chip["name"] == "walk")
+            add("map_walk_board", quoted(walking["board"]), quoted(chip["source"]))
+        if view_rack:
+            boards = (blueprint["board"], data["walk_machine"]["board"], view_rack["camera"], view_rack["geometry-filter"])
+            desk, walk_box, camera, filter_box = (board.rsplit("/", 1)[0]+"/" for board in boards)
+            fiber = {x["jacket"].split("/")[-1]: x for x in data["fiber_backbone"]}
+            for line, tx, rx in (("geometry_bounds",desk,filter_box), ("geometry_pose",walk_box,filter_box),
+                                 ("camera_view",camera,filter_box), ("camera_plan",filter_box,camera),
+                                 ("camera_backup",desk,camera), ("walk_override",filter_box,walk_box)):
+                link = fiber[line]
+                if (link["transport"] != "nodus-fifo" or not link["from"].startswith(tx) or
+                        not link["to"].startswith(rx)):
+                    raise ValueError(f"Incorrect resident rack optical link {line}")
+            add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
+        if rack := data.get("compute_rack"):
+            _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()))
+            if light:
+                thermal = light["thermal"]
+                if tuple(thermal["outputs"]) != ("temperature_next",):
+                    raise ValueError("Light thermal output contract changed")
+                products = [thermal]
+                if panel := rack.get("light_panel"):
+                    products.append(panel["servo"])
+                for product in products:
+                    path = Path(product["library"])
+                    source = manifest.parent / path
+                    target = out / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if source.resolve() != target.resolve():
+                        shutil.copy2(source, target)
+                add("map_compute_light", quoted(light["card"]), quoted(light["ip"]), light["loopback"],
+                    light["map_seed"], quoted(thermal["library"]), quoted(thermal["entry"]), *thermal["inputs"])
+            if phong_glyphs:
+                link, = (fiber for fiber in data["fiber_backbone"] if fiber["jacket"].endswith("/phong_view"))
+                if (not link["from"].startswith(camera) or link["transport"] != "nodus-fifo" or
+                    not any(link["to"] == board.removesuffix(".main")+".view.flange" for board in rack["boards"])):
+                    raise ValueError("The Camera fiber must terminate on the placed Phong renderer")
+                add("map_compute_phong_glyphs", *phong_glyphs)
+        _package_table_modes(data, add, quoted)
+    physics = data["native_physics"]
+    if physics["abi"] != "f64-input-output-arrays":
+        raise ValueError("Unsupported compiled world physics ABI")
+    library = manifest.parent / physics["library"]
+    if library.parent != out:
+        shutil.copyfile(library, out / library.name)
+    add("physics", quoted(library.name), quoted(physics["entry"]))
+    for name in physics["inputs"]:
+        add("input", name, physics["defaults"].get(name, 0))
+    for name in physics["outputs"]:
+        add("output", name)
+
+    surfaces = [surface for room in walk["floor_surfaces"].values() for surface in room]
+    surface_parts = {s["part"] for s in surfaces}
+    for link in walk["connections"]:
+        if link["kind"] == "stair":
+            surfaces.extend(link["treads"])
+            surface_parts.update(s["part"] for s in link["treads"])
+            surface_parts.update(link["risers"])
+    for surface in surfaces:
+        polygon = surface["polygon_m"]
+        add("surface", *polygon[0], *polygon[1], *polygon[-1])
+
+    owners = {}
+    service_pointer_poses = {}
+    next_pose = 1  # pose 0 is the identity for every static object
+    for link in walk["connections"]:
+        door = link.get("door")
+        if not door:
+            continue
+        track = door.get("track")
+        initial, opened = (door["openness"], 1) if track else (door["current_deg"], door["limits_deg"][1])
+        add("door", quoted(link["id"]), *link["threshold_m"], link["clear_width_m"],
+            initial, opened, int(door.get("lock", {}).get("locked", False)))
+        if track:
+            add("track", next_pose, len(door["panels"]), len(track))
+            for row in track:
+                add("sample", *(value for hinge in row for value in hinge))
+            for members in door["panels"]:
+                owners.update(dict.fromkeys(members, next_pose))
+                next_pose += 1
+        else:
+            add("hinge", next_pose, *door["axis"], *door["hinge_m"])
+            owners.update(dict.fromkeys([door["part"], *door["members"]], next_pose))
+            next_pose += 1
+    for door in data.get("cabinet_doors", ()):
+        right, up, normal = door["axes"]
+        add("door",quoted(door["name"]),*door["center"],door["width_m"],door["initial_deg"],door["open_deg"],0)
+        add("hinge",next_pose,*(-value for value in up),*door["hinge"])
+        add("cabinet_leaf",*right,*up,*normal,door["height_m"])
+        owners.update(dict.fromkeys(door["members"],next_pose))
+        next_pose += 1
+    chassis_poses = []
+    shifted_controls = {}
+    retrofit_controls = {}
+    if data.get("map_machine"):
+        from .abstract_ui_tools import InventoryItem
+
+        items = data.get("inventory_parts", ())
+        indexes = {entry["part"]: index for index, entry in enumerate(items)}
+        part_poses = []
+        if workbench := data.get("inventory_workbench"):
+            add("inventory_workbench", *workbench)
+        if notebook := data.get("workbench_notebook"):
+            add("workbench_notebook", *notebook)
+        if circuit := data.get("workbench_circuit"):
+            add("workbench_circuit", *circuit["position"])
+            for part in circuit["types"]:
+                add("circuit_part",quoted(part["key"]),quoted(part["label"]),quoted(part["value"]),*part["size"])
+                for pad,x,y in part["pads"]:
+                    add("circuit_pad",quoted(pad),x,y)
+            for line in circuit["source"].splitlines():
+                add("circuit_seed",quoted(line))
+        if sketchbook := data.get("workbench_panel_sketchbook"):
+            add("panel_sketchbook",*sketchbook["position"],quoted(sketchbook["machine"]),quoted(sketchbook["label"]))
+            for identity,offset in sketchbook["offsets"].items():
+                add("panel_offset",quoted(identity),*offset)
+            for face in sketchbook["faces"]:
+                add("panel_drawing",quoted(face["name"]),*(v for xy in face["outline"] for v in xy))
+                for window in face["windows"]:
+                    add("panel_window",*(v for xy in window for v in xy))
+                for hole in face["holes"]:
+                    add("panel_hole",*hole)
+                for fitting in face["fittings"]:
+                    add("panel_fitting",quoted(fitting["id"]),quoted(fitting["label"]),*fitting["center"],
+                        *fitting["half"],int(fitting["round"]))
+        for index, entry in enumerate(items):
+            part_poses.append(next_pose)
+            item = InventoryItem(identity=f"held:{entry['part']}", entity=entry["part"],
+                                 name=entry["label"], is_tool=entry["tool"])
+            add("inventory_part", quoted(item.entity), quoted(item.name), next_pose, int(item.is_tool),
+                *entry["position"], *entry["normal"], entry["radius"],
+                int(entry.get("requires_tool", not item.is_tool)), int(entry.get("lead", False)),
+                quoted(entry.get("power_target", "")))
+            for grip in entry.get("grips", ()):
+                add("inventory_grip", index, *grip["position"], *grip["normal"], grip["radius"])
+            if entry.get("workpiece"):
+                add("inventory_workpiece", index, *entry["rest_origin"])
+            if entry.get("output_item") and entry.get("programmer_socket"):
+                add("inventory_programmer_socket",index,entry["programmer_socket"],indexes[entry["pickup_bin"]])
+            elif entry.get("output_item"):
+                add("inventory_output_item",index,indexes[entry["pickup_bin"]],quoted(entry["fabrication_key"]))
+                if entry.get("print_template"):
+                    add("inventory_print_template",index)
+                if producer := entry.get("output_producer"):
+                    add("inventory_output_producer",index,quoted(producer),quoted(entry.get("output_recipe", "")))
+            if entry.get("chassis"):
+                chassis_poses.append((index,next_pose,entry["members"]))
+                add("inventory_chassis", index, *entry["rest_origin"], *entry["target_half"],
+                    *(indexes[part] for part in entry["release"]))
+            else:
+                owners.update(dict.fromkeys(entry["members"], next_pose))
+                if parent := entry.get("bench_parent"):
+                    add("inventory_service", index, indexes[parent], int(entry.get("cover", False)),
+                        *(indexes[part] for part in entry.get("release", ())))
+                if board := entry.get("chip_board"):
+                    add("inventory_chip_seat",index,indexes[entry["panel_cover"]],quoted(board),quoted(entry["machine_owner"]))
+                elif cover := entry.get("panel_cover"):
+                    add("inventory_panel_board",index,indexes[cover],quoted(entry["fabrication_key"]),
+                        quoted(entry["machine_owner"]),int(entry.get("rear_board",False)))
+            if entry.get("output_bin"):
+                add("inventory_output_bin",index)
+                if socket := entry.get("programmer_socket"):
+                    add("inventory_programmer_socket",index,socket)
+            next_pose += 1
+        if office := data.get("office_stock"):
+            add("office_stock",indexes[office["mail"]],*office["position"])
+            for entry in office["entries"]:
+                add("stock_entry",indexes[entry["chassis"]],*(quoted(entry[key])
+                    for key in ("key","description","typical","bin")))
+        for index,entry in enumerate(items):
+            if booklet := entry.get("booklet"):
+                owners.update(dict.fromkeys(booklet["members"],next_pose))
+                add("inventory_case_booklet",index,next_pose,quoted(booklet["machine"]),
+                    *booklet["position"],*booklet["pivot"],*booklet["right"],*booklet["up"],
+                    *booklet["normal"],*booklet["half"])
+                next_pose += 1
+            if entry.get("plate_mount"):
+                add("inventory_plate_mount",index)
+            if plate := entry.get("pcb_plate"):
+                add("inventory_pcb_plate",index,indexes[plate])
+            if option := entry.get("mount_variant"):
+                add("inventory_mount_variant",index,indexes[option["plate"]],next_pose,quoted(option["key"]))
+                owners.update(dict.fromkeys(option["members"],next_pose))
+                next_pose += 1
+            for fitting in entry.get("fittings",()):
+                add("inventory_shift_fitting",index,next_pose,*fitting["offset"],quoted(fitting.get("name","")),
+                    int(fitting.get("requires_revised_plate",False)))
+                owners.update(dict.fromkeys(fitting["members"],next_pose))
+                shifted_controls.update(dict.fromkeys(fitting["members"],next_pose))
+                next_pose += 1
+            for route in entry.get("harness_variants",()):
+                revised = set(route["revised"])
+                add("inventory_harness_variant",index,next_pose,
+                    *(value for plate in route["plates"] for value in (indexes[plate],int(plate in revised))))
+                if model := route.get("model"):
+                    add("inventory_harness_model",index,quoted(model))
+                    owners[model] = next_pose
+                for grip in route["grips"]:
+                    add("inventory_harness_grip",index,*grip["position"],*grip["normal"],grip["radius"])
+                owners.update(dict.fromkeys(route["members"],next_pose))
+                next_pose += 1
+        for index, entry in enumerate(items):
+            if mount := entry.get("knob_mount"):
+                if mount.get("requires_revised_plate"):
+                    retrofit_controls[entry["part"]] = index
+                original = part_poses[index]
+                fitting = shifted_controls.get(entry["part"],0)
+                owners[entry["part"]] = original
+                shaft,cap = next_pose,next_pose+1
+                owners[mount["shaft"]],owners[mount["print"]] = shaft,cap
+                next_pose += 2
+                pointer = 0
+                if mount["pointer"]:
+                    pointer = next_pose
+                    owners[mount["pointer"]] = pointer
+                    service_pointer_poses[mount["pointer"]] = pointer
+                    next_pose += 1
+                add("inventory_knob_mount",index,indexes[mount["board"]],indexes.get(mount["plate"],-1),
+                    shaft,cap,pointer,fitting,mount["seat_depth"],quoted(mount["revision"]),
+                    int(mount.get("requires_revised_plate",False)))
+    for binder in data.get("rack_binders", ()):
+        right, up, normal = binder["axes"]
+        centre = [p+n*binder["half"][2] for p,n in zip(binder["position"], normal, strict=True)]
+        add("rack_binder", quoted(binder["rack"]), owners.get(binder["part"], 0),
+            *centre, *right, *up, *normal, *binder["half"][:2])
+        add("rack_manual_title",quoted(binder.get("title",binder["rack"])))
+        for machine in binder.get("machines", ()):
+            add("rack_manual_machine",quoted(machine["identity"]),quoted(machine["label"]))
+        for finding in binder.get("inspection", ()):
+            add("rack_inspection", quoted(finding["owner"]), quoted(finding["part"]), quoted(finding["issue"]))
+    if monitor := data.get("map_display"):
+        if parts := monitor.get("knob_parts"):
+            for part in parts:
+                owners[part] = next_pose
+            add("monitor_knob_pose", next_pose)
+            next_pose += 1
+    for regions in data.get("faceplates", {}).values():
+        for control in regions:
+            if pointer := control.get("pointer"):
+                pose = service_pointer_poses.get(pointer)
+                if pose is None:
+                    pose = owners[pointer] = next_pose
+                    next_pose += 1
+                add("light_panel_pose",pose,quoted(control["action"]),*control["center"],*control["normal"])
+    if tone_table:
+        for segment in data.get("tone_segments", ()):
+            part = segment["part"]
+            owners[part] = next_pose
+            add("tone_segment", next_pose, quoted(part.rsplit("/", 1)[0]), segment["slot"], segment["segment"])
+            next_pose += 1
+    chassis_base_poses = set()
+    for index,pose,members in chassis_poses:
+        poses = sorted({owners.setdefault(part,pose) for part in members})
+        if pose in poses:
+            chassis_base_poses.add(pose)
+        add("inventory_chassis_poses",index,*poses)
+    add("poses", next_pose)
+
+    boxes = walk["collision_boxes"]
+    for box in boxes:
+        add("box", owners.get(box["part"], 0), int(box["part"] in surface_parts),
+            *box["center_m"], *box["half_extent_m"], *(x for axis in box["axes"] for x in axis),
+            box.get("walk_radius_scale", 1), int(box.get("walk_support", True)))
+    lot = walk["site"]["lot_m"]
+    add("minimum", min(p[0] for p in lot), min(s["polygon_m"][0][1] for s in surfaces) - .30,
+        min(p[1] for p in lot))
+    add("maximum", max(p[0] for p in lot),
+        max(b["center_m"][1] + sum(abs(a[1]) * r for a, r in zip(b["axes"], b["half_extent_m"]))
+            for b in boxes) + 3, max(p[1] for p in lot))
+    camera = walk["camera"]["first_person"]
+    add("camera", *camera["eye_m"], *camera["target_m"], camera["fov_degrees"], camera["eye_height_m"])
+    rates = assets["studioPlayer"]["control_policy"]
+    add("controls", 2.1, rates["run_multiplier"], 3.6, rates["look_sensitivity"])
+
+    add("sun", *data["sun"]["direction"], *data["sun"]["color_linear"])
+    material_ids = assets["material_index"]
+    if phong_glyphs:
+        add("phong_led", material_ids["rack_led_blue"])
+    if screen := data.get("light_profile_display"):
+        add("light_profile_display", material_ids["display_screen"], *screen["pixels"], *screen["center"],
+            *screen["right"], *screen["up"], *screen["normal"])
+    for layer, monitor in data.get("hdr_monitors", {}).items():
+        add("hdr_monitor", layer, material_ids["display_screen"], *monitor["pixels"], *monitor["center"],
+            *monitor["right"], *monitor["up"], *monitor["normal"])
+    if blueprint:
+        monitor = blueprint["screen"]
+        add("blueprint_screen", material_ids["display_screen"], *monitor["pixels"], *monitor["center"],
+            *monitor["right"], *monitor["up"], *monitor["normal"])
+        for item in blueprint["controls"]:
+            add("blueprint_control", item["action"], *item["center"], *item["half"])
+        if projector:
+            add("wall_projector", *projector["pixels"], *projector["lens"], *projector["target"], *projector["half"])
+        src_library = manifest.parent / "blueprint-library"
+        library = out / "blueprint-library"
+        if src_library != library:
+            shutil.copytree(src_library, library, dirs_exist_ok=True)
+            shutil.copy2(manifest.parent / "blueprint-projection.bmp", out / "blueprint-projection.bmp")
+        (out / "fiber-backbone.json").write_text(json.dumps(data["fiber_backbone"], indent=2), encoding="utf-8")
+        cards = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
+        with (library / "cards.txt").open("w", encoding="utf-8", newline="\n") as stream:
+            for card in cards:
+                bounds = " x ".join(f"{value:g}" for value in card["bounds_m"])
+                details = [f"{card['parts']} parts   |   Bounds {bounds} m"]
+                if card["ports"]:
+                    details.append("Ports: " + ", ".join(card["ports"]))
+                materials = sorted(card["materials"], key=card["materials"].get, reverse=True)[:6]
+                details.append("Materials: " + ", ".join(materials))
+                for circuit in card["circuits"]:
+                    for board in circuit["boards"]:
+                        status = ("layout unavailable" if "layout_error" in board else
+                                  f"{board['unrouted']} unrouted")
+                        details.append(f"{board['board']}: {', '.join(board['chips'])}   ({status})")
+                values = [card["title"], card["identity"], card["room"], card["drawing"], *details]
+                stream.write(" ".join(quoted(value) for value in values) + "\n")
+    for owner, regions in data.get("faceplates", {}).items():
+        for control in regions:
+            if control["role"] != "control":
+                continue
+            add("face_control", quoted(owner), quoted(control["id"]), quoted(control["label"]),
+                quoted(control.get("machine", "")), quoted(control.get("action", "")), int(control["drag"]),
+                *control["center"], *control["right"], *control["up"], *control["normal"], *control["half"],
+                int(control.get("rear", False)), *control["face_center"], *control["face_half"],
+                int(bool(control.get("control_positions"))),shifted_controls.get(control["id"],0),
+                retrofit_controls.get(control["id"],-1))
+    write_faceplate_cache(data,out/"faceplates.json")
+    if monitor := data.get("map_display"):
+        add("monitor", material_ids["display_screen"], *monitor["pixels"], *monitor["center"],
+            *monitor["right"], *monitor["up"], *monitor["normal"])
+        for level in monitor["levels"]:
+            add("monitor_level", *level)
+        if roster := monitor.get("roster"):
+            add("monitor_roster", *roster["pixels"], *roster["center"], *roster["right"], *roster["up"], *roster["normal"])
+            for control in monitor["controls"]:
+                add("monitor_control", control["action"], *control["center"], *control["half"])
+        names = ("map-screen.bmp",) if roster else ("map-screen.bmp", "map-player.bmp")
+        for name in names:
+            if manifest.parent != out:
+                shutil.copy2(manifest.parent / name, out / name)
+    for name, table in assets["materials"].items():
+        np.asarray(table["data"], dtype="<f4").tofile(out / f"{name}.f32")
+        add("material", name, len(table["data"]))
+    pbr = assets["materials"]["pbr"]
+    geometry = manifest.with_name("studio-property.f32")
+    coordinates = np.memmap(geometry, mode="r", dtype="<f4")
+    if coordinates.size != data["float_count"]:
+        raise ValueError("Incomplete Studio property geometry")
+    _package_emissive_lights(data["placements"], coordinates, assets, add)
+    # One geometry range per shape, with each authored placement in a separate
+    # instance record. The SDL shell uploads each range exactly once.
+    shapes = {}
+    bounds = []
+    visibility_layout = []
+    visibility_groups = {}
+    visibility_members = []
+    occluders = []
+    vertex_count = 0
+    resident = data.get("resident", {}).get("placement")
+    sheet_meshes = {item["sheet_mesh"]["part"]:item["sheet_mesh"]
+                    for item in data.get("inventory_parts",()) if "sheet_mesh" in item}
+    mounted_models = set(data.get("mounted_mesh_models",data.get("mounted_pcb_models",())))
+    with (out / "geometry.f32").open("wb") as geometry_out:
+        def mesh_range(offset, count, *, reservation=0, owner=None):
+            nonlocal vertex_count
+            if offset < 0 or count <= 0 or count % 9 or offset + 2 * count > coordinates.size:
+                raise ValueError("Invalid Studio mesh range")
+            key = offset, count, owner
+            if key not in shapes:
+                positions = coordinates[offset:offset + count].reshape(-1, 3)
+                vertices = np.empty((count // 3, 6), dtype="<f4")
+                vertices[:, :3] = positions
+                vertices[:, 3:] = coordinates[offset + count:offset + 2 * count].reshape(-1, 3)
+                vertices.tofile(geometry_out)
+                if reservation:
+                    if reservation < len(vertices) or reservation % 3:
+                        raise ValueError("Sheet mesh does not fit its cutter tray")
+                    np.zeros((reservation-len(vertices),6),dtype="<f4").tofile(geometry_out)
+                low, high = positions.min(axis=0), positions.max(axis=0)
+                shapes[key] = vertex_count, positions.mean(axis=0), (low+high)*.5, (high-low)*.5
+                vertex_count += reservation or len(vertices)
+            return shapes[key]
+
+        for offset, count, name, part, axes, translation, *readout in data["placements"]:
+            if resident and part == resident:
+                continue
+            sheet = sheet_meshes.get(part)
+            pcb_room = (3 << (count//9).bit_length()) if part in mounted_models else 0
+            if sheet:
+                first,center,mid,half = mesh_range(offset,count,reservation=sheet["capacity"],owner=part)
+            elif pcb_room:
+                first,center,mid,half = mesh_range(offset,count,reservation=pcb_room,owner=(part,name,False))
+            else:
+                first,center,mid,half = mesh_range(offset,count)
+            detail = readout[2] if len(readout) > 2 else None
+            material = material_ids[name]
+            base = material * pbr["floats_per_record"]
+            transmission, opacity = pbr["data"][base + 5], pbr["data"][base + 7]
+            opaque = opacity >= .999 and transmission <= 0
+            add("instance", first, count // 3, material, owners.get(part, 0),
+                int(opaque), *center, *translation,
+                *(value for axis in axes for value in axis), *readout[:2])
+            if sheet:
+                positions = coordinates[offset:offset + count].reshape(-1,3) @ np.asarray(sheet["axes"]).T
+                add("sheet_mesh", owners[part], first, sheet["capacity"],
+                    *(value for axis in sheet["axes"] for value in axis),
+                    *positions.min(axis=0), *positions.max(axis=0))
+            if pcb_room:
+                add("mounted_mesh",owners[part],quoted(name),0,first,pcb_room)
+            if detail:
+                dense_offset,dense_count = detail
+                dense_room = (3 << (dense_count//9).bit_length()) if pcb_room else 0
+                dense_first,_,dense_mid,dense_half = mesh_range(
+                    *detail,reservation=dense_room,owner=(part,name,True) if pcb_room else None)
+                add("mesh_detail",dense_first,dense_count//3)
+                if dense_room:
+                    add("mounted_mesh",owners[part],quoted(name),1,dense_first,dense_room)
+                low = np.minimum(mid-half,dense_mid-dense_half)
+                high = np.maximum(mid+half,dense_mid+dense_half)
+                mid,half = (low+high)*.5,(high-low)*.5
+            if len(readout) > 1 and readout[1] == 1:
+                # A ray probe uses one triangle from the same mounted mesh the
+                # raster reads from the drive. Keep it in the mesh's local frame.
+                sample_offset,sample_count = detail or (offset,count)
+                triangles = coordinates[sample_offset:sample_offset+sample_count].reshape(-1, 3, 3)
+                signed_volume = np.einsum("ij,ij->i", triangles[:,0], np.cross(triangles[:,1],triangles[:,2]))
+                if abs(signed_volume.sum()) < 1e-9:
+                    raise ValueError("Light's installed hull must enclose a volume")
+                mass_center = np.einsum("i,ij->j", signed_volume, triangles.sum(axis=1))/(4*signed_volume.sum())
+                radius = np.linalg.norm(triangles-mass_center,axis=2).max()
+                add("light_mesh_center", *mass_center, radius)
+                normal = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
+                area = np.linalg.norm(normal, axis=1)
+                sample = triangles[np.argmax(np.where(area > 1e-7,
+                                                       triangles[:,:,2].mean(axis=1), -np.inf))]
+                add("map_compute_light_sample", *sample.ravel())
+            if view_rack:
+                group = readout[5] if len(readout) > 5 else (readout[3] if len(readout) > 3 else part)
+                group = group or "House"
+                labels = readout[6] if len(readout) > 6 else []
+                if group not in visibility_groups:
+                    visibility_groups[group] = (len(visibility_groups),set())
+                group_id, group_labels = visibility_groups[group]
+                group_labels.update(labels)
+                visibility_members.append(group_id)
+                frame = np.asarray(axes)
+                world_center = mid @ frame + translation
+                radius = np.linalg.norm(half @ np.abs(frame))
+                pose = owners.get(part,0)
+                visibility_layout.append([first,count//3,dense_first if detail else 0,
+                                          dense_count//3 if detail else 0,pose,material,*translation,
+                                          *(value for axis in axes for value in axis)])
+                # A negative lane identifies a translating assembly. Other
+                # moving parts keep the existing conservative bound policy.
+                bounds.append([*world_center, radius, float(-pose if pose in chassis_base_poses else bool(pose))])
+                if (len(readout) > 4 and readout[4] and opaque and count == 108 and
+                        np.all(half > 0) and np.linalg.det(frame) > 0):
+                    # The origin and local corners come from the same float
+                    # vertices and instance transform uploaded by the renderer.
+                    occluders.append([*world_center, *(half[:,None]*frame).ravel()])
+    add("vertices", vertex_count)
+    if blueprint:
+        mesh_bytes = (out / "geometry.f32").stat().st_size
+        slide_bytes = (out / "blueprint-projection.bmp").stat().st_size
+        with (out / "blueprint-map.txt").open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(f"{quoted(data['living_map']['identity'])} {mesh_bytes} {slide_bytes}\n")
+            for person in data["map_occupants"]:
+                eye = " ".join(str(v) for v in person["eye_m"])
+                stream.write(f"spawn {quoted(person['identity'])} {quoted(person['room'])} "
+                             f"{int(person.get('local_player', False))} {eye}\n")
+            stream.write("collision\n")
+            stream.writelines(line + "\n" for line in lines if line.startswith(("box ", "surface ")))
+    if view_rack:
+        np.asarray(bounds, dtype="<f8").tofile(out / "blueprint-geometry-bounds.f64")
+        np.asarray(occluders, dtype="<f8").tofile(out / "blueprint-geometry-occluders.f64")
+        np.asarray(visibility_layout, dtype="<f8").tofile(out / "blueprint-geometry-layout.f64")
+        shutil.copy2(Path(__file__).with_name("machine_desktop_runtime") / "studio_sampled_visibility.py", out)
+        with (out / "blueprint-geometry-groups.txt").open("w", encoding="utf-8") as stream:
+            for group,(_,labels) in visibility_groups.items():
+                stream.write(" ".join(map(quoted,(group,*sorted(labels))))+"\n")
+        np.asarray(visibility_members,dtype="<f8").tofile(out / "blueprint-geometry-group-members.f64")
+        with (out / "blueprint-geometry-excluded-labels.txt").open("w", encoding="utf-8") as stream:
+            for label in data.get("geometry_excluded_labels", []):
+                stream.write(quoted(label)+"\n")
+    target = out / "studio-property.sdl.txt"
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("assets_dir", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--map-origin", type=Path)
+    parser.add_argument("--map-product", type=Path)
+    parser.add_argument("--compute-spring", type=Path, nargs=2, metavar=("CPU_LIBRARY", "VULKAN_SPIRV"))
+    parser.add_argument("--compute-ray-bvh", type=Path, metavar="SPECTRAL_RECEIPT")
+    parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
+    parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
+    parser.add_argument("--standalone-walk", action="store_true")
+    args = parser.parse_args()
+    print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
+                                  map_origin=args.map_origin, map_product=args.map_product,
+                                  compute_programs=args.compute_spring, ray_receipt=args.compute_ray_bvh,
+                                  rest_route=args.rest_route, tone_table=args.tone_table,
+                                  standalone_walk=args.standalone_walk)))
+
+
+if __name__ == "__main__":
+    main()

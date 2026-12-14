@@ -322,6 +322,28 @@ stage's output of the same frame: checked for every kind of the CRT bench
 **The shell.** `src/compiler/machine_desktop_runtime/machine_shell.cpp` is the
 program; it builds in the Nodus tree as a host (`-DNODUS_HOSTS=<that
 directory>`), so it links that tree's engine, SDL3 and OpenGL.
+
+The property walk uses the same executable. Lower the enclosed Machine Sim
+property exported with `--native-physics` and the Marble Studio asset folder.
+
+```text
+python -m src.compiler.machine_studio_property_target studio-property.json studio-assets output
+machine_shell --studio-property output/studio-property.sdl.txt
+```
+
+When the property includes the map machine, give the lowering its compiled
+house origin with `--map-origin` and its compiled MapState row product with
+`--map-product`. The shell loads the canvas on the placed machine and verifies
+the table fields against that machine's PCB contract during packaging.
+
+The walk requires OpenGL 4.3. Click to capture the mouse, move with WASD, and
+press E to operate the door in front of the camera. Escape releases the
+mouse. Add `--verify=output/walk-check.txt` to check the Studio house entrance
+and save native frames. Both targets read the same authored door tracks and
+walk surfaces. SDL uploads the unique meshes once, runs the compiled Living
+Map world physics step, and draws the Studio Phong shader with instanced
+transforms and the preview sun shadow map.
+
 `src/compiler/machine_desktop_target.py` writes what it reads from the origin
 alone: the bench (`tools/build_machine_bench.py`), the views' photographs, the
 host's exec-row declarations and `<identity>.desktop.txt`

@@ -29,12 +29,14 @@ export function studioWalkColliders({bounds,parts=[]}){
   }
   return colliders;
 }
+const walkColliders=setup=>setup.navigation?.colliders??studioWalkColliders(setup);
 export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,onStatus=()=>{},onUse=()=>false,onSelect=()=>false,onCloseContextMenu=()=>{}}){
   let setup=scene();
   const makeBody=()=>{
     const {bounds,table,unitM}=setup;
     if(!(unitM>0))throw Error('Studio walk needs a physical Studio scale');
     const eyeHeight=1.65/unitM,radius=.25/unitM;
+    if(setup.navigation)return {eyeHeight,radius,start:[...setup.navigation.spawn]};
     if(eyeHeight+radius>=bounds.ceilingY-bounds.floorY)
       throw Error('The Living Map player does not fit this Studio scale and room height');
     const z=Math.min(bounds.frontZ-radius-.2,
@@ -69,7 +71,7 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
   };
   setRoomPhysics();
   const shaderViewer={element:canvas,canvas,mapElement:null,active:false,shaderOnly:false,
-    geometry:[],colliders:studioWalkColliders(setup),inhabitedCameraFacing:[0,0,-1]};
+    geometry:[],colliders:walkColliders(setup),inhabitedCameraFacing:setup.navigation?.heading??[0,0,-1]};
   const runCompiledPhysicsState=createLivingMapPhysicsStepper({physicsRuntime,shaderViewer});
   const ready=instantiateLivingMapPhysics(product.plugin).then(instance=>{physicsRuntime.instance=instance;});
   const controlFocus={mode:'game',dialogue:null};
@@ -92,6 +94,7 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
     controlVehicleFuelIgnition:unsupported('vehicle'),cancelEntityNavigation:()=>{},
     updateActiveVehicle:unsupported('vehicle'),requestRepresentationTransition:unsupported('transition'),
     sampleContactSurface:(_x,_z,previousFoot,nextFoot,verticalVelocity,reach=.08)=>{
+      if(setup.navigation)return setup.navigation.sampleContactSurface(_x,_z,previousFoot,nextFoot,verticalVelocity);
       const floor=setup.bounds.floorY;
       if(verticalVelocity>.2||previousFoot<floor-reach||nextFoot>floor+reach)return null;
       return {supported:true,height:floor,gradient:[0,0],normal:[0,1,0],
@@ -129,11 +132,11 @@ export function createStudioWalk({canvas,scene,inventory:sharedInventory=null,on
     enable(){if(!physicsRuntime.instance)throw Error('Living Map physics is still loading');
       active=true;walk.requestViewportControls();onStatus('Walking in the Studio room · WASD, mouse look, Shift to run, Escape to release');},
     disable(){active=false;walk.setViewportControlHighlight(false);onStatus('Studio walk stopped');},
-    step(dt){if(active){walk.updateViewportControls(dt);walk.stepCompiledWorldPhysics(dt);
+    step(dt){if(active){setup.navigation?.step(dt);walk.updateViewportControls(dt);walk.stepCompiledWorldPhysics(dt);
       if(aimMode==='orbit')aimAtActiveObject();}},
     refresh(){const next=scene();if(next.unitM!==setup.unitM)
       throw Error('Studio scale changed; leave walk mode before changing the player body');
-      setup=next;inventory.syncObjects(setup.objects,setup.objectIds);shaderViewer.colliders=studioWalkColliders(setup);setRoomPhysics();},
+      setup=next;inventory.syncObjects(setup.objects,setup.objectIds);shaderViewer.colliders=walkColliders(setup);setRoomPhysics();},
     dispose(){active=false;detach();},
   };
 }

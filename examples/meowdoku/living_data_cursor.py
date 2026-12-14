@@ -6,6 +6,7 @@ import secrets
 import threading
 import time
 
+from meowdoku.living_data_navigation import declared_exit
 from meowdoku.living_data_query import GraphView, QueryError, _integer, _text
 
 MAX_SESSIONS = 16
@@ -138,7 +139,7 @@ class CursorStore:
             graph, at = item['graph'], item['at']
             source, destination = (at, target) if direction == 'outgoing' else (target, at)
             if target not in graph.nodes or not any(
-                e['source'] == source and e['target'] == destination and e['relationship'] == relationship
+                declared_exit(source, destination, relationship, e['source'], e['target'], e['relationship'])
                 for e in graph.adj.get(at, [])
             ):
                 raise CursorError('no such declared graph exit', 409)

@@ -25,6 +25,7 @@ assert.ok(Math.abs(Math.max(span(0),span(1))/2-(1-page.pad))<1e-6,'the machine f
 for(const a of [0,1])assert.ok(Math.abs(Math.max(...f.map(p=>p[a]))+Math.min(...f.map(p=>p[a])))<1e-9,'centred');
 const W=800,H=600,project=p=>{const [x,y]=film(p);return [(x+1)/2*W,(1-y)/2*H];};
 const {crop,regions}=machinePageLayout({project,scene,page,width:W,height:H});
+assert.deepEqual(regions[0].points_m,page.regions[0].points_m);
 assert.ok(Math.abs(crop.width-(1-page.pad)*W)<=2||Math.abs(crop.height-(1-page.pad)*H)<=2,'the crop is the machine');
 // the OBJ box maps onto the geometry box: (10,20,30) is that box's corner (-0.7,-1+...)
 const k=1.4/140,toG=p=>p.map((v,i)=>lo[i]+(v-[0,10,20][i])*k),q=[[10,20,30],[20,30,40]].map(p=>project(toG(p)));

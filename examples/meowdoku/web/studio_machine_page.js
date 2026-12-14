@@ -101,7 +101,9 @@ export function machinePageLayout({project,scene,page,width,height}){
   // the camera looks along -Z at the front (machinePageCamera): a region whose
   // face turns away from it (normal_m, the way it faces) is on a hidden side
   const facing=r=>r.normal_m===undefined||r.normal_m[2]>0;
-  const regions=page.regions.filter(facing).map(({points_m,...r})=>{const q=box(points_m.map(p=>scene.place(toGeometry(p))));
+  // Keep the original OBJ-space points with the cropped hit rectangles.
+  // A placed 3D client can transform those same points with its machine pose.
+  const regions=page.regions.filter(facing).map(r=>{const q=box(r.points_m.map(p=>scene.place(toGeometry(p))));
     return {...r,box_px:[q[0]-crop[0],q[1]-crop[1],q[2]-crop[0],q[3]-crop[1]].map(round)};});
   return {crop:{x:crop[0],y:crop[1],width:crop[2]-crop[0],height:crop[3]-crop[1]},regions};
 }

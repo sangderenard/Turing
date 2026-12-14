@@ -1,0 +1,430 @@
+#pragma once
+
+#include <SDL3/SDL.h>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace studio {
+class MapMachine;
+using Vec = std::array<double, 3>;
+using Mat = std::array<float, 16>;  // OpenGL column order
+using Point2 = std::array<double, 2>;
+
+Vec operator+(const Vec& a, const Vec& b);
+Vec operator-(const Vec& a, const Vec& b);
+Vec operator*(const Vec& v, double k);
+double dot(const Vec& a, const Vec& b);
+Vec cross(const Vec& a, const Vec& b);
+Vec unit(const Vec& v);
+Vec direction(const Mat& matrix, const Vec& v);
+Vec point(const Mat& matrix, const Vec& v);
+Mat multiply(const Mat& a, const Mat& b);
+Mat rigid(const Vec& axis, double radians, const Vec& from, const Vec& to);
+inline constexpr Mat identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+
+struct Placement {
+    unsigned first{}, count{};
+    unsigned detail_first{}, detail_count{};
+    std::size_t source{};
+    int material{}, pose{};
+    int phong_segment{-1};
+    int light_surface{};
+    bool opaque{};
+    Vec center;
+    Mat transform = identity;
+};
+
+struct Light {
+    Vec position, color, axis;
+    double intensity{};
+    Point2 cone;
+    std::string profile, group;
+    double intensity_gain{1.}, priority{}, falloff{2.};
+};
+
+struct Support {
+    Vec origin, u, v;
+    bool contains(double x, double z) const;
+};
+
+struct Door {
+    std::string name;
+    Vec threshold, axis, hinge;
+    double width{}, initial{}, open{}, value{}, target{};
+    bool locked{};
+    int pose{}, panels{};
+    Vec right{}, up{}, normal{};
+    double cabinet_height{};
+    std::vector<std::vector<Point2>> track;
+    void update(double dt, std::vector<Mat>& poses);
+    std::optional<double> cabinet_hit(const Vec& eye, const Vec& ray, const Mat& matrix) const;
+};
+
+struct Collider {
+    enum Side { none, west, east, south, north } side = none;
+    int pose{};
+    bool surface{};
+    bool walk_support = true;
+    double radius_scale = 1;
+    Vec center, radius, minimum, maximum;
+    std::array<Vec, 3> axes;
+    void update(const Mat& matrix);
+};
+
+using PhysicsLaw = void (*)(const double*, double*);
+
+enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn };
+enum class WalkStance { standing, bend, crouch };
+struct WalkCommand {
+    WalkOperation operation;
+    std::array<double, 4> parameters{};
+};
+
+struct WalkWorld {
+    void load_physics(const std::filesystem::path& file, const std::string& entry);
+    void input(const char* name, double value);
+    Vec heading() const;
+    Vec eye() const;
+    int apply(const WalkCommand& command);
+
+    Vec minimum, maximum, spawn, start_direction, position;
+    double yaw{}, pitch{}, move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
+    static constexpr double eye_height = 1.65, radius = .25;
+    static constexpr double bend_eye_height = 1.36, crouch_eye_height = 1.03;
+    double eye_level = eye_height, lean_distance{};
+    double height() const { return eye_level; }
+    Point2 velocity{};
+    double vertical_velocity{};
+    bool grounded = true;
+    std::vector<Mat> poses;
+    std::vector<Door> doors;
+    std::vector<Collider> colliders;
+    std::vector<double> geometry_override;
+    std::uint64_t geometry_override_revision{};
+    std::vector<Support> surfaces;
+    std::map<std::string, std::size_t> physics_in, physics_out;
+    std::vector<double> inputs, outputs;
+
+private:
+    void horizontal(const Vec& previous, Vec& target);
+    void vertical(double dt);
+    void reset();
+    void look(double x, double y);
+    const Door* use();
+    bool move_doors(double dt);
+    void walk(double dt, double forward, double strafe, bool sprint, bool jump,
+              WalkStance stance = WalkStance::standing);
+    std::unique_ptr<SDL_SharedObject, decltype(&SDL_UnloadObject)> library{nullptr, SDL_UnloadObject};
+    PhysicsLaw physics{};
+};
+
+enum class MapConsoleAction : std::int64_t {
+    seek = 1, freeze, mute, ban, teleport, floor, follow, zoom, pan_left, pan_right, pan_up, pan_down, select
+};
+
+struct MapDisplaySettings {
+    int floor{-1}, zoom{}, pan_x{}, pan_y{};
+    bool follow{};
+    bool operator==(const MapDisplaySettings&) const = default;
+};
+
+struct MonitorSurface {
+    Vec center, right, up, normal;
+    int width{}, height{};
+};
+
+struct BlueprintScreen : MonitorSurface {
+    struct Button { int command; Vec center; Point2 half; };
+    int material{};
+    std::vector<Button> controls;
+};
+
+struct WallProjection {
+    Vec lens, target;
+    Point2 half;
+    int width{}, height{};
+};
+
+struct MapMonitor : MonitorSurface {
+    struct Level { double height{}, x{}, y{}, scale{}; std::array<double, 4> tile{}; };
+    struct View { std::array<double, 4> crop; Point2 inset; };
+    struct Button { MapConsoleAction action; Vec center; Point2 half; };
+    int material{};
+    std::vector<Level> levels;
+    std::optional<MonitorSurface> roster;
+    std::vector<Button> controls;
+    Point2 pixel(const Vec& feet) const;
+    std::vector<Point2> markers(const std::vector<Vec>& feet) const;
+    Point2 player_pixel(const WalkWorld& world) const;
+    View view(MapDisplaySettings settings, const std::optional<Vec>& selected) const;
+    std::optional<Point2> touched_pixel(const Vec& eye, const Vec& heading, const View& view) const;
+    std::optional<MapConsoleAction> aimed_action(const Vec& eye, const Vec& heading, int wheel,
+                                                 bool include_roster = true) const;
+};
+
+struct FaceControl {
+    std::string owner, identity, label, machine, action;
+    int pose{};
+    bool drag{};
+    Vec center, right, up, normal;
+    Point2 half;
+    bool rear{}, detented{};
+    Vec panel_center;
+    Point2 panel_half;
+    std::optional<std::size_t> required_part;
+};
+
+struct LightPanelPose { int pose{}; std::string action; Vec center, normal; };
+struct ToneSegment { int pose{}, slot{}; std::string owner; char segment{}; };
+struct RackBinder {
+    struct Finding { std::string owner, part, issue; };
+    struct Machine { std::string identity, label; };
+    std::string rack;
+    std::string title;
+    int pose{};
+    Vec center, right, up, normal;
+    Point2 half;
+    std::vector<Machine> machines;
+    std::vector<Finding> findings;
+};
+
+struct InventoryPart {
+    struct CaseBooklet {
+        int pose{};
+        std::string machine;
+        Vec center, pivot, right, up, normal;
+        Point2 half;
+    };
+    struct Grip {
+        Vec center, normal;
+        double radius{};
+    };
+    struct HarnessVariant {
+        int pose{};
+        std::string model;
+        std::vector<std::pair<std::size_t,bool>> plates;
+        std::vector<Grip> grips;
+    };
+    struct MountVariant { std::size_t plate; int pose; std::string revision; };
+    struct Fitting { int pose; Vec offset; std::string name; bool requires_revised_plate{}; };
+    struct KnobMount {
+        std::size_t board;
+        int plate, shaft, cap, pointer, fitting;
+        double extension;
+        std::string revision;
+        bool requires_revised_plate{};
+    };
+    std::string identity, label;
+    std::string power_target;
+    std::string fabrication_key, machine_owner, output_producer, output_recipe;
+    std::string chip_board;
+    int pose{};
+    bool tool{}, requires_tool{}, lead{};
+    Vec center, normal;
+    double radius{};
+    std::vector<Grip> grips;
+    std::vector<HarnessVariant> harness_variants;
+    bool chassis{}, cover{}, rear_board{}, plate_mount{};
+    std::optional<CaseBooklet> booklet;
+    bool output_bin{}, output_item{}, workpiece{};
+    bool office_parcel{};
+    bool print_template{};
+    int programmer_socket{};
+    std::optional<std::size_t> printed_from;
+    std::optional<std::size_t> bench_parent;
+    std::optional<std::size_t> panel_cover;
+    std::optional<std::size_t> pcb_plate;
+    std::optional<MountVariant> mount_variant;
+    std::vector<Fitting> fittings;
+    std::optional<KnobMount> knob_mount;
+    std::optional<std::size_t> pickup_bin;
+    Vec rest_origin;
+    Point2 chassis_half;
+    std::vector<std::size_t> release;
+    std::vector<std::size_t> rack_mounts;
+    std::vector<int> assembly_poses;
+};
+
+using PanelOffsets = std::map<std::string,Point2>;
+
+struct OfficeStock {
+    struct Entry { std::size_t chassis{}; std::string key,description,typical,location; };
+    Vec catalogue;
+    std::size_t mail{};
+    std::vector<Entry> entries;
+    int last_delivery{};
+};
+
+struct CircuitSketchbook {
+    struct Pad { std::string name; Point2 at; };
+    struct Part {
+        std::string key,label,value;
+        Point2 half;
+        std::vector<Pad> pads;
+    };
+    Vec location;
+    std::string source;
+    std::vector<Part> parts;
+};
+
+struct PanelSketchbook {
+    struct Fitting {
+        std::string identity, label;
+        Point2 center, half;
+        bool round{};
+    };
+    struct Face {
+        std::string label;
+        std::vector<Point2> outline;
+        std::vector<std::vector<Point2>> windows;
+        std::vector<Vec> holes;
+        std::vector<Fitting> fittings;
+    };
+    Vec location;
+    std::string machine, label;
+    PanelOffsets offsets;
+    std::vector<Face> faces;
+};
+
+struct Scene {
+    explicit Scene(const std::filesystem::path& path, bool safety = false,
+                   const std::function<void(MapMachine&)>& configure = {}, bool standalone_still = false);
+    ~Scene();
+    Scene(const Scene&) = delete;
+    Scene& operator=(const Scene&) = delete;
+
+    void reset();
+    void look(double x, double y);
+    Vec heading() const;
+    const Door* use();
+    bool move_doors(double dt);
+    void walk(double dt, double forward, double strafe, bool sprint, bool jump,
+              WalkStance stance = WalkStance::standing);
+    void stop();
+    bool use_map_console(int wheel = 0);
+    bool begin_map_dial_drag();
+    bool drag_map_dial(double relative_y);
+    void end_map_dial_drag();
+    bool touch_map_console();
+    bool use_blueprint();
+    bool use_face_control(int steps = 0, bool capture = false);
+    const FaceControl* aimed_face_control() const;
+    bool face_control_available(const FaceControl& control) const;
+    const RackBinder* aimed_rack_binder() const;
+    const InventoryPart* aimed_case_booklet() const;
+    bool case_booklet_open(std::size_t cover) const;
+    std::optional<std::size_t> aimed_inventory_part() const;
+    bool aimed_fabricator_output() const;
+    bool aimed_office_catalogue() const;
+    std::optional<std::size_t> aimed_stock_rack() const;
+    std::string order_office_part(std::string_view key, int quantity);
+    std::string load_office_parcel(const OfficeStock::Entry& stock);
+    void refresh_office_mail();
+    bool take_fabricator_output(std::size_t index);
+    const InventoryPart::HarnessVariant* active_harness(const InventoryPart& lead) const;
+    void refresh_fabricator_pickup();
+    void refresh_print_pickup();
+    void refresh_programmed_pickup();
+    std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
+    bool use_inventory_part(bool precise = false);
+    bool place_inventory_part();
+    bool aimed_workbench() const;
+    bool aimed_notebook() const;
+    bool aimed_panel_sketchbook() const;
+    bool aimed_circuit_sketchbook() const;
+    const MapMachine* inventory_machine() const;
+    MapMachine* inventory_machine();
+    bool drag_face_control(double y, double x = 0.);
+    void release_face_control(bool click = false);
+    std::vector<FaceControl> face_controls;
+    std::vector<LightPanelPose> light_panel_poses;
+    std::vector<ToneSegment> tone_segments;
+    std::vector<RackBinder> rack_binders;
+    std::vector<InventoryPart> inventory_parts;
+    struct MeshUpdate {
+        unsigned first{}, capacity{};
+        std::string revision;
+        std::vector<float> vertices;
+    };
+    struct SheetMesh : MeshUpdate {
+        std::array<Vec,3> axes;
+        Vec minimum, maximum;
+    };
+    struct PcbMesh : MeshUpdate {
+        std::string material;
+        unsigned detail{};
+    };
+    std::map<int,SheetMesh> sheet_meshes;
+    std::map<int,std::vector<PcbMesh>> pcb_meshes;
+    void stage_panel_mount(std::size_t tray, const std::string& face, const std::string& revision,
+                           std::span<const float> vertices, const PanelOffsets& offsets);
+    void stage_mesh(MeshUpdate& mesh, const std::string& revision, std::vector<float> vertices);
+    std::optional<Vec> inventory_workbench;
+    std::optional<Vec> workbench_notebook;
+    std::optional<PanelSketchbook> panel_sketchbook;
+    std::optional<CircuitSketchbook> circuit_sketchbook;
+    std::optional<OfficeStock> office_stock;
+    std::string inventory_feedback;
+    std::optional<MapConsoleAction> held_map_dial;
+    double map_drag_distance{};
+    void place_for_verification(const Vec& position);
+    void open_for_verification(std::size_t door);
+    const WalkWorld& walking() const;
+    bool machine_walking() const { return !local_walk; }
+    bool safety_mode() const { return safety; }
+    bool can_resume_machines() const { return bool(paused_machines); }
+    void set_safety_mode(bool enabled);
+    bool using_walk_recovery() const { return walk_recovery; }
+    void retry_machine_walk();
+
+    Vec sun_direction;
+    Vec light_mesh_center{};
+    double light_mesh_radius{.070};
+    double fov{};
+    int avatar_pose{};  // Exclude the optional resident mesh in older packages.
+    int monitor_knob_pose{};
+    int phong_led{-1};
+    double authored_eye_height{};
+    std::filesystem::path folder;
+    std::vector<Placement> placements;
+    std::vector<Light> lights;
+    std::vector<Light> grouped_lights;
+    const std::vector<Light>& light_sources(std::size_t limit) const;
+    std::optional<MapMonitor> monitor;
+    std::optional<BlueprintScreen> projection;
+    std::array<std::optional<MonitorSurface>,2> hdr_monitors;
+    int hdr_monitor_material{-1};
+    std::optional<WallProjection> wall_projection;
+    std::optional<MonitorSurface> light_profile_screen;
+    int light_profile_material{-1};
+    std::shared_ptr<const std::vector<float>> fiber_geometry;
+    std::vector<uint8_t> fiber_slide;
+    std::map<std::string, std::size_t> materials;
+    std::size_t vertices{};
+    std::unique_ptr<MapMachine> map_machine;
+
+private:
+    bool safety{};
+    bool resume_walk_board{};
+    bool walk_recovery{};
+    std::unique_ptr<MapMachine> paused_machines;
+    const FaceControl* held_control{};
+    double face_drag_distance{};
+    bool face_drag_moved{};
+    bool dispatch_control(const FaceControl& control, int steps);
+    void sync_inventory_poses();
+    std::uint64_t inventory_output_revision{};
+    int send(WalkCommand command);
+    std::shared_ptr<WalkWorld> local_walk = std::make_shared<WalkWorld>();
+};
+} // namespace studio

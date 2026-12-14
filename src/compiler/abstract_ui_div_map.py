@@ -8539,12 +8539,13 @@ function playerColliderVerticalOverlap(position, collider) {
 }
 
 function resolvePlayerHorizontalMotion(previous, target) {
-  const radius=Number(model.viewer.camera.collision_radius||.001),sides=viewportControls.colliderSides;
+  const playerRadius=Number(model.viewer.camera.collision_radius||.001),sides=viewportControls.colliderSides;
   let x=target[0],z=target[2],blockedX=false,blockedZ=false;
   const colliders=shaderViewer.colliders.filter(collider=>collider.role!=="projectile-body"&&
     !collider.surface&&
     playerColliderVerticalOverlap(previous,collider));
   colliders.forEach(collider=>{
+    const radius=playerRadius*(collider.walkRadiusScale??1);
     const mnX=collider.minimum[0]-radius,mxX=collider.maximum[0]+radius;
     const mnZ=collider.minimum[2]-radius,mxZ=collider.maximum[2]+radius;
     let remembered=sides.get(collider.identity);
@@ -8583,7 +8584,7 @@ function resolvePlayerVerticalSupport(previousY,nextY,verticalVelocity) {
   }
   let support=null;
   if(verticalVelocity<=.15)shaderViewer.colliders.forEach(collider=>{
-    if(collider.role==="projectile-body")return;
+    if(collider.role==="projectile-body"||collider.walkSupport===false)return;
     const top=collider.maximum[1];
     if(x<collider.minimum[0]-radius||x>collider.maximum[0]+radius||
        z<collider.minimum[2]-radius||z>collider.maximum[2]+radius)return;

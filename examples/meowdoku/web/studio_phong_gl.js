@@ -98,6 +98,19 @@ export function createStudioPhongGl(gl) {
     }
     return resource;
   }
+  function packedMesh(positions,normals,materials) {
+    const count=materials.length;
+    const vao=gl.createVertexArray(),buffers=[];
+    gl.bindVertexArray(vao);
+    for(const [index,data,integer,components] of [[0,positions,false,3],[1,normals,false,3],[2,materials,true,1]]){
+      const buffer=gl.createBuffer();buffers.push(buffer);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+      gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);gl.enableVertexAttribArray(index);
+      if(integer)gl.vertexAttribIPointer(index,components,gl.INT,0,0);
+      else gl.vertexAttribPointer(index,components,gl.FLOAT,false,0,0);
+    }
+    gl.bindVertexArray(null);
+    return {vao,buffers,count,categoryRuns:[{first:0,count,category:null}]};
+  }
   function dispose(mesh) {
     if (!mesh) return;
     gl.deleteVertexArray(mesh.vao); for (const buffer of mesh.buffers) gl.deleteBuffer(buffer);
@@ -128,7 +141,7 @@ export function createStudioPhongGl(gl) {
       setCategory(run.category);gl.drawElements(gl.TRIANGLES,run.count,gl.UNSIGNED_INT,run.first*4);
     } else gl.drawElements(gl.TRIANGLES,result.count,gl.UNSIGNED_INT,0);
   }
-  return {program,bindStudioPhongSamplers,floatTexture,flatArray,mesh,dispose,transparentMesh,drawTransparent};
+  return {program,bindStudioPhongSamplers,floatTexture,flatArray,mesh,packedMesh,dispose,transparentMesh,drawTransparent};
 }
 
 // The Studio's runtime material rows (fixture, shop, optics emitters and the

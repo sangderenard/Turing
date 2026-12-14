@@ -54,6 +54,24 @@ def _setting_name(placement: str, name: str) -> str:
     return f"{placement}/{name}" if placement else name
 
 
+def machine_region_interaction(region: Mapping[str, Any], placement: str) -> dict | None:
+    """Map the same authored physical roles to actions in every presentation."""
+    role = region["role"]
+    if role == "control":
+        name = region.get("setting") or region.get("law_column")
+        if not name:
+            raise ValueError(f"control {region['id']!r} names no setting")
+        kind = "select" if region.get("control_positions") else "adjust"
+    elif role in ("media","door","door-handle"):
+        name = region["setting"]
+        kind = "load" if role == "media" else "door"
+    elif role in _INTERACTIONS:
+        return {"type":_INTERACTIONS[role],"destination":region["id"]}
+    else:
+        return None
+    return {"type":kind,"destination":_setting_name(placement,name)}
+
+
 def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> list[dict]:
     """The view's regions as page nodes: interactive ones with their
     interaction; a control or drive naming a setting the bench lacks is refused."""
@@ -65,23 +83,8 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
         node = {k: v for k, v in region.items() if k not in ("normal_m",)}
         node["box"] = [float(v) for v in node.pop("box_px")]
         placement = _placement(region["id"])
-        if role == "control":
-            name = region.get("setting") or region.get("law_column")
-            if not name:
-                raise ValueError(f"control {region['id']!r} names no setting")
-            destination = _setting_name(placement, name)
-            kind = "select" if region.get("control_positions") else "adjust"
-        elif role == "media":
-            destination, kind = _setting_name(placement, region["setting"]), "load"
-        elif role in ("door", "door-handle"):
-            # a cabinet door, its cabinet's setting (closed 1, open 0): closed, it
-            # covers its region (darkened, the cables behind it sealed) and nothing
-            # under it takes an action; a click on it opens it, and the open
-            # door's pull closes it
-            destination, kind = _setting_name(placement, region["setting"]), "door"
-        elif role in _INTERACTIONS:
-            destination, kind = region["id"], _INTERACTIONS[role]
-        else:
+        interaction = machine_region_interaction(region,placement)
+        if not interaction:
             if role == "readout":
                 node["destination"] = _setting_name(placement, region["setting"])
             elif role == "driver":
@@ -93,9 +96,10 @@ def machine_page_nodes(view: Mapping[str, Any], settings: Mapping[str, Any]) -> 
                                      "column": _setting_name(placement, region["audio"]["column"])}
             nodes.append(node)
             continue
-        if kind != "patch" and destination not in settings:
+        destination = interaction["destination"]
+        if interaction["type"] != "patch" and destination not in settings:
             raise KeyError(f"{region['id']!r} sets {destination!r}, which the bench does not have")
-        node["interaction"] = {"type": kind, "destination": destination}
+        node["interaction"] = interaction
         nodes.append(node)
     return nodes
 

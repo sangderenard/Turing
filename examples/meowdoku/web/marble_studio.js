@@ -4,6 +4,7 @@ import {mountStudioAutofocus} from './marble_autofocus.js';
 import {shiftedProjection,studioCameraPose,studioOrbitFromEye} from './marble_camera_movements.js';
 import {cameraMountGeometry,cameraHousingPreviewFaces} from './marble_camera_mount.js';
 import {createStudioWalk} from './marble_studio_walk.js';
+import {loadStudioProperty,buildPropertyMeshes} from './marble_property.js';
 import {createStudioInventory,studioAssemblyPersistence} from './marble_studio_inventory.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
@@ -56,7 +57,7 @@ import {opticsCatalogue,opticsEmitterAllocations,opticsReceivers,writeOpticsEmit
 import {opticsWorldPoint} from "./marble_optics_station.js";
 import {previewStudioElectricalGains,previewStudioElectricalCables,resolveStudioElectricalFixture,setStudioPoseCables} from './marble_studio_electrical.js';
 import {createLaserRibbonRenderer,particulatePreviewHaze} from "./marble_laser_ribbons.js";
-import {createStudioShadowPass} from "./marble_studio_shadow.js";
+import {createStudioShadowPass,studioSunShadowMatrix} from "./marble_studio_shadow.js";
 import {fetchStudioUvFootprints,studioUvPreviewPixels} from './marble_studio_uv_footprints.js';
 import {STUDIO_OPTICS_MATERIAL_BASE,STUDIO_OPTICS_MATERIAL_ROWS} from "./marble_materials.js";
 import { defaultStudioScale, studioScaleTransform, studioFrameDistance, studioCameraClip, radiusFromSlider, sliderFromRadius } from "./marble_studio_scale.js";
@@ -67,7 +68,7 @@ import {createOpticalMaterialControls} from "./marble_studio_optical.js";
 import {restoreOpticalSurfaceRows,prepareOpticalSnapshot} from "./marble_optical_authoring.js";
 import {packStudioScene,writeStudioFixtureRows} from "./marble_studio_scene.js";
 import {createStudioPhongGl,initializeStudioPhongRuntimeRows,studioSceneGlassFaces} from "./studio_phong_gl.js";
-import {studioPhongLights,studioPhongEmissiveMeshLights,STUDIO_PHONG_MAX_LIGHTS} from "./studio_phong_lights.js";
+import {studioPhongLights,studioPhongEmissiveMeshLights,studioPhongDirectionalSource,STUDIO_PHONG_MAX_LIGHTS} from "./studio_phong_lights.js";
 import {studioPhongScenePass} from "./studio_phong_draw.js";
 import {sameStudioTransitionState} from "./marble_studio_transition.js";
 import {stageStudioPhong} from "./marble_studio_phong.js";
@@ -253,7 +254,7 @@ const hex = linearRgbToHex;
 const rgb = hexToLinearRgb;
 
 // GPU resources for the Phong view: shared with the headless Studio host.
-const {program,floatTexture,flatArray,mesh,dispose,transparentMesh,drawTransparent,bindStudioPhongSamplers}=createStudioPhongGl(gl);
+const {program,floatTexture,flatArray,mesh,packedMesh,dispose,transparentMesh,drawTransparent,bindStudioPhongSamplers}=createStudioPhongGl(gl);
 function studioUvScreenMaterial(part){
   const state=opticsStationState('studio'),index=state.parts.findIndex(p=>p.id===part&&
     opticsParts.get(p.part)?.bodies.some(body=>body.screen));
@@ -361,6 +362,8 @@ let shopOpaque=null,shopGlass=null,shopTransparentFaces=[],shopMeshKey=null,shop
 let studioOrbitTarget=[0,0,0];
 let freeCameraEye=null;
 let studioWalker=null,studioWalkRevision=null,studioWalkLastFrame=0,studioPlayerRecord=null;
+const propertyURL=new URLSearchParams(location.search).get('property');
+let studioProperty=null;
 let studioInventory=null,studioAssemblyStore=null,studioAssemblySavedKey=null,studioAssemblyStationKey=null;
 let studioHotbarKey='';
 function renderStudioHotbar(){
@@ -1675,8 +1678,9 @@ function studioWalkScene(){
   for(const placedPart of placed)if(placedPart.entry.emitterBody>=0)
     lightTargets.push({kind:'laser',id:placedPart.part.id,label:placedPart.entry.label,
       center:opticsPlacementCenter(placedPart),radius:opticsPlacementRadius(placedPart)});
-  return {bounds,
-    table,unitM:subject.unitM,parts,subject,lightTargets,
+  return {bounds:studioProperty?.navigation.bounds??bounds,
+    table,unitM:studioProperty?1:subject.unitM,parts,subject,lightTargets,
+    navigation:studioProperty?.navigation,
     objectIds:['studio/subject',...station.parts.map(part=>`studio/optics/${part.id}`)],
     target:activeStudioObject(subject,studioDisplayedSubjectCenter(subject,rollState?.position??null))?.center??subject.subjectCenter,
     player:studioPlayerRecord,objects:[
@@ -1814,6 +1818,7 @@ function openStudioLightContext(target){
   stage.append(menu);studioLightContext=menu;studioWalker?.releaseForContextMenu();close.focus();
 }
 function useStudioSceneObject({pose,inventory,scene,skipLightMenu=false}){
+  if(scene.navigation)return scene.navigation.use(pose);
   const status=$('studio-inventory-status'),say=text=>{status.textContent=text;return true;};
   const reach=1.15/scene.unitM,forward=pose.target.map((v,i)=>v-pose.eye[i]);
   const length=Math.hypot(...forward)||1,direction=forward.map(v=>v/length);
@@ -2606,9 +2611,11 @@ function controls() {
       status.textContent='Loading the Living Map compiled physics product…';
       await studioWalker.ready;
       if(!box.checked)return;
-      studioWalker.enable();studioWalker.setAimMode($('studio-orbit-lock').checked?'orbit':'free');
+      studioWalker.enable();studioWalker.setAimMode(!studioProperty&&$('studio-orbit-lock').checked?'orbit':'free');
       studioWalkLastFrame=performance.now();$('studio-table-setup').checked=false;
-      document.querySelector('.stage-note').textContent='WASD to walk · mouse to look · Shift to run · Escape to release';
+      document.querySelector('.stage-note').textContent=studioProperty?
+        'WASD to walk · mouse to look · E for doors · Escape to release':
+        'WASD to walk · mouse to look · Shift to run · Escape to release';
       liveRay?.cameraChanged();photo.sceneChanged();
     }catch(error){box.checked=false;studioWalker?.disable();status.textContent=error.message;}
     finally{syncStudioCameraButtons();}
@@ -2817,7 +2824,8 @@ async function frame(now=0) {
       const elapsed=Math.min(1,Math.max(0,(now-studioWalkLastFrame)/1000));
       studioWalkLastFrame=now;
       for(let remaining=elapsed;remaining>0;){const step=Math.min(.025,remaining);studioWalker.step(step);remaining-=step;}
-      const eye=studioWalker.pose().eye.map(value=>(value*studioSubjectTransform(false,'studio').unitM).toFixed(2));
+      const pose=studioWalker.pose();
+      const eye=pose.eye.map(value=>(value*pose.body.unitM).toFixed(2));
       $('studio-walk-status').textContent=`${studioWalker.captured?'Walking':'Released · click the preview to resume'} · position ${eye.join(', ')} m (X, Y, Z) · slot ${studioWalker.inventory.hotbar.active_slot??'none'}: ${studioWalker.inventory.selected()?.name??'empty'} · WASD, mouse look, E use, 1–0 slots, Escape release`;
     }
   }
@@ -2862,6 +2870,20 @@ async function frame(now=0) {
   }
   const w=Math.max(1,Math.round(canvas.clientWidth*devicePixelRatio)), h=Math.max(1,Math.round(canvas.clientHeight*devicePixelRatio));
   if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
+  if(studioProperty){
+    const {navigation,meshes,lamps}=studioProperty;
+    const pose=studioWalker?.pose()??{eye:navigation.spawn,target:navigation.spawn.map((value,i)=>value+navigation.heading[i])};
+    const view=chaseViewMatrix(pose);
+    const cameraProjection=perspective(w/h,62,175,.055);
+    gl.viewport(0,0,w,h);gl.clearColor(.035,.075,.12,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(P);
+    studioPhongScenePass({gl,P,view,mv:view,replacingScene:true,propertyMeshes:meshes,
+      studioShadow:studioProperty.shadow,registeredFixtures:lamps,
+      cameraProjection,drawTransparent,roomBounds:navigation.bounds,exposureStops:Number(phongExposure?.value??0)})
+      .drawScene();
+    requestAnimationFrame(frame);
+    return;
+  }
   let dofActive=false,secondaryActive=false;
   // The table setup view is an orthographic preview: no lens/DOF pass, no ray field, never while recording.
   const tableSetupPreview=!!$('studio-table-setup')?.checked&&$("preview-engine").value!=="particle"&&!phongCapture.lockstep&&!phongCapture.trackingLens;
@@ -3185,7 +3207,8 @@ async function boot() {
     glyphMeshes=assets.meshes||{};
     for (const name of ["marble_clear_glass","marble_milk_glass","marble_cat_eye_blue","marble_cat_eye_green","marble_cat_eye_amber"])
       if (!Number.isInteger(ids[name])) throw Error(`material ${name} is absent from assets.json; export the catalogue`);
-    const source=fragment.replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
+    const materialFragment=propertyURL?studioPhongDirectionalSource(fragment):fragment;
+    const source=materialFragment.replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
     P=program(vertex,source);
     laserRibbons=createLaserRibbonRenderer(gl);
     try {
@@ -3371,6 +3394,47 @@ async function boot() {
       pbr:{stride:tables.pbr.table.floats_per_record,data:tables.pbr.data}}),
       onChange(change){if(change?.modeChanged)rebuild();else{if(change?.sceneChanged)markSceneMaterialEdited();photo.stale();objectEdited();}}});
     refreshSceneMaterialTargets();
+    if(propertyURL){
+      loading?.initializing('Loading the enclosed Machine Sim property');
+      const property=await loadStudioProperty(propertyURL);
+      const {materials}=assets;
+      property.meshes=buildPropertyMeshes(property,{packedMesh,transparentMesh},ids,
+        {data:tables.pbr.data,stride:materials.pbr.floats_per_record},isOpaquePreviewMaterial);
+      const profiles=new Map(assets.emitterProfiles.records.map(row=>[row.key,row]));
+      property.lamps=property.data.lights.flatMap(light=>{
+        const color=profiles.get(light.profile)?.preview_rgb;
+        return color?[{pos:light.point,dir:light.axis,coneCos:light.cone,area:1,strength:light.power,
+          mat:-1,shape:'bare',color}]:[];
+      });
+      const {bounds}=property.navigation;
+      const sun=property.data.sun;
+      const direction=sun.direction.map(value=>value/Math.hypot(...sun.direction));
+      property.lamps.unshift({pos:[0,0,0],toward:direction.map(x=>-x),color:sun.color_linear,
+        area:1,strength:1,mat:-1,shape:'bare',
+        shadowMatrix:studioSunShadowMatrix(direction,[bounds.leftX,bounds.floorY,bounds.backZ],
+          [bounds.rightX,bounds.ceilingY,bounds.frontZ])});
+      const propertyDepth=createStudioShadowPass(gl,{layers:1,size:2048});
+      let shadowRevision=-1,shadowMatrices=[];
+      property.shadow={...propertyDepth,render(lights,casters,far){
+        if(shadowRevision!==property.navigation.revision){
+          shadowMatrices=propertyDepth.render(lights,casters,far);
+          shadowRevision=property.navigation.revision;
+        }
+        return shadowMatrices;
+      }};
+      studioProperty=property;
+      cameraTripodStatus.hidden=true;
+      canvas.setAttribute('aria-label','First-person Marble Studio property');
+      $('studio-orbit-lock').checked=false;
+      $('preview-engine').value='visual';
+      document.querySelector('.stage-note').textContent='Click to walk the property · WASD, mouse look, E opens or closes a door';
+      canvas.addEventListener('click',()=>{
+        if(!studioWalker?.active){
+          const control=$('studio-walk-mode');control.checked=true;
+          control.dispatchEvent(new Event('change'));
+        }
+      });
+    }
     if (!publishedStudio) objectLibraryControls();
     objectKey=objectSnapshotKey(captureObjectSnapshot());
     if (!publishedStudio) liveRay=createLiveRayView({doc:document,canvas,fieldView,getGeometry:()=>savedObjectSnapshot?.geometry??lastGeometry,
@@ -3380,8 +3444,13 @@ async function boot() {
         return {...scene,fixtures:studioFixtureWithEmissiveIds(await resolvePhotoElectricalFixture(scene.fixtures,'studio'))};},
       getPose:()=>validatePhotoFocus(studioPhotoCamera(true,{usePhotoCamera:false,channel:'studio'}).camera),
       getFilmResponse:()=>photo.filmResponse()});
-    try{enterCameraView();clearCameraEntryError();}
-    catch(error){showCameraEntryError(error);}
+    if(studioProperty){
+      const triangles=studioProperty.meshes.reduce((count,item)=>count+((item.solid?.count??0)+(item.glass?.count??0))/3,0);
+      message.textContent=`${triangles.toLocaleString()} property triangles`;
+    }else{
+      try{enterCameraView();clearCameraEntryError();}
+      catch(error){showCameraEntryError(error);}
+    }
     frame();
     if (publishedStudio) return;
     initCalibration(document, { saveObject, getGeometry: () => lastGeometry,

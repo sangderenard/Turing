@@ -1,0 +1,82 @@
+#pragma once
+
+#include "studio_blueprint_machine.h"
+#include <functional>
+#include <span>
+
+namespace studio {
+class ViewRack {
+public:
+    struct Optics {
+        double focal_mm{}, focus_m{}, f_number{}, gate_width{}, gate_height{};
+        double image_distance{}, pupil_radius{}, film_irradiance{};
+        double field(double aspect) const;
+    };
+    struct Plan {
+        Vec eye, direction;
+        double fov{}, aspect{}, exposure{};
+        std::vector<double> visible;
+        std::vector<unsigned> linear_passes;
+        std::size_t scene_occluded{};
+        bool high_detail = true;
+        bool from_filter{};
+        bool sampled{};
+        std::optional<Optics> optics;
+    };
+    struct StillCamera {
+        Vec eye, direction;
+        double fov{};
+        std::optional<Optics> optics;
+    };
+    struct Exposure {
+        int x{}, y{}, width{}, height{}, light{-1};
+        int light_count{};
+        bool last{};
+    };
+
+    ViewRack();
+    ~ViewRack();
+    void boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, BlueprintMachine::Endpoint desk,
+              BlueprintMachine::Endpoint walk, BlueprintMachine::Endpoint camera, BlueprintMachine::Endpoint filter,
+              const std::filesystem::path& folder, const std::string& camera_board, const std::string& filter_board,
+              BlueprintMachine::Endpoint phong, int phong_input);
+    const Plan& update(const WalkWorld& walk, double fov, double aspect, double exposure, std::size_t lights,
+                       std::span<const Mat> poses = {}, int width = 0, int height = 0,
+                       const StillCamera* still = nullptr);
+    StillCamera still_camera(const WalkWorld& walk, double fov, double aspect) const;
+    bool has_sampled_visibility() const;
+    bool sampled_visibility_enabled() const;
+    bool adjust_sampled_visibility(int steps);
+    void attach_geometry(std::shared_ptr<const std::vector<float>> geometry);
+    struct GeometryGroup {
+        std::string identity;
+        std::vector<std::string> labels;
+    };
+    std::span<const GeometryGroup> geometry_groups() const;
+    bool geometry_group_enabled(std::size_t index) const;
+    void toggle_geometry_group(std::size_t index);
+    std::span<const double> geometry_group_mask() const;
+    std::uint64_t geometry_group_revision() const;
+    std::vector<std::uint32_t> shadow_casters(std::span<const Mat> views, bool standalone_still = false);
+    void translate_geometry(int pose, const Vec& translation);
+    void attach_walk(const std::shared_ptr<WalkWorld>& world);
+    void enable_guidance(bool enabled);
+    void scene_occlusion_for_verification(bool enabled);
+    bool high_detail() const;
+    void adjust_detail(int steps);
+    bool adjust_camera(std::string_view action, int steps);
+    std::optional<double> camera_position(std::string_view action) const;
+    std::optional<Optics> camera_optics() const;
+    bool select_camera_head(std::string_view owner);
+    bool mounted_camera() const;
+    std::size_t capture(int width, int height, int tile, const std::function<void(const Exposure&)>& expose,
+                        int exposure_limit = 100);
+    std::uint64_t revision() const;
+    std::uint64_t render_revision() const;
+    std::uint64_t override_revision() const;
+
+private:
+    struct Circuit;
+    std::unique_ptr<Circuit> circuit_;
+};
+} // namespace studio

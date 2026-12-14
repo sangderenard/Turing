@@ -17,6 +17,7 @@ function multiply(a, b) {
 }
 
 export function studioPhongScenePass(input) {
+  const propertyMeshes=input.propertyMeshes??[];
   const {gl,view,mv,simOn,replacingScene,subject,lightField,tableView,sim,dofActive,secondaryActive,linearRecording,preview,object,caseM,particleObjects,haveParticle,interior,glassOpaque,glass,tableOpaque,cableOpaque,standOpaque,shopOpaque,checkerMesh,backdropMesh,importedSceneMesh,cameraTripodMesh,cameraEyeView,fixtureMeshes,standGlass,shopGlass,studioShadow,registeredFixtures,secondaryField,laserRibbons,displayedOpticsEmitters,tables,sceneNow,cameraProjection,faceProjection,drawTransparent,transparentSet,checker,marbleInWorld,roomBounds,exposureStops,tableGridMesh,sceneGlass,liveRays,atmosphere,ribbonEye,nativeBeamSegments}=input;
   let {P}=input;
   const loc = (p, name) => gl.getUniformLocation(p, name);
@@ -74,6 +75,7 @@ export function studioPhongScenePass(input) {
         if(checker){add(checkerMesh);add(backdropMesh);}
       }
       add(importedSceneMesh);
+      for(const part of propertyMeshes)add(part.solid,part.matrix);
       if(simOn){add(sim.cageOpaque,caseM);for(const model of particleObjects)add(interior,model);}
       else if(marbleInWorld){
         const model=multiply(object,preview);add(interior,model);add(glassOpaque,model);
@@ -127,6 +129,14 @@ export function studioPhongScenePass(input) {
       integer(P,"uEnableEmissionDirect",1);
       drawOpaqueMesh(importedSceneMesh,view,false,STUDIO_SCENE_PART_GROUP.room);
       integer(P,"uEnableEmissionDirect",0);setTransform(mv);
+    }
+    if(propertyMeshes.length){
+      integer(P,"uEnableEmissionDirect",1);
+      for(const part of propertyMeshes)drawOpaqueMesh(part.solid,multiply(view,part.matrix),true,null,part.matrix);
+      integer(P,"uEnableEmissionDirect",0);
+      gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+      for(const part of propertyMeshes)drawGlassMesh(part.glass,multiply(view,part.matrix),true,null,part.matrix);
+      gl.disable(gl.BLEND);gl.depthMask(true);setTransform(mv);
     }
     // Real emissive light-fixture geometry: visible quads, sized and shaped
     // per photographic role, each with its own PBR row (not shared) so its

@@ -1,0 +1,2178 @@
+#include "studio_property_scene.h"
+#include "studio_map_machine.h"
+#include "studio_view_rack.h"
+#include "studio_blueprint_machine.h"
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <numbers>
+#include <sstream>
+#include <stdexcept>
+
+namespace studio {
+Vec operator+(const Vec& a, const Vec& b) { return {a[0]+b[0], a[1]+b[1], a[2]+b[2]}; }
+Vec operator-(const Vec& a, const Vec& b) { return {a[0]-b[0], a[1]-b[1], a[2]-b[2]}; }
+Vec operator*(const Vec& v, double k) { return {v[0]*k, v[1]*k, v[2]*k}; }
+double dot(const Vec& a, const Vec& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; }
+Vec cross(const Vec& a, const Vec& b) {
+    return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
+}
+Vec unit(const Vec& v) { return v * (1 / std::sqrt(dot(v, v))); }
+Vec direction(const Mat& matrix, const Vec& v) {
+    Vec result{};
+    for (int i = 0; i < 3; ++i) result[i] = matrix[i]*v[0] + matrix[4+i]*v[1] + matrix[8+i]*v[2];
+    return result;
+}
+Vec point(const Mat& matrix, const Vec& v) {
+    return direction(matrix, v) + Vec{matrix[12], matrix[13], matrix[14]};
+}
+Mat multiply(const Mat& a, const Mat& b) {
+    Mat product{};
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            for (int i = 0; i < 4; ++i) product[4*c+r] += a[4*i+r]*b[4*c+i];
+    return product;
+}
+
+static std::istream& operator>>(std::istream& in, Vec& v) { return in >> v[0] >> v[1] >> v[2]; }
+static std::istream& operator>>(std::istream& in, Point2& v) { return in >> v[0] >> v[1]; }
+
+Mat rigid(const Vec& axis, double radians, const Vec& from, const Vec& to) {
+    const auto [x, y, z] = axis;
+    const float c = float(std::cos(radians)), s = float(std::sin(radians)), k = 1-c;
+    Mat matrix{float(c+x*x*k), float(y*x*k+z*s), float(z*x*k-y*s), 0,
+               float(x*y*k-z*s), float(c+y*y*k), float(z*y*k+x*s), 0,
+               float(x*z*k+y*s), float(y*z*k-x*s), float(c+z*z*k), 0, 0, 0, 0, 1};
+    const Vec translation = to - direction(matrix, from);
+    for (int i = 0; i < 3; ++i) matrix[12+i] = float(translation[i]);
+    return matrix;
+}
+
+bool Support::contains(double x, double z) const {
+    const Vec offset{x-origin[0], 0, z-origin[2]};
+    for (const Vec& axis : {u, v}) {
+        const double t = dot(offset, axis) / dot(axis, axis);
+        if (!(t >= -1e-6 && t <= 1+1e-6)) return false;
+    }
+    return true;
+}
+
+void Collider::update(const Mat& matrix) {
+    const Vec moved = point(matrix, center);
+    Vec extent{};
+    for (int j = 0; j < 3; ++j) {
+        const Vec axis = direction(matrix, axes[j]);
+        for (int i = 0; i < 3; ++i) extent[i] += std::abs(axis[i]) * radius[j];
+    }
+    minimum = moved - extent;
+    maximum = moved + extent;
+}
+
+void Door::update(double dt, std::vector<Mat>& poses) {
+    const double limit = dt * (track.empty() ? 118 : .52);
+    value += std::clamp(target-value, -limit, limit);
+    if (track.empty()) {
+        poses[pose] = rigid(axis, (value-initial)*std::numbers::pi/180, hinge, hinge);
+        return;
+    }
+    const auto frame = [&](double phase, int k) {
+        const double sample = phase * (track.size()-1);
+        const auto i = std::size_t(sample), next = std::min(i+1, track.size()-1);
+        const auto interpolate = [&](int hinge_index) {
+            const auto& a = track[i][hinge_index];
+            const auto& b = track[next][hinge_index];
+            return Point2{std::lerp(a[0], b[0], sample-i), std::lerp(a[1], b[1], sample-i)};
+        };
+        const auto a = interpolate(k), b = interpolate(k+1);
+        return std::pair{Vec{(a[0]+b[0])/2, (a[1]+b[1])/2, 0}, std::atan2(b[1]-a[1], b[0]-a[0])};
+    };
+    for (int k = 0; k < panels; ++k) {
+        const auto [origin, original] = frame(initial, k);
+        const auto [moved, angle] = frame(value, k);
+        poses[pose+k] = rigid({0, 0, 1}, angle-original, origin, moved);
+    }
+}
+
+static void collision_record(WalkWorld& state, const std::string& key, std::istream& row) {
+    if (key == "surface") {
+        Support surface{};
+        row >> surface.origin >> surface.u >> surface.v;
+        surface.u = surface.u - surface.origin;
+        surface.v = surface.v - surface.origin;
+        if (row) state.surfaces.push_back(surface);
+    } else if (key == "box") {
+        Collider box{};
+        row >> box.pose >> box.surface >> box.center >> box.radius;
+        for (auto& axis : box.axes) row >> axis;
+        if (row && row.rdbuf()->in_avail() && row >> std::ws && !row.eof())
+            row >> box.radius_scale >> box.walk_support;
+        if (row) {
+            box.update(identity);
+            state.colliders.push_back(box);
+        }
+    } else throw std::runtime_error("Unexpected Blueprint collision geometry record");
+}
+
+static Vec safe_spawn(const WalkWorld& world, const Vec& eye, double authored_eye) {
+    const auto& direction = world.start_direction;
+    const Vec setback = eye - Vec{direction[0], 0, direction[2]}*.34;
+    const auto supported = std::any_of(world.surfaces.begin(), world.surfaces.end(), [&](const Support& surface) {
+        return std::abs(surface.origin[1]-(setback[1]-authored_eye)) < .046 &&
+               surface.contains(setback[0], setback[2]);
+    });
+    return supported ? setback : eye;
+}
+
+Scene::Scene(const std::filesystem::path& path, bool safety_mode,
+             const std::function<void(MapMachine&)>& configure, bool standalone_still)
+    : folder(std::filesystem::absolute(path).parent_path()), safety(safety_mode) {
+    auto& state = *local_walk;
+    std::ifstream file(path);
+    std::string line, dll, entry;
+    if (!std::getline(file, line) || line != "nodus.machine-studio-property.v1")
+        throw std::runtime_error("Invalid SDL Studio property file");
+    Vec eye{}, target{};
+    double authored_eye{};
+    int track_rows = 0;
+    std::vector<Light> lamps;
+    while (std::getline(file, line)) {
+        std::istringstream row(line);
+        std::string key, name;
+        if (!(row >> key)) continue;
+        if (key.starts_with("map_")) {
+            if (safety) continue;
+            if (standalone_still && (key.starts_with("map_programmer") || key == "map_panel_order" ||
+                                     key.starts_with("map_sheet_") || key.starts_with("map_tone"))) continue;
+            if (key == "map_machine" && !map_machine) map_machine = std::make_unique<MapMachine>();
+            if (!map_machine) throw std::runtime_error("Map data was supplied without a placed machine");
+            map_machine->record(key, row);
+        } else if (key == "physics") row >> std::quoted(dll) >> std::quoted(entry);
+        else if (key == "input") {
+            double value{};
+            row >> name >> value;
+            state.physics_in.emplace(name, state.inputs.size());
+            state.inputs.push_back(value);
+        } else if (key == "output") {
+            row >> name;
+            state.physics_out.emplace(name, state.outputs.size());
+            state.outputs.push_back(0);
+        } else if (key == "surface" || key == "box") {
+            collision_record(state, key, row);
+        } else if (key == "door") {
+            Door door{};
+            row >> std::quoted(door.name) >> door.threshold >> door.width >> door.initial >> door.open >> door.locked;
+            door.target = door.value = door.initial;
+            state.doors.push_back(door);
+        } else if (key == "hinge" && !state.doors.empty()) {
+            auto& door = state.doors.back();
+            row >> door.pose >> door.axis >> door.hinge;
+        } else if (key == "cabinet_leaf" && !state.doors.empty()) {
+            auto& door = state.doors.back();
+            row >> door.right >> door.up >> door.normal >> door.cabinet_height;
+            if (!row || door.cabinet_height <= 0.) throw std::runtime_error("Invalid cabinet door surface");
+        } else if (key == "track" && !state.doors.empty()) {
+            auto& door = state.doors.back();
+            row >> door.pose >> door.panels >> track_rows;
+            if (door.panels <= 0 || track_rows < 2) throw std::runtime_error("Invalid garage door track");
+        } else if (key == "sample" && !state.doors.empty() && track_rows > 0) {
+            auto& door = state.doors.back();
+            auto& sample = door.track.emplace_back(door.panels+1);
+            for (auto& hinge : sample) row >> hinge;
+            --track_rows;
+        } else if (key == "poses") {
+            int count{};
+            row >> count;
+            if (count < 1) throw std::runtime_error("Missing Studio pose table");
+            state.poses.resize(count, identity);
+        } else if (key == "minimum") row >> state.minimum;
+        else if (key == "maximum") row >> state.maximum;
+        else if (key == "camera") row >> eye >> target >> fov >> authored_eye;
+        else if (key == "revision" || key == "trigger") continue;
+        else if (key == "resident") row >> avatar_pose;
+        else if (key == "monitor_knob_pose") row >> monitor_knob_pose;
+        else if (key == "light_panel_pose") {
+            auto& control = light_panel_poses.emplace_back();
+            row >> control.pose >> std::quoted(control.action) >> control.center >> control.normal;
+        }
+        else if (key == "tone_segment") {
+            auto& glyph = tone_segments.emplace_back();
+            row >> glyph.pose >> std::quoted(glyph.owner) >> glyph.slot >> glyph.segment;
+            if (!row || (glyph.slot == -1 ? glyph.segment != 'k' :
+                glyph.slot < 0 || glyph.slot >= 7 || glyph.segment < 'a' || glyph.segment > 'g'))
+                throw std::runtime_error("Invalid tone-generator LCD segment");
+        }
+        else if (key == "rack_binder") {
+            auto& binder = rack_binders.emplace_back();
+            row >> std::quoted(binder.rack) >> binder.pose >> binder.center
+                >> binder.right >> binder.up >> binder.normal >> binder.half;
+            if (!row || binder.rack.empty() || binder.half[0] <= 0 || binder.half[1] <= 0)
+                throw std::runtime_error("Invalid rack binder");
+        }
+        else if (key == "rack_manual_title") {
+            if (rack_binders.empty() || !(row >> std::quoted(rack_binders.back().title)))
+                throw std::runtime_error("Invalid rack manual title");
+        }
+        else if (key == "rack_manual_machine") {
+            if (rack_binders.empty()) throw std::runtime_error("Rack machine has no manual");
+            auto& machine = rack_binders.back().machines.emplace_back();
+            if (!(row >> std::quoted(machine.identity) >> std::quoted(machine.label)) || machine.identity.empty())
+                throw std::runtime_error("Invalid rack manual machine");
+        }
+        else if (key == "inventory_part") {
+            auto& part = inventory_parts.emplace_back();
+            row >> std::quoted(part.identity) >> std::quoted(part.label) >> part.pose >> part.tool
+                >> part.center >> part.normal >> part.radius;
+            if (!row || part.identity.empty() || part.label.empty() || part.radius <= 0)
+                throw std::runtime_error("Invalid inventory part");
+            part.requires_tool = !part.tool;
+            if (!row.eof()) row >> std::ws;
+            if (!row.eof() && !(row >> part.requires_tool >> part.lead >> std::quoted(part.power_target)))
+                throw std::runtime_error("Invalid inventory connection");
+        }
+        else if (key == "inventory_workbench") {
+            Vec mount;
+            if (!(row >> mount)) throw std::runtime_error("Invalid workbench mount");
+            inventory_workbench = mount;
+        }
+        else if (key == "workbench_notebook") {
+            Vec location;
+            if (!(row >> location)) throw std::runtime_error("Invalid workbench notebook position");
+            workbench_notebook = location;
+        }
+        else if (key == "workbench_circuit") {
+            auto& book = circuit_sketchbook.emplace();
+            row >> book.location;
+        }
+        else if (key == "office_stock") {
+            auto& stock = office_stock.emplace();
+            row >> stock.mail >> stock.catalogue;
+            if (!row || stock.mail >= inventory_parts.size() || !inventory_parts[stock.mail].output_bin)
+                throw std::runtime_error("Invalid office mail tray");
+        }
+        else if (key == "stock_entry") {
+            if (!office_stock) throw std::runtime_error("The stock entry has no office catalogue");
+            auto& entry = office_stock->entries.emplace_back();
+            row >> entry.chassis >> std::quoted(entry.key) >> std::quoted(entry.description)
+                >> std::quoted(entry.typical) >> std::quoted(entry.location);
+            if (!row || entry.chassis >= inventory_parts.size() || !inventory_parts[entry.chassis].chassis ||
+                entry.key.empty() || entry.location.empty() || entry.description.empty())
+                throw std::runtime_error("Invalid placed stock entry");
+        }
+        else if (key == "circuit_part" || key == "circuit_pad" || key == "circuit_seed") {
+            if (!circuit_sketchbook) throw std::runtime_error("Circuit data has no bench sketchbook");
+            auto& book = *circuit_sketchbook;
+            if (key == "circuit_part") {
+                auto& part = book.parts.emplace_back();
+                row >> std::quoted(part.key) >> std::quoted(part.label) >> std::quoted(part.value) >> part.half;
+            } else if (key == "circuit_pad") {
+                if (book.parts.empty()) throw std::runtime_error("Circuit pad has no footprint");
+                auto& pad = book.parts.back().pads.emplace_back();
+                row >> std::quoted(pad.name) >> pad.at;
+            } else {
+                std::string line;
+                row >> std::quoted(line);
+                book.source += line + '\n';
+            }
+        }
+        else if (key == "panel_sketchbook") {
+            auto& book = panel_sketchbook.emplace();
+            row >> book.location >> std::quoted(book.machine) >> std::quoted(book.label);
+            if (book.machine.empty() || book.label.empty()) throw std::runtime_error("Invalid panel sketchbook");
+        }
+        else if (key == "panel_drawing" || key == "panel_window" || key == "panel_hole" ||
+                 key == "panel_fitting" || key == "panel_offset") {
+            if (!panel_sketchbook) throw std::runtime_error("Panel geometry has no sketchbook");
+            auto& book = *panel_sketchbook;
+            if (key == "panel_offset") {
+                std::string name;
+                Point2 offset{};
+                if (!(row >> std::quoted(name) >> offset) || !book.offsets.emplace(name,offset).second)
+                    throw std::runtime_error("Invalid packaged panel offset");
+            } else {
+                if (key == "panel_drawing") row >> std::quoted(book.faces.emplace_back().label);
+                if (book.faces.empty()) throw std::runtime_error("A panel drawing needs a face");
+                auto& face = book.faces.back();
+                if (key == "panel_hole") row >> face.holes.emplace_back();
+                else if (key == "panel_fitting") {
+                    auto& item = face.fittings.emplace_back();
+                    row >> std::quoted(item.identity) >> std::quoted(item.label) >> item.center >> item.half >> item.round;
+                    if (item.identity.empty() || item.half[0] <= 0 || item.half[1] <= 0)
+                        throw std::runtime_error("Invalid movable panel fitting");
+                } else {
+                    auto& contour = key == "panel_drawing" ? face.outline : face.windows.emplace_back();
+                    while (!row.eof() && row >> std::ws && !row.eof()) {
+                        Point2 point;
+                        if (!(row >> point)) throw std::runtime_error("Invalid panel contour vertex");
+                        contour.push_back(point);
+                    }
+                    if (contour.size() < 3) throw std::runtime_error("A panel contour needs three points");
+                }
+            }
+        }
+        else if (key == "inventory_grip") {
+            std::size_t index{};
+            if (!(row >> index) || index >= inventory_parts.size() || !inventory_parts[index].lead)
+                throw std::runtime_error("Invalid cable grip owner");
+            auto& grip = inventory_parts[index].grips.emplace_back();
+            if (!(row >> grip.center >> grip.normal >> grip.radius) || grip.radius <= 0)
+                throw std::runtime_error("Invalid cable grip");
+        }
+        else if (key == "inventory_harness_variant") {
+            std::size_t index{},plate{};
+            int pose{};
+            bool revised{};
+            if (!(row >> index >> pose) || index >= inventory_parts.size() || !inventory_parts[index].lead || pose <= 0)
+                throw std::runtime_error("Invalid rear harness variant");
+            auto& route = inventory_parts[index].harness_variants.emplace_back();
+            route.pose = pose;
+            while (row >> plate) {
+                if (!(row >> revised) || plate >= inventory_parts.size()) throw std::runtime_error("Invalid harness plate seat");
+                route.plates.emplace_back(plate,revised);
+            }
+            if (route.plates.empty()) throw std::runtime_error("A revised harness needs its plate seats");
+            row.clear();
+        }
+        else if (key == "inventory_harness_model" || key == "inventory_harness_grip") {
+            std::size_t index{};
+            if (!(row >> index) || index >= inventory_parts.size() || inventory_parts[index].harness_variants.empty())
+                throw std::runtime_error("Invalid rear harness grip owner");
+            auto& route = inventory_parts[index].harness_variants.back();
+            if (key == "inventory_harness_model") {
+                if (!(row >> std::quoted(route.model)) || route.model.empty())
+                    throw std::runtime_error("Invalid rear harness model");
+            } else {
+                auto& grip = route.grips.emplace_back();
+                if (!(row >> grip.center >> grip.normal >> grip.radius) || grip.radius <= 0)
+                    throw std::runtime_error("Invalid rear harness grip");
+            }
+        }
+        else if (key == "inventory_chassis") {
+            std::size_t index{}, needed{};
+            if (!(row >> index) || index >= inventory_parts.size())
+                throw std::runtime_error("Invalid serviceable chassis");
+            auto& part = inventory_parts[index];
+            part.chassis = true;
+            if (!(row >> part.rest_origin >> part.chassis_half[0] >> part.chassis_half[1]) ||
+                part.chassis_half[0] <= 0 || part.chassis_half[1] <= 0)
+                throw std::runtime_error("Invalid chassis face");
+            while (row >> needed) part.release.push_back(needed);
+            row.clear();
+        }
+        else if (key == "inventory_chassis_poses") {
+            std::size_t index{};
+            int pose{};
+            if (!(row >> index) || index >= inventory_parts.size())
+                throw std::runtime_error("Invalid chassis pose owner");
+            while (row >> pose) inventory_parts[index].assembly_poses.push_back(pose);
+            row.clear();
+        }
+        else if (key == "inventory_service") {
+            std::size_t index{}, parent{}, needed{};
+            bool cover{};
+            if (!(row >> index >> parent >> cover) || index >= inventory_parts.size() ||
+                parent >= inventory_parts.size() || !inventory_parts[parent].chassis)
+                throw std::runtime_error("Invalid bench service part");
+            auto& part = inventory_parts[index];
+            part.bench_parent = parent;
+            part.cover = cover;
+            while (row >> needed) part.release.push_back(needed);
+            row.clear();
+        }
+        else if (key == "inventory_case_booklet") {
+            std::size_t index{};
+            InventoryPart::CaseBooklet book{};
+            if (!(row >> index >> book.pose >> std::quoted(book.machine) >> book.center >> book.pivot >>
+                  book.right >> book.up >> book.normal >> book.half[0] >> book.half[1]) ||
+                index >= inventory_parts.size() || !inventory_parts[index].cover || book.machine.empty() ||
+                book.pose <= 0 || book.half[0] <= 0. || book.half[1] <= 0.)
+                throw std::runtime_error("Invalid machine cover booklet");
+            inventory_parts[index].booklet = std::move(book);
+        }
+        else if (key == "inventory_workpiece") {
+            std::size_t index{};
+            if (!(row >> index) || index >= inventory_parts.size() || !(row >> inventory_parts[index].rest_origin))
+                throw std::runtime_error("Invalid bench workpiece");
+            inventory_parts[index].workpiece = true;
+        }
+        else if (key == "inventory_output_bin" || key == "inventory_output_item" || key == "inventory_panel_board") {
+            std::size_t index{}, cover{};
+            if (!(row >> index) || index >= inventory_parts.size())
+                throw std::runtime_error("Invalid Fabricator inventory item");
+            auto& part = inventory_parts[index];
+            if (key == "inventory_output_bin") {
+                part.output_bin = true;
+            } else if (key == "inventory_output_item") {
+                std::size_t bin{};
+                if (!(row >> bin >> std::quoted(part.fabrication_key)) ||
+                    ((!part.workpiece || !part.fabrication_key.empty()) &&
+                     (part.fabrication_key.size() != 64 ||
+                      part.fabrication_key.find_first_not_of("0123456789abcdef") != std::string::npos)) ||
+                    bin >= inventory_parts.size() || !inventory_parts[bin].output_bin)
+                    throw std::runtime_error("Invalid manufactured item");
+                part.output_item = true;
+                part.pickup_bin = bin;
+            } else {
+                if (!(row >> cover >> std::quoted(part.fabrication_key) >> std::quoted(part.machine_owner)) ||
+                    cover >= inventory_parts.size() || !inventory_parts[cover].cover ||
+                    !part.bench_parent || inventory_parts[cover].bench_parent != part.bench_parent ||
+                    (!part.fabrication_key.empty() && part.fabrication_key.size() != 64) || part.machine_owner.empty())
+                    throw std::runtime_error("Invalid bench PCB mount");
+                part.panel_cover = cover;
+                if (!row.eof()) row >> std::ws;
+                if (!row.eof() && !(row >> part.rear_board))
+                    throw std::runtime_error("Invalid PCB seat side");
+            }
+        }
+        else if (key == "inventory_chip_seat") {
+            std::size_t index{}, cover{};
+            if (!(row >> index >> cover) || index >= inventory_parts.size() ||
+                cover >= inventory_parts.size() || !inventory_parts[cover].cover)
+                throw std::runtime_error("Invalid workbench chip seat");
+            auto& part = inventory_parts[index];
+            if (!(row >> std::quoted(part.chip_board) >> std::quoted(part.machine_owner)) || part.chip_board.empty() ||
+                !part.bench_parent || part.bench_parent != inventory_parts[cover].bench_parent)
+                throw std::runtime_error("Invalid workbench chip board");
+            part.panel_cover = cover;
+            part.fabrication_key = part.chip_board;
+        }
+        else if (key == "inventory_plate_mount" || key == "inventory_pcb_plate" ||
+                 key == "inventory_mount_variant" || key == "inventory_shift_fitting") {
+            std::size_t index{}, plate{};
+            if (!(row >> index) || index >= inventory_parts.size() ||
+                !(inventory_parts[index].panel_cover || (key == "inventory_mount_variant" && inventory_parts[index].cover)))
+                throw std::runtime_error("Invalid panel assembly seat");
+            auto& part = inventory_parts[index];
+            if (key == "inventory_plate_mount") part.plate_mount = true;
+            else if (key == "inventory_pcb_plate") {
+                if (!(row >> plate) || plate >= inventory_parts.size() || plate == index)
+                    throw std::runtime_error("Invalid PCB faceplate dependency");
+                part.pcb_plate = plate;
+            } else if (key == "inventory_mount_variant") {
+                int pose{};
+                std::string revision;
+                if (!(row >> plate >> pose >> std::quoted(revision)) || plate >= inventory_parts.size() ||
+                    !inventory_parts[plate].workpiece || pose <= 0 ||
+                    (!revision.empty() && revision.size() != 64))
+                    throw std::runtime_error("Invalid alternate mounting detail");
+                part.mount_variant = InventoryPart::MountVariant{plate,pose,std::move(revision)};
+            } else {
+                InventoryPart::Fitting fitting{};
+                if (!(row >> fitting.pose >> fitting.offset) || fitting.pose <= 0)
+                    throw std::runtime_error("Invalid plate fitting position");
+                row >> std::ws;
+                if (!row.eof()) row >> std::quoted(fitting.name);
+                if (!row.eof()) row >> fitting.requires_revised_plate;
+                part.fittings.push_back(fitting);
+            }
+        }
+        else if (key == "inventory_knob_mount") {
+            std::size_t index{};
+            InventoryPart::KnobMount mount{};
+            if (!(row >> index >> mount.board >> mount.plate >> mount.shaft >> mount.cap >> mount.pointer >> mount.fitting
+                  >> mount.extension >> std::quoted(mount.revision)) || index >= inventory_parts.size() ||
+                !inventory_parts[index].bench_parent || mount.plate < -1 || mount.shaft < 1 || mount.cap < 1 ||
+                mount.pointer < 0 || mount.fitting < 0 || !std::isfinite(mount.extension) || mount.extension < 0.)
+                throw std::runtime_error("Invalid workbench knob mount");
+            if (!row.eof()) row >> mount.requires_revised_plate;
+            inventory_parts[index].knob_mount = std::move(mount);
+        }
+        else if (key == "inventory_print_template") {
+            std::size_t index{};
+            if (!(row >> index) || index >= inventory_parts.size() || !inventory_parts[index].output_item)
+                throw std::runtime_error("Invalid tray print template");
+            inventory_parts[index].print_template = true;
+        }
+        else if (key == "inventory_programmer_socket") {
+            std::size_t index{};
+            int site{};
+            if (!(row >> index >> site) || index >= inventory_parts.size() || site < 1 ||
+                inventory_parts[index].programmer_socket)
+                throw std::runtime_error("Invalid programmer socket inventory part");
+            auto& part = inventory_parts[index];
+            part.programmer_socket = site;
+            if (!part.output_bin) {
+                std::size_t bin{};
+                if (!(row >> bin) || bin >= inventory_parts.size() || !inventory_parts[bin].output_bin ||
+                    inventory_parts[bin].programmer_socket != site || part.output_item)
+                    throw std::runtime_error("Invalid programmed chip geometry");
+                part.output_item = true;
+                part.pickup_bin = bin;
+            }
+        }
+        else if (key == "inventory_output_producer") {
+            std::size_t index{};
+            std::string producer;
+            if (!(row >> index >> std::quoted(producer)) || producer.empty() ||
+                index >= inventory_parts.size() ||
+                (!inventory_parts[index].workpiece && !inventory_parts[index].print_template) ||
+                !inventory_parts[index].output_item || !inventory_parts[index].output_producer.empty())
+                throw std::runtime_error("Invalid workpiece output producer");
+            inventory_parts[index].output_producer = std::move(producer);
+            if (!row.eof()) row >> std::ws;
+            if (!row.eof() && !(row >> std::quoted(inventory_parts[index].output_recipe)))
+                throw std::runtime_error("Invalid workpiece output job");
+        }
+        else if (key == "rack_inspection") {
+            if (rack_binders.empty()) throw std::runtime_error("Inspection has no rack binder");
+            auto& finding = rack_binders.back().findings.emplace_back();
+            row >> std::quoted(finding.owner) >> std::quoted(finding.part) >> std::quoted(finding.issue);
+            if (!row || finding.part.empty() || finding.issue.empty())
+                throw std::runtime_error("Invalid rack inspection finding");
+        }
+        else if (key == "phong_led") row >> phong_led;
+        else if (key == "light_mesh_center") {
+            row >> light_mesh_center >> light_mesh_radius;
+            if (!(light_mesh_radius > 0.)) throw std::runtime_error("Invalid Light mesh radius");
+        }
+        else if (key == "face_control") {
+            auto& control = face_controls.emplace_back();
+            row >> std::quoted(control.owner) >> std::quoted(control.identity) >> std::quoted(control.label)
+                >> std::quoted(control.machine) >> std::quoted(control.action) >> control.drag
+                >> control.center >> control.right >> control.up >> control.normal >> control.half;
+            if (row.rdbuf()->in_avail()) row >> control.rear >> control.panel_center >> control.panel_half;
+            if (row.rdbuf()->in_avail()) row >> control.detented;
+            if (!row.eof()) row >> std::ws;
+            if (!row.eof()) row >> control.pose;
+            if (!row.eof()) {
+                int required = -1;
+                if (row >> required; required >= 0) {
+                    if (static_cast<std::size_t>(required) >= inventory_parts.size())
+                        throw std::runtime_error("Invalid required part for " + control.identity);
+                    control.required_part = static_cast<std::size_t>(required);
+                }
+            }
+            if (control.half[0] <= 0 || control.half[1] <= 0)
+                throw std::runtime_error("Invalid faceplate control " + control.identity);
+        }
+        else if (key == "hdr_monitor") {
+            std::string layer;
+            int material{};
+            row >> layer >> material;
+            const int index = layer == "linear" ? 0 : layer == "hdr" ? 1 : -1;
+            if (index < 0 || hdr_monitors[index] ||
+                (hdr_monitor_material >= 0 && hdr_monitor_material != material))
+                throw std::runtime_error("Invalid exposure rack monitor");
+            hdr_monitor_material = material;
+            auto& panel = hdr_monitors[index].emplace();
+            row >> panel.width >> panel.height >> panel.center >> panel.right >> panel.up >> panel.normal;
+            if (panel.width != HdrMonitorFrame::width || panel.height != HdrMonitorFrame::height)
+                throw std::runtime_error("Exposure rack monitor resolution does not match its firmware");
+        }
+        else if (key == "blueprint_screen") {
+            auto& panel = projection.emplace();
+            row >> panel.material >> panel.width >> panel.height >> panel.center >> panel.right >> panel.up >> panel.normal;
+        } else if (key == "blueprint_control" && projection) {
+            static const std::map<std::string, int> commands{
+                {"map",1},{"reference",2},{"previous",3},{"next",4},{"publish",5},{"wall",6}};
+            row >> name;
+            auto& button = projection->controls.emplace_back();
+            button.command = commands.at(name);
+            row >> button.center >> button.half;
+        } else if (key == "wall_projector") {
+            auto& wall = wall_projection.emplace();
+            row >> wall.width >> wall.height >> wall.lens >> wall.target >> wall.half;
+            if (wall.width < 1 || wall.height < 1 || wall.half[0] <= 0 || wall.half[1] <= 0 ||
+                wall.target[2]-wall.lens[2] <= .15)
+                throw std::runtime_error("Invalid ceiling projector installation");
+        } else if (key == "monitor") {
+            auto& panel = monitor.emplace();
+            row >> panel.material >> panel.width >> panel.height >> panel.center >> panel.right >> panel.up >> panel.normal;
+        } else if (key == "monitor_level" && monitor) {
+            auto& level = monitor->levels.emplace_back();
+            row >> level.height >> level.x >> level.y >> level.scale;
+            if (row && row.rdbuf()->in_avail())
+                row >> level.tile[0] >> level.tile[1] >> level.tile[2] >> level.tile[3];
+        } else if (key == "monitor_roster" && monitor) {
+            auto& panel = monitor->roster.emplace();
+            row >> panel.width >> panel.height >> panel.center >> panel.right >> panel.up >> panel.normal;
+        } else if (key == "monitor_control" && monitor) {
+            static const std::map<std::string, MapConsoleAction> actions{
+                {"seek", MapConsoleAction::seek}, {"freeze", MapConsoleAction::freeze}, {"mute", MapConsoleAction::mute},
+                {"ban", MapConsoleAction::ban}, {"teleport", MapConsoleAction::teleport},
+                {"floor", MapConsoleAction::floor}, {"follow", MapConsoleAction::follow}, {"zoom", MapConsoleAction::zoom},
+                {"pan_left", MapConsoleAction::pan_left}, {"pan_right", MapConsoleAction::pan_right},
+                {"pan_up", MapConsoleAction::pan_up}, {"pan_down", MapConsoleAction::pan_down}};
+            row >> name;
+            auto& control = monitor->controls.emplace_back();
+            control.action = actions.at(name);
+            row >> control.center >> control.half;
+        }
+        else if (key == "controls") row >> state.move_speed >> state.run_multiplier >> state.jump_speed >> state.sensitivity;
+        else if (key == "sun") {
+            Light sun{};
+            row >> sun_direction >> sun.color;
+            sun_direction = unit(sun_direction);
+            sun.intensity = 1;
+            sun.profile = sun.group = "Sun";
+            lights.push_back(sun);
+        } else if (key == "light_profile_display") {
+            auto& panel = light_profile_screen.emplace();
+            row >> light_profile_material >> panel.width >> panel.height >> panel.center
+                >> panel.right >> panel.up >> panel.normal;
+        } else if (key == "emissive_light" || key == "grouped_emissive_light") {
+            Light light{};
+            row >> light.position >> light.color >> light.intensity;
+            row >> std::ws;
+            if (!row.eof()) row >> std::quoted(light.profile) >> std::quoted(light.group);
+            (key == "emissive_light" ? lamps : grouped_lights).push_back(light);
+        } else if (key == "light") {
+            // Older property products must be repacked to register their mesh emitters.
+            continue;
+        } else if (key == "material") {
+            std::size_t count{};
+            row >> name >> count;
+            materials.emplace(name, count);
+        } else if (key == "vertices") row >> vertices;
+        else if (key == "instance") {
+            Placement placement;
+            placement.source = placements.size();
+            Vec translation{}, axis{};
+            row >> placement.first >> placement.count >> placement.material >> placement.pose
+                >> placement.opaque >> placement.center >> translation;
+            for (int col = 0; col < 3; ++col) {
+                row >> axis;
+                for (int i = 0; i < 3; ++i) placement.transform[4*col+i] = float(axis[i]);
+            }
+            if (row.rdbuf()->in_avail()) row >> placement.phong_segment;
+            if (row.rdbuf()->in_avail()) row >> placement.light_surface;
+            if (placement.phong_segment < -1 || placement.phong_segment >= 240)
+                throw std::runtime_error("Invalid Phong profile segment");
+            for (int i = 0; i < 3; ++i) placement.transform[12+i] = float(translation[i]);
+            placements.push_back(placement);
+        } else if (key == "mesh_detail" && !placements.empty()) {
+            auto& placement = placements.back();
+            if (placement.detail_count) throw std::runtime_error("Duplicate dense mesh for a placement");
+            row >> placement.detail_first >> placement.detail_count;
+        } else if (key == "sheet_mesh" && !placements.empty()) {
+            int pose{};
+            SheetMesh mesh{};
+            row >> pose >> mesh.first >> mesh.capacity;
+            for (auto& axis : mesh.axes) row >> axis;
+            row >> mesh.minimum >> mesh.maximum;
+            const auto& placement = placements.back();
+            if (!row || pose <= 0 || pose != placement.pose || mesh.first != placement.first ||
+                mesh.capacity < placement.count || !sheet_meshes.emplace(pose,std::move(mesh)).second)
+                throw std::runtime_error("Invalid reserved sheet mesh");
+        } else if ((key == "pcb_mesh" || key == "mounted_mesh") && !placements.empty()) {
+            int pose{};
+            PcbMesh mesh{};
+            row >> pose >> std::quoted(mesh.material) >> mesh.detail >> mesh.first >> mesh.capacity;
+            const auto& placement = placements.back();
+            const auto first = mesh.detail ? placement.detail_first : placement.first;
+            const auto count = mesh.detail ? placement.detail_count : placement.count;
+            if (!row || pose <= 0 || pose != placement.pose || mesh.detail > 1 || mesh.first != first ||
+                mesh.capacity < count || !count)
+                throw std::runtime_error("Invalid reserved PCB mesh");
+            pcb_meshes[pose].push_back(std::move(mesh));
+        } else throw std::runtime_error("Unexpected SDL property record " + key);
+        if (!row) throw std::runtime_error("Incomplete SDL property record " + key);
+    }
+    if (track_rows || state.poses.empty() || lights.size() != 1 || state.surfaces.empty() || !vertices || placements.empty() ||
+        !(fov > 0 && fov < 180 && state.move_speed > 0 && authored_eye > 0))
+        throw std::runtime_error("Incomplete SDL Studio property");
+    if (monitor && (monitor->width < 1 || monitor->height < 1 || monitor->levels.empty()))
+        throw std::runtime_error("Incomplete map monitor data");
+    if (map_machine) {
+        if (configure) configure(*map_machine);
+        auto sources = lamps;
+        sources.push_back(lights.front());
+        if (wall_projection) {
+            Light projector{};
+            projector.profile = projector.group = "Blueprint projector";
+            sources.push_back(std::move(projector));
+        }
+        map_machine->set_light_catalog(sources);
+        map_machine->boot(folder);
+        if (auto* blueprint = map_machine->blueprint()) {
+            if (!projection || projection->width < 1 || projection->height < 1 || projection->controls.size() < 4)
+                throw std::runtime_error("Incomplete Blueprint projector panel");
+            fiber_geometry = std::make_shared<const std::vector<float>>(blueprint->take_geometry());
+            fiber_slide = blueprint->take_slide();
+            if (fiber_geometry->size() != vertices*6) throw std::runtime_error("Blueprint mesh disagrees with its instances");
+            if (auto* rack = map_machine->views()) rack->attach_geometry(fiber_geometry);
+            state.surfaces.clear();
+            state.colliders.clear();
+            std::istringstream received(blueprint->collision());
+            while (std::getline(received, line)) {
+                std::istringstream row(line);
+                std::string key;
+                if (row >> key) {
+                    collision_record(state, key, row);
+                    if (!row) throw std::runtime_error("Incomplete Blueprint collision packet");
+                }
+            }
+            if (state.surfaces.empty() || state.colliders.empty())
+                throw std::runtime_error("Walk / Collide did not receive support surfaces and colliders");
+            for (const auto& spawn : blueprint->spawns()) if (spawn.local) {
+                target = target - eye + spawn.eye;
+                eye = spawn.eye;
+            }
+        }
+    }
+    const auto valid_pose = [&](int k) { return k >= 0 && std::size_t(k) < state.poses.size(); };
+    if (!valid_pose(monitor_knob_pose)) throw std::runtime_error("Invalid map console knob pose");
+    for (const auto& glyph : tone_segments)
+        if (!valid_pose(glyph.pose)) throw std::runtime_error("Invalid tone-generator LCD pose");
+    for (const auto& binder : rack_binders)
+        if (!valid_pose(binder.pose)) throw std::runtime_error("Invalid rack binder pose");
+    for (const auto& part : inventory_parts) {
+        if (!part.pose || !valid_pose(part.pose)) throw std::runtime_error("Invalid inventory part pose");
+        else if (part.chassis && (part.assembly_poses.empty() ||
+                 std::any_of(part.assembly_poses.begin(),part.assembly_poses.end(),
+                             [&](int pose) { return !pose || !valid_pose(pose); })))
+            throw std::runtime_error("Invalid inventory chassis assembly poses");
+        for (const auto& route : part.harness_variants) {
+            if (!part.lead || !valid_pose(route.pose) || route.grips.empty() ||
+                std::any_of(route.plates.begin(),route.plates.end(),[&](const auto& pair) {
+                    const auto& plate = inventory_parts.at(pair.first);
+                    return !plate.plate_mount || !plate.mount_variant;
+                })) throw std::runtime_error("Invalid rear harness variant geometry or plate seat");
+        }
+    }
+    for (std::size_t chassis = 0; chassis < inventory_parts.size(); ++chassis)
+        if (inventory_parts[chassis].chassis)
+            for (const auto fastener : inventory_parts[chassis].release)
+                inventory_parts.at(fastener).rack_mounts.push_back(chassis);
+    for (auto& control : face_controls) {
+        if (control.pose) {
+            if (!valid_pose(control.pose)) throw std::runtime_error("Invalid faceplate fitting pose");
+            continue;
+        }
+        auto longest = std::size_t{};
+        for (const auto& part : inventory_parts) {
+            if (!part.chassis) continue;
+            const auto scope = std::string_view(part.identity).substr(0,part.identity.rfind('/')+1);
+            if (scope.size() <= longest || !std::string_view(control.identity).starts_with(scope)) continue;
+            longest = scope.size();
+            control.pose = part.pose;
+        }
+    }
+    for (const auto& control : light_panel_poses)
+        if (!control.pose || !valid_pose(control.pose)) throw std::runtime_error("Invalid Light Controls knob pose");
+    for (const auto& part : inventory_parts) if (const auto& mount = part.knob_mount) {
+        if (!valid_pose(mount->shaft) || !valid_pose(mount->cap) || !valid_pose(mount->pointer) || !valid_pose(mount->fitting))
+            throw std::runtime_error("Invalid mounted knob geometry pose");
+    }
+    for (const auto& part : inventory_parts)
+        if (part.booklet && !valid_pose(part.booklet->pose)) throw std::runtime_error("Invalid booklet pose");
+    for (const auto& door : state.doors)
+        if (!valid_pose(door.pose) || !valid_pose(door.pose+std::max(door.panels-1, 0)))
+            throw std::runtime_error("Invalid Studio door pose");
+    for (const auto& box : state.colliders)
+        if (!valid_pose(box.pose)) throw std::runtime_error("Invalid Studio collider pose");
+    for (const auto& placement : placements)
+        if (!valid_pose(placement.pose) || placement.first+std::size_t(placement.count) > vertices ||
+            placement.detail_first+std::size_t(placement.detail_count) > vertices)
+            throw std::runtime_error("Invalid Studio instance range");
+    if (wall_projection) lights.push_back({wall_projection->lens, {1.,1.,1.}, {}, 18., {},
+                                           "Blueprint projector", "Blueprint projector"});
+    if (!grouped_lights.empty()) grouped_lights.insert(grouped_lights.begin(),lights.begin(),lights.end());
+    lights.insert(lights.end(), lamps.begin(), lamps.end());
+    state.start_direction = target-eye;
+    authored_eye_height = authored_eye;
+    state.spawn = safe_spawn(state, eye, authored_eye_height);
+    state.apply({WalkOperation::reset});
+    state.input("radius", state.radius);
+    state.input("minimum_x", state.minimum[0]); state.input("maximum_x", state.maximum[0]);
+    state.input("minimum_y", state.minimum[1]+state.eye_height-state.radius); state.input("maximum_y", state.maximum[1]);
+    state.input("minimum_z", state.minimum[2]); state.input("maximum_z", state.maximum[2]);
+    for (const char* field : {"dt", "position_x", "position_y", "position_z", "velocity_y"})
+        (void)state.physics_in.at(field);
+    (void)state.physics_out.at("position_y_next");
+    (void)state.physics_out.at("velocity_y_next");
+    state.load_physics(folder / std::filesystem::u8path(dll), entry);
+    if (map_machine) {
+        if (map_machine->boot_walk(local_walk)) local_walk.reset();
+        map_machine->sync_player(walking().position, WalkWorld::eye_height);
+        if (!standalone_still) {
+            map_machine->boot_inventory(inventory_parts);
+            sync_inventory_poses();
+        }
+        map_machine->apply_initial_table_modes();
+    } else {
+        for (const auto& part : inventory_parts) if (!part.output_producer.empty()) {
+            auto& pose = state.poses.at(part.pose);
+            pose[13] = 1024.f;
+            for (auto& box : state.colliders) if (box.pose == part.pose) box.update(pose);
+        }
+    }
+}
+
+Scene::~Scene() = default;
+
+void Scene::set_safety_mode(bool enabled) {
+    if (enabled == safety || (!enabled && !paused_machines)) return;
+    release_face_control();
+    end_map_dial_drag();
+    if (enabled) {
+        resume_walk_board = machine_walking();
+        if (resume_walk_board) local_walk = map_machine->release_walk();
+        paused_machines = std::move(map_machine);
+        local_walk->apply({WalkOperation::stop});
+    } else {
+        const auto position = local_walk->position;
+        const auto height = local_walk->height();
+        paused_machines->sync_player(position,height);
+        if (resume_walk_board) paused_machines->resume_walk(std::move(local_walk));
+        map_machine = std::move(paused_machines);
+    }
+    safety = enabled;
+}
+
+const std::vector<Light>& Scene::light_sources(std::size_t limit) const {
+    if (lights.size() <= limit) return lights;
+    if (!grouped_lights.empty() && grouped_lights.size() <= limit) return grouped_lights;
+    throw std::runtime_error("Studio has " + std::to_string(lights.size()) + " light sources and " +
+        std::to_string(grouped_lights.size()) + " after consolidating declared groups. Available slots: " +
+        std::to_string(limit));
+}
+
+void WalkWorld::load_physics(const std::filesystem::path& file, const std::string& entry) {
+    const auto path = file.u8string();
+    library.reset(SDL_LoadObject(reinterpret_cast<const char*>(path.c_str())));
+    if (!library) throw std::runtime_error(SDL_GetError());
+    physics = reinterpret_cast<PhysicsLaw>(SDL_LoadFunction(library.get(), entry.c_str()));
+    if (!physics) throw std::runtime_error(SDL_GetError());
+}
+
+const WalkWorld& Scene::walking() const {
+    return local_walk ? *local_walk : map_machine->walking();
+}
+
+Point2 MapMonitor::pixel(const Vec& feet) const {
+    const auto level = std::min_element(levels.begin(), levels.end(), [&](const Level& a, const Level& b) {
+        return std::abs(a.height-feet[1]) < std::abs(b.height-feet[1]);
+    });
+    return {feet[0]*level->scale+level->x, feet[2]*level->scale+level->y};
+}
+
+Point2 MapMonitor::player_pixel(const WalkWorld& world) const {
+    return pixel(world.position - Vec{0, world.height(), 0});
+}
+
+std::vector<Point2> MapMonitor::markers(const std::vector<Vec>& feet) const {
+    std::vector<Point2> points;
+    for (const auto& position : feet) {
+        const auto origin = pixel(position);
+        const auto free = [&](const Point2& point) {
+            return std::none_of(points.begin(), points.end(), [&](const Point2& peer) {
+                return std::hypot(point[0]-peer[0], point[1]-peer[1]) < 17.;
+            });
+        };
+        Point2 marker = origin;
+        for (int ring = 1; !free(marker) && ring <= 6; ++ring) {
+            for (int i = 0; i < 8; ++i) {
+                const double phi = i * std::numbers::pi/4;
+                const Point2 candidate{origin[0]+18*ring*std::cos(phi), origin[1]+18*ring*std::sin(phi)};
+                if (free(candidate)) { marker = candidate; break; }
+            }
+        }
+        points.push_back(marker);
+    }
+    return points;
+}
+
+MapMonitor::View MapMonitor::view(MapDisplaySettings settings, const std::optional<Vec>& selected) const {
+    std::array<double, 4> bounds{0., 0., double(width), double(height)};
+    int floor = settings.floor;
+    if (settings.follow && selected) {
+        const auto closest = std::min_element(levels.begin(), levels.end(), [&](const Level& a, const Level& b) {
+            return std::abs(a.height-(*selected)[1]) < std::abs(b.height-(*selected)[1]);
+        });
+        floor = int(closest-levels.begin());
+    }
+    if (floor >= 0 && std::size_t(floor) < levels.size() && levels[floor].tile[2] > 0) bounds = levels[floor].tile;
+    Point2 aim{bounds[0]+bounds[2]/2, bounds[1]+bounds[3]/2};
+    const double zoom = std::exp2(settings.zoom*.5);
+    const bool follow = settings.follow && selected.has_value();
+    if (follow) aim = pixel(*selected);
+    double span_x = bounds[2]/zoom, span_y = bounds[3]/zoom;
+    if (follow) {
+        span_x *= .47;
+        span_y = std::min(span_y*.47, span_x * height/width);
+    } else {
+        aim[0] += settings.pan_x * span_x/8;
+        aim[1] += settings.pan_y * span_y/8;
+    }
+    const double x = std::clamp(aim[0]-span_x/2, bounds[0], bounds[0]+(bounds[2]-span_x));
+    const double y = std::clamp(aim[1]-span_y/2, bounds[1], bounds[1]+(bounds[3]-span_y));
+    const double aspect = (span_x/span_y) / (double(width)/height);
+    return {{x, y, span_x, span_y}, {std::min(1., aspect), std::min(1., 1./aspect)}};
+}
+
+std::optional<Point2> MapMonitor::touched_pixel(const Vec& eye, const Vec& heading, const View& view) const {
+    const double approach = dot(heading, normal);
+    if (approach >= -.07) return std::nullopt;
+    const double distance = dot(center-eye, normal)/approach;
+    if (distance < .02 || distance > 1.35) return std::nullopt;
+    const auto hit = eye + heading*distance - center;
+    const Point2 uv{.5 + dot(hit, right)/view.inset[0], .5 - dot(hit, up)/view.inset[1]};
+    if (uv[0] < 0 || uv[0] > 1 || uv[1] < 0 || uv[1] > 1) return std::nullopt;
+    return Point2{view.crop[0] + uv[0]*view.crop[2], view.crop[1] + uv[1]*view.crop[3]};
+}
+
+std::optional<MapConsoleAction> MapMonitor::aimed_action(const Vec& eye, const Vec& heading, int wheel,
+                                                        bool include_roster) const {
+    const double approach = dot(heading, normal);
+    if (approach >= -.07) return std::nullopt;
+    const auto offset = [&](const Vec& target) -> std::optional<Vec> {
+        const double distance = dot(target-eye, normal) / approach;
+        if (distance < .02 || distance > 1.35) return std::nullopt;
+        return eye + heading*distance - target;
+    };
+    for (const auto& control : controls) {
+        const bool dial = control.action == MapConsoleAction::seek || control.action == MapConsoleAction::floor ||
+                          control.action == MapConsoleAction::zoom;
+        if (control.action != MapConsoleAction::follow && dial != (wheel != 0)) continue;
+        if (const auto hit = offset(control.center); hit &&
+            std::abs(dot(*hit, unit(right))) <= control.half[0] &&
+            std::abs(dot(*hit, unit(up))) <= control.half[1]) return control.action;
+    }
+    if (wheel && roster && include_roster) {
+        if (const auto hit = offset(roster->center); hit &&
+            std::abs(dot(*hit, roster->right)) <= .5 && std::abs(dot(*hit, roster->up)) <= .5)
+            return MapConsoleAction::seek;
+    }
+    return std::nullopt;
+}
+
+int Scene::send(WalkCommand command) {
+    if (!local_walk) {
+        const auto previous = walking().position;
+        try {
+            if (const auto result = map_machine->walk(command)) {
+                const auto& walk = walking();
+                if (std::all_of(walk.position.begin(),walk.position.end(),[](double value) { return std::isfinite(value); }) &&
+                    std::isfinite(walk.yaw) && std::isfinite(walk.pitch)) return *result;
+                throw std::runtime_error("Walk / Collide returned an invalid pose");
+            }
+            std::fputs("SDL walk recovery: Walk / Collide did not complete its command\n",stderr);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr,"SDL walk recovery: %s\n",error.what());
+        }
+        local_walk = map_machine->release_walk();
+        if (!local_walk) throw std::runtime_error("Walk / Collide lost its world state");
+        local_walk->position = previous;
+        local_walk->geometry_override.clear();
+        local_walk->geometry_override_revision = 0;
+        if (!std::isfinite(local_walk->yaw) || !std::isfinite(local_walk->pitch)) local_walk->apply({WalkOperation::reset});
+        walk_recovery = true;
+    }
+    const int result = local_walk->apply(command);
+    if (map_machine && !walk_recovery && command.operation == WalkOperation::walk)
+        map_machine->observe(local_walk->position, local_walk->height(), command.parameters[0]);
+    return result;
+}
+
+void Scene::retry_machine_walk() {
+    if (!walk_recovery || !map_machine || !local_walk) return;
+    map_machine->resume_walk(std::move(local_walk));
+    walk_recovery = false;
+}
+
+void Scene::reset() {
+    if (map_machine && map_machine->player_frozen()) return;
+    WalkCommand command{WalkOperation::reset};
+    if (map_machine && map_machine->blueprint()) {
+        for (const auto& point : map_machine->blueprint()->spawns()) if (point.local) {
+            const auto spawn = safe_spawn(walking(), point.eye, authored_eye_height);
+            command = {WalkOperation::spawn, {spawn[0], spawn[1], spawn[2]}};
+        }
+    }
+    send(command);
+    if (map_machine) {
+        map_machine->reset();
+        map_machine->sync_player(walking().position, WalkWorld::eye_height);
+    }
+}
+
+void Scene::look(double x, double y) {
+    if (x || y) send({WalkOperation::look, {x, y}});
+}
+
+Vec Scene::heading() const { return walking().heading(); }
+
+const Door* Scene::use() {
+    const int index = send({WalkOperation::use});
+    return index < 0 ? nullptr : &walking().doors.at(static_cast<std::size_t>(index));
+}
+
+bool Scene::move_doors(double dt) {
+    const bool moved = send({WalkOperation::doors, {dt}}) != 0;
+    refresh_fabricator_pickup();
+    refresh_print_pickup();
+    refresh_programmed_pickup();
+    if (!map_machine || inventory_output_revision == map_machine->output_revision()) return moved;
+    inventory_output_revision = map_machine->output_revision();
+    sync_inventory_poses();
+    return true;
+}
+
+void Scene::walk(double dt, double forward, double strafe, bool sprint, bool jump, WalkStance stance) {
+    if (map_machine && map_machine->player_frozen()) return;
+    const int posture = stance == WalkStance::crouch ? 4 : stance == WalkStance::bend ? 8 : 0;
+    send({WalkOperation::walk, {dt, forward, strafe, double((sprint ? 1 : 0) + (jump ? 2 : 0) + posture)}});
+}
+
+bool Scene::use_map_console(int wheel) {
+    if (!monitor || !map_machine) return false;
+    const auto action = monitor->aimed_action(walking().eye(), heading(), wheel);
+    if (!action) return false;
+    if (map_machine->console_action(*action, wheel) && *action == MapConsoleAction::freeze &&
+        map_machine->player_frozen()) stop();
+    return true;
+}
+
+bool Scene::begin_map_dial_drag() {
+    end_map_dial_drag();
+    if (!monitor || !map_machine) return false;
+    const auto action = monitor->aimed_action(walking().eye(),heading(),1,false);
+    if (!action || *action == MapConsoleAction::follow) return false;
+    held_map_dial = action;
+    return true;
+}
+
+bool Scene::drag_map_dial(double relative_y) {
+    if (!held_map_dial) return false;
+    constexpr double detent = 6.;
+    map_drag_distance -= relative_y;
+    const auto steps = static_cast<int>(map_drag_distance/detent);
+    if (steps) {
+        map_drag_distance -= steps*detent;
+        map_machine->console_action(*held_map_dial,steps);
+    }
+    return true;
+}
+
+void Scene::end_map_dial_drag() {
+    held_map_dial.reset();
+    map_drag_distance = 0.;
+}
+
+bool Scene::use_blueprint() {
+    if (!projection || !map_machine || !map_machine->blueprint()) return false;
+    const auto forward = heading();
+    const double approach = dot(forward, projection->normal);
+    if (approach >= -.07) return false;
+    for (const auto& button : projection->controls) {
+        const auto ray = walking().eye();
+        const double distance = dot(button.center-ray, projection->normal)/approach;
+        if (distance < .02 || distance > 1.65) continue;
+        const auto offset = ray+forward*distance-button.center;
+        if (std::abs(dot(offset, unit(projection->right))) > button.half[0] ||
+            std::abs(dot(offset, unit(projection->up))) > button.half[1]) continue;
+        map_machine->blueprint()->control(button.command);
+        return true;
+    }
+    return false;
+}
+
+bool Scene::dispatch_control(const FaceControl& control, int steps) {
+    if (!face_control_available(control)) return false;
+    const bool geometry_detail = (control.machine == "geometry" && control.action == "detail") ||
+        (control.machine == "nodus.studio.geometry.filter" && control.action == "mesh_detail");
+    if (paused_machines) {
+        if (control.machine == "phong" || control.machine == "nodus.studio.phong.panel")
+            return paused_machines->phong_control(control.action,steps);
+        if (control.machine == "nodus.studio.light" &&
+            (control.action == "light_limit" || control.action == "exposure_limit"))
+            return paused_machines->light_control(control.action,steps);
+        if (geometry_detail && paused_machines->views()) {
+            paused_machines->views()->adjust_detail(steps);
+            return true;
+        }
+    }
+    if (!map_machine) return false;
+    if (!steps && control.action == "go" && map_machine->programmer_owner(control.owner)) {
+        map_machine->program_notebook(inventory_feedback);
+        return true;
+    }
+    if (control.machine == "fab_chips:sheet_cycle" || control.machine == "fab_chips:sheet_cutter_cycle" ||
+        control.machine == "fab_chips:printer_cycle")
+        return !steps && map_machine->sheet_control(control.owner,control.action,inventory_feedback);
+    if (control.machine == "crt_tone_source.oscillator")
+        return map_machine->tone_control(control.owner,control.action,steps);
+    if (control.machine.starts_with("hot_light_rows.row_request('dimmer_row',"))
+        return map_machine->dimmer_control(control.owner,control.action,steps);
+    if (control.machine == "nodus.studio.light.panel" ||
+        (control.machine == "light" && control.owner.ends_with("/light-panel")))
+        return map_machine->light_panel_control(control.action,steps);
+    if (control.machine == "light" || control.machine == "nodus.studio.light")
+        return map_machine->light_control(control.action, steps);
+    if (control.machine == "phong" || control.machine == "nodus.studio.phong.panel")
+        return map_machine->phong_control(control.action, steps);
+    if (control.machine == "hdr" || control.machine == "nodus.studio.hdr")
+        return map_machine->hdr_control(control.action, steps);
+    if (control.machine == "nodus.studio.geometry.camera" && map_machine->views())
+        return map_machine->views()->adjust_camera(control.action,steps);
+    if (control.machine == "nodus.studio.camera.head" && map_machine->views())
+        return map_machine->views()->select_camera_head(control.owner);
+    if (geometry_detail && map_machine->views()) {
+        map_machine->views()->adjust_detail(steps);
+        return true;
+    }
+    if (control.machine == "nodus.studio.geometry.filter" && control.action == "sampled_visibility" &&
+        map_machine->views())
+        return map_machine->views()->adjust_sampled_visibility(steps);
+    if (control.machine == "blueprint" && map_machine->blueprint()) {
+        if (steps) return false;
+        static const std::map<std::string, int> actions{
+            {"map",1}, {"reference",2}, {"previous",3}, {"next",4}, {"publish",5}, {"wall",6}};
+        map_machine->blueprint()->control(actions.at(control.action));
+        return true;
+    }
+    if (control.machine == "nodus.studio.map_console") {
+        if (map_machine->console_panel_input(control.action,steps) && map_machine->player_frozen()) stop();
+        return true;
+    }
+    if (control.machine != "map") return false;
+    static const std::map<std::string, MapConsoleAction> actions{
+        {"seek",MapConsoleAction::seek}, {"freeze",MapConsoleAction::freeze}, {"mute",MapConsoleAction::mute},
+        {"ban",MapConsoleAction::ban}, {"teleport",MapConsoleAction::teleport}, {"floor",MapConsoleAction::floor},
+        {"follow",MapConsoleAction::follow}, {"zoom",MapConsoleAction::zoom}, {"pan_left",MapConsoleAction::pan_left},
+        {"pan_right",MapConsoleAction::pan_right}, {"pan_up",MapConsoleAction::pan_up}, {"pan_down",MapConsoleAction::pan_down}};
+    if (map_machine->console_action(actions.at(control.action),steps) && map_machine->player_frozen()) stop();
+    return true;
+}
+
+const FaceControl* Scene::aimed_face_control() const {
+    const auto eye = walking().eye(), forward = heading();
+    const FaceControl* nearest{};
+    double distance = 1.65;
+    for (const auto& door : walking().doors)
+        if (const auto hit = door.cabinet_hit(eye,forward,walking().poses.at(door.pose)))
+            distance = std::min(distance,*hit);
+    for (const auto& control : face_controls) {
+        if (!face_control_available(control)) continue;
+        const auto center = point(walking().poses.at(control.pose),control.center);
+        const double toward = dot(forward,control.normal);
+        if (toward >= -.07) continue;
+        const double hit = dot(center-eye,control.normal)/toward;
+        if (hit < .02 || hit >= distance) continue;
+        const auto offset = eye+forward*hit-center;
+        if (std::abs(dot(offset,control.right)) > control.half[0] ||
+            std::abs(dot(offset,control.up)) > control.half[1]) continue;
+        nearest = &control;
+        distance = hit;
+    }
+    return nearest;
+}
+
+bool Scene::face_control_available(const FaceControl& control) const {
+    if (!control.required_part) return true;
+    if (!map_machine) return false;
+    const auto& part = inventory_parts.at(*control.required_part);
+    const auto& mount = *part.knob_mount;
+    const auto& plate = *inventory_parts.at(mount.plate).mount_variant;
+    const auto installed = map_machine->installed_panel_boards();
+    return installed[*control.required_part] && installed[mount.board] && installed[mount.plate] == plate.plate+1;
+}
+
+const RackBinder* Scene::aimed_rack_binder() const {
+    const auto eye = walking().eye(), facing = heading();
+    const RackBinder* nearest{};
+    double range = 1.65;
+    for (const auto& binder : rack_binders) {
+        const auto& pose = walking().poses.at(binder.pose);
+        const auto normal = direction(pose,binder.normal);
+        const auto toward = dot(facing,normal);
+        if (toward >= -.07) continue;
+        const auto center = point(pose,binder.center);
+        const double hit = dot(center-eye,normal)/toward;
+        if (hit <= .02 || hit >= range) continue;
+        const auto offset = eye+facing*hit-center;
+        if (std::abs(dot(offset,direction(pose,binder.right))) > binder.half[0] ||
+            std::abs(dot(offset,direction(pose,binder.up))) > binder.half[1]) continue;
+        nearest = &binder;
+        range = hit;
+    }
+    return nearest;
+}
+
+const MapMachine* Scene::inventory_machine() const {
+    return map_machine ? map_machine.get() : paused_machines.get();
+}
+
+MapMachine* Scene::inventory_machine() {
+    return map_machine ? map_machine.get() : paused_machines.get();
+}
+
+bool Scene::case_booklet_open(std::size_t index) const {
+    const auto* map = inventory_machine();
+    const auto& cover = inventory_parts.at(index);
+    if (!map || !cover.booklet || map->bench_inventory_part() != cover.bench_parent || !cover.bench_parent)
+        return false;
+    const auto installed = map->installed_panel_boards();
+    return index < installed.size() && !installed[index];
+}
+
+static bool inventory_ray_blocked(const WalkWorld& world,const Vec& eye,const Vec& forward,double distance,
+                                  int target_pose = -1) {
+    for (const auto& box : world.colliders) {
+        // A cable's boot and terminal can enclose its grip on the same pose.
+        if (box.pose == target_pose) continue;
+        double enter = .02, leave = distance - .006;
+        const auto& pose = world.poses.at(box.pose);
+        const auto from = eye - point(pose,box.center);
+        for (int i = 0; i < 3 && enter <= leave; ++i) {
+            const auto axis = direction(pose,box.axes[i]);
+            const auto speed = dot(forward,axis), offset = dot(from,axis);
+            if (std::abs(speed) < 1e-8) {
+                if (std::abs(offset) > box.radius[i]) leave = -1.;
+            } else {
+                const auto a = (-box.radius[i]-offset)/speed, b = (box.radius[i]-offset)/speed;
+                enter = std::max(enter,std::min(a,b));
+                leave = std::min(leave,std::max(a,b));
+            }
+        }
+        if (enter <= leave) return true;
+    }
+    return false;
+}
+
+std::optional<std::size_t> Scene::aimed_inventory_part() const {
+    if (!map_machine) return {};
+    const auto owners = map_machine->inventory_owners();
+    const auto installed = map_machine->installed_panel_boards();
+    const auto bench = map_machine->bench_inventory_part();
+    const auto selected = map_machine->inventory_selection();
+    const auto equipped = selected ? map_machine->inventory_slots()[selected-1] : 0;
+    const auto& world = walking();
+    const auto eye = world.eye(), forward = heading();
+    double range = 1.65;
+    for (const auto& door : world.doors)
+        if (const auto hit = door.cabinet_hit(eye,forward,world.poses.at(door.pose)))
+            range = std::min(range,*hit);
+    std::optional<std::size_t> candidate, chassis;
+    double item_distance = range, chassis_distance = range;
+    double item_miss = std::numeric_limits<double>::infinity();
+    const auto consider_grip = [&](std::size_t i,const Vec& center,const Vec& normal,double radius) {
+        if (!inventory_parts[i].tool && dot(forward,normal) >= -.12) return;
+        const auto offset = center-eye;
+        const auto distance = dot(offset,forward);
+        if (distance < .02 || distance >= range || distance > item_distance+.025) return;
+        const auto miss = offset-forward*distance;
+        const auto error = dot(miss,miss)/(radius*radius);
+        if (error > 1. || (distance >= item_distance-.025 && error >= item_miss) ||
+            inventory_ray_blocked(world,eye,forward,distance,inventory_parts[i].pose)) return;
+        candidate = i;
+        item_distance = distance;
+        item_miss = error;
+    };
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        const auto& part = inventory_parts[i];
+        if ((part.output_item && (!part.workpiece || bench != i)) || (part.panel_cover && installed[*part.panel_cover])) continue;
+        if (part.programmer_socket && !map_machine->programmed_chip_in_socket(part.programmer_socket)) continue;
+        if (part.bench_parent && (bench != part.bench_parent || !inventory_workbench)) continue;
+        if (owners[i] && !part.panel_cover && !part.cover) {
+            if (!map_machine->inventory_carried_here(i)) continue;
+            if (part.chassis) {
+                if (equipped != i+1) continue;
+            } else if (!part.bench_parent && part.rack_mounts.empty()) continue;
+            if (part.requires_tool && (!equipped || !inventory_parts[equipped-1].tool)) continue;
+            if (std::any_of(part.rack_mounts.begin(),part.rack_mounts.end(),
+                            [&](std::size_t mount) { return owners[mount] || bench == mount; })) continue;
+        }
+        if (const auto* route = active_harness(part)) {
+            for (const auto& grip : route->grips) consider_grip(i,grip.center,grip.normal,grip.radius);
+            continue;
+        }
+        for (const auto& grip : part.grips)
+            consider_grip(i,owners[i] ? grip.center : point(world.poses.at(part.pose),grip.center),
+                          grip.normal,grip.radius);
+        const double facing = dot(forward,part.normal);
+        if (!part.tool && facing >= -.12) continue;
+        auto center = part.bench_parent
+            ? part.center + (*inventory_workbench - inventory_parts[*part.bench_parent].rest_origin)
+            : owners[i] ? part.center : point(world.poses.at(part.pose),part.center);
+        if (const auto& mount = part.knob_mount) {
+            if (mount->fitting) center = point(world.poses.at(mount->fitting),part.center);
+            const auto cap = installed[i];
+            if (cap && cap != i+1) center = center+part.normal*mount->extension;
+        }
+        if (!part.chassis) {
+            consider_grip(i,center,part.normal,part.radius);
+            continue;
+        }
+        const auto offset = center-eye;
+        const double distance = dot(offset,part.normal)/facing;
+        if (distance < .02 || distance >= range) continue;
+        const auto miss = offset - forward*distance;
+        const auto right = unit(cross({0.,1.,0.},part.normal));
+        const auto up = cross(part.normal,right);
+        if (std::abs(dot(miss,right)) > part.chassis_half[0] ||
+            std::abs(dot(miss,up)) > part.chassis_half[1]) continue;
+        if (distance < chassis_distance && !inventory_ray_blocked(world,eye,forward,distance)) {
+            chassis = i;
+            chassis_distance = distance;
+        }
+    }
+    // Screws and plugs laid against the face take precedence over the broad chassis target.
+    return candidate && item_distance <= chassis_distance+.018 ? candidate : chassis;
+}
+
+const InventoryPart* Scene::aimed_case_booklet() const {
+    const auto& world = walking();
+    const auto eye = world.eye(), facing = heading();
+    for (std::size_t i=0; i<inventory_parts.size(); ++i) {
+        if (!case_booklet_open(i)) continue;
+        const auto& part = inventory_parts[i];
+        const auto& book = *part.booklet;
+        const auto& pose = world.poses.at(book.pose);
+        const auto normal = direction(pose,book.normal);
+        const auto toward = dot(facing,normal);
+        if (toward >= -.07) continue;
+        const auto center = point(pose,book.center);
+        const auto hit = dot(center-eye,normal)/toward;
+        if (hit <= .02 || hit >= 1.65 || inventory_ray_blocked(world,eye,facing,hit,book.pose)) continue;
+        const auto delta = eye+facing*hit-center;
+        if (std::abs(dot(delta,direction(pose,book.right))) <= book.half[0] &&
+            std::abs(dot(delta,direction(pose,book.up))) <= book.half[1]) return &part;
+    }
+    return nullptr;
+}
+
+const InventoryPart::HarnessVariant* Scene::active_harness(const InventoryPart& lead) const {
+    if (lead.harness_variants.empty()) return nullptr;
+    const auto installed = map_machine->installed_panel_boards();
+    for (const auto& route : lead.harness_variants) {
+        if (std::all_of(route.plates.begin(),route.plates.end(),[&](const auto& match) {
+                const auto [plate,revised] = match;
+                const auto& option = inventory_parts[plate].mount_variant;
+                return installed[plate] && (installed[plate] == option->plate+1) == revised;
+            })) return &route;
+    }
+    return nullptr;
+}
+
+bool Scene::aimed_fabricator_output() const {
+    const auto aimed = aimed_inventory_part();
+    if (!aimed || !inventory_parts[*aimed].output_bin) return false;
+    const auto held = map_machine->inventory_owners();
+    const auto& mounts = inventory_parts[*aimed].release;
+    return !held[*aimed] && (mounts.empty() ||
+        std::any_of(mounts.begin(),mounts.end(),[&](auto item) { return !held[item]; }));
+}
+
+bool Scene::take_fabricator_output(std::size_t index) {
+    if (index >= inventory_parts.size() || !inventory_parts[index].output_item ||
+        !aimed_fabricator_output() || inventory_parts[index].pickup_bin != aimed_inventory_part()) return false;
+    if (map_machine->collect_fabricator_output(index) != 1) return false;
+    sync_inventory_poses();
+    inventory_feedback = "Picked up " + inventory_parts[index].label;
+    return true;
+}
+
+void Scene::refresh_fabricator_pickup() {
+    if (!map_machine) return;
+    const auto offer = map_machine->next_fabricator_pickup();
+    if (!offer) return;
+    const auto bin = std::find_if(inventory_parts.begin(),inventory_parts.end(),[](const InventoryPart& item) {
+        return item.output_bin && item.chassis;
+    });
+    if (bin == inventory_parts.end()) throw std::runtime_error("The Fabricator has no placed output drawer");
+    if (!offer->identity.starts_with("fabricator/output/") || offer->name.empty() || offer->revision.size() != 64 ||
+        offer->revision.find_first_not_of("0123456789abcdef") != std::string::npos ||
+        std::any_of(inventory_parts.begin(),inventory_parts.end(),[&](const InventoryPart& part) {
+            return part.identity == offer->identity;
+        })) throw std::runtime_error("Invalid Fabricator workpiece identity or revision");
+    InventoryPart part;
+    part.identity = offer->identity;
+    part.label = offer->name;
+    part.fabrication_key = offer->revision;
+    part.pose = -1;
+    part.output_item = true;
+    part.pickup_bin = static_cast<std::size_t>(bin-inventory_parts.begin());
+    inventory_parts.reserve(inventory_parts.size()+1);
+    map_machine->register_fabricator_pickup(*offer,inventory_parts.size());
+    inventory_parts.push_back(std::move(part));
+}
+
+void Scene::refresh_print_pickup() {
+    if (!map_machine) return;
+    while (const auto offer = map_machine->next_print_pickup()) {
+        const auto& profile = inventory_parts.at(offer->part);
+        InventoryPart part;
+        part.identity = profile.identity + "/print/" + std::to_string(offer->serial);
+        part.label = profile.label;
+        part.pose = -1;
+        part.output_item = true;
+        part.pickup_bin = profile.pickup_bin;
+        part.fabrication_key = profile.fabrication_key;
+        part.printed_from = offer->part;
+        inventory_parts.reserve(inventory_parts.size()+1);
+        map_machine->register_print_pickup(*offer,inventory_parts.size(),part.fabrication_key);
+        inventory_parts.push_back(std::move(part));
+    }
+}
+
+void Scene::refresh_programmed_pickup() {
+    if (!map_machine) return;
+    const auto& offer = map_machine->next_programmed_pickup();
+    if (!offer) return;
+    const auto& profile = inventory_parts.at(offer->part);
+    InventoryPart part;
+    part.identity = profile.identity + "/job/" + std::to_string(offer->job);
+    part.label = offer->label.ends_with(" chip") ? offer->label : offer->label + " chip";
+    part.pose = -1;
+    part.output_item = true;
+    part.pickup_bin = profile.pickup_bin;
+    inventory_parts.reserve(inventory_parts.size()+1);
+    map_machine->register_programmed_pickup(inventory_parts.size());
+    inventory_parts.push_back(std::move(part));
+}
+
+static void orient_sheet(std::vector<float>& vertices,const std::array<Vec,3>& axes) {
+    for (std::size_t i = 0; i < vertices.size(); i += 3) {
+        const Vec in{vertices[i],vertices[i+1],vertices[i+2]};
+        for (int axis = 0; axis < 3; ++axis)
+            vertices[i+axis] = float(in[0]*axes[0][axis]+in[1]*axes[1][axis]+in[2]*axes[2][axis]);
+    }
+}
+
+std::string Scene::prepare_panel_order(std::string_view machine, const PanelOffsets& offsets) {
+    auto feedback = map_machine->prepare_panel_order(machine,offsets);
+    auto orders = map_machine->prepared_sheet_order();
+    if (orders.empty()) return feedback;
+    std::vector<std::vector<float>> mounted;
+    try {
+        for (auto& order : orders) {
+            mounted.push_back(order.mesh);
+            const auto& part = inventory_parts.at(order.item);
+            const auto& mesh = sheet_meshes.at(part.pose);
+            if (order.mesh.size()/6 > mesh.capacity)
+                throw std::runtime_error("The "+order.face+" solid does not fit the cutter tray");
+            for (int axis = 0; axis < 3; ++axis) {
+                if (std::abs(order.minimum[axis]-mesh.minimum[axis]) > 1e-6 ||
+                    std::abs(order.maximum[axis]-mesh.maximum[axis]) > 1e-6)
+                    throw std::runtime_error("The "+order.face+" outline or gauge differs from the loaded stock");
+            }
+            if (!std::all_of(order.mesh.begin(),order.mesh.end(),[](float value) { return std::isfinite(value); }))
+                throw std::runtime_error("Invalid vertices on the Fabricator drive");
+            orient_sheet(order.mesh,mesh.axes);
+        }
+        map_machine->load_sheet_order(orders);
+        for (auto& order : orders) {
+            auto& part = inventory_parts.at(order.item);
+            auto& mesh = sheet_meshes.at(part.pose);
+            part.fabrication_key = order.revision;
+            stage_mesh(mesh,order.revision,std::move(order.mesh));
+        }
+    } catch (const std::exception& error) {
+        return feedback + "   " + error.what();
+    }
+    feedback += "   Cutter loaded";
+    for (std::size_t i = 0; i < orders.size(); ++i) {
+        const auto& order = orders[i];
+        try {
+            stage_panel_mount(order.item,order.face,order.revision,mounted[i],offsets);
+        } catch (const std::exception& error) {
+            feedback += "   " + order.face + ": " + error.what();
+        }
+    }
+    return feedback;
+}
+
+void Scene::stage_mesh(MeshUpdate& mesh, const std::string& revision, std::vector<float> vertices) {
+    mesh.revision = revision;
+    mesh.vertices = std::move(vertices);
+    const auto count = static_cast<unsigned>(mesh.vertices.size()/6);
+    for (auto& placement : placements) {
+        if (placement.first == mesh.first) placement.count = count;
+        if (placement.detail_count && placement.detail_first == mesh.first) placement.detail_count = count;
+    }
+}
+
+void Scene::stage_panel_mount(std::size_t tray,const std::string& face,const std::string& revision,
+                              std::span<const float> vertices,const PanelOffsets& offsets) {
+    std::vector<std::size_t> plates;
+    for (std::size_t index = 0; index < inventory_parts.size(); ++index) {
+        const auto& part = inventory_parts[index];
+        if (part.plate_mount && part.mount_variant && part.mount_variant->plate == tray &&
+            part.mount_variant->revision != revision) plates.push_back(index);
+    }
+    if (plates.empty()) return;
+    const auto pcbs = map_machine->prepared_pcbs(face);
+    if (pcbs.empty()) return;
+    struct Candidate {
+        MeshUpdate* mesh;
+        std::string revision;
+        std::vector<float> vertices;
+    };
+    std::vector<Candidate> candidates;
+    std::map<std::size_t,std::string> revisions;
+    const auto match = [&](auto& meshes,const MapMachine::PcbSurface& surface) {
+        const auto mesh = std::find_if(meshes.begin(),meshes.end(),[&](const auto& entry) {
+            return entry.material == surface.material && entry.detail == surface.detail;
+        });
+        if (mesh == meshes.end() || surface.vertices.size()/6 > mesh->capacity ||
+            !std::all_of(surface.vertices.begin(),surface.vertices.end(),[](float value) { return std::isfinite(value); }))
+            throw std::runtime_error("The revised part does not fit its reserved material surface");
+        candidates.push_back({&*mesh,surface.revision,surface.vertices});
+    };
+    for (const auto plate : plates) {
+        auto& mounted = inventory_parts[plate];
+        auto& sheet = sheet_meshes.at(mounted.mount_variant->pose);
+        if (vertices.size()/6 > sheet.capacity)
+            throw std::runtime_error("The edited faceplate does not fit the chassis mesh allocation");
+        auto& plate_mesh = candidates.emplace_back(Candidate{&sheet,revision,{vertices.begin(),vertices.end()}});
+        orient_sheet(plate_mesh.vertices,sheet.axes);
+        revisions.emplace(plate,revision);
+        for (std::size_t index = 0; index < inventory_parts.size(); ++index) {
+            const auto& pcb = inventory_parts[index];
+            if (pcb.pcb_plate != plate) continue;
+            auto& meshes = pcb_meshes.at(pcb.mount_variant->pose);
+            const auto name = pcb.identity.substr(pcb.identity.rfind('/')+1);
+            std::size_t matched{};
+            for (const auto& surface : pcbs) {
+                if (surface.board != name) continue;
+                match(meshes,surface);
+                ++matched;
+                const auto [entry,inserted] = revisions.emplace(index,surface.revision);
+                if (!inserted && entry->second != surface.revision)
+                    throw std::runtime_error("Two PCB revisions targeted the same mounting seat");
+            }
+            if (!matched || matched != meshes.size())
+                throw std::runtime_error("The PCB's fitted material surfaces differ from its seat");
+        }
+    }
+    std::vector<std::pair<InventoryPart::HarnessVariant*,std::vector<InventoryPart::Grip>>> grips;
+    if (face == "rear") {
+        auto routes = map_machine->prepared_harnesses();
+        for (auto& part : inventory_parts) for (auto& route : part.harness_variants) {
+            if (std::none_of(route.plates.begin(),route.plates.end(),[&](const auto& match) {
+                return match.second && revisions.contains(match.first);
+            })) continue;
+            const auto data = routes.find(route.model);
+            if (data == routes.end() || data->second.grips.size() != route.grips.size())
+                throw std::runtime_error("The Fabricator order has no fitted route for "+part.label);
+            auto& meshes = pcb_meshes.at(route.pose);
+            if (data->second.surfaces.size() != meshes.size())
+                throw std::runtime_error("The fitted lead's material surfaces differ from its rack");
+            for (const auto& surface : data->second.surfaces) match(meshes,surface);
+            grips.emplace_back(&route,std::move(data->second.grips));
+        }
+    }
+    map_machine->update_panel_mounts(revisions);
+    for (const auto& [item,key] : revisions) inventory_parts[item].mount_variant->revision = key;
+    for (const auto plate : plates) {
+        auto& part = inventory_parts[plate];
+        const auto& frame = sheet_meshes.at(part.mount_variant->pose).axes;
+        for (auto& fitting : part.fittings) {
+            const auto move = offsets.find(fitting.name);
+            fitting.offset = move == offsets.end() ? Vec{} :
+                frame[0]*(move->second[0]*.001)+frame[1]*(move->second[1]*.001);
+        }
+    }
+    for (auto& candidate : candidates)
+        stage_mesh(*candidate.mesh,candidate.revision,std::move(candidate.vertices));
+    for (auto& [route,points] : grips) route->grips = std::move(points);
+}
+
+void Scene::sync_inventory_poses() {
+    const auto owners = map_machine->inventory_owners();
+    const auto installed = map_machine->installed_panel_boards();
+    const auto released = map_machine->inventory_output_released();
+    const auto workbench = map_machine->bench_inventory_part();
+    const auto move_pose = [&](int pose,const Vec& offset) {
+        const auto& current = walking().poses.at(pose);
+        const Vec previous{current[12],current[13],current[14]};
+        const Vec applied{float(offset[0]),float(offset[1]),float(offset[2])};
+        if (previous == applied) return;
+        if (auto* views = map_machine->views()) views->translate_geometry(pose,applied);
+        if (local_walk) {
+            auto& transform = local_walk->poses.at(pose);
+            for (int axis = 0; axis < 3; ++axis) transform[12+axis] = float(offset[axis]);
+            for (auto& box : local_walk->colliders)
+                if (box.pose == pose) box.update(transform);
+        } else {
+            map_machine->translate_inventory_pose(pose,offset);
+        }
+    };
+    const Vec carried{0.,1024.,0.};
+    std::vector<bool> in_a_seat(owners.size());
+    for (std::size_t i = 0; i < installed.size(); ++i)
+        if (installed[i] && installed[i] != i+1) in_a_seat.at(installed[i]-1) = true;
+    std::map<int,Vec> positions;
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        const auto& part = inventory_parts[i];
+        if (!part.chassis) continue;
+        Vec offset{};
+        if (owners[i]) offset = carried;
+        else if (workbench == i && inventory_workbench) offset = *inventory_workbench - part.rest_origin;
+        for (const auto pose : part.assembly_poses) positions[pose] = offset;
+    }
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        const auto& part = inventory_parts[i];
+        const int pose = part.pose;
+        if (pose < 0) continue;
+        if (!part.harness_variants.empty()) {
+            const auto* active = active_harness(part);
+            for (const auto& route : part.harness_variants)
+                positions[route.pose] = !owners[i] && active == &route ? Vec{} : carried;
+            if (active) {
+                positions[pose] = carried;
+                continue;
+            }
+        }
+        if (part.mount_variant) {
+            const auto& option = *part.mount_variant;
+            const auto plate = part.pcb_plate.value_or(i);
+            const bool revised = installed[i] && installed[plate] == option.plate+1;
+            const auto parent = *part.bench_parent;
+            const auto parent_offset = owners[parent] ? carried : workbench == parent && inventory_workbench
+                ? *inventory_workbench-inventory_parts[parent].rest_origin : Vec{};
+            positions[option.pose] = revised ? parent_offset : carried;
+            for (const auto& fitting : part.fittings)
+                positions[fitting.pose] = installed[i] && (revised || !fitting.requires_revised_plate)
+                    ? parent_offset+(revised ? fitting.offset : Vec{}) : carried;
+            if (revised) {
+                positions[pose] = carried;
+                continue;
+            }
+        }
+        if (part.print_template) positions[pose] = map_machine->prints_in_tray(i) > 0 ? Vec{} : carried;
+        else if (part.programmer_socket && part.output_item)
+            positions[pose] = map_machine->programmed_chip_in_socket(part.programmer_socket) ? Vec{} : carried;
+        else if (in_a_seat[i] || (part.output_item && !released[i]) ||
+                 ((part.panel_cover || part.cover) ? !installed[i] : owners[i]))
+            positions[pose] = carried;
+        else if (part.workpiece && workbench == i && inventory_workbench)
+            positions[pose] = *inventory_workbench-part.rest_origin;
+        else positions.try_emplace(pose,Vec{});
+    }
+    for (std::size_t i = 0; i < inventory_parts.size(); ++i) {
+        const auto& part = inventory_parts[i];
+        const auto& mount = part.knob_mount;
+        if (!mount) continue;
+        const auto parent = *part.bench_parent;
+        const auto offset = mount->fitting ? positions.at(mount->fitting) :
+            workbench == parent && inventory_workbench ? *inventory_workbench-inventory_parts[parent].rest_origin : Vec{};
+        const bool hardware = !owners[parent] && installed[mount->board] &&
+            (mount->plate < 0 || installed[mount->plate]) &&
+            (!mount->requires_revised_plate || installed[mount->plate] == inventory_parts[mount->plate].mount_variant->plate+1);
+        const bool original = hardware && installed[i] == i+1;
+        const bool printed = hardware && installed[i] && !original;
+        const auto extended = offset+part.normal*mount->extension;
+        positions[part.pose] = original ? offset : carried;
+        positions[mount->shaft] = hardware ? offset : carried;
+        positions[mount->cap] = printed ? offset : carried;
+        if (mount->pointer) positions[mount->pointer] = printed ? extended : original ? offset : carried;
+    }
+    const auto turn_cover = [&](int pose,const Mat& transform,const Vec& reference) {
+        if (walking().poses.at(pose) == transform) return;
+        if (auto* views = map_machine->views()) views->translate_geometry(pose,point(transform,reference)-reference);
+        if (local_walk) {
+            local_walk->poses.at(pose) = transform;
+            for (auto& box : local_walk->colliders) if (box.pose == pose) box.update(transform);
+        } else map_machine->set_inventory_pose(pose,transform);
+    };
+    for (std::size_t i=0; i<inventory_parts.size(); ++i) {
+        const auto& cover = inventory_parts[i];
+        if (!cover.booklet) continue;
+        const auto& book = *cover.booklet;
+        const auto& parent = inventory_parts.at(*cover.bench_parent);
+        const auto offset = positions.at(parent.pose);
+        const bool open = case_booklet_open(i);
+        const auto service = rigid(book.right,-100.*std::numbers::pi/180.,book.pivot,book.pivot+offset);
+        const auto flat = [&](const Vec& shift) { return rigid(book.right,0.,Vec{},shift); };
+        const bool formed = open && cover.mount_variant && owners[cover.mount_variant->plate] &&
+                            (!owners[i] || walking().poses.at(cover.mount_variant->pose)[13] < 1000.);
+        turn_cover(book.pose,open ? service : flat(offset),book.center);
+        turn_cover(cover.pose,open && !formed ? service : flat(positions.at(cover.pose)),cover.center);
+        positions.erase(cover.pose);
+        if (cover.mount_variant) {
+            const auto pose = cover.mount_variant->pose;
+            turn_cover(pose,formed ? service : flat(positions.at(pose)),cover.center);
+            positions.erase(pose);
+        }
+    }
+    for (const auto& [pose,offset] : positions) move_pose(pose,offset);
+}
+
+bool Scene::use_inventory_part(bool precise) {
+    const auto target = aimed_inventory_part();
+    if (!target) return false;
+    const auto& part = inventory_parts[*target];
+    if (part.output_bin && !part.chassis) return false;
+    if (precise && (part.chassis || part.cover || part.knob_mount)) return false;
+    const int result = map_machine->use_inventory_part(*target);
+    if (result == 1) {
+        sync_inventory_poses();
+        if (part.chassis) {
+            inventory_feedback = part.label + " carried";
+        } else if (part.cover) {
+            inventory_feedback = part.booklet ? "Case cover open · Table booklet inside" : "Case cover removed";
+        } else if (part.panel_cover) {
+            inventory_feedback = part.label + " removed";
+        } else if (part.knob_mount) {
+            inventory_feedback = part.label + " removed from its shaft";
+        } else if (part.workpiece) {
+            inventory_feedback = part.label + " carried";
+        } else if (part.lead) inventory_feedback = part.label + " disconnected";
+        else inventory_feedback = part.tool ? "Driver picked up" : "Screw removed";
+    } else if (result == 2) {
+        sync_inventory_poses();
+        inventory_feedback = part.label + (part.lead ? " reconnected" : " installed");
+    }
+    else if (result == -1) inventory_feedback = "Equip the Phillips driver";
+    else if (result == -2) {
+        if (part.cover) inventory_feedback = "Remove the cover screws first";
+        else {
+            const auto owners = map_machine->inventory_owners();
+            std::map<std::string,std::size_t> attached;
+            for (const auto i : part.release) {
+                if (owners[i]) continue;
+                const auto& fastener = inventory_parts[i];
+                auto label = fastener.label;
+                if (fastener.lead && dot(fastener.normal,part.normal) < -.5) label += " (rear)";
+                ++attached[label];
+            }
+            inventory_feedback = "Still attached";
+            for (const auto& [label,count] : attached)
+                inventory_feedback += " · " + std::to_string(count) + " " + label;
+        }
+    }
+    else if (result == -4) inventory_feedback = "Put the cover back before tightening its screws";
+    else if (result == -5) inventory_feedback = "Reassemble the case before moving the machine";
+    else if (result == -6) inventory_feedback = "Return the connected machines to their rack seats first";
+    else if (result == -7) inventory_feedback = "Remove the case cover to service the " + part.label;
+    else if (result == -8) inventory_feedback = !part.chip_board.empty() ? "Select firmware for this board" :
+                                                part.knob_mount ? "Select a knob with the matching D-shaped bore" :
+                                                part.cover ? "Select a cover that fits this chassis" :
+                                                part.plate_mount ? "Select a faceplate for this chassis" :
+                                                "Select a PCB of the matching revision";
+    else if (result == -9) inventory_feedback = "Install the faceplate before its PCB";
+    else if (result == -10) inventory_feedback = "Remove the PCB before its faceplate";
+    else if (result == -11) inventory_feedback = "Install the rear plate before reconnecting its lead";
+    else if (result == -12) inventory_feedback = "Install the matching faceplate and front PCB first";
+    else if (result == -13) inventory_feedback = "Remove the printed knob before changing its PCB";
+    return true;
+}
+
+static bool aimed_workbench_surface(const WalkWorld& world, Vec forward, const std::optional<Vec>& surface,
+                                    double radius) {
+    if (!surface) return false;
+    const auto eye = world.eye();
+    const auto offset = *surface - eye;
+    const auto distance = dot(offset,forward);
+    const auto miss = offset-forward*distance;
+    return distance >= .02 && distance <= 1.65 && dot(miss,miss) <= radius*radius &&
+        !inventory_ray_blocked(world,eye,forward,distance);
+}
+
+bool Scene::aimed_workbench() const {
+    return aimed_workbench_surface(walking(),heading(),inventory_workbench,.25);
+}
+
+bool Scene::aimed_notebook() const {
+    return aimed_workbench_surface(walking(),heading(),workbench_notebook,.145);
+}
+
+bool Scene::aimed_panel_sketchbook() const {
+    return panel_sketchbook && aimed_workbench_surface(walking(),heading(),panel_sketchbook->location,.074);
+}
+
+bool Scene::aimed_circuit_sketchbook() const {
+    return aimed_workbench_surface(walking(),heading(),
+        circuit_sketchbook ? std::optional(circuit_sketchbook->location) : std::nullopt,.14);
+}
+
+bool Scene::aimed_office_catalogue() const {
+    return office_stock && map_machine && map_machine->has_office_stock() &&
+        aimed_workbench_surface(walking(),heading(),office_stock->catalogue,.11);
+}
+
+std::optional<std::size_t> Scene::aimed_stock_rack() const {
+    if (!office_stock || !map_machine || !map_machine->has_office_stock()) return {};
+    const auto selected = map_machine->inventory_selection();
+    if (!selected) return {};
+    const auto item = map_machine->inventory_slots()[selected-1];
+    if (!item || !inventory_parts.at(item-1).office_parcel) return {};
+    const auto chassis = aimed_inventory_part();
+    if (!chassis || std::none_of(office_stock->entries.begin(),office_stock->entries.end(),[&](const auto& entry) {
+            return entry.chassis == *chassis;
+        })) return {};
+    return chassis;
+}
+
+std::string Scene::order_office_part(std::string_view key, int quantity) {
+    if (!aimed_office_catalogue()) return "Aim at the office catalogue";
+    return map_machine->stock_command("order " + std::string(key) + ' ' + std::to_string(quantity));
+}
+
+std::string Scene::load_office_parcel(const OfficeStock::Entry& stock) {
+    if (aimed_stock_rack() != stock.chassis) return "Aim at the rack's supply machine";
+    const auto item = map_machine->inventory_slots()[map_machine->inventory_selection()-1]-1;
+    std::string feedback;
+    map_machine->load_stock_parcel(item,stock.location,feedback);
+    return feedback.empty() ? "Select a carried catalogue parcel" : feedback;
+}
+
+void Scene::refresh_office_mail() {
+    if (!office_stock || !map_machine || !map_machine->has_office_stock()) return;
+    auto& office = *office_stock;
+    for (;;) {
+        const auto offer = map_machine->stock_command("offer " + std::to_string(office.last_delivery));
+        if (offer == "empty") return;
+        std::istringstream row(offer);
+        int number{}, quantity{};
+        std::string identity,key;
+        if (!(row >> number >> std::quoted(identity) >> key >> quantity) || number <= office.last_delivery ||
+            quantity < 1 || !identity.starts_with(inventory_parts[office.mail].identity+"/deliveries/"))
+            throw std::runtime_error("Invalid parcel from the office mail tray");
+        const auto entry = std::find_if(office.entries.begin(),office.entries.end(),[&](const auto& part) {
+            return part.key == key;
+        });
+        if (entry == office.entries.end()) throw std::runtime_error("Office parcel is absent from the catalogue");
+        InventoryPart parcel;
+        parcel.identity = identity;
+        parcel.label = std::to_string(quantity) + " x " + entry->key;
+        parcel.pose = -1;
+        parcel.office_parcel = parcel.output_item = true;
+        parcel.pickup_bin = office.mail;
+        inventory_parts.reserve(inventory_parts.size()+1);
+        map_machine->register_office_parcel(inventory_parts.size(),std::move(identity));
+        inventory_parts.push_back(std::move(parcel));
+        office.last_delivery = number;
+    }
+}
+
+bool Scene::place_inventory_part() {
+    if (!map_machine || !inventory_workbench) return false;
+    const auto selected = map_machine->inventory_selection();
+    const auto slots = map_machine->inventory_slots();
+    if (!selected || slots.empty()) return false;
+    const auto item = slots[selected-1];
+    if (!item) return false;
+    const auto& selected_part = inventory_parts.at(item-1);
+    if (!selected_part.chassis && !selected_part.workpiece) return false;
+    if (!aimed_workbench()) return false;
+    const int result = map_machine->place_inventory_part();
+    if (result == 1) {
+        sync_inventory_poses();
+        inventory_feedback = selected_part.label + " on the workbench";
+    } else if (result == -3) inventory_feedback = "The workbench already holds a machine";
+    return true;
+}
+
+bool Scene::use_face_control(int steps, bool capture) {
+    const auto* nearest = aimed_face_control();
+    if (!nearest || nearest->machine.empty() || (steps && !nearest->drag)) return false;
+    if (capture && nearest->drag && nearest->action != "follow") {
+        held_control = nearest;
+        return true;
+    }
+    return dispatch_control(*nearest,steps);
+}
+
+bool Scene::drag_face_control(double y, double x) {
+    if (!held_control) return false;
+    const auto eye = walking().eye();
+    const auto ray = point(walking().poses.at(held_control->pose),held_control->center)-eye;
+    const auto distance = std::sqrt(dot(ray,ray));
+    if (distance <= .02) return false;
+    for (const auto& door : walking().doors) {
+        const auto hit = door.cabinet_hit(eye,ray*(1./distance),walking().poses.at(door.pose));
+        if (hit && *hit < distance) {
+            release_face_control();
+            return false;
+        }
+    }
+    face_drag_distance += std::abs(y) >= std::abs(x) ? -y : x;
+    constexpr double detent = 6.;
+    const auto steps = static_cast<int>(face_drag_distance/detent);
+    if (steps) {
+        face_drag_distance -= steps*detent;
+        face_drag_moved = true;
+        dispatch_control(*held_control, steps);
+    }
+    return true;
+}
+
+void Scene::release_face_control(bool click) {
+    if (click && held_control && aimed_face_control() == held_control && !face_drag_moved &&
+        (held_control->detented || held_control->machine == "geometry"))
+        dispatch_control(*held_control,0);
+    held_control = nullptr;
+    face_drag_distance = 0.;
+    face_drag_moved = false;
+}
+
+bool Scene::touch_map_console() {
+    if (!monitor || !monitor->roster || !map_machine) return false;
+    const auto people = map_machine->occupants();
+    const auto selected = std::find_if(people.begin(), people.end(), [](const auto& person) { return person.selected; });
+    const auto view = monitor->view(map_machine->display_settings(),
+                                    selected == people.end() ? std::nullopt : std::optional{selected->feet});
+    const auto hit = monitor->touched_pixel(walking().eye(), heading(), view);
+    if (!hit) return false;
+    std::vector<Vec> feet;
+    for (const auto& person : people) feet.push_back(person.feet);
+    const auto markers = monitor->markers(feet);
+    const MapOccupant* nearest = nullptr;
+    double best = 18.;
+    for (std::size_t i = 0; i < people.size(); ++i) {
+        const auto& point = markers[i];
+        const auto distance = std::hypot(point[0]-(*hit)[0], point[1]-(*hit)[1]);
+        if (distance < best) { best = distance; nearest = &people[i]; }
+    }
+    if (nearest) map_machine->console_action(MapConsoleAction::select, static_cast<int>(nearest->slot));
+    return true;
+}
+
+void Scene::stop() { send({WalkOperation::stop}); }
+
+void Scene::place_for_verification(const Vec& position) {
+    send({WalkOperation::place, {position[0], position[1], position[2]}});
+}
+
+void Scene::open_for_verification(std::size_t door) {
+    send({WalkOperation::open_door, {static_cast<double>(door)}});
+}
+
+int WalkWorld::apply(const WalkCommand& command) {
+    const auto& p = command.parameters;
+    switch (command.operation) {
+    case WalkOperation::reset: reset(); break;
+    case WalkOperation::look: look(p[0], p[1]); break;
+    case WalkOperation::use:
+        if (const Door* door = use()) return static_cast<int>(door - doors.data());
+        return -1;
+    case WalkOperation::doors: return move_doors(p[0]);
+    case WalkOperation::walk: {
+        const auto flags = static_cast<int>(p[3]);
+        const auto stance = flags & 4 ? WalkStance::crouch : flags & 8 ? WalkStance::bend : WalkStance::standing;
+        walk(p[0], p[1], p[2], flags & 1, flags & 2, stance);
+        break;
+    }
+    case WalkOperation::stop: velocity = {}; break;
+    case WalkOperation::place: position = {p[0], p[1], p[2]}; break;
+    case WalkOperation::spawn: spawn = {p[0], p[1], p[2]}; reset(); break;
+    case WalkOperation::open_door: {
+        auto& door = doors.at(static_cast<std::size_t>(p[0]));
+        door.target = door.open;
+        break;
+    }
+    }
+    return 0;
+}
+
+void WalkWorld::input(const char* name, double value) { inputs[physics_in.at(name)] = value; }
+
+void WalkWorld::reset() {
+    position = spawn;
+    eye_level = eye_height;
+    lean_distance = 0.;
+    yaw = std::atan2(start_direction[2], start_direction[0]);
+    pitch = std::asin(unit(start_direction)[1]);
+    velocity = {};
+    vertical_velocity = 0;
+    grounded = true;
+    for (auto& collider : colliders) collider.side = Collider::none;
+}
+
+void WalkWorld::look(double x, double y) {
+    yaw += x*sensitivity;
+    pitch = std::clamp(pitch-y*sensitivity, -1.35, 1.35);
+}
+
+Vec WalkWorld::heading() const {
+    const double c = std::cos(pitch);
+    return {std::cos(yaw)*c, std::sin(pitch), std::sin(yaw)*c};
+}
+
+Vec WalkWorld::eye() const {
+    if (lean_distance <= 0.) return position;
+    const Vec forward{std::cos(yaw),0.,std::sin(yaw)};
+    // Sweep the camera's near plane so leaning at a rack cannot put it
+    // through the faceplate. The walker's body and feet stay at position.
+    double distance = lean_distance;
+    constexpr double clearance = .08;
+    for (const auto& box : colliders) {
+        if (box.surface || position[1]+clearance <= box.minimum[1] ||
+            position[1]-clearance >= box.maximum[1]) continue;
+        double enter = 0., leave = distance;
+        for (int axis : {0,2}) {
+            const double low = box.minimum[axis]-clearance-position[axis];
+            const double high = box.maximum[axis]+clearance-position[axis];
+            const double ray = forward[axis];
+            if (std::abs(ray) < 1e-10) {
+                if (low > 0. || high < 0.) { enter = 1.; leave = 0.; break; }
+                continue;
+            }
+            const auto [near,far] = std::minmax({low/ray,high/ray});
+            enter = std::max(enter,near);
+            leave = std::min(leave,far);
+        }
+        if (enter <= leave) distance = enter;
+        if (distance <= 0.) break;
+    }
+    return position + forward*distance;
+}
+
+std::optional<double> Door::cabinet_hit(const Vec& eye, const Vec& ray, const Mat& matrix) const {
+    if (cabinet_height <= 0.) return std::nullopt;
+    const auto center = point(matrix,threshold);
+    const auto facing = direction(matrix,normal);
+    const auto along = dot(ray,facing);
+    if (std::abs(along) < 1e-6) return std::nullopt;
+    const auto hit = dot(center-eye,facing)/along;
+    if (hit < .02) return std::nullopt;
+    const auto offset = eye+ray*hit-center;
+    if (std::abs(dot(offset,direction(matrix,right))) > width*.5 ||
+        std::abs(dot(offset,direction(matrix,up))) > cabinet_height*.5) return std::nullopt;
+    return hit;
+}
+
+const Door* WalkWorld::use() {
+    const Vec forward = heading();
+    const auto camera = eye();
+    double nearest = 2.8;
+    Door* chosen = nullptr;
+    for (auto& door : doors) {
+        if (door.cabinet_height > 0.) {
+            const auto hit = door.cabinet_hit(camera,forward,poses.at(door.pose));
+            if (hit && *hit < nearest && *hit <= 1.65) {
+                nearest = *hit;
+                chosen = &door;
+            }
+            continue;
+        }
+        const Vec offset = door.threshold + Vec{0, eye_height*.67, 0} - camera;
+        const double along = dot(offset, forward);
+        if (along <= 0 || along > nearest) continue;
+        const Vec miss = offset - forward*along;
+        if (dot(miss, miss) > std::pow(door.width*.67, 2)) continue;
+        nearest = along;
+        chosen = &door;
+    }
+    if (!chosen || chosen->locked) return nullptr;
+    chosen->target = chosen->target == chosen->open ? 0 : chosen->open;
+    return chosen;
+}
+
+bool WalkWorld::move_doors(double dt) {
+    bool dirty = false;
+    for (auto& door : doors) {
+        if (door.value == door.target) continue;
+        door.update(dt, poses);
+        dirty = true;
+    }
+    if (dirty)
+        for (auto& box : colliders)
+            if (box.pose) box.update(poses[box.pose]);
+    return dirty;
+}
+
+// Host contact adapter for the Living Map controller. The numerical world
+// step below is the exported Turing law loaded from the property package.
+void WalkWorld::horizontal(const Vec& previous, Vec& target) {
+    auto& x = target[0];
+    auto& z = target[2];
+    for (auto& box : colliders) {
+        if (box.surface || previous[1]+radius <= box.minimum[1]+1e-5 ||
+            previous[1]-height() >= box.maximum[1]-1e-5) continue;
+        const double clearance = radius*box.radius_scale;
+        const double left = box.minimum[0]-clearance, right = box.maximum[0]+clearance;
+        const double back = box.minimum[2]-clearance, front = box.maximum[2]+clearance;
+        if (previous[0] <= left) box.side = Collider::west;
+        else if (previous[0] >= right) box.side = Collider::east;
+        else if (previous[2] <= back) box.side = Collider::south;
+        else if (previous[2] >= front) box.side = Collider::north;
+        if (z > back && z < front) {
+            if ((previous[0] <= left && x > left) ||
+                (previous[0] > left && previous[0] < right && box.side == Collider::west && x > previous[0]))
+                { x = left; velocity[0] = 0; }
+            else if ((previous[0] >= right && x < right) ||
+                     (previous[0] > left && previous[0] < right && box.side == Collider::east && x < previous[0]))
+                { x = right; velocity[0] = 0; }
+        }
+        if (x > left && x < right) {
+            if ((previous[2] <= back && z > back) ||
+                (previous[2] > back && previous[2] < front && box.side == Collider::south && z > previous[2]))
+                { z = back; velocity[1] = 0; }
+            else if ((previous[2] >= front && z < front) ||
+                     (previous[2] > back && previous[2] < front && box.side == Collider::north && z < previous[2]))
+                { z = front; velocity[1] = 0; }
+        }
+    }
+}
+
+void WalkWorld::vertical(double dt) {
+    input("dt", dt);
+    input("position_x", position[0]); input("position_y", position[1]); input("position_z", position[2]);
+    input("velocity_y", vertical_velocity);
+    input("minimum_y",minimum[1]+height()-radius);
+    physics(inputs.data(), outputs.data());
+    const double next = outputs[physics_out.at("position_y_next")];
+    vertical_velocity = outputs[physics_out.at("velocity_y_next")];
+    if (!std::isfinite(next) || !std::isfinite(vertical_velocity))
+        throw std::runtime_error("Compiled world physics produced non-finite output");
+    const double previous_foot = position[1]-height(), next_foot = next-height();
+    double support = -std::numeric_limits<double>::infinity();
+    if (vertical_velocity <= .18) {
+        for (const auto& surface : surfaces) {
+            const double height = surface.origin[1];
+            if (height > support && height <= previous_foot+.202 && height >= next_foot-.058 &&
+                surface.contains(position[0], position[2])) support = height;
+        }
+    }
+    if (!std::isfinite(support) && vertical_velocity <= .15) {
+        for (const auto& box : colliders) {
+            const double top = box.maximum[1];
+            if (box.walk_support && top > support && previous_foot >= top-.035 && next_foot <= top+.012 &&
+                position[0] >= box.minimum[0]-radius && position[0] <= box.maximum[0]+radius &&
+                position[2] >= box.minimum[2]-radius && position[2] <= box.maximum[2]+radius) support = top;
+        }
+    }
+    grounded = std::isfinite(support) || next <= minimum[1]+height()+.035;
+    position[1] = std::isfinite(support) ? support+height() : next;
+    if (grounded) vertical_velocity = 0;
+}
+
+void WalkWorld::walk(double dt, double forward, double strafe, bool sprint, bool jump, WalkStance stance) {
+    const double target_height = stance == WalkStance::bend ? bend_eye_height :
+                                 stance == WalkStance::crouch ? crouch_eye_height : eye_height;
+    double lift = std::clamp(target_height-eye_level,-2.8*dt,2.8*dt);
+    if (lift > 0.) {
+        const double head = position[1]+radius;
+        for (const auto& box : colliders) {
+            const double clearance = radius*box.radius_scale;
+            if (box.minimum[1] < head+lift && box.maximum[1] > head &&
+                position[0] > box.minimum[0]-clearance && position[0] < box.maximum[0]+clearance &&
+                position[2] > box.minimum[2]-clearance && position[2] < box.maximum[2]+clearance)
+                lift = std::max(0.,box.minimum[1]-head);
+        }
+    }
+    position[1] += lift;
+    eye_level += lift;
+    const double target_lean = stance == WalkStance::bend && eye_level > bend_eye_height-.05 ? .15 : 0.;
+    lean_distance += std::clamp(target_lean-lean_distance,-1.5*dt,1.5*dt);
+    const bool standing = stance == WalkStance::standing && eye_level >= eye_height-1e-6;
+    if (jump && grounded && standing) { vertical_velocity = jump_speed; grounded = false; }
+    const double speed = move_speed * (standing ? (sprint ? run_multiplier : 1.) :
+                                      eye_level >= bend_eye_height-.05 ? .72 : .49);
+    const double x = std::cos(yaw), z = std::sin(yaw);
+    if (std::hypot(forward, strafe) > .05) {
+        const Point2 delta{(x*forward-z*strafe)*speed-velocity[0], (z*forward+x*strafe)*speed-velocity[1]};
+        const double length = std::hypot(delta[0], delta[1]);
+        const double scale = length > 18*dt ? 18*dt/length : 1;
+        for (int i = 0; i < 2; ++i) velocity[i] += delta[i]*scale;
+    } else {
+        const double friction = std::exp(-18*dt);
+        for (auto& value : velocity) value *= friction;
+        if (std::hypot(velocity[0], velocity[1]) < .008) velocity = {};
+    }
+    const Vec previous = position;
+    Vec target = previous + Vec{velocity[0]*dt, 0, velocity[1]*dt};
+    horizontal(previous, target);
+    for (int axis : {0, 2}) target[axis] = std::clamp(target[axis], minimum[axis]+radius, maximum[axis]-radius);
+    position = target;
+    vertical(dt);
+}
+} // namespace studio

@@ -28,6 +28,19 @@ export function studioShadowMatrix(position,direction,far){
     0,0,2*far*near/(near-far),0]);
   return multiply(projection,view);
 }
+export function studioSunShadowMatrix(direction,lo,hi){
+  const z=unit(direction.map(value=>-value)),up=Math.abs(z[1])>.98?[0,0,1]:[0,1,0];
+  const x=unit(cross(up,z)),y=cross(z,x);
+  const rows=[x,y,z].map((axis,index)=>{
+    const min=axis.reduce((v,a,i)=>v+a*(a<0?hi[i]:lo[i]),0)-.08;
+    const max=axis.reduce((v,a,i)=>v+a*(a<0?lo[i]:hi[i]),0)+.08;
+    const sign=index===2?-1:1;
+    return [...axis.map(a=>sign*2*a/(max-min)),-sign*(max+min)/(max-min)];
+  });
+  return new Float32Array([rows[0][0],rows[1][0],rows[2][0],0,
+    rows[0][1],rows[1][1],rows[2][1],0,rows[0][2],rows[1][2],rows[2][2],0,
+    rows[0][3],rows[1][3],rows[2][3],1]);
+}
 
 export function createStudioShadowPass(gl,{layers=2,size=STUDIO_SHADOW_SIZE}={}){
   const compile=(type,source)=>{const shader=gl.createShader(type);gl.shaderSource(shader,source);gl.compileShader(shader);
@@ -52,7 +65,7 @@ export function createStudioShadowPass(gl,{layers=2,size=STUDIO_SHADOW_SIZE}={})
   const mvp=gl.getUniformLocation(program,'uMVP');
   return {size,layers,texture,
     render(lights,casters,far){
-      const matrices=lights.slice(0,layers).map(light=>studioShadowMatrix(light.pos,light.dir,far));
+      const matrices=lights.slice(0,layers).map(light=>light.shadowMatrix??studioShadowMatrix(light.pos,light.dir,far));
       if(!matrices.length)return matrices;
       const prior={fbo:gl.getParameter(gl.FRAMEBUFFER_BINDING),viewport:gl.getParameter(gl.VIEWPORT),
         program:gl.getParameter(gl.CURRENT_PROGRAM),mask:gl.getParameter(gl.COLOR_WRITEMASK),

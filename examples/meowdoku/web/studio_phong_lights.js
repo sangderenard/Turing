@@ -102,9 +102,11 @@ export function studioPhongEmissiveMeshLights(faces,pbr,{budget=Infinity}={}){
     if(!(area>0))continue;
     const index=emitters.length;
     parent.push(index);
-    emitters.push({id,color,area,group:face.lightGroup,center:a.map((q,i)=>(q+b[i]+c[i])/3)});
+    emitters.push({id,color,area,group:face.lightGroup,profile:face.emissionProfile,
+      triangleGroup:face.triangleGroup,center:a.map((q,i)=>(q+b[i]+c[i])/3)});
+    const scope = JSON.stringify([id,face.emissionProfile,face.triangleGroup]);
     for(const point of [a,b,c]){
-      const key=id+':'+point.join(',');
+      const key=scope+':'+point.join(',');
       if(firstAtVertex.has(key))unite(index,firstAtVertex.get(key));
       else firstAtVertex.set(key,index);
     }
@@ -115,26 +117,36 @@ export function studioPhongEmissiveMeshLights(faces,pbr,{budget=Infinity}={}){
     for(let i=0;i<emitters.length;i++){
       const group=emitters[i].group;
       if(group===undefined)continue;
-      const key=emitters[i].id+':'+group;
+      const {id,profile,triangleGroup}=emitters[i];
+      const key=JSON.stringify([id,group,profile,triangleGroup]);
       if(firstInGroup.has(key))unite(firstInGroup.get(key),i);else firstInGroup.set(key,i);
     }
   }
   const groups=new Map();
   for(let i=0;i<emitters.length;i++){
     const face=emitters[i],key=root(i);
-    const record=groups.get(key)??{area:0,weighted:[0,0,0],color:face.color};
+    const record=groups.get(key)??{area:0,weighted:[0,0,0],color:face.color,
+      profile:face.profile,triangleGroup:face.triangleGroup};
     record.area+=face.area;
     for(let axis=0;axis<3;axis++)record.weighted[axis]+=face.area*face.center[axis];
     groups.set(key,record);
   }
   return [...groups.values()].map(record=>({pos:record.weighted.map(v=>v/record.area),
-    area:record.area,mat:-1,shape:'bare',strength:1,color:record.color}));
+    area:record.area,mat:-1,shape:'bare',strength:1,color:record.color,
+    profile:record.profile,triangleGroup:record.triangleGroup}));
 }
 
 // The light uniforms of one view (camera or cube face): positions and spot
 // directions in that view's space.
 export function setStudioPhongLights(gl,program,registeredFixtures,lightView) {
     const loc=name=>gl.getUniformLocation(program,name);
+    const sun=registeredFixtures.findIndex(role=>role.toward);
+    gl.uniform1i(loc("uStudioSunIndex"),sun);
+    if(sun>=0){
+      const [x,y,z]=registeredFixtures[sun].toward;
+      gl.uniform3fv(loc("uStudioSunDirection"),[lightView[0]*x+lightView[4]*y+lightView[8]*z,
+        lightView[1]*x+lightView[5]*y+lightView[9]*z,lightView[2]*x+lightView[6]*y+lightView[10]*z]);
+    }
     const lightPos=[], lightColor=[], lightIntensity=[], lightGroup=[], lightSpotDir=[], lightSpotCone=[];
     for (const role of registeredFixtures) {
       const area=role.area??(role.round?Math.PI*role.radius*role.radius:4*role.halfW*role.halfH);
@@ -159,4 +171,11 @@ export function setStudioPhongLights(gl,program,registeredFixtures,lightView) {
       gl.uniform3fv(loc(`uLightSpotDir[${i}]`),lightSpotDir[i]);
       gl.uniform2fv(loc(`uLightSpotCone[${i}]`),lightSpotCone[i]);
     }
+}
+
+export function studioPhongDirectionalSource(fragment){
+  const anchor="        // Spot cone: a light with a direction";
+  if(fragment.split(anchor).length!==2)throw new Error('The Studio Phong light loop changed');
+  return fragment.replace('void main() {','uniform int uStudioSunIndex;\nuniform vec3 uStudioSunDirection;\nvoid main() {')
+    .replace(anchor,"        if(i==uStudioSunIndex){L=uStudioSunDirection;Lcol=uLightColor[i]*uLightIntensity[i]*uLightCalibration;}\n"+anchor);
 }
