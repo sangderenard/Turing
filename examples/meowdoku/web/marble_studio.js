@@ -5,7 +5,9 @@ import {shiftedProjection,studioCameraPose,studioOrbitFromEye} from './marble_ca
 import {cameraMountGeometry,cameraHousingPreviewFaces} from './marble_camera_mount.js';
 import {createStudioWalk} from './marble_studio_walk.js';
 import {loadStudioProperty,buildPropertyMeshes,visiblePropertyMeshes} from './marble_property.js';
-import {createGardenGame,createGardenPanel} from './marble_garden.js';
+import {aimPropertyTarget,createGardenGame,createGardenPanel} from './marble_garden.js';
+import {createWeatherStation,createWeatherPanel,createGeneratorPanel,createWaterMeterPanel,createWheelbarrowPanel}
+  from './marble_property_services.js';
 import {createStudioInventory,studioAssemblyPersistence} from './marble_studio_inventory.js';
 import {tableSetupView,tableGridRects,panByPixels,clampTableSetupZoom,tableSetupPointAt} from './marble_table_setup_view.js';
 import {cameraWithBack} from './marble_camera_back.js';
@@ -1823,9 +1825,38 @@ function openStudioLightContext(target){
     event.preventDefault();event.stopPropagation();closeStudioLightContext();}},true);
   stage.append(menu);studioLightContext=menu;studioWalker?.releaseForContextMenu();close.focus();
 }
+function openPropertyPanel(panel){
+  studioWalker?.releaseForContextMenu();
+  panel.open();
+  return true;
+}
+function propertyPanelIsOpen(){
+  return Object.values(studioProperty?.panels??{}).some(panel=>panel.dialog.open);
+}
+function usePropertyService(pose,navigation){
+  const devices=studioProperty?.data.property_services;
+  if(!devices)return false;
+  const targets=[];
+  if(devices.weather){
+    const {position,part,access}=devices.weather;
+    targets.push({id:'weather',position,half:[.26,.29,.15],ignore:[part]},
+      {id:'climb',position:access.bottom,half:[.42,.65,.21]},
+      {id:'descend',position:access.top,half:[.44,.45,.25]});
+  }
+  if(devices.generator)targets.push({id:'generator',position:devices.generator.position,half:[.11,.11,.12]});
+  const target=aimPropertyTarget(navigation,pose,targets);
+  if(!target)return false;
+  if(target==='climb'||target==='descend'){
+    const climbing=target==='climb',access=devices.weather.access;
+    studioWalker.visit({eye:climbing?access.to:access.from,heading:[0,0,climbing?1:-1]});
+    return true;
+  }
+  return openPropertyPanel(studioProperty.panels[target]);
+}
 function useStudioSceneObject({pose,inventory,scene,skipLightMenu=false,action='interact'}){
   if(scene.navigation){
     const garden=studioProperty?.garden,spec=studioProperty?.data.garden_play;
+    if(action==='interact'&&usePropertyService(pose,scene.navigation))return true;
     if(garden){
       const shovel=inventory.objectFor(spec.shovel.part);
       const holdingShovel=inventory.selected()?.entity===shovel.identity;
@@ -1837,11 +1868,7 @@ function useStudioSceneObject({pose,inventory,scene,skipLightMenu=false,action='
       };
       if(action==='fill-terrain')return holdingShovel&&edit(1);
       const target=garden.game.aim(pose,shovel.placement.custody==='placed');
-      if(target==='programmer'){
-        studioWalker?.releaseForContextMenu();
-        garden.panel.open();
-        return true;
-      }
+      if(studioProperty.panels[target])return openPropertyPanel(studioProperty.panels[target]);
       if(target==='shovel'){
         const taken=inventory.take(shovel.identity);
         garden.status(taken?'Shovel equipped · E dig, F fill.':'Your hotbar is full.');
@@ -2439,7 +2466,7 @@ function controls() {
   });
   document.addEventListener('keydown',event=>{
     if(!studioWalker?.active||event.ctrlKey||event.altKey||event.metaKey||event.isComposing)return;
-    if(studioProperty?.garden?.panel.dialog.open)return;
+    if(propertyPanelIsOpen())return;
     if(event.code==='Escape'){
       activeStudioObjectId=null;studioSelectionCleared=true;activeStudioRegionIndex=0;
       activeObjectSelect.value='';closeStudioLightContext();
@@ -2857,9 +2884,12 @@ async function frame(now=0) {
     const garden=studioProperty.garden;
     garden.game.step(garden.lastFrame===null?0:(now-garden.lastFrame)/1000);
     garden.lastFrame=now;
-    garden.panel.refresh(now);
     if(now>garden.feedbackUntil)$('garden-feedback').hidden=true;
     if(now-garden.savedAt>=10000)garden.save();
+  }
+  if(studioProperty&&now-(studioProperty.panelRefresh??0)>=250){
+    for(const panel of Object.values(studioProperty.panels))panel.refresh(now);
+    studioProperty.panelRefresh=now;
   }
   if(studioWalker?.active){
     if($('preview-engine').value!=='visual'){$('studio-walk-mode').checked=false;studioWalker.disable();}
@@ -2869,7 +2899,7 @@ async function frame(now=0) {
           $('studio-walk-status').textContent=error.message;}
       const elapsed=Math.min(1,Math.max(0,(now-studioWalkLastFrame)/1000));
       studioWalkLastFrame=now;
-      if(!studioProperty?.garden?.panel.dialog.open)
+      if(!propertyPanelIsOpen())
         for(let remaining=elapsed;remaining>0;){const step=Math.min(.025,remaining);studioWalker.step(step);remaining-=step;}
       const pose=studioWalker.pose();
       const eye=pose.eye.map(value=>(value*pose.body.unitM).toFixed(2));
@@ -2919,11 +2949,19 @@ async function frame(now=0) {
   if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
   if(studioProperty){
     renderStudioHotbar();
-    if(studioProperty.garden?.panel.dialog.open){requestAnimationFrame(frame);return;}
+    if(propertyPanelIsOpen()){requestAnimationFrame(frame);return;}
     const {navigation,meshes,lamps}=studioProperty;
     const pose=studioWalker?.pose()??{eye:navigation.spawn,target:navigation.spawn.map((value,i)=>value+navigation.heading[i])};
     const exposureStops=Number(phongExposure?.value??0);
-    const viewKey=JSON.stringify([w,h,navigation.revision,studioSceneRevision,exposureStops,pose.eye,pose.target]);
+    const generator=studioProperty.data.property_services?.generator;
+    let flywheelFrame=0;
+    if(generator?.modes[studioProperty.generator?.mode]?.running&&generator.shaft_at&&
+      Math.hypot(...pose.eye.map((value,i)=>value-generator.shaft_at[i]))<4){
+      flywheelFrame=Math.floor(now/40);
+      navigation.setServiceRotation(generator.flywheel,generator.crank_axis,
+        flywheelFrame*.04*generator.running_rpm*Math.PI/30,generator.shaft_at);
+    }
+    const viewKey=JSON.stringify([w,h,navigation.revision,studioSceneRevision,exposureStops,pose.eye,pose.target,flywheelFrame]);
     if(viewKey===studioProperty.lastViewKey&&P===studioProperty.lastViewProgram){requestAnimationFrame(frame);return;}
     const view=chaseViewMatrix(pose);
     const cameraProjection=perspective(w/h,62,175,.055);
@@ -3464,10 +3502,11 @@ async function boot() {
       const {bounds}=property.navigation;
       const sun=property.data.sun;
       const direction=sun.direction.map(value=>value/Math.hypot(...sun.direction));
-      property.lamps.unshift({pos:[0,0,0],toward:direction.map(x=>-x),color:sun.color_linear,
+      const sunLamp={pos:[0,0,0],toward:direction.map(x=>-x),color:sun.color_linear,
         area:1,strength:1,mat:-1,shape:'bare',
         shadowMatrix:studioSunShadowMatrix(direction,[bounds.leftX,bounds.floorY,bounds.backZ],
-          [bounds.rightX,bounds.ceilingY,bounds.frontZ])});
+          [bounds.rightX,bounds.ceilingY,bounds.frontZ])};
+      property.lamps.unshift(sunLamp);
       const propertyDepth=createStudioShadowPass(gl,{layers:1,size:2048});
       let shadowRevision=-1,shadowMatrices=[];
       property.shadow={...propertyDepth,render(lights,casters,far){
@@ -3478,6 +3517,40 @@ async function boot() {
         return shadowMatrices;
       }};
       studioProperty=property;
+      property.panels=Object.create(null);
+      if(property.data.property_services){
+        const services=property.data.property_services;
+        const serviceKey=`studio-property-services:${new URL(propertyURL,document.baseURI).pathname}`;
+        let savedServices;
+        try{savedServices=JSON.parse(localStorage.getItem(serviceKey));}catch{}
+        const saveServices=()=>{
+          try{localStorage.setItem(serviceKey,JSON.stringify({weather:property.weather?.snapshot(),mode:property.generator?.mode}));}
+          catch{$('studio-inventory-status').textContent='Property controls could not be saved on this device.';}
+        };
+        if(services.weather){
+          const weather=createWeatherStation(services.weather,sun,savedServices?.weather);
+          property.weather=weather;
+          const applySky=()=>{
+            const sky=weather.sky(),axis=sky.direction.map(v=>v/Math.hypot(...sky.direction));
+            sunLamp.toward=axis.map(v=>-v);
+            sunLamp.color=sky.color;
+            sunLamp.shadowMatrix=studioSunShadowMatrix(axis,[bounds.leftX,bounds.floorY,bounds.backZ],
+              [bounds.rightX,bounds.ceilingY,bounds.frontZ]);
+            property.navigation.revision++;
+            property.rain=sky.rain;
+          };
+          applySky();
+          property.panels.weather=createWeatherPanel(weather,services.weather,()=>{applySky();saveServices();});
+        }
+        if(services.generator){
+          const spec=services.generator,mode=savedServices?.mode;
+          property.generator={mode:Number.isInteger(mode)&&spec.modes[mode]?mode:spec.initial};
+          property.panels.generator=createGeneratorPanel(property.generator,spec,()=>{
+            property.lastViewKey=null;
+            saveServices();
+          });
+        }
+      }
       if(property.data.garden_play){
         const spec=property.data.garden_play;
         const key=`studio-garden:${new URL(propertyURL,document.baseURI).pathname}`;
@@ -3485,7 +3558,7 @@ async function boot() {
         try{saved=JSON.parse(localStorage.getItem(key));}catch{}
         const scene=studioWalkScene();
         studioInventory.syncObjects(scene.objects,scene.objectIds);
-        const game=createGardenGame(spec,property.navigation,saved?.game);
+        const game=createGardenGame(spec,property.navigation,saved?.game,{rain:()=>property.rain??0});
         const garden={game,lastFrame:null,savedAt:performance.now(),feedbackUntil:0,status(text){
           $('studio-inventory-status').textContent=text;
           const feedback=$('garden-feedback');
@@ -3500,7 +3573,9 @@ async function boot() {
           try{localStorage.setItem(key,JSON.stringify({game:game.snapshot(),shovelSlot:slot}));}
           catch{$('studio-inventory-status').textContent='Garden progress could not be saved on this device.';}
         }};
-        garden.panel=createGardenPanel(game,()=>garden.save());
+        property.panels.programmer=createGardenPanel(game,()=>garden.save());
+        if(game.meter)property.panels['water-meter']=createWaterMeterPanel(game.meter,spec.water_meter,()=>garden.save());
+        if(game.wheelbarrow)property.panels.wheelbarrow=createWheelbarrowPanel(game.wheelbarrow,spec.wheelbarrow,game.zones,()=>garden.save());
         property.garden=garden;
         canvas.closest('.stage').classList.add('garden-stage');
         if(Number.isInteger(saved?.shovelSlot))studioInventory.take(spec.shovel.part,saved.shovelSlot);

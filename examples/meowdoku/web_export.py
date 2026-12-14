@@ -703,7 +703,8 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copyfile(HERE / "web" / name, out / name)
     for name in ("marble_studio_native.js", "marble_studio_dynamic.js", "marble_studio_physics.js", "marble_studio_checkpoint.js", "marble_camera_movements.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
-    for name in ("marble_calibration_watch.html", "marble_calibration_watch.js", "marble_property.js", "marble_garden.js"):
+    for name in ("marble_calibration_watch.html", "marble_calibration_watch.js", "marble_property.js", "marble_garden.js",
+                 "marble_property_services.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
     shutil.copyfile(HERE / "web" / "llms.txt", out / "llms.txt")   # [LLMS] directions for agents (llmstxt.org), case 7ab138b9
     shutil.copyfile(HERE.parents[1] / "tests" / "data" / "mathlab_wgsl_sample.json", out / "mathlab_wgsl_sample.json")

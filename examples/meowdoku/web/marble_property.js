@@ -41,7 +41,7 @@ function trackFrame(track, phase, k) {
   return {center:[(a[0]+b[0])/2,(a[1]+b[1])/2,0],angle:Math.atan2(b[1]-a[1],b[0]-a[0])};
 }
 
-export function createPropertyNavigation(walk, garden) {
+export function createPropertyNavigation(walk, garden, services) {
   if(walk?.schema!=='engine-toy.house-walk-v1')throw new Error('Invalid Machine Sim walk map');
   const surfaces=[...Object.values(walk.floor_surfaces).flat(),...structuredClone(walk.terrain_surfaces??[]),
     ...walk.connections.filter(c=>c.kind==='stair').flatMap(c=>c.treads)];
@@ -78,7 +78,9 @@ export function createPropertyNavigation(walk, garden) {
   if(garden){
     group(garden.shovel.members);
     for(const slot of garden.slots)group([slot.part]).visible=slot.installed;
+    if(garden.wheelbarrow)group([garden.wheelbarrow.load]);
   }
+  if(services?.generator?.flywheel)group([services.generator.flywheel]);
   const rest=identity();
   const entries=walk.collision_boxes.map(box=>{
     const mover=owners.get(box.part);
@@ -101,6 +103,10 @@ export function createPropertyNavigation(walk, garden) {
   return {
     bounds,spawn:startSupported?setback:camera.eye_m,heading,owners,rest,terrain,revision:0,
     colliders:entries.map(e=>e.collider),
+    setServiceRotation(part,axis,angle,origin){
+      const mover=owners.get(part);
+      if(mover)mover.matrix.set(rigid(axis,angle,origin));
+    },
     setTerrainHeight(part,offset){
       const tile=terrain.get(part), entry=terrainEntries.get(part);
       if(!tile || !Number.isFinite(offset) || Math.abs(offset)>.45)return false;
@@ -167,7 +173,8 @@ export async function loadStudioProperty(url) {
   if(!source.ok)throw new Error('Property geometry '+source.status);
   const bytes=await source.arrayBuffer();
   if(bytes.byteLength!==data.float_count*4)throw new Error('Incomplete property geometry');
-  return {data,coordinates:new Float32Array(bytes),navigation:createPropertyNavigation(data.walk,data.garden_play)};
+  return {data,coordinates:new Float32Array(bytes),
+    navigation:createPropertyNavigation(data.walk,data.garden_play,data.property_services)};
 }
 
 export function buildPropertyMeshes(property,G,ids,pbr,isOpaque) {
