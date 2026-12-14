@@ -248,17 +248,26 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 retrofit_controls.get(control["id"],-1))
 
 
-def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=()):
+def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server=""):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
     add("map_compute_rack", quoted(rack["identity"]))
     if matrix := rack.get("video_matrix"):
         buffers = [matrix["buffers"][feed] for feed in ("player", "studio")]
+        if map_video := matrix.get("map_video"):
+            if (map_video["format"] != "DVI-D" or not map_server or
+                    not map_video["from"].startswith(map_server.rsplit("/", 1)[0] + "/")):
+                raise ValueError("Map video must originate on the House Map Server's DVI output")
+            if not map_video["to"].startswith(matrix["board"].rsplit("/", 1)[0] + "/"):
+                raise ValueError("Map DVI must connect to the placed Video Mixer")
+            buffers.append(matrix["buffers"]["map"])
         settings = [part["circuit"]["boards"][0]["chips"][0]["settings"] for part in buffers]
-        if settings[0] != settings[1] or settings[0]["slots"] < 2 or settings[0]["keep"] != 0:
+        if any(setting != settings[0] for setting in settings) or settings[0]["slots"] < 2 or settings[0]["keep"] != 0:
             raise ValueError("Live video requires matching lossless double buffers")
-        add("map_video_matrix", quoted(matrix["board"]), *(quoted(part["board"]) for part in buffers),
+        add("map_video_matrix", quoted(matrix["board"]), *(quoted(part["board"]) for part in buffers[:2]),
             settings[0]["slots"])
+        if map_video:
+            add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
     for placement, machine in rack["boards"].items():
         chips = [chip for card in machine["boards"] for chip in card["chips"]]
         phong = machine["name"] == "phong-renderer"
@@ -817,6 +826,38 @@ void main() {""")
             card, = walking["circuit"]["boards"]
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")
             add("map_walk_board", quoted(walking["board"]), quoted(chip["source"]))
+            if resident_rack := data.get("resident_rack"):
+                resident, avatar = (resident_rack[key] for key in ("resident", "avatar_projector"))
+                bridge = resident_rack["bridge"]
+                service = resident_rack.get("service_board")
+                from ipaddress import IPv4Address
+                wire = {link["jacket"].rsplit("/", 1)[-1]: link for link in data["fiber_backbone"]}
+                links = [("resident_order", resident, walking["board"]),
+                         ("resident_receipt", walking["board"], resident),
+                         ("resident_avatar", walking["board"], avatar)]
+                if service:
+                    links.extend([("resident_service_request", resident, service),
+                                  ("resident_service_response", service, resident)])
+                for name, a, b in links:
+                    link = wire[name]
+                    if (link["transport"] != "nodus-fifo" or not link["duplex"] or
+                            not link["from"].startswith(a.rsplit("/", 1)[0] + "/") or
+                            not link["to"].startswith(b.rsplit("/", 1)[0] + "/")):
+                        raise ValueError(f"Incorrect resident rack optical link {name}")
+                    add("map_resident_cable", quoted(name), quoted(link["jacket"] + ".tx"))
+                card, = (route["chip"].removesuffix("_rest") for route in data["rest_routes"]
+                         if route["interface"] == bridge)
+                add("map_resident_rack", quoted(resident), quoted(avatar), quoted(card),
+                    int(IPv4Address(bridge["ip"])), int(bridge["loopback"].rsplit(":", 1)[1]))
+                if service:
+                    paths = [Path(resident_rack[key]) for key in ("class", "descriptor")]
+                    for path in paths:
+                        if path.is_absolute() or ".." in path.parts:
+                            raise ValueError(f"Invalid SpeakToMe Bridge package path {path}")
+                        target = out / path
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(manifest.parent / path, target)
+                    add("map_resident_service", quoted(service), *(quoted(path.as_posix()) for path in paths))
         if view_rack:
             boards = (blueprint["board"], data["walk_machine"]["board"], view_rack["camera"], view_rack["geometry-filter"])
             desk, walk_box, camera, filter_box = (board.rsplit("/", 1)[0]+"/" for board in boards)
@@ -830,7 +871,8 @@ void main() {""")
                     raise ValueError(f"Incorrect resident rack optical link {line}")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
-            _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()))
+            _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
+                             data.get("map_machine", {}).get("board", ""))
             if light:
                 thermal = light["thermal"]
                 if tuple(thermal["outputs"]) != ("temperature_next",):
@@ -1072,6 +1114,11 @@ void main() {""")
         if pose in poses:
             chassis_base_poses.add(pose)
         add("inventory_chassis_poses",index,*poses)
+    resident = data.get("resident", {}).get("placement")
+    if resident and data.get("resident_rack") and not standalone_walk:
+        owners[resident] = next_pose
+        add("resident", next_pose)
+        next_pose += 1
     add("poses", next_pose)
 
     boxes = walk["collision_boxes"]
@@ -1163,7 +1210,6 @@ void main() {""")
     visibility_members = []
     occluders = []
     vertex_count = 0
-    resident = data.get("resident", {}).get("placement")
     sheet_meshes = {item["sheet_mesh"]["part"]:item["sheet_mesh"]
                     for item in data.get("inventory_parts",()) if "sheet_mesh" in item}
     mounted_models = set(data.get("mounted_mesh_models",data.get("mounted_pcb_models",())))
@@ -1189,7 +1235,7 @@ void main() {""")
             return shapes[key]
 
         for offset, count, name, part, axes, translation, *readout in data["placements"]:
-            if resident and part == resident:
+            if resident and part == resident and part not in owners:
                 continue
             sheet = sheet_meshes.get(part)
             pcb_room = (3 << (count//9).bit_length()) if part in mounted_models else 0

@@ -717,8 +717,13 @@ struct Renderer {
     };
     std::vector<Person> last_people;
     std::optional<MapDisplaySettings> last_display;
+    MapMonitor::View console_view{};
+    std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> console_blueprint{nullptr,SDL_DestroySurface};
+    std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> console_frame{nullptr,SDL_DestroySurface};
+    uint64_t console_revision{}, composed_console{};
     int last_seek{};
     void update_console();
+    void upload_console_video(GLuint texture);
     void update_light_profiles();
     void update_blueprint();
     const ViewRack::Plan* update_view(int width, int height, double exposure, std::size_t lights,
@@ -854,6 +859,7 @@ void Renderer::update_console() {
         if (actor.selected) focus = actor.feet;
     }
     const auto view = monitor.view(settings, focus);
+    console_view = view;
     gl.Uniform4f(phong.location("uMonitorCrop"), float(view.crop[0]/monitor.width), float(view.crop[1]/monitor.height),
                  float(view.crop[2]/monitor.width), float(view.crop[3]/monitor.height));
     gl.Uniform2f(phong.location("uMonitorInset"), float(view.inset[0]), float(view.inset[1]));
@@ -869,6 +875,7 @@ void Renderer::update_console() {
     if (people == last_people && settings == last_display) return;
     last_people = people;
     last_display = settings;
+    ++console_revision;
     constexpr SDL_Color palette[]{{66, 218, 255, 255}, {255, 181, 80, 255}, {122, 229, 146, 255},
                                   {213, 167, 255, 255}, {255, 129, 159, 255}, {236, 227, 125, 255}};
     constexpr SDL_Color white{229, 244, 255, 255};
@@ -935,6 +942,35 @@ void Renderer::update_console() {
         "LEVEL " + std::to_string(settings.floor+1);
     text_at(graphics, 12, 245, label + "   ZOOM " + std::to_string(settings.zoom+1), 1.5f, white);
     roster.upload(gl, 14);
+}
+
+void Renderer::upload_console_video(GLuint texture) {
+    const auto& monitor = *scene.monitor;
+    if (!console_blueprint) {
+        const auto file = (scene.folder/"map-screen.bmp").u8string();
+        console_blueprint.reset(SDL_LoadBMP(reinterpret_cast<const char*>(file.c_str())));
+        console_frame.reset(SDL_CreateSurface(monitor.width,monitor.height,SDL_PIXELFORMAT_RGBA32));
+        if (!console_blueprint || !console_frame) throw std::runtime_error("Cannot open the Map Console DVI surface");
+    }
+    if (composed_console != console_revision) {
+        const auto pixel = [](double value) { return static_cast<int>(std::lround(value)); };
+        const auto& crop = console_view.crop;
+        const SDL_Rect source{pixel(crop[0]),pixel(crop[1]),pixel(crop[2]),pixel(crop[3])};
+        const int width = pixel(monitor.width*console_view.inset[0]), height = pixel(monitor.height*console_view.inset[1]);
+        const SDL_Rect destination{(monitor.width-width)/2,(monitor.height-height)/2,width,height};
+        if (!SDL_SetSurfaceBlendMode(overlay.image.get(),SDL_BLENDMODE_BLEND) ||
+            !SDL_FillSurfaceRect(console_frame.get(),nullptr,SDL_MapSurfaceRGB(console_frame.get(),30,44,60)) ||
+            !SDL_BlitSurfaceScaled(console_blueprint.get(),&source,console_frame.get(),&destination,SDL_SCALEMODE_LINEAR) ||
+            !SDL_BlitSurfaceScaled(overlay.image.get(),&source,console_frame.get(),&destination,SDL_SCALEMODE_LINEAR) ||
+            !SDL_FlipSurface(console_frame.get(),SDL_FLIP_VERTICAL))
+            throw std::runtime_error(std::string("Cannot compose the Map Console DVI frame: ")+SDL_GetError());
+        composed_console = console_revision;
+    }
+    gl.ActiveTexture(GL_TEXTURE15);
+    glBindTexture(GL_TEXTURE_2D,texture);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,console_frame->pitch/4);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,monitor.width,monitor.height,GL_RGBA,GL_UNSIGNED_BYTE,console_frame->pixels);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
 }
 
 void Renderer::update_light_profiles() {
@@ -1617,8 +1653,8 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
                 position = views->sampled_visibility_enabled() ? 1. : 0.;
         }
         if (const auto* video = map->video_matrix()) {
-            if (knob.action == "shell_source") position = double(video->selected(0));
-            if (knob.action == "projector_source") position = video->selected(1)*.5;
+            if (knob.action == "shell_source") position = double(video->selected(0))/(video->source_positions(0)-1);
+            if (knob.action == "projector_source") position = double(video->selected(1))/(video->source_positions(1)-1);
         }
         if (!position) continue;
         const auto pose = rigid(knob.normal,(.5-*position)*1.5*std::numbers::pi,knob.center,knob.center);
@@ -1888,7 +1924,6 @@ GLsizei Renderer::prepare_glass(const ViewRack::Plan* plan, const Vec& eye, cons
     for (const auto& [command, p] : glass) {
         if (!groups.empty() && !groups[p->source]) continue;
         if (plan && !plan->visible[p->source]) continue;
-        if (p->pose && p->pose == scene.avatar_pose) continue;
         glass_triangles += command.count/3;
         const Vec center = point(poses[p->pose], point(p->transform, p->center));
         keyed.emplace_back(dot(center-eye, forward), command);
@@ -2437,8 +2472,9 @@ struct PhongWorkerGraphics {
     Renderer* renderer{};
     GLuint color{}, read_target{};
     GLsync rendered{}, presented{};
-    std::array<std::array<LiveSlot,2>,2> live_slots{};
-    std::array<bool,2> live_changes{};
+    std::array<std::array<LiveSlot,2>,3> live_slots{};
+    std::array<bool,3> live_changes{};
+    uint64_t sent_console{};
     uint64_t live_sequence{};
     bool buffered{};
     std::optional<StudioHdrCapture> shot;
@@ -2485,6 +2521,11 @@ struct PhongWorkerGraphics {
     void poll_video(VideoMatrix& matrix) {
         const Gl gl;
         matrix.receive();
+        if (!matrix.map_dvi_seated()) {
+            sent_console = 0;
+            for (auto& slot : live_slots[VideoMatrix::map_console_feed])
+                if (slot.ready) gl.DeleteSync(std::exchange(slot.ready,nullptr));
+        }
         for (auto& feed : live_slots) {
             // Report completed generations in capture order even when the slots alternate.
             const auto first = feed[0].frame.sequence > feed[1].frame.sequence ? 1 : 0;
@@ -2688,12 +2729,21 @@ private:
         const auto* views = scene.map_machine->views();
         if (!views) return;
         const auto& gl = renderer_->gl;
-        const auto width = int(frame[0]), height = int(frame[1]);
         if (frame[2]!=0.) graphics_.live_changes.fill(true);
-        for (int feed=0; feed<2; ++feed) {
+        for (int feed=0; feed<matrix.sources(); ++feed) {
             if (matrix.selected(0) != feed && matrix.selected(1) != feed) continue;
-            const auto camera = views->video_camera(scene.walking(),scene.fov,double(width)/height,feed);
-            if (!camera) continue;
+            const bool console = feed == VideoMatrix::map_console_feed;
+            if (console) {
+                if (!matrix.map_dvi_seated() || !scene.monitor || !scene.monitor->roster) continue;
+                gl.UseProgram(renderer_->phong.id);
+                renderer_->update_console();
+                if (graphics_.sent_console == renderer_->console_revision) continue;
+            }
+            const int width = console ? scene.monitor->width : int(frame[0]);
+            const int height = console ? scene.monitor->height : int(frame[1]);
+            const auto camera = console ? std::nullopt :
+                views->video_camera(scene.walking(),scene.fov,double(width)/height,feed);
+            if (!console && !camera) continue;
             auto& pool = graphics_.live_slots[feed];
             const auto slot = std::find_if(pool.begin(),pool.end(),[&](const auto& item) {
                 return !item.ready && (!item.published || !matrix.retains(item.frame)) &&
@@ -2709,7 +2759,10 @@ private:
             }
             slot->frame = {++graphics_.live_sequence,slot->attachments[0],unsigned(width),unsigned(height),unsigned(feed)};
             slot->published = false;
-            renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,false,&*camera);
+            if (console) {
+                renderer_->upload_console_video(slot->attachments[0]);
+                graphics_.sent_console = renderer_->console_revision;
+            } else renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,false,&*camera);
             slot->ready = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
             glFlush();
             if (!slot->ready || glGetError()!=GL_NO_ERROR)
@@ -3291,6 +3344,65 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
         throw std::runtime_error("Closing the Studio entrance did not restore its collision");
     const double reclosed_travel = dot(scene.walking().position-spawn, forward);
 
+    std::ostringstream resident_report;
+    if (map && map->resident_installed()) {
+        map->verify_resident_bridge(resident_report);
+        const auto local_position = scene.walking().position;
+        const auto local_room = map->room();
+        if (!map->update_occupant("Resident",spawn-Vec{0,WalkWorld::eye_height,0},"rear_path"))
+            throw std::runtime_error("Cannot seed Resident entrance verification");
+        const auto send = [&](const WalkCommand& command) {
+            if (!map->resident_submit(command)) throw std::runtime_error("Resident order FIFO is full");
+            for (int step = 0; step < 12; ++step) {
+                map->idle(dt);
+                if (const auto receipt = map->resident_receipt()) return *receipt;
+            }
+            throw std::runtime_error("No Resident walk receipt");
+        };
+        const auto& walk = scene.walking();
+        send({WalkOperation{}});
+        send({WalkOperation::look,{(std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+              -std::asin(forward[1])/walk.sensitivity}});
+        const auto use = [&] {
+            const auto result = send({WalkOperation::use});
+            if (result[1] != static_cast<double>(door-scene.walking().doors.data()))
+                throw std::runtime_error("Resident did not reach the house entrance interaction");
+            for (int i = 0; i < 150; ++i) scene.move_doors(dt);
+        };
+        if (door->target != 0.) use();
+        for (int i = 0; i < 120; ++i) send({WalkOperation::walk,{dt,1.,0.,0.}});
+        const auto blocked = occupant("Resident");
+        if (blocked.room != "rear_path" || dot(blocked.feet-(spawn-Vec{0,WalkWorld::eye_height,0}),forward) >= .6)
+            throw std::runtime_error("Resident crossed the closed entrance");
+        use();
+        for (int i = 0; i < 135; ++i) send({WalkOperation::walk,{dt,1.,0.,0.}});
+        const auto entered = occupant("Resident");
+        const auto avatar = scene.walking().poses.at(scene.avatar_pose);
+        if (entered.room != "entry_gallery" || dot(entered.feet-blocked.feet,forward) < 1.75 ||
+            scene.walking().position != local_position || map->room() != local_room ||
+            std::abs(avatar[12]-entered.feet[0]) > 1e-5 || std::abs(avatar[14]-entered.feet[2]) > 1e-5)
+            throw std::runtime_error("Resident traversal, local player independence, or projected pose was incorrect");
+        resident_report << "Resident orders and receipts crossed the three rack fibers. The same Walk / Collide blocked the "
+               "closed door, opened it on Resident use, crossed into entry_gallery and drove the Avatar Projector.\n";
+        if (!map->update_occupant("Resident",blocked.feet,blocked.room))
+            throw std::runtime_error("Cannot return Resident to the entrance for verification cleanup");
+        send({WalkOperation::look,{(std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+              -std::asin(forward[1])/walk.sensitivity}});
+        use();
+        if (!map->update_occupant("Resident",resident.feet,resident.room))
+            throw std::runtime_error("Cannot restore the Resident spawn");
+        send({WalkOperation{}});
+        std::fputs(resident_report.str().c_str(),stdout);
+    }
+    if (std::getenv("NODUS_VERIFY_RESIDENT_RACK")) {
+        if (resident_report.str().empty()) throw std::runtime_error("The placed Resident rack is missing");
+        std::ofstream out(receipt);
+        out << resident_report.str();
+        if (!out) throw std::runtime_error("Could not write the Resident rack receipt");
+        return 0;
+    }
+
+
     const auto garage = std::find_if(scene.walking().doors.begin(), scene.walking().doors.end(),
                                     [](const Door& candidate) { return candidate.name == "garage_yard"; });
     if (garage == scene.walking().doors.end() || garage->track.empty())
@@ -3407,19 +3519,6 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
     }
     const bool used_machine = scene.machine_walking();
     const auto machine_commands = map ? map->walk_commands() : 0;
-    if (used_machine) {
-        scene.map_machine->suspend_walk_for_verification();
-        scene.reset();
-        if (scene.machine_walking()) throw std::runtime_error("SDL did not assume local navigation after the board stopped");
-        advance(120);
-        if (std::abs(dot(scene.walking().position-stopped, forward)) > 1e-4 || map_revision() != 0)
-            throw std::runtime_error("SDL fallback did not preserve the closed door collision");
-        if (scene.use() != door) throw std::runtime_error("SDL fallback could not use the entrance");
-        for (int i = 0; i < 150; ++i) scene.move_doors(dt);
-        advance(135);
-        if (map_revision() != 1 || map->room() != "entry_gallery")
-            throw std::runtime_error("SDL fallback did not feed the existing map transition");
-    }
     bool verified_wall = false, verified_light_panel = false, verified_quality = false;
     int verified_light_knobs{};
     std::size_t high_triangles{}, standard_triangles{};
@@ -3798,8 +3897,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             << "Map room after traversal " << traversed_room << " (slot " << traversed_slot
             << "), revision " << traversed_revision << '\n';
     if (used_machine)
-        out << "Navigation owner " << map->walk_identity() << ", commands " << machine_commands << '\n'
-            << "After firmware suspension SDL explicitly assumed walking and collision; MapState reached entry_gallery\n";
+        out << "Navigation owner " << map->walk_identity() << ", commands " << machine_commands << '\n';
     else out << "Navigation owner SDL standalone fallback\n";
     if (has_roster)
         out << "Map console " << scene.monitor->width << "x" << scene.monitor->height
@@ -3810,6 +3908,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
         out << "Map console " << scene.monitor->width << "x" << scene.monitor->height << ", plan levels "
             << scene.monitor->levels.size() << ", Player marker follows active navigation pose\n";
     if (scene.map_machine) scene.map_machine->verify_compute(out);
+    out << resident_report.str();
     if (map && map->blueprint()) map->blueprint()->verify(out);
     if (verified_wall) out << "Ceiling projector, DVI-D 1920x1080 frames, Map and Reference, wall control and depth occlusion verified\n";
     if (verified_light_panel)
@@ -3841,6 +3940,27 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
         if (!map || !map->phong_frames() || std::none_of(digits.begin(),digits.end(),
             [](int mask) { return mask != 0; })) throw std::runtime_error("Placed Phong chip did not draw and update its readout");
         out << "Placed Phong raster chip executed " << map->phong_frames() << " scene draw commands\n";
+    }
+    if (used_machine) {
+        // Suspension removes the board's row. Exercise recovery after the
+        // checks that depend on the normal Walk / Collide outputs.
+        scene.reset();
+        if (door->target != 0.) {
+            if (scene.use() != door) throw std::runtime_error("Cannot reset the entrance for SDL recovery");
+            for (int i = 0; i < 150; ++i) scene.move_doors(dt);
+        }
+        scene.map_machine->suspend_walk_for_verification();
+        scene.reset();
+        if (scene.machine_walking()) throw std::runtime_error("SDL did not assume local navigation after the board stopped");
+        advance(120);
+        if (std::abs(dot(scene.walking().position-stopped, forward)) > 1e-4 || map_revision() != 0)
+            throw std::runtime_error("SDL fallback did not preserve the closed door collision");
+        if (scene.use() != door) throw std::runtime_error("SDL fallback could not use the entrance");
+        for (int i = 0; i < 150; ++i) scene.move_doors(dt);
+        advance(135);
+        if (dot(scene.walking().position-stopped,forward) < 1.75 || map_revision() != 0)
+            throw std::runtime_error("SDL recovery did not preserve local walking independently of MapState");
+        out << "After firmware suspension SDL preserved walking and collision while MapState held its last revision.\n";
     }
     if (!out) throw std::runtime_error("Could not write SDL Studio verification receipt");
     return 0;
@@ -7290,11 +7410,31 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
     auto* matrix = map.video_matrix();
     if (!matrix || !worker.connected(scene)) throw std::runtime_error("The live video boards are missing");
     worker.buffered = true;
-    matrix->select(1,-1);
+    const auto select = [&](int sink,int source) {
+        const int steps = source-matrix->selected(sink);
+        if (!steps) return;
+        if (matrix->sources() > VideoMatrix::map_console_feed) {
+            const auto action = sink ? "projector_source" : "shell_source";
+            const auto dial = std::find_if(scene.face_controls.begin(),scene.face_controls.end(),[&](const auto& region) {
+                return region.machine == "nodus.studio.video.matrix" && region.action == action &&
+                       region.owner.ends_with("/video-mixer");
+            });
+            if (dial == scene.face_controls.end()) throw std::runtime_error("The mixer selector dial is missing");
+            scene.place_for_verification(dial->center+dial->normal*.47);
+            const auto forward = unit(dial->center-scene.walking().eye());
+            const auto& walk = scene.walking();
+            scene.look((std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+                       (walk.pitch-std::asin(forward[1]))/walk.sensitivity);
+            if (scene.aimed_face_control() != &*dial || !scene.use_face_control(steps))
+                throw std::runtime_error("Cannot turn the physical video mixer selector");
+        } else if (!matrix->select(sink,steps)) throw std::runtime_error("Cannot enqueue the video selector");
+        for (int tick=0; tick<24 && matrix->selected(sink)!=source; ++tick) map.idle(1./120.);
+        if (matrix->selected(sink) != source) throw std::runtime_error("The mixer board did not select the dial's feed");
+    };
     std::ofstream report(receipt);
     for (const auto& feeds : {std::array{0,1},std::array{1,0}}) {
-        if (matrix->selected(0) != feeds[0]) matrix->select(0,1);
-        if (matrix->selected(1) != feeds[1]) matrix->select(1,-1);
+        select(0,feeds[0]);
+        select(1,feeds[1]);
         int presented = 0;
         uint64_t last{};
         bool projector_sampled = false;
@@ -7318,6 +7458,41 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             throw std::runtime_error("The video matrix did not deliver independent ready feeds");
         report << "SDL selected " << (feeds[0] ? "Studio" : "Player") << " while the wall sampled "
                << (feeds[1] ? "Studio" : "Player") << ". Presented four new ready frames through the output FIFO.\n";
+    }
+    if (matrix->sources() > VideoMatrix::map_console_feed) {
+        constexpr auto console = VideoMatrix::map_console_feed;
+        const auto await_frame = [&](int sink) {
+            for (int tick=0; tick<240; ++tick) {
+                map.idle(1./120.);
+                worker.poll_video(*matrix);
+                const auto frame = matrix->output(sink);
+                if (frame.texture && frame.feed == console &&
+                    (sink == 0 || (worker.renderer && worker.renderer->projected_video == frame.sequence)))
+                    return frame;
+                worker.submit({320.,180.,0.,0.});
+                SDL_Delay(1);
+            }
+            throw std::runtime_error("The Map Console did not reach the selected video output");
+        };
+        select(0,console);
+        const auto frame = await_frame(0);
+        if (frame.width != 1920 || frame.height != 1080 || !worker.present_video(frame,320,180) ||
+            worker.renderer->last_people.size() < 2)
+            throw std::runtime_error("Missing a ready 1080p Map Console feed with the live occupants");
+        const Gl gl;
+        GLuint read{};
+        gl.GenFramebuffers(1,&read);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read);
+        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frame.texture,0);
+        read_camera(frame.width,frame.height,receipt.parent_path()/"map-console-dvi.bmp");
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+        gl.DeleteFramebuffers(1,&read);
+        select(0,0);
+        select(1,console);
+        const auto projected = await_frame(1);
+        if (projected.texture != frame.texture)
+            throw std::runtime_error("The projector did not receive the same resident Map Console texture");
+        report << "Physical Screen and Projector dials routed the live 1920x1080 Map Console DVI feed independently.\n";
     }
     report << "Both routes used resident GPU textures. The SDL blit used ready frames without a producer fence wait.\n";
 }
@@ -7967,11 +8142,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             ? " · awaiting video" : " · SDL render recovery · reseat render fiber";
         if (const auto* matrix = scene.map_machine ? scene.map_machine->video_matrix() : nullptr;
             matrix && render_status) {
-            constexpr const char* names[]{"Player","Studio","Blueprint"};
-            title += " · F9 Screen ";
-            title += names[matrix->selected(0)];
-            title += " · F10 Projector ";
-            title += names[matrix->selected(1)];
+            title += " · Video Mixer Screen ";
+            title += matrix->source_label(0);
+            title += " · Projector ";
+            title += matrix->source_label(1);
         }
         if (title != last_title) {
             SDL_SetWindowTitle(window.window,title.c_str());
@@ -8150,7 +8324,9 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             return 0;
         }
         if (!receipt.empty()) {
-            if (std::getenv("NODUS_VERIFY_LIVE_VIDEO")) {
+            const bool resident_rack = std::getenv("NODUS_VERIFY_RESIDENT_RACK") != nullptr;
+            const bool live_video = std::getenv("NODUS_VERIFY_LIVE_VIDEO") != nullptr;
+            if (live_video && !resident_rack) {
                 studio::verify_live_video(*window,scene,worker,receipt);
                 return 0;
             }
@@ -8191,6 +8367,10 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             }
             const int result = studio::verify(*window, scene, renderer, receipt);
             if (result) return result;
+            if (resident_rack) {
+                if (live_video) studio::verify_live_video(*window,scene,worker,receipt.parent_path()/"live-video-verification.txt");
+                return 0;
+            }
             if (hdr.output.empty()) {
                 studio::verify_sampled_geometry(*window,scene,renderer,receipt);
                 studio::verify_camera_lens(scene,renderer,receipt.parent_path());

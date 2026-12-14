@@ -117,13 +117,19 @@ public:
     ~MapMachine();
     void record(const std::string& key, std::istream& row);
     void boot(const std::filesystem::path& folder);
-    bool boot_walk(std::shared_ptr<WalkWorld> state);
+    bool boot_walk(std::shared_ptr<WalkWorld> state, int avatar_pose = 0);
     std::optional<int> walk(const WalkCommand& command);
     std::shared_ptr<WalkWorld> release_walk();
     void resume_walk(std::shared_ptr<WalkWorld> state);
     const WalkWorld& walking() const;
     const std::string& walk_identity() const { return walk_board; }
     std::uint64_t walk_commands() const { return walk_count; }
+    bool resident_installed() const { return resident_rack.graph != nullptr; }
+    bool resident_submit(const WalkCommand& command);
+    std::optional<std::array<double,8>> resident_receipt();
+    bool resident_service_submit(std::string_view request);
+    std::optional<std::string> resident_service_reply();
+    void verify_resident_bridge(std::ostream& report);
     void suspend_walk_for_verification();
     void reset();
     void idle(double dt);
@@ -303,6 +309,7 @@ private:
         std::string name, from, to;
         Vec approach;
     };
+    struct WalkCrossing { std::int64_t index, target; bool outgoing; };
     struct OccupantSpawn {
         std::string identity, room;
         Vec eye;
@@ -424,6 +431,12 @@ private:
     int64_t* field(const char* name, std::size_t count = 1) const;
     int64_t place(const std::string& name) const;
     void traverse(const Vec& position, double height, double dt, bool already_stepped);
+    std::optional<WalkCrossing> walk_crossing(std::int64_t at, const Vec& position, double height) const;
+    void boot_resident_rack(NodusHeadlessGraph* house, int map_holder, int map_row,const std::filesystem::path& folder);
+    void wire_resident_walk(int row);
+    void seat_resident_cable(std::string_view name, bool seated);
+    std::array<double,8> run_resident(const std::array<double,6>& order);
+    void project_resident(const std::array<double,8>& pose);
     std::string occupant_identity(std::size_t slot) const;
     std::int64_t occupant_slot(std::string_view identity) const;
     double* occupant_feet() const;
@@ -447,11 +460,33 @@ private:
     int blueprint_video_slots{};
     std::unique_ptr<VideoMatrix> video_matrix_;
     std::string video_matrix_board_;
-    std::array<std::string,2> video_feed_boards_;
+    std::array<std::string,3> video_feed_boards_;
     int video_feed_slots_{};
+    std::string map_dvi_plug_;
+    std::optional<std::size_t> map_dvi_part_;
     std::string camera_board, filter_board;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;
+    struct ResidentRack {
+        struct Cable {
+            std::string plug;
+            GP_CanvasEdgeDesc contacts{};
+            int32_t bytes{};
+            bool tensor{};
+        };
+        std::string resident_board, projector_board, bridge_card;
+        std::string service_board, service_schema, service_descriptor, service_tool;
+        std::int64_t bridge_ip{};
+        int bridge_port{}, avatar_pose{};
+        NodusHeadlessGraph* graph{};
+        NodusHeadlessGraph* housing{};
+        std::array<int,3> map_ports{};
+        std::map<std::string,Cable,std::less<>> cables;
+        std::map<std::size_t,std::string> plugs;
+        WalkActor actor;
+        double sequence{};
+        bool registered{}, bridge_registered{}, end_registered{};
+    } resident_rack;
     std::string walk_board, walk_tool;
     std::uint64_t walk_count{};
     std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};

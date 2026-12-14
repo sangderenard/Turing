@@ -789,7 +789,8 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
     (void)state.physics_out.at("velocity_y_next");
     state.load_physics(folder / std::filesystem::u8path(dll), entry);
     if (map_machine) {
-        if (map_machine->boot_walk(local_walk)) local_walk.reset();
+        if (!valid_pose(avatar_pose)) throw std::runtime_error("Invalid Resident avatar pose");
+        if (map_machine->boot_walk(local_walk, avatar_pose)) local_walk.reset();
         map_machine->sync_player(walking().position, WalkWorld::eye_height);
         if (!standalone_still) {
             map_machine->boot_inventory(inventory_parts);
@@ -1094,8 +1095,7 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
     }
     if (!map_machine) return false;
     if (control.machine == "nodus.studio.video.matrix" && map_machine->video_matrix()) {
-        map_machine->video_matrix()->select(control.action == "shell_source" ? 0 : 1,steps);
-        return true;
+        return map_machine->video_matrix()->select(control.action == "shell_source" ? 0 : 1,steps);
     }
     if (!steps && control.action == "go" && map_machine->programmer_owner(control.owner)) {
         map_machine->program_notebook(inventory_feedback);
@@ -1972,6 +1972,20 @@ int WalkWorld::apply(const WalkCommand& command) {
     return 0;
 }
 
+int WalkWorld::apply(WalkActor& actor, const WalkCommand& command) {
+    // The actor owns contact history. Geometry, door poses and the physics law stay shared.
+    auto& local = static_cast<WalkActor&>(*this);
+    std::swap(local, actor);
+    try {
+        const auto result = apply(command);
+        std::swap(local, actor);
+        return result;
+    } catch (...) {
+        std::swap(local, actor);
+        throw;
+    }
+}
+
 void WalkWorld::input(const char* name, double value) { inputs[physics_in.at(name)] = value; }
 
 void WalkWorld::reset() {
@@ -1983,7 +1997,7 @@ void WalkWorld::reset() {
     velocity = {};
     vertical_velocity = 0;
     grounded = true;
-    for (auto& collider : colliders) collider.side = Collider::none;
+    contacts.assign(colliders.size(), Collider::none);
 }
 
 void WalkWorld::look(double x, double y) {
@@ -2084,30 +2098,33 @@ bool WalkWorld::move_doors(double dt) {
 void WalkWorld::horizontal(const Vec& previous, Vec& target) {
     auto& x = target[0];
     auto& z = target[2];
-    for (auto& box : colliders) {
+    contacts.resize(colliders.size(), Collider::none);
+    for (std::size_t index = 0; index < colliders.size(); ++index) {
+        const auto& box = colliders[index];
+        auto& side = contacts[index];
         if (box.surface || previous[1]+radius <= box.minimum[1]+1e-5 ||
             previous[1]-height() >= box.maximum[1]-1e-5) continue;
         const double clearance = radius*box.radius_scale;
         const double left = box.minimum[0]-clearance, right = box.maximum[0]+clearance;
         const double back = box.minimum[2]-clearance, front = box.maximum[2]+clearance;
-        if (previous[0] <= left) box.side = Collider::west;
-        else if (previous[0] >= right) box.side = Collider::east;
-        else if (previous[2] <= back) box.side = Collider::south;
-        else if (previous[2] >= front) box.side = Collider::north;
+        if (previous[0] <= left) side = Collider::west;
+        else if (previous[0] >= right) side = Collider::east;
+        else if (previous[2] <= back) side = Collider::south;
+        else if (previous[2] >= front) side = Collider::north;
         if (z > back && z < front) {
             if ((previous[0] <= left && x > left) ||
-                (previous[0] > left && previous[0] < right && box.side == Collider::west && x > previous[0]))
+                (previous[0] > left && previous[0] < right && side == Collider::west && x > previous[0]))
                 { x = left; velocity[0] = 0; }
             else if ((previous[0] >= right && x < right) ||
-                     (previous[0] > left && previous[0] < right && box.side == Collider::east && x < previous[0]))
+                     (previous[0] > left && previous[0] < right && side == Collider::east && x < previous[0]))
                 { x = right; velocity[0] = 0; }
         }
         if (x > left && x < right) {
             if ((previous[2] <= back && z > back) ||
-                (previous[2] > back && previous[2] < front && box.side == Collider::south && z > previous[2]))
+                (previous[2] > back && previous[2] < front && side == Collider::south && z > previous[2]))
                 { z = back; velocity[1] = 0; }
             else if ((previous[2] >= front && z < front) ||
-                     (previous[2] > back && previous[2] < front && box.side == Collider::north && z < previous[2]))
+                     (previous[2] > back && previous[2] < front && side == Collider::north && z < previous[2]))
                 { z = front; velocity[1] = 0; }
         }
     }

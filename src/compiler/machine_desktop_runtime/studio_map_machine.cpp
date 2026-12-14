@@ -4,6 +4,7 @@
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
+#include "flow_row.h"
 #include "kernel_library_session.h"
 #include "machine_table.h"
 #include "plugin_manager.h"
@@ -516,16 +517,39 @@ private:
 
 class WalkCollideTool final : public ITool {
 public:
-    explicit WalkCollideTool(std::weak_ptr<WalkWorld> world) : world_(std::move(world)) {}
+    using Order = std::array<double,6>;
+    using Receipt = std::array<double,8>;
+    using Resident = std::function<Receipt(const Order&)>;
+    WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident)
+        : world_(std::move(world)), resident_(std::move(resident)) {}
     const char* id_cstr() const noexcept override { return "nodus.studio.walk_collide"; }
     const char* name_cstr() const noexcept override { return "Walk / Collide"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return 3; }
+    ToolRowPort row_port(int32_t pin) const override {
+        constexpr const char* names[]{"resident_order","resident_receipt","avatar_pose"};
+        return {pin ? ToolPortKind::Return : ToolPortKind::Argument, pin ? 1.f : 0.f,
+                pin == 2 ? .7f : .3f, names[pin], pin ? sizeof(Receipt) : sizeof(Order)};
+    }
     void execute_stack(ToolStackContext& context) override {
         const auto world = world_.lock();
         if (!world || !context.object) return;
+        if (resident_ && context.row_ports) {
+            const auto& ports = *context.row_ports;
+            Order order{};
+            std::size_t size{};
+            if (ports.can_publish(ports.host,1,1) && ports.can_publish(ports.host,2,1) &&
+                ports.consume(ports.host,0,&order,sizeof(order),&size)) {
+                if (size != sizeof(order)) throw std::runtime_error("Invalid Resident walk order");
+                const auto receipt = resident_(order);
+                if (!ports.publish(ports.host,1,&receipt,sizeof(receipt)) ||
+                    !ports.publish(ports.host,2,&receipt,sizeof(receipt)))
+                    throw std::runtime_error("Cannot publish the Resident walk receipt");
+            }
+        }
         const auto& object = *context.object;
         uint64_t count{};
         const char* storage{};
@@ -541,6 +565,38 @@ public:
     }
 private:
     std::weak_ptr<WalkWorld> world_;
+    Resident resident_;
+};
+
+constexpr char avatar_projector_tool[] = "nodus.studio.avatar_projector";
+
+class AvatarProjectorTool final : public ITool {
+public:
+    explicit AvatarProjectorTool(std::function<void(const WalkCollideTool::Receipt&)> project)
+        : project_(std::move(project)) {}
+    const char* id_cstr() const noexcept override { return avatar_projector_tool; }
+    const char* name_cstr() const noexcept override { return "Avatar Projector"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return 1; }
+    ToolRowPort row_port(int32_t) const override {
+        return {ToolPortKind::Argument,0.f,.5f,"pose",sizeof(WalkCollideTool::Receipt)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        if (!context.row_ports) return;
+        const auto& ports = *context.row_ports;
+        WalkCollideTool::Receipt pose{};
+        std::size_t size{};
+        while (ports.consume(ports.host,0,&pose,sizeof(pose),&size)) {
+            if (size != sizeof(pose)) throw std::runtime_error("Invalid Avatar Projector input");
+            project_(pose);
+        }
+        context.succeeded = true;
+    }
+private:
+    std::function<void(const WalkCollideTool::Receipt&)> project_;
 };
 
 constexpr std::array<const char*, 12> map_console_pins{
@@ -836,6 +892,89 @@ void wire_control_input(NodusHeadlessGraph* canvas, int table, int row, int pin,
 // Work order: correlation, IPv4 address, service port.
 // Reply: same correlation, local service port (zero on miss), offered actions.
 using RestOrder = std::array<int64_t,3>;
+constexpr char bridge_io_tool[] = "nodus.studio.speaktome_bridge.fiber";
+constexpr std::size_t bridge_request_bytes = 8192, bridge_reply_bytes = 196608;
+
+class SpeakToMeBridgeIo final : public ITool {
+public:
+    SpeakToMeBridgeIo(int64_t ip,int port) : ip_(ip), port_(port) {}
+    const char* id_cstr() const noexcept override { return bridge_io_tool; }
+    const char* name_cstr() const noexcept override { return "SpeakToMe Bridge I/O"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return 4; }
+    ToolFlow flow_role() const override { return ToolFlow::If; }
+    ToolRowPort row_port(int32_t pin) const override {
+        constexpr const char* names[]{"request","response","route_request","route_reply"};
+        constexpr uint32_t bytes[]{sizeof(uint64_t),sizeof(uint64_t),sizeof(RestOrder),sizeof(RestOrder)};
+        const bool output = pin == 1 || pin == 2;
+        return {output ? ToolPortKind::Return : ToolPortKind::Argument,output ? 1.f : 0.f,
+                pin < 2 ? .3f : .7f,names[pin],bytes[pin]};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.flow_taken = false;
+        if (!context.row_ports || !context.object) return;
+        const auto& ports = *context.row_ports;
+        const auto& object = *context.object;
+        const auto field = [&](const char* name,uint64_t length,std::string_view storage) {
+            uint64_t count{};
+            const char* type{};
+            auto* value = object.field(object.host,name,&count,&type);
+            if (!value || count != length || !type || type != storage)
+                throw std::runtime_error(std::string("Invalid SpeakToMe board field ")+name);
+            return value;
+        };
+        auto& serial = *static_cast<int64_t*>(field("serial",1,"int64"));
+        auto& completed = *static_cast<int64_t*>(field("completed",1,"int64"));
+        if (serial != completed) {
+            context.flow_taken = true;
+            return;
+        }
+        auto* response = static_cast<char*>(field("response",bridge_reply_bytes,"uint8"));
+        if (completed != delivered_) {
+            if (!ports.can_publish(ports.host,1,1)) return;
+            const auto handle = tensor(NODUS_DTYPE_U8,std::span(response,bridge_reply_bytes));
+            if (!ports.publish(ports.host,1,&handle,sizeof(handle))) {
+                nodus_tensor_destroy(handle);
+                return;
+            }
+            delivered_ = completed;
+        }
+        std::size_t bytes{};
+        if (waiting_) {
+            RestOrder route{};
+            if (!ports.consume(ports.host,3,&route,sizeof(route),&bytes)) return;
+            waiting_ = false;
+            if (bytes == sizeof(route) && route[0] == serial+1 && route[1] == port_) {
+                ++serial;
+                context.flow_taken = true;
+            }
+            else {
+                std::fill_n(response,bridge_reply_bytes,'\0');
+                constexpr std::string_view error = R"({"error":"SpeakToMe Bridge route unavailable"})";
+                std::copy(error.begin(),error.end(),response);
+                completed = ++serial;
+            }
+            return;
+        }
+        if (!ports.can_publish(ports.host,2,1)) return;
+        auto* request = field("request",bridge_request_bytes,"uint8");
+        uint64_t handle{};
+        if (!ports.consume(ports.host,0,&handle,sizeof(handle),&bytes)) return;
+        const auto received = bytes == sizeof(handle) && handle &&
+            nodus_tensor_read(handle,0,request,bridge_request_bytes) == bridge_request_bytes;
+        if (handle) nodus_tensor_destroy(handle);
+        if (!received) throw std::runtime_error("Invalid SpeakToMe work order tensor");
+        const RestOrder lookup{serial+1,ip_,80};
+        waiting_ = ports.publish(ports.host,2,&lookup,sizeof(lookup));
+    }
+private:
+    int64_t ip_, delivered_{};
+    int port_;
+    bool waiting_{};
+};
 using NativeRestLookup = void (*)(int32_t,const int64_t*,const int64_t*,const int64_t*,int64_t,int64_t,int64_t*);
 constexpr char rest_card_tool[] = "nodus.studio.ethernet.route_orders";
 constexpr char rest_service_tool[] = "nodus.studio.rest_route.dispatch";
@@ -1039,21 +1178,21 @@ public:
         }
     }
 
-    void connect_light(NodusHeadlessGraph* parent, const BlueprintMachine::Endpoint& light,
+    void connect_card(NodusHeadlessGraph* parent, const BlueprintMachine::Endpoint& device,
                        const std::string& identity, int order, int reply) const {
         const auto& card = cards.at(identity);
-        if (!nodus_headless_row_canvas(parent,light.holder,light.row) ||
+        if (!nodus_headless_row_canvas(parent,device.holder,device.row) ||
             !nodus_headless_row_canvas(parent,endpoint.holder,endpoint.row))
             throw std::runtime_error("Cannot expose the child canvas REST contacts");
         const auto connect = [parent](const GP_CanvasEdgeDesc& desc, int slots) {
             const auto edge = nodus_headless_add_edge(parent,&desc,0);
             const NodusHeadlessFifoConfig fifo{sizeof(RestOrder),slots,0,-1,2,0,0};
             if (edge < 0 || !nodus_headless_configure_edge_fifo(parent,edge,&fifo))
-                throw std::runtime_error("Cannot connect the Light board to its RJ45 work-order FIFOs");
+                throw std::runtime_error("Cannot connect the board to its RJ45 work-order FIFOs");
         };
-        connect({light.holder,board_port(light.row,order),endpoint.holder,board_port(endpoint.row,card.order_contact)},
+        connect({device.holder,board_port(device.row,order),endpoint.holder,board_port(endpoint.row,card.order_contact)},
                 card.request_slots);
-        connect({endpoint.holder,board_port(endpoint.row,card.reply_contact),light.holder,board_port(light.row,reply)},
+        connect({endpoint.holder,board_port(endpoint.row,card.reply_contact),device.holder,board_port(device.row,reply)},
                 card.reply_slots);
     }
 
@@ -2588,6 +2727,9 @@ void MapMachine::record(const std::string& key, std::istream& row) {
                   >> std::quoted(video_feed_boards_[1]) >> video_feed_slots_) ||
             video_feed_slots_ < 2 || video_feed_boards_[0] == video_feed_boards_[1])
             throw std::runtime_error("Invalid live video board assembly");
+    } else if (key == "map_video_console_buffer") {
+        if (!(row >> std::quoted(video_feed_boards_[VideoMatrix::map_console_feed]) >> std::quoted(map_dvi_plug_)))
+            throw std::runtime_error("Missing the placed Map Console video buffer");
     } else if (key == "map_view_rack") {
         row >> std::quoted(camera_board) >> std::quoted(filter_board);
     } else if (key == "map_table_mode") {
@@ -2599,6 +2741,21 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         initial_table_modes.push_back(std::move(setting));
     } else if (key == "map_walk_board") {
         row >> std::quoted(walk_board) >> std::quoted(walk_tool);
+    } else if (key == "map_resident_rack") {
+        auto& rack = resident_rack;
+        if (!(row >> std::quoted(rack.resident_board) >> std::quoted(rack.projector_board) >>
+                    std::quoted(rack.bridge_card) >> rack.bridge_ip >> rack.bridge_port))
+            throw std::runtime_error("Invalid placed Resident rack");
+    } else if (key == "map_resident_service") {
+        auto& rack = resident_rack;
+        if (!(row >> std::quoted(rack.service_board) >> std::quoted(rack.service_schema) >>
+                    std::quoted(rack.service_descriptor)))
+            throw std::runtime_error("Invalid placed SpeakToMe Bridge firmware");
+    } else if (key == "map_resident_cable") {
+        std::string name, plug;
+        if (!(row >> std::quoted(name) >> std::quoted(plug)) ||
+            !resident_rack.cables.emplace(name,ResidentRack::Cable{plug}).second)
+            throw std::runtime_error("Invalid placed Resident cable");
     } else if (key == "map_inventory_board") {
         row >> std::quoted(inventory_board) >> std::quoted(inventory_tool)
             >> inventory_items >> inventory_width >> inventory_actors;
@@ -2733,6 +2890,10 @@ MapMachine::~MapMachine() {
     for (const auto& [_, tone] : tones)
         if (tone.silence) nodus_tensor_destroy(tone.silence);
     if (walk_registered) tool_registry_global().unregister_tool(walk_tool);
+    if (resident_rack.registered) tool_registry_global().unregister_tool(avatar_projector_tool);
+    if (resident_rack.bridge_registered) tool_registry_global().unregister_tool(bridge_io_tool);
+    if (resident_rack.end_registered) tool_registry_global().unregister_tool("flow_end");
+    if (!resident_rack.service_tool.empty()) gp_plugin_unload(resident_rack.service_tool.c_str());
     if (panel_registered) tool_registry_global().unregister_tool(panel_tool);
     if (inventory_registered) tool_registry_global().unregister_tool(inventory_tool);
 }
@@ -3392,9 +3553,17 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
             compute_cable_parts.emplace(i,parts[i].identity);
             if (parts[i].identity == compute->render_cable) render_cable_part = i;
         }
+        if (parts[i].lead)
+            for (const auto& [name,cable] : resident_rack.cables)
+                if (cable.plug == parts[i].identity) resident_rack.plugs.emplace(i,name);
+        if (parts[i].lead && parts[i].identity == map_dvi_plug_) map_dvi_part_ = i;
     }
     if (compute && !compute->render_cable.empty() && !render_cable_part)
         throw std::runtime_error("The Phong render fiber is missing its inventory plug");
+    if (resident_rack.plugs.size() != resident_rack.cables.size())
+        throw std::runtime_error("A Resident rack fiber is missing its inventory plug");
+    if (!map_dvi_plug_.empty() && !map_dvi_part_)
+        throw std::runtime_error("The Map Console DVI is missing its inventory plug");
 }
 
 std::string MapMachine::inventory_class(std::size_t items) const {
@@ -3547,6 +3716,10 @@ int MapMachine::use_inventory_part(std::size_t index) {
     const auto cable = compute_cable_parts.find(index);
     if (cable != compute_cable_parts.end() && !compute->seat_cable(cable->second,result == 2))
         throw std::runtime_error("The compute cable could not update its Nodus FIFO: "+cable->second);
+    if (const auto plug = resident_rack.plugs.find(index); plug != resident_rack.plugs.end())
+        seat_resident_cable(plug->second,result == 2);
+    if (map_dvi_part_ == index && (!video_matrix_ || !video_matrix_->seat_map_dvi(result == 2)))
+        throw std::runtime_error("Cannot change the Map Console DVI FIFO");
     return result;
 }
 
@@ -4334,9 +4507,10 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     if (!video_matrix_board_.empty()) {
         if (!compute_endpoint.canvas) throw std::runtime_error("The video matrix needs its compute rack");
         auto* matrix = add_canvas(compute_endpoint.canvas,video_matrix_board_,empty_canvas,&matrix_endpoint);
-        std::array<NodusHeadlessGraph*,2> buffers{};
-        std::array<int,2> holders{}, rows{};
-        for (int feed=0; feed<2; ++feed) {
+        std::array<NodusHeadlessGraph*,3> buffers{};
+        std::array<int,3> holders{}, rows{};
+        for (int feed=0; feed<int(buffers.size()); ++feed) {
+            if (video_feed_boards_[feed].empty()) continue;
             BlueprintMachine::Endpoint endpoint;
             buffers[feed] = add_canvas(matrix,video_feed_boards_[feed],empty_canvas,&endpoint);
             holders[feed] = endpoint.holder;
@@ -4348,7 +4522,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     if (compute && compute->light()) {
         if (!rest_route) throw std::runtime_error("Light's Ethernet board needs the placed RestRoute service");
         const auto* light = compute->light();
-        rest_route->connect_light(house,compute_endpoint,compute->light_ethernet,light->route_out,light->route_in);
+        rest_route->connect_card(house,compute_endpoint,compute->light_ethernet,light->route_out,light->route_in);
     }
     BlueprintMachine::Endpoint walk_endpoint;
     canvas = add_canvas(house, machine, compiled, &walk_endpoint);
@@ -4413,6 +4587,9 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             if (actor.local) spawn = actor.room;
         }
     }
+    if (!resident_rack.resident_board.empty()) boot_resident_rack(house,walk_endpoint.holder,walk_endpoint.row,folder);
+    if (video_matrix_ && video_matrix_->sources() > VideoMatrix::map_console_feed)
+        BlueprintMachine::wire_map_console(house,walk_endpoint,compute_endpoint,matrix_endpoint,*video_matrix_);
     reset();
     if (occupant_capacity) {
         if (identity_bytes < 2 || occupant_spawns.size() > occupant_capacity || monitor_floors < 1 ||
@@ -4447,21 +4624,297 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     }
 }
 
-bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world) {
+namespace {
+void resident_wire(NodusHeadlessGraph* graph, const GP_CanvasEdgeDesc& pins, int32_t bytes, bool tensor = false) {
+    const auto edge = nodus_headless_add_edge(graph,&pins,0);
+    const NodusHeadlessFifoConfig fifo{bytes,4,0,tensor ? nodus_headless_abstract_tensor_type_id() : -1,
+                                     2,tensor ? 16 : 0,0};
+    if (edge < 0 || !nodus_headless_configure_edge_fifo(graph,edge,&fifo))
+        throw std::runtime_error("Cannot connect the Resident fiber FIFO " +
+            std::to_string(pins.a_module) + "/" + std::to_string(pins.a_contact_idx) + " -> " +
+            std::to_string(pins.b_module) + "/" + std::to_string(pins.b_contact_idx) +
+            " (" + std::to_string(bytes) + " bytes)");
+}
+
+int resident_contact(NodusHeadlessGraph* graph, const char* name, bool input) {
+    const auto contact = nodus_headless_declare_canvas_port(graph,name,input,1);
+    if (contact < 0) throw std::runtime_error(std::string("Cannot add Resident contact ")+name);
+    return contact;
+}
+}
+
+void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, int map_row,
+                                    const std::filesystem::path& folder) {
+    auto& rack = resident_rack;
+    rack.housing = house;
+    const auto cable = [&](const char* name,const GP_CanvasEdgeDesc& pins,int32_t bytes,bool tensor = false) {
+        if (const auto found = rack.cables.find(name); found != rack.cables.end()) {
+            found->second.contacts = pins;
+            found->second.bytes = bytes;
+            found->second.tensor = tensor;
+        }
+        resident_wire(house,pins,bytes,tensor);
+    };
+    BlueprintMachine::Endpoint resident, projector;
+    rack.graph = add_canvas(house,rack.resident_board,empty_canvas,&resident);
+    auto* avatar = add_canvas(house,rack.projector_board,empty_canvas,&projector);
+    rack.registered = tool_registry_global().register_tool({avatar_projector_tool,"Avatar Projector",ToolCaps::None,{},[this] {
+        return ToolRegistry::Factory::result_type(
+            new AvatarProjectorTool([this](const auto& pose){ project_resident(pose); }),[](ITool* tool){ delete tool; });
+    }});
+    const auto display = add_table(avatar,"Avatar Projector board");
+    const auto chip = display < 0 ? -1 : nodus_headless_bind_plugin_tool(avatar,display,avatar_projector_tool);
+    if (!rack.registered || chip < 0) throw std::runtime_error("Cannot mount the Avatar Projector board");
+    const auto pose = resident_contact(avatar,"pose",true);
+    resident_wire(avatar,{nodus_headless_canvas_root_module(avatar),pose,display,board_port(chip)},
+                  sizeof(WalkCollideTool::Receipt));
+
+    const auto local_order = resident_contact(rack.graph,"local_order",true);
+    const auto order = resident_contact(rack.graph,"order",false);
+    const auto reply = resident_contact(rack.graph,"receipt",true);
+    const auto local_reply = resident_contact(rack.graph,"local_receipt",false);
+    const auto boundary = nodus_headless_canvas_root_module(rack.graph);
+    resident_wire(rack.graph,{boundary,local_order,boundary,order},sizeof(WalkCollideTool::Order));
+    resident_wire(rack.graph,{boundary,reply,boundary,local_reply},sizeof(WalkCollideTool::Receipt));
+    const auto map_contact = nodus_headless_canvas_port_count(canvas);
+    rack.map_ports = {resident_contact(canvas,"resident_order",true),resident_contact(canvas,"resident_receipt",false),
+                      resident_contact(canvas,"avatar_pose",false)};
+    if (!nodus_headless_row_canvas(house,map_holder,map_row) ||
+        !nodus_headless_row_canvas(house,resident.holder,resident.row) ||
+        !nodus_headless_row_canvas(house,projector.holder,projector.row))
+        throw std::runtime_error("Cannot expose the Resident rack contacts");
+    cable("resident_order",{resident.holder,board_port(resident.row,1),map_holder,board_port(map_row,map_contact)},
+                  sizeof(WalkCollideTool::Order));
+    cable("resident_receipt",{map_holder,board_port(map_row,map_contact+1),resident.holder,board_port(resident.row,2)},
+                  sizeof(WalkCollideTool::Receipt));
+    cable("resident_avatar",{map_holder,board_port(map_row,map_contact+2),projector.holder,board_port(projector.row,0)},
+                  sizeof(WalkCollideTool::Receipt));
+    if (rack.service_board.empty()) return;
+    if (!rest_route) throw std::runtime_error("The SpeakToMe Bridge needs its RestRoute card");
+
+    BlueprintMachine::Endpoint bridge;
+    auto* service = add_canvas(house,rack.service_board,empty_canvas,&bridge);
+    rack.bridge_registered = tool_registry_global().register_tool({bridge_io_tool,"SpeakToMe Bridge I/O",
+        ToolCaps::None,{},[ip=rack.bridge_ip,port=rack.bridge_port] {
+            return ToolRegistry::Factory::result_type(new SpeakToMeBridgeIo(ip,port),[](ITool* tool){delete tool;});
+        }});
+    if (!tool_registry_global().find("flow_end"))
+        rack.end_registered = tool_registry_global().register_tool({"flow_end","Flow End",ToolCaps::None,{},[] {
+            return ToolRegistry::Factory::result_type(new nodus_flow::FlowRow<ToolFlow::End>("flow_end","Flow End"),
+                                                       [](ITool* tool){delete tool;});
+        }});
+    const auto service_table = add_table(service,"SpeakToMe service board");
+    const auto schema = read_file(packaged_file(folder,rack.service_schema));
+    rack.service_tool = load_board_row(packaged_file(folder,rack.service_descriptor),rack.service_board);
+    if (!rack.bridge_registered || service_table < 0 ||
+        !nodus_headless_set_module_class(service,service_table,schema.c_str()))
+        throw std::runtime_error("Cannot mount the SpeakToMe service board");
+    const auto io = nodus_headless_bind_plugin_tool(service,service_table,bridge_io_tool);
+    if (io < 0 || nodus_headless_bind_plugin_tool(service,service_table,rack.service_tool.c_str()) < 0 ||
+        nodus_headless_bind_plugin_tool(service,service_table,"flow_end") < 0 ||
+        !nodus_headless_set_module_exec_mode(service,service_table,3))
+        throw std::runtime_error("Cannot run the SpeakToMe service board in Free mode");
+
+    const auto local_service = resident_contact(rack.graph,"local_service_request",true);
+    const auto service_out = resident_contact(rack.graph,"service_request",false);
+    const auto service_in = resident_contact(rack.graph,"service_response",true);
+    const auto local_response = resident_contact(rack.graph,"local_service_response",false);
+    resident_wire(rack.graph,{boundary,local_service,boundary,service_out},sizeof(uint64_t),true);
+    resident_wire(rack.graph,{boundary,service_in,boundary,local_response},sizeof(uint64_t),true);
+    const auto request = resident_contact(service,"request",true);
+    const auto response = resident_contact(service,"response",false);
+    const auto route_order = resident_contact(service,"route_request",false);
+    const auto route_reply = resident_contact(service,"route_reply",true);
+    const auto service_boundary = nodus_headless_canvas_root_module(service);
+    resident_wire(service,{service_boundary,request,service_table,board_port(io,0)},sizeof(uint64_t),true);
+    resident_wire(service,{service_table,board_port(io,1),service_boundary,response},sizeof(uint64_t),true);
+    resident_wire(service,{service_table,board_port(io,2),service_boundary,route_order},sizeof(RestOrder));
+    resident_wire(service,{service_boundary,route_reply,service_table,board_port(io,3)},sizeof(RestOrder));
+    if (!nodus_headless_row_canvas(house,resident.holder,resident.row) ||
+        !nodus_headless_row_canvas(house,bridge.holder,bridge.row))
+        throw std::runtime_error("Cannot expose the SpeakToMe Bridge contacts");
+    cable("resident_service_request",{resident.holder,board_port(resident.row,5),bridge.holder,board_port(bridge.row,0)},
+                  sizeof(uint64_t),true);
+    cable("resident_service_response",{bridge.holder,board_port(bridge.row,1),resident.holder,board_port(resident.row,6)},
+                  sizeof(uint64_t),true);
+    rest_route->connect_card(house,bridge,rack.bridge_card,2,3);
+}
+
+void MapMachine::seat_resident_cable(std::string_view name, bool seated) {
+    const auto& cable = resident_rack.cables.find(name)->second;
+    auto* graph = resident_rack.housing;
+    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(graph),&cable.contacts);
+    if (seated && edge < 0) resident_wire(graph,cable.contacts,cable.bytes,cable.tensor);
+    if (seated || edge < 0) return;
+    if (cable.tensor) {
+        uint64_t handle{};
+        std::size_t size{};
+        while (nodus_headless_consume_edge_token(graph,edge,&handle,sizeof(handle),&size))
+            if (size == sizeof(handle) && handle) nodus_tensor_destroy(handle);
+    }
+    if (!nodus_headless_remove_edge(graph,edge)) throw std::runtime_error("Cannot remove the unplugged Resident fiber FIFO");
+}
+
+void MapMachine::wire_resident_walk(int row) {
+    const auto& port = resident_rack.map_ports;
+    const auto boundary = nodus_headless_canvas_root_module(canvas);
+    resident_wire(canvas,{boundary,port[0],walk_table,board_port(row,0)},sizeof(WalkCollideTool::Order));
+    resident_wire(canvas,{walk_table,board_port(row,1),boundary,port[1]},sizeof(WalkCollideTool::Receipt));
+    resident_wire(canvas,{walk_table,board_port(row,2),boundary,port[2]},sizeof(WalkCollideTool::Receipt));
+}
+
+bool MapMachine::resident_submit(const WalkCommand& command) {
+    if (!resident_installed()) return false;
+    WalkCollideTool::Order order{resident_rack.sequence+1,static_cast<double>(command.operation)};
+    std::copy(command.parameters.begin(),command.parameters.end(),order.begin()+2);
+    if (!nodus_headless_canvas_port_publish(resident_rack.graph,"local_order",&order,sizeof(order))) return false;
+    resident_rack.sequence = order[0];
+    return true;
+}
+
+std::optional<std::array<double,8>> MapMachine::resident_receipt() {
+    WalkCollideTool::Receipt result{};
+    std::size_t size{};
+    if (!resident_installed() ||
+        !nodus_headless_canvas_port_consume(resident_rack.graph,"local_receipt",&result,sizeof(result),&size))
+        return std::nullopt;
+    if (size != sizeof(result)) throw std::runtime_error("Invalid Resident receipt");
+    return result;
+}
+
+bool MapMachine::resident_service_submit(std::string_view request) {
+    if (!resident_installed() || resident_rack.service_tool.empty() || request.size() > bridge_request_bytes) return false;
+    std::array<char,bridge_request_bytes> packet{};
+    std::copy(request.begin(),request.end(),packet.begin());
+    const auto handle = tensor(NODUS_DTYPE_U8,packet);
+    if (nodus_headless_canvas_port_publish(resident_rack.graph,"local_service_request",&handle,sizeof(handle)))
+        return true;
+    nodus_tensor_destroy(handle);
+    return false;
+}
+
+std::optional<std::string> MapMachine::resident_service_reply() {
+    uint64_t handle{};
+    std::size_t size{};
+    if (!resident_installed() || resident_rack.service_tool.empty() ||
+        !nodus_headless_canvas_port_consume(resident_rack.graph,"local_service_response",&handle,sizeof(handle),&size))
+        return std::nullopt;
+    std::vector<char> packet(bridge_reply_bytes);
+    const auto received = size == sizeof(handle) && handle &&
+        nodus_tensor_read(handle,0,packet.data(),packet.size()) == static_cast<int64_t>(packet.size());
+    if (handle) nodus_tensor_destroy(handle);
+    if (!received) throw std::runtime_error("Invalid SpeakToMe Bridge reply tensor");
+    return std::string(packet.begin(),std::find(packet.begin(),packet.end(),'\0'));
+}
+
+WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& order) {
+    const auto slot = occupant_slot("Resident");
+    if (slot < 0 || !walk_world) return {order[0],-3.};
+    const auto count = occupant_capacity;
+    const auto flags = field("occupant_flags",count)[slot];
+    auto& room = field("occupant_room",count)[slot];
+    auto* stored_feet = occupant_feet()+3*slot;
+    const Vec feet{stored_feet[0],stored_feet[1],stored_feet[2]};
+    auto& actor = resident_rack.actor;
+    const auto delta = feet-(actor.position-Vec{0,actor.height(),0});
+    if (dot(delta,delta) > 1e-12 || order[0] == 0.) {
+        actor = {};
+        actor.position = feet+Vec{0,actor.height(),0};
+        actor.yaw = walk_world->yaw;
+    }
+    int result = -2;
+    WalkCommand command{};
+    std::copy(order.begin()+2,order.end(),command.parameters.begin());
+    auto& p = command.parameters;
+    const double op = order[1];
+    const bool allowed = !(flags & (MapOccupant::frozen | MapOccupant::banned));
+    if (allowed && std::all_of(p.begin(),p.end(),[](double value) { return std::isfinite(value); })) {
+        if (op == 0.) result = 0; // Read the authoritative pose without advancing it.
+        else if (op == static_cast<double>(WalkOperation::look) && std::abs(p[0]) <= 8192. &&
+                 std::abs(p[1]) <= 8192.) command.operation = WalkOperation::look;
+        else if (op == static_cast<double>(WalkOperation::use)) command.operation = WalkOperation::use;
+        else if (op == static_cast<double>(WalkOperation::stop)) command.operation = WalkOperation::stop;
+        else if (op == static_cast<double>(WalkOperation::walk) && p[0] > 0. && p[0] <= 1./30. &&
+                 std::hypot(p[1],p[2]) <= 1.000001 && p[3] >= 0. && p[3] <= 15. && p[3] == std::floor(p[3]))
+            command.operation = WalkOperation::walk;
+        if (command.operation != WalkOperation{}) {
+            result = walk_world->apply(actor,command);
+            if (const auto crossing = walk_crossing(room,actor.position,actor.height())) room = crossing->target;
+            const auto next = actor.position-Vec{0,actor.height(),0};
+            std::copy(next.begin(),next.end(),stored_feet);
+        }
+    }
+    return {order[0],static_cast<double>(result),static_cast<double>(room),stored_feet[0],stored_feet[1],
+            stored_feet[2],actor.yaw,actor.height()};
+}
+
+void MapMachine::project_resident(const WalkCollideTool::Receipt& pose) {
+    if (!walk_world || !resident_rack.avatar_pose || pose[1] == -3.) return;
+    // The authored body's front is +Z. Apply heading and stance in its existing instance transform.
+    const float c = static_cast<float>(std::sin(pose[6])), s = -static_cast<float>(std::cos(pose[6]));
+    auto& matrix = walk_world->poses.at(resident_rack.avatar_pose);
+    matrix = {c,0,s,0, 0,static_cast<float>(pose[7]/WalkWorld::eye_height),0,0, -s,0,c,0,
+              static_cast<float>(pose[3]),static_cast<float>(pose[4]),static_cast<float>(pose[5]),1};
+}
+
+void MapMachine::verify_resident_bridge(std::ostream& report) {
+    if (!resident_installed() || !rest_route) throw std::runtime_error("The Resident bridge is missing");
+    if (const auto cable = resident_rack.cables.find("resident_order"); cable != resident_rack.cables.end()) {
+        const auto plug = std::find_if(resident_rack.plugs.begin(),resident_rack.plugs.end(),
+                                       [&](const auto& entry) { return entry.second == cable->first; });
+        const auto edge = [&] {
+            return gp_canvas_find_edge(nodus_headless_canvas_context(resident_rack.housing),&cable->second.contacts);
+        };
+        if (plug == resident_rack.plugs.end() || edge() < 0 || use_inventory_part(plug->first) != 1 ||
+            edge() >= 0 || use_inventory_part(plug->first) != 2 || edge() < 0)
+            throw std::runtime_error("The Resident plug did not remove and restore its Nodus FIFO");
+        report << "Unplugging and reseating the Resident order fiber removed and restored its Nodus FIFO.\n";
+    }
+    const auto reply = rest_route->query(resident_rack.bridge_card,resident_rack.bridge_ip,80);
+    if (!reply || (*reply)[1] != resident_rack.bridge_port)
+        throw std::runtime_error("The placed SpeakToMe Bridge did not resolve through RestRoute");
+    report << "The placed SpeakToMe Bridge Ethernet card resolved its own loopback route through RestRoute.\n";
+    if (!std::getenv("NODUS_VERIFY_SPEAKTOME_BRIDGE")) return;
+    const auto exchange = [this](std::string_view request,std::string_view evidence) {
+        if (!resident_service_submit(request)) throw std::runtime_error("Cannot enqueue the SpeakToMe request");
+        const auto until = SDL_GetTicks() + 15000;
+        while (SDL_GetTicks() < until) {
+            idle(1./100.);
+            if (const auto response = resident_service_reply()) {
+                if (response->find(evidence) == std::string::npos)
+                    throw std::runtime_error("SpeakToMe Bridge reply did not contain its expected service result");
+                return;
+            }
+            SDL_Delay(1);
+        }
+        throw std::runtime_error("The SpeakToMe Bridge did not reply through its service FIFO");
+    };
+    exchange(R"({"rest":{"path":"/api/ready"}})","loading_anim");
+    exchange(R"({"mcp":{"jsonrpc":"2.0","id":1,"method":"tools/list"}})","\"tools\"");
+    report << "Resident reached Meowdoku REST readiness and the SpeakToMe MCP catalog over the bridge fibers.\n";
+}
+
+bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     if (view_rack) view_rack->attach_walk(world);
     if (walk_board.empty()) return false;
     if (walk_tool != "nodus.studio.walk_collide") throw std::runtime_error("Unexpected Walk / Collide firmware");
     walk_world = std::move(world);
     const auto weak = std::weak_ptr<WalkWorld>(walk_world);
-    walk_registered = tool_registry_global().register_tool({walk_tool, "Walk / Collide", ToolCaps::None, {}, [weak] {
+    resident_rack.avatar_pose = avatar_pose;
+    if (resident_installed()) project_resident(run_resident({}));
+    walk_registered = tool_registry_global().register_tool({walk_tool, "Walk / Collide", ToolCaps::None, {}, [this,weak] {
+        WalkCollideTool::Resident resident;
+        if (resident_installed()) resident = [this](const auto& order) { return run_resident(order); };
         return std::unique_ptr<ITool, std::function<void(ITool*)>>(
-            new WalkCollideTool(weak), [](ITool* tool) { delete tool; });
+            new WalkCollideTool(weak,std::move(resident)), [](ITool* tool) { delete tool; });
     }});
     if (!walk_registered) throw std::runtime_error("Cannot register Walk / Collide firmware");
     walk_table = add_table(canvas, walk_board);
-    if (walk_table < 0 || !nodus_headless_set_module_class(canvas, walk_table, walk_schema) ||
-        nodus_headless_bind_plugin_tool(canvas, walk_table, walk_tool.c_str()) < 0)
+    if (walk_table < 0 || !nodus_headless_set_module_class(canvas, walk_table, walk_schema))
         throw std::runtime_error("Cannot install the placed Walk / Collide board");
+    const auto row = nodus_headless_bind_plugin_tool(canvas, walk_table, walk_tool.c_str());
+    if (row < 0) throw std::runtime_error("Cannot bind the Walk / Collide firmware");
+    if (resident_installed()) wire_resident_walk(row);
     if (walk({WalkOperation::stop})) return true;
     release_walk();
     return false;
@@ -5061,17 +5514,14 @@ void MapMachine::observe(const Vec& position, double height, double dt, bool alr
     }
 }
 
-void MapMachine::traverse(const Vec& position, double height, double dt, bool already_stepped) {
-    const auto at = *field("at");
+std::optional<MapMachine::WalkCrossing> MapMachine::walk_crossing(
+        int64_t at, const Vec& position, double height) const {
     const auto on = [&](const Place& p) {
         return std::any_of(p.surfaces.begin(), p.surfaces.end(), [&](const Support& s) {
             return std::abs(position[1] - height - s.origin[1]) < .075 && s.contains(position[0], position[2]);
         });
     };
-    if (on(places.at(static_cast<std::size_t>(at)))) {
-        if (!already_stepped) idle(dt);
-        return;
-    }
+    if (on(places.at(static_cast<std::size_t>(at)))) return std::nullopt;
     double distance = std::numeric_limits<double>::infinity();
     int64_t selected = -1, target = -1;
     bool outgoing = true;
@@ -5088,13 +5538,19 @@ void MapMachine::traverse(const Vec& position, double height, double dt, bool al
         target = next;
         outgoing = from == at;
     }
-    if (selected < 0) {
+    if (selected < 0) return std::nullopt;
+    return WalkCrossing{selected,target,outgoing};
+}
+
+void MapMachine::traverse(const Vec& position, double height, double dt, bool already_stepped) {
+    const auto crossing = walk_crossing(*field("at"),position,height);
+    if (!crossing) {
         if (!already_stepped) idle(dt);
         return;
     }
-    *field("target") = target;
-    *field("relationship") = selected;
-    *field("outgoing") = outgoing;
+    *field("target") = crossing->target;
+    *field("relationship") = crossing->index;
+    *field("outgoing") = crossing->outgoing;
     *field("expected_revision") = *field("revision");
     *field("step_pending") = 1;
     if (!nodus_headless_step(root.get(), dt) || *field("step_pending"))

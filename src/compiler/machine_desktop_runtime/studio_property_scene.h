@@ -71,7 +71,7 @@ struct Door {
 };
 
 struct Collider {
-    enum Side { none, west, east, south, north } side = none;
+    enum Side { none, west, east, south, north };
     int pose{};
     bool surface{};
     bool walk_support = true;
@@ -90,22 +90,30 @@ struct WalkCommand {
     std::array<double, 4> parameters{};
 };
 
-struct WalkWorld {
-    void load_physics(const std::filesystem::path& file, const std::string& entry);
-    void input(const char* name, double value);
-    Vec heading() const;
-    Vec eye() const;
-    int apply(const WalkCommand& command);
-
-    Vec minimum, maximum, spawn, start_direction, position;
-    double yaw{}, pitch{}, move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
-    static constexpr double eye_height = 1.65, radius = .25;
-    static constexpr double bend_eye_height = 1.36, crouch_eye_height = 1.03;
+struct WalkActor {
+    Vec position{};
+    double yaw{}, pitch{};
+    static constexpr double eye_height = 1.65;
     double eye_level = eye_height, lean_distance{};
     double height() const { return eye_level; }
     Point2 velocity{};
     double vertical_velocity{};
     bool grounded = true;
+    std::vector<Collider::Side> contacts;
+};
+
+struct WalkWorld : WalkActor {
+    void load_physics(const std::filesystem::path& file, const std::string& entry);
+    void input(const char* name, double value);
+    Vec heading() const;
+    Vec eye() const;
+    int apply(const WalkCommand& command);
+    int apply(WalkActor& actor, const WalkCommand& command);
+
+    Vec minimum, maximum, spawn, start_direction;
+    double move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
+    static constexpr double radius = .25;
+    static constexpr double bend_eye_height = 1.36, crouch_eye_height = 1.03;
     std::vector<Mat> poses;
     std::vector<Door> doors;
     std::vector<Collider> colliders;
@@ -392,7 +400,7 @@ struct Scene {
     Vec light_mesh_center{};
     double light_mesh_radius{.070};
     double fov{};
-    int avatar_pose{};  // Exclude the optional resident mesh in older packages.
+    int avatar_pose{};
     int monitor_knob_pose{};
     int phong_led{-1};
     double authored_eye_height{};

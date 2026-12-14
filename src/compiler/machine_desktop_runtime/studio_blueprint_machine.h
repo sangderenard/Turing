@@ -14,14 +14,22 @@ struct VideoFrame {
 
 class VideoMatrix {
 public:
+    static constexpr int map_console_feed = 2;
     ~VideoMatrix();
-    void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,2>& buffers,
-              const std::array<int,2>& holders, const std::array<int,2>& rows, int slots);
+    void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,3>& buffers,
+              const std::array<int,3>& holders, const std::array<int,3>& rows, int slots);
     bool publish(VideoFrame frame);
     void receive();
     void attach_projector(NodusHeadlessGraph* projector) { projector_ = projector; }
+    void attach_map_console(NodusHeadlessGraph* map_console) { map_console_ = map_console; }
+    bool map_dvi_seated() const;
+    bool seat_map_dvi(bool seated);
     int selected(int sink) const { return int(*selection_.at(sink)); }
-    void select(int sink,int steps);
+    int sources() const { return sources_; }
+    int map_input_contact() const { return map_input_contact_; }
+    int source_positions(int sink) const { return sources_+sink; }
+    bool select(int sink,int steps);
+    std::string_view source_label(int sink) const;
     const VideoFrame& output(int sink) const { return outputs_.at(sink); }
     bool retains(VideoFrame frame) const;
 
@@ -29,11 +37,18 @@ private:
     struct Switch;
     NodusHeadlessGraph* canvas_{};
     NodusHeadlessGraph* projector_{};
+    NodusHeadlessGraph* map_console_{};
+    NodusHeadlessGraph* map_link_{};
+    GP_CanvasEdgeDesc map_edge_{};
+    int sources_{2};
+    int map_input_contact_{-1};
     bool registered_{};
     std::array<std::int64_t*,2> selection_{};
-    std::array<VideoFrame,2> inputs_{}, outputs_{};
+    std::array<VideoFrame,3> inputs_{};
+    std::array<VideoFrame,2> outputs_{};
     std::array<std::uint64_t,2> delivered_{};
     std::array<int,2> routes_{-1,-1};
+    friend class BlueprintMachine;
 };
 
 class BlueprintMachine {
@@ -53,6 +68,8 @@ public:
               Endpoint buffer, int buffer_slots);
     static void wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,
                                     Endpoint projector,VideoMatrix& router);
+    static void wire_map_console(NodusHeadlessGraph* house,Endpoint map,Endpoint compute,Endpoint matrix,
+                                 VideoMatrix& router);
     const std::vector<Spawn>& spawns() const;
     const std::string& map_identity() const;
     const std::string& collision() const;
