@@ -2922,14 +2922,19 @@ async function frame(now=0) {
     if(studioProperty.garden?.panel.dialog.open){requestAnimationFrame(frame);return;}
     const {navigation,meshes,lamps}=studioProperty;
     const pose=studioWalker?.pose()??{eye:navigation.spawn,target:navigation.spawn.map((value,i)=>value+navigation.heading[i])};
+    const exposureStops=Number(phongExposure?.value??0);
+    const viewKey=JSON.stringify([w,h,navigation.revision,studioSceneRevision,exposureStops,pose.eye,pose.target]);
+    if(viewKey===studioProperty.lastViewKey&&P===studioProperty.lastViewProgram){requestAnimationFrame(frame);return;}
     const view=chaseViewMatrix(pose);
     const cameraProjection=perspective(w/h,62,175,.055);
     gl.viewport(0,0,w,h);gl.clearColor(.035,.075,.12,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     gl.useProgram(P);
     studioPhongScenePass({gl,P,view,mv:view,replacingScene:true,propertyMeshes:meshes,
       studioShadow:studioProperty.shadow,registeredFixtures:lamps,
-      cameraProjection,drawTransparent,roomBounds:navigation.bounds,exposureStops:Number(phongExposure?.value??0)})
+      cameraProjection,drawTransparent,roomBounds:navigation.bounds,exposureStops})
       .drawScene();
+    studioProperty.lastViewKey=viewKey;
+    studioProperty.lastViewProgram=P;
     requestAnimationFrame(frame);
     return;
   }
