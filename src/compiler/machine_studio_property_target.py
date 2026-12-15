@@ -443,14 +443,21 @@ def _package_house_electrical(electric, native, out, add, quoted):
     for panel in electric["panels"]:
         add("house_power_panel",panel["id"],quoted(panel["label"]),*panel["position"],
             *panel["half"],*panel["normal"],panel["amps"])
-    by_panel = {}
+        if panel.get("service_only"):
+            add("house_power_direct",panel["id"])
+    by_panel = {p["id"]:"utility" for p in electric["panels"] if p.get("service_only")}
     for feeder in electric.get("feeders",()):
-        by_panel[feeder["panel"]] = feeder["id"]
+        if feeder["panel"]:
+            if feeder["panel"] in by_panel:
+                raise ValueError("Panel has more than one supply")
+            by_panel[feeder["panel"]] = feeder["id"]
+        elif not feeder.get("capped") or not feeder.get("termination"):
+            raise ValueError("Unterminated panel feed")
         cable = feeder.get("cable", {})
         loop = sum(c["resistance_ohm"] for c in cable.get("conductors", ())
                    if c["service_role"] in ("line", "neutral"))
         add("house_power_feeder",quoted(feeder["id"]),quoted(feeder["label"]),
-            feeder["panel"],feeder["feed"],loop,
+            quoted(feeder["panel"]),feeder["feed"],loop,
             quoted(cable.get("gauge","")), quoted(cable.get("insulation","")), cable.get("cable_length_m",0.))
     for device in electric["controls"]:
         add("house_power_control",device["id"],quoted(device["label"]),*device["position"],

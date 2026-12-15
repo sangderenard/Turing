@@ -4580,7 +4580,14 @@ public:
             if (key==SDL_SCANCODE_C) power_.transformer_card(*unit);
             if (key==SDL_SCANCODE_T) power_.transformer_timing(*unit);
         }
-        if (id_=="meter" && key==SDL_SCANCODE_U) power_.switch_utility();
+        if (id_=="meter") {
+            if (key==SDL_SCANCODE_U) power_.switch_utility();
+            const bool enabled=power_.read("contract_active")>.5;
+            const double rate=power_.read("contract_rate");
+            if (key==SDL_SCANCODE_N) power_.export_contract(!enabled,rate);
+            if (!enabled && (key==SDL_SCANCODE_EQUALS || key==SDL_SCANCODE_MINUS))
+                power_.export_contract(false,std::max(0.,std::round(rate*100.+(key==SDL_SCANCODE_EQUALS?1.:-1.))/100.));
+        }
         if (id_=="generator" && key==SDL_SCANCODE_G) power_.cycle_generator();
         if (id_=="branch-transfer" && key==SDL_SCANCODE_W) guide_=!guide_;
         if (guide_) { paint(); return; }
@@ -4656,6 +4663,14 @@ public:
             text_at(canvas,42,168,fmt(power_.read("utility_kwh"),3)+" kWh",4,ink);
             text_at(canvas,42,240,fmt(power_.read("utility_w"),0)+" W from utility",2,ink);
             text_at(canvas,42,295,power_.utility_closed()?"Utility service connected":"Utility service disconnected",2,ink);
+            const bool signed_on=power_.read("contract_active")>.5;
+            text_at(canvas,42,369,"EXPORT   "+fmt(power_.read("export_w"),0)+" W    "+
+                fmt(power_.read("export_kwh"),4)+" kWh",2,accent);
+            text_at(canvas,42,422,"Accrued credit   $"+fmt(power_.read("export_credit"),4),2,ink);
+            text_at(canvas,42,485,std::string(signed_on?"Contract active":"Contract draft")+
+                "    $"+fmt(power_.read("contract_rate"),2)+" / kWh",2,ink);
+            text_at(canvas,42,540,"Surplus after charging and local loads only",2,accent);
+            text_at(canvas,42,630,signed_on?"N  Suspend contract":"N  Accept contract    +/-  Rate per kWh",2,ink);
             text_at(canvas,42,682,"U  Switch utility service    Esc  Close",2,ink);
         } else if (id_=="generator") {
             const std::array<std::string_view,3> modes{"OFF","RUN","AUTO"};
@@ -4678,6 +4693,11 @@ public:
                     if (!guide_ && selected_==i) box(canvas,32,y-12,950,50,line);
                     text_at(canvas,42,y,feed.label,1.75f,ink);
                     if (guide_) {
+                        if (feed.panel.empty()) {
+                            text_at(canvas,425,y,"Capped in basement power trench",2,accent);
+                            text_at(canvas,42,y+24,"No load or breaker panel connected",1.5f,ink);
+                            continue;
+                        }
                         text_at(canvas,425,y,fmt(power_.panels().at(feed.panel).rating,0)+" A",2,ink);
                         const auto wire=feed.gauge.empty()?std::string("Interior run"):
                             feed.gauge+" Cu "+feed.insulation+" / PVC  "+fmt(feed.length_m)+" m";
@@ -4696,7 +4716,11 @@ public:
                 }
                 text_at(canvas,42,568,guide_?"Buried sets   BLACK line    WHITE neutral    GREEN earth":
                     "Battery selects the backed bus. Its source switches automatically.",1.75f,ink);
-                if (guide_) text_at(canvas,42,604,"Line and neutral move together. Earth stays connected.",1.75f,ink);
+                if (guide_) {
+                    text_at(canvas,42,604,"Line and neutral move together. Earth stays connected.",1.75f,ink);
+                    for (const auto& [id,p]:power_.panels()) if (p.service_only)
+                        text_at(canvas,42,635,p.label+"   "+fmt(p.rating,0)+" A   /   outside transfer",1.75f,accent);
+                }
                 text_at(canvas,42,676,guide_?"W  Close wire guide      Esc  Close box":
                     "Up/Down Select   Left Service   Space Off   Right Battery   B Main",1.75f,ink);
             } else if (!rows_.empty()) {
@@ -10598,9 +10622,24 @@ void verify_power_controls(Scene& scene,std::ostream& report) {
         throw std::runtime_error("Transfer handles do not match the panel mains");
     guide.key(SDL_SCANCODE_B);
     for (const auto& branch:power.branches())
-        if (branch.volts!=0.) throw std::runtime_error("Master isolation failed");
+        if (branch.panel=="clinical-panel" ? branch.volts<100. : branch.volts!=0.)
+            throw std::runtime_error("Master isolation failed for "+branch.id);
+    if (power.volts_at("clinical_lab-receptacles")<100. || !power.panels().at("clinical-panel").service_only)
+        throw std::runtime_error("Clinical service-only feed absent");
     guide.key(SDL_SCANCODE_B);
-    report<<feeds.size()<<" panel feeder handles and paired blades. Master isolated every branch."<<std::endl;
+    HousePowerPage meter_page(power,*power.control("meter"));
+    meter_page.key(SDL_SCANCODE_EQUALS);
+    meter_page.key(SDL_SCANCODE_N);
+    if (power.read("contract_active")==0. || power.read("contract_rate")!=.01)
+        throw std::runtime_error("Meter contract control failed");
+    meter_page.key(SDL_SCANCODE_U);
+    if (power.volts_at("clinical_lab-receptacles")!=0. || power.read("export_w")!=0.)
+        throw std::runtime_error("Clinical lab backfeed or islanded export");
+    meter_page.key(SDL_SCANCODE_U);
+    meter_page.key(SDL_SCANCODE_N);
+    meter_page.key(SDL_SCANCODE_MINUS);
+    report<<feeds.size()<<" paired switches. Transfer master isolated four destinations. Clinical lab stayed on service."
+          <<" Utility loss disconnected clinical supply and export."<<std::endl;
     const auto meter=std::ranges::find(scene.inventory_parts,"multimeter",&InventoryPart::interaction_tool);
     if (meter==scene.inventory_parts.end()) throw std::runtime_error("Portable meter absent");
     auto* inventory=scene.inventory_machine();
@@ -10608,9 +10647,11 @@ void verify_power_controls(Scene& scene,std::ostream& report) {
     if (!inventory || inventory->use_inventory_part(index)!=1 || !inventory->equip_inventory_item(index) ||
         scene.equipped_edit_tool()!="multimeter") throw std::runtime_error("Meter pickup/equip failed");
     report<<"Equipped "<<meter->identity<<std::endl;
-    for (const auto& f:feeds) {
-        HousePowerPage page(power,*power.control(f.panel));
+    for (const auto& [panel_id,panel]:power.panels()) {
+        HousePowerPage page(power,*power.control(panel_id));
         for (int mode=0;mode<5;++mode) page.key(SDL_SCANCODE_M);
+    }
+    for (const auto& f:feeds) {
         if (f.id=="barn" || f.id=="woodshop") {
             if (power.panels().at(f.panel).rating!=175. || f.gauge!="2/0" || f.insulation!="THWN-2" ||
                 f.loop_ohm<=0. || f.amps<=0. || f.drop_v<=0.) throw std::runtime_error("Unloaded underground feeder "+f.id);

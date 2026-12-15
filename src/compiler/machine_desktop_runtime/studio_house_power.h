@@ -33,7 +33,7 @@ public:
     struct Panel {
         std::string label;
         double rating{};
-        bool closed{true}, tripped{};
+        bool closed{true}, tripped{}, service_only{};
     };
     enum class Protection { none, breaker, outlet };
     struct Reading { double watts{},amps{},volts{},vars{},ohms{-1.},residual{}; bool trip{}; };
@@ -80,6 +80,7 @@ public:
     void swap_card(Breaker& branch);
     void adjust_card(Breaker& branch, double delta);
     void switch_utility();
+    void export_contract(bool enabled,double rate);
     void cycle_generator();
     void save() const;
     double light_level(std::string_view scope) const;

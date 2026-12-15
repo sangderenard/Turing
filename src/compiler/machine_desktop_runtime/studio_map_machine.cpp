@@ -6224,6 +6224,15 @@ void MapMachine::verify_hal(std::ostream& report) {
                 (branch.feeder==id ? branch.volts!=0. : (before[i].volts>1.)!=(branch.volts>1.)))
                 throw std::runtime_error("Feeder isolation mismatch: "+branch.id);
         }
+        if (feeder.panel.empty()) {
+            check(id=="secret-lab" && count==0 && feeder.amps==0. && original==Supply::off,
+                  "Chip lab capped in trench, default off and no branch load");
+            power.select_supply(id,Supply::utility);
+            check(feeder.amps==0. && power.volts_at("clinical_lab-receptacles")>100.,
+                  "Capped reserve has no load or clinical connection");
+            power.select_supply(id,original);
+            continue;
+        }
         check(count>0,feeder.label+" isolated only its own circuits");
         for (const auto source:{Supply::utility,Supply::battery}) {
             power.select_supply(id,source);

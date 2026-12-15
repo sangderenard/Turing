@@ -52,15 +52,20 @@ void HousePower::record(std::string_view key,std::istream& row) {
             row >> panel.rating;
         }
         controls_.push_back(std::move(control));
+    } else if (key=="house_power_direct") {
+        row>>id;
+        panels_.at(id).service_only=true;
     } else if (key=="house_power_feeder") {
         std::string feed,label,panel;
         double loop{};
-        if (!(row>>std::quoted(id)>>std::quoted(label)>>panel>>feed>>loop) ||
-            !panels_.contains(panel) || !(loop>=0.) || id.empty() || (feed!="utility" && feed!="transfer") ||
+        if (!(row>>std::quoted(id)>>std::quoted(label)>>std::quoted(panel)>>feed>>loop) ||
+            (panel.empty() ? (feed!="off" || loop!=0.) :
+                (!panels_.contains(panel) || panels_.at(panel).service_only || (feed!="utility" && feed!="transfer"))) ||
+            !(loop>=0.) || id.empty() ||
             std::ranges::find(feeders_,panel,&Feeder::panel)!=feeders_.end() ||
             std::ranges::find(feeders_,id,&Feeder::id)!=feeders_.end())
             throw std::runtime_error("Invalid generator room feeder "+id);
-        feeders_.push_back({id,label,panel,feed=="transfer"?Supply::battery:Supply::utility,loop});
+        feeders_.push_back({id,label,panel,panel.empty()?Supply::off:feed=="transfer"?Supply::battery:Supply::utility,loop});
         auto& f=feeders_.back();
         row>>std::quoted(f.gauge)>>std::quoted(f.insulation)>>f.length_m;
     } else if (key=="house_power_branch") {
@@ -68,6 +73,7 @@ void HousePower::record(std::string_view key,std::istream& row) {
         row >> std::quoted(branch.id) >> std::quoted(branch.label) >> branch.panel >> std::quoted(branch.room)
             >> branch.feeder >> branch.rating >> branch.meter_w >> std::quoted(branch.card);
         const bool valid=feeders_.empty()?(branch.feeder=="transfer" || branch.feeder=="utility"):
+            (panels_.at(branch.panel).service_only && branch.feeder=="utility") ||
             std::ranges::any_of(feeders_,[&](const Feeder& f){return f.id==branch.feeder && f.panel==branch.panel;});
         if (!valid || !panels_.contains(branch.panel) || !(branch.rating>0) || !(branch.meter_w>=0))
             throw std::runtime_error("Invalid house breaker "+branch.id);
@@ -134,6 +140,7 @@ void HousePower::boot(const std::filesystem::path& folder) {
             if (std::ranges::find(branches_,rack.branch,&Breaker::id)==branches_.end())
                 throw std::runtime_error("Rack has no room feed: "+rack.id);
     }
+    state_["contract_limit_a"]=service_rating_;
     grid_voltage_=state_.at("utility_v");
     authored_pv_amps_=read("pv_available_a");
     state_["gen_rpm"]=0.;
@@ -149,7 +156,7 @@ double HousePower::read(std::string_view column) const {
 
 bool HousePower::panel_closed(std::string_view panel) const {
     const auto& own=panels_.at(std::string(panel));
-    return transfer_closed_ && own.closed && !own.tripped;
+    return (own.service_only || transfer_closed_) && own.closed && !own.tripped;
 }
 
 double HousePower::branch_feed(const Breaker& branch) const {
@@ -171,7 +178,7 @@ void HousePower::step(double seconds) {
         for (const auto& unit:transformers_) if (unit.branch==branch.id) demand+=unit.primary_w;
         for (const auto& rack:racks_) if (rack.branch==branch.id) demand+=rack.wall_w;
     }
-    for (const auto& f:feeders_) if (panel_closed(f.panel) && f.source!=Supply::off)
+    for (const auto& f:feeders_) if (!f.panel.empty() && panel_closed(f.panel) && f.source!=Supply::off)
         s[f.source==Supply::battery?"load_w":"utility_load_w"]+=f.amps*f.drop_v;
     kernels_.at("start").run(s);
     kernels_.at("transfer").run(s);
@@ -241,7 +248,7 @@ void HousePower::step(double seconds) {
         if (panel_amps[id]>panel.rating) panel.tripped=true;
     }
     for (auto& f:feeders_) {
-        f.amps=panel_closed(f.panel)?panel_amps[f.panel]:0.;
+        f.amps=!f.panel.empty() && panel_closed(f.panel)?panel_amps[f.panel]:0.;
         f.drop_v=f.amps*f.loop_ohm;
         (f.source==Supply::battery?transfer_w:utility_w)+=f.amps*f.drop_v;
     }
@@ -264,6 +271,8 @@ void HousePower::step(double seconds) {
     s["actual_utility_branch_w"]=utility_w;
     kernels_.at("meter").run(s);
     s["utility_kwh"]=s.at("utility_kwh_next");
+    s["export_kwh"]=read("export_kwh_next");
+    s["export_credit"]=read("credit_next");
     s["battery_soc"]=s.at("battery_soc_next");
     s["bank_ocv"]=s.at("bank_ocv_next");
     if (s.at("mains_v")>0. && s.at("utility_w")/s.at("mains_v")>service_rating_) utility_closed_=false;
@@ -472,6 +481,7 @@ void HousePower::switch_branch(Breaker& branch) {
 }
 
 HousePower::Supply HousePower::supply(const std::string& id) const {
+    if (id=="utility") return Supply::utility;
     if (feeders_.empty()) return id=="transfer"?Supply::battery:Supply::utility;
     auto it=std::ranges::find(feeders_,id,&Feeder::id);
     return it==feeders_.end()?Supply::off:it->source;
@@ -516,6 +526,13 @@ void HousePower::swap_card(Breaker& branch) {
 void HousePower::adjust_card(Breaker& branch,double delta) {
     if (!branch.card_installed) return;
     branch.card_w=std::clamp(branch.card_w+delta,0.,240.*branch.rating);
+    apply();
+}
+
+void HousePower::export_contract(bool enabled,double rate) {
+    if (!std::isfinite(rate) || rate<0.) return;
+    state_["contract_active"]=enabled?1.:0.;
+    state_["contract_rate"]=rate;
     apply();
 }
 
@@ -572,6 +589,8 @@ void HousePower::save() const {
     std::ofstream out(temporary);
     out << "house-power-v1\n" << std::setprecision(17)
         << "service " << utility_closed_ << ' ' << read("gen_mode") << ' ' << read("utility_kwh") << ' ' << read("battery_soc") << '\n';
+    out << "export " << read("contract_active") << ' ' << read("contract_rate") << ' '
+        << read("export_kwh") << ' ' << read("export_credit") << '\n';
     out << "disconnect " << transfer_closed_ << '\n';
     for (const auto& [id,panel]:panels_) out << "panel " << id << ' ' << panel.closed << ' ' << panel.tripped << '\n';
     for (const auto& feed:feeders_) out << "feeder " << feed.id << ' ' << int(feed.source) << '\n';
@@ -604,12 +623,23 @@ void HousePower::restore() {
                 state_["battery_soc"]=soc;
                 state_["bank_ocv"]=41.6+12.8*soc;
             }
+        } else if (type=="export") {
+            double enabled{},rate{},sold{},credit{};
+            if (row>>enabled>>rate>>sold>>credit && rate>=0 && sold>=0 && credit>=0 &&
+                std::isfinite(rate+sold+credit)) {
+                state_["contract_active"]=enabled>.5?1.:0.;
+                state_["contract_rate"]=rate;
+                state_["export_kwh"]=sold;
+                state_["export_credit"]=credit;
+            }
         } else if (type=="disconnect") {
             bool closed{};
             if (row>>closed) transfer_closed_=closed;
         } else if (type=="panel") {
             bool closed{},tripped{};
             if (!(row >> id >> closed >> tripped)) continue;
+            // Earlier house saves called the existing clinical panel "grotto-panel".
+            if (id=="grotto-panel" && !panels_.contains(id)) id="clinical-panel";
             if (id=="branch-transfer") transfer_closed_=closed && !tripped;
             else if (panels_.contains(id)) {
                 panels_.at(id).closed=closed; panels_.at(id).tripped=tripped;
