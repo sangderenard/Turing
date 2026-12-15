@@ -110,6 +110,10 @@ public:
     bool phong_worker_connected() const;
     bool phong_render_cable_seated() const;
     std::optional<std::size_t> phong_render_cable_part() const;
+    static constexpr std::uint64_t phong_image = 1020;
+    bool queue_phong_image(std::uint64_t image);
+    bool spool_phong_image(std::string_view address, int port, std::string_view path, std::uint64_t image);
+    void service_phong_images(std::string_view adapter, std::mutex& scene_access, const std::atomic<std::uint64_t>& finished);
     void submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
                       const std::atomic<std::uint64_t>& finished);
     void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
@@ -244,6 +248,14 @@ public:
     std::size_t notebook_count() const;
     std::string_view notebook_label() const;
     std::string_view notebook_board() const;
+    bool math_notebook() const;
+    std::string math_notebook_mapping() const;
+    std::string fabricate_math_notebook();
+    bool select_math_notebook();
+    std::string print_preset(std::string_view recipe);
+    bool printer_wifi_associated();
+    struct PreparedPrint { std::size_t part{}; std::string label,revision; std::vector<float> vertices; };
+    PreparedPrint prepare_print(std::string_view source,std::string_view key);
     void cycle_notebook(int direction);
     std::string notebook_source() const;
     void save_notebook(std::string_view source) const;
@@ -254,6 +266,10 @@ public:
     bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
     bool has_office_stock() const { return panel_order.stock; }
     std::string stock_command(std::string_view request);
+    enum class PaperResult { offline, printed, jammed, open, empty, cleared, ready };
+    PaperResult office_paper_request(std::int64_t order, bool cover_open);
+    bool office_paper_jammed() const;
+    void register_paper_pickup(std::size_t index);
     void register_office_parcel(std::size_t index, std::string identity);
     bool load_stock_parcel(std::size_t index, std::string_view location, std::string& feedback);
     std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
@@ -382,6 +398,26 @@ private:
         void load_job(std::size_t job) const;
     };
     void boot_sheet_motion(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    struct PrinterWifi {
+        NodusHeadlessGraph* graph{};
+        std::vector<std::pair<std::string,std::string>> boards;
+        std::vector<std::string> plugs;
+        std::vector<std::size_t> inventory;
+        std::array<std::string,2> firmware;
+        GP_CanvasEdgeDesc command{}, radio{}, reply{};
+        std::vector<GP_CanvasEdgeDesc> laser_links;
+        std::string laser_owner, laser_descriptor, laser_firmware;
+        std::int64_t paper_remaining{500};
+        int slots{};
+        bool separator_pad{};
+        bool associated{};
+        std::span<std::int64_t> paper_state() const;
+    } printer_wifi,paper_wifi;
+    void boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,const std::filesystem::path& folder,
+                           const char* label);
+    bool printer_wifi_exchange(PrinterWifi& wifi,std::int64_t order,bool cover_open=false,PaperResult* status=nullptr);
+    bool printer_wifi_associated(PrinterWifi& wifi);
+    bool custom_print_ready{};
     void feed_sheet_motion(double dt);
     void publish_sheet_motion();
     const SheetMotion* sheet_card(std::string_view owner) const;
@@ -397,6 +433,7 @@ private:
         struct Notebook {
             std::string label, board, source, request, contract, request_fields;
             std::filesystem::path source_file, extraction_contract;
+            bool math{};
         };
         std::string board, topology, prefix;
         std::vector<Notebook> notebooks;
@@ -405,6 +442,7 @@ private:
         int capacity{}, port{}, adopt{};
         std::uint64_t loan_ticks{}, host_id{};
         std::uint64_t job{};
+        std::uint64_t math_job{};
         std::uint64_t target_job{};
         std::size_t target_notebook{};
         int target_site{};
@@ -481,6 +519,20 @@ private:
     std::string camera_board, filter_board;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;
+    struct CurtainCard {
+        NodusHeadlessGraph* graph{};
+        GP_CanvasEdgeDesc command{}, positions{};
+        std::uint64_t address{}, pending{};
+        int phase{};
+        double rail_frame{-1.};
+        bool seated{};
+    };
+    std::vector<CurtainCard> curtain_cards;
+    std::string curtain_library, curtain_entry;
+    NodusHeadlessGraph* house_canvas{};
+    void boot_curtain_cards();
+    void feed_curtain_cards(double dt);
+    void receive_curtain_cards();
     struct ResidentRack {
         struct Cable {
             std::string plug;

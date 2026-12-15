@@ -69,9 +69,24 @@ struct Door {
     int pose{}, panels{};
     Vec right{}, up{}, normal{};
     double cabinet_height{};
+    bool paper_service{};
     std::vector<std::vector<Point2>> track;
     void update(double dt, std::vector<Mat>& poses);
     std::optional<double> cabinet_hit(const Vec& eye, const Vec& ray, const Mat& matrix) const;
+};
+
+struct Curtain {
+    Vec pull;
+    int open_frame{}, close_frame{};
+    double fps{}, frame{};
+    bool target_open{};
+    std::optional<std::size_t> socket;
+    std::vector<double> configuration, rails, positions;
+    std::vector<std::uint32_t> faces;
+    std::size_t nodes_per_leaf{};
+    std::uint64_t live_revision{};
+    int sample() const;
+    void step(double dt);
 };
 
 struct Collider {
@@ -120,6 +135,7 @@ struct WalkWorld : WalkActor {
     static constexpr double bend_eye_height = 1.36, crouch_eye_height = 1.03;
     std::vector<Mat> poses;
     std::vector<Door> doors;
+    std::vector<Curtain> curtains;
     std::vector<Collider> colliders;
     std::vector<double> geometry_override;
     std::uint64_t geometry_override_revision{};
@@ -239,8 +255,13 @@ struct InventoryPart {
     };
     std::string identity, label;
     std::string power_target;
+    std::filesystem::path image_mesh;
+    std::filesystem::path paper_document;
     std::string fabrication_key, machine_owner, output_producer, output_recipe;
     std::string chip_board;
+    bool override_socket{}, override_card{};
+    std::string override_interface;
+    Vec override_offset{};
     int pose{};
     bool tool{}, requires_tool{}, lead{};
     Vec center, normal;
@@ -448,6 +469,12 @@ struct Scene {
     bool edit_garden_soil(int layers);
     bool aimed_workbench() const;
     bool aimed_notebook() const;
+    int aimed_fabricator_terminal() const;
+    std::string print_mesh(std::string_view source,std::string_view key);
+    std::string list_paper_sheets(std::size_t page) const;
+    std::string print_paper_sheet(std::size_t number);
+    const Door* paper_service_door() const;
+    bool service_paper_printer();
     bool aimed_panel_sketchbook() const;
     bool aimed_circuit_sketchbook() const;
     const MapMachine* inventory_machine() const;
@@ -474,11 +501,29 @@ struct Scene {
     };
     std::map<int,SheetMesh> sheet_meshes;
     std::map<int,std::vector<PcbMesh>> pcb_meshes;
+    struct CurtainMesh : MeshUpdate {
+        std::vector<float> frames;
+        int sample{};
+        std::uint64_t live_revision{};
+    };
+    std::vector<CurtainMesh> curtain_meshes;
     void stage_panel_mount(std::size_t tray, const std::string& face, const std::string& revision,
                            std::span<const float> vertices, const PanelOffsets& offsets);
     void stage_mesh(MeshUpdate& mesh, const std::string& revision, std::vector<float> vertices);
     std::optional<Vec> inventory_workbench;
     std::optional<Vec> workbench_notebook;
+    std::optional<std::array<Vec,2>> fabricator_terminal;
+    struct PaperSheet {
+        std::string label;
+        std::filesystem::path document;
+        bool construction{};
+        std::vector<std::pair<Vec,Vec>> boxes;
+    };
+    std::vector<PaperSheet> paper_sheets;
+    std::string paper_output;
+    std::size_t paper_serial{};
+    int printer_antenna_pose{-1};
+    double printer_antenna_travel{};
     std::optional<PanelSketchbook> panel_sketchbook;
     std::optional<CircuitSketchbook> circuit_sketchbook;
     std::optional<OfficeStock> office_stock;
