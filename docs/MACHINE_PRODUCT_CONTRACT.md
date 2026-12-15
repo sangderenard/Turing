@@ -357,6 +357,17 @@ individual beds within its four slots. Irrigation and soil card state persist
 beside the property. `NODUS_VERIFY_IRRIGATION=1` exercises the installed
 controls, an overloaded header, and save and restore.
 
+Aim at the clinical lab's front wall or one of the two movable shared
+partitions. Hold **Page Up** to push or **Page Down** to pull. The shared
+HousePlan solver sets the travel limit and the lab's displaced soil while the
+key is held. Release the key to save a new edition and rebuild the property
+with its plumbing and wiring. Keep the Studio authoring Python environment,
+its source checkouts, and its asset directory available to the packaged
+standalone. The standalone selects a rebuilt edition under `wall-edits` once
+it opens successfully. `NODUS_VERIFY_WALL_PRESS=preview` checks held motion and
+room contact with `--verify`. Use `commit` to include rebuilding and reopening
+the edited property.
+
 The standalone target bakes the installed generator with PyInstaller in the
 build environment. It finds Engine Sim in the adjacent checkout or at
 `ENGINE_TOY_ROOT`. To reuse an existing Engine Sim product, build the worker

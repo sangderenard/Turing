@@ -379,6 +379,33 @@ struct Scene {
     void run_irrigation_card(std::size_t slot);
     bool set_soil_card(std::size_t slot, int region, const std::string& profile);
     void step_irrigation(double elapsed);
+    struct WallPress {
+        struct Member { int pose{}, mode{}; double anchor{}; };
+        struct Target {
+            std::string key, label;
+            int axis{};
+            double plane{};
+            Vec low{}, high{};
+            std::vector<Member> members;
+        };
+        enum class Request { idle, press, release };
+        std::array<std::string,6> command;
+        std::vector<Target> targets;
+        std::vector<int> tiles;
+        std::unique_ptr<SDL_Process,decltype(&SDL_DestroyProcess)> process{nullptr,SDL_DestroyProcess};
+        const Target* active{};
+        double elapsed{}, distance{}, grade{};
+        int direction{};
+        Request request{};
+        bool releasing{};
+        Uint64 requested_at{};
+        std::string response, feedback;
+        std::filesystem::path ready;
+    };
+    WallPress wall_press;
+    const WallPress::Target* aimed_wall_press() const;
+    bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
+    void preview_wall_press(double distance, const std::vector<Mat>& tiles);
     struct ShopStation {
         std::string label;
         Vec position{}, normal{}, half{};
@@ -451,6 +478,7 @@ struct Scene {
     std::optional<MapConsoleAction> held_map_dial;
     double map_drag_distance{};
     void place_for_verification(const Vec& position);
+    void resume_after_wall_press(const Vec& eye,const Vec& heading);
     void open_for_verification(std::size_t door);
     const WalkWorld& walking() const;
     bool machine_walking() const { return !local_walk; }

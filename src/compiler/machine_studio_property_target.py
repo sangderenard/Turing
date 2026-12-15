@@ -1225,6 +1225,38 @@ void main() {""")
                         if touching and shared > 1e-6:
                             spacing = abs(sum(a[axis]) - sum(b[axis])) * .5
                             add("garden_erosion_edge", i, j, spacing, shared * spacing)
+    if (press := data.get("wall_press")) and data.get("map_machine"):
+        turing = Path(__file__).resolve().parents[2]
+        engine = Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "nogodsnomasters" / "engine_toy"))
+        if not (engine / "house_wall_press.py").is_file():
+            engine = turing.parent / "engine_toy"
+        if (engine / "house_wall_press.py").is_file():
+            nodus = Path(os.environ.get("NODUS_ROOT", turing.parent / "nodus")).resolve()
+            add("wall_press_worker", *(quoted(value) for value in
+                (sys.executable,(engine / "house_wall_press.py").resolve(),assets_dir,turing,nodus,
+                 os.environ.get("NODUS_HEADLESS_LIB",""))),walk["site"]["grade_y_m"])
+            (out / "wall-press-authoring.json").write_text(json.dumps(press.get("authoring_inputs",{})), encoding="utf-8")
+            for control in press["controls"]:
+                add("wall_press_target", quoted(control["key"]), quoted(control["label"]),
+                    control["axis"], control["plane"], *control["low"], *control["high"])
+                for part, anchor, mode in itertools.chain(
+                    ((part,0.,0) for part in control["members"]),
+                    ((part,anchor,1) for part, anchor in control["slabs"].items()),
+                    ((part,0.,2) for part in control["terrain"]),
+                ):
+                    if part not in owners:
+                        owners[part] = next_pose
+                        next_pose += 1
+                    add("wall_press_member", owners[part], mode, anchor)
+            for index in range(48):
+                tile = list(press["tile"])
+                tile[3] = f"@press-soil-{index}"
+                owners[tile[3]] = next_pose
+                data["placements"].append(tile)
+                add("wall_press_tile", next_pose)
+                add("surface", -.5,.5,-.5, .5,.5,-.5, -.5,.5,.5, next_pose)
+                add("box", next_pose, 1, 0,0,0, .5,.5,.5, 1,0,0,0,1,0,0,0,1, 1, 1)
+                next_pose += 1
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))

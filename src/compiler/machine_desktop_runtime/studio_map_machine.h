@@ -185,6 +185,9 @@ public:
     int inventory_selection() const;
     bool inventory_carried_here(std::size_t index) const;
     std::span<const int64_t> inventory_owners() const;
+    using InventoryReload = std::map<std::string,std::vector<int64_t>>;
+    InventoryReload inventory_for_reload() const;
+    void restore_inventory_for_reload(const InventoryReload& state);
     std::span<const int64_t> installed_panel_boards() const;
     bool player_frozen() const;
     int seek_turn() const;

@@ -3695,6 +3695,32 @@ std::span<const int64_t> MapMachine::inventory_owners() const {
     return inventory_field("held_by",inventory_items);
 }
 
+MapMachine::InventoryReload MapMachine::inventory_for_reload() const {
+    InventoryReload snapshot;
+    if (inventory_table<0) return snapshot;
+    const auto copy=[&](const char* name,std::size_t count) {
+        const auto field=inventory_field(name,count);
+        snapshot.emplace(name,std::vector<int64_t>(field.begin(),field.end()));
+    };
+    for (const auto* name:{"held_by","installed","output_released"}) copy(name,inventory_items);
+    copy("slots",inventory_actors*inventory_width);
+    copy("selected",inventory_actors);
+    copy("workbench",1);
+    return snapshot;
+}
+
+void MapMachine::restore_inventory_for_reload(const InventoryReload& state) {
+    if (inventory_for_reload().size()!=state.size())
+        throw std::runtime_error("Rebuilt property inventory has a different table");
+    for (const auto& [name,values]:state) {
+        auto field=inventory_field(name.c_str(),values.size());
+        std::ranges::copy(values,field.begin());
+    }
+    if (compute) for (const auto& [index,cable]:compute_cable_parts)
+        if (!compute->seat_cable(cable,!inventory_owners()[index]))
+            throw std::runtime_error("Cannot restore compute cable "+cable);
+}
+
 std::span<const int64_t> MapMachine::installed_panel_boards() const {
     return inventory_field("installed",inventory_items);
 }

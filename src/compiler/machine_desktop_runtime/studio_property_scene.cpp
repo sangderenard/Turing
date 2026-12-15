@@ -214,6 +214,22 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (!row || edge.a==edge.b || edge.a>=garden_blocks.size() || edge.b>=garden_blocks.size() ||
                 garden_blocks[edge.a].zone!=garden_blocks[edge.b].zone || !(edge.spacing>0. && edge.area>0.))
                 throw std::runtime_error("Invalid garden erosion neighbors");
+        } else if (key=="wall_press_worker") {
+            for (auto& argument:wall_press.command) row >> std::quoted(argument);
+            row >> wall_press.grade;
+            if (!row) throw std::runtime_error("Invalid wall press worker");
+        } else if (key=="wall_press_target") {
+            auto& wall=wall_press.targets.emplace_back();
+            row >> std::quoted(wall.key) >> std::quoted(wall.label) >> wall.axis >> wall.plane >> wall.low >> wall.high;
+            if (!row || (wall.axis!=0 && wall.axis!=2)) throw std::runtime_error("Invalid movable wall");
+        } else if (key=="wall_press_member") {
+            auto& member=wall_press.targets.back().members.emplace_back();
+            row >> member.pose >> member.mode >> member.anchor;
+            if (!row || member.pose<=0 || member.mode<0 || member.mode>2)
+                throw std::runtime_error("Invalid movable wall mesh");
+        } else if (key=="wall_press_tile") {
+            row >> wall_press.tiles.emplace_back();
+            if (!row) throw std::runtime_error("Invalid wall press terrain tile");
         } else if (key=="engine_shop_output") {
             row >> shop_output_pose >> std::quoted(shop_output);
             if (!row || shop_output_pose<=0 || shop_output.empty()) throw std::runtime_error("Invalid engine shop output");
@@ -803,6 +819,15 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         throw std::runtime_error("Invalid garden support pose");
     for (const auto& block:garden_blocks) if (!block.pose || !valid_pose(block.pose))
         throw std::runtime_error("Invalid garden block pose");
+    for (const auto& target:wall_press.targets)
+        for (const auto& member:target.members)
+            if (!valid_pose(member.pose)) throw std::runtime_error("Invalid wall press pose");
+    for (const auto pose:wall_press.tiles) {
+        if (!pose || !valid_pose(pose)) throw std::runtime_error("Invalid wall press terrain pose");
+        state.poses[pose][13]=1024.f;
+    }
+    for (auto& box:state.colliders)
+        if (box.pose) box.update(state.poses.at(box.pose));
     if (!erosion_library.empty()) {
         const auto file=(folder/erosion_library).u8string();
         erosion_object.reset(SDL_LoadObject(reinterpret_cast<const char*>(file.c_str())));
@@ -2347,6 +2372,181 @@ void Scene::step_irrigation(double elapsed) {
     }
 }
 
+const Scene::WallPress::Target* Scene::aimed_wall_press() const {
+    const auto& world=walking();
+    const auto eye=world.eye(), forward=heading();
+    const WallPress::Target* selected=nullptr;
+    double reach=2.4;
+    for (const auto& wall:wall_press.targets) {
+        double near=.02, far=reach;
+        for (int axis=0;axis<3 && near<far;++axis) {
+            if (std::abs(forward[axis])<1e-8) {
+                if (eye[axis]<wall.low[axis] || eye[axis]>wall.high[axis]) far=0.;
+                continue;
+            }
+            const auto a=(wall.low[axis]-eye[axis])/forward[axis], b=(wall.high[axis]-eye[axis])/forward[axis];
+            near=std::max(near,std::min(a,b));
+            far=std::min(far,std::max(a,b));
+        }
+        if (near<far && !inventory_ray_blocked(world,eye,forward,near-.09)) {
+            reach=near;
+            selected=&wall;
+        }
+    }
+    return selected;
+}
+
+void Scene::preview_wall_press(double distance,const std::vector<Mat>& tiles) {
+    auto& job=wall_press;
+    if (!job.active) return;
+    const auto install=[&](int pose,const Mat& transform) {
+        if (local_walk) {
+            local_walk->poses.at(pose)=transform;
+            for (auto& box:local_walk->colliders) if (box.pose==pose) box.update(transform);
+        } else map_machine->set_inventory_pose(pose,transform);
+    };
+    const auto axis=job.active->axis;
+    auto hidden=identity;
+    hidden[13]=1024.f;
+    for (const auto& member:job.active->members) {
+        auto transform=identity;
+        if (!member.mode) transform[12+axis]=static_cast<float>(distance);
+        else if (member.mode==1) {
+            const auto length=job.active->plane-member.anchor;
+            if (length>0.) {
+                const auto scale=distance/length;
+                transform[axis*5]=static_cast<float>(1.+scale);
+                transform[12+axis]=static_cast<float>(-scale*member.anchor);
+            }
+        } else if (!tiles.empty()) transform=hidden;
+        install(member.pose,transform);
+    }
+    for (std::size_t i=0;i<job.tiles.size();++i) install(job.tiles[i],i<tiles.size()?tiles[i]:hidden);
+    job.distance=distance;
+}
+
+bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path& editions) {
+    auto& job=wall_press;
+    const auto fail=[&](std::string message) {
+        preview_wall_press(0.,{});
+        job.active=nullptr;
+        job.request=WallPress::Request::idle;
+        job.elapsed=0.;
+        job.releasing=false;
+        job.response.clear();
+        job.feedback=std::move(message);
+        if (job.process) SDL_KillProcess(job.process.get(),true);
+        job.process.reset();
+        return true;
+    };
+    if (!job.active && direction) {
+        job.active=aimed_wall_press();
+        if (!job.active) return false;
+        if (!job.process) {
+            const auto current=folder.string(), destination=editions.string();
+            const auto& cmd=job.command;
+            if (cmd[0].empty() || !std::filesystem::is_regular_file(cmd[0]) ||
+                !std::filesystem::is_regular_file(cmd[1]))
+                return fail("Wall press needs the Studio authoring toolchain");
+            const char* argv[]{cmd[0].c_str(),cmd[1].c_str(),current.c_str(),destination.c_str(),
+                               cmd[2].c_str(),cmd[3].c_str(),cmd[4].c_str(),cmd[5].c_str(),nullptr};
+            job.process.reset(SDL_CreateProcess(argv,true));
+            if (!job.process) return fail(SDL_GetError());
+        }
+        job.direction=direction;
+        job.feedback="Wall press engaged";
+    }
+    if (!job.active || !job.process || !job.ready.empty()) return false;
+    if (!job.releasing) {
+        if (direction==job.direction) job.elapsed+=dt;
+        else job.releasing=true;
+    }
+    bool dirty=false;
+    if (job.request!=WallPress::Request::idle) {
+        char bytes[8192];
+        const auto read=SDL_ReadIO(SDL_GetProcessOutput(job.process.get()),bytes,sizeof(bytes));
+        job.response.append(bytes,read);
+        const auto timeout=job.request==WallPress::Request::release?900000u:15000u;
+        if (SDL_WaitProcess(job.process.get(),false,nullptr) || job.response.size()>32768 ||
+            SDL_GetTicks()-job.requested_at>timeout) return fail("Wall press worker stopped responding");
+        const auto end=job.response.find('\n');
+        if (end==std::string::npos) return false;
+        std::istringstream reply(job.response.substr(0,end));
+        job.response.erase(0,end+1);
+        std::string verb;
+        reply >> verb;
+        if (verb=="error") {
+            std::string message;
+            reply >> std::quoted(message);
+            return fail(message);
+        }
+        if (job.request==WallPress::Request::release) {
+            job.request=WallPress::Request::idle;
+            if (verb=="ready") {
+                std::string path;
+                if (!(reply >> std::quoted(path))) return fail("Incomplete rebuilt property path");
+                job.ready=std::filesystem::u8path(path);
+                return true;
+            }
+            if (verb!="unchanged") return fail("Invalid property rebuild response");
+            job.active=nullptr;
+            job.releasing=false;
+            return true;
+        }
+        double metres{};
+        std::size_t count{};
+        std::string status;
+        if (verb!="press" || !(reply>>metres>>count>>std::quoted(status)) ||
+            !std::isfinite(metres) || count>job.tiles.size()) return fail("Invalid wall press response");
+        std::vector<Mat> tiles;
+        for (std::size_t i=0;i<count;++i) {
+            double a{},b{},c{},d{},height{};
+            if (!(reply>>a>>b>>c>>d>>height) || !(b>a && d>c) || !std::isfinite(height))
+                return fail("Invalid displaced earth tile");
+            auto transform=identity;
+            const auto depth=std::max(.024,height-(job.grade-.024));
+            transform[0]=static_cast<float>(b-a);
+            transform[5]=static_cast<float>(depth);
+            transform[10]=static_cast<float>(d-c);
+            transform[12]=static_cast<float>((a+b)*.5);
+            transform[13]=static_cast<float>(height-depth*.5);
+            transform[14]=static_cast<float>((c+d)*.5);
+            tiles.push_back(transform);
+        }
+        preview_wall_press(metres,tiles);
+        job.feedback=status.empty()?"Wall press engaged":std::move(status);
+        job.request=WallPress::Request::idle;
+        dirty=true;
+    }
+    std::string command;
+    const auto axis=job.active->axis;
+    const auto& camera=walking().position;
+    bool at_player=true;
+    for (int i=0;i<3;++i) if (i!=axis)
+        at_player=at_player && camera[i]>=job.active->low[i]-.25 && camera[i]<=job.active->high[i]+.25;
+    const auto gap=(camera[axis]-(job.active->plane+job.distance))*job.direction;
+    if (at_player && gap>0. && gap<=.34) {
+        job.elapsed=0.;
+        job.feedback="Wall press paused at the player's clearance";
+    }
+    if (job.elapsed>=.05 || (job.releasing && job.elapsed>0.)) {
+        command="press "+job.active->key+" "+std::to_string(job.direction)+" "+std::to_string(job.elapsed)+"\n";
+        job.request=WallPress::Request::press;
+        job.elapsed=0.;
+    } else if (job.releasing) {
+        command="release\n";
+        job.request=WallPress::Request::release;
+        if (job.distance) job.feedback="Saving wall and rebuilding plumbing and wiring";
+    }
+    if (!command.empty()) {
+        auto* input=SDL_GetProcessInput(job.process.get());
+        if (!input || SDL_WriteIO(input,command.data(),command.size())!=command.size())
+            return fail("Could not send the wall press command");
+        job.requested_at=SDL_GetTicks();
+    }
+    return dirty;
+}
+
 const Scene::ShopStation* Scene::aimed_engine_shop() const {
     const auto& world=walking();
     const auto eye=world.eye(), forward=heading();
@@ -2476,6 +2676,14 @@ void Scene::stop() { send({WalkOperation::stop}); }
 
 void Scene::place_for_verification(const Vec& position) {
     send({WalkOperation::place, {position[0], position[1], position[2]}});
+}
+
+void Scene::resume_after_wall_press(const Vec& eye,const Vec& direction) {
+    send({WalkOperation::place,{eye[0],eye[1],eye[2]}});
+    const auto& world=walking();
+    look((std::atan2(direction[2],direction[0])-world.yaw)/world.sensitivity,
+         (world.pitch-std::asin(std::clamp(direction[1],-1.,1.)))/world.sensitivity);
+    sync_inventory_poses();
 }
 
 void Scene::open_for_verification(std::size_t door) {
@@ -2664,9 +2872,12 @@ void WalkWorld::vertical(double dt) {
     double support = -std::numeric_limits<double>::infinity();
     if (vertical_velocity <= .18) {
         for (const auto& surface : surfaces) {
-            const double height = surface.origin[1]+poses.at(surface.pose)[13];
-            if (height > support && height <= previous_foot+.202 && height >= next_foot-.058 &&
-                surface.contains(position[0], position[2])) support = height;
+            const auto& matrix=poses.at(surface.pose);
+            const auto origin=point(matrix,surface.origin);
+            const double height=origin[1];
+            if (height <= support || height > previous_foot+.202 || height < next_foot-.058) continue;
+            const Support moved{origin,direction(matrix,surface.u),direction(matrix,surface.v),0};
+            if (moved.contains(position[0],position[2])) support=height;
         }
     }
     if (!std::isfinite(support) && vertical_velocity <= .15) {

@@ -7938,7 +7938,113 @@ void verify_emissive_importance(Scene& scene, Renderer& renderer, const std::fil
            << "The capped preview staged local groups before distant groups and retained both fixed lights.\n";
 }
 
-void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
+struct WallPressReload {
+    std::filesystem::path path;
+    Vec eye{}, heading{};
+    MapMachine::InventoryReload inventory;
+    std::vector<std::string> items;
+    bool quit{};
+};
+
+WallPressReload wall_press_reload(Scene& scene,const std::filesystem::path& path,bool quit=false) {
+    WallPressReload reload;
+    reload.path=path;
+    reload.eye=scene.walking().position;
+    reload.eye[1]+=WalkWorld::eye_height-scene.walking().height();
+    reload.heading=scene.heading();
+    reload.quit=quit;
+    if (scene.map_machine) reload.inventory=scene.map_machine->inventory_for_reload();
+    for (const auto& item:scene.inventory_parts) reload.items.push_back(item.identity);
+    return reload;
+}
+
+std::filesystem::path wall_edition(const std::filesystem::path& editions,const std::filesystem::path& candidate) {
+    const auto parent=std::filesystem::weakly_canonical(editions);
+    const auto path=std::filesystem::weakly_canonical(candidate);
+    const auto relative=path.lexically_relative(parent);
+    if (relative.empty() || *relative.begin()==".." || path.filename()!="studio-property.sdl.txt" ||
+        !std::filesystem::is_regular_file(path))
+        throw std::runtime_error("Invalid wall press edition");
+    return path;
+}
+
+void commit_wall_edition(const std::filesystem::path& editions,const std::filesystem::path& edition) {
+    const auto marker=editions/"current", temporary=editions/"current.tmp";
+    std::ofstream output(temporary);
+    output << std::quoted(edition.lexically_relative(editions).string()) << '\n';
+    output.close();
+    if (!output) throw std::runtime_error("Could not save the active house plan");
+    std::filesystem::rename(temporary,marker);
+}
+
+void save_for_wall_reload(Scene& scene,const std::filesystem::path& target) {
+    scene.house_power.save();
+    scene.save_garden_soil();
+    scene.save_irrigation();
+    for (const auto* name:{"house-power-state.txt","engine-shop.txt","garden-soil.txt","garden-irrigation.txt"}) {
+        const auto file=scene.folder/name;
+        if (std::filesystem::is_regular_file(file))
+            std::filesystem::copy_file(file,target.parent_path()/name,std::filesystem::copy_options::overwrite_existing);
+    }
+}
+
+void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const std::filesystem::path& editions,
+                       WallPressReload& reload,bool commit) {
+    const auto aim=[&](std::string_view key, int side) {
+        const auto target=std::ranges::find(scene.wall_press.targets,key,&Scene::WallPress::Target::key);
+        if (target==scene.wall_press.targets.end()) throw std::runtime_error("Missing wall press target");
+        auto eye=(target->low+target->high)*.5;
+        if (key=="clinical_lab/front") eye[1]=scene.wall_press.grade+.65;
+        eye[target->axis]=target->plane+side*.9;
+        scene.place_for_verification(eye);
+        Vec direction{};
+        direction[target->axis]=-side;
+        const auto& current=scene.walking();
+        scene.look((std::atan2(direction[2],direction[0])-current.yaw)/current.sensitivity,
+                   current.pitch/current.sensitivity);
+        if (scene.aimed_wall_press()!=&*target) throw std::runtime_error("Cannot aim at "+target->label);
+        return target;
+    };
+    const auto wait=[&](const auto& complete,int direction,Uint64 timeout) {
+        const auto start=SDL_GetTicks();
+        while (!complete()) {
+            if (SDL_GetTicks()-start>timeout) throw std::runtime_error("Timed out: "+scene.wall_press.feedback);
+            scene.step_wall_press(.05,direction,editions);
+            SDL_Delay(10);
+        }
+    };
+    aim("kitchen/east",-1);
+    wait([&] { return scene.wall_press.feedback=="Occupied room at this partition"; },1,20000);
+    if (scene.wall_press.distance) throw std::runtime_error("The kitchen wall moved into the living room");
+    wait([&] { return !scene.wall_press.active; },0,10000);
+    const auto wall=aim("clinical_lab/front",1);
+    wait([&] { return scene.wall_press.distance>=.02; },1,20000);
+    const auto pushed=scene.wall_press.distance;
+    const auto& world=scene.walking();
+    const auto raised=std::ranges::any_of(scene.wall_press.tiles,[&](int tile) {
+        const auto surface=std::ranges::find(world.surfaces,tile,&Support::pose);
+        if (surface==world.surfaces.end()) return false;
+        const auto top=point(world.poses.at(tile),surface->origin)[1];
+        // Unused tile poses are parked off the property.
+        return top>scene.wall_press.grade && top<world.maximum[1];
+    });
+    if (std::abs(world.poses.at(wall->members.front().pose)[14]-pushed)>1e-6 ||
+        !raised)
+        throw std::runtime_error("The held lab press did not move both the wall and the walkable berm");
+    std::ofstream report(receipt);
+    report << "The kitchen wall stopped at the adjoining room. The held lab press moved the authored wall and "
+           << "raised a walkable berm before release.\n";
+    if (!report) throw std::runtime_error("Could not write the wall press receipt");
+    if (!commit) return;
+    wait([&] { return !scene.wall_press.ready.empty() || !scene.wall_press.active; },0,900000);
+    if (scene.wall_press.ready.empty()) throw std::runtime_error(scene.wall_press.feedback);
+    const auto destination=wall_edition(editions,scene.wall_press.ready);
+    save_for_wall_reload(scene,destination);
+    reload=wall_press_reload(scene,destination,true);
+}
+
+void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
+              const std::filesystem::path& editions, WallPressReload& reload, bool resume) {
     worker.buffered = scene.map_machine && scene.map_machine->video_matrix();
     std::unique_ptr<Renderer> local;
     std::unique_ptr<RackPage> manual;
@@ -7951,7 +8057,9 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     std::unique_ptr<HousePowerPage> house_power;
     std::unique_ptr<IrrigationPage> irrigation;
     std::optional<HotbarOverlay> hotbar;
-    bool running = true, captured = false, dirty = true, jump = false, respawn = false;
+    bool running = true, captured = false, dirty = true, jump = false, respawn = false, quit_after_press = false;
+    bool apply_after_exit=false;
+    const auto authored_items=scene.inventory_parts.size();
     bool resume_after_manual = true;
     bool render_status = false;
     std::array<double,120> present_intervals{};
@@ -7969,6 +8077,13 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     const auto capture = [&](bool active) {
         if (SDL_SetWindowRelativeMouseMode(window.window, active)) captured = active;
         if (!active) { jump = false; respawn = false; scene.release_face_control(); scene.end_map_dial_drag(); scene.stop(); }
+    };
+    if (resume) capture(true);
+    const auto quit=[&] {
+        if (scene.wall_press.active && !apply_after_exit) {
+            quit_after_press=true;
+            capture(false);
+        } else running=false;
     };
     const SDL_WindowID id = SDL_GetWindowID(window.window);
     SDL_Gamepad* pad = nullptr;
@@ -8011,7 +8126,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == id)) {
                 if ((!notebook || notebook->save()) && (!sketchbook || sketchbook->save()) &&
-                    (!circuit || circuit->save())) running = false;
+                    (!circuit || circuit->save())) quit();
             }
             else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == id) {
                 if (sketchbook) sketchbook->release();
@@ -8205,7 +8320,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id && !e.key.repeat) {
                 if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                     if (captured) capture(false);
-                    else running = false;
+                    else quit();
                 } else if (e.key.scancode == SDL_SCANCODE_EQUALS) exposure = std::min(6.0, exposure+.25);
                 else if (e.key.scancode == SDL_SCANCODE_MINUS) exposure = std::max(-6.0, exposure-.25);
                 else if (e.key.scancode == SDL_SCANCODE_F3) {
@@ -8355,6 +8470,27 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             dirty = scene.move_doors(dt) || dirty;
             dirty = scene.step_house_power(dt) || dirty;
             scene.step_irrigation(dt);
+            const int press=captured && !scene.safety_mode()?keys[SDL_SCANCODE_PAGEUP]-keys[SDL_SCANCODE_PAGEDOWN]:0;
+            dirty=scene.step_wall_press(dt,press,editions) || dirty;
+            if (!apply_after_exit && !scene.wall_press.ready.empty()) {
+                const auto edition=wall_edition(editions,scene.wall_press.ready);
+                if (scene.inventory_parts.size()==authored_items) {
+                    reload=wall_press_reload(scene,edition,quit_after_press);
+                    running=false;
+                    break;
+                }
+                // The live workshop has pickup meshes created after this edition opened.
+                // Keep their current session running and select the saved house for its next launch.
+                save_for_wall_reload(scene,edition);
+                commit_wall_edition(editions,edition);
+                scene.wall_press.feedback="House saved. Reopen to apply the rebuilt property after this workshop session.";
+                apply_after_exit=true;
+                if (quit_after_press) { running=false; break; }
+            }
+            if (quit_after_press && !scene.wall_press.active) {
+                running=false;
+                break;
+            }
             if (captured) {
                 if (respawn) scene.reset();
                 scene.look(axis(SDL_GAMEPAD_AXIS_RIGHTX)*dt*2.4/scene.walking().sensitivity,
@@ -8368,6 +8504,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             } else if (scene.map_machine && !scene.machine_walking()) scene.map_machine->idle(dt);
             pending -= dt;
         }
+        if (!running) break;
         int width{}, height{};
         SDL_GetWindowSizeInPixels(window.window, &width, &height);
         if (width < 1 || height < 1 || (SDL_GetWindowFlags(window.window) & SDL_WINDOW_MINIMIZED)) {
@@ -8432,6 +8569,16 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             title="Marble Studio | "+std::string(IrrigationPage::label(*target))+" · E open";
         if (captured) if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading()))
             title="Marble Studio | "+control->label+" · E open";
+        if (scene.wall_press.active) {
+            title="Marble Studio | "+scene.wall_press.active->label+" · "+scene.wall_press.feedback;
+            scene.inventory_feedback=scene.wall_press.feedback;
+        } else if (captured) {
+            if (const auto* target=scene.aimed_wall_press()) {
+                title="Marble Studio | "+target->label+" · PgUp push · PgDn pull";
+                scene.inventory_feedback=scene.wall_press.feedback.empty()?"Hold PgUp to push or PgDn to pull":
+                                           scene.wall_press.feedback;
+            }
+        }
         if (aimed && scene.map_machine && aimed->action == "go" && scene.map_machine->programmer_owner(aimed->owner))
             title += " · " + scene.map_machine->notebook_status();
         if (aimed && scene.map_machine && aimed->machine == "crt_tone_source.oscillator") {
@@ -8581,16 +8728,20 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         exposure = pending = 0.;
         dirty = true;
     }
-    scene.house_power.save();
-    scene.save_irrigation();
     close_pad();
+    if (!reload.path.empty()) save_for_wall_reload(scene,reload.path);
+    else {
+        scene.house_power.save();
+        scene.save_irrigation();
+    }
 }
 } // namespace
 } // namespace studio
 
-int run_studio_property(const std::filesystem::path& property, const std::filesystem::path& receipt,
+static int run_studio_edition(const std::filesystem::path& property, const std::filesystem::path& receipt,
                         const StudioHdrCapture& hdr, bool benchmark_cull, bool safety, bool benchmark_render,
-                        bool benchmark_live) {
+                        bool benchmark_live,const std::filesystem::path& editions,
+                        const std::optional<studio::WallPressReload>& resume,studio::WallPressReload& reload) {
     try {
         std::optional<studio::Window> window;
         studio::PhongWorkerGraphics worker;
@@ -8623,8 +8774,31 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
         resident = &scene;
         window.emplace(!receipt.empty() || !hdr.output.empty());
         if (scene.map_machine && scene.map_machine->phong_worker_connected()) worker.attach(*window,scene);
-        if (receipt.empty() && hdr.output.empty()) {
-            studio::interact(*window,scene,worker);
+        const auto* verify_press=receipt.empty()?nullptr:std::getenv("NODUS_VERIFY_WALL_PRESS");
+        if ((receipt.empty() && hdr.output.empty()) || verify_press) {
+            if (resume) {
+                std::vector<std::string> items;
+                for (const auto& item:scene.inventory_parts) items.push_back(item.identity);
+                if (items!=resume->items) throw std::runtime_error("The rebuilt house changed the inventory layout");
+                if (scene.map_machine) scene.map_machine->restore_inventory_for_reload(resume->inventory);
+                scene.resume_after_wall_press(resume->eye,resume->heading);
+                if (!resume->path.empty()) {
+                    studio::commit_wall_edition(editions,property);
+                    scene.inventory_feedback="House saved. Plumbing and wiring rebuilt.";
+                } else scene.inventory_feedback="Could not open the rebuilt house. The previous layout was restored.";
+                if (verify_press) {
+                    if (resume->path.empty()) return 1;
+                    std::ofstream report(receipt,std::ios::app);
+                    report << "Release saved the plan, rebuilt the utility graph and reopened the new standalone property.\n";
+                    return report?0:1;
+                }
+                if (resume->quit) return 0;
+            }
+            if (verify_press) {
+                studio::verify_wall_press(scene,receipt,editions,reload,std::string_view(verify_press)=="commit");
+                return 0;
+            }
+            studio::interact(*window,scene,worker,editions,reload,resume.has_value());
             return 0;
         }
         if (!hdr.still_input.empty()) {
@@ -8838,6 +9012,43 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
     } catch (const std::exception& error) {
         std::fprintf(stderr, "machine_shell: Studio property: %s\n", error.what());
         return 1;
+    }
+}
+
+int run_studio_property(const std::filesystem::path& property,const std::filesystem::path& receipt,
+                        const StudioHdrCapture& hdr,bool benchmark_cull,bool safety,bool benchmark_render,
+                        bool benchmark_live) {
+    studio::WallPressReload reload;
+    if ((!receipt.empty() || !hdr.output.empty()) && !std::getenv("NODUS_VERIFY_WALL_PRESS"))
+        return run_studio_edition(property,receipt,hdr,benchmark_cull,safety,benchmark_render,benchmark_live,{},{},reload);
+    const auto origin=std::filesystem::weakly_canonical(property);
+    const auto editions=origin.parent_path()/"wall-edits";
+    std::optional<studio::WallPressReload> resume;
+    auto current=origin, previous=origin;
+    try {
+        std::ifstream marker(editions/"current");
+        std::string edition;
+        if (receipt.empty() && marker>>std::quoted(edition)) current=studio::wall_edition(editions,editions/edition);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr,"Wall press restore: %s\n",error.what());
+    }
+    while (true) {
+        reload={};
+        const auto code=run_studio_edition(current,receipt,hdr,benchmark_cull,safety,benchmark_render,benchmark_live,
+                                           editions,resume,reload);
+        if (code && resume && !resume->path.empty()) {
+            current=previous;
+            resume->path.clear();
+            continue;
+        }
+        if (code && !resume && current!=origin) {
+            current=origin;
+            continue;
+        }
+        if (code || reload.path.empty()) return code;
+        previous=current;
+        current=reload.path;
+        resume=std::move(reload);
     }
 }
 
