@@ -227,7 +227,7 @@ struct RackBinder {
     struct Finding { std::string owner, part, issue; };
     struct Machine { std::string identity, label; };
     std::string rack;
-    std::string title;
+    std::string title, front_image;
     int pose{};
     Vec center, right, up, normal;
     Point2 half;
@@ -309,6 +309,7 @@ using PanelOffsets = std::map<std::string,Point2>;
 struct OfficeStock {
     struct Entry { std::size_t chassis{}; std::string key,description,typical,location; };
     Vec catalogue;
+    std::optional<Vec> computer;
     std::size_t mail{};
     std::vector<Entry> entries;
     int last_delivery{};
@@ -704,6 +705,7 @@ struct Scene {
     std::optional<std::size_t> aimed_inventory_part() const;
     bool aimed_fabricator_output() const;
     bool aimed_office_catalogue() const;
+    bool aimed_office_computer() const;
     std::optional<std::size_t> aimed_stock_rack() const;
     std::string order_office_part(std::string_view key, int quantity);
     std::string load_office_parcel(const OfficeStock::Entry& stock);

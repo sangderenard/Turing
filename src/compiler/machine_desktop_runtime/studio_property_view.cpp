@@ -5478,7 +5478,9 @@ private:
 
 class StockPage {
 public:
-    StockPage(Scene& scene,std::optional<std::size_t> chassis = {}) : scene_(scene),chassis_(chassis) {
+    StockPage(Scene& scene,std::optional<std::size_t> chassis = {},bool computer = false)
+        : scene_(scene),chassis_(chassis),computer_(computer),
+          can_restart_(computer && std::getenv("NODUS_PLAY_RESTART_REQUEST")) {
         for (const auto& entry : scene_.office_stock->entries)
             if (!chassis_ || *chassis_ == entry.chassis) entries_.push_back(&entry);
         if (entries_.empty()) throw std::runtime_error("No stock locations for this machine");
@@ -5505,7 +5507,11 @@ public:
         const auto x = (mx-(width-PageSurface::width*scale)*.5)/scale;
         const auto y = (my-(height-PageSurface::height*scale)*.5)/scale;
         if (x < 52. || x > 972.) return;
-        if (y >= 139. && y < 139.+visible_*42) {
+        if (can_restart_ && x >= 618. && y >= 563. && y < 610.) {
+            if (confirm_restart_) restart_ = true;
+            else confirm_restart_ = true;
+        } else if (y >= 139. && y < 139.+visible_*42) {
+            confirm_restart_ = false;
             const auto index = start()+static_cast<int>((y-139.)/42.);
             if (index < static_cast<int>(entries_.size())) select(index);
         } else if (y >= 563. && y < 610. && x < 318.) {
@@ -5518,12 +5524,14 @@ public:
     }
 
     const std::string& feedback() const { return feedback_; }
+    bool restart_requested() const { return restart_; }
     void present(int width,int height) { sheet_.present(width,height); }
 
 private:
     static constexpr int visible_ = 9;
     Scene& scene_;
     std::optional<std::size_t> chassis_;
+    bool computer_{}, can_restart_{}, confirm_restart_{}, restart_{};
     std::vector<const OfficeStock::Entry*> entries_;
     PageSurface sheet_;
     int selected_{}, quantity_{1};
@@ -5546,8 +5554,8 @@ private:
                             blue{33,78,88,255}, white{250,248,238,255};
         color(canvas,paper);
         SDL_RenderClear(canvas);
-        text_at(canvas,52,45,chassis_ ? "LOAD RACK STOCK" : "PARTS CATALOGUE",4,ink);
-        text_at(canvas,52,108,chassis_ ? scene_.inventory_parts[*chassis_].label : "Office delivery",2,ink);
+        text_at(canvas,52,45,chassis_ ? "LOAD RACK STOCK" : computer_ ? "OFFICE COMPUTER" : "PARTS CATALOGUE",4,ink);
+        text_at(canvas,52,108,chassis_ ? scene_.inventory_parts[*chassis_].label : "Order electrical parts, stock and chips",2,ink);
         for (int row = start(); row < std::min(start()+visible_,static_cast<int>(entries_.size())); ++row) {
             const auto& entry = *entries_[row];
             const float y = 139.f+42.f*(row-start());
@@ -5562,7 +5570,13 @@ private:
         box(canvas,52,563,266,47,blue);
         text_at(canvas,76,579,chassis_ ? "Load selected parcel" : "Order selected part",2,white);
         if (!chassis_) text_at(canvas,368,579,"<   "+std::to_string(quantity_)+"   >",2,ink);
+        if (can_restart_) {
+            box(canvas,618,563,354,47,blue);
+            text_at(canvas,638,579,confirm_restart_ ? "Confirm rebuild and restart" : "Rebuild and restart",2,white);
+        }
         if (!feedback_.empty()) text_at(canvas,52,626,feedback_,2,ink);
+        else if (computer_ && scene_.inventory_parts[scene_.office_stock->mail].label == "Street mailbox")
+            text_at(canvas,52,626,"Collect deliveries at the street mailbox",2,ink);
         text_at(canvas,52,671,chassis_ ? "Up / Down  Select    Enter  Load    Esc  Close" :
             "Up / Down  Select    Left / Right  Quantity    Enter  Order    Esc  Close",2,ink);
         sheet_.upload();
@@ -5614,6 +5628,7 @@ public:
         paint();
     }
     void turn(int step) {
+        if (front_view_) { show_front(); return; }
         if (cover_) { select(selected_+step*4); return; }
         if (!binder_) { select(selected_+step*outputs_per_page_); return; }
         const auto page = std::clamp(page_+step,0,inspection_pages()+static_cast<int>(cards_.size()));
@@ -5636,6 +5651,7 @@ public:
         paint();
     }
     bool select_table(std::string_view table) {
+        refresh();
         const auto entry = std::find_if(tables_.begin(),tables_.end(),[&](const auto& row) {
             return row.first == table && row.second >= -1;
         });
@@ -5648,10 +5664,24 @@ public:
     }
     std::size_t reference_count() const { return cards_.size(); }
     void scroll(int steps) {
+        if (front_view_) {
+            front_scroll_ = std::clamp(front_scroll_ + 85.f*steps,0.f,max_front_scroll());
+            paint();
+            return;
+        }
         if (schedule() && !page_) select(selected_+steps);
         else turn(steps);
     }
     void key(SDL_Scancode key) {
+        if (key == SDL_SCANCODE_F && binder_ && !binder_->front_image.empty()) {
+            show_front();
+            return;
+        }
+        if (front_view_ && (key == SDL_SCANCODE_UP || key == SDL_SCANCODE_DOWN)) {
+            scroll(key == SDL_SCANCODE_UP ? -1 : 1);
+            return;
+        }
+        if (front_view_) return;
         switch (key) {
         case SDL_SCANCODE_LEFT: turn(-1); break;
         case SDL_SCANCODE_RIGHT: turn(1); break;
@@ -5676,6 +5706,18 @@ public:
                 const auto row = output_start()+static_cast<int>((y-181)/36);
                 if (row < static_cast<int>(outputs_.size())) select(row);
             } else if (x >= 54 && x < 234 && y >= 525 && y < 578) apply();
+            return;
+        }
+        if (binder_ && y >= 88 && y < 133 && x >= 745 && x < 970 &&
+            !binder_->front_image.empty()) {
+            show_front();
+            return;
+        }
+        if (front_view_) return;
+        if (binder_ && y >= 88 && y < 133 && x >= 545 && x < 729 && !tables_.empty()) {
+            page_ = 0;
+            refresh();
+            select(0);
             return;
         }
         if (x >= 54 && x < 269 && y >= 639 && y < 699) {
@@ -5720,6 +5762,23 @@ public:
     }
 private:
     bool schedule() const { return binder_ || cover_; }
+    static constexpr float front_left_ = 54.f, front_top_ = 151.f, front_width_ = 916.f, front_height_ = 474.f;
+    float max_front_scroll() const {
+        return front_ ? std::max(0.f,front_->h * (front_width_/front_->w) - front_height_) : 0.f;
+    }
+    void show_front() {
+        front_view_ = !front_view_;
+        if (front_view_ && !front_) {
+            const auto path = (scene_.folder/"blueprint-library"/
+                std::filesystem::u8path(binder_->front_image).filename()).u8string();
+            front_.reset(SDL_LoadBMP(reinterpret_cast<const char*>(path.c_str())));
+            if (front_) {
+                front_texture_.reset(SDL_CreateTextureFromSurface(sheet_.canvas(),front_.get()));
+                if (front_texture_) SDL_SetTextureScaleMode(front_texture_.get(),SDL_SCALEMODE_LINEAR);
+            }
+        }
+        paint();
+    }
     static constexpr std::array<std::string_view,5> modes_{"Inherit","Sequential","Pooled","Slip","Free"};
     static constexpr std::size_t findings_per_page_ = 7;
     static constexpr int outputs_per_page_ = 9;
@@ -5750,6 +5809,11 @@ private:
                 std::vector<bool> listed(active.size());
                 tables_.clear();
                 table_labels_.clear();
+                rack_mixed_ = !active.empty() && std::ranges::any_of(active,[&](const auto& row) {
+                    return row.second != active.front().second;
+                });
+                tables_.emplace_back("",active.empty() ? -2 : rack_mixed_ ? -1 : active.front().second);
+                table_labels_.emplace_back("Whole rack");
                 for (const auto& machine : roster) {
                     bool has_table = false;
                     for (std::size_t i=0; i<active.size(); ++i) {
@@ -5804,10 +5868,17 @@ private:
         if (page_ || tables_.empty() || tables_[selected_].second < -1) return;
         const auto table = tables_[selected_].first;
         auto* map = cover_ ? scene_.inventory_machine() : scene_.map_machine.get();
-        const bool applied = map && (cover_ ? map->set_machine_table_mode((cover_->booklet?cover_->booklet->machine:cover_->open_schedule),table,requested_) :
-                                    map->set_rack_table_mode(binder_->rack,table,requested_));
+        const bool rack_policy = binder_ && selected_ == 0;
+        bool applied = false;
+        if (map) {
+            if (cover_) applied = map->set_machine_table_mode(
+                cover_->booklet ? cover_->booklet->machine : cover_->open_schedule,table,requested_);
+            else if (rack_policy) applied = map->set_rack_policy(binder_->rack,requested_);
+            else applied = map->set_rack_table_mode(binder_->rack,table,requested_);
+        }
         refresh();
-        result_ = applied ? table + " updated in Nodus" : "Nodus declined the change";
+        result_ = applied ? (rack_policy ? "Rack modes updated in Nodus" : table + " updated in Nodus") :
+                            "Nodus declined the change";
         paint();
     }
     void paint() {
@@ -5840,11 +5911,36 @@ private:
             return;
         }
         const bool inspection = page_ > 0 && page_ <= inspection_pages();
-        text_at(canvas,54,50,cover_ ? "MACHINE TABLES" : !page_ ? "RACK SCHEDULE" :
-                inspection ? "RACK INSPECTION" : "BOARD REFERENCE",4,ink);
+        text_at(canvas,54,50,front_view_ ? "RACK FACE" : cover_ ? "MACHINE TABLES" :
+                !page_ ? "RACK SCHEDULE" : inspection ? "RACK INSPECTION" : "BOARD REFERENCE",4,ink);
         const auto title = cover_ ? (cover_->bench_parent?scene_.inventory_parts.at(*cover_->bench_parent).label:cover_->label) :
                            binder_->title.empty() ? binder_->rack : binder_->title;
-        text_at(canvas,54,104,title,2,ink);
+        text_at(canvas,54,104,title.substr(0,38),2,ink);
+        if (binder_ && !binder_->front_image.empty()) {
+            box(canvas,745,88,225,45,blue);
+            text_at(canvas,761,103,front_view_ ? "Back to book" : "View rack face",2,white);
+        }
+        if (front_view_) {
+            if (front_texture_) {
+                const float scale = front_width_/front_->w;
+                const float source_height = std::min(float(front_->h),front_height_/scale);
+                const SDL_FRect source{0,front_scroll_/scale,float(front_->w),source_height};
+                const SDL_FRect target{front_left_,front_top_,front_width_,source_height*scale};
+                SDL_RenderTexture(canvas,front_texture_.get(),&source,&target);
+                if (const float overflow = max_front_scroll(); overflow > 0.) {
+                    const float track = front_height_*front_height_/(front_height_+overflow);
+                    box(canvas,976,front_top_,7,front_height_,rule);
+                    box(canvas,976,front_top_+(front_height_-track)*front_scroll_/overflow,7,track,blue);
+                }
+                text_at(canvas,54,665,"Wheel / Up / Down  Scroll     F  Back to book     Esc  Close",2,ink);
+            } else text_at(canvas,54,209,"Rack face image unavailable",2,ink);
+            sheet_.upload();
+            return;
+        }
+        if (binder_) {
+            box(canvas,545,88,184,45,rule);
+            text_at(canvas,559,103,"Rack policy",2,ink);
+        }
         if (!page_) {
             text_at(canvas,54,172,cover_ ? "TABLE" : "MACHINE",2,ink);
             text_at(canvas,536,172,"NODUS MODE",2,ink);
@@ -5859,10 +5955,13 @@ private:
                 if (row == selected_) box(canvas,54,y,916,37,mode < -1 ? rule : blue);
                 text_at(canvas,67,y+10,table_labels_[row].substr(0,37),2,tint);
                 text_at(canvas,536,y+10,mode < -1 ? "No live table" :
+                    binder_ && row == 0 && rack_mixed_ ? "Mixed table modes" :
                     mode == -1 ? "Inherited from canvas" : modes_.at(mode+1),2,tint);
             }
             if (!tables_.empty() && tables_[selected_].second >= -1) {
-                text_at(canvas,54,392,"EXECUTION MODE FOR " + table_labels_[selected_],2,ink);
+                text_at(canvas,54,392,binder_ && selected_ == 0 ?
+                        "APPLY ONE MODE TO EVERY LIVE TABLE" :
+                        "EXECUTION MODE FOR " + table_labels_[selected_],2,ink);
                 for (int i = 0; i < static_cast<int>(modes_.size()); ++i) {
                     const float x = 54.f+180.f*i;
                     const bool selected = requested_ == i-1;
@@ -5917,6 +6016,10 @@ private:
     static constexpr int width_ = PageSurface::width, height_ = PageSurface::height;
     PageSurface sheet_;
     InventoryImages images_;
+    std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> front_{nullptr,SDL_DestroySurface};
+    std::unique_ptr<SDL_Texture,decltype(&SDL_DestroyTexture)> front_texture_{nullptr,SDL_DestroyTexture};
+    bool front_view_{}, rack_mixed_{};
+    float front_scroll_{};
     Scene& scene_;
     const RackBinder* binder_{};
     const InventoryPart* cover_{};
@@ -8651,6 +8754,43 @@ void verify_rack_manual(Window& window, Scene& scene, Renderer& renderer, const 
     RackPage manual(scene,&binder);
     const auto initial = scene.map_machine ? scene.map_machine->rack_table_modes(binder.rack) :
         std::vector<std::pair<std::string,int>>{};
+    if (!initial.empty()) {
+        manual.select(0);
+        manual.key(SDL_SCANCODE_SPACE);
+        if (scene.map_machine->rack_table_modes(binder.rack) != initial)
+            throw std::runtime_error("The rack policy changed before Apply");
+        manual.key(SDL_SCANCODE_RETURN);
+        const auto applied = scene.map_machine->rack_table_modes(binder.rack);
+        if (applied.size() != initial.size() || !std::ranges::all_of(applied,[&](const auto& row) {
+                return row.second == applied.front().second;
+            }) || applied == initial)
+            throw std::runtime_error("Rack policy did not update all live tables");
+        for (const auto& [table,mode] : initial)
+            if (!scene.map_machine->set_rack_table_mode(binder.rack,table,mode))
+                throw std::runtime_error("Cannot restore the original rack schedule");
+        if (scene.map_machine->rack_table_modes(binder.rack) != initial)
+            throw std::runtime_error("Rack schedule failed to restore");
+        report << binder.rack << ": applied a policy to all " << initial.size()
+               << " tables and restored the original individual settings.\n";
+    }
+    bool scrolled = false;
+    for (const auto& item : scene.rack_binders) {
+        if (item.front_image.empty()) continue;
+        const auto image = scene.folder/"blueprint-library"/std::filesystem::u8path(item.front_image);
+        if (!std::filesystem::is_regular_file(image))
+            throw std::runtime_error("Missing prebaked rack face " + item.rack);
+        if (scrolled) continue;
+        RackPage face(scene,&item);
+        face.key(SDL_SCANCODE_F);
+        face.present(width,height);
+        const auto top = read_camera(width,height,{});
+        face.scroll(5);
+        face.present(width,height);
+        scrolled = top != read_camera(width,height,{});
+    }
+    if (std::ranges::any_of(scene.rack_binders,[](const auto& item) { return !item.front_image.empty(); }) && !scrolled)
+        throw std::runtime_error("Fit-width rack face did not scroll");
+    if (scrolled) report << "Prebaked rack face fit its viewport and scrolled vertically.\n";
     const auto target = std::find_if(initial.begin(),initial.end(),[](const auto& row) {
         return row.first != "Rack canvas";
     });
@@ -8848,17 +8988,32 @@ void verify_office_stock(Scene& scene,const std::filesystem::path& receipt) {
     for (const std::string_view key : {"programmable-blank","developer","resistor-axial"}) {
         const auto& entry = pick_entry(key);
         const auto before = count(entry);
-        if (!aim_at_desk(office.catalogue,[&] { return scene.aimed_office_catalogue(); }))
+        const bool computer = office.computer.has_value();
+        if (computer) {
+            aim(*office.computer,{0.,.22,.57});
+            if (!scene.aimed_office_computer()) throw std::runtime_error("Cannot reach the office computer");
+        } else if (!aim_at_desk(office.catalogue,[&] { return scene.aimed_office_catalogue(); })) {
             throw std::runtime_error("Cannot reach the office catalogue");
-        StockPage catalogue(scene);
+        }
+        StockPage catalogue(scene,std::nullopt,computer);
+        if (computer && std::getenv("NODUS_PLAY_RESTART_REQUEST")) {
+            // At the sheet's original coordinates, with no window scaling.
+            catalogue.click(722,606,1090,766);
+            if (catalogue.restart_requested()) throw std::runtime_error("Restart skipped confirmation");
+            catalogue.click(722,606,1090,766);
+            if (!catalogue.restart_requested()) throw std::runtime_error("Office restart control did not confirm");
+        }
         for (auto index = &office.entries.front(); index != &entry; ++index) catalogue.key(SDL_SCANCODE_DOWN);
         catalogue.key(SDL_SCANCODE_RIGHT);
         catalogue.key(SDL_SCANCODE_RETURN);
         if (catalogue.feedback().find("delivered") == std::string::npos || count(entry) != before)
             throw std::runtime_error("The office order did not arrive in mail custody");
-        const auto mail_center = scene.inventory_parts[office.mail].center;
-        if (!aim_at_desk(mail_center,[&] { return scene.aimed_inventory_part() == office.mail; }))
-            throw std::runtime_error("Cannot reach the office mail tray");
+        const auto& mailbox = scene.inventory_parts[office.mail];
+        aim(mailbox.center,mailbox.normal*.55+Vec{0.,.24,0.});
+        if (scene.aimed_inventory_part() != office.mail &&
+            !aim_at_desk(mailbox.center,[&] { return scene.aimed_inventory_part() == office.mail; }))
+            throw std::runtime_error("Cannot reach the parcel pickup");
+        if (mailbox.label == "Street mailbox") report << "Parcel pickup is at the street mailbox.\n";
         const auto parcel = scene.inventory_parts.size();
         scene.refresh_office_mail();
         if (scene.inventory_parts.size() != parcel+1 || !map.fabrication_output_ready(parcel) ||
@@ -8893,7 +9048,7 @@ void verify_office_stock(Scene& scene,const std::filesystem::path& receipt) {
             supply.feedback().find(entry.location) == std::string::npos ||
             map.load_stock_parcel(parcel,entry.location,scene.inventory_feedback))
             throw std::runtime_error("The assigned bin did not consume the carried parcel exactly once");
-        report << "Office catalogue and mail transferred two " << entry.key << " through Living Map inventory to "
+        report << (computer ? "Office computer" : "Office catalogue") << " and mail transferred two " << entry.key << " through Living Map inventory to "
                << entry.location << " on the placed Fabricator.\n";
     }
 }
@@ -12019,6 +12174,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     PlacementGimbal gimbal;
     std::optional<ConstructionGhost> construction_ghost;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false, quit_after_press = false;
+    bool rebuild_on_exit = false;
     bool resume_after_manual = true;
     bool render_status = false;
     std::array<double,120> present_intervals{};
@@ -12114,7 +12270,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (power) offered|=popup_offer(GamePopup::power);
         if (cover) offered|=popup_offer(GamePopup::booklet);
         if (scene.aimed_fabricator_output()) offered|=popup_offer(GamePopup::output);
-        if (scene.aimed_office_catalogue()) offered|=popup_offer(GamePopup::catalogue);
+        const bool office_computer = scene.aimed_office_computer();
+        if (office_computer || scene.aimed_office_catalogue()) offered|=popup_offer(GamePopup::catalogue);
         if (chassis) offered|=popup_offer(GamePopup::rack_stock);
         if (scene.map_machine && scene.map_machine->has_circuit_editor() && scene.aimed_circuit_sketchbook())
             offered|=popup_offer(GamePopup::circuit);
@@ -12150,7 +12307,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         case GamePopup::catalogue:
         case GamePopup::rack_stock:
             capture(false);
-            stock=popup==GamePopup::catalogue ? std::make_unique<StockPage>(scene) :
+            stock=popup==GamePopup::catalogue ? std::make_unique<StockPage>(scene,std::nullopt,office_computer) :
                                                std::make_unique<StockPage>(scene,chassis);
             return;
         case GamePopup::circuit: {
@@ -12415,6 +12572,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     int width{},height{};
                     SDL_GetWindowSize(window.window,&width,&height);
                     stock->click(e.button.x,e.button.y,width,height);
+                    if (stock->restart_requested()) {
+                        rebuild_on_exit = true;
+                        running = false;
+                    }
                 }
             }
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id && captured &&
@@ -12741,7 +12902,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 if (feed.id==action.substr(5)) title=feed.label+" | "+
                     scene.house_power.supply_label(feed.id)+" | Click to change feeder";
         }
-        if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
+        if (captured && scene.aimed_office_computer()) title = "Marble Studio | E use office computer";
+        else if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_game_io()) title="Marble Studio | Game I/O · E open memory cards";
         if (captured && scene.aimed_game_receiver()) title="Marble Studio | Game I/O · E swap Resident and Player receivers";
@@ -12949,6 +13111,17 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         dirty = true;
     }
     close_pad();
+    if (rebuild_on_exit) {
+        scene.house_power.save();
+        if (!scene.save_irrigation() || !scene.save_pond() || !scene.save_inventory_custody())
+            throw std::runtime_error("Cannot save the game for rebuild");
+        if (const auto* path = std::getenv("NODUS_PLAY_RESTART_REQUEST")) {
+            std::ofstream request(std::filesystem::u8path(path),std::ios::binary|std::ios::trunc);
+            const auto folder = scene.folder.generic_u8string();
+            request.write(reinterpret_cast<const char*>(folder.data()),std::streamsize(folder.size()));
+            if (!request) throw std::runtime_error("Cannot request a Play rebuild");
+        }
+    }
     if (!reload.path.empty()) save_for_wall_reload(scene,reload.path);
     else {
         scene.house_power.save();
@@ -13264,6 +13437,11 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (std::getenv("NODUS_VERIFY_RENDER_FIBER")) {
                 studio::verify_unplugged_render_fiber(*window,scene,worker,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_RACK_MANUAL")) {
+                studio::verify_rack_manual(*window,scene,renderer,receipt.parent_path());
+                studio::verify_office_stock(scene,receipt);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_CASE_BOOKLET")) {

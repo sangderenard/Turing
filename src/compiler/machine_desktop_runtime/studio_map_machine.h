@@ -174,6 +174,7 @@ public:
     std::optional<double> tone_frequency(const std::string& owner) const;
     std::vector<std::pair<std::string, int>> rack_table_modes(const std::string& rack) const;
     bool set_rack_table_mode(const std::string& rack, const std::string& table, int mode);
+    bool set_rack_policy(const std::string& rack, int mode);
     std::vector<std::pair<std::string,int>> machine_table_modes(std::string_view owner) const;
     bool set_machine_table_mode(std::string_view owner, std::string_view table, int mode);
     NodusHeadlessGraph* house_graph() const { return root.get(); }

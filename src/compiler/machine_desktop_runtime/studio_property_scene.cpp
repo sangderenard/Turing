@@ -523,6 +523,10 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (rack_binders.empty() || !(row >> std::quoted(rack_binders.back().title)))
                 throw std::runtime_error("Invalid rack manual title");
         }
+        else if (key == "rack_front_image") {
+            if (rack_binders.empty() || !(row >> std::quoted(rack_binders.back().front_image)))
+                throw std::runtime_error("Rack face image has no manual");
+        }
         else if (key == "rack_manual_machine") {
             if (rack_binders.empty()) throw std::runtime_error("Rack machine has no manual");
             auto& machine = rack_binders.back().machines.emplace_back();
@@ -664,6 +668,10 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             row >> stock.mail >> stock.catalogue;
             if (!row || stock.mail >= inventory_parts.size() || !inventory_parts[stock.mail].output_bin)
                 throw std::runtime_error("Invalid office mail tray");
+        }
+        else if (key == "office_computer") {
+            if (!office_stock || !(row >> office_stock->computer.emplace()))
+                throw std::runtime_error("The office computer has no stock catalogue");
         }
         else if (key == "stock_entry") {
             if (!office_stock) throw std::runtime_error("The stock entry has no office catalogue");
@@ -2650,6 +2658,11 @@ bool Scene::aimed_office_catalogue() const {
         aimed_workbench_surface(walking(),heading(),office_stock->catalogue,.11);
 }
 
+bool Scene::aimed_office_computer() const {
+    return office_stock && map_machine && map_machine->has_office_stock() &&
+        aimed_workbench_surface(walking(),heading(),office_stock->computer,.23);
+}
+
 std::optional<std::size_t> Scene::aimed_stock_rack() const {
     if (!office_stock || !map_machine || !map_machine->has_office_stock()) return {};
     const auto selected = map_machine->inventory_selection();
@@ -2664,7 +2677,7 @@ std::optional<std::size_t> Scene::aimed_stock_rack() const {
 }
 
 std::string Scene::order_office_part(std::string_view key, int quantity) {
-    if (!aimed_office_catalogue()) return "Aim at the office catalogue";
+    if (!aimed_office_catalogue() && !aimed_office_computer()) return "Aim at the office computer or parts catalogue";
     return map_machine->stock_command("order " + std::string(key) + ' ' + std::to_string(quantity));
 }
 

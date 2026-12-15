@@ -5943,6 +5943,28 @@ bool MapMachine::set_rack_table_mode(const std::string& rack, const std::string&
     return owner && !duplicate && request_execution_mode(owner,module,mode) && nodus_headless_step(root.get(),0.);
 }
 
+bool MapMachine::set_rack_policy(const std::string& rack, int mode) {
+    struct Table { NodusHeadlessGraph* graph; int index, previous; };
+    std::vector<Table> tables;
+    if (rack.empty() || mode < -1 || mode > 3) return false;
+    visit_execution_tables(root.get(),[&](auto* graph,int index,std::string_view path,std::string_view label,int previous) {
+        if (!rack_table_name(rack,path,label,machine,placement).empty())
+            tables.push_back({graph,index,previous});
+    });
+    if (tables.empty()) return false;
+    std::size_t applied = 0;
+    for (; applied < tables.size(); ++applied) {
+        const auto& row = tables[applied];
+        if (!request_execution_mode(row.graph,row.index,mode)) break;
+    }
+    if (applied == tables.size()) return true;
+    while (applied) {
+        const auto& row = tables[--applied];
+        request_execution_mode(row.graph,row.index,row.previous);
+    }
+    return false;
+}
+
 namespace {
 std::string machine_table_name(std::string_view owner, std::string_view path, std::string_view label,
                                std::string_view map_canvas, std::string_view map_board) {

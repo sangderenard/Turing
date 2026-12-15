@@ -1387,6 +1387,8 @@ void main() {""")
             next_pose += 1
         if office := data.get("office_stock"):
             add("office_stock",indexes[office["mail"]],*office["position"])
+            if computer := office.get("computer"):
+                add("office_computer",*computer)
             for entry in office["entries"]:
                 add("stock_entry",indexes[entry["chassis"]],*(quoted(entry[key])
                     for key in ("key","description","typical","bin")))
@@ -1447,6 +1449,8 @@ void main() {""")
         add("rack_binder", quoted(binder["rack"]), owners.get(binder["part"], 0),
             *centre, *right, *up, *normal, *binder["half"][:2])
         add("rack_manual_title",quoted(binder.get("title",binder["rack"])))
+        if picture := binder.get("front_image"):
+            add("rack_front_image",quoted(picture))
         for machine in binder.get("machines", ()):
             add("rack_manual_machine",quoted(machine["identity"]),quoted(machine["label"]))
         for finding in binder.get("inspection", ()):
