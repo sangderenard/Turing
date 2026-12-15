@@ -808,6 +808,8 @@ void main() {""")
     lines = ["nodus.machine-studio-property.v1"]
     if data.get("map_machine"):
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
+        if clearance := data.get("edit_clearance"):
+            add("map_edit_clearance",quoted(clearance))
         _package_tone_tables(data, out, tone_table, add, quoted)
         if programmer := data.get("chip_programmer"):
             canvas = programmer["canvas"]
@@ -1056,6 +1058,8 @@ void main() {""")
                 add("inventory_grip", index, *grip["position"], *grip["normal"], grip["radius"])
             if entry.get("workpiece"):
                 add("inventory_workpiece", index, *entry["rest_origin"])
+            if bounds := entry.get("portable_bounds"):
+                add("inventory_portable",index,*bounds[0],*bounds[1],quoted(entry.get("interaction_tool","")))
             if entry.get("output_item") and entry.get("programmer_socket"):
                 add("inventory_programmer_socket",index,entry["programmer_socket"],indexes[entry["pickup_bin"]])
             elif entry.get("output_item"):
@@ -1236,9 +1240,14 @@ void main() {""")
                 (sys.executable,(engine / "house_wall_press.py").resolve(),assets_dir,turing,nodus,
                  os.environ.get("NODUS_HEADLESS_LIB",""))),walk["site"]["grade_y_m"])
             (out / "wall-press-authoring.json").write_text(json.dumps(press.get("authoring_inputs",{})), encoding="utf-8")
+            (out / "wall-press-layout.json").write_text(json.dumps(press["controls"]),encoding="utf-8")
             for control in press["controls"]:
                 add("wall_press_target", quoted(control["key"]), quoted(control["label"]),
-                    control["axis"], control["plane"], *control["low"], *control["high"])
+                    control["axis"], control["plane"], *control["low"], *control["high"], control["sign"],
+                    control["forward"], control["inward"])
+                if runtime := control.get("runtime"):
+                    add("wall_press_soil",runtime["speed"],runtime["soil_start"],runtime["cavity"],
+                        runtime["saved_heave"],runtime["area"],*(runtime["lawn"] or (0.,0.,0.,0.)))
                 for part, anchor, mode in itertools.chain(
                     ((part,0.,0) for part in control["members"]),
                     ((part,anchor,1) for part, anchor in control["slabs"].items()),
@@ -1267,6 +1276,12 @@ void main() {""")
         add("box", owners.get(box["part"], 0), int(box["part"] in surface_parts),
             *box["center_m"], *box["half_extent_m"], *(x for axis in box["axes"] for x in axis),
             box.get("walk_radius_scale", 1), int(box.get("walk_support", True)))
+    if data.get("map_machine"):
+        for i, entry in enumerate(data.get("inventory_parts",())):
+            if bounds := entry.get("portable_bounds"):
+                low, high = bounds
+                add("box",part_poses[i],0,*((a+b)*.5 for a,b in zip(low,high)),
+                    *((b-a)*.5 for a,b in zip(low,high)),1,0,0,0,1,0,0,0,1,1,1)
     lot = walk["site"]["lot_m"]
     add("minimum", min(p[0] for p in lot), min(s["polygon_m"][0][1] for s in surfaces) - .30,
         min(p[1] for p in lot))

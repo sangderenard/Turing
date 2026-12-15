@@ -153,6 +153,16 @@ public:
     bool equip_inventory_item(std::size_t index);
     int use_inventory_part(std::size_t index);
     int place_inventory_part();
+    bool place_portable_item(std::size_t item);
+    using EditWork=std::array<double,11>;
+    using EditResult=std::array<double,4>;
+    std::optional<EditResult> edit_property(const EditWork& work);
+    bool edit_clearance(double margin);
+    bool room_edit_card_ready() const { return bool(edit_machine); }
+    bool save_room_edit_card(const std::filesystem::path& folder) const;
+    bool stage_room_edit_card(const std::filesystem::path& folder);
+    void restore_room_edit_card_slot(std::size_t item);
+    bool mounted_room_edit_card(std::size_t item) const;
     int collect_fabricator_output(std::size_t index);
     struct FabricatorPickup { int64_t number; std::string identity, name, revision; };
     std::optional<FabricatorPickup> next_fabricator_pickup() const;
@@ -486,6 +496,10 @@ private:
     std::map<std::string,std::vector<std::size_t>> panel_boards;
     std::span<int64_t> inventory_field(const char* name, std::size_t size) const;
     std::string inventory_class(std::size_t items) const;
+    std::string edit_clearance_board;
+    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> edit_machine{nullptr,nodus_headless_destroy};
+    void mount_edit_card(const nodus::machine::MachineTable& socket, const std::filesystem::path& receipt);
+    void unmount_edit_card();
     void append_inventory_pickup(std::size_t index, std::string revision);
     int collect_inventory_pickup(std::size_t index, const std::function<bool()>& accept);
     std::map<std::size_t,std::string> office_parcels;

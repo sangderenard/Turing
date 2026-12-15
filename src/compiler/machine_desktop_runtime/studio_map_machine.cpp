@@ -251,6 +251,7 @@ public:
                   std::map<std::size_t,std::vector<std::size_t>> rack_mounts,
                   std::shared_ptr<const std::vector<std::string>> fabrication_keys,std::map<std::size_t,std::size_t> panel_cover,
                   std::vector<bool> output_items,std::vector<bool> workpieces,std::vector<bool> fixed_bins,
+                  std::vector<bool> portable,
                   std::map<std::size_t,Mount> mounts,std::map<std::size_t,std::vector<std::size_t>> harness_plates,
                   std::map<std::size_t,InventoryPart::KnobMount> knobs,
                   std::map<std::size_t,std::optional<std::size_t>> covers)
@@ -258,7 +259,7 @@ public:
           bench_parent_(std::move(bench_parent)), cover_of_fastener_(std::move(cover_of_fastener)),
           rack_mounts_(std::move(rack_mounts)), fabrication_keys_(std::move(fabrication_keys)),
           panel_cover_(std::move(panel_cover)), output_items_(std::move(output_items)), workpieces_(std::move(workpieces)),
-          fixed_bins_(std::move(fixed_bins)), mounts_(std::move(mounts)), harness_plates_(std::move(harness_plates)),
+          fixed_bins_(std::move(fixed_bins)), portable_(std::move(portable)), mounts_(std::move(mounts)), harness_plates_(std::move(harness_plates)),
           knobs_(std::move(knobs)), covers_(std::move(covers)) {}
     const char* id_cstr() const noexcept override { return "nodus.studio.inventory"; }
     const char* name_cstr() const noexcept override { return "Living Map inventory"; }
@@ -299,6 +300,15 @@ public:
         auto installed = field("installed",items);
         const auto equipped = selected ? slots[selected-1] : 0;
         auto& workbench = field("workbench",1)[0];
+        if (action == 7) {
+            if (static_cast<std::size_t>(target)>=portable_.size() || !portable_[target] ||
+                owners[target]!=actor+1 || installed[target] || workbench==target+1) return;
+            owners[target]=0;
+            for (auto& slot:slots) if (slot==target+1) slot=0;
+            if (equipped==target+1) selected=0;
+            result[0]=1;
+            return;
+        }
         if (action == 3) {
             if (!equipped || owners[equipped-1] != actor+1 ||
                 !(is_workpiece(equipped-1) || (release_.contains(equipped-1) && !bench_parent_.contains(equipped-1)))) return;
@@ -508,6 +518,7 @@ private:
     const std::vector<bool> output_items_;
     const std::vector<bool> workpieces_;
     const std::vector<bool> fixed_bins_;
+    const std::vector<bool> portable_;
     const std::map<std::size_t,Mount> mounts_;
     const std::map<std::size_t,std::vector<std::size_t>> harness_plates_;
     const std::map<std::size_t,InventoryPart::KnobMount> knobs_;
@@ -2714,6 +2725,8 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         auto& occupant = occupant_spawns.emplace_back();
         row >> std::quoted(occupant.identity) >> std::quoted(occupant.room) >> occupant.local;
         vector(occupant.eye);
+    } else if (key=="map_edit_clearance") {
+        row >> std::quoted(edit_clearance_board);
     } else if (key == "map_place") {
         row >> std::quoted(places.emplace_back().name);
     } else if (key == "map_surface" && !places.empty()) {
@@ -2734,6 +2747,7 @@ MapMachine::MapMachine() = default;
 
 MapMachine::~MapMachine() {
     root.reset();
+    unmount_edit_card();
     if (programmer.acquired)
         nodus_headless_release_contract_pair(programmer.prefix.c_str());
     for (const auto& [_, card] : sheet_motion)
@@ -3343,16 +3357,18 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
                     throw std::runtime_error("Invalid cover fastener");
         }
     }
+    std::vector<bool> portable;
+    for (const auto& part:parts) portable.push_back(part.portable_bounds.has_value());
     inventory_registered = tool_registry_global().register_tool({inventory_tool, "Living Map inventory",
         ToolCaps::None, {}, [width,actors,release=std::move(release),
                             bench_parent=std::move(bench_parent),cover_of_fastener=std::move(cover_of_fastener),
                             rack_mounts=std::move(rack_mounts),fabrication_keys=inventory_revisions,
                             panel_cover=std::move(panel_cover),output_items=std::move(output_items),
-                            workpieces=std::move(workpieces),fixed_bins=std::move(fixed_bins),mounts=std::move(mounts),
+                            workpieces=std::move(workpieces),fixed_bins=std::move(fixed_bins),portable=std::move(portable),mounts=std::move(mounts),
                             harness_plates=std::move(harness_plates),knobs=std::move(knobs),covers=std::move(covers)] {
             return std::unique_ptr<ITool, std::function<void(ITool*)>>(
                 new InventoryTool(width,actors,release,bench_parent,cover_of_fastener,rack_mounts,
-                                  fabrication_keys,panel_cover,output_items,workpieces,fixed_bins,mounts,harness_plates,knobs,covers),
+                                  fabrication_keys,panel_cover,output_items,workpieces,fixed_bins,portable,mounts,harness_plates,knobs,covers),
                 [](ITool* firmware) { delete firmware; });
         }});
     const auto class_text = inventory_class(items);
@@ -3560,6 +3576,124 @@ int MapMachine::use_inventory_part(std::size_t index) {
 
 int MapMachine::place_inventory_part() {
     return inventory_request(3,0);
+}
+
+bool MapMachine::place_portable_item(std::size_t item) {
+    return inventory_request(7,static_cast<int64_t>(item))==1;
+}
+
+namespace {
+constexpr std::array edit_inputs{"previous","direction","speed","elapsed","inward","forward",
+    "soil_start","cavity","saved_heave","area","margin"};
+constexpr std::array edit_outputs{"distance","frontier","heave","allowed"};
+}
+
+void MapMachine::unmount_edit_card() {
+    if (!edit_machine) return;
+    edit_machine.reset();
+    auto& registry=tool_registry_global();
+    registry.unregister_tool("nodus.machine.edit-clearance.feed.write");
+    registry.unregister_tool("nodus.machine.edit-clearance.feed.read");
+}
+
+void MapMachine::mount_edit_card(const nodus::machine::MachineTable& socket,const std::filesystem::path& receipt) {
+    unmount_edit_card();
+    if (receipt.empty()) return;
+    std::string error;
+    auto design=socket;
+    design.stages.front().socketed=false;
+    design.stages.front().receipt=receipt.string();
+    edit_machine.reset(nodus_headless_create());
+    if (!edit_machine || !nodus::machine::register_machine_rows(design,&error))
+        throw std::runtime_error("Cannot register the fabricated Room edit card: "+error);
+    const auto module=nodus::machine::add_machine_table(edit_machine.get(),design,edit_clearance_board,{},&error);
+    if (module<0) throw std::runtime_error("Cannot mount the fabricated Room edit card: "+error);
+    const NodusHeadlessFifoConfig fifo{8,2,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    for (const auto name:edit_inputs)
+        if (!nodus_headless_declare_input_port_ex(edit_machine.get(),name,module,
+                nodus::machine::machine_contact(design,name),&fifo))
+            throw std::runtime_error("Cannot wire Room edit input "+std::string(name));
+    for (const auto name:edit_outputs)
+        if (!nodus_headless_declare_output_port_ex(edit_machine.get(),name,module,
+                nodus::machine::machine_contact(design,name),&fifo,1))
+            throw std::runtime_error("Cannot wire Room edit output "+std::string(name));
+}
+
+std::optional<MapMachine::EditResult> MapMachine::edit_property(const EditWork& work) {
+    if (!edit_machine) return {};
+    std::array<uint64_t,edit_inputs.size()> handles{};
+    for (std::size_t i=0;i<work.size();++i) handles[i]=tensor(NODUS_DTYPE_F64,std::array{work[i]});
+    bool accepted=true;
+    for (std::size_t i=0;i<handles.size();++i)
+        accepted=nodus_headless_push_token(edit_machine.get(),edit_inputs[i],&handles[i],sizeof(handles[i])) && accepted;
+    const auto stepped=accepted && nodus_headless_step(edit_machine.get(),0.);
+    for (auto handle:handles) nodus_tensor_destroy(handle);
+    if (!stepped) return {};
+    EditResult result{};
+    for (std::size_t i=0;i<result.size();++i) {
+        uint64_t handle{};
+        std::size_t bytes{};
+        if (!nodus_headless_pull_token(edit_machine.get(),edit_outputs[i],&handle,sizeof(handle),&bytes) ||
+            bytes!=sizeof(handle)) return {};
+        const auto read=nodus_tensor_read(handle,0,&result[i],sizeof(double));
+        nodus_tensor_destroy(handle);
+        if (read!=sizeof(double) || !std::isfinite(result[i])) return {};
+    }
+    return result;
+}
+
+bool MapMachine::mounted_room_edit_card(std::size_t item) const {
+    const auto board=socketed_boards.find(edit_clearance_board);
+    return board!=socketed_boards.end() && board->second.seat &&
+           installed_panel_boards()[*board->second.seat]==item+1;
+}
+
+bool MapMachine::save_room_edit_card(const std::filesystem::path& folder) const {
+    const auto path=folder/"room-edit-card.txt", pending=folder/"room-edit-card.txt.tmp";
+    const auto found=socketed_boards.find(edit_clearance_board);
+    if (found==socketed_boards.end() || !found->second.seat) return true;
+    const auto installed=installed_panel_boards()[*found->second.seat];
+    const auto* product=installed?programmed_chip(installed-1):nullptr;
+    std::error_code error;
+    if (!product) {
+        std::filesystem::remove(path,error);
+        return !error;
+    }
+    std::ofstream file(pending);
+    file << "studio-room-edit-card-v1\n" << product->job << ' ' << product->site << ' '
+         << std::quoted(product->receipt.string()) << '\n';
+    file.close();
+    if (!file) return false;
+    std::filesystem::rename(pending,path,error);
+    return !error;
+}
+
+bool MapMachine::stage_room_edit_card(const std::filesystem::path& folder) {
+    const auto board=socketed_boards.find(edit_clearance_board);
+    if (board==socketed_boards.end() || !board->second.seat || programmer.completed) return false;
+    std::ifstream file(folder/"room-edit-card.txt");
+    std::string schema,receipt;
+    uint64_t job{};
+    int site{};
+    if (!(file>>schema>>job>>site>>std::quoted(receipt)) || schema!="studio-room-edit-card-v1" ||
+        !job || !programmer.sockets.contains(site) || !std::filesystem::is_regular_file(receipt)) return false;
+    programmer.completed=ProgrammedPickup{job,site,programmer.sockets.at(site).part,
+                                          "Room edit card",edit_clearance_board,receipt};
+    return true;
+}
+
+void MapMachine::restore_room_edit_card_slot(std::size_t item) {
+    const auto& board=socketed_boards.at(edit_clearance_board);
+    inventory_field("installed",inventory_items)[*board.seat]=item+1;
+    inventory_field("output_released",inventory_items)[item]=0;
+    refresh_socketed_boards(0.);
+}
+
+bool MapMachine::edit_clearance(double margin) {
+    EditWork work{};
+    work.back()=margin;
+    const auto result=edit_property(work);
+    return result && (*result)[3]>=1.-1e-8;
 }
 
 int MapMachine::collect_fabricator_output(std::size_t index) {
@@ -3868,6 +4002,7 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
             (board.table = nodus::machine::add_socketed_machine_table(graph,board.design,identity,&error)) < 0)
             throw std::runtime_error(identity + ": " + error);
         board.field_bytes=power_field_bytes(graph,board.table,board.design);
+        if (identity==edit_clearance_board) continue;
         for (const auto* field : {"dt","level","mode","reset","output_v"})
             if (board.field(field).empty()) throw std::runtime_error(identity + ": missing board field " + field);
     }
@@ -3895,12 +4030,14 @@ void MapMachine::refresh_socketed_boards(double dt) {
             const auto* product = active ? programmed_chip(*active) : nullptr;
             if (active && (!product || product->board != identity)) throw std::runtime_error("Wrong chip fitted to " + identity);
             std::string error;
-            if (!nodus::machine::bind_machine_socket(board.graph,board.table,board.design,
-                                                     product ? product->receipt.string() : std::string{},&error))
+            if (identity==edit_clearance_board)
+                mount_edit_card(board.design,product ? product->receipt : std::filesystem::path{});
+            else if (!nodus::machine::bind_machine_socket(board.graph,board.table,board.design,
+                                                          product ? product->receipt.string() : std::string{},&error))
                 throw std::runtime_error(identity + ": " + error);
             board.active_chip = active;
         }
-        if (active) {
+        if (active && identity!=edit_clearance_board) {
             std::ranges::fill(board.field("dt"),dt);
             if (house_power_) std::ranges::fill(board.field("line_v"),mains);
             if (supply) std::ranges::fill(board.field("analog_supply_v"),supply->secondary_v);

@@ -230,12 +230,14 @@ struct InventoryPart {
         bool requires_revised_plate{};
     };
     std::string identity, label;
+    std::string interaction_tool;
     std::string power_target;
     std::string fabrication_key, machine_owner, output_producer, output_recipe;
     std::string chip_board;
     int pose{};
     bool tool{}, requires_tool{}, lead{};
     Vec center, normal;
+    std::optional<std::array<Vec,2>> portable_bounds;
     double radius{};
     std::vector<Grip> grips;
     std::vector<HarnessVariant> harness_variants;
@@ -384,20 +386,19 @@ struct Scene {
         struct Target {
             std::string key, label;
             int axis{};
-            double plane{};
+            int sign{1};
+            double plane{}, forward{}, inward{}, speed{}, soil_start{}, cavity{}, saved_heave{}, area{};
+            std::array<double,4> lawn{};
             Vec low{}, high{};
             std::vector<Member> members;
         };
-        enum class Request { idle, press, release };
         std::array<std::string,6> command;
         std::vector<Target> targets;
         std::vector<int> tiles;
         std::unique_ptr<SDL_Process,decltype(&SDL_DestroyProcess)> process{nullptr,SDL_DestroyProcess};
         const Target* active{};
-        double elapsed{}, distance{}, grade{};
+        double distance{}, grade{};
         int direction{};
-        Request request{};
-        bool releasing{};
         Uint64 requested_at{};
         std::string response, feedback;
         std::filesystem::path ready;
@@ -406,6 +407,24 @@ struct Scene {
     const WallPress::Target* aimed_wall_press() const;
     bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
     void preview_wall_press(double distance, const std::vector<Mat>& tiles);
+    struct ObjectPlacement {
+        std::optional<std::size_t> item;
+        Vec center{}, normal{};
+        Mat rotation=identity;
+        Mat transform=identity;
+        double margin{-1.};
+        bool hit{}, valid{}, locked{};
+    };
+    ObjectPlacement placement_tool;
+    std::map<std::size_t,std::optional<Mat>> portable_state;
+    std::string_view equipped_edit_tool() const;
+    bool cycle_placement_item(int direction);
+    void aim_placement();
+    bool target_placement_item();
+    void rotate_placement(int axis,double radians);
+    bool confirm_placement();
+    void load_portable_items();
+    bool save_portable_items() const;
     struct ShopStation {
         std::string label;
         Vec position{}, normal{}, half{};
