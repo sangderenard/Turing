@@ -94,7 +94,7 @@ function renderDetail() {
   box.append(el("h2", { text: e.name }));
   if (e.sha256) {
     const copy = el("button", { text: "Copy" });
-    copy.addEventListener("click", () => navigator.clipboard && navigator.clipboard.writeText(e.sha256));
+    bindCopy(copy, () => e.sha256);
     box.append(el("p", {}, document.createTextNode("sha256 "), el("code", { text: e.sha256 }), document.createTextNode(" "), copy));
   } else if (e.hash_deferred) box.append(el("p", { class: "mut", text: "hash deferred (request hash budget)" }));
   if (e.kind === "file") box.append(el("p", {}, el("a", { href: e.href, download: e.name, text: "Download" })));
@@ -115,6 +115,33 @@ function renderCrumbs(doc) {
 function listingPath() {
   const p = location.pathname;
   return p === "/browse" || p.startsWith("/browse/") ? p : "/browse/";
+}
+
+function bindCopy(button, getText) {
+  const label = button.textContent;
+  let reset, fallback;
+  button.addEventListener("click", async () => {
+    const text = getText();
+    clearTimeout(reset);
+    fallback?.remove();
+    button.disabled = true;
+    button.textContent = "Copying…";
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+      reset = setTimeout(() => { button.textContent = label; }, 1500);
+    } catch {
+      button.textContent = label;
+      const field = el("textarea", { readonly: "", rows: 3 });
+      field.value = text;
+      field.addEventListener("keydown", (ev) => ev.stopPropagation());
+      fallback = el("label", { text: "Copy failed. Copy manually: " }, field);
+      button.after(fallback);
+      field.select();
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 function agentPrompt() {
@@ -164,7 +191,7 @@ $("filter").addEventListener("input", (ev) => { state.filter = ev.target.value; 
 document.querySelectorAll("th[data-k]").forEach((th) => th.addEventListener("click", () => {
   const k = th.dataset.k; state.sortDir = state.sortKey === k ? -state.sortDir : 1; state.sortKey = k; renderTable();
 }));
-$("agent").addEventListener("click", () => { if (navigator.clipboard) navigator.clipboard.writeText(agentPrompt()); $("agent").textContent = "Copied"; setTimeout(() => ($("agent").textContent = "Copy as agent prompt"), 1500); });
+bindCopy($("agent"), agentPrompt);
 $("narrate").addEventListener("click", () => {
   if (window.speechSynthesis.speaking) { window.speechSynthesis.cancel(); $("narrate").textContent = "Narrate"; return; }
   const u = new SpeechSynthesisUtterance(state.doc.narration.speak);
