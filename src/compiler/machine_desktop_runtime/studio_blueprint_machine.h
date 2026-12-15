@@ -4,12 +4,44 @@
 #include "nodus_headless_abi.h"
 
 #include <cstdint>
-#include <iosfwd>
+#include <fstream>
+#include <span>
 
 namespace studio {
 struct VideoFrame {
     std::uint64_t sequence{};
     std::uint32_t texture{}, width{}, height{}, feed{};
+};
+
+class VideoRecorder {
+public:
+    static constexpr int frame_rate = 25;
+    explicit VideoRecorder(std::filesystem::path directory);
+    ~VideoRecorder();
+    bool control(std::string_view action,int steps);
+    bool active() const { return raw_.is_open(); }
+    bool encoding() const { return encoder_ != nullptr; }
+    bool due() const { return active() && elapsed_*frame_rate+1.e-8>=frames_; }
+    void advance(double dt) { if (active()) elapsed_+=dt; }
+    void append(VideoFrame frame,std::span<const std::byte> rgba);
+    void poll();
+    const std::filesystem::path& output() const { return output_; }
+    std::size_t frames() const { return frames_; }
+    double codec_position() const { return mjpeg_ ? 1. : 0.; }
+    std::string status() const;
+
+private:
+    bool start();
+    bool stop();
+    void finish(bool wait);
+    std::filesystem::path directory_, take_, output_;
+    std::ofstream raw_;
+    SDL_Process* encoder_{};
+    std::string state_;
+    double elapsed_{};
+    std::size_t frames_{};
+    unsigned width_{}, height_{};
+    bool mjpeg_{};
 };
 
 class VideoMatrix {
@@ -27,6 +59,12 @@ public:
     bool seat_map_dvi(bool seated);
     void attach_slime_dvi(NodusHeadlessGraph* rack, GP_CanvasEdgeDesc source, int matrix_holder, int matrix_row);
     bool slime_dvi_seated() const;
+    bool slime_routed() const { return slime_dvi_seated() || vcr_connected_; }
+    void attach_vcr(NodusHeadlessGraph* rack,GP_CanvasEdgeDesc source,NodusHeadlessGraph* receiver,
+                    int holder,int row,std::filesystem::path directory);
+    bool seat_vcr_dvi(bool seated);
+    VideoRecorder* recorder() const { return vcr_.get(); }
+    VideoFrame take_vcr_frame();
     bool seat_slime_dvi(bool seated);
     int selected(int sink) const { return int(*selection_.at(sink)); }
     int sources() const { return sources_; }
@@ -57,6 +95,12 @@ private:
     NodusHeadlessGraph* tv_rack_{}, *tv_{};
     GP_CanvasEdgeDesc tv_edge_{};
     bool tv_connected_{};
+    NodusHeadlessGraph* vcr_rack_{}, *vcr_receiver_{};
+    GP_CanvasEdgeDesc vcr_edge_{};
+    bool vcr_connected_{};
+    std::unique_ptr<VideoRecorder> vcr_;
+    VideoFrame vcr_frame_{};
+    std::uint64_t vcr_seen_{};
     bool registered_{};
     int sink_count_{2};
     std::array<int,3> output_contacts_{};

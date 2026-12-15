@@ -642,8 +642,8 @@ private:
     std::optional<std::size_t> map_dvi_part_;
     std::string slime_dvi_plug_;
     std::optional<std::size_t> slime_dvi_part_;
-    std::string lab_tv_board_, lab_tv_plug_;
-    std::optional<std::size_t> lab_tv_part_;
+    std::string lab_tv_board_, lab_tv_plug_, lab_vcr_board_, lab_vcr_plug_;
+    std::optional<std::size_t> lab_tv_part_, lab_vcr_part_;
     struct Slime;
     std::shared_ptr<Slime> slime_;
     void boot_slime(NodusHeadlessGraph* rack, NodusHeadlessGraph* matrix, int holder, int row,

@@ -292,6 +292,12 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                     or not slime_video["from"].startswith(phong.rsplit("/", 1)[0]+"/")
                     or not slime_video["to"].startswith(matrix["board"].rsplit("/", 1)[0]+"/")):
                 raise ValueError("Slime DVI must connect Phong to the placed Video Mixer")
+            if vcr := matrix.get("vcr_video"):
+                if (vcr["format"] != "DVI-D" or vcr["pixels"] != slime_video["pixels"]
+                        or not vcr["from"].startswith(phong.rsplit("/", 1)[0]+"/")
+                        or not vcr["to"].startswith(vcr["board"].rsplit("/", 1)[0]+"/")):
+                    raise ValueError("Lab VCR DVI must connect Phong to the placed recorder")
+                add("map_video_lab_vcr", quoted(vcr["board"]), quoted(plugs[vcr["jacket"]]))
             add("map_video_slime_buffer", quoted(matrix["buffers"]["slime"]["board"]),
                 quoted(plugs[slime_video["jacket"]]))
             slime = rack["slime"]

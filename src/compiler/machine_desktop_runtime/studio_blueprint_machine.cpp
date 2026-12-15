@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -78,6 +79,130 @@ struct FiberTool : ITool {
     int32_t row_port_count() const override { return 1; }
 };
 } // namespace
+
+VideoRecorder::VideoRecorder(std::filesystem::path directory) : directory_(std::move(directory)) {}
+
+VideoRecorder::~VideoRecorder() {
+    if (active()) stop();
+    finish(true);
+}
+
+std::string VideoRecorder::status() const {
+    const auto format=mjpeg_ ? "MJPEG" : "APNG";
+    if (active()) return std::string(format)+" · Recording "+std::to_string(frames_)+" frames";
+    if (encoding()) return std::string(format)+" · Encoding "+std::to_string(frames_)+" frames";
+    if (!state_.empty()) return std::string(format)+" · "+state_;
+    return format;
+}
+
+bool VideoRecorder::control(std::string_view action,int steps) {
+    poll();
+    if (action=="codec") {
+        if (!active() && !encoding() && (steps==0 || steps%2!=0)) {
+            mjpeg_=!mjpeg_;
+            state_.clear();
+        }
+        return true;
+    }
+    if (steps) return false;
+    if (action=="record") return start();
+    if (action=="stop") return stop();
+    return false;
+}
+
+bool VideoRecorder::start() {
+    if (active() || encoding()) return true;
+    std::error_code error;
+    auto now=SDL_GetTicksNS();
+    std::filesystem::create_directories(directory_,error);
+    if (!error) {
+        do {
+            take_=directory_/("take-"+std::to_string(now++));
+        } while (!std::filesystem::create_directory(take_,error) && !error);
+    }
+    if (!error) raw_.open(take_/"frames.rgba",std::ios::binary);
+    if (!raw_.is_open()) {
+        state_="Cannot open the recording directory";
+        raw_.clear();
+        return true;
+    }
+    output_.clear();
+    state_.clear();
+    frames_=0;
+    elapsed_=0.;
+    width_=height_=0;
+    return true;
+}
+
+void VideoRecorder::append(VideoFrame frame,std::span<const std::byte> rgba) {
+    if (!active()) return;
+    if (!frames_) {
+        width_=frame.width;
+        height_=frame.height;
+    }
+    if (frame.width!=width_ || frame.height!=height_ || rgba.size()!=std::size_t(width_)*height_*4) {
+        stop();
+        return;
+    }
+    raw_.write(reinterpret_cast<const char*>(rgba.data()),std::streamsize(rgba.size()));
+    if (!raw_) {
+        raw_.close();
+        state_="Recording write failed. The frames are in "+take_.filename().string();
+        return;
+    }
+    ++frames_;
+}
+
+bool VideoRecorder::stop() {
+    if (!active()) return true;
+    raw_.close();
+    if (!raw_ || !frames_) {
+        state_=frames_ ? "Recording write failed" : "No DVI frames received";
+        if (!frames_) {
+            std::error_code error;
+            std::filesystem::remove(take_/"frames.rgba",error);
+            std::filesystem::remove(take_,error);
+        }
+        return true;
+    }
+    const auto size=std::to_string(width_)+"x"+std::to_string(height_);
+    const auto rate=std::to_string(frame_rate);
+    const auto input=(take_/"frames.rgba").u8string();
+    const auto temporary=(take_/"encoding.part").u8string();
+    const auto* ffmpeg=std::getenv("NODUS_VIDEO_ENCODER");
+    // DVI is opaque. Encoding APNG as RGB avoids alpha-blended frame deltas.
+    const std::array argv{ffmpeg && *ffmpeg ? ffmpeg : "ffmpeg", "-nostdin", "-loglevel", "error",
+        "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", size.c_str(), "-framerate", rate.c_str(),
+        "-i", reinterpret_cast<const char*>(input.c_str()), "-an", "-threads", "1", "-c:v", mjpeg_ ? "mjpeg" : "apng",
+        "-pix_fmt", mjpeg_ ? "yuvj444p" : "rgb24",
+        mjpeg_ ? "-q:v" : "-plays", mjpeg_ ? "3" : "0", "-f", mjpeg_ ? "avi" : "apng",
+        reinterpret_cast<const char*>(temporary.c_str()), static_cast<const char*>(nullptr)};
+    encoder_=SDL_CreateProcess(argv.data(),false);
+    if (!encoder_) state_="Cannot start FFmpeg. The frames are in "+take_.filename().string();
+    return true;
+}
+
+void VideoRecorder::poll() {
+    finish(false);
+}
+
+void VideoRecorder::finish(bool wait) {
+    int code{};
+    if (!encoder_ || !SDL_WaitProcess(encoder_,wait,&code)) return;
+    SDL_DestroyProcess(std::exchange(encoder_,nullptr));
+    std::error_code error;
+    if (!code) {
+        const auto destination=take_/(mjpeg_ ? "recording.avi" : "recording.png");
+        std::filesystem::rename(take_/"encoding.part",destination,error);
+        if (!error) {
+            output_=destination;
+            std::filesystem::remove(take_/"frames.rgba",error);
+            state_="Saved "+take_.filename().string()+"/"+destination.filename().string();
+            return;
+        }
+    }
+    state_="Encoding failed. The frames are in "+take_.filename().string();
+}
 
 namespace {
 constexpr char video_matrix_tool[] = "nodus.studio.video.matrix";
@@ -222,7 +347,7 @@ bool VideoMatrix::publish(VideoFrame frame) {
         return map_dvi_seated() &&
             nodus_headless_canvas_port_publish(map_console_,"console_frame",&frame,sizeof(frame));
     if (frame.feed == slime_feed)
-        return slime_dvi_seated() &&
+        return slime_routed() &&
             nodus_headless_canvas_port_publish(slime_rack_,"slime_frame",&frame,sizeof(frame));
     return frame.feed < unsigned(sources_) &&
         nodus_headless_canvas_port_publish(canvas_,video_inputs[frame.feed],&frame,sizeof(frame));
@@ -291,6 +416,10 @@ bool VideoMatrix::seat_slime_dvi(bool seated) {
 }
 
 bool VideoMatrix::needs_feed(int feed) const {
+    if (feed==slime_feed) {
+        if (vcr_connected_ && vcr_->active()) return true;
+        if (!slime_dvi_seated()) return false;
+    }
     for (int sink=0;sink<sink_count_;++sink)
         if ((sink!=tv_sink || tv_connected_) && selected(sink)==feed) return true;
     return false;
@@ -326,7 +455,58 @@ bool VideoMatrix::seat_tv_dvi(bool seated) {
     return true;
 }
 
+void VideoMatrix::attach_vcr(NodusHeadlessGraph* rack,GP_CanvasEdgeDesc source,NodusHeadlessGraph* receiver,
+                             int holder,int row,std::filesystem::path directory) {
+    vcr_rack_=rack;
+    vcr_receiver_=receiver;
+    vcr_=std::make_unique<VideoRecorder>(std::move(directory));
+    const auto receiver_pin=nodus_headless_canvas_port_count(vcr_receiver_);
+    const auto input=nodus_headless_declare_canvas_port(vcr_receiver_,"vcr_dvi",1,1);
+    const auto output=nodus_headless_declare_canvas_port(vcr_receiver_,"vcr_frame",0,1);
+    if (input<0 || output<0) throw std::runtime_error("Cannot expose the Lab VCR DVI receiver");
+    const auto root=nodus_headless_canvas_root_module(vcr_receiver_);
+    auto latest=video_fifo;
+    latest.top_k=latest.slots;
+    connect_fifo(vcr_receiver_,root,input,root,output,latest);
+    vcr_edge_={source.a_module,source.a_contact_idx,holder,port(row,receiver_pin)};
+    seat_vcr_dvi(true);
+}
+
+bool VideoMatrix::seat_vcr_dvi(bool seated) {
+    if (!vcr_) return false;
+    if (seated==vcr_connected_) return true;
+    if (seated) {
+        auto latest=video_fifo;
+        latest.top_k=latest.slots;
+        connect_fifo(vcr_rack_,vcr_edge_.a_module,vcr_edge_.a_contact_idx,vcr_edge_.b_module,vcr_edge_.b_contact_idx,latest);
+    } else {
+        const auto edge=gp_canvas_find_edge(nodus_headless_canvas_context(vcr_rack_),&vcr_edge_);
+        if (edge<0 || !nodus_headless_remove_edge(vcr_rack_,edge)) return false;
+        receive();
+        vcr_frame_={};
+    }
+    vcr_connected_=seated;
+    return true;
+}
+
+VideoFrame VideoMatrix::take_vcr_frame() {
+    if (vcr_connected_ && vcr_->due()) return std::exchange(vcr_frame_,{});
+    return {};
+}
+
 void VideoMatrix::receive() {
+    if (vcr_) {
+        vcr_->poll();
+        VideoFrame frame{};
+        std::size_t size{};
+        while (nodus_headless_canvas_port_consume(vcr_receiver_,"vcr_frame",&frame,sizeof(frame),&size)) {
+            if (size!=sizeof(frame) || frame.feed!=slime_feed)
+                throw std::runtime_error("Invalid Lab VCR DVI frame");
+            vcr_seen_=frame.sequence;
+            if (vcr_connected_ && vcr_->active()) vcr_frame_=frame;
+        }
+        if (!vcr_->active()) vcr_frame_={};
+    }
     for (int sink=0; sink<sink_count_; ++sink) {
         VideoFrame frame{};
         std::size_t size{};
@@ -349,8 +529,11 @@ void VideoMatrix::receive() {
 
 bool VideoMatrix::retains(VideoFrame frame) const {
     const auto same = [frame](VideoFrame current) { return current.sequence == frame.sequence; };
-    return frame.sequence && (inputs_.at(frame.feed).sequence <= frame.sequence ||
-        std::any_of(outputs_.begin(),outputs_.end(),same) ||
+    const bool mixer_pending=(frame.feed!=slime_feed || slime_dvi_seated()) &&
+        inputs_.at(frame.feed).sequence<=frame.sequence;
+    const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && vcr_seen_<frame.sequence;
+    return frame.sequence && (mixer_pending || vcr_pending ||
+        same(vcr_frame_) || std::any_of(outputs_.begin(),outputs_.end(),same) ||
         std::find(delivered_.begin(),delivered_.end(),frame.sequence) != delivered_.end());
 }
 
